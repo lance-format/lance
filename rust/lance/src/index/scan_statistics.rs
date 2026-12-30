@@ -20,7 +20,8 @@ use lance_index::scalar::{
     zonemap::ZONEMAP_INDEX_FILENAME,
 };
 use lance_index::{INDEX_FILE_NAME, Index, IndexType, metrics::NoOpMetricsCollector};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::overlay::staleness::{
     collect_overlay_stale_rows_for_segment, overlaid_fragments,
@@ -28,7 +29,6 @@ use lance_table::format::overlay::staleness::{
 use lance_table::format::{DataFile, Fragment, IndexMetadata};
 use lance_table::system_index::is_system_index;
 use lance_table_runtime::commit::load_all_indices_from_metadata;
-use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde_json::Value;
@@ -39,7 +39,10 @@ use super::field_dependencies::described_field_ids;
 use super::lifecycle::DerivedIndexListing;
 use super::loading::DatasetIndexInternalExt;
 use super::loading::recover_scalar_query_domain;
-use super::provenance::{plain_fts_coverage_requires_verification, plain_fts_rewrite_candidates};
+use super::provenance::{
+    legacy_row_id_coverage_requires_verification, legacy_row_id_has_suspect_fragments,
+    plain_fts_coverage_requires_verification, plain_fts_rewrite_candidates,
+};
 use super::scalar::{IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY};
 use super::segment::{
     index_is_usable, index_type_is_known, segment_has_vector_details, unsupported_index_version,
@@ -77,8 +80,9 @@ pub struct IndexScanStatisticsOptions {
 }
 
 impl IndexScanStatisticsOptions {
-    /// Allow fragment-reuse resolution, legacy FTS, JSON and vector coverage
-    /// verification, and IVF model inspection.
+    /// Allow fragment-reuse resolution, FTS, legacy JSON, v0 ZoneMap,
+    /// BloomFilter, and legacy vector coverage verification, and IVF model
+    /// inspection.
     ///
     /// This may read index files and open a handle per eligible segment.
     /// The layout occupies space proportional to the sum of their partition counts.
@@ -273,7 +277,8 @@ impl Dataset {
     ///
     /// By default, only the pinned manifest may be read. Missing facts remain
     /// absent. This includes current coverage on fragment-reuse snapshots,
-    /// some legacy JSON indices, and legacy vector segments with overlapping
+    /// some legacy JSON indices, v0 ZoneMap and BloomFilter indices on
+    /// stable-row-ID tables, and legacy vector segments with overlapping
     /// declared coverage. Coverage for overlapping legacy vector segments
     /// that store stable row IDs also remains unavailable in detailed mode.
     /// [IndexScanStatisticsOptions::with_segment_stats] permits additional
@@ -645,6 +650,17 @@ async fn collect_manifest_statistics(
     } else {
         None
     };
+    let legacy_row_id_staleness = if check_plain_fts
+        && (options.include_segment_stats
+            || (options.include_coverage_gaps && reuse_coverage.is_some()))
+        && segments
+            .iter()
+            .any(|segment| legacy_row_id_coverage_requires_verification(segment))
+    {
+        Some(dataset.legacy_row_id_scalar_staleness(index_name).await?)
+    } else {
+        None
+    };
     for stored in segments {
         let segment_context = format!("{context}, segment {}", stored.uuid);
         let configuration = recorded_configuration(stored)
@@ -728,8 +744,42 @@ async fn collect_manifest_statistics(
             } else {
                 None
             }
+        } else if dataset.manifest().uses_stable_row_ids()
+            && stored.zone_coverage_requires_verification()
+            && participates_in_domain_agreement
+        {
+            if reuse_coverage.is_some() {
+                registered
+            } else if options.include_segment_stats {
+                let (verified, unverifiable, _) =
+                    Box::pin(dataset.verify_zone_coverage_in_listing(
+                        Arc::new(vec![(**stored).clone()]),
+                        None,
+                        None,
+                    ))
+                    .await?;
+                unverifiable
+                    .is_empty()
+                    .then(|| verified[0].effective_fragment_bitmap(dataset.fragment_bitmap()))
+                    .flatten()
+            } else {
+                None
+            }
         } else {
             registered
+        };
+        let bitmap = if let Some(staleness) = legacy_row_id_staleness
+            .as_ref()
+            .and_then(|map| map.get(&stored.uuid))
+        {
+            bitmap.map(|coverage| coverage - &staleness.withdrawn_fragments)
+        } else if check_plain_fts
+            && legacy_row_id_staleness.is_none()
+            && legacy_row_id_has_suspect_fragments(dataset, stored)
+        {
+            None
+        } else {
+            bitmap
         };
         if participates_in_domain_agreement {
             has_json |= is_json;
@@ -737,23 +787,35 @@ async fn collect_manifest_statistics(
         }
         let counts = if let (Some(metadata), Some(bitmap)) = (coverage_metadata, &bitmap) {
             covered |= bitmap;
-            if !overlaid.is_empty() && !bitmap.is_empty() {
-                let scoped_metadata;
-                let metadata = if metadata.fragment_bitmap.as_ref() == Some(bitmap) {
-                    metadata
-                } else {
-                    scoped_metadata = IndexMetadata {
-                        fragment_bitmap: Some(bitmap.clone()),
-                        ..metadata.clone()
+            if !bitmap.is_empty() {
+                if !overlaid.is_empty() {
+                    let scoped_metadata;
+                    let metadata = if metadata.fragment_bitmap.as_ref() == Some(bitmap) {
+                        metadata
+                    } else {
+                        scoped_metadata = IndexMetadata {
+                            fragment_bitmap: Some(bitmap.clone()),
+                            ..metadata.clone()
+                        };
+                        &scoped_metadata
                     };
-                    &scoped_metadata
-                };
-                collect_overlay_stale_rows_for_segment(
-                    metadata,
-                    overlaid,
-                    &mut stale,
-                    dataset.schema(),
-                )?;
+                    collect_overlay_stale_rows_for_segment(
+                        metadata,
+                        overlaid,
+                        &mut stale,
+                        dataset.schema(),
+                    )?;
+                }
+                if let Some(seg_staleness) = legacy_row_id_staleness
+                    .as_ref()
+                    .and_then(|map| map.get(&stored.uuid))
+                {
+                    for (&frag_id, offsets) in &seg_staleness.stale_rows {
+                        if bitmap.contains(frag_id) {
+                            *stale.entry(frag_id).or_default() |= offsets;
+                        }
+                    }
+                }
             }
             Some(fragments.sum_rows(bitmap, &segment_context)?)
         } else {
@@ -1279,7 +1341,7 @@ async fn resolve_missing_sizes<'a>(
     files: &mut DataFiles<'a>,
     context: &str,
 ) -> Result<()> {
-    type Requests = HashMap<usize, (Arc<ObjectStore>, Vec<(usize, Path)>)>;
+    type Requests = HashMap<usize, (Arc<Storage>, Vec<(usize, Path)>)>;
     let mut groups = Requests::new();
     let mut keys = Vec::new();
     for (&key, (file, size)) in files.iter() {

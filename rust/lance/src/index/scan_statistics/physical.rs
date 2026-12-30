@@ -607,6 +607,124 @@ impl Dataset {
             })
             .collect())
     }
+
+    /// Return up to `limit` normalized terms ranked by stored document frequency,
+    /// breaking ties by ascending term bytes. Counts sum all physical contributors,
+    /// just as [Self::index_term_statistics] does; these are not live row counts.
+    /// Repetition within one indexed document counts once, and list-element
+    /// indices count each element as a document.
+    ///
+    /// Reads dictionaries and the posting-length column one partition at a time.
+    /// Grouping across segments can spill to local disk. Does not read source
+    /// text, document contents, positional data, or posting lists. A contributor
+    /// without stored frequencies cannot produce an exact ranking.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn inspect(dataset: &Dataset) -> Result<()> {
+    /// let common = dataset.index_top_terms("text_idx", 20).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn index_top_terms(
+        &self,
+        index_name: &str,
+        limit: usize,
+    ) -> Result<Vec<IndexTermStatistics>> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::UInt64Type;
+        use datafusion::functions_aggregate::expr_fn::sum;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::prelude::col;
+        use lance_datafusion::exec::{
+            LanceExecutionOptions, SessionContextExt, new_session_context,
+        };
+        use lance_index::scalar::inverted::{
+            inverted_term_frequency_schema, visit_inverted_term_frequencies,
+        };
+        use tokio_stream::wrappers::ReceiverStream;
+        let registered = self.table_view().to_table().load_index_metadata().await?;
+        let segments = keyed_segments(
+            &registered,
+            index_name,
+            IndexDetailsType::Inverted,
+            &format!("index '{index_name}'"),
+        )?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let context = new_session_context(&LanceExecutionOptions {
+            use_spilling: true,
+            target_partition: Some(1),
+            ..Default::default()
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let input = RecordBatchStreamAdapter::new(
+            inverted_term_frequency_schema(),
+            ReceiverStream::new(rx),
+        );
+        let groups = context
+            .read_one_shot(Box::pin(input))?
+            .aggregate(
+                vec![col("term")],
+                vec![sum(col("document_frequency")).alias("document_frequency")],
+            )?
+            .sort(vec![
+                col("document_frequency").sort(false, false),
+                col("term").sort(true, false),
+            ])?
+            .limit(0, Some(limit))?;
+        let producer = async {
+            let mut granularity = None;
+            for segment in segments {
+                if family(segment) == Some(IndexDetailsType::Inverted)
+                    && is_definition_only_segment(segment)
+                {
+                    continue;
+                }
+                if !supports_native_fts(segment) {
+                    return Err(Error::not_supported(format!(
+                        "Index '{index_name}' has a segment without readable document frequencies"
+                    )));
+                }
+                recorded_configuration(segment)?;
+                let store = LanceIndexStore::from_dataset_for_existing(self, segment).await?;
+                let unit = visit_inverted_term_frequencies(
+                    &store,
+                    &context.runtime_env().memory_pool,
+                    &tx,
+                )
+                .await?;
+                if granularity
+                    .replace(unit)
+                    .is_some_and(|previous| previous != unit)
+                {
+                    return Err(Error::not_supported(format!(
+                        "Index '{index_name}' mixes row and list-element document counts"
+                    )));
+                }
+            }
+            drop(tx);
+            Ok::<_, Error>(())
+        };
+        let result = async {
+            let mut stream = groups.execute_stream().await?;
+            let mut result = Vec::new();
+            while let Some(batch) = stream.try_next().await? {
+                let terms = batch.column(0).as_string::<i32>();
+                let counts = batch.column(1).as_primitive::<UInt64Type>();
+                for index in 0..batch.num_rows() {
+                    result.push(IndexTermStatistics {
+                        term: terms.value(index).to_owned(),
+                        document_frequency: Some(counts.value(index)),
+                        posting_bytes: None,
+                    });
+                }
+            }
+            Ok::<_, Error>(result)
+        };
+        let (_, result) = futures::try_join!(producer, result)?;
+        Ok(result)
+    }
 }
 
 fn keyed_segments<'a>(

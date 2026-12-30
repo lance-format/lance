@@ -384,6 +384,34 @@ impl CountsMatrixBuilder {
     }
 }
 
+#[inline]
+fn count_label_non_null(values: &[u16], label: u16) -> usize {
+    let mut total = 0usize;
+    // Keep the inner accumulator at u16 so comparisons and additions share
+    // the same lane width for auto-vectorization; chunks of u16::MAX cannot
+    // overflow.
+    for chunk in values.chunks(u16::MAX as usize) {
+        let mut count = 0u16;
+        for &value in chunk {
+            count += u16::from(value == label);
+        }
+        total += usize::from(count);
+    }
+    total
+}
+
+#[inline]
+fn count_label_masked(values: &[u16], mask: u64, label: u16) -> usize {
+    let mut count = 0u16;
+    for (chunk, byte) in values.chunks(8).zip(mask.to_le_bytes()) {
+        let bits = u16::from(byte);
+        for (j, &value) in chunk.iter().enumerate() {
+            count += u16::from(value == label) & ((bits >> j) & 1);
+        }
+    }
+    usize::from(count)
+}
+
 /// Rank of `label` among the first `upto` labels of a block: the number of
 /// valid entries equal to `label` in `values[..upto]`.
 pub fn rank_label_prefix(
@@ -392,19 +420,45 @@ pub fn rank_label_prefix(
     upto: usize,
     label: u16,
 ) -> u32 {
-    match validity {
+    let prefix = &values[..upto];
+    let count = match validity {
         // NULL slots hold arbitrary values after an encoding round trip, so
         // they must be masked out of the count.
-        Some(validity) if validity.null_count() > 0 => values[..upto]
-            .iter()
-            .enumerate()
-            .filter(|&(i, &value)| value == label && validity.is_valid(i))
-            .count() as u32,
-        _ => values[..upto]
-            .iter()
-            .filter(|&&value| value == label)
-            .count() as u32,
-    }
+        Some(validity) if validity.null_count() > 0 => {
+            // Preserve the existing lazy bounds behavior for undersized
+            // bitmaps when no entry past `validity.len()` matches `label`.
+            if validity.len() < upto {
+                return prefix
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &value)| value == label && validity.is_valid(i))
+                    .count() as u32;
+            }
+            let prefix_validity = validity.inner().slice(0, upto);
+            let bit_chunks = prefix_validity.bit_chunks();
+            let (chunks, rem) = prefix.as_chunks::<64>();
+            let mut total = 0usize;
+            for (chunk, mask) in chunks.iter().zip(bit_chunks.iter()) {
+                if mask == 0 {
+                    continue;
+                }
+                total += if mask == u64::MAX {
+                    count_label_non_null(chunk, label)
+                } else {
+                    count_label_masked(chunk, mask, label)
+                };
+            }
+            if !rem.is_empty() {
+                let mask = bit_chunks.remainder_bits();
+                if mask != 0 {
+                    total += count_label_masked(rem, mask, label);
+                }
+            }
+            total
+        }
+        _ => count_label_non_null(prefix, label),
+    };
+    count as u32
 }
 
 /// Translate one physical source row using its decoded label block.
@@ -693,5 +747,106 @@ mod tests {
         assert!(SweepTranslator::new(&counts, 1).is_err());
         let mut sweep = SweepTranslator::new(&counts, 0).unwrap();
         assert!(sweep.advance(Some(9)).is_err());
+    }
+
+    fn rank_label_prefix_oracle(
+        values: &[u16],
+        validity: Option<&NullBuffer>,
+        upto: usize,
+        label: u16,
+    ) -> u32 {
+        match validity {
+            Some(validity) if validity.null_count() > 0 => values[..upto]
+                .iter()
+                .enumerate()
+                .filter(|&(i, &value)| value == label && validity.is_valid(i))
+                .count() as u32,
+            _ => values[..upto]
+                .iter()
+                .filter(|&&value| value == label)
+                .count() as u32,
+        }
+    }
+
+    fn sliced_null_buffer(valid: &[bool], offset: usize) -> NullBuffer {
+        let mut padded = vec![false; offset];
+        padded.extend_from_slice(valid);
+        // Trailing garbage bits ensure slicing stops at the right length.
+        padded.extend(std::iter::repeat_n(true, 17));
+        NullBuffer::from(padded).slice(offset, valid.len())
+    }
+
+    #[test]
+    fn test_rank_label_prefix_chunk_and_overflow_boundaries() {
+        let n = 70_000usize;
+        let label = 42u16;
+        // Every element matches, so totals at 65_536 and 70_000 exceed u16::MAX.
+        let all_match = vec![label; n];
+        for upto in [0, 1, 7, 8, 63, 64, 65, 65_535, 65_536, 70_000] {
+            assert_eq!(
+                rank_label_prefix(&all_match, None, upto, label),
+                upto as u32
+            );
+        }
+
+        // Mixed values over 70_000 rows with sparse matching.
+        let mut rng = StdRng::seed_from_u64(101);
+        let values: Vec<u16> = (0..n).map(|_| rng.random_range(0..16) as u16).collect();
+        for upto in [0, 1, 7, 8, 63, 64, 65, 65_535, 65_536, 70_000] {
+            assert_eq!(
+                rank_label_prefix(&values, None, upto, label % 16),
+                rank_label_prefix_oracle(&values, None, upto, label % 16)
+            );
+        }
+    }
+
+    #[test]
+    fn test_rank_label_prefix_null_offsets_and_patterns() {
+        let n = 259usize; // intentionally not a multiple of 64 or 8
+        let target = 7u16;
+        let mut rng = StdRng::seed_from_u64(202);
+        // Set many slots (including future NULL slots) to `target` so masking
+        // bugs immediately change the count.
+        let values: Vec<u16> = (0..n)
+            .map(|_| {
+                if rng.random_ratio(1, 2) {
+                    target
+                } else {
+                    rng.random_range(0..10) as u16
+                }
+            })
+            .collect();
+
+        let patterns: Vec<Vec<bool>> = vec![
+            vec![true; n],
+            vec![false; n],
+            (0..n).map(|i| i % 2 == 0).collect(),
+            (0..n).map(|i| (i / 19) % 2 == 0).collect(), // clustered
+            (0..n).map(|_| rng.random_ratio(7, 8)).collect(), // ~12.5% null
+            (0..n).map(|_| rng.random_ratio(1, 2)).collect(), // ~50% null
+            (0..n).map(|i| i < 200).collect(),           // nulls only in tail
+            (0..n).map(|i| i >= 65).collect(),           // nulls only in head
+        ];
+
+        for pattern in &patterns {
+            for offset in [0, 1, 7, 13, 63, 65] {
+                let validity = sliced_null_buffer(pattern, offset);
+                assert_eq!(validity.offset(), offset);
+                for upto in [0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 200, n] {
+                    assert_eq!(
+                        rank_label_prefix(&values, Some(&validity), upto, target),
+                        rank_label_prefix_oracle(&values, Some(&validity), upto, target),
+                        "offset={offset}, upto={upto}"
+                    );
+                }
+            }
+        }
+
+        // Undersized null-bearing bitmap with no matching labels past its end.
+        let short_validity = NullBuffer::from(vec![true, false]);
+        assert_eq!(
+            rank_label_prefix(&[7, 0, 9], Some(&short_validity), 3, 7),
+            1
+        );
     }
 }

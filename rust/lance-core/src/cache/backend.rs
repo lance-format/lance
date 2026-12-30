@@ -20,13 +20,18 @@
 //! Prefix invalidation and key inventory are intentionally not part of this
 //! interface: one-way digests cannot support either operation without
 //! retaining the logical strings that fixed-size keys are designed to remove.
-//! Existing callers should migrate removed symbols as follows:
+//! Callers that know which logical entries have become stale rebuild the exact
+//! [`CacheKey`](crate::cache::CacheKey)s and remove them one by one through
+//! [`invalidate`](CacheBackend::invalidate). Existing callers should migrate
+//! removed symbols as follows:
 //! - replace `with_backend_and_prefix(backend, prefix)` with
 //!   [`LanceCache::with_backend`](super::LanceCache::with_backend) followed by
 //!   [`LanceCache::with_key_prefix`](super::LanceCache::with_key_prefix);
-//! - replace `invalidate_prefix` with [`LanceCache::clear`](super::LanceCache::clear)
-//!   when clearing the shared backend is acceptable, or rotate a versioned
-//!   namespace to leave older entries to age out;
+//! - replace `invalidate_prefix` with per-key
+//!   [`LanceCache::invalidate_with_key`](super::LanceCache::invalidate_with_key)
+//!   calls
+//!   for known keys, or with [`LanceCache::clear`](super::LanceCache::clear)
+//!   when clearing the shared backend is acceptable;
 //! - remove uses of `prefix`, `keys`, and session key-inventory methods; opaque
 //!   keys have no readable or enumerable equivalent.
 
@@ -67,12 +72,75 @@ pub enum CacheTier {
 pub enum ImmediateCacheRead {
     /// The complete result of a read, including a definitive cache miss.
     Ready(Option<CacheEntry>),
-    /// The caller must use [`CacheBackend::get`] to finish the read.
+    /// The caller must use the corresponding asynchronous read method (such as
+    /// [`CacheBackend::get`] or [`CacheBackend::get_resident`]) to finish the read.
     Deferred,
 }
 
 /// Boxed loader accepted by cache backends.
 pub type CacheLoader<'a> = Pin<Box<dyn Future<Output = Result<(CacheEntry, usize)>> + Send + 'a>>;
+
+/// Lets a backend check whether any strong references to a cached value remain after eviction.
+///
+/// Use [`CacheOperationContext::holder_probe`] for a type-erased entry and
+/// [`HolderProbe::of`] when you already have the `Arc` readers receive.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use lance_core::cache::HolderProbe;
+/// let value: Arc<str> = Arc::from("cached");
+/// let probe = HolderProbe::of(&value);
+/// let reader = value.clone();
+/// drop(value);
+/// assert!(probe.is_held());
+/// assert_eq!(probe.id(), HolderProbe::of(&reader).id());
+/// drop(reader);
+/// assert!(!probe.is_held());
+/// ```
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct HolderProbe {
+    id: usize,
+    held: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl HolderProbe {
+    /// Tracks strong references to `value` using a weak reference.
+    ///
+    /// While the probe exists, [`Arc::get_mut`] returns `None` for this allocation.
+    /// Drop the probe once [`Self::is_held`] returns `false` so the allocation,
+    /// including any inline storage such as the elements of an `Arc<[T]>`, can be freed.
+    pub fn of<T: ?Sized + Send + Sync + 'static>(value: &Arc<T>) -> Self {
+        let id = Arc::as_ptr(value) as *const () as usize;
+        let value = Arc::downgrade(value);
+        Self {
+            id,
+            held: Arc::new(move || value.strong_count() > 0),
+        }
+    }
+
+    /// Process-local data address of the tracked `Arc`. The address can be
+    /// reused after deallocation.
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Whether any strong references remain, including the cache's own reference.
+    /// The value can outlive the last reference if a reader moves it out with
+    /// [`Arc::try_unwrap`].
+    pub fn is_held(&self) -> bool {
+        (self.held)()
+    }
+}
+
+impl std::fmt::Debug for HolderProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HolderProbe")
+            .field("id", &self.id)
+            .field("held", &self.is_held())
+            .finish()
+    }
+}
 
 /// Low-level pluggable cache backend.
 ///
@@ -85,8 +153,15 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
     /// Complete a read synchronously when the backend supports it.
     ///
     /// A ready result must have the same access/priority accounting as
-    /// [`get`](Self::get). Return `Deferred` if reading a lower tier or any
-    /// asynchronous work may be necessary; `Ready(None)` is a final miss.
+    /// [`get`](Self::get) and bypasses [`get_with_context`](Self::get_with_context)
+    /// on read-only lookups. [`LanceCache`](super::LanceCache) also uses this as
+    /// a resident-hit fast path for `get_or_insert*` lookups: `Ready(Some(_))`
+    /// bypasses [`get_or_insert_with_context_outcome`](Self::get_or_insert_with_context_outcome)
+    /// and reports [`CacheLoadOutcome::ResidentHit`], while `Ready(None)` and
+    /// `Deferred` fall through to the asynchronous load path. Return `Deferred`
+    /// if reading a lower tier, recording a [`CacheOperationContext`] /
+    /// [`HolderProbe`], or any asynchronous work may be necessary;
+    /// `Ready(None)` is a final miss for read-only lookups.
     /// The default preserves the asynchronous path for existing backends.
     ///
     /// ```
@@ -103,6 +178,16 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
         _key: &InternalCacheKey,
         _codec: Option<CacheCodec>,
     ) -> ImmediateCacheRead {
+        ImmediateCacheRead::Deferred
+    }
+
+    /// Complete a RAM-resident read synchronously when the backend supports it.
+    ///
+    /// A ready result must have the same access/priority accounting as
+    /// [`get_resident`](Self::get_resident) and must not read or promote from
+    /// persistent tiers. Return `Deferred` when asynchronous work is required;
+    /// `Ready(None)` is a final resident miss.
+    fn get_resident_immediate(&self, _key: &InternalCacheKey) -> ImmediateCacheRead {
         ImmediateCacheRead::Deferred
     }
 
@@ -198,8 +283,9 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
 
     /// Context-aware lookup used by typed cache wrappers.
     ///
-    /// The compatibility default delegates to [`get`](Self::get). Override it
-    /// only when the backend needs the stable type identity during lookup.
+    /// The default delegates to [`get`](Self::get). Before publishing a decoded
+    /// entry, a backend can call `context.holder_probe(&entry)` to track strong
+    /// references that survive eviction.
     async fn get_with_context(
         &self,
         key: &InternalCacheKey,
@@ -282,6 +368,35 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
     fn max_entry_bytes(&self) -> Option<u64> {
         self.capacity_bytes().map(|bytes| bytes as u64)
     }
+
+    /// Remove a single entry by its exact physical key.
+    ///
+    /// This is the only per-entry invalidation operation on this trait. Cache keys are
+    /// one-way digests, so backends cannot match by logical prefix; callers
+    /// that know which logical entries have become stale (for example, cleanup
+    /// after it deletes a version's files) rebuild the exact
+    /// [`CacheKey`](crate::cache::CacheKey)s and invalidate them one by one.
+    ///
+    /// The default is a best-effort no-op so external implementations keep
+    /// compiling without it: stale entries in such a backend age out through
+    /// its capacity-based eviction instead of being removed eagerly. Backends
+    /// that can remove a single entry should override it; the built-in moka
+    /// and quick backends do.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::cache::{InternalCacheKey, MokaCacheBackend, CacheBackend};
+    /// # async fn example() {
+    /// let backend = MokaCacheBackend::with_capacity(1024);
+    /// let key = InternalCacheKey::from_bytes([7; 16]);
+    /// backend.insert(&key, Arc::new(42_i32), 4, None).await;
+    /// backend.invalidate(&key).await;
+    /// assert!(backend.get(&key, None).await.is_none());
+    /// # }
+    /// ```
+    async fn invalidate(&self, _key: &InternalCacheKey) {}
 
     /// Context-aware get-or-load used by typed cache wrappers.
     ///

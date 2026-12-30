@@ -9,13 +9,13 @@ async fn write_dummy_index_artifact(dataset: &Dataset, uuid: Uuid) -> Result<()>
     let index_dir = dataset.indices_dir().join(uuid.to_string());
     dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .put(&index_dir.clone().join("index.idx"), b"idx")
         .await?;
     dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .put(&index_dir.clone().join("auxiliary.idx"), b"aux")
         .await?;
@@ -33,13 +33,13 @@ async fn write_dummy_staging_partial(
         .join(format!("partial_{}", shard_uuid));
     dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .put(&shard_dir.clone().join("index.idx"), b"idx")
         .await?;
     dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .put(&shard_dir.clone().join("auxiliary.idx"), b"aux")
         .await?;
@@ -260,8 +260,8 @@ async fn cleanup_old_replaced_segment_keeps_still_referenced_segments() {
     // staged coverage receipt, which is outside the manifest's file list.
     let retired_files = dataset
         .table_state
-        .object_store
-        .list(Some(dataset.indices_dir().join(seg_a.to_string())))
+        .storage
+        .list(Some(&dataset.indices_dir().join(seg_a.to_string())))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -275,7 +275,7 @@ async fn cleanup_old_replaced_segment_keeps_still_referenced_segments() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .exists(
                 &dataset
@@ -290,7 +290,7 @@ async fn cleanup_old_replaced_segment_keeps_still_referenced_segments() {
     assert!(
         dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .exists(
                 &dataset
@@ -305,7 +305,7 @@ async fn cleanup_old_replaced_segment_keeps_still_referenced_segments() {
     assert!(
         dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .exists(
                 &dataset
@@ -394,7 +394,7 @@ async fn cleanup_recent_replaced_index_with_short_retention() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .exists(&old_index_file)
             .await
@@ -403,7 +403,7 @@ async fn cleanup_recent_replaced_index_with_short_retention() {
     assert!(
         dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .exists(&current_index_file)
             .await
@@ -442,7 +442,7 @@ async fn cleanup_old_uncommitted_index_artifacts() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .exists(
                 &dataset
@@ -458,7 +458,7 @@ async fn cleanup_old_uncommitted_index_artifacts() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .exists(
                 &dataset

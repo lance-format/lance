@@ -13,13 +13,13 @@ use arrow_array::types::Int32Type;
 use arrow_array::{RecordBatchIterator, record_batch};
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
-use lance_table::io::deletion::{DELETIONS_DIR, relative_deletion_file_path};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+use lance_io::storage::StorageParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as OSResult, StorageBackend,
 };
+use lance_table::io::deletion::{DELETIONS_DIR, relative_deletion_file_path};
 use rstest::rstest;
 
 use super::dataset_io::file_object_store_uri;
@@ -35,6 +35,9 @@ use crate::{Dataset, Error};
 #[derive(Clone, Debug)]
 pub(super) struct DelayedDeletionReads {
     delay: Duration,
+    dir: &'static str,
+    only_path: Option<String>,
+    gate: Option<tokio::sync::watch::Receiver<bool>>,
     stats: Arc<DeletionReadStats>,
 }
 
@@ -49,6 +52,32 @@ impl DelayedDeletionReads {
     pub(super) fn new(delay: Duration) -> Self {
         Self {
             delay,
+            dir: DELETIONS_DIR,
+            only_path: None,
+            gate: None,
+            stats: Arc::new(DeletionReadStats::default()),
+        }
+    }
+
+    pub(super) fn new_for_data(delay: Duration) -> Self {
+        Self {
+            delay,
+            dir: "data",
+            only_path: None,
+            gate: None,
+            stats: Arc::new(DeletionReadStats::default()),
+        }
+    }
+
+    pub(super) fn new_for_file_gated(
+        path: String,
+        gate: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            delay: Duration::ZERO,
+            dir: "data",
+            only_path: Some(path),
+            gate: Some(gate),
             stats: Arc::new(DeletionReadStats::default()),
         }
     }
@@ -57,47 +86,49 @@ impl DelayedDeletionReads {
         self.stats.paths.lock().unwrap().len()
     }
 
-    fn peak(&self) -> usize {
+    pub(super) fn peak(&self) -> usize {
         self.stats.peak.load(Ordering::SeqCst)
     }
 }
 
-impl WrappingObjectStore for DelayedDeletionReads {
+impl BackendWrapper for DelayedDeletionReads {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(DelayedDeletionReadStore {
             target: original,
             probe: self.clone(),
         })
     }
-
-    // Deletion-file loads never list, so the pushed-down listing path can stay.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct DelayedDeletionReadStore {
-    target: Arc<dyn object_store::ObjectStore>,
+    target: Arc<dyn StorageBackend>,
     probe: DelayedDeletionReads,
 }
 
 impl DelayedDeletionReadStore {
     async fn count_and_delay(&self, location: &Path) {
-        if location.parts().any(|part| part.as_ref() == DELETIONS_DIR) {
+        let matches_dir = location.parts().any(|part| part.as_ref() == self.probe.dir);
+        let matches_file = self
+            .probe
+            .only_path
+            .as_deref()
+            .is_none_or(|path| location.filename() == Some(path));
+        if matches_dir && matches_file {
             let stats = &self.probe.stats;
             stats.paths.lock().unwrap().push(location.clone());
             let in_flight = stats.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             stats.peak.fetch_max(in_flight, Ordering::SeqCst);
-            tokio::time::sleep(self.probe.delay).await;
+            if let Some(gate) = &self.probe.gate {
+                let mut rx = gate.clone();
+                let _ = rx.wait_for(|&open| open).await;
+            } else {
+                tokio::time::sleep(self.probe.delay).await;
+            }
             stats.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -110,7 +141,7 @@ impl std::fmt::Display for DelayedDeletionReadStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for DelayedDeletionReadStore {
+impl StorageBackend for DelayedDeletionReadStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -161,6 +192,14 @@ impl object_store::ObjectStore for DelayedDeletionReadStore {
         self.target.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.target.copy_opts(from, to, opts).await
     }
@@ -170,7 +209,7 @@ impl object_store::ObjectStore for DelayedDeletionReadStore {
     }
 }
 
-async fn write_dataset(uri: &str, num_fragments: i32) {
+pub(super) async fn write_dataset(uri: &str, num_fragments: i32) {
     let batch = record_batch!(("id", Int32, (0..num_fragments * 4).collect::<Vec<_>>())).unwrap();
     let schema = batch.schema();
     let mut dataset = Dataset::write(
@@ -187,11 +226,15 @@ async fn write_dataset(uri: &str, num_fragments: i32) {
     dataset.delete("id % 4 = 0").await.unwrap();
 }
 
-async fn open_dataset(uri: &str, parallelism: usize, reads: Arc<DelayedDeletionReads>) -> Dataset {
+pub(super) async fn open_dataset(
+    uri: &str,
+    parallelism: usize,
+    reads: Arc<DelayedDeletionReads>,
+) -> Dataset {
     DatasetBuilder::from_uri(uri)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(parallelism),
-            object_store_wrapper: Some(reads),
+            backend_wrappers: vec![reads],
             ..Default::default()
         })
         .with_session(Arc::new(Session::default()))

@@ -10,8 +10,8 @@ use lance_encoding::{
     decoder::{DecodeColumnError, DecoderPlugins, FilterExpression, PageEncoding},
     format::pb23::value_plane::Codec,
 };
+use lance_io::storage::Path;
 use lance_io::{ReadBatchParams::RangeFull, utils::CachedFileSize};
-use object_store::path::Path;
 use prost::Message;
 use rstest::rstest;
 
@@ -128,7 +128,7 @@ async fn indexed_metadata_corruption_names_file_during_projection_preparation() 
     assert!(levels.repetition_index.is_some());
     levels.repetition_index_depth = 3;
     let mut bytes = fs
-        .object_store
+        .storage
         .read_one_all(&fs.tmp_path)
         .await
         .unwrap()
@@ -140,7 +140,7 @@ async fn indexed_metadata_corruption_names_file_during_projection_preparation() 
     let start = positions.next().unwrap();
     assert!(positions.next().is_none());
     bytes[start..start + original.len()].copy_from_slice(&layout.encode_to_vec());
-    fs.object_store.put(&fs.tmp_path, &bytes).await.unwrap();
+    fs.storage.put(&fs.tmp_path, &bytes).await.unwrap();
 
     let section = "miniblock repetition index";
     let all_metadata = FileReader::read_all_metadata(&open().await)

@@ -14,6 +14,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::PartitionStream;
 use futures::{TryStreamExt, stream};
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_datafusion::utils::reader_to_stream;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -92,10 +93,12 @@ impl PartitionStream for ReplayablePartition {
             })??;
             Ok::<_, DataFusionError>(reader_to_stream(Box::new(reader)))
         };
-        Box::pin(RecordBatchStreamAdapter::new(
-            self.schema.clone(),
-            stream::once(open_reader).try_flatten(),
-        ))
+        // Arrow panics on a dictionary with more entries than its keys address when the
+        // join rebuilds the rows. A merge trims its other sources, but not a provider.
+        let batches = stream::once(open_reader)
+            .try_flatten()
+            .map_ok(trim_batch_dictionaries);
+        Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), batches))
     }
 }
 

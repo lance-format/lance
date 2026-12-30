@@ -177,7 +177,7 @@ pub(super) async fn init_writer_if_necessary(
     if current_writer.is_none() {
         let filename = format!("{}.lance", generate_random_filename());
         let path = dataset.data_dir().join(filename.as_str());
-        let object_writer = dataset.state.object_store.create(&path).await?;
+        let object_writer = dataset.state.storage.create(&path).await?;
         *current_writer = Some(file_versions::create_lazy_writer(
             version,
             object_writer,

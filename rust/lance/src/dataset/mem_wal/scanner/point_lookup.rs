@@ -35,6 +35,7 @@ use crate::dataset::mem_wal::index::{IndexStore, MemTableVisibility};
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::{TOMBSTONE, relax_non_pk_nullability};
 
+use super::block_list::sstable_io_parallelism_cap;
 use super::collector::{InMemoryMemTableRef, LsmDataSourceCollector};
 use super::data_source::LsmDataSource;
 use super::exec::{
@@ -46,9 +47,10 @@ use super::projection::{
     project_to_canonical, validate_projection_names, wants_row_address, wants_row_id,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
+use super::unload_blob_v2_schema;
 use crate::dataset::mem_wal::reconcile::relabel_to;
 use crate::session::Session;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 
 /// Keys resolved per on-disk pass. Each unresolved key becomes a literal in
 /// every source's `IN` filter, so planning memory grows with the key count;
@@ -102,7 +104,7 @@ pub struct LsmPointLookupPlanner {
     /// Session threaded into SSTable opens (shared caches).
     session: Option<Arc<Session>>,
     /// Store params for opening SSTables, reusing the base dataset's store.
-    store_params: Option<ObjectStoreParams>,
+    store_params: Option<StorageParams>,
     /// Cache of opened SSTable datasets.
     sstable_cache: Option<Arc<dyn DatasetCache>>,
     /// Optional warmer fired on first open of an SSTable.
@@ -162,6 +164,7 @@ impl LsmPointLookupPlanner {
         pk_columns: Vec<String>,
         base_schema: SchemaRef,
     ) -> Result<Self> {
+        let base_schema = Arc::new(unload_blob_v2_schema(&base_schema));
         let none_target = canonical_output_schema(None, &base_schema, &pk_columns, false)?;
         let in_memory_matches_table = in_memory_matches_table(&collector, &base_schema);
         Ok(Self {
@@ -185,6 +188,7 @@ impl LsmPointLookupPlanner {
 
     /// Supply the table's field ids, when `base_schema` was built without them.
     pub fn with_identity_schema(mut self, identity_schema: SchemaRef) -> Self {
+        let identity_schema = Arc::new(unload_blob_v2_schema(&identity_schema));
         self.in_memory_matches_table = in_memory_matches_table(&self.collector, &identity_schema);
         self.identity_schema = identity_schema;
         self
@@ -204,7 +208,7 @@ impl LsmPointLookupPlanner {
     }
 
     /// Set the store params used to open SSTables.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.store_params = Some(store_params);
         self
     }
@@ -312,28 +316,55 @@ impl LsmPointLookupPlanner {
         let mut sources: Vec<_> = sources.into_iter().collect();
         sources.sort_by_key(|b| std::cmp::Reverse(b.generation()));
 
-        let mut source_plans = Vec::new();
+        let source_refs: Vec<&LsmDataSource> = sources.iter().collect();
+        let open_cap = if sources.len() <= 1 {
+            1
+        } else {
+            self.source_io_cap(&source_refs)
+                .await
+                .min(sources.len())
+                .max(1)
+        };
 
-        for source in sources {
-            let generation = source.generation().as_u64();
-
-            // Type-erased, not merely boxed: the `Send` proof recurses
-            // through a boxed future's concrete type but stops at a trait
-            // object. An arm resolves a generation's schema before it
-            // scans, which nests deeply enough to need that.
-            let arm: futures::future::BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> =
-                Box::pin(self.build_source_scan(
-                    &source,
+        type SourceScanFut<'a> =
+            futures::future::BoxFuture<'a, Result<(Arc<dyn ExecutionPlan>, bool)>>;
+        let filter_expr_ref = &filter_expr;
+        // Collect to erase the iterator closure lifetime for higher-ranked `Send` checks.
+        let scan_futs: Vec<SourceScanFut<'_>> = sources
+            .iter()
+            .map(|source| {
+                // Type-erased, not merely boxed: the `Send` proof recurses
+                // through a boxed future's concrete type but stops at a trait
+                // object. An arm resolves a generation's schema before it
+                // scans, which nests deeply enough to need that.
+                let fut: SourceScanFut<'_> = Box::pin(self.build_source_scan(
+                    source,
                     projection,
-                    &filter_expr,
+                    filter_expr_ref,
                     Some(IndexedPkKeys::Single(pk_values)),
+                    None,
+                    None,
                 ));
-            let scan = arm.await?;
+                fut
+            })
+            .collect();
+        let scans: Vec<Arc<dyn ExecutionPlan>> =
+            futures::StreamExt::buffered(futures::stream::iter(scan_futs), open_cap)
+                .try_collect::<Vec<_>>()
+                .await?
+                .into_iter()
+                .map(|(scan, _)| scan)
+                .collect();
 
-            // Each source emits its newest visible match first.
-            let limited: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 0, Some(1)));
+        let source_plans: Vec<Arc<dyn ExecutionPlan>> = sources
+            .iter()
+            .zip(scans)
+            .map(|(source, scan)| {
+                let generation = source.generation().as_u64();
+                // Each source emits its newest visible match first.
+                let limited: Arc<dyn ExecutionPlan> =
+                    Arc::new(GlobalLimitExec::new(scan, 0, Some(1)));
 
-            let guarded_plan: Arc<dyn ExecutionPlan> =
                 if let Some(bf) = self.bloom_filters.get(&generation) {
                     Arc::new(BloomFilterGuardExec::new(
                         limited,
@@ -343,10 +374,9 @@ impl LsmPointLookupPlanner {
                     ))
                 } else {
                     limited
-                };
-
-            source_plans.push(guarded_plan);
-        }
+                }
+            })
+            .collect();
 
         // Always coalesce, even for a single source: besides picking the newest
         // non-empty arm, `CoalesceFirstExec` normalizes child statistics to a
@@ -362,6 +392,7 @@ impl LsmPointLookupPlanner {
     /// version is a delete); `None` still means the key is absent from every
     /// source. Partial-update merge uses this to treat a fresh-deleted PK as
     /// absent, so it never resurrects stale, not-yet-compacted base columns.
+    /// The other columns of a tombstone carry no meaning and need not be null.
     /// Always plans (no in-memory fast path) — used off the hot read path, on
     /// small partial-update batches.
     pub async fn lookup_keep_tombstone(
@@ -395,6 +426,7 @@ impl LsmPointLookupPlanner {
         keys: &[Vec<ScalarValue>],
         projection: Option<&[String]>,
     ) -> Result<RecordBatch> {
+        validate_projection_names(projection, &self.base_schema, &[])?;
         let canonical =
             canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?;
         let target = carry_schema(&canonical, &self.pk_columns);
@@ -489,6 +521,7 @@ impl LsmPointLookupPlanner {
             let target: &SchemaRef = match projection {
                 None => &self.none_target,
                 Some(_) => {
+                    validate_projection_names(projection, &self.base_schema, &[])?;
                     projected = canonical_output_schema(
                         projection,
                         &self.base_schema,
@@ -572,6 +605,7 @@ impl LsmPointLookupPlanner {
         let target = match projection {
             None => self.none_target.clone(),
             Some(_) => {
+                validate_projection_names(projection, &self.base_schema, &[])?;
                 canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?
             }
         };
@@ -682,18 +716,60 @@ impl LsmPointLookupPlanner {
         Ok(Some((hits, pending)))
     }
 
+    /// Strictest `io_parallelism` across all backing stores referenced by
+    /// `sources`, failing closed to `1` on any URI or store-resolution error.
+    async fn source_io_cap(&self, sources: &[&LsmDataSource]) -> usize {
+        let mut cap: Option<usize> = None;
+        let mut sstable_paths = Vec::new();
+        for source in sources {
+            match source {
+                LsmDataSource::BaseTable { dataset } => {
+                    let base_cap = dataset.table_state.storage.io_parallelism().max(1);
+                    cap = Some(cap.map_or(base_cap, |cur| cur.min(base_cap)));
+                }
+                LsmDataSource::SsTable { path, .. } => {
+                    sstable_paths.push(path.as_str());
+                }
+                LsmDataSource::ActiveMemTable { .. } => {}
+            }
+        }
+        if !sstable_paths.is_empty() {
+            match sstable_io_parallelism_cap(
+                &sstable_paths,
+                self.session.as_ref(),
+                self.store_params.as_ref(),
+            )
+            .await
+            {
+                Ok(sstable_cap) => {
+                    let sstable_cap = sstable_cap.max(1);
+                    cap = Some(cap.map_or(sstable_cap, |cur| cur.min(sstable_cap)));
+                }
+                Err(_) => return 1,
+            }
+        }
+        cap.unwrap_or(1)
+    }
+
     /// Resolve single-column `keys` from the on-disk sources, newest generation
-    /// first, in the carry schema. Each source is scanned once, for the keys no
-    /// newer source held (and its bloom filter admits), and reading stops once
-    /// every key is resolved. A source lists its rows newest first, so a key's
-    /// first row is its newest version there. Keys are resolved
-    /// [`ON_DISK_LOOKUP_CHUNK_KEYS`] at a time.
+    /// first, in the carry schema.
+    ///
+    /// Within each [`ON_DISK_LOOKUP_CHUNK_KEYS`] chunk, un-scanned sources are
+    /// partitioned into pairwise-disjoint causal wavefronts via
+    /// [`select_disjoint_wave`], stopping each wave at the first overlapping
+    /// source, at an un-bloomed source (after any non-empty wave), or once
+    /// every pending key is covered. Consequently each source is scanned at
+    /// most once, overlapping older sources never read a key a newer source may
+    /// resolve (preserving serial error semantics and avoiding superseded value
+    /// retention), and each arm buffers its own matched batches until it
+    /// finishes, after which wave results are yielded in wave order via
+    /// `.buffered(wave_concurrency)`.
     async fn lookup_many_on_disk(
         &self,
         keys: Vec<ScalarValue>,
         projection: Option<&[String]>,
     ) -> Result<Vec<RecordBatch>> {
-        use datafusion::prelude::{col, lit};
+        use datafusion::prelude::{ident, lit};
 
         let pk = &self.pk_columns[0];
         let mut sources: Vec<LsmDataSource> = self
@@ -710,49 +786,138 @@ impl LsmPointLookupPlanner {
             .collect();
         sources.sort_by_key(|s| std::cmp::Reverse(s.generation()));
 
+        let blooms: Vec<Option<&Arc<Sbbf>>> = sources
+            .iter()
+            .map(|s| self.bloom_filters.get(&s.generation().as_u64()))
+            .collect();
+
         let mut out = Vec::new();
         for chunk in keys.chunks(ON_DISK_LOOKUP_CHUNK_KEYS) {
-            let mut pending: HashSet<ScalarValue> = chunk.iter().cloned().collect();
-            for source in &sources {
-                let bloom = self.bloom_filters.get(&source.generation().as_u64());
-                let candidate_keys: Vec<ScalarValue> = pending
-                    .iter()
-                    .filter(|k| {
-                        bloom.is_none_or(|bf| {
-                            bf.check_hash(compute_pk_hash_from_scalars(std::slice::from_ref(*k)))
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                if candidate_keys.is_empty() {
-                    continue;
+            let mut pending: HashMap<ScalarValue, u64> = chunk
+                .iter()
+                .map(|k| {
+                    let hash = compute_pk_hash_from_scalars(std::slice::from_ref(k));
+                    (k.clone(), hash)
+                })
+                .collect();
+            let mut cursor = 0usize;
+
+            while !pending.is_empty() && cursor < sources.len() {
+                let (wave, next_cursor) = select_disjoint_wave(&pending, cursor, &blooms);
+                cursor = next_cursor;
+                if wave.is_empty() {
+                    break;
                 }
-                let candidates: Vec<Expr> = candidate_keys.iter().cloned().map(lit).collect();
-                let filter = col(pk.as_str()).in_list(candidates, false);
-                // Type-erased for the same `Send`-proof depth as `plan_lookup_coalesced`.
-                let arm: futures::future::BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> =
-                    Box::pin(self.build_source_scan(
-                        source,
-                        projection,
-                        &filter,
-                        Some(IndexedPkKeys::ManySingleColumn(&candidate_keys)),
-                    ));
-                let mut stream = arm.await?.execute(0, self.task_ctx.clone())?;
-                while let Some(batch) = stream.try_next().await? {
-                    let pk_values = batch.column_by_name(pk).ok_or_else(|| {
-                        lance_core::Error::internal(
-                            "point-lookup: scan output lacks the primary key",
+
+                // Skip extra store-registry lookups for singleton waves; the
+                // SSTable executor already clamps to its opened store limit.
+                let (wave_concurrency, per_source_frag_concurrency, per_source_io_buffer_size) =
+                    if wave.len() == 1 {
+                        (1, None, None)
+                    } else {
+                        let wave_sources: Vec<&LsmDataSource> =
+                            wave.iter().map(|(idx, _)| &sources[*idx]).collect();
+                        let io_cap = self.source_io_cap(&wave_sources).await;
+                        let wave_concurrency = io_cap.min(wave.len()).max(1);
+                        let per_source_frag = (io_cap / wave_concurrency).max(1);
+                        let per_source_io_buffer =
+                            (lance_io::scheduler::SchedulerConfig::default_io_buffer_bytes()
+                                / wave_concurrency as u64)
+                                .max(1);
+                        (
+                            wave_concurrency,
+                            Some(per_source_frag),
+                            Some(per_source_io_buffer),
                         )
-                    })?;
-                    let first = (0..batch.num_rows())
-                        .map(|i| Ok(pending.remove(&ScalarValue::try_from_array(pk_values, i)?)))
-                        .collect::<Result<Vec<_>>>()?;
-                    let first = filter_record_batch(&batch, &BooleanArray::from(first))?;
-                    if first.num_rows() > 0 {
-                        out.push(first);
-                    }
-                    if pending.is_empty() {
-                        break;
+                    };
+
+                // Build and execute arms in a single `.buffered(wave_concurrency)`
+                // stream so an earlier arm's manifest or payload error is returned
+                // immediately without waiting for older arms' manifest reads.
+                // Budgeted arms execute concurrently up to `wave_concurrency`;
+                // any unbudgeted `dataset.scan()` fallback in a multi-arm wave
+                // returns `DeferredFallback` so the consumer drops all later
+                // speculative arms before running it exclusively.
+                enum WaveArmOutcome {
+                    Executed(WaveArmOutput),
+                    DeferredFallback {
+                        src_idx: usize,
+                        scan: Arc<dyn ExecutionPlan>,
+                        candidate_keys: Vec<ScalarValue>,
+                    },
+                }
+
+                let last_arm_pos = wave.len().saturating_sub(1);
+                let wave_futs =
+                    wave.into_iter()
+                        .enumerate()
+                        .map(|(arm_pos, (src_idx, candidate_keys))| {
+                            let source = &sources[src_idx];
+                            let defer_tail = arm_pos == last_arm_pos;
+                            async move {
+                                let candidates: Vec<Expr> =
+                                    candidate_keys.iter().cloned().map(lit).collect();
+                                let filter = ident(pk.as_str()).in_list(candidates, false);
+                                let (scan, budgeted) = self
+                                    .build_source_scan(
+                                        source,
+                                        projection,
+                                        &filter,
+                                        Some(IndexedPkKeys::ManySingleColumn(&candidate_keys)),
+                                        per_source_frag_concurrency,
+                                        per_source_io_buffer_size,
+                                    )
+                                    .await?;
+                                if !budgeted && wave_concurrency > 1 {
+                                    return Ok::<_, lance_core::Error>(
+                                        WaveArmOutcome::DeferredFallback {
+                                            src_idx,
+                                            scan,
+                                            candidate_keys,
+                                        },
+                                    );
+                                }
+                                let output = execute_wave_arm(
+                                    scan,
+                                    candidate_keys,
+                                    pk,
+                                    defer_tail,
+                                    &self.task_ctx,
+                                )
+                                .await?;
+                                Ok::<_, lance_core::Error>(WaveArmOutcome::Executed(output))
+                            }
+                        });
+
+                // Candidate sets in a wave are pairwise disjoint, so every kept
+                // row is definitive; deliver completed arms in source order via
+                // `buffered(wave_concurrency)`. Any un-drained stream tail is
+                // polled only if global `pending` keys remain after this arm.
+                let mut wave_stream = futures::StreamExt::buffered(
+                    futures::stream::iter(wave_futs),
+                    wave_concurrency,
+                );
+                while let Some(outcome) = wave_stream.try_next().await? {
+                    match outcome {
+                        WaveArmOutcome::Executed(output) => {
+                            reconcile_wave_arm(output, pk, &mut pending, &mut out).await?;
+                        }
+                        WaveArmOutcome::DeferredFallback {
+                            src_idx,
+                            scan,
+                            candidate_keys,
+                        } => {
+                            // Cancel any speculative later arms before running the
+                            // unbudgeted scan exclusively, then re-enter the outer
+                            // loop at `src_idx + 1` so cancelled arms are retried.
+                            drop(wave_stream);
+                            let output =
+                                execute_wave_arm(scan, candidate_keys, pk, true, &self.task_ctx)
+                                    .await?;
+                            reconcile_wave_arm(output, pk, &mut pending, &mut out).await?;
+                            cursor = src_idx + 1;
+                            break;
+                        }
                     }
                 }
             }
@@ -811,12 +976,13 @@ impl LsmPointLookupPlanner {
 
     /// Build the filter expression for primary key equality.
     fn build_pk_filter_expr(&self, pk_values: &[ScalarValue]) -> Result<Expr> {
-        use datafusion::prelude::{col, lit};
+        use datafusion::prelude::{ident, lit};
 
         let mut expr: Option<Expr> = None;
 
         for (col_name, value) in self.pk_columns.iter().zip(pk_values.iter()) {
-            let eq_expr = col(col_name.as_str()).eq(lit(value.clone()));
+            // `ident` keeps the name as it is: `col` would lowercase it.
+            let eq_expr = ident(col_name.as_str()).eq(lit(value.clone()));
 
             expr = Some(match expr {
                 Some(e) => e.and(eq_expr),
@@ -832,13 +998,18 @@ impl LsmPointLookupPlanner {
     /// Output is projected to the canonical schema so user-requested system
     /// columns appear at the requested position — NULL where the source
     /// doesn't produce them or where per-source values aren't meaningful.
+    /// Returns `(plan, budgeted)` where `budgeted` is `true` when the scan
+    /// enforces `sstable_frag_concurrency` / `sstable_io_buffer_size` via
+    /// [`SsTablePointLookupExec`].
     async fn build_source_scan(
         &self,
         source: &LsmDataSource,
         projection: Option<&[String]>,
         filter: &Expr,
         indexed_keys: Option<IndexedPkKeys<'_>>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+        sstable_frag_concurrency: Option<usize>,
+        sstable_io_buffer_size: Option<u64>,
+    ) -> Result<(Arc<dyn ExecutionPlan>, bool)> {
         #[cfg(test)]
         self.source_scans
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -847,6 +1018,7 @@ impl LsmPointLookupPlanner {
             canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?;
         let want_row_id = wants_row_id(projection);
         let want_row_addr = wants_row_address(projection);
+        let mut budgeted = false;
         let scan: Arc<dyn ExecutionPlan> = match source {
             LsmDataSource::BaseTable { dataset } => {
                 let mut scanner = dataset.scan();
@@ -931,11 +1103,16 @@ impl LsmPointLookupPlanner {
                                 }))
                         ) =>
                     {
-                        Arc::new(SsTablePointLookupExec::try_new_many(
-                            dataset,
-                            keys,
-                            stored_projection,
-                        )?)
+                        budgeted = true;
+                        let mut exec =
+                            SsTablePointLookupExec::try_new_many(dataset, keys, stored_projection)?;
+                        if let Some(cap) = sstable_frag_concurrency {
+                            exec = exec.with_io_parallelism_cap(cap);
+                        }
+                        if let Some(bytes) = sstable_io_buffer_size {
+                            exec = exec.with_io_buffer_size(bytes);
+                        }
+                        Arc::new(exec)
                     }
                     _ => {
                         let mut scanner = dataset.scan();
@@ -1048,7 +1225,7 @@ impl LsmPointLookupPlanner {
                 "point-lookup: source scan has {partitions} partitions, expected 1"
             )));
         }
-        Ok(plan)
+        Ok((plan, budgeted))
     }
 
     /// Create an empty execution plan with the canonical output schema.
@@ -1171,6 +1348,126 @@ fn is_tombstone_at(batch_store: &BatchStore, batch_idx: usize, row: usize) -> Re
 /// Memtable rows to gather, keyed by (memtable, batch) so each batch is
 /// gathered with one `take`.
 type RowsByBatch = HashMap<(usize, usize), Vec<u32>>;
+
+type WaveArmOutput = (
+    Vec<RecordBatch>,
+    Option<datafusion::execution::SendableRecordBatchStream>,
+);
+
+async fn execute_wave_arm(
+    scan: Arc<dyn ExecutionPlan>,
+    candidate_keys: Vec<ScalarValue>,
+    pk: &str,
+    defer_tail: bool,
+    task_ctx: &Arc<TaskContext>,
+) -> Result<WaveArmOutput> {
+    let mut stream = scan.execute(0, task_ctx.clone())?;
+    let mut remaining: HashSet<ScalarValue> = candidate_keys.into_iter().collect();
+    let mut batches = Vec::new();
+    let mut leftover = None;
+    while let Some(batch) = stream.try_next().await? {
+        let pk_values = batch.column_by_name(pk).ok_or_else(|| {
+            lance_core::Error::internal("point-lookup: scan output lacks the primary key")
+        })?;
+        let keep: Vec<bool> = (0..batch.num_rows())
+            .map(|i| Ok(remaining.remove(&ScalarValue::try_from_array(pk_values, i)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let kept = if keep.iter().all(|&k| k) {
+            batch
+        } else {
+            filter_record_batch(&batch, &BooleanArray::from(keep))?
+        };
+        if kept.num_rows() > 0 {
+            batches.push(kept);
+        }
+        if remaining.is_empty() {
+            // Drain non-final arms inside their buffered future so awaiting a
+            // tail never blocks older arms holding store permits; only the final
+            // arm (or a deferred exclusive fallback) defers its tail until
+            // global `pending` is reconciled (when no other arm is in flight).
+            if defer_tail {
+                leftover = Some(stream);
+                break;
+            }
+            while stream.try_next().await?.is_some() {}
+            break;
+        }
+    }
+    Ok((batches, leftover))
+}
+
+async fn reconcile_wave_arm(
+    (batches, leftover): WaveArmOutput,
+    pk: &str,
+    pending: &mut HashMap<ScalarValue, u64>,
+    out: &mut Vec<RecordBatch>,
+) -> Result<()> {
+    for batch in batches {
+        let pk_values = batch.column_by_name(pk).ok_or_else(|| {
+            lance_core::Error::internal("point-lookup: scan output lacks the primary key")
+        })?;
+        for i in 0..batch.num_rows() {
+            pending.remove(&ScalarValue::try_from_array(pk_values, i)?);
+        }
+        out.push(batch);
+    }
+    if !pending.is_empty()
+        && let Some(mut rest) = leftover
+    {
+        while rest.try_next().await?.is_some() {}
+    }
+    Ok(())
+}
+
+/// Select the next wave of pairwise-disjoint un-scanned sources starting at
+/// `start_idx`, returning the wave and the cursor to resume from on the next
+/// iteration.
+///
+/// Stops immediately at the first overlapping source, an un-bloomed source, or
+/// once every pending key is covered so overlapping misses never re-probe the
+/// remaining suffix quadratically.
+fn select_disjoint_wave(
+    pending: &HashMap<ScalarValue, u64>,
+    start_idx: usize,
+    blooms: &[Option<&Arc<Sbbf>>],
+) -> (Vec<(usize, Vec<ScalarValue>)>, usize) {
+    let mut covered: HashSet<ScalarValue> = HashSet::new();
+    let mut wave: Vec<(usize, Vec<ScalarValue>)> = Vec::new();
+    let mut next_idx = start_idx;
+    while next_idx < blooms.len() {
+        let Some(bf) = blooms[next_idx] else {
+            if wave.is_empty() {
+                wave.push((next_idx, pending.keys().cloned().collect()));
+                next_idx += 1;
+            }
+            break;
+        };
+        let mut candidate_keys = Vec::new();
+        let mut overlaps = false;
+        for (key, &key_hash) in pending {
+            if !bf.check_hash(key_hash) {
+                continue;
+            }
+            if covered.contains(key) {
+                overlaps = true;
+                break;
+            }
+            candidate_keys.push(key.clone());
+        }
+        if overlaps {
+            break;
+        }
+        if !candidate_keys.is_empty() {
+            covered.extend(candidate_keys.iter().cloned());
+            wave.push((next_idx, candidate_keys));
+        }
+        next_idx += 1;
+        if covered.len() == pending.len() {
+            break;
+        }
+    }
+    (wave, next_idx)
+}
 
 /// `keys` without nulls, which match no row, or repeats.
 fn distinct_keys(keys: &[ScalarValue]) -> Vec<ScalarValue> {
@@ -3628,7 +3925,7 @@ mod tests {
             .unwrap()
             .with_sstable_cache(cache.clone());
 
-        let store = &sstable_ds.table_state.object_store;
+        let store = &sstable_ds.table_state.storage;
         // Baseline: a full scan of the generation reads every fragment.
         let mut scanner = sstable_ds.scan();
         scanner.project(&["id", "payload"]).unwrap();
@@ -3946,16 +4243,22 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::lowercase("a", "b")]
+    #[case::mixed_case("RegionId", "UserId")]
     #[tokio::test]
-    async fn test_lookup_many_keep_tombstone_composite_key_matches_whole_key() {
+    async fn test_lookup_many_keep_tombstone_composite_key_matches_whole_key(
+        #[case] first: &str,
+        #[case] second: &str,
+    ) {
         let mut pk = HashMap::new();
         pk.insert(
             "lance-schema:unenforced-primary-key".to_string(),
             "true".to_string(),
         );
         let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("a", DataType::Int32, false).with_metadata(pk.clone()),
-            Field::new("b", DataType::Int32, false).with_metadata(pk),
+            Field::new(first, DataType::Int32, false).with_metadata(pk.clone()),
+            Field::new(second, DataType::Int32, false).with_metadata(pk),
             Field::new("name", DataType::Utf8, true),
         ]));
         let batch = RecordBatch::try_new(
@@ -3972,7 +4275,7 @@ mod tests {
         let base = Arc::new(create_dataset(&base_uri, vec![batch]).await);
         let planner = LsmPointLookupPlanner::new(
             LsmDataSourceCollector::new(base, vec![]),
-            vec!["a".to_string(), "b".to_string()],
+            vec![first.to_string(), second.to_string()],
             schema,
         )
         .unwrap();
@@ -3989,5 +4292,480 @@ mod tests {
         let mut got: Vec<&str> = (0..out.num_rows()).map(|r| names.value(r)).collect();
         got.sort_unstable();
         assert_eq!(got, vec!["11", "22"]);
+    }
+
+    /// `userid` holds other rows' keys, so a lookup that lowercases the key
+    /// name `UserId` returns another row.
+    #[rstest]
+    #[case::key_of_first_row(1, &[1])]
+    #[case::key_of_second_row(2, &[2])]
+    #[case::key_not_in_other_column(3, &[3])]
+    #[case::only_in_other_column(9, &[])]
+    #[tokio::test]
+    async fn test_plan_lookup_with_column_named_like_the_key(
+        #[case] key: i32,
+        #[case] expected: &[i32],
+    ) {
+        let pk = HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("UserId", DataType::Int32, false).with_metadata(pk),
+            Field::new("userid", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![2, 1, 9])),
+            ],
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let base = Arc::new(create_dataset(&base_uri, vec![batch]).await);
+        let planner = LsmPointLookupPlanner::new(
+            LsmDataSourceCollector::new(base, vec![]),
+            vec!["UserId".to_string()],
+            schema,
+        )
+        .unwrap();
+        let plan = planner
+            .plan_lookup(&[ScalarValue::Int32(Some(key))], None)
+            .await
+            .unwrap();
+        let ctx = datafusion::prelude::SessionContext::new();
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        let found: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["UserId"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(found, expected);
+    }
+
+    fn assert_future_send<F: std::future::Future + Send>(_: &F) {}
+
+    fn bloom_for(ids: &[i32]) -> Arc<Sbbf> {
+        let mut bloom = Sbbf::with_ndv_fpp(100, 0.01).unwrap();
+        for &id in ids {
+            bloom.insert_hash(compute_pk_hash_from_scalars(&[ScalarValue::Int32(Some(
+                id,
+            ))]));
+        }
+        Arc::new(bloom)
+    }
+
+    fn file_base_uri(temp: &tempfile::TempDir) -> String {
+        url::Url::from_directory_path(temp.path())
+            .unwrap()
+            .to_string()
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_point_lookup_futures_are_send() {
+        let (_temp, planner) = layered_ts_planner().await;
+        let single_keys = [ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))];
+        let multi_keys = int32_keys([1, 2]);
+        assert_future_send(&planner.lookup_many(&single_keys, None));
+        assert_future_send(&planner.lookup_many_keep_tombstone(&multi_keys, None));
+        assert_future_send(&planner.plan_lookup(&[ScalarValue::Int32(Some(1))], None));
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_overlaps_bloom_sstables_and_caps_io() {
+        use std::sync::atomic::Ordering;
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", file_base_uri(&temp));
+        let schema = create_pk_schema();
+        let base = Arc::new(
+            create_dataset(&base_uri, vec![create_test_batch(&schema, &[100], "base")]).await,
+        );
+        let shard_id = Uuid::new_v4();
+        let mut shard = ShardSnapshot::new(shard_id).with_current_generation(5);
+        for g in 1..=4i32 {
+            let uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_{g}");
+            create_dataset(
+                &uri,
+                vec![create_test_batch(&schema, &[g], &format!("g{g}"))],
+            )
+            .await;
+            shard = shard.with_sstable(g as u64, format!("gen_{g}"));
+        }
+
+        let (params, peak) = SsTablePointLookupExec::concurrency_probe("_pk_index", 2, 2);
+        let collector = LsmDataSourceCollector::new(base.clone(), vec![shard.clone()]);
+        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone())
+            .unwrap()
+            .with_store_params(params)
+            .with_bloom_filters((1..=4i32).map(|g| (g as u64, bloom_for(&[g]))));
+        let keys: Vec<ScalarValue> = (1..=4).map(|i| ScalarValue::Int32(Some(i))).collect();
+        let batch = planner.lookup_many(&keys, None).await.unwrap();
+        assert_eq!(sorted_ids(&batch), vec![1, 2, 3, 4]);
+        let peak_val = peak.load(Ordering::SeqCst);
+        assert!(peak_val >= 2, "expected SSTable overlap, peak={peak_val}");
+        assert!(peak_val <= 2);
+
+        // Fail-closed io_cap = 1 on an invalid SSTable URI paired with BaseTable.
+        let bad = LsmDataSource::SsTable {
+            shard_id,
+            generation: super::super::data_source::LsmGeneration::from(99),
+            path: "not-a-valid-uri://[".to_string(),
+        };
+        let base_src = LsmDataSource::BaseTable { dataset: base };
+        assert_eq!(planner.source_io_cap(&[&bad, &base_src]).await, 1);
+
+        // io_parallelism = 1 keeps peak == 1.
+        let (params_one, peak_one) = SsTablePointLookupExec::concurrency_probe("_pk_index", 0, 1);
+        let planner_one = planner.with_store_params(params_one);
+        let batch = planner_one.lookup_many(&keys, None).await.unwrap();
+        assert_eq!(sorted_ids(&batch), vec![1, 2, 3, 4]);
+        assert_eq!(peak_one.load(Ordering::SeqCst), 1);
+
+        // plan_lookup_coalesced also overlaps SSTable plan builds newest-first.
+        let (plan_params, plan_peak) =
+            SsTablePointLookupExec::concurrency_probe("_versions/", 2, 2);
+        let collector2 = LsmDataSourceCollector::without_base_table(base_uri, vec![shard]);
+        let planner2 = LsmPointLookupPlanner::new(collector2, vec!["id".to_string()], schema)
+            .unwrap()
+            .with_store_params(plan_params)
+            .with_bloom_filters((1..=4i32).map(|g| (g as u64, bloom_for(&[g]))));
+        let plan = planner2
+            .plan_lookup(&[ScalarValue::Int32(Some(2))], None)
+            .await
+            .unwrap();
+        let display = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(display.contains("CoalesceFirstExec"), "{display}");
+        let p = plan_peak.load(Ordering::SeqCst);
+        assert!(p >= 2, "expected plan_lookup overlap, peak={p}");
+        assert!(p <= 2);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_bloom_wave_reuses_warm_pk_index_state_cache() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", file_base_uri(&temp));
+        let schema = create_pk_schema();
+        let base = Arc::new(
+            create_dataset(&base_uri, vec![create_test_batch(&schema, &[100], "base")]).await,
+        );
+        let shard_id = Uuid::new_v4();
+        let mut shard = ShardSnapshot::new(shard_id).with_current_generation(3);
+        for g in 1..=2i32 {
+            let uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_{g}");
+            create_dataset(
+                &uri,
+                vec![create_test_batch(&schema, &[g], &format!("g{g}"))],
+            )
+            .await;
+            shard = shard.with_sstable(g as u64, format!("gen_{g}"));
+        }
+
+        let session = Arc::new(Session::default());
+        let keys = vec![ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))];
+        let make_planner = |store_params| {
+            let collector = LsmDataSourceCollector::new(base.clone(), vec![shard.clone()]);
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone())
+                .unwrap()
+                .with_session(session.clone())
+                .with_store_params(store_params)
+                .with_bloom_filters((1..=2i32).map(|g| (g as u64, bloom_for(&[g]))))
+        };
+
+        // Multi-source wave supplies a cap even when io_parallelism = 1.
+        // Reuse one probe across cold and warm runs so reads issued through
+        // any cached reader holding the cold store remain observable.
+        let (store_params, peak, total) =
+            SsTablePointLookupExec::concurrency_total_requests_probe("_pk_index", 1);
+        let cold_batch = make_planner(store_params.clone())
+            .lookup_many(&keys, None)
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(&cold_batch), vec![1, 2]);
+        let after_cold = total.load(Ordering::SeqCst);
+        assert!(
+            after_cold >= 2,
+            "expected cold _pk_index reads across both generations"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) <= 1,
+            "expected cold _pk_index concurrency <= 1"
+        );
+
+        let warm_batch = make_planner(store_params)
+            .lookup_many(&keys, None)
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(&warm_batch), vec![1, 2]);
+        assert_eq!(
+            total.load(Ordering::SeqCst) - after_cold,
+            0,
+            "warm Bloom wave lookup must issue 0 _pk_index reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_wide_wave_respects_store_request_budget() {
+        use arrow_schema::{DataType, Field};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", file_base_uri(&temp));
+        let pk_meta = HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]);
+        let mut fields = vec![Field::new("id", DataType::Int32, false).with_metadata(pk_meta)];
+        for i in 0..8 {
+            fields.push(Field::new(format!("c{i}"), DataType::Utf8, true));
+        }
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(fields));
+
+        let make_batch = |ids: &[i32], tag: &str| {
+            let mut cols: Vec<Arc<dyn arrow_array::Array>> =
+                vec![Arc::new(Int32Array::from(ids.to_vec()))];
+            for i in 0..8 {
+                let vals: Vec<String> = ids.iter().map(|r| format!("{tag}_c{i}_r{r}")).collect();
+                cols.push(Arc::new(StringArray::from(vals)));
+            }
+            RecordBatch::try_new(arrow_schema.clone(), cols).unwrap()
+        };
+
+        let base = Arc::new(create_dataset(&base_uri, vec![make_batch(&[1000], "base")]).await);
+        let shard_id = Uuid::new_v4();
+        let mut shard = ShardSnapshot::new(shard_id).with_current_generation(4);
+        let mut blooms = Vec::new();
+        let mut all_ids = Vec::new();
+        for g in 1..=2i32 {
+            let uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_{g}");
+            let ids = [g * 10 + 1, g * 10 + 2, g * 10 + 3, g * 10 + 4];
+            all_ids.extend_from_slice(&ids);
+            let batch = make_batch(&ids, &format!("g{g}"));
+            let reader =
+                arrow_array::RecordBatchIterator::new([Ok(batch.clone())], arrow_schema.clone());
+            let ds = Dataset::write(
+                reader,
+                &uri,
+                Some(crate::dataset::WriteParams {
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ds.get_fragments().len(), 2);
+            super::super::block_list::write_pk_sidecar(&uri, &[batch], &["id"])
+                .await
+                .unwrap();
+            shard = shard.with_sstable(g as u64, format!("gen_{g}"));
+            blooms.push((g as u64, bloom_for(&ids)));
+        }
+        all_ids.sort();
+
+        let keys: Vec<ScalarValue> = all_ids
+            .iter()
+            .map(|&i| ScalarValue::Int32(Some(i)))
+            .collect();
+        for io_cap in [2usize, 3usize] {
+            let (params, peak_gens, peak_requests) =
+                SsTablePointLookupExec::concurrency_requests_probe(
+                    "/data/",
+                    Some("/data/"),
+                    2,
+                    Duration::from_millis(25),
+                    io_cap,
+                );
+            let collector = LsmDataSourceCollector::new(base.clone(), vec![shard.clone()]);
+            let planner =
+                LsmPointLookupPlanner::new(collector, vec!["id".to_string()], arrow_schema.clone())
+                    .unwrap()
+                    .with_store_params(params)
+                    .with_bloom_filters(blooms.clone());
+            let batch = planner.lookup_many(&keys, None).await.unwrap();
+            assert_eq!(sorted_ids(&batch), all_ids);
+            let peak_g = peak_gens.load(Ordering::SeqCst);
+            let peak = peak_requests.load(Ordering::SeqCst);
+            assert!(
+                peak <= io_cap,
+                "io_cap={io_cap}: cross-generation wide wave exceeded request budget: peak_requests={peak}"
+            );
+            assert!(
+                peak_g >= 2,
+                "io_cap={io_cap}: expected genuine overlap across distinct generations: peak_gens={peak_g}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::live(false, Some((Some("g2_1".to_string()), false)), true, 3)]
+    #[case::tombstone(true, Some((None, true)), false, 3)]
+    #[case::double_fp_promotes_older(false, Some((Some("g1_1".to_string()), false)), true, 3)]
+    #[case::gen3_resolves_skips_gen2(false, Some((Some("g3_1".to_string()), false)), true, 2)]
+    #[tokio::test]
+    async fn test_lookup_many_deferred_shadowing_counterexample(
+        #[case] gen2_tombstone: bool,
+        #[case] want_a: Option<(Option<String>, bool)>,
+        #[case] a_live: bool,
+        #[case] expected_scans: usize,
+    ) {
+        use std::sync::atomic::Ordering;
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", file_base_uri(&temp));
+        let ts = pk_ts_schema();
+        let shard_id = Uuid::new_v4();
+        let gen_uri = |g: u64| format!("{base_uri}/_mem_wal/{shard_id}/gen_{g}");
+
+        // gen 1 admits {A=1, B=2} (deferred behind the overlap on A=1 at gen 2).
+        create_dataset(&gen_uri(1), vec![ts_real(&ts, &[1, 2], "g1")]).await;
+        // gen 2 admits {A=1} (deferred behind gen 3 because both admit A=1).
+        let gen2_batch = if gen2_tombstone {
+            ts_tomb(&ts, &[1])
+        } else if matches!(want_a, Some((Some(ref n), _)) if n == "g1_1") {
+            ts_real(&ts, &[88], "g2") // FP miss
+        } else {
+            ts_real(&ts, &[1], "g2")
+        };
+        create_dataset(&gen_uri(2), vec![gen2_batch]).await;
+        // gen 3 admits {A=1} alone in Wave 1: FP miss unless expected_scans == 2.
+        let gen3_batch = if expected_scans == 2 {
+            ts_real(&ts, &[1], "g3")
+        } else {
+            ts_real(&ts, &[99], "g3")
+        };
+        create_dataset(&gen_uri(3), vec![gen3_batch]).await;
+
+        let shard = ShardSnapshot::new(shard_id)
+            .with_current_generation(4)
+            .with_sstable(1, "gen_1".to_string())
+            .with_sstable(2, "gen_2".to_string())
+            .with_sstable(3, "gen_3".to_string());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![shard]);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], create_pk_schema())
+                .unwrap()
+                .with_bloom_filter(3, bloom_for(&[1]))
+                .with_bloom_filter(2, bloom_for(&[1]))
+                .with_bloom_filter(1, bloom_for(&[1, 2]));
+
+        let kept = planner
+            .lookup_many_keep_tombstone(&int32_keys([1, 2]), None)
+            .await
+            .unwrap();
+        assert_eq!(planner.source_scans.load(Ordering::Relaxed), expected_scans);
+        assert_eq!(version_of(&kept, 1), want_a);
+        assert_eq!(
+            version_of(&kept, 2),
+            Some((Some("g1_2".to_string()), false))
+        );
+
+        planner.source_scans.store(0, Ordering::Relaxed);
+        let live = planner
+            .lookup_many(
+                &[ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(planner.source_scans.load(Ordering::Relaxed), expected_scans);
+        let want_ids = if a_live { vec![1, 2] } else { vec![2] };
+        assert_eq!(sorted_ids(&live), want_ids);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_defers_overlapping_older_source_on_resolved_key_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", file_base_uri(&temp));
+        let schema = create_pk_schema();
+        let shard_id = Uuid::new_v4();
+
+        // gen 1 stores A=1 in fragment 0 and B=2 in fragment 1; remove
+        // fragment 0's data file so reading A from gen 1 would fail.
+        let g1_uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_1");
+        let g1_batch = create_test_batch(&schema, &[1, 2], "g1");
+        let g1_ds = Dataset::write(
+            RecordBatchIterator::new([Ok(g1_batch.clone())], schema.clone()),
+            &g1_uri,
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        super::super::block_list::write_pk_sidecar(&g1_uri, &[g1_batch], &["id"])
+            .await
+            .unwrap();
+        let frag0_file = &g1_ds.manifest.fragments[0].files[0].path;
+        let frag0_path = g1_ds
+            .table_state
+            .base
+            .join("data")
+            .join(frag0_file.as_str());
+        g1_ds.table_state.storage.delete(&frag0_path).await.unwrap();
+
+        // gen 2 resolves A=1 cleanly.
+        let g2_uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_2");
+        create_dataset(&g2_uri, vec![create_test_batch(&schema, &[1], "g2")]).await;
+
+        let shard = ShardSnapshot::new(shard_id)
+            .with_current_generation(3)
+            .with_sstable(1, "gen_1".to_string())
+            .with_sstable(2, "gen_2".to_string());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![shard]);
+        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema)
+            .unwrap()
+            .with_bloom_filter(2, bloom_for(&[1]))
+            .with_bloom_filter(1, bloom_for(&[1, 2]));
+
+        let out = planner
+            .lookup_many(
+                &[ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(&out), vec![1, 2]);
+        let g1_name = (0..out.num_rows())
+            .map(|r| out.slice(r, 1))
+            .find(|r| id_at(r) == 1)
+            .map(|r| name_at(&r));
+        assert_eq!(g1_name.as_deref(), Some("g2_1"));
+    }
+
+    #[test]
+    fn test_select_disjoint_wave_stops_at_unbloomed_and_overlap() {
+        let pending: HashMap<ScalarValue, u64> = (0..4)
+            .map(|i| {
+                let k = ScalarValue::Int32(Some(i));
+                let h = compute_pk_hash_from_scalars(std::slice::from_ref(&k));
+                (k, h)
+            })
+            .collect();
+        let blooms: Vec<Option<&Arc<Sbbf>>> = vec![None; 256];
+        let (wave, next) = select_disjoint_wave(&pending, 0, &blooms);
+        assert_eq!(wave.len(), 1);
+        assert_eq!(wave[0].0, 0);
+        assert_eq!(wave[0].1.len(), 4);
+        assert_eq!(next, 1);
+
+        // 256 overlapping Bloom filters stop immediately at the first overlap.
+        let bf_zero = bloom_for(&[0]);
+        let overlapping: Vec<Option<&Arc<Sbbf>>> = vec![Some(&bf_zero); 256];
+        let (wave, next) = select_disjoint_wave(&pending, 0, &overlapping);
+        assert_eq!(wave.len(), 1);
+        assert_eq!(wave[0].0, 0);
+        assert_eq!(next, 1);
     }
 }

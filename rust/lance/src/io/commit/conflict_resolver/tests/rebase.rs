@@ -261,20 +261,12 @@ async fn test_non_overlapping_rebase_delete_update() {
         .await
         .unwrap();
 
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // reset
+    dataset.table_state.storage.as_ref().io_stats_incremental(); // reset
     for (other_version, other_transaction) in other_transactions.iter().enumerate() {
         rebase
             .check_txn(other_transaction, other_version as u64)
             .unwrap();
-        let io_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_eq!(io_stats, read_iops, 0);
         assert_io_eq!(io_stats, write_iops, 0);
     }
@@ -288,11 +280,7 @@ async fn test_non_overlapping_rebase_delete_update() {
     let rebased_transaction = rebase.finish(&dataset).await.unwrap();
     assert_eq!(rebased_transaction, expected_transaction);
     // We didn't need to do any IO, so the stats should be 0.
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
     assert_io_eq!(io_stats, write_iops, 0);
 }
@@ -362,7 +350,7 @@ async fn test_rebase_errors_when_read_version_was_cleaned_up() {
     let v1_manifest = naming_scheme.manifest_path(&dataset.table_state.base, 1);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&v1_manifest)
         .await
         .unwrap();
@@ -439,20 +427,12 @@ async fn test_non_conflicting_rebase_delete_update() {
         .await
         .unwrap();
 
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental(); // reset
+        dataset.table_state.storage.as_ref().io_stats_incremental(); // reset
         for (other_version, other_transaction) in previous_transactions.iter().enumerate() {
             rebase
                 .check_txn(other_transaction, other_version as u64)
                 .unwrap();
-            let io_stats = dataset
-                .table_state
-                .object_store
-                .as_ref()
-                .io_stats_incremental();
+            let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
             assert_io_eq!(io_stats, read_iops, 0);
             assert_io_eq!(io_stats, write_iops, 0);
         }
@@ -463,11 +443,7 @@ async fn test_non_conflicting_rebase_delete_update() {
         let rebased_transaction = rebase.finish(&dataset).await.unwrap();
         assert_eq!(rebased_transaction.read_version, dataset.manifest.version);
 
-        let io_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         if expected_rewrite {
             // Read the current deletion file, and write the new one.
             assert_io_eq!(io_stats, read_iops, 0, "deletion file should be cached");
@@ -492,7 +468,7 @@ async fn test_non_conflicting_rebase_delete_update() {
             //     original_fragment.id,
             //     original_fragment.deletion_file.as_ref().unwrap(),
             // );
-            // assert!(!dataset.object_store.as_ref().exists(&old_path).await.unwrap());
+            // assert!(!dataset.storage.as_ref().exists(&old_path).await.unwrap());
             // The new deletion file should exist.
             let final_fragment = match &rebased_transaction.operation {
                 Operation::Update {
@@ -513,7 +489,7 @@ async fn test_non_conflicting_rebase_delete_update() {
             assert!(
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .as_ref()
                     .exists(&new_path)
                     .await

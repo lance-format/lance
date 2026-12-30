@@ -1,0 +1,36 @@
+name: Migration guide
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check migration guide
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'breaking-change') &&
+      !contains(github.event.pull_request.labels.*.name, 'no-migration-needed')
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          sparse-checkout: /docs/src/guide/migration.md
+          sparse-checkout-cone-mode: false
+      - name: Require a migration entry
+        run: |
+          # Compare the test merge with its first parent so edits on the base
+          # branch don't count. A deletion alone isn't a migration entry.
+          guide=docs/src/guide/migration.md
+          changes=$(git diff --numstat --ignore-blank-lines --ignore-space-change HEAD^1 HEAD -- "$guide")
+          if [[ ! $changes =~ ^[1-9] ]]; then
+            echo "::error::Add an Unreleased entry to $guide explaining what changed, who is affected, and how to migrate. If no user action is needed, ask a maintainer for the no-migration-needed label."
+            exit 1
+          fi

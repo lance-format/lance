@@ -1196,7 +1196,7 @@ async fn default_resident_fast_falls_back_to_eager_weights(#[case] remap: bool) 
     } else {
         let meta = dataset.load_indices().await.unwrap()[0].clone();
         let native = IVFIndex::<FlatIndex, RabitQuantizer>::try_new(
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             dataset.indice_files_dir(&meta).unwrap(),
             meta.uuid,
             None,

@@ -148,18 +148,23 @@ impl RowDatasetVersionCursor {
         Ok(())
     }
 
+    #[inline]
+    fn run_len(run: &RowDatasetVersionRun) -> usize {
+        match &run.span {
+            // Version runs are normally positional ranges. Keep this hot
+            // path local instead of using the general segment length path.
+            U64Segment::Range(range) => (range.end - range.start) as usize,
+            span => span.len(),
+        }
+    }
+
     fn current_run<'a>(
         &mut self,
         sequence: &'a RowDatasetVersionSequence,
     ) -> Option<(&'a RowDatasetVersionRun, usize)> {
         loop {
             let run = sequence.runs.get(self.run_index)?;
-            let run_len = *self.run_len.get_or_insert_with(|| match &run.span {
-                // Version runs are normally positional ranges. Keep this hot
-                // path local instead of using the general segment length path.
-                U64Segment::Range(range) => (range.end - range.start) as usize,
-                span => span.len(),
-            });
+            let run_len = *self.run_len.get_or_insert_with(|| Self::run_len(run));
             if self.offset_in_run < run_len {
                 return Some((run, run_len));
             }
@@ -167,6 +172,61 @@ impl RowDatasetVersionCursor {
             self.offset_in_run = 0;
             self.run_len = None;
         }
+    }
+
+    fn skip_to(&mut self, sequence: &RowDatasetVersionSequence, target: usize) -> Result<()> {
+        let mut remaining = target - self.position;
+        let mut run_index = self.run_index;
+        let mut offset_in_run = self.offset_in_run;
+        let mut cached_run_len = self.run_len;
+
+        if (offset_in_run > 0 || cached_run_len.is_some())
+            && let Some(run) = sequence.runs.get(run_index)
+        {
+            let run_len = cached_run_len.unwrap_or_else(|| Self::run_len(run));
+            let available = run_len - offset_in_run;
+            if remaining < available {
+                self.offset_in_run = offset_in_run + remaining;
+                self.position = target;
+                self.run_len = Some(run_len);
+                return Ok(());
+            }
+            remaining -= available;
+            run_index += 1;
+            offset_in_run = 0;
+            cached_run_len = None;
+        }
+
+        if remaining > 0
+            && let Some(runs) = sequence.runs.get(run_index..)
+        {
+            for run in runs {
+                let run_len = Self::run_len(run);
+                if remaining < run_len {
+                    offset_in_run = remaining;
+                    cached_run_len = Some(run_len);
+                    remaining = 0;
+                    break;
+                }
+                remaining -= run_len;
+                run_index += 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+
+        self.run_index = run_index;
+        self.offset_in_run = offset_in_run;
+        self.position = target - remaining;
+        self.run_len = cached_run_len;
+        if remaining > 0 {
+            return Err(Error::internal(format!(
+                "version column position {} out of range (total_len={})",
+                target, self.position
+            )));
+        }
+        Ok(())
     }
 
     /// Append the versions in `selection` to `versions`.
@@ -185,16 +245,8 @@ impl RowDatasetVersionCursor {
             self.seek_indexed(sequence, selection.start)?;
         }
 
-        while self.position < selection.start {
-            let Some((_, run_len)) = self.current_run(sequence) else {
-                return Err(Error::internal(format!(
-                    "version column position {} out of range (total_len={})",
-                    selection.start, self.position
-                )));
-            };
-            let advance = (selection.start - self.position).min(run_len - self.offset_in_run);
-            self.offset_in_run += advance;
-            self.position += advance;
+        if self.position < selection.start {
+            self.skip_to(sequence, selection.start)?;
         }
 
         while self.position < selection.end {
@@ -1154,6 +1206,114 @@ mod tests {
         let mut actual = Vec::new();
         seq.cursor().extend_range(&seq, 0..8, &mut actual).unwrap();
         assert_eq!(actual, [4, 4, 4, 4, 4, 8, 8, 8]);
+    }
+
+    #[test]
+    fn test_version_cursor_skip_boundaries_partial_and_non_range() {
+        let non_range_span = U64Segment::from_slice(&[10, 20, 30]);
+        assert!(!matches!(non_range_span, U64Segment::Range(_)));
+        let seq = RowDatasetVersionSequence {
+            runs: vec![
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(0..5),
+                    version: 1,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(5..5),
+                    version: 99,
+                },
+                RowDatasetVersionRun {
+                    span: non_range_span,
+                    version: 2,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(0..4),
+                    version: 3,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(4..7),
+                    version: 4,
+                },
+            ],
+        };
+        let mut cursor = seq.cursor();
+        let mut actual = Vec::new();
+
+        // Stop mid-run so the next call starts with offset_in_run > 0.
+        cursor.extend_range(&seq, 0..2, &mut actual).unwrap();
+        assert_eq!(actual, [1, 1]);
+        assert_eq!(cursor.offset_in_run, 2);
+
+        // Skip within the same partial run.
+        actual.clear();
+        cursor.extend_range(&seq, 3..4, &mut actual).unwrap();
+        assert_eq!(actual, [1]);
+        assert_eq!(cursor.offset_in_run, 4);
+
+        // Skip remainder of partial run and empty run, landing on exact start of non-range run.
+        actual.clear();
+        cursor.extend_range(&seq, 5..7, &mut actual).unwrap();
+        assert_eq!(actual, [2, 2]);
+        assert_eq!(cursor.offset_in_run, 2);
+
+        // Skip remainder of non-range run and full run 3, landing mid-run in run 4.
+        actual.clear();
+        cursor.extend_range(&seq, 13..14, &mut actual).unwrap();
+        assert_eq!(actual, [4]);
+
+        // Skip to exact end of sequence should report out of range at total_len.
+        actual.clear();
+        let err = cursor.extend_range(&seq, 15..16, &mut actual).unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(
+            err.to_string()
+                .contains("position 15 out of range (total_len=15)")
+        );
+        assert!(actual.is_empty());
+
+        // Skipping strictly past total_len from a fresh cursor reports total_len.
+        let mut fresh = seq.cursor();
+        let err = fresh.extend_range(&seq, 20..21, &mut actual).unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(
+            err.to_string()
+                .contains("position 20 out of range (total_len=15)")
+        );
+        assert!(actual.is_empty());
+    }
+
+    #[test]
+    fn test_version_cursor_skip_multi_run_exact_and_mid() {
+        let seq = RowDatasetVersionSequence {
+            runs: vec![
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(0..2),
+                    version: 10,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(2..5),
+                    version: 20,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(5..5),
+                    version: 99,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(5..9),
+                    version: 30,
+                },
+            ],
+        };
+
+        // Exact boundary skip from 0 past multiple runs (including empty run).
+        let mut actual = Vec::new();
+        seq.cursor().extend_range(&seq, 5..7, &mut actual).unwrap();
+        assert_eq!(actual, [30, 30]);
+
+        // Multi-run skip from 0 landing mid-run.
+        actual.clear();
+        seq.cursor().extend_range(&seq, 7..9, &mut actual).unwrap();
+        assert_eq!(actual, [30, 30]);
     }
 
     #[test]

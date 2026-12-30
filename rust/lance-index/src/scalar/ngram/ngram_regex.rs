@@ -35,6 +35,7 @@
 //!   their trigrams into the running condition and only then drop the strings, so
 //!   collapsing precision never removes a necessary trigram.
 
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use regex_syntax::hir::{Class, Hir, HirKind};
@@ -86,6 +87,18 @@ impl TrigramQuery {
         }
         flat.sort();
         flat.dedup();
+        // Boolean absorption: `x AND (x OR y) == x`. `Or` sorts last among
+        // `TrigramQuery` variants, so non-`Or` siblings live in `&flat[..first_or]`.
+        if let Some(first_or) = flat.iter().position(|item| matches!(item, Self::Or(_)))
+            && first_or > 0
+        {
+            let mut ors = flat.split_off(first_or);
+            ors.retain(|item| match item {
+                Self::Or(children) => !children.iter().any(|c| flat.binary_search(c).is_ok()),
+                _ => true,
+            });
+            flat.extend(ors);
+        }
         match flat.len() {
             0 => Self::All,
             1 => flat.pop().unwrap(),
@@ -111,6 +124,47 @@ impl TrigramQuery {
             0 => Self::None,
             1 => flat.pop().unwrap(),
             _ => Self::Or(flat),
+        }
+    }
+
+    /// Drop branches that require a trigram absent from the index, returning
+    /// `None` if the whole query becomes unsatisfiable.
+    pub fn prune_absent(self, has_token: impl Fn(u32) -> bool) -> Self {
+        self.prune_absent_ref(&has_token)
+    }
+
+    fn prune_absent_ref<F: Fn(u32) -> bool>(self, has_token: &F) -> Self {
+        match self {
+            Self::All => Self::All,
+            Self::None => Self::None,
+            Self::Trigram(token) => {
+                if has_token(token) {
+                    Self::Trigram(token)
+                } else {
+                    Self::None
+                }
+            }
+            Self::And(items) => {
+                let mut pruned = Vec::with_capacity(items.len());
+                for item in items {
+                    match item.prune_absent_ref(has_token) {
+                        Self::None => return Self::None,
+                        other => pruned.push(other),
+                    }
+                }
+                Self::and(pruned)
+            }
+            Self::Or(items) => {
+                let mut pruned = Vec::with_capacity(items.len());
+                for item in items {
+                    match item.prune_absent_ref(has_token) {
+                        Self::All => return Self::All,
+                        Self::None => {}
+                        other => pruned.push(other),
+                    }
+                }
+                Self::or(pruned)
+            }
         }
     }
 }
@@ -552,34 +606,89 @@ pub fn collect_tokens(query: &TrigramQuery, out: &mut HashSet<u32>) {
 /// missing from the map contributes an empty set (sound: a required trigram that
 /// is absent everywhere yields no rows; an absent OR branch contributes
 /// nothing). `All` / `None` are handled by the caller before evaluation.
-pub fn eval_trigram_query(
+pub fn eval_trigram_query<B: Borrow<RoaringTreemap>>(
     query: &TrigramQuery,
-    bitmaps: &HashMap<u32, RoaringTreemap>,
+    bitmaps: &HashMap<u32, B>,
 ) -> RoaringTreemap {
+    eval_trigram_query_cow(query, bitmaps).into_owned()
+}
+
+fn eval_trigram_query_cow<'a, B: Borrow<RoaringTreemap>>(
+    query: &TrigramQuery,
+    bitmaps: &'a HashMap<u32, B>,
+) -> Cow<'a, RoaringTreemap> {
     match query {
-        TrigramQuery::Trigram(token) => bitmaps.get(token).cloned().unwrap_or_default(),
+        TrigramQuery::Trigram(token) => match bitmaps.get(token) {
+            Some(bitmap) => Cow::Borrowed(bitmap.borrow()),
+            None => Cow::Owned(RoaringTreemap::new()),
+        },
         TrigramQuery::And(items) => {
-            let mut iter = items.iter();
-            let mut acc = match iter.next() {
-                Some(first) => eval_trigram_query(first, bitmaps),
-                None => return RoaringTreemap::new(),
-            };
-            for item in iter {
-                if acc.is_empty() {
-                    break;
+            let mut leaves: Vec<&'a RoaringTreemap> = Vec::new();
+            let mut compounds: Vec<&TrigramQuery> = Vec::new();
+            for item in items {
+                match item {
+                    TrigramQuery::Trigram(token) => match bitmaps.get(token) {
+                        Some(bitmap) => {
+                            let bm = bitmap.borrow();
+                            if bm.is_empty() {
+                                return Cow::Owned(RoaringTreemap::new());
+                            }
+                            leaves.push(bm);
+                        }
+                        None => return Cow::Owned(RoaringTreemap::new()),
+                    },
+                    TrigramQuery::None => return Cow::Owned(RoaringTreemap::new()),
+                    TrigramQuery::All => {}
+                    other => compounds.push(other),
                 }
-                acc &= &eval_trigram_query(item, bitmaps);
             }
-            acc
+            leaves.sort_unstable_by_key(|bm| bm.len());
+            let mut leaf_iter = leaves.into_iter();
+            let mut compound_iter = compounds.into_iter();
+            let mut acc = if let Some(smallest) = leaf_iter.next() {
+                smallest.clone()
+            } else if let Some(first_compound) = compound_iter.next() {
+                let first = eval_trigram_query_cow(first_compound, bitmaps);
+                if first.is_empty() {
+                    return Cow::Owned(RoaringTreemap::new());
+                }
+                first.into_owned()
+            } else {
+                return Cow::Owned(RoaringTreemap::new());
+            };
+            for leaf in leaf_iter {
+                acc &= leaf;
+                if acc.is_empty() {
+                    return Cow::Owned(acc);
+                }
+            }
+            for compound in compound_iter {
+                let child = eval_trigram_query_cow(compound, bitmaps);
+                if child.is_empty() {
+                    return Cow::Owned(RoaringTreemap::new());
+                }
+                acc &= child.as_ref();
+                if acc.is_empty() {
+                    return Cow::Owned(acc);
+                }
+            }
+            Cow::Owned(acc)
         }
         TrigramQuery::Or(items) => {
-            let mut acc = RoaringTreemap::new();
+            let mut acc: Option<Cow<'a, RoaringTreemap>> = None;
             for item in items {
-                acc |= &eval_trigram_query(item, bitmaps);
+                let child = eval_trigram_query_cow(item, bitmaps);
+                if child.is_empty() {
+                    continue;
+                }
+                match &mut acc {
+                    None => acc = Some(child),
+                    Some(current) => *current.to_mut() |= child.as_ref(),
+                }
             }
-            acc
+            acc.unwrap_or_else(|| Cow::Owned(RoaringTreemap::new()))
         }
-        TrigramQuery::All | TrigramQuery::None => RoaringTreemap::new(),
+        TrigramQuery::All | TrigramQuery::None => Cow::Owned(RoaringTreemap::new()),
     }
 }
 
@@ -816,5 +925,122 @@ mod tests {
                 ngram_to_token("baz", NGRAM_N),
             ])
         );
+    }
+
+    fn naive_eval(query: &TrigramQuery, bitmaps: &HashMap<u32, RoaringTreemap>) -> RoaringTreemap {
+        match query {
+            TrigramQuery::Trigram(token) => bitmaps.get(token).cloned().unwrap_or_default(),
+            TrigramQuery::And(items) => {
+                let mut iter = items.iter();
+                let mut acc = match iter.next() {
+                    Some(first) => naive_eval(first, bitmaps),
+                    None => return RoaringTreemap::new(),
+                };
+                for item in iter {
+                    acc &= &naive_eval(item, bitmaps);
+                }
+                acc
+            }
+            TrigramQuery::Or(items) => {
+                let mut acc = RoaringTreemap::new();
+                for item in items {
+                    acc |= &naive_eval(item, bitmaps);
+                }
+                acc
+            }
+            TrigramQuery::All | TrigramQuery::None => RoaringTreemap::new(),
+        }
+    }
+
+    #[test]
+    fn test_prune_absent() {
+        let present: HashSet<u32> = ["foo", "bar", "qux"]
+            .into_iter()
+            .map(|s| ngram_to_token(s, NGRAM_N))
+            .collect();
+        let has = |t: u32| present.contains(&t);
+
+        assert_eq!(TrigramQuery::All.prune_absent(has), TrigramQuery::All);
+        assert_eq!(TrigramQuery::None.prune_absent(has), TrigramQuery::None);
+        assert_eq!(tri("foo").prune_absent(has), tri("foo"));
+        assert_eq!(tri("zzz").prune_absent(has), TrigramQuery::None);
+
+        // AND absorbs None immediately.
+        let and_dead = TrigramQuery::and(vec![tri("foo"), tri("zzz")]);
+        assert_eq!(and_dead.prune_absent(has), TrigramQuery::None);
+
+        // OR drops a dead AND branch while keeping the live branch.
+        let or_partial = TrigramQuery::or(vec![
+            TrigramQuery::and(vec![tri("foo"), tri("zzz")]),
+            tri("bar"),
+        ]);
+        assert_eq!(or_partial.prune_absent(has), tri("bar"));
+
+        // OR with all dead branches collapses to None.
+        let or_dead = TrigramQuery::or(vec![
+            tri("zzz"),
+            TrigramQuery::and(vec![tri("foo"), tri("yyy")]),
+        ]);
+        assert_eq!(or_dead.prune_absent(has), TrigramQuery::None);
+
+        // Nested And(Or(...), ...).
+        let nested = TrigramQuery::and(vec![
+            TrigramQuery::or(vec![tri("foo"), tri("zzz")]),
+            tri("qux"),
+        ]);
+        assert_eq!(
+            nested.prune_absent(has),
+            TrigramQuery::and(vec![tri("foo"), tri("qux")])
+        );
+
+        // Or containing All short-circuits to All.
+        let or_all = TrigramQuery::Or(vec![tri("zzz"), TrigramQuery::All]);
+        assert_eq!(or_all.prune_absent(has), TrigramQuery::All);
+    }
+
+    #[test]
+    fn test_eval_trigram_query_matches_naive_on_skewed_inputs() {
+        let mut owned = HashMap::new();
+        // Skewed cardinalities: huge + tiny + empty + overlapping.
+        owned.insert(
+            ngram_to_token("aaa", NGRAM_N),
+            RoaringTreemap::from_iter(0u64..10_000),
+        );
+        owned.insert(
+            ngram_to_token("bbb", NGRAM_N),
+            RoaringTreemap::from_iter([5u64, 500, 9_999, 12_000]),
+        );
+        owned.insert(
+            ngram_to_token("ccc", NGRAM_N),
+            RoaringTreemap::from_iter([500u64, 1_000, 12_000]),
+        );
+        owned.insert(ngram_to_token("emp", NGRAM_N), RoaringTreemap::new());
+
+        let borrowed: HashMap<u32, &RoaringTreemap> = owned.iter().map(|(k, v)| (*k, v)).collect();
+
+        let queries = vec![
+            tri("bbb"),
+            tri("zzz"),
+            tri("emp"),
+            TrigramQuery::and(vec![tri("aaa"), tri("bbb")]),
+            TrigramQuery::and(vec![tri("aaa"), tri("bbb"), tri("emp")]),
+            TrigramQuery::and(vec![tri("aaa"), tri("zzz")]),
+            TrigramQuery::and(vec![
+                tri("aaa"),
+                TrigramQuery::or(vec![tri("bbb"), tri("ccc")]),
+            ]),
+            TrigramQuery::and(vec![
+                TrigramQuery::or(vec![tri("aaa"), tri("emp")]),
+                TrigramQuery::or(vec![tri("bbb"), tri("ccc")]),
+            ]),
+            TrigramQuery::or(vec![tri("emp"), tri("bbb"), tri("zzz")]),
+            TrigramQuery::or(vec![tri("emp"), tri("zzz")]),
+        ];
+
+        for query in &queries {
+            let expected = naive_eval(query, &owned);
+            assert_eq!(eval_trigram_query(query, &owned), expected, "{query}");
+            assert_eq!(eval_trigram_query(query, &borrowed), expected, "{query}");
+        }
     }
 }

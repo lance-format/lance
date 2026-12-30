@@ -26,13 +26,11 @@ use lance_index::vector::v3::shuffler::{
 };
 use lance_index::vector::{PART_ID_COLUMN, PQ_CODE_COLUMN};
 use lance_io::ReadBatchParams;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
-};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::task::{JoinError, JoinSet};
@@ -113,16 +111,18 @@ fn bucket_path(bucket_id: usize) -> Path {
 }
 
 async fn resolve_store(
-    registry: Arc<ObjectStoreRegistry>,
+    registry: Arc<StorageRegistry>,
     uri: &str,
     storage_options: Option<&HashMap<String, String>>,
-) -> Result<(Arc<ObjectStore>, Path)> {
-    let params = ObjectStoreParams {
+) -> Result<(Arc<Storage>, Path)> {
+    let params = StorageParams {
         storage_options_accessor: storage_options
             .map(|options| Arc::new(StorageOptionsAccessor::with_static_options(options.clone()))),
         ..Default::default()
     };
-    ObjectStore::from_uri_and_params(registry, uri, &params).await
+    Storage::from_uri_and_params(registry, uri, &params)
+        .await
+        .map_err(Into::into)
 }
 
 /// Write backend-encoded IVF partitions for Lance to consume during index creation.
@@ -150,6 +150,8 @@ async fn resolve_store(
 pub struct PartitionArtifactBuilder {
     context: Arc<WriteContext>,
     flush_workers: NonZeroUsize,
+    // Explicit staging rows per bucket; `None` keeps the layout's default.
+    bucket_buffer_rows: Option<NonZeroUsize>,
     // An in-progress operation owns staging. Cancellation or a write failure
     // drops it, aborts its workers, and makes publishing a partial batch impossible.
     staging: Option<ArtifactStaging>,
@@ -158,30 +160,38 @@ pub struct PartitionArtifactBuilder {
 impl PartitionArtifactBuilder {
     /// Resolve `uri` with the supplied storage options and stage an artifact for
     /// `num_partitions` IVF centroids and `pq_code_width` encoded bytes per row.
+    ///
+    /// Returns [`Error::NotSupported`] when a process-wide index build policy is
+    /// installed. Successful construction closes the policy installation window.
     pub async fn try_new(
         uri: &str,
         num_partitions: usize,
         pq_code_width: usize,
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<Self> {
-        let (store, root) = resolve_store(
-            Arc::new(ObjectStoreRegistry::default()),
-            uri,
-            storage_options,
-        )
-        .await?;
+        lance_index::resources::admission::check_unscoped_index_build(
+            "IVF partition artifact build",
+        )?;
+        let (store, root) =
+            resolve_store(Arc::new(StorageRegistry::default()), uri, storage_options).await?;
         Self::try_new_with_store(store, root, num_partitions, pq_code_width)
     }
 
     /// Stage an artifact at `root` using an already-resolved object store.
     /// Partition identifiers range from `0` to `num_partitions - 1`. Both the
     /// partition count and the number of encoded bytes per row must be positive.
+    ///
+    /// Returns [`Error::NotSupported`] when a process-wide index build policy is
+    /// installed. Successful construction closes the policy installation window.
     pub fn try_new_with_store(
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         root: Path,
         num_partitions: usize,
         pq_code_width: usize,
     ) -> Result<Self> {
+        lance_index::resources::admission::check_unscoped_index_build(
+            "IVF partition artifact build",
+        )?;
         if num_partitions == 0 || u32::try_from(num_partitions - 1).is_err() {
             return Err(Error::invalid_input(format!(
                 "partition artifact num_partitions={num_partitions} must be positive with UInt32 partition IDs"
@@ -218,6 +228,7 @@ impl PartitionArtifactBuilder {
                 arrow_schema,
             }),
             flush_workers: DEFAULT_FLUSH_WORKERS,
+            bucket_buffer_rows: None,
             staging: Some(ArtifactStaging {
                 buffers: (0..num_buckets).map(|_| BucketBuffer::default()).collect(),
                 workers: None,
@@ -239,6 +250,41 @@ impl PartitionArtifactBuilder {
             ));
         }
         self.flush_workers = workers;
+        Ok(self)
+    }
+
+    /// Set the number of rows staged per bucket before it is sorted and flushed.
+    /// The default is 32,768 rows (grouped placement chooses a smaller value).
+    ///
+    /// A larger buffer writes larger contiguous row ranges per partition, so the
+    /// merge reads fewer, larger ranges. The gain flattens once a partition has
+    /// only a handful of ranges. The costs are:
+    ///
+    /// - Staging memory of about `rows * num_buckets * row_bytes`, where
+    ///   `num_buckets` is `min(num_partitions, 256)` and `row_bytes` is 12 plus
+    ///   the PQ code width. For example, 262,144 rows at 268 bytes per row is
+    ///   about 18 GB. This covers staging only: full buffers queued for flush
+    ///   workers add up to `flush_workers * 4 * rows * row_bytes`, and encoder
+    ///   and writer buffers add more.
+    /// - A longer final flush. Partially filled buffers are written when
+    ///   [`Self::finish`] is called, after the last append, so that work is not
+    ///   overlapped with the producer. In steady state, flushes overlap with the
+    ///   producer as long as the flush workers keep up with it.
+    ///
+    /// An explicit value overrides the buffer size chosen by
+    /// [`Self::with_grouped_partitions`].
+    ///
+    /// Set this before the first nonempty append. This changes the layout of
+    /// temporary artifact files, but not the manifest or index format.
+    pub fn with_bucket_buffer_rows(mut self, rows: NonZeroUsize) -> Result<Self> {
+        if self.staging.as_ref().is_none_or(|staging| {
+            staging.workers.is_some() || staging.buffers.iter().any(|b| !b.row_ids.is_empty())
+        }) {
+            return Err(Error::invalid_input(
+                "partition artifact bucket buffer rows must be configured before appending any rows",
+            ));
+        }
+        self.bucket_buffer_rows = Some(rows);
         Ok(self)
     }
 
@@ -307,6 +353,15 @@ impl PartitionArtifactBuilder {
         }
         let width = self.context.code_width as usize;
         let num_buckets = staging.buffers.len();
+        let buffer_rows = self.bucket_buffer_rows.map_or_else(
+            || {
+                self.context
+                    .grouped_layout
+                    .as_ref()
+                    .map_or(BUCKET_BUFFER_ROWS, |layout| layout.buffer_rows)
+            },
+            NonZeroUsize::get,
+        );
         for (row_index, (&row_id, &partition_id)) in columns
             .row_ids
             .iter()
@@ -338,13 +393,7 @@ impl PartitionArtifactBuilder {
             buffer
                 .codes
                 .extend_from_slice(&columns.codes[start..start + width]);
-            if buffer.row_ids.len()
-                == self
-                    .context
-                    .grouped_layout
-                    .as_ref()
-                    .map_or(BUCKET_BUFFER_ROWS, |layout| layout.buffer_rows)
-            {
+            if buffer.row_ids.len() == buffer_rows {
                 staging
                     .flush_bucket(bucket_id, &self.context, self.flush_workers)
                     .await?;
@@ -478,7 +527,7 @@ impl<'a> InputColumns<'a> {
 }
 
 struct WriteContext {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     root: Path,
     num_partitions: usize,
     code_width: i32,
@@ -749,7 +798,7 @@ struct BucketFile {
 
 impl PartitionArtifactShuffleReader {
     pub(super) async fn try_open(
-        registry: Arc<ObjectStoreRegistry>,
+        registry: Arc<StorageRegistry>,
         uri: &str,
         storage_options: Option<&HashMap<String, String>>,
         expected_partitions: usize,
@@ -760,7 +809,7 @@ impl PartitionArtifactShuffleReader {
     }
 
     async fn open(
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         root: Path,
         expected_partitions: usize,
         code_width: i32,
@@ -1269,7 +1318,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn partition_artifact_flush_order_and_bytes_are_deterministic() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let serial = Path::from("serial");
         let parallel = Path::from("parallel");
         let row_ids = (0..(2 * BUCKET_BUFFER_ROWS + 8) as u64).collect::<Vec<_>>();
@@ -1368,7 +1417,7 @@ mod tests {
 
     #[tokio::test]
     async fn partition_artifact_plans_lazy_singleton_windows() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let root = Path::from("window-test");
         let mut builder =
             PartitionArtifactBuilder::try_new_with_store(store.clone(), root.clone(), 3, 2)
@@ -1454,7 +1503,7 @@ mod tests {
         #[case] second: u32,
         #[case] next_bucket: u32,
     ) {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         for grouped in [false, true] {
             let root = Path::from(if grouped { "grouped" } else { "striped" });
             let mut writer = PartitionArtifactBuilder::try_new_with_store(
@@ -1569,7 +1618,7 @@ mod tests {
 
     #[tokio::test]
     async fn grouped_window_charges_shared_decoded_batch_once() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let root = Path::from("shared-page");
         let mut writer =
             PartitionArtifactBuilder::try_new_with_store(store.clone(), root.clone(), 257, 2)
@@ -1614,7 +1663,7 @@ mod tests {
         #[case] expected_bytes: Option<u64>,
     ) {
         let writer = PartitionArtifactBuilder::try_new_with_store(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("grouped-cache"),
             num_partitions,
             64,
@@ -1628,10 +1677,74 @@ mod tests {
         );
     }
 
+    async fn max_ranges_per_partition(buffer_rows: Option<usize>) -> usize {
+        // Four partitions share bucket 0 of 256 buckets when num_partitions is 1024.
+        let store = Arc::new(Storage::memory());
+        let root = Path::from("bucket-buffer-rows");
+        let mut builder =
+            PartitionArtifactBuilder::try_new_with_store(store.clone(), root.clone(), 1024, 2)
+                .unwrap();
+        if let Some(rows) = buffer_rows {
+            builder = builder
+                .with_bucket_buffer_rows(NonZeroUsize::new(rows).unwrap())
+                .unwrap();
+        }
+        let num_rows = 4096u64;
+        let row_ids: Vec<u64> = (0..num_rows).collect();
+        let partitions = row_ids.iter().map(|&id| (id % 4) as u32 * 256).collect();
+        builder
+            .append_batch(&encoded_batch(row_ids, partitions))
+            .await
+            .unwrap();
+        builder.finish("metadata.json", None).await.unwrap();
+        let mut path = root;
+        path.extend(Path::parse(MANIFEST_FILE).unwrap().parts());
+        let manifest: ArtifactManifest =
+            serde_json::from_slice(&store.read_one_all(&path).await.unwrap()).unwrap();
+        manifest
+            .partitions
+            .iter()
+            .map(|partition| partition.ranges.len())
+            .max()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn larger_bucket_buffer_gives_fewer_ranges_per_partition() {
+        // 4096 rows over 4 partitions in one bucket: 1024 rows per partition.
+        // A 256-row buffer flushes 16 times and yields 16 ranges per partition,
+        // a 1024-row buffer yields 4, and the default holds all rows in one flush.
+        let small = max_ranges_per_partition(Some(256)).await;
+        let large = max_ranges_per_partition(Some(1024)).await;
+        let default = max_ranges_per_partition(None).await;
+        assert_eq!(small, 16);
+        assert_eq!(large, 4);
+        assert_eq!(default, 1);
+    }
+
+    #[tokio::test]
+    async fn bucket_buffer_rows_cannot_change_after_append() {
+        let mut writer = PartitionArtifactBuilder::try_new_with_store(
+            Arc::new(Storage::memory()),
+            Path::from("late-buffer-rows"),
+            513,
+            2,
+        )
+        .unwrap();
+        writer
+            .append_batch(&encoded_batch(vec![1], vec![0]))
+            .await
+            .unwrap();
+        let Err(error) = writer.with_bucket_buffer_rows(NonZeroUsize::new(64).unwrap()) else {
+            panic!("buffer rows changed")
+        };
+        assert!(error.to_string().contains("before appending"));
+    }
+
     #[tokio::test]
     async fn grouped_layout_cannot_change_after_append() {
         let mut writer = PartitionArtifactBuilder::try_new_with_store(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("late-config"),
             513,
             2,
@@ -1649,7 +1762,7 @@ mod tests {
 
     #[tokio::test]
     async fn partition_artifact_rejects_invalid_batch_before_appending_its_rows() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let root = Path::from("invalid-batch");
         let mut builder =
             PartitionArtifactBuilder::try_new_with_store(store.clone(), root.clone(), 2, 2)
@@ -1693,13 +1806,9 @@ mod tests {
         // A file where the bucket directory should be makes the actual writer fail.
         std::fs::write(dir.path().join(BUCKET_DIR), []).unwrap();
         let root = Path::from_filesystem_path(dir.path()).unwrap();
-        let mut builder = PartitionArtifactBuilder::try_new_with_store(
-            Arc::new(ObjectStore::local()),
-            root,
-            2,
-            2,
-        )
-        .unwrap();
+        let mut builder =
+            PartitionArtifactBuilder::try_new_with_store(Arc::new(Storage::local()), root, 2, 2)
+                .unwrap();
         let batch = encoded_batch(vec![10], vec![0]);
         builder.append_batch(&batch).await.unwrap();
         let error = builder.finish("metadata.json", None).await.unwrap_err();
@@ -1737,7 +1846,7 @@ mod tests {
 
     #[tokio::test]
     async fn partition_artifact_rejects_underreported_row_count() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let root = Path::from("underreported-rows");
         let manifest = serde_json::json!({
             "version": MANIFEST_VERSION,
@@ -2098,7 +2207,7 @@ mod tests {
         builder.finish("metadata.json", None).await.unwrap();
 
         let reader = PartitionArtifactShuffleReader::try_open(
-            Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+            Arc::new(lance_io::storage::StorageRegistry::default()),
             uri,
             None,
             1,

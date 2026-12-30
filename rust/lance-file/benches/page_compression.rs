@@ -28,8 +28,8 @@ use lance_encoding::constants::COMPRESSION_META_KEY;
 use lance_file::{
     version::ConcreteFileVersion, versions::create_writer, writer::FileWriterOptions,
 };
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use tokio::runtime::Runtime;
 
 /// Bytes written per measurement. Large enough that the encode dominates the
@@ -134,7 +134,7 @@ fn make_batch(case: &Case) -> RecordBatch {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
 }
 
-async fn write_file(store: &ObjectStore, path: &Path, batch: &RecordBatch, batches: usize) {
+async fn write_file(store: &Storage, path: &Path, batch: &RecordBatch, batches: usize) {
     let options = FileWriterOptions {
         data_cache_bytes: Some(PAGE_CACHE_BYTES),
         keep_original_array: Some(true),
@@ -155,7 +155,7 @@ async fn write_file(store: &ObjectStore, path: &Path, batch: &RecordBatch, batch
 
 fn bench_page_compression(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
-    let store = Arc::new(ObjectStore::memory());
+    let store = Arc::new(Storage::memory());
     let path = Path::from("page_compression.lance");
 
     for case in CASES {

@@ -354,23 +354,37 @@ descriptors must stop cleanup. Referencing another dataset's base does not grant
 deletion authority, and a missing source manifest does not prove descendant
 branches have released their references.
 
-On a table with a [MemWAL index](mem_wal.md), uncompacted writes may reference
+On a table with a [MemWAL index](mem_wal.md), MemWAL writes may reference
 Managed payloads under `_blobs/` before those references appear in any
-base-table manifest. Before scanning base-table manifests, cleanup computes a
-`_blobs/` age watermark from the initiating snapshot's MemWAL compaction state:
-the minimum of `oldest_write_millis` across live (uncompacted) SSTables, the
-modification times of unflushed WAL entries across all shards, and the run's
-discovery start time, minus a 5-minute margin. The 5-minute margin absorbs
-writer/storage clock skew and the bounded delay between completing a `_blobs/`
-upload and persisting its referencing WAL entry; MemWAL writers emitting
-`_blobs/` payloads must keep WAL flush buffering plus clock skew within that
-5-minute window. Unverified `_blobs/` objects with modification time at or after
-this watermark are retained even when `delete_unverified` is enabled. If any
-live SSTable lacks `oldest_write_millis`, any shard manifest or unflushed WAL
-entry cannot be inspected, or a retained manifest newer than the initiating
-snapshot introduces an uninspected MemWAL `dir_id`, cleanup fails closed and skips unverified `_blobs/` orphan
-collection for that run while still collecting verified objects from expired
-base-table manifests and non-`_blobs/` files.
+base-table manifest, and a reader may still fetch a payload through an SSTable
+in the shard manifest after compaction. Before scanning base-table manifests,
+cleanup computes a `_blobs/` age watermark from the initiating snapshot's
+MemWAL state: the minimum of `oldest_write_millis` across every SSTable in each
+shard manifest (compacted or not), the `oldest_write_millis` of the first
+unflushed WAL entry of each shard, and the run's discovery start time, minus
+the table's Blob v2 upload deadline. The WAL read skips fence sentinels and,
+when WAL PUTs are pipelined, reads past up to `max_in_flight_wal_puts` absent
+positions. `_blobs/` objects with modification time at or after this watermark
+are retained even when `delete_unverified` is enabled and even when only an
+expired manifest references them; this applies on the fast path too.
+
+The deadline, `blob_upload_deadline_ms` in `writer_config_defaults` (default 5
+minutes), bounds how long a Blob v2 upload can take to reach a durable WAL
+entry: the entry must be durable within the deadline after the earliest Blob
+v2 put it holds began. A writer times out a WAL PUT at that point and poisons
+itself instead. Every writer uses the table's value. Clock skew between
+writers, cleanup runners and the object store is assumed to be small next to
+the deadline.
+Without a MemWAL index, the run's discovery start less the default deadline
+still protects recent `_blobs/` uploads, in case a MemWAL is enabled during the
+run.
+
+If any SSTable or first unflushed WAL entry lacks `oldest_write_millis`, any
+shard manifest or unflushed WAL entry cannot be inspected, the writer
+configuration is invalid, or a retained manifest newer than the initiating
+snapshot introduces an uninspected MemWAL `dir_id`, cleanup fails closed and
+keeps every `_blobs/` object for that run while still collecting
+non-`_blobs/` files.
 
 ### Clones
 

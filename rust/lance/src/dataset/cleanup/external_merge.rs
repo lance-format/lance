@@ -12,7 +12,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 use lance_core::{Error, Result};
-use object_store::path::Path;
+use lance_io::storage::Path;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, hash_map::DefaultHasher};
 use std::fs::File;
@@ -65,6 +65,9 @@ pub(super) const LIVE: u8 = 1;
 pub(super) const VERIFIED: u8 = 2;
 pub(super) const LISTED: u8 = 4;
 pub(super) const OLD: u8 = 8;
+/// MemWAL protection keeps the object even if an expired manifest verifies it.
+pub(super) const GUARDED: u8 = 16;
+pub(super) const ALL_FLAGS: u8 = LIVE | VERIFIED | LISTED | OLD | GUARDED;
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct Entry {
@@ -75,8 +78,11 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    pub(super) fn listed_flags(unverified: bool, maybe_in_progress: bool) -> u8 {
-        LISTED | if unverified { 0 } else { VERIFIED } | if maybe_in_progress { 0 } else { OLD }
+    pub(super) fn listed_flags(unverified: bool, maybe_in_progress: bool, guarded: bool) -> u8 {
+        LISTED
+            | if unverified { 0 } else { VERIFIED }
+            | if maybe_in_progress { 0 } else { OLD }
+            | if guarded { GUARDED } else { 0 }
     }
 
     fn combine(&mut self, other: &Self) {
@@ -88,7 +94,7 @@ impl Entry {
     }
 
     pub(super) fn candidate(self) -> Option<CleanupFile> {
-        if self.flags & LISTED == 0 {
+        if self.flags & LISTED == 0 || self.flags & GUARDED != 0 {
             return None;
         }
         let Verdict::Delete { unverified } = Verdict::decide(
@@ -373,8 +379,9 @@ impl PayloadMerge {
         key: String,
         file: CleanupFile,
         maybe_in_progress: bool,
+        guarded: bool,
     ) -> Result<()> {
-        let flags = Entry::listed_flags(file.unverified, maybe_in_progress);
+        let flags = Entry::listed_flags(file.unverified, maybe_in_progress, guarded);
         self.push(Entry {
             key,
             path: file.path,
@@ -769,7 +776,9 @@ mod tests {
         let mut replay = queue.stream();
         while let Some(file) = replay.try_next().await? {
             assert_eq!(merge.fds.live.load(SeqCst), 0);
-            merge.list(file.path.to_string(), file, false).await?;
+            merge
+                .list(file.path.to_string(), file, false, false)
+                .await?;
         }
         assert_eq!(merge.fds.peak.load(SeqCst), 3);
         assert!(merge.spill_bytes() > queue_bytes);
@@ -956,11 +965,11 @@ mod tests {
             let path = Path::from(format!("{prefix}/{i}.blob"));
             if !producers.contains(&ListedFile::classify(&path).unwrap().reference) {
                 merge
-                    .list(path.to_string(), listed(path.clone(), i), false)
+                    .list(path.to_string(), listed(path.clone(), i), false, false)
                     .await?;
                 if i % 5 == 0 {
                     merge
-                        .list(path.to_string(), listed(path.clone(), i), false)
+                        .list(path.to_string(), listed(path.clone(), i), false, false)
                         .await?;
                 }
             }
@@ -1022,7 +1031,7 @@ mod tests {
         };
         for name in ["a", "b"] {
             merge
-                .list(name.into(), listed(Path::from(name), 1), false)
+                .list(name.into(), listed(Path::from(name), 1), false, false)
                 .await?;
         }
         let scratch = merge.scratch.as_ref().unwrap().path().to_owned();
@@ -1045,7 +1054,7 @@ mod tests {
         for name in ["live", "expired", "upload"] {
             let path = Path::from(format!("_blobs/{name}.blob"));
             merge
-                .list(path.to_string(), listed(path.clone(), 42), true)
+                .list(path.to_string(), listed(path.clone(), 42), true, false)
                 .await?;
             if name != "upload" {
                 merge.reference(path.to_string(), false).await?;

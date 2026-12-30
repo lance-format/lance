@@ -234,17 +234,17 @@ fn stamp_created_at_from_row_ids(
     fragment: &mut Fragment,
     row_ids: &RowIdSequence,
     new_version: u64,
-    lookup: &CreatedAtLookup<'_>,
+    created_at_by_row_id: &HashMap<u64, u64>,
 ) -> Result<()> {
     let physical_rows = fragment.physical_rows.unwrap_or(0);
     let created_at_versions: Vec<u64> = row_ids
         .iter()
         .map(|rid| {
-            if lookup.row_id_to_source.contains_key(&rid) {
+            if let Some(&created_at) = created_at_by_row_id.get(&rid) {
                 // UPDATE branch: stable row ID resolves to a source row in an
                 // existing fragment.  Copy created_at from the original row so
                 // the row's first-appearance version is preserved across rewrites.
-                resolve_created_at_version(rid, &lookup.row_id_to_source, &lookup.version_cache)
+                created_at
             } else {
                 // INSERT branch: stable row ID has no source in existing fragments
                 // (e.g. NOT MATCHED arm of MERGE INTO).  The row first appears in
@@ -267,6 +267,29 @@ fn stamp_created_at_from_row_ids(
     Ok(())
 }
 
+/// Resolve original `created_at` versions for `needed_row_ids` against
+/// `existing_fragments` and any preloaded spilled row lineage.
+///
+/// Returned map contains only row IDs found in `existing_fragments`; absent
+/// IDs represent newly inserted rows (`new_version`).
+pub(super) fn resolve_created_at_versions_from_fragments(
+    existing_fragments: &[Fragment],
+    needed_row_ids: &HashSet<u64>,
+    spilled: &SpilledRowLineage,
+) -> Result<HashMap<u64, u64>> {
+    let lookup = build_created_at_lookup(existing_fragments, needed_row_ids, spilled)?;
+    Ok(lookup
+        .row_id_to_source
+        .keys()
+        .map(|&rid| {
+            (
+                rid,
+                resolve_created_at_version(rid, &lookup.row_id_to_source, &lookup.version_cache),
+            )
+        })
+        .collect())
+}
+
 /// Stamp `created_at_version_meta` on rewritten fragments carrying inline row ids,
 /// preserving each existing row's original creation version and leaving
 /// `last_updated_at_version_meta` unset so commit/rebase assigns the commit version.
@@ -280,7 +303,8 @@ pub(super) fn resolve_rewritten_created_at_versions(
     if needed_row_ids.is_empty() {
         return Ok(());
     }
-    let lookup = build_created_at_lookup(existing_fragments, &needed_row_ids, spilled)?;
+    let created_at_by_row_id =
+        resolve_created_at_versions_from_fragments(existing_fragments, &needed_row_ids, spilled)?;
 
     for fragment in new_fragments.iter_mut() {
         if has_writer_placed_lineage(fragment) {
@@ -309,7 +333,7 @@ pub(super) fn resolve_rewritten_created_at_versions(
                 physical_rows
             )));
         }
-        stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &lookup)?;
+        stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &created_at_by_row_id)?;
     }
     Ok(())
 }
@@ -321,28 +345,30 @@ pub(super) fn resolve_rewritten_created_at_versions(
 /// keeps its created-at versions and only has its last-updated-at versions
 /// stamped.
 ///
-/// `spilled` supplies the row ids and created-at versions of existing
-/// fragments that keep them outside the manifest; see
-/// [`SpilledRowLineage`].
-pub(super) fn resolve_update_version_metadata(
-    existing_fragments: &[Fragment],
+/// `resolve_created_at` supplies the original created-at versions for carried
+/// inline row ids (including any backed by [`SpilledRowLineage`]) and is
+/// invoked only when at least one new fragment needs resolution.
+pub(super) fn resolve_update_version_metadata_with(
     new_fragments: &mut [Fragment],
     new_version: u64,
-    spilled: &SpilledRowLineage,
     next_row_id: &mut u64,
+    resolve_created_at: impl FnOnce(&HashSet<u64>) -> Result<HashMap<u64, u64>>,
 ) -> Result<()> {
     // Collect only the row IDs we actually need to resolve, those appearing in new_fragments
     // with inline metadata. This bounds the lookup map to O(updated rows) instead of O(all dataset rows)
     // A fragment with writer-placed lineage needs no lookup; when every new
-    // fragment has it, the set stays empty and the existing fragments are not
-    // scanned at all.
+    // fragment has it, the set stays empty and `resolve_created_at` is never called.
     let needed_row_ids = collect_needed_row_ids(new_fragments)?;
 
     // Only explicitly carried IDs can have a source. Allocate the fresh
     // suffix afterwards so the lookup cannot mistake inserts for rewrites.
     Transaction::assign_row_ids(next_row_id, new_fragments)?;
 
-    let lookup = build_created_at_lookup(existing_fragments, &needed_row_ids, spilled)?;
+    let created_at_by_row_id = if needed_row_ids.is_empty() {
+        HashMap::new()
+    } else {
+        resolve_created_at(&needed_row_ids)?
+    };
 
     for fragment in new_fragments.iter_mut() {
         let row_ids = match (&fragment.row_id_meta, &fragment.created_at_version_meta) {
@@ -397,7 +423,7 @@ pub(super) fn resolve_update_version_metadata(
         };
 
         if let Some(row_ids) = row_ids {
-            stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &lookup)?;
+            stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &created_at_by_row_id)?;
             fragment.last_updated_at_version_meta = build_version_meta(fragment, new_version);
         } else {
             let version_meta = build_version_meta(fragment, new_version);
@@ -406,6 +432,19 @@ pub(super) fn resolve_update_version_metadata(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn resolve_update_version_metadata(
+    existing_fragments: &[Fragment],
+    new_fragments: &mut [Fragment],
+    new_version: u64,
+    spilled: &SpilledRowLineage,
+    next_row_id: &mut u64,
+) -> Result<()> {
+    resolve_update_version_metadata_with(new_fragments, new_version, next_row_id, |needed| {
+        resolve_created_at_versions_from_fragments(existing_fragments, needed, spilled)
+    })
 }
 
 impl Transaction {
@@ -518,6 +557,32 @@ impl Transaction {
         }
         Ok(())
     }
+}
+
+/// Initialize stable row IDs and per-row version metadata for freshly added
+/// fragments in [`Operation::Append`], [`Operation::Overwrite`], and genuinely
+/// new fragments of [`Operation::Merge`].
+///
+/// Assigns monotonic row IDs via [`Transaction::assign_row_ids`] and
+/// unconditionally stamps both `created_at_version_meta` and
+/// `last_updated_at_version_meta` with `new_version`.
+///
+/// Staged [`WorkingManifest::assign_row_ids_to_new_fragments`] deliberately
+/// differs: it preserves caller-supplied version metadata (`if is_none()`) and
+/// advances `next_row_id` across removed staged slots, so it must not share
+/// this helper.
+pub(super) fn init_fresh_fragment_row_metadata(
+    next_row_id: &mut u64,
+    fragments: &mut [Fragment],
+    new_version: u64,
+) -> Result<()> {
+    Transaction::assign_row_ids(next_row_id, fragments)?;
+    for fragment in fragments.iter_mut() {
+        let version_meta = build_version_meta(fragment, new_version);
+        fragment.last_updated_at_version_meta = version_meta.clone();
+        fragment.created_at_version_meta = version_meta;
+    }
+    Ok(())
 }
 
 /// Where the row id counter stands after handing out `count` ids from
@@ -1712,5 +1777,100 @@ mod tests {
 
         // Row 12 → frag A offset 2 → version 2; row 20 → frag B offset 0 → version 8
         assert_eq!(created_at_versions(&result, 10), vec![2, 8]);
+    }
+
+    #[test]
+    fn test_init_fresh_fragment_row_metadata_assigns_ids_and_overwrites_version_meta() {
+        let stale = RowDatasetVersionMeta::from_sequence(
+            &RowDatasetVersionSequence::from_uniform_row_count(3, 999),
+        )
+        .unwrap();
+
+        let mut fresh = Fragment::new(0).with_physical_rows(3);
+        fresh.created_at_version_meta = Some(stale.clone());
+        fresh.last_updated_at_version_meta = Some(stale.clone());
+
+        let mut partial = Fragment::new(1).with_physical_rows(4);
+        partial.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from([50u64, 51].as_slice())).into(),
+        ));
+        partial.created_at_version_meta = Some(stale.clone());
+        partial.last_updated_at_version_meta = Some(stale.clone());
+
+        let mut complete = Fragment::new(2).with_physical_rows(2);
+        complete.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from([60u64, 61].as_slice())).into(),
+        ));
+        complete.created_at_version_meta = Some(stale.clone());
+        complete.last_updated_at_version_meta = Some(stale);
+
+        let mut spilled = Fragment::new(3).with_physical_rows(2);
+        spilled.row_id_meta = Some(RowIdMeta::Column);
+
+        let mut fragments = vec![fresh, partial, complete, spilled];
+        let mut next_row_id = 100u64;
+        init_fresh_fragment_row_metadata(&mut next_row_id, &mut fragments, 7).unwrap();
+
+        // 3 fresh rows (100..103) + 2 remaining partial rows (103..105) + 0 + 0
+        assert_eq!(next_row_id, 105);
+
+        let row_ids = |frag: &Fragment| match frag.row_id_meta.as_ref().unwrap() {
+            RowIdMeta::Inline(bytes) => read_row_ids(bytes).unwrap().iter().collect::<Vec<_>>(),
+            RowIdMeta::Column => panic!("expected inline row ids"),
+        };
+        assert_eq!(row_ids(&fragments[0]), vec![100, 101, 102]);
+        assert_eq!(row_ids(&fragments[1]), vec![50, 51, 103, 104]);
+        assert_eq!(row_ids(&fragments[2]), vec![60, 61]);
+        assert!(matches!(fragments[3].row_id_meta, Some(RowIdMeta::Column)));
+
+        for (frag, expected_rows) in [
+            (&fragments[0], 3),
+            (&fragments[1], 4),
+            (&fragments[2], 2),
+            (&fragments[3], 2),
+        ] {
+            let created: Vec<u64> = frag
+                .created_at_version_meta
+                .as_ref()
+                .unwrap()
+                .load_sequence()
+                .unwrap()
+                .versions()
+                .collect();
+            let updated: Vec<u64> = frag
+                .last_updated_at_version_meta
+                .as_ref()
+                .unwrap()
+                .load_sequence()
+                .unwrap()
+                .versions()
+                .collect();
+            assert_eq!(created, vec![7; expected_rows]);
+            assert_eq!(updated, vec![7; expected_rows]);
+        }
+    }
+
+    #[test]
+    fn test_init_fresh_fragment_row_metadata_errors_on_overflow_and_missing_rows() {
+        let mut fragments = vec![Fragment::new(0).with_physical_rows(5)];
+        let mut next_row_id = u64::MAX - 2;
+        let err =
+            init_fresh_fragment_row_metadata(&mut next_row_id, &mut fragments, 2).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains("row id counter is exhausted"),
+            "{err}"
+        );
+
+        let mut missing_rows = vec![Fragment::new(0)];
+        let mut next_row_id = 0;
+        let err =
+            init_fresh_fragment_row_metadata(&mut next_row_id, &mut missing_rows, 2).unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("Fragment does not have physical rows"),
+            "{err}"
+        );
     }
 }

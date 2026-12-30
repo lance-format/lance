@@ -70,7 +70,7 @@ async fn apply_deletion(
             deletion_file,
             // Reference deletion file should never enter this apply_deletion. So base path is fine.
             &dataset.table_state.base,
-            dataset.table_state.object_store.as_ref(),
+            dataset.table_state.storage.as_ref(),
         )
         .await
         .unwrap()
@@ -85,7 +85,7 @@ async fn apply_deletion(
         fragment.id,
         dataset.manifest.version,
         &current_deletions,
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         0,
     )
     .await

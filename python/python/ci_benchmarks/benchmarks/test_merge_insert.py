@@ -7,10 +7,13 @@ merge_insert has two execution paths and the routing between them is
 structural, not a flag.  `use_index` is the one knob that selects between them,
 so every benchmark here is parametrized on it:
 
-  ``v1_indexed`` — ``use_index(True)`` with an indexed key.  Takes the legacy
-      indexed-scan path (``create_indexed_scan_joined_stream``).
+  ``v1_indexed`` — ``use_index(True)`` with an indexed key.  An eligible
+      full-schema source takes the DataFusion path with index lookups
+      (``IndexJoinExec``). Other shapes, including targets with too many
+      unindexed rows, use the legacy indexed-scan path
+      (``create_indexed_scan_joined_stream``).
   ``v2_hash`` — ``use_index(False)``.  Disables the index gate in
-      ``can_use_create_plan``, so the DataFusion path
+      ``resolve_route``, so the DataFusion path
       (``LanceRead + HashJoin``) runs instead.
 
 For a partial-schema source the write sink is a second, independent choice, made
@@ -43,6 +46,7 @@ from ci_benchmarks.datagen.merge_insert import (
     FRAGS_SCHEMA,
     NARROW_NUM_ROWS,
     NARROW_SCHEMA,
+    UNINDEXED_HALF_INDEXED_ROWS,
     UNINDEXED_TAIL_ROWS,
     WIDE_NUM_ROWS,
     WIDE_ROWS_PER_FRAGMENT,
@@ -159,6 +163,11 @@ def deleted() -> Iterable[Target]:
 @pytest.fixture(scope="module")
 def unindexed_tail() -> Iterable[Target]:
     yield from _open_target("merge_insert_unindexed_tail")
+
+
+@pytest.fixture(scope="module")
+def unindexed_half() -> Iterable[Target]:
+    yield from _open_target("merge_insert_unindexed_half")
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +551,7 @@ def test_update_only(benchmark, narrow: Target, plan: str) -> None:
 def test_delete_by_source(benchmark, narrow: Target) -> None:
     """Deleting rows absent from the source requires a full target scan.
 
-    The index gate in `can_use_create_plan` rejects this shape outright, so
+    The index gate in `resolve_route` rejects this shape outright, so
     there is no v1 variant to compare against.
     """
     source = narrow_source(existing_rows(CLAUSE_SOURCE_ROWS))
@@ -596,7 +605,7 @@ def test_composite_key_fully_indexed(benchmark, narrow: Target, plan: str) -> No
 def test_composite_key_partially_indexed(benchmark, narrow: Target) -> None:
     """One key column unindexed, which forces the hash join regardless of flag.
 
-    A partial index probe would under-match, so `can_use_create_plan` keeps
+    A partial index probe would under-match, so `resolve_route` keeps
     this shape off the indexed path.
     """
     source = narrow_source(existing_rows(CLAUSE_SOURCE_ROWS))
@@ -618,6 +627,90 @@ def test_composite_key_partially_indexed(benchmark, narrow: Target) -> None:
 # D. Target shape
 # ---------------------------------------------------------------------------
 
+# Keep the physical target size and amount of rewritten data fixed while
+# varying locality. One fixture per layout is shared by both join strategies.
+STABLE_ROWS = 1 << 20
+STABLE_UPDATES = 1 << 14
+
+
+@pytest.fixture(scope="module", params=[16, 256], ids=lambda n: f"{n}-fragments")
+def stable_target(request, tmp_path_factory) -> Target:
+    fragments = request.param
+    uri = str(tmp_path_factory.mktemp("stable-merge") / "target.lance")
+    keys = np.arange(STABLE_ROWS, dtype=np.int64)
+    ds = lance.write_dataset(
+        pa.table({"id": keys, "value": np.zeros_like(keys)}),
+        uri,
+        enable_stable_row_ids=True,
+        max_rows_per_file=STABLE_ROWS // fragments,
+        max_rows_per_group=STABLE_ROWS // fragments,
+    )
+    assert len(ds.get_fragments()) == fragments
+    ds.create_scalar_index("id", "BTREE")
+    return Target(uri, ds, ds.version)
+
+
+@pytest.mark.parametrize("strategy", ["index", "hash"])
+@pytest.mark.parametrize("distribution", ["contiguous", "shuffled", "fragmented"])
+def test_merge_stable_row_ids(
+    benchmark, stable_target: Target, strategy: str, distribution: str
+) -> None:
+    """Measure full-row updates including commit, with an untimed diagnostic run."""
+    keys = np.arange(STABLE_UPDATES, dtype=np.int64)
+    if distribution == "shuffled":
+        # Isolate source order by permuting the same contiguous key set.
+        np.random.default_rng(42).shuffle(keys)
+    elif distribution == "fragmented":
+        # 2,048 runs of eight adjacent IDs, spread across the whole target.
+        keys = (keys // 8) * (8 * STABLE_ROWS // STABLE_UPDATES) + keys % 8
+    source = pa.table({"id": keys, "value": keys + 1})
+    if distribution == "fragmented":
+        # Each ledger capture can encode a sparse batch as a single segment.
+        # Supply short batches too, so this stresses segment construction.
+        source = pa.Table.from_batches(source.to_batches(max_chunksize=8))
+
+    def merge(ds: lance.LanceDataset):
+        return (
+            ds.merge_insert("id")
+            .when_matched_update_all()
+            .use_index(strategy == "index")
+        )
+
+    report = merge(stable_target.reset()).analyze_plan_report(source)
+    assert report["outcome"] == "complete", report["error"]
+    assert report["joins"][0]["strategy"] == strategy
+    segments = next(
+        metric["value"]
+        for op in report["operators"]
+        for metric in op["metrics"]
+        if metric["name"] == "captured_row_id_segments"
+    )
+    benchmark.extra_info.update(
+        captured_row_id_segments=segments,
+        fragments_touched=report["fragments_touched"],
+        pool_peak_reserved_bytes=report["pool_peak_reserved_bytes"],
+        bytes_read=report["counts"].get("bytes_read"),
+        requests=report["counts"].get("requests"),
+    )
+
+    def setup():
+        return (stable_target.reset(),), {}
+
+    def update(ds: lance.LanceDataset):
+        return merge(ds).execute(source)
+
+    stats = benchmark.pedantic(update, setup=setup, iterations=1, rounds=3)
+    assert stats["num_updated_rows"] == STABLE_UPDATES
+    # ID assignment in the original target follows the monotonically written key.
+    rows = lance.dataset(stable_target.uri).to_table(
+        columns=["id", "value"], filter="value > 0", with_row_id=True
+    )
+    assert rows.num_rows == STABLE_UPDATES
+    np.testing.assert_array_equal(np.sort(rows["id"].to_numpy()), np.sort(keys))
+    np.testing.assert_array_equal(rows["_rowid"].to_numpy(), rows["id"].to_numpy())
+    np.testing.assert_array_equal(rows["value"].to_numpy(), rows["id"].to_numpy() + 1)
+
+
 TARGET_SHAPE_ROWS = 10_000
 
 
@@ -631,6 +724,24 @@ def test_upsert_unindexed_tail(benchmark, unindexed_tail: Target, plan: str) -> 
         unindexed_tail,
         upsert("id_int", source, use_index=uses_index(plan)),
         expected_rows=total_rows,
+    )
+
+
+@pytest.mark.parametrize("plan", PLANS)
+def test_upsert_unindexed_half(benchmark, unindexed_half: Target, plan: str) -> None:
+    """Half the target is unindexed, too much to match in memory beside the index.
+
+    The source straddles both halves.
+    """
+    half = TARGET_SHAPE_ROWS // 2
+    row_indices = np.concatenate(
+        [existing_rows(half), existing_rows(half, offset=UNINDEXED_HALF_INDEXED_ROWS)]
+    )
+    run(
+        benchmark,
+        unindexed_half,
+        upsert("id_int", narrow_source(row_indices), use_index=uses_index(plan)),
+        expected_rows=NARROW_NUM_ROWS,
     )
 
 
@@ -707,19 +818,19 @@ def test_upsert_streaming_source(benchmark, narrow: Target, plan: str) -> None:
     )
 
 
-def test_upsert_source_equals_target(benchmark, narrow: Target) -> None:
-    """Source the same size as the target -- the probe must not be chosen here.
+@pytest.mark.parametrize("plan", PLANS)
+def test_upsert_source_equals_target(benchmark, narrow: Target, plan: str) -> None:
+    """Source the same size as the target.
 
-    v2 only: the v1 indexed path cannot run this shape at all. Its source-side
-    hash join asks for more than the whole memory pool and the operation fails
-    with "Resources exhausted". So there is no v1 baseline to compare against,
-    and this benchmark exists to keep the v2 path honest at this size.
+    Before the index join, the indexed path could not run this shape: its
+    source-side hash join asked for more than the whole memory pool and failed
+    with "Resources exhausted".
     """
     source = narrow_source(existing_rows(NARROW_NUM_ROWS))
     run(
         benchmark,
         narrow,
-        upsert("id_int", source, use_index=False),
+        upsert("id_int", source, use_index=uses_index(plan)),
         rounds=1,
         warmup=False,
         expected_rows=NARROW_NUM_ROWS,

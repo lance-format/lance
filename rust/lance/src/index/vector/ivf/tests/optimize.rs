@@ -87,6 +87,10 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
         )
     };
     let unindexed = dataset.unindexed_fragments("vector_idx").await.unwrap();
+    let unindexed_bitmap = unindexed
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect::<RoaringBitmap>();
     assert_eq!(
         unindexed.len(),
         1,
@@ -98,9 +102,13 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     let sources = existing_index_sources(&dataset, &ivf_view);
     optimize_vector_indices_v2(
         &dataset,
-        Some(new_data(unindexed.clone()).await),
+        Some(VectorIndexInput {
+            data: new_data(unindexed.clone()).await,
+            fragments: unindexed_bitmap.clone(),
+        }),
         "vector",
         &sources,
+        &[],
         &append_options,
         None,
     )
@@ -114,9 +122,13 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     let sources = existing_index_sources(&dataset, &ivf_view);
     optimize_vector_indices_v2(
         &dataset,
-        Some(new_data(unindexed).await),
+        Some(VectorIndexInput {
+            data: new_data(unindexed).await,
+            fragments: unindexed_bitmap,
+        }),
         "vector",
         &sources,
+        &[],
         &OptimizeOptions::merge(1),
         None,
     )
@@ -247,7 +259,7 @@ async fn test_optimize_ivf_hnsw_records_actual_file_sizes() {
     for file in files {
         let actual = dataset
             .table_state
-            .object_store
+            .storage
             .size(&indices_dir.clone().join(file.path.as_str()))
             .await
             .unwrap();
@@ -596,7 +608,7 @@ async fn test_optimize_ivf_pq_legacy_segments(#[case] num_bits: usize) {
         .indices_dir()
         .join(indices[0].uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+    let reader = dataset.table_state.storage.open(&path).await.unwrap();
     let footer = read_last_block(reader.as_ref()).await.unwrap();
     assert_eq!(
         read_metadata_offset(&footer).unwrap(),
@@ -933,7 +945,7 @@ async fn index_file_version(dataset: &Dataset, uuid: &Uuid) -> (u16, u16) {
         .indices_dir()
         .join(uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+    let reader = dataset.table_state.storage.open(&path).await.unwrap();
     let footer = read_last_block(reader.as_ref()).await.unwrap();
     read_version(&footer).unwrap()
 }

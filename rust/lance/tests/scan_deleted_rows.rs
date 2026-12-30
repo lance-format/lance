@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_array::types::Int32Type;
-use arrow_array::{Array, RecordBatchIterator, cast::AsArray, record_batch};
+use arrow_array::types::{Int32Type, UInt64Type};
+use arrow_array::{Array, RecordBatchIterator, UInt64Array, cast::AsArray, record_batch};
 use lance::{Dataset, Error, dataset::WriteParams, index::DatasetIndexExt};
 use lance_file::version::LanceFileVersion;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
@@ -37,6 +37,34 @@ async fn legacy_indexed_filter_rejects_include_deleted_rows() {
             .to_string()
             .contains("Cannot include deleted rows in a scalar indexed scan")
     );
+}
+
+#[tokio::test]
+async fn deleted_rows_have_null_row_offsets() {
+    let dataset = indexed_dataset(LanceFileVersion::Stable).await;
+    let mut scan = dataset.scan();
+    scan.project(&["id", "_rowoffset"])
+        .unwrap()
+        .with_row_id()
+        .include_deleted_rows();
+    let rows = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        rows["_rowoffset"].as_primitive::<UInt64Type>(),
+        &UInt64Array::from(vec![Some(0), Some(1), None, Some(2), Some(3), Some(4)])
+    );
+
+    for (filter, expected) in [
+        ("_rowoffset < 3", vec![0, 1, 3]),
+        ("_rowoffset = 2 OR id = -1", vec![3]),
+        ("_rowoffset IS NULL", vec![2]),
+    ] {
+        let rows = scan.filter(filter).unwrap().try_into_batch().await.unwrap();
+        assert_eq!(
+            rows["id"].as_primitive::<Int32Type>().values(),
+            &expected,
+            "{filter}"
+        );
+    }
 }
 
 async fn indexed_dataset(version: LanceFileVersion) -> Dataset {

@@ -113,6 +113,11 @@ impl Error {
             // An exception is already in progress, so we don't need to throw another one.
             return;
         }
+        // A Java callback can leave its exception pending while Rust fails for another
+        // reason. JNI cannot build a second exception then, and Java gets the first one.
+        if env.exception_check().unwrap_or(false) {
+            return;
+        }
 
         if let JavaExceptionClass::AppendAlreadyCommittedException(version) = self.java_class {
             if let Err(error) = env

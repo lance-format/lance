@@ -142,9 +142,10 @@ async fn merge_insert_spills_carried_lineage(#[case] keys: Vec<u32>, #[case] spi
         .try_build()
         .unwrap();
     assert!(
-        job.can_use_create_plan(source.schema().as_ref())
+        job.plan_route(source.schema().as_ref())
             .await
             .unwrap()
+            .is_some()
     );
     let prepared = job.execute_uncommitted_batches(vec![source]).await.unwrap();
     let Operation::Update { new_fragments, .. } = &prepared.transaction.operation else {

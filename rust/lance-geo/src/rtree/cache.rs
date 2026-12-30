@@ -496,7 +496,7 @@ mod tests {
     use lance_index::scalar::lance_format::LanceIndexStore;
     use lance_index::scalar::registry::{BasicTrainer, VALUE_COLUMN_NAME};
     use lance_index::scalar::{ScalarIndex, SearchResult};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_select::RowAddrTreeMap;
 
     use super::*;
@@ -917,7 +917,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1013,7 +1013,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));

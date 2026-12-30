@@ -53,7 +53,11 @@ pub(super) async fn update(
     let (_, element_type) = get_vector_type(dataset.schema(), column)?;
     if !matches!(
         element_type,
-        DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::UInt8
+        DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Int8
+            | DataType::UInt8
     ) {
         return Err(Error::invalid_input(format!(
             "unsupported join vector element type {element_type}"
@@ -67,19 +71,25 @@ pub(super) async fn update(
         .centroids_array()
         .ok_or_else(|| Error::internal("join reference has no centroids"))?;
     let is_multivector = is_multivector_column(dataset.schema(), column)?;
-    let mut rows = Vec::with_capacity(partitions.len());
+    let concurrency = partition_scan_concurrency(dataset, sources);
+    let mut rows: Vec<(usize, RoaringTreemap)> = partitions
+        .iter()
+        .copied()
+        .map(|partition| (partition, RoaringTreemap::new()))
+        .collect();
     let mut source_removed_ids = vec![RoaringTreemap::new(); sources.len()];
-    for partition in partitions {
-        let mut ids = RoaringTreemap::new();
-        for (source, removed_ids) in sources.iter().zip(&mut source_removed_ids) {
-            let source_ids = partition_row_ids(std::slice::from_ref(source), partition).await?;
-            if !is_multivector && source.is_dataset_index {
-                *removed_ids |= &source_ids;
+    for_each_partition_row_ids(
+        sources,
+        &partitions,
+        concurrency,
+        |part_idx, source_idx, source_ids| {
+            if !is_multivector && sources[source_idx].is_dataset_index {
+                source_removed_ids[source_idx] |= &source_ids;
             }
-            ids |= source_ids;
-        }
-        rows.push((partition, ids));
-    }
+            rows[part_idx].1 |= source_ids;
+        },
+    )
+    .await?;
     // New values participate in the same whole-row reassignment as old values.
     let mut batches = input.open().await?;
     while let Some(batch) = batches.try_next().await? {
@@ -128,8 +138,13 @@ pub(super) async fn update(
     if !reassign_ids.is_empty() {
         // Count occurrences, not distinct ids: all subvectors of a reassigned
         // row leave every survivor before its new assignments consume room.
-        for (source, removed_ids) in sources.iter().zip(source_removed_ids) {
+        let mut filters = Vec::with_capacity(sources.len());
+        let mut active_sources = Vec::with_capacity(sources.len());
+        for (source_idx, (source, removed_ids)) in
+            sources.iter().zip(source_removed_ids).enumerate()
+        {
             let filter = source.old_data_filter().await?;
+            filters.push(filter);
             if !is_multivector
                 && source.is_dataset_index
                 && let Some(filter) = filter
@@ -145,30 +160,18 @@ pub(super) async fn update(
                     continue;
                 }
             }
-            for &partition in &kept {
-                if partition >= source.index.ivf_model().num_partitions() {
-                    continue;
-                }
-                let mut batches = source
-                    .index
-                    .partition_reader(partition, false, &NoOpMetricsCollector)
-                    .await?;
-                while let Some(batch) = batches.try_next().await? {
-                    let ids = row_ids(&batch)?;
-                    let allowed = filter.map(|filter| filter.filter_row_ids(ids));
-                    let count = ids
-                        .values()
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, id)| {
-                            reassign_ids.contains(**id)
-                                && allowed.as_ref().is_none_or(|allowed| allowed.value(*i))
-                        })
-                        .count();
-                    subtract_entries(&mut retained, partition, count)?;
-                }
-            }
+            active_sources.push(source_idx);
         }
+        subtract_kept_partition_occurrences(
+            sources,
+            &filters,
+            &active_sources,
+            &kept,
+            &reassign_ids,
+            concurrency,
+            &mut retained,
+        )
+        .await?;
         let mut batches = input.open().await?;
         while let Some(batch) = batches.try_next().await? {
             let transformer = transformer.clone();
@@ -216,6 +219,79 @@ pub(super) async fn update(
         multivector: is_multivector,
     };
     Ok((model, IvfUpdate::Join(Arc::new(assignment))))
+}
+
+async fn count_partition_occurrences(
+    source: &ExistingIndex,
+    partition: usize,
+    filter: Option<&OldIndexDataFilter>,
+    reassign_ids: &RoaringTreemap,
+) -> Result<usize> {
+    let mut count = 0usize;
+    let mut batches = source
+        .index
+        .partition_reader(partition, false, &NoOpMetricsCollector)
+        .await?;
+    while let Some(batch) = batches.try_next().await? {
+        let ids = row_ids(&batch)?;
+        let allowed = filter.map(|filter| filter.filter_row_ids(ids));
+        let batch_count = ids
+            .values()
+            .iter()
+            .enumerate()
+            .filter(|(i, id)| {
+                reassign_ids.contains(**id)
+                    && allowed.as_ref().is_none_or(|allowed| allowed.value(*i))
+            })
+            .count();
+        count = count
+            .checked_add(batch_count)
+            .ok_or_else(|| Error::invalid_input("join partition occurrence count overflow"))?;
+    }
+    Ok(count)
+}
+
+async fn subtract_kept_partition_occurrences(
+    sources: &[ExistingIndex],
+    filters: &[Option<&OldIndexDataFilter>],
+    active_sources: &[usize],
+    kept: &[usize],
+    reassign_ids: &RoaringTreemap,
+    concurrency: usize,
+    retained: &mut [usize],
+) -> Result<()> {
+    let mut active_idx = 0usize;
+    let mut kept_idx = 0usize;
+    let tasks = std::iter::from_fn(move || {
+        while active_idx < active_sources.len() {
+            let source_idx = active_sources[active_idx];
+            let num_partitions = sources[source_idx].index.ivf_model().num_partitions();
+            while kept_idx < kept.len() {
+                let partition = kept[kept_idx];
+                kept_idx += 1;
+                if partition < num_partitions {
+                    return Some((source_idx, partition));
+                }
+            }
+            active_idx += 1;
+            kept_idx = 0;
+        }
+        None
+    });
+    let mut counts = stream::iter(tasks.map(|(source_idx, partition)| {
+        let source = &sources[source_idx];
+        let filter = filters[source_idx];
+        async move {
+            let count =
+                count_partition_occurrences(source, partition, filter, reassign_ids).await?;
+            Ok::<_, Error>((partition, count))
+        }
+    }))
+    .buffered(concurrency.max(1));
+    while let Some((partition, count)) = counts.try_next().await? {
+        subtract_entries(retained, partition, count)?;
+    }
+    Ok(())
 }
 
 fn subtract_entries(sizes: &mut [usize], partition: usize, count: usize) -> Result<()> {
@@ -429,47 +505,66 @@ impl JoinAssignment {
         let sorted = sorted.map_err(Error::from).boxed();
         let assignment = self.clone();
         let room = self.room.clone();
-        let reassigned =
-            stream::try_unfold((sorted, room), move |(mut batches, room)| {
-                let assignment = assignment.clone();
-                let transformer = reference_transformer.clone();
-                let distances = distances.clone();
-                let mapping = old_to_new.clone();
-                async move {
-                    let Some(batch) = batches.try_next().await? else {
-                        return Ok(None);
+        let reassigned = stream::try_unfold((sorted, room), move |(mut batches, room)| {
+            let assignment = assignment.clone();
+            let transformer = reference_transformer.clone();
+            let distances = distances.clone();
+            let mapping = old_to_new.clone();
+            async move {
+                let Some(batch) = batches.try_next().await? else {
+                    return Ok(None);
+                };
+                let (batch, room) = spawn_cpu(move || {
+                    let batch = assignment.prepare(&batch, &transformer)?;
+                    let mut room = room;
+                    let parts = {
+                        let raw_vectors = batch
+                            .column_by_name(RAW_VECTOR)
+                            .ok_or_else(|| Error::internal("join routing has no raw vectors"))?
+                            .as_fixed_size_list();
+                        match raw_vectors.value_type() {
+                            DataType::Float16 => assignment.route::<Float16Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            DataType::Float32 => assignment.route::<Float32Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            DataType::Float64 => assignment.route::<Float64Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            DataType::Int8 => {
+                                let widened = raw_vectors.convert_to_floating_point()?;
+                                assignment
+                                    .route::<Float32Type>(&batch, &widened, &mut room, &mapping)?
+                            }
+                            DataType::UInt8 => assignment.route::<UInt8Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            dt => {
+                                return Err(Error::invalid_input(format!(
+                                    "unsupported join vector type {dt}"
+                                )));
+                            }
+                        }
                     };
-                    let (batch, room) =
-                        spawn_cpu(move || {
-                            let batch = assignment.prepare(&batch, &transformer)?;
-                            let mut room = room;
-                            let parts =
-                                match batch
-                                    .column_by_name(&assignment.column)
-                                    .ok_or_else(|| Error::internal("join input has no vectors"))?
-                                    .as_fixed_size_list()
-                                    .value_type()
-                                {
-                                    DataType::Float16 => assignment
-                                        .route::<Float16Type>(&batch, &mut room, &mapping)?,
-                                    DataType::Float32 => assignment
-                                        .route::<Float32Type>(&batch, &mut room, &mapping)?,
-                                    DataType::Float64 => assignment
-                                        .route::<Float64Type>(&batch, &mut room, &mapping)?,
-                                    DataType::UInt8 => assignment
-                                        .route::<UInt8Type>(&batch, &mut room, &mapping)?,
-                                    dt => {
-                                        return Err(Error::invalid_input(format!(
-                                            "unsupported join vector type {dt}"
-                                        )));
-                                    }
-                                };
-                            Ok((assignment.finish(batch, parts, &distances)?, room))
-                        })
-                        .await?;
-                    Ok(Some((batch, (batches, room))))
-                }
-            });
+                    Ok((assignment.finish(batch, parts, &distances)?, room))
+                })
+                .await?;
+                Ok(Some((batch, (batches, room))))
+            }
+        });
         Ok(new.chain(reassigned).boxed())
     }
 
@@ -561,16 +656,13 @@ impl JoinAssignment {
     fn route<T: ArrowPrimitiveType>(
         &self,
         batch: &RecordBatch,
+        vectors: &FixedSizeListArray,
         room: &mut [usize],
         mapping: &[Option<u32>],
     ) -> Result<Vec<u32>>
     where
         T::Native: Dot + L2 + Normalize,
     {
-        let vectors = batch
-            .column_by_name(RAW_VECTOR)
-            .ok_or_else(|| Error::internal("join routing has no raw vectors"))?
-            .as_fixed_size_list();
         let owners = batch
             .column_by_name(OWNER)
             .ok_or_else(|| Error::internal("join routing has no owners"))?
@@ -642,7 +734,7 @@ mod tests {
     use arrow_buffer::OffsetBuffer;
     use lance_index::vector::flat::index::{FlatIndex, FlatQuantizer};
     use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use uuid::Uuid;
 
     #[derive(Clone, Copy)]
@@ -698,7 +790,7 @@ mod tests {
                 enable_stable_row_ids: stable_ids,
                 // Avoid caching the entire tiny index file when it is opened,
                 // so survivor partition reads remain visible to the counter.
-                store_params: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     block_size: Some(64),
                     ..Default::default()
                 }),
@@ -732,6 +824,165 @@ mod tests {
                 source_batches[0].push(duplicate);
             }
         }
+        #[derive(Debug)]
+        struct CountingPartitionIndex {
+            inner: Arc<dyn VectorIndex>,
+            survivor_reads: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl lance_core::cache::DeepSizeOf for CountingPartitionIndex {
+            fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+                0
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl lance_index::Index for CountingPartitionIndex {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_index(self: Arc<Self>) -> Arc<dyn lance_index::Index> {
+                self
+            }
+
+            fn statistics(&self) -> Result<serde_json::Value> {
+                self.inner.statistics()
+            }
+
+            async fn prewarm(&self) -> Result<()> {
+                self.inner.prewarm().await
+            }
+
+            fn index_type(&self) -> lance_index::IndexType {
+                self.inner.index_type()
+            }
+
+            async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+                self.inner.calculate_included_frags().await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl VectorIndex for CountingPartitionIndex {
+            async fn search(
+                &self,
+                query: &lance_index::vector::Query,
+                pre_filter: Arc<dyn lance_index::prefilter::PreFilter>,
+                metrics: &dyn lance_index::metrics::MetricsCollector,
+            ) -> Result<RecordBatch> {
+                self.inner.search(query, pre_filter, metrics).await
+            }
+
+            fn find_partitions(
+                &self,
+                query: &lance_index::vector::Query,
+            ) -> Result<(UInt32Array, Float32Array)> {
+                self.inner.find_partitions(query)
+            }
+
+            fn total_partitions(&self) -> usize {
+                self.inner.total_partitions()
+            }
+
+            async fn search_in_partition(
+                &self,
+                partition_id: usize,
+                query: &lance_index::vector::Query,
+                pre_filter: Arc<dyn lance_index::prefilter::PreFilter>,
+                metrics: &dyn lance_index::metrics::MetricsCollector,
+            ) -> Result<RecordBatch> {
+                self.inner
+                    .search_in_partition(partition_id, query, pre_filter, metrics)
+                    .await
+            }
+
+            fn is_loadable(&self) -> bool {
+                self.inner.is_loadable()
+            }
+
+            fn use_residual(&self) -> bool {
+                self.inner.use_residual()
+            }
+
+            async fn load(
+                &self,
+                reader: Arc<dyn lance_io::traits::Reader>,
+                offset: usize,
+                length: usize,
+            ) -> Result<Box<dyn VectorIndex>> {
+                self.inner.load(reader, offset, length).await
+            }
+
+            async fn partition_reader(
+                &self,
+                partition_id: usize,
+                with_vector: bool,
+                metrics: &dyn lance_index::metrics::MetricsCollector,
+            ) -> Result<datafusion::execution::SendableRecordBatchStream> {
+                if partition_id != 0 {
+                    self.survivor_reads
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.inner
+                    .partition_reader(partition_id, with_vector, metrics)
+                    .await
+            }
+
+            fn supports_row_id_only_partition_reader(&self) -> bool {
+                self.inner.supports_row_id_only_partition_reader()
+            }
+
+            async fn to_batch_stream(
+                &self,
+                with_vector: bool,
+            ) -> Result<datafusion::execution::SendableRecordBatchStream> {
+                self.inner.to_batch_stream(with_vector).await
+            }
+
+            fn num_rows(&self) -> u64 {
+                self.inner.num_rows()
+            }
+
+            fn row_ids(&self) -> Box<dyn Iterator<Item = &'_ u64> + '_> {
+                self.inner.row_ids()
+            }
+
+            async fn remap(
+                &mut self,
+                mapping: &lance_core::utils::row_addr_remap::RowAddrRemap,
+            ) -> Result<()> {
+                let _ = mapping;
+                unimplemented!()
+            }
+
+            fn ivf_model(&self) -> &lance_index::vector::ivf::storage::IvfModel {
+                self.inner.ivf_model()
+            }
+
+            fn quantizer(&self) -> lance_index::vector::quantizer::Quantizer {
+                self.inner.quantizer()
+            }
+
+            fn partition_size(&self, part_id: usize) -> usize {
+                self.inner.partition_size(part_id)
+            }
+
+            fn sub_index_type(
+                &self,
+            ) -> (
+                lance_index::vector::v3::subindex::SubIndexType,
+                lance_index::vector::quantizer::QuantizationType,
+            ) {
+                self.inner.sub_index_type()
+            }
+
+            fn metric_type(&self) -> DistanceType {
+                self.inner.metric_type()
+            }
+        }
+
+        let survivor_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut sources = Vec::new();
         for batches in source_batches {
             let id = Uuid::new_v4();
@@ -755,9 +1006,9 @@ mod tests {
                 )))
                 .build()
                 .await?;
-            let index = Arc::new(
+            let inner: Arc<dyn VectorIndex> = Arc::new(
                 IVFIndex::<FlatIndex, FlatQuantizer>::try_new(
-                    dataset.table_state.object_store.clone(),
+                    dataset.table_state.storage.clone(),
                     dataset.indices_dir(),
                     id,
                     None,
@@ -768,7 +1019,11 @@ mod tests {
                 )
                 .await?,
             );
-            index.prewarm_partitions(&[0]).await?;
+            inner.prewarm_partitions(&[0]).await?;
+            let index: Arc<dyn VectorIndex> = Arc::new(CountingPartitionIndex {
+                inner,
+                survivor_reads: survivor_reads.clone(),
+            });
             let source = if matches!(
                 case,
                 SurvivorRows::UnknownCoverage | SurvivorRows::RepeatedOldRows
@@ -835,8 +1090,7 @@ mod tests {
                 .finish(dataset.session().spill_store())
                 .await?,
         );
-        let store = &dataset.table_state.object_store;
-        store.io_stats_incremental();
+        survivor_reads.store(0, std::sync::atomic::Ordering::SeqCst);
         let (model, update) = update(
             &dataset,
             "vec",
@@ -850,7 +1104,7 @@ mod tests {
             8,
         )
         .await?;
-        let reads = store.io_stats_incremental().read_iops;
+        let reads = survivor_reads.load(std::sync::atomic::Ordering::SeqCst);
         let assignment = update.join_assignment().unwrap();
         assert_eq!(model.num_partitions(), 2);
         assert_eq!(&assignment.room[1..], &expected_room);
@@ -988,6 +1242,108 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::serial(1)]
+    #[case::concurrent(3)]
+    #[tokio::test]
+    async fn subtract_kept_partition_occurrences_respects_concurrency_and_order(
+        #[case] concurrency: usize,
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let s0 = Arc::new(super::super::tests::MockPartitionIndex::new(
+            vec![
+                vec![vec![1, 2], vec![1]],
+                vec![vec![2, 3]],
+                vec![vec![4, 5]],
+                vec![vec![1, 1, 6]],
+            ],
+            HashMap::new(),
+            std::time::Duration::from_millis(20),
+            in_flight.clone(),
+            peak.clone(),
+        ));
+        let s1 = Arc::new(super::super::tests::MockPartitionIndex::new(
+            vec![vec![vec![2, 2]], vec![vec![3]], vec![vec![1, 4]]],
+            HashMap::new(),
+            std::time::Duration::from_millis(20),
+            in_flight,
+            peak.clone(),
+        ));
+        let sources = [
+            ExistingIndex::unfiltered(s0, true),
+            ExistingIndex::unfiltered(s1, true),
+        ];
+        let reassign_ids: RoaringTreemap = [1u64, 2, 3].into_iter().collect();
+        let filters = [None, None];
+        let active_sources = [0, 1];
+        let kept = [0, 1, 2, 3];
+        let mut retained = vec![10, 10, 10, 10];
+        subtract_kept_partition_occurrences(
+            &sources,
+            &filters,
+            &active_sources,
+            &kept,
+            &reassign_ids,
+            concurrency,
+            &mut retained,
+        )
+        .await?;
+        let peak = peak.load(Ordering::SeqCst);
+        if concurrency == 1 {
+            assert_eq!(peak, 1);
+        } else {
+            assert!(
+                peak > 1 && peak <= concurrency,
+                "unexpected peak_in_flight={peak}"
+            );
+        }
+        // Partition 0: s0 has 3 (1,2,1), s1 has 2 (2,2) => 10 - 5 = 5
+        // Partition 1: s0 has 2 (2,3), s1 has 1 (3) => 10 - 3 = 7
+        // Partition 2: s0 has 0, s1 has 1 (1) => 10 - 1 = 9
+        // Partition 3: s0 has 2 (1,1) => 10 - 2 = 8
+        assert_eq!(retained, vec![5, 7, 9, 8]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subtract_kept_partition_occurrences_preserves_partition_task_error_order() -> Result<()>
+    {
+        use std::sync::atomic::AtomicUsize;
+        let index = Arc::new(super::super::tests::MockPartitionIndex::new(
+            vec![vec![vec![1, 1]], vec![vec![1]], vec![vec![1]]],
+            HashMap::from([(2, "err-part-2".to_string())]),
+            std::time::Duration::from_millis(20),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let sources = [ExistingIndex::unfiltered(index, true)];
+        let reassign_ids: RoaringTreemap = [1u64].into_iter().collect();
+        let filters = [None];
+        let active_sources = [0];
+        let kept = [0, 1, 2];
+        // Partition 0 underflows (1 < 2), which must be reported before partition 2's error.
+        let mut retained = vec![1, 5, 5];
+        let err = subtract_kept_partition_occurrences(
+            &sources,
+            &filters,
+            &active_sources,
+            &kept,
+            &reassign_ids,
+            3,
+            &mut retained,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("join partition 0 cannot remove 2 entries"),
+            "got: {err}"
+        );
         Ok(())
     }
 }

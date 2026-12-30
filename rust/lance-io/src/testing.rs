@@ -1,51 +1,58 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 use std::fmt::{self, Display, Formatter};
+use std::future::Future;
+use std::ops::Range;
 
+use bytes::Bytes;
 use futures::stream::BoxStream;
 use lance_derive::async_trait;
 use mockall::mock;
-use object_store::{
+
+use crate::storage::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    Result as OSResult, path::Path,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
-use std::future::Future;
 
 mock! {
-    pub ObjectStore {}
+    pub StorageBackend {}
 
     #[async_trait]
-    impl OSObjectStore for ObjectStore {
-        async fn put_opts(&self, location: &Path, bytes: PutPayload, opts: PutOptions) -> OSResult<PutResult>;
+    impl StorageBackend for StorageBackend {
+        async fn put_opts(&self, location: &Path, bytes: PutPayload, opts: PutOptions) -> StorageResult<PutResult>;
         async fn put_multipart_opts(
             &self,
             location: &Path,
             opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>>;
+        ) -> StorageResult<Box<dyn MultipartUpload>>;
         fn get_opts<'life0, 'life1, 'async_trait>(
             &'life0 self,
             location: &'life1 Path,
             options: GetOptions
-        ) -> std::pin::Pin<Box<dyn Future<Output=OSResult<GetResult> > +Send+'async_trait> > where
+        ) -> std::pin::Pin<Box<dyn Future<Output=StorageResult<GetResult> > +Send+'async_trait> > where
         Self: 'async_trait,
         'life0: 'async_trait,
         'life1: 'async_trait;
-        fn delete_stream(&self, locations: BoxStream<'static, OSResult<Path>>) -> BoxStream<'static, OSResult<Path>>;
-        fn list<'a>(&'a self, prefix: Option<&'a Path>) -> BoxStream<'_, OSResult<ObjectMeta>>;
-        async fn list_with_delimiter<'a, 'b>(&'a self, prefix: Option<&'b Path>) -> OSResult<ListResult>;
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()>;
+        async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> StorageResult<Vec<Bytes>>;
+        fn delete_stream(&self, locations: BoxStream<'static, StorageResult<Path>>) -> BoxStream<'static, StorageResult<Path>>;
+        fn list<'a>(&'a self, prefix: Option<&'a Path>) -> BoxStream<'static, StorageResult<ObjectMeta>>;
+        fn list_with_offset<'a>(&'a self, prefix: Option<&'a Path>, offset: &'a Path) -> BoxStream<'static, StorageResult<ObjectMeta>>;
+        async fn list_with_delimiter<'a, 'b>(&'a self, prefix: Option<&'b Path>) -> StorageResult<ListResult>;
+        async fn list_paginated<'a, 'b>(&'a self, prefix: Option<&'b str>, options: PaginatedListOptions) -> StorageResult<PaginatedListResult>;
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()>;
+        async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()>;
     }
 }
 
-impl std::fmt::Debug for MockObjectStore {
+impl std::fmt::Debug for MockStorageBackend {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "MockObjectStore")
+        write!(f, "MockStorageBackend")
     }
 }
 
-impl Display for MockObjectStore {
+impl Display for MockStorageBackend {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "MockObjectStore")
+        write!(f, "MockStorageBackend")
     }
 }

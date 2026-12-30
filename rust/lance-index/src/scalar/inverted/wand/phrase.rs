@@ -14,7 +14,7 @@ use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
 
 use super::Wand;
 use super::doc_source::WandDocuments;
-use super::posting::{PositionCursor, PostingIterator};
+use super::posting::{PackedDeltaSeek, PositionCursor, PostingIterator};
 
 impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     fn current_doc_postings(&self) -> Vec<&PostingIterator> {
@@ -33,17 +33,35 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     }
 
     pub(super) fn check_positions(&self, slop: u32) -> Result<bool> {
+        self.check_positions_with_seeks(slop, None)
+    }
+
+    /// Phrase confirmation. `seeks` is aligned with `lead` when a shared or
+    /// wide-window caller already copied PackedDelta ranges; `None` is the
+    /// original no-seek path.
+    pub(super) fn check_positions_with_seeks(
+        &self,
+        slop: u32,
+        seeks: Option<&[Option<PackedDeltaSeek>]>,
+    ) -> Result<bool> {
         #[cfg(test)]
         {
             self.phrase_position_checks
                 .set(self.phrase_position_checks.get() + 1);
         }
         if slop == 0 {
+            if seeks.is_some() {
+                return self.exact_lead_positions_match(seeks);
+            }
             return self.check_exact_positions();
         }
 
         let slop = i64::from(slop);
-        let postings = self.current_doc_postings();
+        let postings = if seeks.is_some() {
+            self.lead.iter().map(|posting| posting.as_ref()).collect()
+        } else {
+            self.current_doc_postings()
+        };
         let scratch = self.memory.map(FtsSearchMemory::reservation);
         reserve_bytes(
             scratch.as_ref(),
@@ -52,7 +70,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         )?;
         let mut position_iters = postings
             .into_iter()
-            .map(PostingIterator::position_cursor)
+            .enumerate()
+            .map(|(index, posting)| {
+                posting.position_cursor_with_seek(
+                    seeks.and_then(|seeks| seeks.get(index).copied().flatten()),
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         if position_iters.len() < 2 {
             return Ok(position_iters
@@ -90,22 +113,37 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// is a parked `lead` iterator. Semantically identical to
     /// [`Self::check_exact_positions`].
     pub(super) fn check_exact_positions_bulk(&self) -> Result<bool> {
+        self.check_exact_positions_bulk_with_seeks(None)
+    }
+
+    /// Exact-phrase check that may use PackedDelta seeks copied for this call.
+    /// `seeks` is aligned with `lead` when present.
+    pub(super) fn check_exact_positions_bulk_with_seeks(
+        &self,
+        seeks: Option<&[Option<PackedDeltaSeek>]>,
+    ) -> Result<bool> {
         #[cfg(test)]
         {
             self.phrase_position_checks
                 .set(self.phrase_position_checks.get() + 1);
         }
+        self.exact_lead_positions_match(seeks)
+    }
+
+    fn exact_lead_positions_match(
+        &self,
+        seeks: Option<&[Option<PackedDeltaSeek>]>,
+    ) -> Result<bool> {
         let scratch = self.memory.map(FtsSearchMemory::reservation);
         exact_phrase_positions_match(
             self.lead.len(),
             scratch.as_ref(),
+            |index| self.lead[index].doc_frequency().unwrap_or(u32::MAX),
             |index| {
-                self.lead[index]
-                    .doc()
-                    .map(|doc| doc.frequency())
-                    .unwrap_or(u32::MAX)
+                self.lead[index].position_cursor_with_seek(
+                    seeks.and_then(|seeks| seeks.get(index).copied().flatten()),
+                )
             },
-            |index| self.lead[index].position_cursor(),
         )
     }
 
@@ -119,12 +157,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         exact_phrase_positions_match(
             postings.len(),
             scratch.as_ref(),
-            |index| {
-                postings[index]
-                    .doc()
-                    .map(|doc| doc.frequency())
-                    .unwrap_or(u32::MAX)
-            },
+            |index| postings[index].doc_frequency().unwrap_or(u32::MAX),
             |index| postings[index].position_cursor(),
         )
     }
@@ -148,18 +181,34 @@ fn exact_phrase_positions_match<'a>(
     if num_clauses > MAX_INLINE_CLAUSES {
         reserve_bytes(
             memory,
-            num_clauses * (size_of::<usize>() + size_of::<Option<PositionCursor<'_>>>()),
+            num_clauses
+                * (size_of::<(u32, usize)>()
+                    + size_of::<usize>()
+                    + size_of::<Option<PositionCursor<'_>>>()),
         )?;
-        let mut order: Vec<usize> = (0..num_clauses).collect();
-        order.sort_unstable_by_key(|&index| frequency(index));
+        let mut keyed: Vec<(u32, usize)> = (0..num_clauses)
+            .map(|index| (frequency(index), index))
+            .collect();
+        keyed.sort_unstable();
+        let order: Vec<usize> = keyed.into_iter().map(|(_, index)| index).collect();
         let mut cursors: Vec<Option<PositionCursor<'a>>> = (0..num_clauses).map(|_| None).collect();
         return exact_phrase_scan(&order, &mut cursors, decode);
     }
-    let mut order = [0usize; MAX_INLINE_CLAUSES];
-    for (index, slot) in order.iter_mut().enumerate().take(num_clauses) {
-        *slot = index;
+    const {
+        assert!(MAX_INLINE_CLAUSES <= 256);
     }
-    order[..num_clauses].sort_unstable_by_key(|&index| frequency(index));
+    // Prefetch each clause's frequency once into a packed `u64` (`freq << 8 | index`)
+    // so small-slice sorting uses primitive integer comparisons in registers rather
+    // than re-reading `PostingIterator` state on every comparator call.
+    let mut keyed = [0u64; MAX_INLINE_CLAUSES];
+    for (index, slot) in keyed.iter_mut().enumerate().take(num_clauses) {
+        *slot = (u64::from(frequency(index)) << 8) | (index as u64);
+    }
+    keyed[..num_clauses].sort_unstable();
+    let mut order = [0usize; MAX_INLINE_CLAUSES];
+    for (dst, &packed) in order.iter_mut().zip(&keyed[..num_clauses]) {
+        *dst = (packed & 0xff) as usize;
+    }
     let mut cursors: [Option<PositionCursor<'a>>; MAX_INLINE_CLAUSES] =
         std::array::from_fn(|_| None);
     exact_phrase_scan(&order[..num_clauses], &mut cursors, decode)

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use datafusion::execution::SendableRecordBatchStream;
 use lance_derive::async_trait;
+use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_index::{
     FtsPrewarmResult, IndexParams, IndexType, PrewarmOptions, optimize::OptimizeOptions,
 };
@@ -16,7 +17,39 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::index::segment_merge::{IndexMergePlan, IndexMergeResult};
 use crate::{Error, Result};
+
+/// Per-call options for [`DatasetIndexExt::merge_existing_index_segments_with_options`].
+/// By default the merge uses a no-op progress callback.
+///
+/// ```
+/// # use lance::index::{IndexBuildProgress, MergeIndexSegmentsOptions};
+/// # use std::sync::Arc;
+/// # fn options(progress: Arc<dyn IndexBuildProgress>) {
+/// let options = MergeIndexSegmentsOptions::default().with_progress(progress);
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct MergeIndexSegmentsOptions {
+    pub(super) progress: Arc<dyn IndexBuildProgress>,
+}
+
+impl Default for MergeIndexSegmentsOptions {
+    fn default() -> Self {
+        Self {
+            progress: noop_progress(),
+        }
+    }
+}
+
+impl MergeIndexSegmentsOptions {
+    /// Observe stages and optional file copies for this merge.
+    pub fn with_progress(mut self, progress: Arc<dyn IndexBuildProgress>) -> Self {
+        self.progress = progress;
+        self
+    }
+}
 
 /// Statistics for one physical index segment, collected at a dataset read version.
 ///
@@ -464,7 +497,8 @@ pub trait DatasetIndexExt {
     ) -> Self::IndexBuilder<'a>;
 
     /// Create a read-only builder for constructing an uncommitted [`IndexSegment`]
-    /// from an immutable [`crate::Dataset`] without touching manifest index metadata.
+    /// from an immutable [`crate::Dataset`] without mutating manifest index metadata
+    /// (scalar builds also avoid reading manifest index metadata).
     fn index_segment_builder<'a>(
         &'a self,
         columns: &'a [&'a str],
@@ -708,11 +742,101 @@ pub trait DatasetIndexExt {
         ))
     }
 
+    /// Plan a distributed merge of an index's segments.
+    ///
+    /// Groups the segments of `index_name` into tasks of `segments_per_task`
+    /// (at least 2). Workers run tasks with [`Self::execute_index_merge_task`]
+    /// and the coordinator publishes the results with
+    /// [`Self::commit_index_merge_results`]. Tasks cover disjoint fragments,
+    /// so workers never contend.
+    ///
+    /// The returned [`IndexMergePlan`] pins the read version, the exact source
+    /// segment UUIDs, each source's base-aware location and claimed coverage,
+    /// and a fingerprint of the index model. Workers revalidate against that
+    /// snapshot, and the commit compare-and-swaps the exact source set, which
+    /// is what makes a plan built at version V safe to publish at V+n.
+    ///
+    /// Only vector indexes can be planned. Planning any other index family
+    /// fails with a not supported error.
+    ///
+    /// `max_segments_to_merge` bounds the plan to the newest qualifying
+    /// segments, and `None` plans every segment.
+    async fn plan_index_segment_merge(
+        &self,
+        _index_name: &str,
+        _segments_per_task: usize,
+        _max_segments_to_merge: Option<usize>,
+    ) -> Result<IndexMergePlan> {
+        Err(Error::not_supported(
+            "index segment merge planning is not supported by this dataset implementation"
+                .to_owned(),
+        ))
+    }
+
+    /// Run one task of an [`IndexMergePlan`] and report what it produced.
+    ///
+    /// Reopens the dataset at the plan's pinned read version, then validates
+    /// the task against that snapshot before writing. Safe to retry: each
+    /// attempt writes its own output and reports a distinct attempt id.
+    async fn execute_index_merge_task(
+        &self,
+        _plan: &IndexMergePlan,
+        _task_id: u32,
+    ) -> Result<IndexMergeResult> {
+        Err(Error::not_supported(
+            "index segment merge execution is not supported by this dataset implementation"
+                .to_owned(),
+        ))
+    }
+
+    /// Publish the merged segments of one fan-out round.
+    ///
+    /// Compare-and-swaps the exact source segments named by `results` and
+    /// treats worker reports as untrusted: output files are checked against
+    /// the store, the segment is opened through the production vector index
+    /// reader, and its durable model and row identity are fenced to the task.
+    async fn commit_index_merge_results(
+        &mut self,
+        _plan: &IndexMergePlan,
+        _results: Vec<IndexMergeResult>,
+    ) -> Result<()> {
+        Err(Error::not_supported(
+            "index segment merge commit is not supported by this dataset implementation".to_owned(),
+        ))
+    }
+
     /// Merge one or more existing uncommitted index segments into a single uncommitted segment.
     async fn merge_existing_index_segments(
         &self,
         source_segments: Vec<IndexMetadata>,
     ) -> Result<IndexMetadata>;
+
+    /// Like [`Self::merge_existing_index_segments`], with per-merge options.
+    ///
+    /// Progress is best effort and varies by index type and execution path.
+    /// Promoting a single segment may emit no callbacks. FTS partition rewrites
+    /// can report stages without calling [`IndexBuildProgress::copy_observer`].
+    /// Native copies report only the start and validation boundaries for byte
+    /// progress. A lack of callbacks does not imply a stalled merge.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result, index::{DatasetIndexExt, MergeIndexSegmentsOptions}};
+    /// # use lance_table::format::IndexMetadata;
+    /// # async fn merge(dataset: &Dataset, segments: Vec<IndexMetadata>) -> Result<()> {
+    /// let options = MergeIndexSegmentsOptions::default();
+    /// let merged = dataset.merge_existing_index_segments_with_options(segments, &options).await?;
+    /// # Ok(()) }
+    /// ```
+    async fn merge_existing_index_segments_with_options(
+        &self,
+        _source_segments: Vec<IndexMetadata>,
+        _options: &MergeIndexSegmentsOptions,
+    ) -> Result<IndexMetadata> {
+        Err(Error::not_supported(
+            "index segment merge options are not supported by this dataset implementation"
+                .to_owned(),
+        ))
+    }
 
     /// Commit one or more existing physical index segments as a logical index.
     ///

@@ -140,20 +140,14 @@ async fn cleanup_keeps_files_read_by_legacy_branches() {
     // Lance 2.x and earlier write branch files with neither `identifier` nor `metadata`.
     for name in ["legacy", "legacy/child"] {
         let path = branch_contents_path(&main.table_state.base, name);
-        let mut contents: serde_json::Value = serde_json::from_slice(
-            &main
-                .table_state
-                .object_store
-                .read_one_all(&path)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let mut contents: serde_json::Value =
+            serde_json::from_slice(&main.table_state.storage.read_one_all(&path).await.unwrap())
+                .unwrap();
         let contents_map = contents.as_object_mut().unwrap();
         contents_map.remove("identifier");
         contents_map.remove("metadata");
         main.table_state
-            .object_store
+            .storage
             .put(&path, &serde_json::to_vec(&contents).unwrap())
             .await
             .unwrap();
@@ -223,8 +217,7 @@ async fn cleanup_preserves_child_after_source_manifest_failure(
     } else {
         parent
             .table_state
-            .object_store
-            .inner
+            .storage
             .delete(&source_manifest)
             .await
             .unwrap();

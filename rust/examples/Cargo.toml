@@ -43,7 +43,6 @@ lance-index = { workspace = true }
 lance-core = { workspace = true }
 lance-linalg = { workspace = true }
 lance-datagen = { workspace = true }
-object_store = {workspace = true}
 tempfile = { workspace = true }
 tokio = { workspace = true }
 all_asserts.workspace = true

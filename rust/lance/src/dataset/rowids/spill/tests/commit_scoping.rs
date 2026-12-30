@@ -226,7 +226,7 @@ async fn commit_lineage_reads_only_touched_fragment(#[case] mode: Option<MergeIn
         ROW_LAST_UPDATED_AT_VERSION_FIELD_ID
     };
     let parent = fresh_parent(uri).await;
-    let store = parent.object_store(None).await.unwrap();
+    let store = parent.storage(None).await.unwrap();
     store.io_stats_incremental();
     let result = CommitBuilder::new(Arc::new(parent))
         .execute(transaction)
@@ -294,7 +294,7 @@ async fn legacy_commit_stops_after_proving_early_source_with_tombstones() {
     ));
 
     let parent = fresh_parent(uri).await;
-    let store = parent.object_store(None).await.unwrap();
+    let store = parent.storage(None).await.unwrap();
     store.io_stats_incremental();
     let result = commit_update(parent, staged).await.unwrap();
     let stats = store.io_stats_incremental();
@@ -377,7 +377,7 @@ async fn legacy_commit_finds_tombstoned_source_outside_update_fragments() {
         .unwrap()
         .unwrap();
     let parent = fresh_parent(uri).await;
-    let store = parent.object_store(None).await.unwrap();
+    let store = parent.storage(None).await.unwrap();
     store.io_stats_incremental();
     let result = CommitBuilder::new(Arc::new(parent))
         .execute(transaction)
@@ -397,7 +397,7 @@ async fn legacy_commit_finds_tombstoned_source_outside_update_fragments() {
     // tombstone must still be considered as the earlier physical source.
     let staged = stage_update(&result, key, MergeInsertWriteMode::RewriteRows).await;
     let parent = fresh_parent(uri).await;
-    let store = parent.object_store(None).await.unwrap();
+    let store = parent.storage(None).await.unwrap();
     store.io_stats_incremental();
     let result = commit_update(parent, staged).await.unwrap();
     let stats = store.io_stats_incremental();

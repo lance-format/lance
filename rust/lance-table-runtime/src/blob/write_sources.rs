@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::BlobFile;
 use crate::blob::BlobDescriptor;
@@ -44,7 +44,7 @@ impl BlobWriteSources {
     ///
     /// ```
     /// use lance_table_runtime::blob::BlobWriteSources;
-    /// use object_store::path::Path;
+    /// use lance_io::storage::Path;
     ///
     /// # fn example() -> lance_core::Result<()> {
     /// let mut sources = BlobWriteSources::default();

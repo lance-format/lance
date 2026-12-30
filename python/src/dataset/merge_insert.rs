@@ -168,6 +168,11 @@ impl MergeInsertBuilder {
         Ok(slf)
     }
 
+    pub fn use_index_join(mut slf: PyRefMut<'_, Self>, use_index_join: bool) -> PyRefMut<'_, Self> {
+        slf.builder.use_index_join(use_index_join);
+        slf
+    }
+
     pub fn write_mode<'a>(mut slf: PyRefMut<'a, Self>, mode: &str) -> PyResult<PyRefMut<'a, Self>> {
         let mode = match mode {
             "auto" => MergeInsertWriteMode::Auto,
@@ -212,7 +217,7 @@ impl MergeInsertBuilder {
 
         let (new_dataset, stats) = rt()
             .spawn(Some(py), job.execute_reader(new_data))?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
 
         set_committed_dataset(self.dataset.bind(py), new_dataset);
 
@@ -251,7 +256,7 @@ impl MergeInsertBuilder {
 
         let (new_dataset, stats) = rt()
             .spawn(Some(py), job.execute_provider(provider))?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         set_committed_dataset(self.dataset.bind(py), new_dataset);
         Ok(Self::build_stats(&stats, py)?.into())
     }
@@ -265,7 +270,7 @@ impl MergeInsertBuilder {
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         let (dataset, stats) = rt()
             .spawn(Some(py), job.execute_dataset(source))?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         set_committed_dataset(self.dataset.bind(py), dataset);
         Ok(Self::build_stats(&stats, py)?.into())
     }
@@ -289,7 +294,7 @@ impl MergeInsertBuilder {
 
         let (new_dataset, stats) = rt()
             .spawn(Some(py), job.execute_batches(batches))?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
 
         set_committed_dataset(self.dataset.bind(py), new_dataset);
 
@@ -653,6 +658,10 @@ impl MergeInsertBuilder {
                 lance::dataset::MergeInsertJoinStrategy::Hash(mode) => {
                     value.set_item("strategy", "hash")?;
                     value.set_item("partition_mode", format!("{mode:?}"))?;
+                }
+                lance::dataset::MergeInsertJoinStrategy::Index => {
+                    value.set_item("strategy", "index")?;
+                    value.set_item("partition_mode", py.None())?;
                 }
                 lance::dataset::MergeInsertJoinStrategy::SortMerge => {
                     value.set_item("strategy", "sort_merge")?;

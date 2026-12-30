@@ -49,6 +49,13 @@ impl Updater {
         self.inner.allow_external_blob_outside_bases();
     }
 
+    pub(super) fn set_file_writer_options(
+        &mut self,
+        options: lance_file::writer::FileWriterOptions,
+    ) {
+        self.inner.set_file_writer_options(options);
+    }
+
     /// Update one batch.
     ///
     /// An error leaves the updater in an unspecified state: the deletion restorer may

@@ -170,7 +170,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let writer = fs.storage.create(&fs.tmp_path).await.unwrap();
         let mut writer = versions::create_writer(
             version,
             writer,
@@ -191,7 +191,7 @@ mod tests {
         let seen = Arc::new(OnceLock::new());
         let observed = seen.clone();
         let scheduler = ScanScheduler::new_with_file_tail_observer(
-            fs.object_store.clone(),
+            fs.storage.clone(),
             SchedulerConfig::default_for_testing(),
             Arc::new(move |_, len, bytes| {
                 observed.get_or_init(|| (len, bytes.clone()));

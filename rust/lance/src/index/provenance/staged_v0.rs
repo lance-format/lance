@@ -34,12 +34,33 @@ pub(super) async fn fresh_fragments_with_build_receipts(
     segments: &[IndexMetadata],
     local_built_indices: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
+    let (sources, unverified) =
+        sources_with_build_receipts(dataset, reuse, segments, local_built_indices).await?;
+    let mut history = History::new(dataset).await?;
+    fragments_with_freshness(
+        &mut history,
+        reuse,
+        &sources,
+        unverified,
+        Freshness::Verified,
+    )
+    .await
+}
+
+/// Only proven contributions can supply postings. Publication also needs
+/// the rejected fragments to invalidate destinations with incomplete inputs.
+pub(super) async fn sources_with_build_receipts(
+    dataset: &Dataset,
+    reuse: &CompactFragReuseIndex,
+    segments: &[IndexMetadata],
+    local_built_indices: &[IndexMetadata],
+) -> Result<(Vec<IndexMetadata>, RoaringBitmap)> {
     let registered = dataset
         .table_view()
         .to_table()
         .load_index_metadata()
         .await?;
-    let mut history = History::new(dataset).await?;
+
     let mut sources = Vec::with_capacity(segments.len());
     let mut unverified = RoaringBitmap::new();
     for mut segment in segments.iter().cloned() {
@@ -137,14 +158,7 @@ pub(super) async fn fresh_fragments_with_build_receipts(
         }
         sources.push(segment);
     }
-    fragments_with_freshness(
-        &mut history,
-        reuse,
-        &sources,
-        unverified,
-        Freshness::Verified,
-    )
-    .await
+    Ok((sources, unverified))
 }
 
 pub(super) struct ValidatedBuild {
@@ -263,6 +277,19 @@ async fn validate_build_from_record(
     else {
         return Ok(None);
     };
+    let physical = physical_coverage(dataset, segment, record, &built).await?;
+    Ok(Some(ValidatedBuild {
+        snapshot: Arc::new(Snapshot::new(built)),
+        physical,
+    }))
+}
+
+pub(super) async fn physical_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    record: StagedCoverageRecord,
+    built: &Dataset,
+) -> Result<RoaringBitmap> {
     let mut physical: RoaringBitmap = record.fragments.into_iter().collect();
     if let Some(zones) = stored_zone_fragments(dataset, segment).await? {
         let empty_live: RoaringBitmap = built
@@ -273,10 +300,7 @@ async fn validate_build_from_record(
             .collect();
         physical &= zones | empty_live;
     }
-    Ok(Some(ValidatedBuild {
-        snapshot: Arc::new(Snapshot::new(built)),
-        physical,
-    }))
+    Ok(physical)
 }
 
 impl ValidatedBuild {
@@ -820,7 +844,14 @@ async fn supports_v0_translation(dataset: &Dataset, segment: &IndexMetadata) -> 
                 return Ok(false);
             };
             Ok(json.target_details.as_ref().is_some_and(|target| {
-                SCALAR_INDEX_PLUGIN_REGISTRY
+                !matches!(
+                    IndexDetailsType::from_url(&target.type_url),
+                    Some(
+                        IndexDetailsType::Json
+                            | IndexDetailsType::Vector
+                            | IndexDetailsType::Inverted
+                    )
+                ) && SCALAR_INDEX_PLUGIN_REGISTRY
                     .get_plugin_by_details(target)
                     .is_ok_and(|plugin| {
                         plugin.supports_staged_v0_translation()

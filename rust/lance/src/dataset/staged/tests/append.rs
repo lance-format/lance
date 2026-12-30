@@ -1628,10 +1628,7 @@ async fn test_append_routes_files_to_a_committed_base() {
 
     tx.commit().await.unwrap();
     let reopened = crate::DatasetBuilder::from_uri(primary_uri.as_str())
-        .with_base_store_params(
-            registered_uri,
-            lance_io::object_store::ObjectStoreParams::default(),
-        )
+        .with_base_store_params(registered_uri, lance_io::storage::StorageParams::default())
         .load()
         .await
         .unwrap();
@@ -2063,10 +2060,7 @@ async fn test_staged_append_failed_step_reclaims_target_base_and_blob_artifacts_
 
     let committed = tx.commit().await.unwrap();
     let reopened = crate::DatasetBuilder::from_uri(primary_uri.as_str())
-        .with_base_store_params(
-            registered_uri,
-            lance_io::object_store::ObjectStoreParams::default(),
-        )
+        .with_base_store_params(registered_uri, lance_io::storage::StorageParams::default())
         .load()
         .await
         .unwrap();

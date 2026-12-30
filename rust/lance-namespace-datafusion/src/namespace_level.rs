@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use lance::dataset::builder::DatasetBuilder;
+use lance::session::Session;
 use lance::{Dataset, Result};
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{ListNamespacesRequest, ListTablesRequest};
@@ -136,13 +137,24 @@ impl NamespaceLevel {
 
     /// Load a Lance dataset for the given table name in this namespace.
     pub async fn load_dataset(&self, table_name: &str) -> Result<Dataset> {
-        DatasetBuilder::from_namespace(
+        self.load_dataset_in(table_name, None).await
+    }
+
+    /// [`Self::load_dataset`], with the caches of `session` if given.
+    pub(crate) async fn load_dataset_in(
+        &self,
+        table_name: &str,
+        session: Option<Arc<Session>>,
+    ) -> Result<Dataset> {
+        let mut builder = DatasetBuilder::from_namespace(
             Arc::clone(&self.root),
             self.child_id(table_name.to_string()),
         )
-        .await?
-        .load()
-        .await
+        .await?;
+        if let Some(session) = session {
+            builder = builder.with_session(session);
+        }
+        builder.load().await
     }
 }
 

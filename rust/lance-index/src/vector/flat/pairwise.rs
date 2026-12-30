@@ -96,7 +96,7 @@ impl PairScorer for FlatPairScorer {
     }
 
     fn stage(&self, source: &RecordBatch, rows: Range<usize>) -> Result<Vec<(Field, ArrayRef)>> {
-        let (field, vectors) = source
+        let (field, mut vectors) = source
             .schema()
             .column_with_name(self.column)
             .map(|(index, field)| {
@@ -106,6 +106,11 @@ impl PairScorer for FlatPairScorer {
                 )
             })
             .ok_or_else(|| Error::internal(format!("flat batch missing {}", self.column)))?;
+        if let Some(fsl) = vectors.as_fixed_size_list_opt()
+            && let Some(zeroed) = super::storage::zeroed_flat_vectors(fsl)
+        {
+            vectors = Arc::new(zeroed) as ArrayRef;
+        }
         let mut columns = vec![(field, vectors.clone())];
         if self.metric == DistanceType::Cosine {
             let values = vectors
@@ -854,5 +859,68 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    }
+
+    #[test]
+    fn test_flat_pairwise_treats_child_nulls_as_zero() {
+        let nulls = Some(arrow::buffer::NullBuffer::from(vec![
+            true, true, true, false,
+        ]));
+        let f16_values: ArrayRef = Arc::new(arrow_array::Float16Array::new(
+            vec![
+                f16::from_f32(0.0),
+                f16::from_f32(1.0),
+                f16::from_f32(1.0),
+                f16::from_f32(2.0),
+            ]
+            .into(),
+            nulls.clone(),
+        ));
+        let f32_values: ArrayRef = Arc::new(arrow_array::Float32Array::new(
+            vec![0.0_f32, 1.0, 1.0, 2.0].into(),
+            nulls.clone(),
+        ));
+        let f64_values: ArrayRef = Arc::new(arrow_array::Float64Array::new(
+            vec![0.0_f64, 1.0, 1.0, 2.0].into(),
+            nulls.clone(),
+        ));
+
+        for (label, values) in [
+            ("f16", f16_values),
+            ("f32", f32_values),
+            ("f64", f64_values),
+        ] {
+            let batch = source(values, 2);
+            for (metric, expected) in [
+                (DistanceType::Cosine, 1.0_f32),
+                (DistanceType::L2, 2.0_f32),
+                (DistanceType::Dot, 1.0_f32),
+            ] {
+                let scorer = FlatPairScorer::new(FLAT_COLUMN, batch.schema_ref(), metric).unwrap();
+                let actual = score_all(&scorer, &batch);
+                assert!(
+                    (actual[0][1] - expected).abs() < 1e-5,
+                    "{label} {metric:?}: expected {expected}, got {}",
+                    actual[0][1]
+                );
+                assert!(
+                    (actual[1][0] - expected).abs() < 1e-5,
+                    "{label} {metric:?} reverse: expected {expected}, got {}",
+                    actual[1][0]
+                );
+            }
+        }
+
+        let bin_values: ArrayRef = Arc::new(arrow_array::UInt8Array::new(
+            vec![1_u8, 0, 1, 0xFF].into(),
+            nulls,
+        ));
+        let bin_batch = source(bin_values, 2);
+        let scorer =
+            FlatPairScorer::new(FLAT_COLUMN, bin_batch.schema_ref(), DistanceType::Hamming)
+                .unwrap();
+        let actual = score_all(&scorer, &bin_batch);
+        assert_eq!(actual[0][1], 0.0);
+        assert_eq!(actual[1][0], 0.0);
     }
 }

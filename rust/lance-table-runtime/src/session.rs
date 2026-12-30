@@ -5,13 +5,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use lance_core::cache::{CacheMetricsKind, LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
-use lance_io::object_store::ObjectStoreRegistry;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::spill::{LocalSpillStore, SpillStore};
+use lance_io::storage::StorageRegistry;
 use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
 use crate::manifest::loads::ManifestLoads;
+use crate::rowids::RowIdFragmentRegistry;
 
 /// Access policy for external blob descriptors that do not name a registered base.
 ///
@@ -48,9 +49,13 @@ pub struct TableSession {
     metadata_cache_is_shared: bool,
     recent_manifest_versions: Arc<Mutex<RecentManifestVersions>>,
     index_cache: LanceCache,
-    store_registry: Arc<ObjectStoreRegistry>,
+    row_id_fragment_registry: Arc<RowIdFragmentRegistry>,
+    store_registry: Arc<StorageRegistry>,
     spill_store: Arc<dyn SpillStore>,
     pub(crate) require_manifest_etag: bool,
+    // A handle rebound to another backend keeps its URI. Reapply its cache
+    // scope when the caller replaces the session, including after checkout.
+    storage_scope: Option<Arc<str>>,
     unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     index_metadata_observer: Option<fn(&Manifest, &[IndexMetadata])>,
     /// Bounds the memory that reads of this session's tables hold.
@@ -66,7 +71,7 @@ impl TableSession {
     pub fn with_caches(
         index_cache: LanceCache,
         metadata_cache: LanceCache,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         let initial_epoch = metadata_cache.clear_epoch();
         Self {
@@ -78,9 +83,11 @@ impl TableSession {
                 ..Default::default()
             })),
             index_cache,
+            row_id_fragment_registry: Default::default(),
             store_registry,
             spill_store: Arc::new(LocalSpillStore::default()),
             require_manifest_etag: false,
+            storage_scope: None,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
             read_budget: None,
             index_metadata_observer: None,
@@ -174,6 +181,21 @@ impl TableSession {
         }
     }
 
+    pub(crate) fn with_storage_scope(&self, scope: Arc<str>) -> Arc<Self> {
+        let mut scoped = self.with_cache_identity(Some(&scope));
+        scoped.storage_scope = Some(scope);
+        Arc::new(scoped)
+    }
+
+    pub(crate) fn preserve_storage_scope(&self, session: Arc<Self>) -> Arc<Self> {
+        match &self.storage_scope {
+            Some(scope) if session.storage_scope.as_ref() != Some(scope) => {
+                session.with_storage_scope(scope.clone())
+            }
+            _ => session,
+        }
+    }
+
     /// Scope both caches to a snapshot identity. An unknown identity disables
     /// caching for this handle, so discovery cannot evict reusable entries.
     /// A scoped manifest read also needs an ETag to distinguish two commits
@@ -205,6 +227,11 @@ impl TableSession {
             manifest_loads: Default::default(),
             metadata_cache: GlobalMetadataCache(metadata_cache),
             index_cache: scope(&self.index_cache, CacheMetricsKind::Index),
+            row_id_fragment_registry: match identity {
+                Some(_) => self.row_id_fragment_registry.clone(),
+                // Disabled caches start at the root namespace on a fresh backend.
+                None => Default::default(),
+            },
             ..self.clone()
         }
     }
@@ -251,8 +278,14 @@ impl TableSession {
         &self.index_cache
     }
 
+    /// Row ID lookups being prepared or used by tables of this session.
+    #[doc(hidden)]
+    pub fn row_id_fragment_registry(&self) -> &RowIdFragmentRegistry {
+        &self.row_id_fragment_registry
+    }
+
     /// The registry used to resolve primary and additional object stores.
-    pub fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+    pub fn store_registry(&self) -> Arc<StorageRegistry> {
         self.store_registry.clone()
     }
 
@@ -273,6 +306,17 @@ impl TableSession {
     /// Borrow the shared spill store configured by [Self::set_spill_store].
     pub fn spill_store(&self) -> &dyn SpillStore {
         self.spill_store.as_ref()
+    }
+
+    /// Share the configured scratch store with a resource-owned operation.
+    ///
+    /// ```
+    /// # fn example(session: &lance_table_runtime::session::TableSession) {
+    /// let scratch = session.shared_spill_store();
+    /// # }
+    /// ```
+    pub fn shared_spill_store(&self) -> Arc<dyn SpillStore> {
+        self.spill_store.clone()
     }
 
     /// Set the policy for external blob descriptors without a registered base.
@@ -332,9 +376,8 @@ impl Default for TableSession {
                 CacheMetricsKind::Index,
             ),
             LanceCache::with_backend_and_metrics_kind(
-                Arc::new(QuickCacheBackend::with_shard_policy(
+                Arc::new(QuickCacheBackend::with_shared_capacity(
                     DEFAULT_METADATA_CACHE_SIZE,
-                    QuickCacheShardPolicy::Recommended,
                 )),
                 CacheMetricsKind::Metadata,
             ),

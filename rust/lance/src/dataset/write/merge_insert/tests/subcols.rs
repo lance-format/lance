@@ -779,7 +779,7 @@ async fn test_merge_insert_subcols_v2_bloom_filter() {
         .clone()
         .expect("transaction file must be written");
     let tx_read = read_transaction_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset.table_state.base,
         &tx_path,
     )
@@ -1358,7 +1358,7 @@ async fn test_merge_insert_subcols_in_place_rebase_over_overlay() {
         .clone()
         .join("data")
         .join("overlay.lance");
-    let obj_writer = ds.table_state.object_store.create(&path).await.unwrap();
+    let obj_writer = ds.table_state.storage.create(&path).await.unwrap();
     let mut writer = lance_file::versions::v2_1::create_writer(
         obj_writer,
         overlay_schema,

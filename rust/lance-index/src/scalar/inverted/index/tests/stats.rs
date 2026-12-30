@@ -241,7 +241,7 @@ async fn load_counted_v2_index_with_counter(
 ) -> (Arc<InvertedIndex>, Arc<PostingMetadataCounter>, TempObjDir) {
     let tmpdir = TempObjDir::default();
     let inner_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -313,7 +313,7 @@ async fn test_prepare_bm25_query_fetches_segment_stats_concurrently() {
 
     let window = indices
         .iter()
-        .map(|index| index.store.io_parallelism())
+        .map(|index| index.live_store().unwrap().io_parallelism())
         .max()
         .unwrap_or(1)
         .min(indices.len());
@@ -486,7 +486,7 @@ async fn probed_two_partition_index(
     let format_version = params.resolved_format_version();
     let block_size = params.posting_block_size();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::memory()),
+        Arc::new(Storage::memory()),
         name.into(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -637,8 +637,9 @@ async fn test_combined_scorer_stale_overlay_reads_honor_the_cap() {
 
 fn set_test_posting_group_size(index: &mut Arc<InvertedIndex>, group_size: u32) {
     let index = Arc::get_mut(index).expect("test index should have one owner");
-    let partition =
-        Arc::get_mut(&mut index.partitions[0]).expect("test partition should have one owner");
+    let partitions =
+        Arc::get_mut(&mut index.partitions).expect("test partitions should have one owner");
+    let partition = Arc::get_mut(&mut partitions[0]).expect("test partition should have one owner");
     let inverted_list = Arc::get_mut(&mut partition.inverted_list)
         .expect("test posting reader should have one owner");
     inverted_list.grouping = PostingGrouping::SyntheticFixed { group_size };
@@ -649,7 +650,7 @@ async fn load_counted_v3_index(
 ) -> (Arc<InvertedIndex>, Arc<PostingMetadataCounter>, TempObjDir) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1002,19 +1003,24 @@ async fn test_loaded_bm25_stats_reports_invalid_loaded_token_id() {
 
     {
         let index = Arc::get_mut(&mut index).expect("test index should have one owner");
+        let partitions =
+            Arc::get_mut(&mut index.partitions).expect("test partitions should have one owner");
         let partition =
-            Arc::get_mut(&mut index.partitions[0]).expect("test partition should have one owner");
+            Arc::get_mut(&mut partitions[0]).expect("test partition should have one owner");
         let posting_reader = Arc::get_mut(&mut partition.inverted_list)
             .expect("test posting reader should have one owner");
-        let PostingMetadata::V2 { metadata } = &mut posting_reader.metadata else {
+        let PostingMetadata::V2 { local, .. } = &mut posting_reader.metadata else {
             panic!("test requires modern posting metadata");
         };
-        Arc::get_mut(metadata)
-            .expect("test metadata should have one owner")
-            .get_mut()
-            .expect("metadata was loaded above")
-            .lengths
-            .clear();
+        Arc::get_mut(
+            Arc::get_mut(local)
+                .expect("test metadata cell should have one owner")
+                .get_mut()
+                .expect("metadata was loaded above"),
+        )
+        .expect("test loaded metadata should have one owner")
+        .lengths
+        .clear();
     }
 
     let terms = ["t0".to_string()];
@@ -1493,10 +1499,11 @@ async fn test_cache_aware_exact_reuses_nonresident_group(
         ))
         .await
         .unwrap();
-    let PostingListGroupStorage::Packed(singleton) = &singleton.storage else {
-        panic!("modern singleton cache must preserve packed storage");
-    };
-    assert_eq!(singleton.batch.num_rows(), 1);
+    assert_eq!(singleton.len(), 1);
+    assert!(
+        singleton.is_packed(),
+        "modern singleton cache must preserve packed/compact storage"
+    );
     if backpressure {
         return;
     }
@@ -1509,9 +1516,6 @@ async fn test_cache_aware_exact_reuses_nonresident_group(
         ))
         .await
         .unwrap();
-    let PostingListGroupStorage::Packed(full) = &full.storage else {
-        panic!("modern prewarm must use packed storage");
-    };
     // Keeping a slice would pin all unrelated postings after group eviction.
     let blocks = |batch: &RecordBatch| {
         batch
@@ -1523,7 +1527,17 @@ async fn test_cache_aware_exact_reuses_nonresident_group(
             .values()
             .data_ptr()
     };
-    assert_ne!(blocks(&singleton.batch), blocks(&full.batch));
+    match (&singleton.storage, &full.storage) {
+        (PostingListGroupStorage::Compact(s), PostingListGroupStorage::Compact(f)) => {
+            assert_eq!(s.num_slots, 1);
+            assert_ne!(s.data.as_ptr(), f.data.as_ptr());
+        }
+        (PostingListGroupStorage::Packed(s), PostingListGroupStorage::Packed(f)) => {
+            assert_eq!(s.batch.num_rows(), 1);
+            assert_ne!(blocks(&s.batch), blocks(&f.batch));
+        }
+        _ => panic!("expected matching packed/compact storage for singleton and full group"),
+    }
 }
 
 #[tokio::test]
@@ -1682,7 +1696,7 @@ async fn load_v2_index_with_grouped_postings(
 ) -> (Arc<InvertedIndex>, Arc<LanceCache>) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1736,7 +1750,9 @@ async fn load_v2_index_with_grouped_postings(
 /// avoiding the per-member enum/array object graph of a materialized group.
 #[tokio::test]
 async fn test_packed_group_deep_size_is_smaller_than_materialized_graph() {
-    let (mut index, _cache) = load_v2_index_with_grouped_postings(512, 1).await;
+    // Use docs_per_token = 2 so the group exercises multi-doc `Packed` storage
+    // (singletons use `Compact` storage, covered by dedicated compact tests).
+    let (mut index, _cache) = load_v2_index_with_grouped_postings(512, 2).await;
     set_test_posting_group_size(&mut index, 128);
     let inverted_list = index.partitions[0].inverted_list.clone();
     assert!(!inverted_list.is_legacy_layout(), "expected v2 layout");
@@ -1814,7 +1830,9 @@ async fn test_packed_group_deep_size_is_smaller_than_materialized_graph() {
 
 #[tokio::test]
 async fn test_packed_group_charges_retained_arrow_allocations() {
-    let (index, _cache) = load_v2_index_with_grouped_postings(16, 1).await;
+    // Use docs_per_token = 2 (still single-block, zero multi-block states) to
+    // keep `PackedPostingListGroup` Arrow-allocation accounting covered.
+    let (index, _cache) = load_v2_index_with_grouped_postings(16, 2).await;
     let reader = &index.partitions[0].inverted_list;
     reader.prewarm_posting_lists(false, 1).await.unwrap();
     let (start, end) = reader.group_range_for_token(0).unwrap();
@@ -1865,7 +1883,7 @@ async fn test_packed_group_multi_block_charges_warmed_keyed_bounds_independently
 
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1885,6 +1903,7 @@ async fn test_packed_group_multi_block_charges_warmed_keyed_bounds_independently
     }
     for i in 0..3u32 {
         builder.posting_lists[i as usize + 1].add(i, PositionRecorder::Count(1));
+        builder.posting_lists[i as usize + 1].add(i + 10, PositionRecorder::Count(1));
     }
     builder.write(store.as_ref()).await.unwrap();
 
@@ -2168,15 +2187,61 @@ fn test_legacy_per_doc_positions_deep_size_counts_only_referenced_slice() {
 async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: usize) {
     let (index, counter, _tmpdir) = load_counted_v2_index(num_tokens, LanceCache::no_cache()).await;
     counter.docs_opened.store(0, Ordering::Relaxed);
-    let frequencies = read_inverted_term_frequencies(index.store.as_ref(), &["t0", "T0", "absent"])
-        .await
-        .unwrap();
+    let frequencies = read_inverted_term_frequencies(
+        index.live_store().unwrap().as_ref(),
+        &["t0", "T0", "absent"],
+    )
+    .await
+    .unwrap();
     assert_eq!(frequencies, [Some(1), Some(0), Some(0)]);
     assert_eq!(counter.read_range_calls(), 1);
     assert_eq!(counter.rows_read(), 1);
     assert_eq!(counter.metadata_rows_read(), 1);
     assert_eq!(counter.posting_rows_read(), 0);
     assert_eq!(counter.docs_opened.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_vocabulary_diagnostic_reads_lengths_not_documents_or_postings() {
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    let (index, counter, _tmpdir) = load_counted_v2_index(1000, LanceCache::no_cache()).await;
+    counter.docs_opened.store(0, Ordering::Relaxed);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let consume = async {
+        let mut rows = 0;
+        while let Some(batch) = rx.recv().await {
+            let batch: DataFusionResult<RecordBatch> = batch;
+            rows += batch.unwrap().num_rows();
+        }
+        rows
+    };
+    let produce = async {
+        visit_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &pool, &tx)
+            .await
+            .unwrap();
+        drop(tx);
+    };
+    let ((), count) = tokio::join!(produce, consume);
+    assert_eq!(count, 1000);
+    assert_eq!(counter.metadata_rows_read(), 1000);
+    assert_eq!(counter.posting_rows_read(), 0);
+    assert_eq!(counter.docs_opened.load(Ordering::Relaxed), 0);
+    assert!(counter.read_range_calls() < 10);
+    assert_eq!(pool.reserved(), 0);
+    // The compact length table alone needs 4 KiB. A caller with a smaller
+    // budget must fail before reading it, not allocate outside the pool.
+    let small_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    assert!(
+        visit_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &small_pool, &tx)
+            .await
+            .is_err()
+    );
+    drop(tx);
+    assert!(rx.recv().await.is_none());
+    assert_eq!(counter.metadata_rows_read(), 1000);
+    assert_eq!(small_pool.reserved(), 0);
 }
 
 #[rstest::rstest]
@@ -2186,7 +2251,7 @@ async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: 
 async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bool) {
     let directory = TempObjDir::default();
     let store = LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         directory.clone(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -2247,6 +2312,14 @@ async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bo
             .await
             .unwrap();
         assert_eq!(frequencies, [Some(0)]);
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        visit_inverted_term_frequencies(&store, &pool, &tx)
+            .await
+            .unwrap();
+        drop(tx);
+        assert!(rx.recv().await.is_none());
         return;
     }
     assert_eq!(corpus.document_granularity, Some(DocumentGranularity::Row));
@@ -2331,7 +2404,7 @@ impl MetricsCollector for IoMetricsCollector {
 async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stats() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2561,9 +2634,9 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
     use crate::scalar::{ScalarIndex, TokenQuery};
 
     let tempdir = lance_core::utils::tempfile::TempDir::default();
-    let (object_store, base_path) = ObjectStore::from_uri(&tempdir.path_str()).await.unwrap();
+    let (storage, base_path) = Storage::from_uri(&tempdir.path_str()).await.unwrap();
     let store = Arc::new(LanceIndexStore::new(
-        object_store.clone(),
+        storage.clone(),
         base_path,
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2641,7 +2714,7 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
     );
 
     let sched_before_addrs = store.scheduler_stats();
-    let _ = object_store.io_stats_incremental();
+    let _ = storage.io_stats_incremental();
     let rec_cold_addrs = Arc::new(LifecycleRecorder::default());
     let metrics_cold_addrs = Arc::new(IoMetricsCollector::with_recorder(rec_cold_addrs.clone()));
     let (doc_ids, _) = addr_index
@@ -2657,7 +2730,7 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         .unwrap();
     let sched_after_addrs = store.scheduler_stats();
     let sched_delta_addrs = sched_after_addrs.bytes_read - sched_before_addrs.bytes_read;
-    let store_delta_addrs = object_store.io_stats_incremental();
+    let store_delta_addrs = storage.io_stats_incremental();
     assert_eq!(doc_ids.len(), 16);
     assert!(
         sched_delta_addrs > 0,
@@ -2896,4 +2969,1381 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         sched_delta_combined,
         "combined_fields_search must attribute cold address_keyed reads 1:1"
     );
+}
+
+#[derive(Debug, Default)]
+struct BatchReadRecorder {
+    read_range_calls: AtomicUsize,
+    read_ranges_calls: AtomicUsize,
+    recorded_ranges: std::sync::Mutex<Vec<Vec<std::ops::Range<usize>>>>,
+    recorded_projections: std::sync::Mutex<Vec<Option<Vec<String>>>>,
+    truncate_rows: AtomicUsize,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+struct BatchRecordingReader {
+    inner: Arc<dyn IndexReader>,
+    recorder: Arc<BatchReadRecorder>,
+    num_rows_override: Option<usize>,
+    drop_length_col: bool,
+    delay: Option<std::time::Duration>,
+    fail_with: Option<String>,
+    schema_without_length: Option<lance_core::datatypes::Schema>,
+}
+
+#[async_trait]
+impl IndexReader for BatchRecordingReader {
+    async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+        self.inner.read_record_batch(n, batch_size).await
+    }
+    async fn read_global_buffer(&self, index: u32) -> Result<bytes::Bytes> {
+        self.inner.read_global_buffer(index).await
+    }
+    async fn read_range(
+        &self,
+        range: std::ops::Range<usize>,
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        self.recorder
+            .read_range_calls
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner.read_range(range, projection).await
+    }
+    async fn read_ranges(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        self.recorder
+            .read_ranges_calls
+            .fetch_add(1, Ordering::Relaxed);
+        self.recorder
+            .recorded_ranges
+            .lock()
+            .unwrap()
+            .push(ranges.to_vec());
+        self.recorder
+            .recorded_projections
+            .lock()
+            .unwrap()
+            .push(projection.map(|cols| cols.iter().map(|s| (*s).to_string()).collect()));
+        let active = self.recorder.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.recorder
+            .max_in_flight
+            .fetch_max(active, Ordering::SeqCst);
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
+        let result = if let Some(msg) = &self.fail_with {
+            Err(Error::index(msg.clone()))
+        } else {
+            let batch = self.inner.read_ranges(ranges, projection).await?;
+            let drop = self.recorder.truncate_rows.load(Ordering::Relaxed);
+            if drop > 0 {
+                Ok(batch.slice(0, batch.num_rows().saturating_sub(drop)))
+            } else {
+                Ok(batch)
+            }
+        };
+        self.recorder.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+    async fn num_batches(&self, batch_size: u64) -> u32 {
+        self.inner.num_batches(batch_size).await
+    }
+    fn num_rows(&self) -> usize {
+        self.num_rows_override
+            .unwrap_or_else(|| self.inner.num_rows())
+    }
+    fn schema(&self) -> &lance_core::datatypes::Schema {
+        if self.drop_length_col {
+            self.schema_without_length
+                .as_ref()
+                .expect("schema_without_length must be populated")
+        } else {
+            self.inner.schema()
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BatchRecordingStore {
+    inner: Arc<dyn IndexStore>,
+    posting_file: String,
+    recorder: Arc<BatchReadRecorder>,
+    io_parallelism: usize,
+    num_rows_override: Option<usize>,
+    drop_length_col: bool,
+    delay: Option<std::time::Duration>,
+    fail_with: Option<String>,
+}
+
+impl DeepSizeOf for BatchRecordingStore {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[async_trait]
+impl IndexStore for BatchRecordingStore {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            posting_file: self.posting_file.clone(),
+            recorder: self.recorder.clone(),
+            io_parallelism: self.io_parallelism,
+            num_rows_override: self.num_rows_override,
+            drop_length_col: self.drop_length_col,
+            delay: self.delay,
+            fail_with: self.fail_with.clone(),
+        })
+    }
+    fn io_parallelism(&self) -> usize {
+        self.io_parallelism
+    }
+    fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_priority(io_priority),
+            posting_file: self.posting_file.clone(),
+            recorder: self.recorder.clone(),
+            io_parallelism: self.io_parallelism,
+            num_rows_override: self.num_rows_override,
+            drop_length_col: self.drop_length_col,
+            delay: self.delay,
+            fail_with: self.fail_with.clone(),
+        })
+    }
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_buffer_size(bytes),
+            posting_file: self.posting_file.clone(),
+            recorder: self.recorder.clone(),
+            io_parallelism: self.io_parallelism,
+            num_rows_override: self.num_rows_override,
+            drop_length_col: self.drop_length_col,
+            delay: self.delay,
+            fail_with: self.fail_with.clone(),
+        })
+    }
+    async fn new_index_file(
+        &self,
+        name: &str,
+        schema: Arc<arrow_schema::Schema>,
+    ) -> Result<Box<dyn crate::scalar::IndexWriter>> {
+        self.inner.new_index_file(name, schema).await
+    }
+    async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        let reader = self.inner.open_index_file(name).await?;
+        if name == self.posting_file || name.ends_with(INVERT_LIST_FILE) {
+            let schema_without_length = if self.drop_length_col {
+                let fields: Vec<arrow_schema::Field> = arrow_schema::Schema::from(reader.schema())
+                    .fields()
+                    .iter()
+                    .filter(|f| f.name() != LENGTH_COL)
+                    .map(|f| f.as_ref().clone())
+                    .collect();
+                Some(lance_core::datatypes::Schema::try_from(
+                    &arrow_schema::Schema::new(fields),
+                )?)
+            } else {
+                None
+            };
+            Ok(Arc::new(BatchRecordingReader {
+                inner: reader,
+                recorder: self.recorder.clone(),
+                num_rows_override: self.num_rows_override,
+                drop_length_col: self.drop_length_col,
+                delay: self.delay,
+                fail_with: self.fail_with.clone(),
+                schema_without_length,
+            }))
+        } else {
+            Ok(reader)
+        }
+    }
+    async fn copy_index_file(
+        &self,
+        name: &str,
+        dest_store: &dyn IndexStore,
+    ) -> Result<crate::scalar::IndexFile> {
+        self.inner.copy_index_file(name, dest_store).await
+    }
+    async fn copy_index_file_to(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+    ) -> Result<crate::scalar::IndexFile> {
+        self.inner
+            .copy_index_file_to(name, new_name, dest_store)
+            .await
+    }
+    async fn rename_index_file(
+        &self,
+        name: &str,
+        new_name: &str,
+    ) -> Result<crate::scalar::IndexFile> {
+        self.inner.rename_index_file(name, new_name).await
+    }
+    async fn delete_index_file(&self, name: &str) -> Result<()> {
+        self.inner.delete_index_file(name).await
+    }
+    async fn list_files_with_sizes(&self) -> Result<Vec<crate::scalar::IndexFile>> {
+        self.inner.list_files_with_sizes().await
+    }
+}
+
+async fn build_recorded_segment(
+    words_per_doc: &[&[&str]],
+    recorder: Arc<BatchReadRecorder>,
+    io_parallelism: usize,
+    delay: Option<std::time::Duration>,
+    fail_with: Option<String>,
+) -> (Arc<InvertedIndex>, TempObjDir) {
+    let tmpdir = TempObjDir::default();
+    let inner_store = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    let mut postings_by_token: HashMap<String, Vec<u32>> = HashMap::new();
+    for (doc_id, words) in words_per_doc.iter().enumerate() {
+        builder.docs.append(doc_id as u64, words.len() as u32);
+        let mut seen = HashSet::new();
+        for &word in *words {
+            if seen.insert(word) {
+                postings_by_token
+                    .entry(word.to_string())
+                    .or_default()
+                    .push(doc_id as u32);
+            }
+        }
+    }
+    let mut sorted_terms: Vec<String> = postings_by_token.keys().cloned().collect();
+    sorted_terms.sort();
+    for term in sorted_terms {
+        builder.tokens.get_or_add(&term);
+        let mut pl = PostingListBuilder::new(false);
+        for doc_id in postings_by_token.remove(&term).unwrap() {
+            pl.add(doc_id, PositionRecorder::Count(1));
+        }
+        builder.posting_lists.push(pl);
+    }
+    builder.write(inner_store.as_ref()).await.unwrap();
+    let metadata = HashMap::from([
+        (
+            "partitions".to_owned(),
+            serde_json::to_string(&vec![0u64]).unwrap(),
+        ),
+        (
+            "params".to_owned(),
+            serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+        ),
+        (
+            TOKEN_SET_FORMAT_KEY.to_owned(),
+            TokenSetFormat::default().to_string(),
+        ),
+    ]);
+    let mut writer = inner_store
+        .new_index_file(METADATA_FILE, Arc::new(Schema::empty()))
+        .await
+        .unwrap();
+    writer.finish_with_metadata(metadata).await.unwrap();
+
+    let store: Arc<dyn IndexStore> = Arc::new(BatchRecordingStore {
+        inner: inner_store,
+        posting_file: posting_file_path(0),
+        recorder,
+        io_parallelism,
+        num_rows_override: None,
+        drop_length_col: false,
+        delay,
+        fail_with,
+    });
+    let index = InvertedIndex::load(store, None, &LanceCache::no_cache())
+        .await
+        .unwrap();
+    (index, tmpdir)
+}
+
+async fn build_multi_partition_recorded_segment(
+    partitions: &[&[&[&str]]],
+    recorder: Arc<BatchReadRecorder>,
+    io_parallelism: usize,
+    delay: Option<std::time::Duration>,
+) -> (Arc<InvertedIndex>, TempObjDir) {
+    let tmpdir = TempObjDir::default();
+    let inner_store = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut partition_ids = Vec::with_capacity(partitions.len());
+    let mut posting_files = HashSet::new();
+    for (part_idx, words_per_doc) in partitions.iter().enumerate() {
+        let part_id = part_idx as u64;
+        partition_ids.push(part_id);
+        posting_files.insert(posting_file_path(part_id));
+        let mut builder = InnerBuilder::new(part_id, false, TokenSetFormat::default());
+        let mut postings_by_token: HashMap<String, Vec<u32>> = HashMap::new();
+        for (doc_id, words) in words_per_doc.iter().enumerate() {
+            builder.docs.append(doc_id as u64, words.len() as u32);
+            let mut seen = HashSet::new();
+            for &word in *words {
+                if seen.insert(word) {
+                    postings_by_token
+                        .entry(word.to_string())
+                        .or_default()
+                        .push(doc_id as u32);
+                }
+            }
+        }
+        let mut sorted_terms: Vec<String> = postings_by_token.keys().cloned().collect();
+        sorted_terms.sort();
+        for term in sorted_terms {
+            builder.tokens.get_or_add(&term);
+            let mut pl = PostingListBuilder::new(false);
+            for doc_id in postings_by_token.remove(&term).unwrap() {
+                pl.add(doc_id, PositionRecorder::Count(1));
+            }
+            builder.posting_lists.push(pl);
+        }
+        builder.write(inner_store.as_ref()).await.unwrap();
+    }
+    let metadata = HashMap::from([
+        (
+            "partitions".to_owned(),
+            serde_json::to_string(&partition_ids).unwrap(),
+        ),
+        (
+            "params".to_owned(),
+            serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+        ),
+        (
+            TOKEN_SET_FORMAT_KEY.to_owned(),
+            TokenSetFormat::default().to_string(),
+        ),
+    ]);
+    let mut writer = inner_store
+        .new_index_file(METADATA_FILE, Arc::new(Schema::empty()))
+        .await
+        .unwrap();
+    writer.finish_with_metadata(metadata).await.unwrap();
+
+    let store: Arc<dyn IndexStore> = Arc::new(BatchRecordingStore {
+        inner: inner_store,
+        posting_file: posting_file_path(0),
+        recorder,
+        io_parallelism,
+        num_rows_override: None,
+        drop_length_col: false,
+        delay,
+        fail_with: None,
+    });
+    // Record every partition posting file (BatchRecordingStore matches `*_posting.lance`).
+    let index = InvertedIndex::load(store, None, &LanceCache::no_cache())
+        .await
+        .unwrap();
+    let _ = posting_files;
+    (index, tmpdir)
+}
+
+#[tokio::test]
+async fn test_read_inverted_term_frequencies_batches_ranges() {
+    let recorder = Arc::new(BatchReadRecorder::default());
+    let (index, _tmpdir) = build_recorded_segment(
+        &[
+            &["t0", "t1", "t2", "t5", "t8"],
+            &["t0", "t2", "t5"],
+            &["t5"],
+            &["t3", "t4", "t6", "t7", "t9"],
+        ],
+        recorder.clone(),
+        4,
+        None,
+        None,
+    )
+    .await;
+
+    // Empty input issues zero reads.
+    assert_eq!(
+        read_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &[])
+            .await
+            .unwrap(),
+        Vec::<Option<u64>>::new()
+    );
+    assert_eq!(recorder.read_ranges_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(recorder.read_range_calls.load(Ordering::Relaxed), 0);
+
+    // Absent-only input issues zero reads.
+    assert_eq!(
+        read_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &["absent"])
+            .await
+            .unwrap(),
+        vec![Some(0)]
+    );
+    assert_eq!(recorder.read_ranges_calls.load(Ordering::Relaxed), 0);
+
+    // Out-of-order, duplicate, contiguous, non-contiguous, and absent terms
+    // must coalesce into a single ordered read_ranges([0..3, 5..6, 8..9], [LENGTH_COL]).
+    let freqs = read_inverted_term_frequencies(
+        index.live_store().unwrap().as_ref(),
+        &["t5", "t1", "absent", "t2", "t5", "t8", "t0"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        freqs,
+        vec![
+            Some(3),
+            Some(1),
+            Some(0),
+            Some(2),
+            Some(3),
+            Some(1),
+            Some(2),
+        ]
+    );
+    assert_eq!(recorder.read_range_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(recorder.read_ranges_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *recorder.recorded_ranges.lock().unwrap(),
+        vec![vec![0..3, 5..6, 8..9]]
+    );
+    assert_eq!(
+        *recorder.recorded_projections.lock().unwrap(),
+        vec![Some(vec![LENGTH_COL.to_string()])]
+    );
+}
+
+#[tokio::test]
+async fn test_read_inverted_term_frequencies_error_paths() {
+    let base_rec = Arc::new(BatchReadRecorder::default());
+    let (base_index, _tmpdir) =
+        build_recorded_segment(&[&["alpha", "beta", "gamma"]], base_rec, 4, None, None).await;
+    let inner_store = base_index
+        .live_store()
+        .unwrap()
+        .as_any()
+        .downcast_ref::<BatchRecordingStore>()
+        .unwrap()
+        .inner
+        .clone();
+
+    // 1. Out-of-bounds token ID fails before issuing read_ranges.
+    let oob_rec = Arc::new(BatchReadRecorder::default());
+    let oob_store = BatchRecordingStore {
+        inner: inner_store.clone(),
+        posting_file: posting_file_path(0),
+        recorder: oob_rec.clone(),
+        io_parallelism: 4,
+        num_rows_override: Some(1),
+        drop_length_col: false,
+        delay: None,
+        fail_with: None,
+    };
+    let err = read_inverted_term_frequencies(&oob_store, &["alpha", "gamma"])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Index { .. }),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.to_string().contains("exceeds the posting table"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(oob_rec.read_ranges_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Short batch row count fails cleanly.
+    let short_rec = Arc::new(BatchReadRecorder::default());
+    short_rec.truncate_rows.store(1, Ordering::Relaxed);
+    let short_store = BatchRecordingStore {
+        inner: inner_store.clone(),
+        posting_file: posting_file_path(0),
+        recorder: short_rec,
+        io_parallelism: 4,
+        num_rows_override: None,
+        drop_length_col: false,
+        delay: None,
+        fail_with: None,
+    };
+    let err = read_inverted_term_frequencies(&short_store, &["alpha", "gamma"])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Index { .. }),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("expected 2 FTS metadata rows, got 1"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Missing LENGTH_COL returns None for present terms and Some(0) for absent terms.
+    let legacy_rec = Arc::new(BatchReadRecorder::default());
+    let legacy_store = BatchRecordingStore {
+        inner: inner_store,
+        posting_file: posting_file_path(0),
+        recorder: legacy_rec.clone(),
+        io_parallelism: 4,
+        num_rows_override: None,
+        drop_length_col: true,
+        delay: None,
+        fail_with: None,
+    };
+    let freqs = read_inverted_term_frequencies(&legacy_store, &["alpha", "missing", "gamma"])
+        .await
+        .unwrap();
+    assert_eq!(freqs, vec![None, Some(0), None]);
+    assert_eq!(legacy_rec.read_ranges_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_flat_bm25_fuzzy_multi_segment_bounded_concurrency_and_exact_stats() {
+    let recorder = Arc::new(BatchReadRecorder::default());
+    let mut segments = Vec::new();
+    let mut _guards = Vec::new();
+    let corpuses: &[&[&[&[&str]]]] = &[
+        &[&[&["alpa", "aapa"]], &[&["abpa", "zeta"]]],
+        &[&[&["alpa", "abpa"]], &[&["acpa", "zeta"]]],
+        &[&[&["adpa", "aapa"]], &[&["zeta"]]],
+        &[&[&["aepa", "alpa"]], &[&["abpa"]]],
+    ];
+    for (idx, partitions) in corpuses.iter().enumerate() {
+        // Segment 0 caps min io_parallelism at 2; others advertise 4.
+        // Each segment has 2 partitions so 2 concurrent segments issue 4 partition reads
+        // unless the shared semaphore bounds them to 2.
+        let par = if idx == 0 { 2 } else { 4 };
+        let (seg, guard) = build_multi_partition_recorded_segment(
+            partitions,
+            recorder.clone(),
+            par,
+            Some(std::time::Duration::from_millis(30)),
+        )
+        .await;
+        segments.push(seg);
+        _guards.push(guard);
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(UInt64Array::from(vec![100u64, 101])),
+            Arc::new(StringArray::from(vec!["alpa aapa", "abpa zeta"])),
+        ],
+    )
+    .unwrap();
+    let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::iter(vec![Ok(batch)]),
+    ));
+    let doc_tok = InvertedIndexParams::default().stem(false).build().unwrap();
+    let query_tok = InvertedIndexParams::default().stem(false).build().unwrap();
+    let (_stream, scorer, prepared) = flat_bm25_search_stream_with_fuzzy_and_scorer(
+        input,
+        "text".to_string(),
+        "alpa".to_string(),
+        doc_tok,
+        query_tok,
+        &segments,
+        None,
+        FlatBm25SearchOptions {
+            target_batch_size: 100,
+            elapsed_compute: None,
+            document_granularity: DocumentGranularity::Row,
+            operator: Operator::Or,
+            boost: 1.0,
+            phrase_slop: None,
+        },
+        FlatBm25FuzzyOptions {
+            fuzziness: Some(1),
+            max_expansions: 50,
+            prefix_length: 0,
+            last_as_prefix: false,
+            prepared_query: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let max_in_flight = recorder.max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        max_in_flight >= 2,
+        "expected concurrent bm25 stats across segments, got max_in_flight={max_in_flight}"
+    );
+    assert!(
+        max_in_flight <= 2,
+        "expected concurrency capped by min io_parallelism=2, got max_in_flight={max_in_flight}"
+    );
+
+    // Compare against serial per-segment bm25_stats_for_terms sum + flat batch (2 docs, 4 tokens).
+    let expanded: Vec<String> = prepared
+        .unwrap()
+        .tokens()
+        .as_ref()
+        .into_iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut expected_docs = 2usize;
+    let mut expected_tokens = 4u64;
+    let mut expected_df: HashMap<String, usize> = expanded.iter().map(|t| (t.clone(), 0)).collect();
+    for (term, df) in [("aapa", 1), ("abpa", 1), ("alpa", 1)] {
+        if let Some(entry) = expected_df.get_mut(term) {
+            *entry += df;
+        }
+    }
+    for seg in &segments {
+        let (tok, docs, dfs) = seg.bm25_stats_for_terms(&expanded, None).await.unwrap();
+        expected_tokens += tok;
+        expected_docs += docs;
+        for (term, df) in expanded.iter().zip(dfs) {
+            *expected_df.entry(term.clone()).or_insert(0) += df;
+        }
+    }
+    assert_eq!(scorer.num_docs, expected_docs);
+    assert_eq!(scorer.total_tokens, expected_tokens);
+    for (term, df) in expected_df {
+        assert_eq!(
+            scorer.num_docs_containing_token(&term),
+            df,
+            "doc freq mismatch for term {term}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_flat_bm25_fuzzy_multi_segment_preserves_first_error_order() {
+    let recorder = Arc::new(BatchReadRecorder::default());
+    let (seg0, _g0) = build_recorded_segment(
+        &[&["alpa", "aapa"]],
+        recorder.clone(),
+        4,
+        Some(std::time::Duration::from_millis(40)),
+        Some("segment-0-error".to_string()),
+    )
+    .await;
+    let (seg1, _g1) = build_recorded_segment(
+        &[&["alpa", "abpa"]],
+        recorder.clone(),
+        4,
+        None,
+        Some("segment-1-error".to_string()),
+    )
+    .await;
+    let (seg2, _g2) = build_recorded_segment(&[&["alpa", "acpa"]], recorder, 4, None, None).await;
+    let segments = vec![seg0, seg1, seg2];
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(UInt64Array::from(vec![1u64])),
+            Arc::new(StringArray::from(vec!["alpa"])),
+        ],
+    )
+    .unwrap();
+    let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::iter(vec![Ok(batch)]),
+    ));
+    let doc_tok = InvertedIndexParams::default().stem(false).build().unwrap();
+    let query_tok = InvertedIndexParams::default().stem(false).build().unwrap();
+    let Err(err) = flat_bm25_search_stream_with_fuzzy_and_scorer(
+        input,
+        "text".to_string(),
+        "alpa".to_string(),
+        doc_tok,
+        query_tok,
+        &segments,
+        None,
+        FlatBm25SearchOptions {
+            target_batch_size: 100,
+            elapsed_compute: None,
+            document_granularity: DocumentGranularity::Row,
+            operator: Operator::Or,
+            boost: 1.0,
+            phrase_slop: None,
+        },
+        FlatBm25FuzzyOptions {
+            fuzziness: Some(1),
+            max_expansions: 50,
+            prefix_length: 0,
+            last_as_prefix: false,
+            prepared_query: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected segment-0-error");
+    };
+    assert!(
+        err.to_string().contains("segment-0-error"),
+        "expected first segment error to win, got: {err}"
+    );
+}
+
+// ===========================================================================
+// Compact singleton posting-list group (`OSS-1408` / `LD-2517`) tests.
+
+#[tokio::test]
+async fn test_compact_group_all_singleton_deep_size_and_byte_parity() {
+    let (mut index, _cache) = load_v2_index_with_grouped_postings(512, 1).await;
+    set_test_posting_group_size(&mut index, 128);
+    let reader = &index.partitions[0].inverted_list;
+    reader.prewarm_posting_lists(false, 1).await.unwrap();
+
+    let (start, end) = reader.group_range_for_token(0).unwrap();
+    let group = reader
+        .index_cache
+        .get_with_key(&posting_list_group_cache_key(
+            start,
+            end,
+            reader.has_impacts,
+        ))
+        .await
+        .unwrap();
+    assert!(group.is_compact(), "all-singleton group must use Compact");
+    let PostingListGroupStorage::Compact(compact) = &group.storage else {
+        panic!("expected Compact storage");
+    };
+    assert_eq!(compact.num_slots, 128);
+    assert_eq!(compact.num_singletons, 128);
+    assert_eq!(compact.num_wide_freqs, 0);
+    assert!(compact.fallback.is_none());
+    assert_eq!(
+        group.as_ref().deep_size_of(),
+        std::mem::size_of::<PostingListGroup>() + compact.data.len()
+    );
+    // Compact group must be >80% smaller than a materialized or Arrow-packed group.
+    let mut materialized = Vec::with_capacity(group.len());
+    for slot in 0..group.len() {
+        let (max_score, length) = reader.bulk_metadata_for_token(start + slot as u32);
+        let qp = group
+            .query_posting(slot, max_score, length)
+            .unwrap()
+            .unwrap();
+        let QueryPosting::Singleton(singleton) = qp else {
+            panic!("expected Singleton query posting at slot {slot}");
+        };
+        let via_public = group
+            .posting_list(slot, max_score, length)
+            .unwrap()
+            .unwrap();
+        let via_singleton = PostingList::Compressed(singleton.into_compressed_posting_list());
+        assert_eq!(via_public.len(), 1);
+        assert_eq!(
+            via_public
+                .iter()
+                .map(|(doc, freq, _)| (doc, freq))
+                .collect::<Vec<_>>(),
+            via_singleton
+                .iter()
+                .map(|(doc, freq, _)| (doc, freq))
+                .collect::<Vec<_>>()
+        );
+        materialized.push(via_public);
+    }
+    let materialized_bytes = PostingListGroup::new(materialized).deep_size_of();
+    assert!(
+        group.as_ref().deep_size_of() * 5 < materialized_bytes,
+        "compact group {}B must achieve >80% reduction vs materialized {}B",
+        group.as_ref().deep_size_of(),
+        materialized_bytes
+    );
+}
+
+#[tokio::test]
+async fn test_compact_mixed_group_accounting_wide_tf_and_fallback_detachment() {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    builder.tokens.get_or_add("multi");
+    builder.tokens.get_or_add("single_byte");
+    builder.tokens.get_or_add("single_wide_256");
+    builder.tokens.get_or_add("single_wide_max");
+    for _ in 0..4 {
+        builder.posting_lists.push(PostingListBuilder::new(false));
+    }
+    let multi_docs = LEGACY_BLOCK_SIZE as u32 + 10;
+    for doc_id in 0..multi_docs {
+        builder.posting_lists[0].add(doc_id, PositionRecorder::Count((doc_id % 4) + 1));
+        builder.docs.append(2000 + doc_id as u64, (doc_id % 11) + 1);
+    }
+    builder.posting_lists[1].add(1, PositionRecorder::Count(5));
+    builder.posting_lists[2].add(2, PositionRecorder::Count(256));
+    builder.posting_lists[3].add(3, PositionRecorder::Count(u32::MAX));
+    builder.write(store.as_ref()).await.unwrap();
+
+    let reader = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    let cache = LanceCache::with_capacity(1 << 20);
+    let mut posting_reader = PostingListReader::try_new(reader, &cache).await.unwrap();
+    posting_reader.modern_num_docs = Some(multi_docs as usize);
+    posting_reader
+        .prewarm_posting_lists(false, 1)
+        .await
+        .unwrap();
+
+    let (start, end) = posting_reader.group_range_for_token(0).unwrap();
+    let group = posting_reader
+        .index_cache
+        .get_with_key(&posting_list_group_cache_key(
+            start,
+            end,
+            posting_reader.has_impacts,
+        ))
+        .await
+        .unwrap();
+    let PostingListGroupStorage::Compact(compact) = &group.storage else {
+        panic!("expected Compact storage for mixed group");
+    };
+    assert_eq!(compact.num_slots, 4);
+    assert_eq!(compact.num_singletons, 3);
+    assert_eq!(compact.num_wide_freqs, 2);
+    let fallback = compact
+        .fallback
+        .as_ref()
+        .expect("expected multi-doc fallback");
+    assert_eq!(fallback.batch.num_rows(), 1);
+    let fallback_group_size = PostingListGroup {
+        storage: PostingListGroupStorage::Packed((**fallback).clone()),
+    }
+    .deep_size_of()
+        - std::mem::size_of::<PostingListGroup>();
+    assert_eq!(
+        group.as_ref().deep_size_of(),
+        std::mem::size_of::<PostingListGroup>()
+            + compact.data.len()
+            + std::mem::size_of::<PackedPostingListGroup>()
+            + fallback_group_size
+    );
+
+    // Verify take_slot detachment for both a wide-TF compact slot and a fallback slot.
+    let detached_wide = group.take_slot(2).unwrap().unwrap();
+    let PostingListGroupStorage::Compact(detached_compact) = &detached_wide.storage else {
+        panic!("detached singleton slot must stay Compact");
+    };
+    assert_eq!(detached_compact.num_slots, 1);
+    assert_eq!(detached_compact.num_singletons, 1);
+    assert_eq!(detached_compact.num_wide_freqs, 1);
+    assert_ne!(detached_compact.data.as_ptr(), compact.data.as_ptr());
+    let (wide_max_score, wide_length) = posting_reader.bulk_metadata_for_token(2);
+    let QueryPosting::Singleton(s2) = detached_wide
+        .query_posting(0, wide_max_score, wide_length)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected singleton from detached slot 2");
+    };
+    assert_eq!((s2.doc_id, s2.frequency), (2, 256));
+
+    let detached_fb = group.take_slot(0).unwrap().unwrap();
+    let PostingListGroupStorage::Packed(detached_packed) = &detached_fb.storage else {
+        panic!("detached fallback slot must be Packed");
+    };
+    assert_eq!(detached_packed.batch.num_rows(), 1);
+    assert_ne!(
+        detached_packed
+            .batch
+            .column_by_name(POSTING_COL)
+            .unwrap()
+            .as_list::<i32>()
+            .values()
+            .as_binary::<i64>()
+            .values()
+            .data_ptr(),
+        fallback
+            .batch
+            .column_by_name(POSTING_COL)
+            .unwrap()
+            .as_list::<i32>()
+            .values()
+            .as_binary::<i64>()
+            .values()
+            .data_ptr()
+    );
+}
+
+#[test]
+fn test_compact_non_canonical_fallbacks_overlong_and_5th_byte_overflow() {
+    use crate::scalar::inverted::encoding::{
+        MAX_POSTING_BLOCK_SIZE, decode_canonical_singleton_posting_block,
+    };
+
+    // 1. Overlong varint for doc_id=1 ([0x81, 0x00]) must be rejected as non-canonical.
+    assert!(
+        decode_canonical_singleton_posting_block(
+            &[0x81, 0x00, 0x01],
+            1.5,
+            PostingTailCodec::VarintDelta,
+            MAX_POSTING_BLOCK_SIZE
+        )
+        .is_none()
+    );
+    // 2. 5th-byte high-bit overflow varint ([0x80, 0x80, 0x80, 0x80, 0x11]) must be rejected.
+    assert!(
+        decode_canonical_singleton_posting_block(
+            &[0x80, 0x80, 0x80, 0x80, 0x11, 0x01],
+            1.5,
+            PostingTailCodec::VarintDelta,
+            MAX_POSTING_BLOCK_SIZE
+        )
+        .is_none()
+    );
+    // 3. doc_id == u32::MAX must be rejected.
+    let mut max_doc = Vec::new();
+    max_doc.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x01]);
+    assert!(
+        decode_canonical_singleton_posting_block(
+            &max_doc,
+            1.5,
+            PostingTailCodec::VarintDelta,
+            MAX_POSTING_BLOCK_SIZE
+        )
+        .is_none()
+    );
+    // 4. V2 max_score mismatch must be rejected.
+    let mut v2_block = Vec::new();
+    v2_block.extend_from_slice(&2.5f32.to_le_bytes());
+    v2_block.push(7); // doc_id = 7
+    v2_block.push(3); // freq = 3
+    assert_eq!(
+        decode_canonical_singleton_posting_block(
+            &v2_block,
+            2.5f32,
+            PostingTailCodec::VarintDelta,
+            LEGACY_BLOCK_SIZE
+        ),
+        Some((7, 3))
+    );
+    assert!(
+        decode_canonical_singleton_posting_block(
+            &v2_block,
+            3.0f32,
+            PostingTailCodec::VarintDelta,
+            LEGACY_BLOCK_SIZE
+        )
+        .is_none()
+    );
+
+    // 5. Batch with empty (df=0), overlong varint, 5th-byte overflow, and 1 canonical singleton:
+    //    only the canonical singleton enters compact lanes; all others stay intact in fallback.
+    let mut postings =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::LargeBinaryBuilder::new());
+    // row 0: empty (df=0)
+    postings.append(true);
+    // row 1: overlong varint (df=1)
+    postings.values().append_value([0x81u8, 0x00, 0x01]);
+    postings.append(true);
+    // row 2: 5th-byte overflow varint (df=1)
+    postings
+        .values()
+        .append_value([0x80u8, 0x80, 0x80, 0x80, 0x11, 0x01]);
+    postings.append(true);
+    // row 3: canonical singleton (doc_id=9, freq=4)
+    postings.values().append_value([9u8, 4]);
+    postings.append(true);
+
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new(
+                POSTING_COL,
+                DataType::List(Arc::new(Field::new("item", DataType::LargeBinary, true))),
+                false,
+            ),
+            Field::new(MAX_SCORE_COL, DataType::Float32, false),
+            Field::new(LENGTH_COL, DataType::UInt32, false),
+        ])
+        .with_metadata(HashMap::from([(
+            POSTING_BLOCK_SIZE_KEY.to_owned(),
+            MAX_POSTING_BLOCK_SIZE.to_string(),
+        )])),
+    );
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(postings.finish()),
+            Arc::new(Float32Array::from(vec![0.0, 1.0, 1.0, 1.5])),
+            Arc::new(UInt32Array::from(vec![0, 1, 1, 1])),
+        ],
+    )
+    .unwrap();
+    let group = PostingListGroup::new_compact_or_packed(
+        batch,
+        PostingTailCodec::VarintDelta,
+        MAX_POSTING_BLOCK_SIZE,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let PostingListGroupStorage::Compact(compact) = &group.storage else {
+        panic!("expected Compact group with 1 canonical singleton + 3 fallbacks");
+    };
+    assert_eq!(compact.num_slots, 4);
+    assert_eq!(compact.num_singletons, 1);
+    assert_eq!(compact.fallback.as_ref().unwrap().batch.num_rows(), 3);
+    let QueryPosting::Singleton(s3) = group.query_posting(3, None, None).unwrap().unwrap() else {
+        panic!("slot 3 must be canonical singleton");
+    };
+    assert_eq!((s3.doc_id, s3.frequency), (9, 4));
+    assert!(matches!(
+        group.query_posting(0, None, None).unwrap().unwrap(),
+        QueryPosting::Compressed(_)
+    ));
+}
+
+#[tokio::test]
+async fn test_reuse_cached_postings_rejects_inline_vs_external_fallback_length_mismatch() {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Build a 2-token modern index: token 0 has df=2 (fallback), token 1 has df=1 (singleton).
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    builder.tokens.get_or_add("multi");
+    builder.tokens.get_or_add("single");
+    builder.posting_lists.push(PostingListBuilder::new(false));
+    builder.posting_lists.push(PostingListBuilder::new(false));
+    builder.docs.append(100, 3);
+    builder.docs.append(101, 4);
+    builder.posting_lists[0].add(0, PositionRecorder::Count(1));
+    builder.posting_lists[0].add(1, PositionRecorder::Count(2));
+    builder.posting_lists[1].add(1, PositionRecorder::Count(1));
+    builder.write(store.as_ref()).await.unwrap();
+
+    let reader = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    let cache = LanceCache::with_capacity(1 << 20);
+    let mut posting_reader = PostingListReader::try_new(reader, &cache).await.unwrap();
+    posting_reader.modern_num_docs = Some(2);
+    posting_reader
+        .prewarm_posting_lists(false, 1)
+        .await
+        .unwrap();
+
+    // Valid cached mixed compact group must pass reuse validation.
+    let (start, end) = posting_reader.group_range_for_token(0).unwrap();
+    let valid_group = posting_reader
+        .index_cache
+        .get_with_key(&posting_list_group_cache_key(
+            start,
+            end,
+            posting_reader.has_impacts,
+        ))
+        .await
+        .unwrap();
+    assert!(valid_group.is_compact());
+    let external_lengths = vec![2u32, 1u32];
+    valid_group
+        .validate_modern_doc_ids(start, Some(&external_lengths), 2)
+        .unwrap();
+
+    // Now read the full inline-metadata batch (including LENGTH_COL + MAX_SCORE_COL),
+    // build a mixed Compact group, and corrupt its fallback inline LENGTH_COL from 2 -> 1
+    // while keeping external metadata at length=2 and matching row counts!
+    let full_batch = store
+        .open_index_file(&posting_file_path(0))
+        .await
+        .unwrap()
+        .read_range(0..2, None)
+        .await
+        .unwrap();
+    let inline_group = PostingListGroup::new_compact_or_packed(
+        full_batch,
+        posting_reader.posting_tail_codec,
+        posting_reader.block_size,
+        true,
+        None,
+        None,
+        Some((0, 2)),
+    )
+    .unwrap();
+    let PostingListGroupStorage::Compact(inline_compact) = &inline_group.storage else {
+        panic!("expected Compact storage with inline metadata");
+    };
+    let valid_fb = inline_compact.fallback.as_ref().unwrap();
+    let mut cols: Vec<Arc<dyn arrow_array::Array>> = valid_fb.batch.columns().to_vec();
+    let len_col_idx = valid_fb.batch.schema().index_of(LENGTH_COL).unwrap();
+    cols[len_col_idx] = Arc::new(UInt32Array::from(vec![1u32]));
+    let bad_fb_batch = RecordBatch::try_new(valid_fb.batch.schema(), cols).unwrap();
+    let bad_compact = CompactPostingListGroup::from_serialized(
+        inline_compact.num_slots,
+        inline_compact.num_singletons,
+        inline_compact.num_wide_freqs,
+        inline_compact.block_size,
+        inline_compact.posting_tail_codec,
+        inline_compact.flags,
+        inline_compact.data.clone(),
+        Some(bad_fb_batch),
+        None,
+    )
+    .unwrap();
+    let bad_group = PostingListGroup {
+        storage: PostingListGroupStorage::Compact(bad_compact),
+    };
+    let err = bad_group
+        .validate_modern_doc_ids(start, Some(&external_lengths), 2)
+        .expect_err("inline=1 vs external=2 fallback length mismatch must be rejected");
+    assert!(
+        err.to_string().contains("length"),
+        "expected length mismatch error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_overlapping_positional_singleton_readers_bounded_memory_pool() {
+    use crate::scalar::inverted::search_memory::FtsSearchMemory;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new(0, true, TokenSetFormat::default());
+    builder.tokens.get_or_add("alpha");
+    builder.tokens.get_or_add("beta");
+    builder.posting_lists.push(PostingListBuilder::new(true));
+    builder.posting_lists.push(PostingListBuilder::new(true));
+    builder.docs.append(500, 6);
+    builder.posting_lists[0].add(0, PositionRecorder::Position(vec![1, 4].into()));
+    builder.posting_lists[1].add(0, PositionRecorder::Position(vec![2, 5].into()));
+    builder.write(store.as_ref()).await.unwrap();
+
+    let reader = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    let cache = LanceCache::with_capacity(1 << 20);
+    let mut posting_reader = PostingListReader::try_new(reader, &cache).await.unwrap();
+    posting_reader.modern_num_docs = Some(1);
+    posting_reader.prewarm_posting_lists(true, 1).await.unwrap();
+
+    // Two overlapping readers pin the same positional singleton under a bounded pool.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let mut p1 = posting_reader
+        .query_posting(0, true, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let mut p2 = posting_reader
+        .query_posting(0, true, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(matches!(p1, QueryPosting::Singleton(_)));
+    assert!(matches!(p2, QueryPosting::Singleton(_)));
+    let pins = memory
+        .pin_postings(&[p1.allocations(), p2.allocations()], false)
+        .unwrap();
+    let mut pins_iter = pins.into_iter();
+    p1.pin_for_query(pins_iter.next().unwrap());
+    p2.pin_for_query(pins_iter.next().unwrap());
+    let reserved_both = pool.reserved();
+    drop(p1);
+    // Dropping the first reader must not underflow or panic; dropping the second releases all.
+    assert!(pool.reserved() <= reserved_both);
+    drop(p2);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn test_singleton_query_engine_parity_across_all_paths() {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Build a positional modern index mixing singletons (including TF > 1 and
+    // wide TF = 260) and multi-doc tokens so AND, OR, Phrase, Fuzzy/Group,
+    // score_first_and (4 terms), MaxScore, total_hits, stale_row_stats, and
+    // no_cache all execute against Compact singleton postings.
+    let mut builder = InnerBuilder::new(0, true, TokenSetFormat::default());
+    for tok in [
+        "s1", "s2", "s3", "s4", "swide", "common", "fuzzya", "fuzzyb",
+    ] {
+        builder.tokens.get_or_add(tok);
+        builder.posting_lists.push(PostingListBuilder::new(true));
+    }
+    for d in 0..300u32 {
+        builder.docs.append(10_000 + d as u64, 16);
+        builder.posting_lists[5].add(d, PositionRecorder::Position(vec![0, 5].into()));
+        if d % 2 == 0 {
+            builder.posting_lists[6].add(d, PositionRecorder::Position(vec![1].into()));
+        }
+    }
+    // Doc 42 matches all singleton terms in consecutive positions for phrase & 4-term AND.
+    builder.posting_lists[0].add(42, PositionRecorder::Position(vec![1, 6].into())); // s1 (TF=2)
+    builder.posting_lists[1].add(42, PositionRecorder::Position(vec![2].into())); // s2 (TF=1)
+    builder.posting_lists[2].add(42, PositionRecorder::Position(vec![3].into())); // s3 (TF=1)
+    builder.posting_lists[3].add(42, PositionRecorder::Position(vec![4].into())); // s4 (TF=1)
+    let wide_positions: Vec<u32> = (0..260u32).collect();
+    builder.posting_lists[4].add(42, PositionRecorder::Position(wide_positions.into())); // swide (TF=260)
+    builder.posting_lists[7].add(42, PositionRecorder::Position(vec![2].into())); // fuzzyb (singleton)
+    builder.write(store.as_ref()).await.unwrap();
+
+    let metadata = HashMap::from([
+        (
+            "partitions".to_owned(),
+            serde_json::to_string(&vec![0u64]).unwrap(),
+        ),
+        (
+            "params".to_owned(),
+            serde_json::to_string(&InvertedIndexParams::default().with_position(true)).unwrap(),
+        ),
+        (
+            TOKEN_SET_FORMAT_KEY.to_owned(),
+            TokenSetFormat::default().to_string(),
+        ),
+    ]);
+    let mut writer = store
+        .new_index_file(METADATA_FILE, Arc::new(arrow_schema::Schema::empty()))
+        .await
+        .unwrap();
+    writer.finish_with_metadata(metadata).await.unwrap();
+
+    let warm_cache = Arc::new(LanceCache::with_capacity(1 << 24));
+    let warm_index = InvertedIndex::load(store.clone(), None, warm_cache.as_ref())
+        .await
+        .unwrap();
+    warm_index.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(true, 1)
+        .await
+        .unwrap();
+
+    let uncached = Arc::new(LanceCache::no_cache());
+    let uncached_index = InvertedIndex::load(store.clone(), None, uncached.as_ref())
+        .await
+        .unwrap();
+
+    // Verify all queries produce bit-exact identical (row_id, score_bits) across
+    // warm Compact-cached and uncached paths:
+    // 1) 4-term AND (score_first_and), 2) Phrase slop=0, 3) Phrase slop=2,
+    // 4) OR (MaxScore + classic WAND), 5) Wide TF singleton AND, 6) Duplicate term (PostingReuse),
+    // 7) Fuzzy group AND (BulkGroup / GroupWindow).
+    let cases: Vec<(&[&str], Operator, FtsSearchParams)> = vec![
+        (
+            &["s1", "s2", "s3", "s4"],
+            Operator::And,
+            FtsSearchParams::default().with_limit(Some(10)),
+        ),
+        (
+            &["s1", "s2"],
+            Operator::And,
+            FtsSearchParams::default()
+                .with_limit(Some(10))
+                .with_phrase_slop(Some(0)),
+        ),
+        (
+            &["s1", "s3"],
+            Operator::And,
+            FtsSearchParams::default()
+                .with_limit(Some(10))
+                .with_phrase_slop(Some(2)),
+        ),
+        (
+            &["s1", "s2", "common"],
+            Operator::Or,
+            FtsSearchParams::default().with_limit(Some(10)),
+        ),
+        (
+            &["swide", "common"],
+            Operator::And,
+            FtsSearchParams::default().with_limit(Some(10)),
+        ),
+        (
+            &["s1", "s1", "common"],
+            Operator::And,
+            FtsSearchParams::default().with_limit(Some(10)),
+        ),
+        (
+            &["fuzzya", "fuzzyb"],
+            Operator::And,
+            FtsSearchParams::default()
+                .with_limit(Some(10))
+                .with_fuzziness(Some(1)),
+        ),
+    ];
+    for (terms, operator, params) in cases {
+        let tokens = Arc::new(Tokens::new(
+            terms.iter().map(|t| (*t).to_owned()).collect(),
+            DocType::Text,
+        ));
+        let params = Arc::new(params);
+        let (warm_ids, warm_scores) = warm_index
+            .bm25_search(
+                tokens.clone(),
+                params.clone(),
+                operator,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+            )
+            .await
+            .unwrap();
+        let (uncached_ids, uncached_scores) = uncached_index
+            .bm25_search(
+                tokens,
+                params,
+                operator,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+            )
+            .await
+            .unwrap();
+        let warm_pairs: Vec<(u64, u32)> = warm_ids
+            .into_iter()
+            .zip(warm_scores.into_iter().map(f32::to_bits))
+            .collect();
+        let uncached_pairs: Vec<(u64, u32)> = uncached_ids
+            .into_iter()
+            .zip(uncached_scores.into_iter().map(f32::to_bits))
+            .collect();
+        assert_eq!(warm_pairs, uncached_pairs, "parity mismatch for {terms:?}");
+        assert!(
+            warm_pairs.iter().any(|(id, _)| *id == 10_042),
+            "expected doc 42 (row_id 10042) in results for {terms:?}: {warm_pairs:?}"
+        );
+    }
+
+    // Verify stale_row_stats_for_terms on singleton + multi-doc terms.
+    // Doc 42 has doc_length = 16 and appears in both "s1" (singleton) and "common" (multi-doc).
+    let stale_rows = lance_select::RowAddrTreeMap::from_iter([10_042u64]);
+    let (stale_tokens, stale_docs, row_freqs) = warm_index.partitions[0]
+        .stale_row_stats_for_terms(
+            &["s1".to_owned(), "common".to_owned()],
+            &stale_rows,
+            Some(&NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_tokens, 16);
+    assert_eq!(stale_docs, 1);
+    assert_eq!(row_freqs, vec![1, 1]);
 }

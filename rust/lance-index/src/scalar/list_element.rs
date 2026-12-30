@@ -9,7 +9,7 @@
 //! any_element(detections, 'label = ''car'' AND confidence > 0.9')
 //! ```
 //!
-//! (see [`lance_datafusion::udf::ANY_ELEMENT`]) from an index, keeping one row
+//! (see [`AnyElementUdf`]) from an index, keeping one row
 //! per list. It holds one entry per list element: the key is a tuple of the
 //! element's `keys` fields, here `(label, confidence)`, encoded with Arrow's row
 //! format (ascending, nulls first), whose bytes compare like the tuples they
@@ -76,10 +76,10 @@ use lance_core::{
     Error, ROW_ADDR, Result, cache::LanceCache, datatypes::LogicalType, deepsize::DeepSizeOf,
     utils::row_addr_remap::RowAddrRemap,
 };
-use lance_datafusion::udf::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
 use lance_datafusion_exec::exec::{
     LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
 };
+use lance_datafusion_exec::udf::element::{ANY_ELEMENT, AnyElementUdf, any_element_predicate};
 use lance_derive::async_trait;
 use lance_index_core::remapping::{BatchRowIdRemapper, RowAddrTranslator};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
@@ -97,8 +97,8 @@ use crate::{
         btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeIndex, BTreeIndexPlugin},
         expression::{IndexedExpression, ScalarQueryParser},
         registry::{
-            BasicTrainer, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering, TrainingRequest,
-            VALUE_COLUMN_NAME,
+            BasicTrainer, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
+            TrainingRequest, VALUE_COLUMN_NAME, single_flight_store_bound_open,
         },
         tuple::{KeyRange, KeyValues, TupleQuery, planner::plan_tuple_predicate},
     },
@@ -868,6 +868,16 @@ impl ListElementQueryParser {
         if func.name() != ANY_ELEMENT {
             return None;
         }
+        // Every session registers this type under the name, so another type is
+        // a bug: the query is still right, but it scans every row.
+        let Some(any_element) = func.inner().downcast_ref::<AnyElementUdf>() else {
+            log::warn!(
+                "index '{}' cannot answer {ANY_ELEMENT}: the function is {:?}, not AnyElementUdf",
+                self.index_name,
+                func.inner()
+            );
+            return None;
+        };
         let [_, predicate] = args else {
             return None;
         };
@@ -883,7 +893,7 @@ impl ListElementQueryParser {
         }
         // A predicate that does not parse is left to `any_element`, which
         // reports the same error.
-        let predicate = plan_element_predicate(data_type, predicate).ok()?;
+        let predicate = any_element.plan_predicate(data_type, predicate).ok()?;
         let call = Expr::ScalarFunction(ScalarFunction::new_udf(
             Arc::new(func.clone()),
             args.to_vec(),
@@ -1000,6 +1010,40 @@ impl ListElementIndex {
         dest_store: &dyn IndexStore,
         filters: &[Option<OldIndexDataFilter>],
     ) -> Result<CreatedIndex> {
+        Self::merge_segments_with_new_data(
+            segments,
+            None,
+            dest_store,
+            filters,
+            &crate::progress::NoopIndexBuildProgress,
+        )
+        .await
+    }
+
+    /// Like [`Self::merge_segments`], but also index unencoded lists and their
+    /// row addresses from `new_data`. Pass `None` to merge only retained entries.
+    /// The underlying B-tree merge does not report progress yet.
+    ///
+    /// ```
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # use lance_index::scalar::{IndexStore, list_element::ListElementIndex};
+    /// # use lance_index::progress::NoopIndexBuildProgress;
+    /// # async fn example(source: &ListElementIndex, rows: SendableRecordBatchStream,
+    /// #                  dest: &dyn IndexStore) -> lance_core::Result<()> {
+    /// ListElementIndex::merge_segments_with_new_data(
+    ///     &[source], Some(rows), dest, &[None], &NoopIndexBuildProgress,
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn merge_segments_with_new_data(
+        segments: &[&Self],
+        new_data: Option<SendableRecordBatchStream>,
+        dest_store: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
+        _progress: &dyn crate::progress::IndexBuildProgress,
+    ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element segment merge")?;
         let first = segments.first().ok_or_else(|| {
             Error::invalid_input("cannot merge a list-element index without source segments")
         })?;
@@ -1035,10 +1079,13 @@ impl ListElementIndex {
                 Ok(Arc::new(target.clone()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let new_data = Box::pin(RecordBatchStreamAdapter::new(
-            training_schema(),
-            futures::stream::empty(),
-        ));
+        let new_data = match new_data {
+            Some(data) => sort_by_key(data, first.codec.clone()).await?,
+            None => Box::pin(RecordBatchStreamAdapter::new(
+                training_schema(),
+                futures::stream::empty(),
+            )),
+        };
         let merged = BTreeIndex::merge_segments(&targets, new_data, dest_store, filters).await?;
         first.wrap_target(merged)
     }
@@ -1188,6 +1235,7 @@ impl ScalarIndex for ListElementIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ListElement remap")?;
         let target = self.target.remap(mapping, dest_store).await?;
         self.wrap_target(target)
     }
@@ -1197,6 +1245,7 @@ impl ScalarIndex for ListElementIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ListElement remap")?;
         let target = self.target.remap_streaming(translator, dest_store).await?;
         self.wrap_target(target)
     }
@@ -1211,6 +1260,7 @@ impl ScalarIndex for ListElementIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element index update")?;
         let new_data = sort_by_key(new_data, self.codec.clone()).await?;
         let target = self
             .target
@@ -1325,6 +1375,7 @@ impl BasicTrainer for ListElementIndexPlugin {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<ListElementTrainingRequest>()
             .map_err(|_| Error::internal("list-element training got a foreign request"))?;
@@ -1420,6 +1471,36 @@ async fn load_over_target(
     Ok(Arc::new(ListElementIndex::over_target(target, codec)))
 }
 
+/// Rebinds a cached index's target B-tree to the store, remapper and cache
+/// handle of another request.
+fn rebind_over_target(
+    index: &dyn ScalarIndex,
+    index_store: Arc<dyn IndexStore>,
+    remapper: TargetRemapper,
+    cache: &LanceCache,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let unexpected = || Error::internal("cached list-element index has an unexpected type");
+    let index = index
+        .as_any()
+        .downcast_ref::<ListElementIndex>()
+        .ok_or_else(unexpected)?;
+    let target = index
+        .target
+        .as_any()
+        .downcast_ref::<BTreeIndex>()
+        .ok_or_else(unexpected)?;
+    let (legacy, batch) = match remapper {
+        TargetRemapper::Legacy(remapper) => (remapper, None),
+        TargetRemapper::Batch(remapper) => (None, remapper),
+    };
+    let cache = cache.with_key_prefix(TARGET_CACHE_PREFIX);
+    Ok(Arc::new(ListElementIndex {
+        target: Arc::new(target.rebind_for_request(index_store, legacy, batch, &cache)),
+        codec: index.codec.clone(),
+        zone_size: index.zone_size,
+    }))
+}
+
 #[async_trait]
 impl ScalarIndexPlugin for ListElementIndexPlugin {
     fn basic_trainer(&self) -> Option<&dyn BasicTrainer> {
@@ -1428,6 +1509,10 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
 
     fn name(&self) -> &str {
         INDEX_TYPE_NAME
+    }
+
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
     }
 
     fn provides_exact_answer(&self) -> bool {
@@ -1506,14 +1591,15 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         Some(0)
     }
 
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
     fn supports_eager_remap(&self) -> bool {
         true
     }
 
-    /// Loads the target through the B-tree's own batch path. The snapshot and
-    /// rebind hooks keep their defaults, as the B-tree's do: the live index is
-    /// cached in a namespace the caller scopes to the segment's translation,
-    /// and a cache miss loads it again.
+    /// Loads the target through the B-tree's own batch path.
     async fn load_index_with_remapping(
         &self,
         index_store: Arc<dyn IndexStore>,
@@ -1529,6 +1615,32 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
             cache,
         )
         .await
+    }
+
+    async fn get_or_insert_in_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+        load: ScalarIndexLoad<'_>,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        let rebind_store = index_store.clone();
+        single_flight_store_bound_open(index_store, cache, load, |index| async move {
+            let remapper = TargetRemapper::Legacy(frag_reuse_index);
+            rebind_over_target(index.as_ref(), rebind_store, remapper, cache).map(Some)
+        })
+        .await
+    }
+
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        rebind_over_target(index, index_store, TargetRemapper::Batch(remapping), cache).map(Some)
     }
 
     fn details_as_json(&self, details: &prost_types::Any) -> Result<serde_json::Value> {
@@ -1589,7 +1701,7 @@ mod tests {
     use futures::stream;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_datafusion::planner::Planner;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
 
     /// label, confidence
@@ -1812,7 +1924,7 @@ mod tests {
     ) -> (Arc<dyn IndexStore>, CreatedIndex, TempObjDir) {
         let tmp = TempObjDir::default();
         let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmp.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1886,7 +1998,7 @@ mod tests {
         let (second, _second_dir) = open_segment(keys, ids, expected_error.is_none()).await;
         let dest_dir = TempObjDir::default();
         let dest = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dest_dir.clone(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -2048,6 +2160,28 @@ mod tests {
             let query = parse(&q(pred)).unwrap_or_else(|| panic!("{pred} not planned"));
             assert!(!query.is_exact(), "{pred}: {query:?}");
         }
+    }
+
+    /// Only the `any_element` Lance registers can plan its predicate, so another
+    /// function of that name is left to the scan.
+    #[test]
+    fn test_unknown_any_element_implementation_declines() {
+        let func = datafusion_expr::create_udf(
+            ANY_ELEMENT,
+            vec![list_type(), DataType::Utf8],
+            DataType::Boolean,
+            datafusion_expr::Volatility::Immutable,
+            Arc::new(|_| unreachable!("the function is only planned")),
+        );
+        let args = [
+            Expr::Column("detections".into()),
+            datafusion_expr::lit("label = 'car'"),
+        ];
+        let parser = ListElementQueryParser {
+            index_name: "det_idx".to_string(),
+            codec: codec(),
+        };
+        assert!(parser.plan(&list_type(), &func, &args).is_none());
     }
 
     #[test]
@@ -2416,8 +2550,8 @@ mod tests {
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
     async fn test_list_element_prefetch_eviction_and_v1_non_retention() {
         let plugin = ListElementIndexPlugin;
-        let os = Arc::new(ObjectStore::memory().with_io_parallelism(4).unwrap());
-        let dir = object_store::path::Path::from("list_element_prefetch_eviction");
+        let os = Arc::new(Storage::memory().with_io_parallelism(4).unwrap());
+        let dir = lance_io::storage::Path::from("list_element_prefetch_eviction");
         let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             os.clone(),
             dir.clone(),
@@ -2499,18 +2633,13 @@ mod tests {
 
         // Legacy V1 `page_data.lance` file under a ListElementIndex target must not be retained
         // in `index_cache` by either `load_index` or `load_index_with_remapping`.
-        use object_store::ObjectStoreExt;
         let v1_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
             "../../test_data/v0.18.2/index_no_details.lance/_indices/f1fc279b-59f2-4617-a3e7-057af5fee009/page_data.lance",
         );
         let v1_page_bytes = std::fs::read(v1_fixture).unwrap();
-        let v1_dir = object_store::path::Path::from("list_element_prefetch_v1");
+        let v1_dir = lance_io::storage::Path::from("list_element_prefetch_v1");
         let lookup_bytes = os
-            .inner
-            .get(&dir.clone().join("page_lookup.lance"))
-            .await
-            .unwrap()
-            .bytes()
+            .read_one_all(&dir.clone().join("page_lookup.lance"))
             .await
             .unwrap();
         os.put(&v1_dir.clone().join("page_lookup.lance"), &lookup_bytes)

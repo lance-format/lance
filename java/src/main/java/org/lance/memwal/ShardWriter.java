@@ -16,6 +16,7 @@ package org.lance.memwal;
 import org.lance.Dataset;
 import org.lance.JniLoader;
 import org.lance.LockManager;
+import org.lance.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
@@ -27,6 +28,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.LongConsumer;
 
 /**
  * Stateful writer for one MemWAL shard.
@@ -105,6 +107,12 @@ public class ShardWriter implements Closeable {
   /**
    * Write data to the MemWAL in one call without splitting batches.
    *
+   * <p>Send Decimal128 values for a Decimal32 or Decimal64 column of the same scale; they are
+   * narrowed to the column type. A value outside the column precision throws {@link
+   * IllegalArgumentException} before anything is written.
+   *
+   * <p>Null structs are rejected on a table of file version 2.0, which cannot store them.
+   *
    * @param reader the source data, closed after reading
    * @param maxBytes positive input buffer budget in bytes for this call
    */
@@ -113,10 +121,7 @@ public class ShardWriter implements Closeable {
     Preconditions.checkArgument(maxBytes > 0, "maxBytes must be positive, got %s", maxBytes);
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeShardWriterHandle != 0, "ShardWriter is closed");
-      try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
-        Data.exportArrayStream(allocator, reader, stream);
-        nativePut(stream.memoryAddress(), maxBytes);
-      }
+      writeStream(reader, streamAddress -> nativePut(streamAddress, maxBytes));
     }
   }
 
@@ -154,10 +159,32 @@ public class ShardWriter implements Closeable {
     Preconditions.checkArgument(maxBytes > 0, "maxBytes must be positive, got %s", maxBytes);
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeShardWriterHandle != 0, "ShardWriter is closed");
-      try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
-        Data.exportArrayStream(allocator, reader, stream);
-        nativeDelete(stream.memoryAddress(), maxBytes);
+      writeStream(reader, streamAddress -> nativeDelete(streamAddress, maxBytes));
+    }
+  }
+
+  private void writeStream(ArrowReader reader, LongConsumer write) {
+    try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+      BufferAllocator exportAllocator;
+      try {
+        exportAllocator = Utils.resolveExportAllocator(reader.getVectorSchemaRoot(), allocator);
+      } catch (IOException e) {
+        closeQuietly(reader, e);
+        throw new RuntimeException("Failed to initialize ArrowReader schema root", e);
+      } catch (RuntimeException | Error e) {
+        closeQuietly(reader, e);
+        throw e;
       }
+      Data.exportArrayStream(exportAllocator, reader, stream);
+      write.accept(stream.memoryAddress());
+    }
+  }
+
+  private static void closeQuietly(ArrowReader reader, Throwable failure) {
+    try {
+      reader.close();
+    } catch (Throwable suppressed) {
+      failure.addSuppressed(suppressed);
     }
   }
 

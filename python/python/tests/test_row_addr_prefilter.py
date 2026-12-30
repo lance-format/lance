@@ -110,7 +110,28 @@ def test_default_row_id_masks(tmp_path: Path, stable: bool) -> None:
     assert allowed.to_table()["id"].to_pylist() == [4, 5]
     blocked = scoped.scanner(row_addr_blocklist=serialize_row_addrs(ids[:2]))
     assert blocked.to_table()["id"].to_pylist() == [2, 3, 4]
+    assert scoped.to_table(row_addr_allowlist=serialize_row_addrs(ids[2:])).equals(
+        allowed.to_table()
+    )
+    assert scoped.to_table(row_addr_blocklist=serialize_row_addrs(ids[:2])).equals(
+        blocked.to_table()
+    )
     assert scoped.to_table()["id"].to_pylist() == [1, 4]
+
+
+def test_scanner_override_supplies_row_id_mask(tmp_path: Path) -> None:
+    ds = lance.write_dataset(pa.table({"id": range(4)}), tmp_path, max_rows_per_file=2)
+    ids = _rowids(ds)
+    allowed = serialize_row_addrs(ids[1:3])
+
+    class MaskedDataset(lance.LanceDataset):
+        def scanner(self, **kwargs):
+            kwargs.setdefault("row_addr_allowlist", allowed)
+            return super().scanner(**kwargs)
+
+    scoped = MaskedDataset(ds.uri)
+    assert scoped.to_table(columns=["id"])["id"].to_pylist() == [1, 2]
+    assert scoped.to_pandas(columns=["id"])["id"].tolist() == [1, 2]
 
 
 def test_no_mask_reads_everything(tmp_path: Path) -> None:
@@ -226,6 +247,10 @@ def test_rejects_a_malformed_mask(tmp_path: Path) -> None:
     ds = _write(tmp_path)
     with pytest.raises(Exception, match="(?i)row address mask|invalid"):
         ds.scanner(row_addr_allowlist=b"not a treemap").to_table()
+    with pytest.raises(ValueError, match="allowlist"):
+        ds.to_table(row_addr_allowlist=b"")
+    with pytest.raises(ValueError, match="blocklist"):
+        ds.to_pandas(row_addr_blocklist=b"")
 
 
 def _overlay(

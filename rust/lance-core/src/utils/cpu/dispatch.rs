@@ -127,6 +127,10 @@ impl_call!(
     fn(a: &A, b: &B, c: usize, d: &D, e: &mut E)
 );
 impl_call!(
+    <A: ?Sized, C: ?Sized, D: ?Sized, F: ?Sized>
+    fn(a: &A, b: f32, c: &C, d: &D, e: usize, f: &mut F)
+);
+impl_call!(
     <A: ?Sized, B: ?Sized, C: ?Sized, D: ?Sized, E: ?Sized>
     fn(a: &A, b: &B, c: &mut C, d: &mut D, e: &mut E)
 );

@@ -4,7 +4,7 @@
 use super::*;
 use arrow_array::{ArrayRef, LargeBinaryArray};
 use lance_datagen::{ArrayGeneratorExt, ByteCount};
-use lance_io::{object_store::WrappingObjectStore, utils::tracking_store::IOTracker};
+use lance_io::{storage::BackendWrapper, utils::tracking_store::IOTracker};
 use rstest::rstest;
 
 const PAYLOAD_BYTES: u64 = 16 * 1024;
@@ -49,9 +49,7 @@ async fn fixture() -> Fixture {
     .await
     .unwrap();
     let io = IOTracker::default();
-    let ds = Arc::new(
-        ds.with_object_store_wrappers([Arc::new(io.clone()) as Arc<dyn WrappingObjectStore>]),
-    );
+    let ds = Arc::new(ds.with_backend_wrappers([Arc::new(io.clone()) as Arc<dyn BackendWrapper>]));
     io.incremental_stats();
     Fixture { ds, batch, io }
 }
@@ -676,10 +674,11 @@ async fn blob_v2_descriptor_condition() {
     );
 }
 
-/// A condition over source columns alone stays in the join's action
-/// expression; nothing is taken.
+/// A source-only `UpdateIf` runs in `MergeConditionExec` (so duplicate-target
+/// checks precede guard evaluation) without taking or scanning any target
+/// columns.
 #[tokio::test]
-async fn source_only_condition_is_not_deferred() {
+async fn source_only_update_if_runs_in_merge_condition_without_target_take() {
     let Fixture { ds, .. } = fixture().await;
     let source = source(&[25, 30]);
     let job = builder(&ds)
@@ -687,9 +686,16 @@ async fn source_only_condition_is_not_deferred() {
         .try_build()
         .unwrap();
     let plan = explain(&job, &source).await;
-    assert!(!plan.contains("MergeCondition:"), "{plan}");
     assert!(
-        plan.contains("when_matched=UpdateIf(source.payload IS NOT NULL)"),
+        plan.contains("MergeCondition: update_if=") && plan.contains("take=[]"),
+        "{plan}"
+    );
+    assert!(
+        !scan_line(&plan).contains("payload"),
+        "source-only condition must not pull target columns into scan: {plan}"
+    );
+    assert!(
+        plan.contains("when_matched=UpdateIf(MergeCondition)"),
         "{plan}"
     );
 }

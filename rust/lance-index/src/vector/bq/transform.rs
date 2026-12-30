@@ -181,27 +181,32 @@ impl RQTransformer {
 
 #[doc(hidden)]
 pub struct RabitRawQueryFactors {
+    #[doc(hidden)]
     pub add_factors: Float32Array,
+    #[doc(hidden)]
     pub scale_factors: Float32Array,
+    #[doc(hidden)]
     pub error_factors: Float32Array,
+    #[doc(hidden)]
     pub ex_add_factors: Option<Float32Array>,
+    #[doc(hidden)]
     pub ex_scale_factors: Option<Float32Array>,
 }
 
 pub(crate) struct RabitRowFactors<'c, 'o> {
-    distance_type: DistanceType,
-    norm_square: f32,
-    centroid: &'c [f32],
-    ex_bits: u8,
-    ex_code_bias: f32,
-    binary_res_dot: f32,
-    binary_cent_dot: f32,
-    ex_cent_dot: f32,
-    residual_centroid_dot: f32,
-    add: &'o mut f32,
-    scale: &'o mut f32,
-    error: &'o mut f32,
-    extra: Option<(&'o mut f32, &'o mut f32)>,
+    pub(crate) distance_type: DistanceType,
+    pub(crate) norm_square: f32,
+    pub(crate) centroid: &'c [f32],
+    pub(crate) ex_bits: u8,
+    pub(crate) ex_code_bias: f32,
+    pub(crate) binary_res_dot: f32,
+    pub(crate) binary_cent_dot: f32,
+    pub(crate) ex_cent_dot: f32,
+    pub(crate) residual_centroid_dot: f32,
+    pub(crate) add: &'o mut f32,
+    pub(crate) scale: &'o mut f32,
+    pub(crate) error: &'o mut f32,
+    pub(crate) extra: Option<(&'o mut f32, &'o mut f32)>,
 }
 
 impl RabitRowFactors<'_, '_> {

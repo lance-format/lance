@@ -1,66 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use datafusion::execution::SendableRecordBatchStream;
+use super::merge::RowMergePlan;
+use super::segment_merge::{MergeSources, downcast_sources, open_dyn_source};
+use crate::index::frag_reuse::StagedRemappingPlans;
+use crate::index::frag_reuse_with_stable_row_ids::{
+    has_frag_reuse_with_stable_row_ids, is_hidden_by_frag_reuse,
+};
+use crate::{Dataset, Result};
 use futures::future::try_join_all;
-use lance_index::progress::noop_progress;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use lance_index::progress::IndexBuildProgress;
+use lance_index::scalar::CreatedIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::minhash_lsh::MinHashLshIndex;
-use lance_index::scalar::{CreatedIndex, OldIndexDataFilter};
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexMetadata, Manifest};
+use std::sync::Arc;
 
-use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_source};
-use crate::index::frag_reuse::StagedRemappingPlans;
-use crate::{Dataset, Result};
-
-/// Merge one caller-defined group of MinHash LSH segments into a single segment.
-///
-/// Rows of fragments that no longer exist are dropped through per-segment
-/// filters; the merged segment is rebuilt from the stored signatures without
-/// tokenizing the column again.
-pub(in crate::index) async fn merge_segments(
-    dataset: &Dataset,
-    segments: Vec<IndexMetadata>,
-    staged: Option<&StagedRemappingPlans>,
-) -> Result<IndexMetadata> {
-    let merge = SegmentMerge::new(dataset, "MinHash LSH", &segments)?;
-    // The merged segment is always written in the current (row-address)
-    // format with each source's identifiers copied as-is, so a pre-migration
-    // segment's row ids would be misread as addresses wherever the two differ.
-    merge.reject_legacy_segments_on_stable(dataset, "MinHash LSH")?;
-    // Current segments store addresses. A legacy segment can only reach here
-    // without stable row IDs, where its IDs are also physical addresses.
-    let (fragment_bitmap, filters) = merge.per_segment_filters(dataset, staged, true).await?;
-
-    let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let created_index = open_and_merge_segments(
-        dataset,
-        merge.field_path(),
-        merge.segments(),
-        None,
-        &new_store,
-        &filters,
-        staged,
-    )
-    .await?;
-
-    Ok(merge.build_metadata(
-        new_uuid,
-        merge.dataset_version(),
-        fragment_bitmap,
-        super::BuiltScalarIndex::from_created(created_index, &new_store),
-    ))
+/// Select withdrawn definitions for MinHash parameter lookup under a supported
+/// tagged history. Their signatures remain excluded from query planning; queries
+/// use only the stored hashing parameters for a flat scan over the live rows.
+pub fn withdrawn_minhash_definitions<'a>(
+    manifest: &Manifest,
+    stored: &'a [IndexMetadata],
+) -> impl Iterator<Item = &'a IndexMetadata> + use<'a> {
+    let has_tagged_history = stored
+        .iter()
+        .any(|index| index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 1);
+    let hide_incompatible = has_frag_reuse_with_stable_row_ids(manifest, stored);
+    stored.iter().filter(move |index| {
+        has_tagged_history
+            && crate::index::segment::index_is_usable(index)
+            && (!hide_incompatible || !is_hidden_by_frag_reuse(index))
+            && crate::index::segment::segment_has_minhashlsh_details(index)
+            && index
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|bitmap| bitmap.is_empty())
+    })
 }
 
-pub(in crate::index) async fn open_and_merge_segments(
+pub(super) async fn merge_segments(
     dataset: &Dataset,
-    field_path: &str,
-    segments: &[&IndexMetadata],
-    new_data: Option<SendableRecordBatchStream>,
-    new_store: &LanceIndexStore,
-    filters: &[Option<OldIndexDataFilter>],
+    merge: &MergeSources<'_>,
     staged: Option<&StagedRemappingPlans>,
+    plan: &mut RowMergePlan,
+    new_store: &LanceIndexStore,
+    progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<CreatedIndex> {
+    let field_path = merge.field_path();
+    let segments = merge.segments();
     let opened = try_join_all(segments.iter().map(|&segment| {
         open_dyn_source(
             dataset,
@@ -70,14 +59,21 @@ pub(in crate::index) async fn open_and_merge_segments(
         )
     }))
     .await?;
+    let new_data = plan
+        .take_training_stream(
+            dataset,
+            field_path,
+            &opened[0].update_criteria().data_criteria,
+        )
+        .await?;
     let source_indices = downcast_sources::<MinHashLshIndex>(&opened, segments, "MinHash LSH")?;
     let sources = source_indices
         .iter()
-        .zip(filters)
+        .zip(&plan.source_filters)
         .map(|(source, filter)| (*source, filter.as_ref()))
         .collect::<Vec<_>>();
 
-    MinHashLshIndex::merge_segments(&sources, new_data, new_store, noop_progress()).await
+    MinHashLshIndex::merge_segments(&sources, new_data, new_store, progress).await
 }
 
 #[cfg(test)]
@@ -342,7 +338,7 @@ mod tests {
     }
 
     async fn create_index_segments(dataset: &mut Dataset, fragments_per_segment: usize) {
-        let fragments: Vec<_> = dataset.table_state.fragment_bitmap.iter().collect();
+        let fragments: Vec<_> = dataset.fragment_bitmap().iter().collect();
         let groups = fragments.chunks(fragments_per_segment);
         let mut staged = Vec::with_capacity(groups.len());
         for group in groups {
@@ -548,7 +544,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             merged.fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         assert!(
             merged
@@ -687,7 +683,7 @@ mod tests {
         let options = OptimizeOptions::merge(2)
             .max_rows_per_task(Some(task_limit))
             .max_rows_per_segment(segment_limit);
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), task_count);
         assert_eq!(plan.merges.len(), segment_count);
@@ -720,7 +716,7 @@ mod tests {
             .unwrap();
         let rescan = dataset
             .table_state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .into_iter()
@@ -738,7 +734,7 @@ mod tests {
                 .iter()
                 .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
                 .collect::<RoaringBitmap>(),
-            *dataset.table_state.fragment_bitmap
+            **dataset.fragment_bitmap()
         );
         for id in (0..8 + added).filter(|&id| id != 1) {
             assert_eq!(
@@ -848,6 +844,7 @@ mod tests {
         let mut dataset = DatasetBuilder::from_uri(uri).load().await.unwrap();
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         let old_uuid = segments[0].uuid;
+        let old_bitmap = segments[0].fragment_bitmap.clone();
         if !bounded {
             // An explicit merge of the deferred segment
             let merged = dataset
@@ -898,14 +895,15 @@ mod tests {
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(segments.len(), if bounded { 3 } else { 1 });
         if bounded {
-            assert!(segments.iter().any(|segment| segment.uuid == old_uuid));
+            assert_eq!(segments[0].fragment_bitmap, old_bitmap);
+            assert_ne!(segments[0].uuid, old_uuid);
         }
         assert_eq!(
             segments
                 .iter()
                 .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
                 .collect::<RoaringBitmap>(),
-            *dataset.table_state.fragment_bitmap
+            **dataset.fragment_bitmap()
         );
         for id in 0..append_end {
             let mut scan = dataset.scan();
@@ -971,7 +969,7 @@ mod tests {
             .collect();
         // For a shallow clone the data files are read through the base store.
         let data_store = dataset
-            .object_store(dataset.fragments()[0].files[0].base_id)
+            .storage(dataset.fragments()[0].files[0].base_id)
             .await
             .unwrap();
         data_store.io_stats_incremental();
@@ -992,7 +990,7 @@ mod tests {
         assert!(segments[0].base_id.is_none());
         assert_eq!(
             segments[0].fragment_bitmap.as_ref(),
-            Some(dataset.table_state.fragment_bitmap.as_ref())
+            Some(dataset.fragment_bitmap().as_ref())
         );
         for id in (0..8).filter(|&id| id != 1) {
             assert_eq!(
@@ -1039,7 +1037,7 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(
             segments[0].fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         for id in [0, 3, 5] {
             assert_eq!(search_ids(&dataset, id, 1).await, vec![id]);
@@ -1242,5 +1240,449 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Declared-vs-physical version mismatch on MinHash LSH must fail closed across
+    /// cold open, warm-cache reuse (no cross-version cache poisoning), rebind, and merge.
+    #[tokio::test]
+    async fn test_minhash_declared_vs_physical_mismatch_cold_warm_rebind_and_merge() {
+        use lance_index::metrics::NoOpMetricsCollector;
+
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch(0..6))], schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let v1_segment =
+            CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::MinHashLsh, &params())
+                .name(INDEX_NAME.into())
+                .execute_uncommitted()
+                .await
+                .unwrap();
+        let v0_physical = rewrite_as_row_id_domain(&dataset, &v1_segment, true).await;
+
+        // 1. Open valid v0 segment first to populate the index cache, then attempt to open
+        //    the same UUID with declared `index_version = 1` -> must NOT reuse warm v0 entry;
+        //    must fail closed with `Error::CorruptFile`.
+        let valid_v0 = crate::index::scalar::open_scalar_index(
+            &dataset,
+            "text",
+            &v0_physical,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        assert!(!valid_v0.results_are_row_addresses());
+
+        let mut forged_v1 = v0_physical.clone();
+        forged_v1.index_version = MINHASH_LSH_INDEX_VERSION as i32;
+        let err = crate::index::scalar::open_scalar_index(
+            &dataset,
+            "text",
+            &forged_v1,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+
+        // 2. Cold open on forged v1 (clear cache) also fails closed with CorruptFile.
+        dataset.index_cache.clear().await;
+        let err = crate::index::scalar::open_scalar_index(
+            &dataset,
+            "text",
+            &forged_v1,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+
+        // 3. Merging a forged v1 segment (physical v0) on SRID fails closed with CorruptFile.
+        dataset
+            .commit_existing_index_segments(INDEX_NAME, "text", vec![forged_v1])
+            .await
+            .unwrap();
+        let segs = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+        let merge_err = dataset
+            .merge_existing_index_segments(segs)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(merge_err, Error::CorruptFile { .. }),
+            "{merge_err}"
+        );
+
+        // 4. Opposite direction: physical v1 declared as v0 also fails closed.
+        let mut forged_v0 = v1_segment.clone();
+        forged_v0.index_version = 0;
+        let err = crate::index::scalar::open_scalar_index(
+            &dataset,
+            "text",
+            &forged_v0,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+    }
+
+    /// MinHash segments whose derived coverage is empty (e.g. partial tagged partition
+    /// provenance) must stay discoverable for hashing parameters so queries fall back cleanly
+    /// to flat search without opening the empty segment, while stored-empty withdrawn segments
+    /// remain excluded.
+    #[tokio::test]
+    async fn test_minhash_zero_derived_coverage_flat_fallback_and_withdrawn_segments() {
+        use crate::index::frag_reuse::frag_reuse_entry_appending;
+        use crate::index::frag_reuse_reader::tests::prepare_partition;
+        use lance_table::transaction::{Operation, RewriteGroup, Transaction};
+
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch(0..4))], schema()),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Index ONLY fragment 0 (leaving fragment 1 unindexed).
+        let seg0 =
+            CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::MinHashLsh, &params())
+                .name(INDEX_NAME.into())
+                .fragments(vec![0])
+                .execute_uncommitted()
+                .await
+                .unwrap();
+        dataset
+            .commit_existing_index_segments(INDEX_NAME, "text", vec![seg0.clone()])
+            .await
+            .unwrap();
+
+        // StablePartition {0, 1} into {10, 11}: seg0 only covers half the partition, so its
+        // derived live coverage is empty, yet its stored bitmap `{0}` is non-empty.
+        dataset
+            .apply_commit(
+                Transaction::new(
+                    dataset.manifest.version,
+                    Operation::ReserveFragments { num_fragments: 20 },
+                    None,
+                ),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let old_fragments = dataset.fragments().to_vec();
+        let (transition, new_fragments) = prepare_partition(&dataset, &[0, 1], 10).await;
+        let fri = frag_reuse_entry_appending(&dataset, vec![transition])
+            .await
+            .unwrap();
+        let read_version = dataset.manifest.version;
+        dataset = crate::dataset::write::CommitBuilder::new(Arc::new(dataset))
+            .execute(Transaction::new(
+                read_version,
+                Operation::Rewrite {
+                    groups: vec![RewriteGroup {
+                        old_fragments,
+                        new_fragments,
+                    }],
+                    rewritten_indices: vec![],
+                    frag_reuse_index: Some(fri),
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+
+        // 1. All-empty derived coverage: index metadata is still retained (for params),
+        //    plan falls back cleanly to flat search (no MinHashSearchExec), and results match.
+        let loaded = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].fragment_bitmap.as_ref().unwrap().is_empty());
+        let plan = explain(&dataset).await;
+        assert!(!plan.contains("MinHashSearch"), "{plan}");
+        assert_eq!(search_ids(&dataset, 2, 1).await, vec![2]);
+
+        // 2. Mixed live + empty segments: append fragment 20 and index it; MinHashSearchExec
+        //    opens only the live segment and flat-scans the uncovered destinations.
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch(4..6))], schema()),
+                Some(WriteParams {
+                    max_rows_per_file: 2,
+                    enable_stable_row_ids: false,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let appended = dataset
+            .fragments()
+            .iter()
+            .map(|f| f.id as u32)
+            .max()
+            .unwrap();
+        let seg_live =
+            CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::MinHashLsh, &params())
+                .name(INDEX_NAME.into())
+                .fragments(vec![appended])
+                .replace(true)
+                .execute_uncommitted()
+                .await
+                .unwrap();
+        dataset
+            .commit_existing_index_segments(INDEX_NAME, "text", vec![seg_live])
+            .await
+            .unwrap();
+        let plan = explain(&dataset).await;
+        assert!(plan.contains("MinHashSearch"), "{plan}");
+        assert_eq!(search_ids(&dataset, 5, 1).await, vec![5]);
+        assert_eq!(search_ids(&dataset, 2, 1).await, vec![2]);
+
+        // 3. Stored-empty withdrawn segment is NOT advertised in the query listing,
+        //    yet when it is the only segment left under a tagged history, flat search
+        //    still recovers hashing parameters without opening its stale signatures.
+        let mut withdrawn = seg0.clone();
+        withdrawn.uuid = Uuid::new_v4();
+        withdrawn.fragment_bitmap = Some(RoaringBitmap::new());
+        dataset
+            .commit_existing_index_segments(INDEX_NAME, "text", vec![withdrawn.clone()])
+            .await
+            .unwrap();
+        assert!(
+            dataset
+                .load_indices_by_name(INDEX_NAME)
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.uuid != withdrawn.uuid)
+        );
+
+        let existing: Vec<_> = crate::index::loading::load_all_indices(&dataset)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|idx| idx.name == INDEX_NAME)
+            .cloned()
+            .collect();
+        let mut withdrawn_meta = withdrawn;
+        withdrawn_meta.uuid = Uuid::new_v4();
+        withdrawn_meta.fragment_bitmap = Some(RoaringBitmap::new());
+        let read_version = dataset.manifest.version;
+        dataset = crate::dataset::write::CommitBuilder::new(Arc::new(dataset))
+            .execute(Transaction::new(
+                read_version,
+                Operation::CreateIndex {
+                    new_indices: vec![withdrawn_meta],
+                    removed_indices: existing,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            dataset
+                .load_indices_by_name(INDEX_NAME)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let plan = explain(&dataset).await;
+        assert!(!plan.contains("MinHashSearch"), "{plan}");
+        assert_eq!(search_ids(&dataset, 2, 1).await, vec![2]);
+    }
+
+    /// Mismatched MinHash hashing parameters across zero-derived-coverage, mixed
+    /// live + zero-derived-coverage, or withdrawn segments must fail closed instead
+    /// of silently running flat search or mixing parameters across branches.
+    #[tokio::test]
+    async fn test_minhash_mismatched_params_rejected_across_empty_mixed_and_withdrawn_segments() {
+        use crate::index::frag_reuse::frag_reuse_entry_appending;
+        use crate::index::frag_reuse_reader::tests::prepare_partition;
+        use lance_table::transaction::{Operation, RewriteGroup, Transaction};
+
+        let alt_params = || {
+            ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
+                .with_params(&serde_json::json!({"num_hashes": 16, "num_bands": 4}))
+        };
+
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch(0..6))], schema()),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Build two segments with different hashing parameters over fragments 0 and 1
+        // (leaving fragment 2 unindexed so partitioning {0, 1, 2} yields empty derived
+        // coverage for both).
+        let seg_p1 =
+            CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::MinHashLsh, &params())
+                .name(INDEX_NAME.into())
+                .fragments(vec![0])
+                .execute_uncommitted()
+                .await
+                .unwrap();
+        let seg_p2 = CreateIndexBuilder::new(
+            &mut dataset,
+            &["text"],
+            IndexType::MinHashLsh,
+            &alt_params(),
+        )
+        .name(INDEX_NAME.into())
+        .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+
+        // Install a tagged StablePartition over {0, 1, 2} -> {10, 11}.
+        dataset
+            .apply_commit(
+                Transaction::new(
+                    dataset.manifest.version,
+                    Operation::ReserveFragments { num_fragments: 20 },
+                    None,
+                ),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let old_fragments = dataset.fragments().to_vec();
+        let (transition, new_fragments) = prepare_partition(&dataset, &[0, 1, 2], 10).await;
+        let fri = frag_reuse_entry_appending(&dataset, vec![transition])
+            .await
+            .unwrap();
+        let read_version = dataset.manifest.version;
+        dataset = crate::dataset::write::CommitBuilder::new(Arc::new(dataset))
+            .execute(Transaction::new(
+                read_version,
+                Operation::Rewrite {
+                    groups: vec![RewriteGroup {
+                        old_fragments,
+                        new_fragments,
+                    }],
+                    rewritten_indices: vec![],
+                    frag_reuse_index: Some(fri),
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+
+        let replace_segments = |ds: Dataset, new_segments: Vec<IndexMetadata>| async move {
+            let existing: Vec<_> = crate::index::loading::load_all_indices(&ds)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|idx| idx.name == INDEX_NAME)
+                .cloned()
+                .collect();
+            let read_version = ds.manifest.version;
+            crate::dataset::write::CommitBuilder::new(Arc::new(ds))
+                .execute(Transaction::new(
+                    read_version,
+                    Operation::CreateIndex {
+                        new_indices: new_segments,
+                        removed_indices: existing,
+                    },
+                    None,
+                ))
+                .await
+                .unwrap()
+        };
+
+        let try_search = |ds: &Dataset| {
+            let ds = ds.clone();
+            async move {
+                let mut scan = ds.scan();
+                scan.minhash_search(MinHashQuery::new(row_text(2), "text"))
+                    .unwrap()
+                    .limit(Some(1), None)
+                    .unwrap()
+                    .project(&["id"])
+                    .unwrap();
+                scan.try_into_batch().await
+            }
+        };
+
+        // (a) Multiple zero-derived-coverage segments with mismatched params must fail closed.
+        dataset = replace_segments(dataset, vec![seg_p1.clone(), seg_p2.clone()]).await;
+        let err = try_search(&dataset).await.unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidInput { .. }), "{err}");
+        assert!(
+            err.to_string().contains("must share identical parameters"),
+            "{err}"
+        );
+
+        // (b) Mixed live + zero-derived-coverage segments with mismatched params must fail closed.
+        let seg_live_p2 = CreateIndexBuilder::new(
+            &mut dataset,
+            &["text"],
+            IndexType::MinHashLsh,
+            &alt_params(),
+        )
+        .name(INDEX_NAME.into())
+        .fragments(vec![10])
+        .replace(true)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        dataset = replace_segments(dataset, vec![seg_p1.clone(), seg_live_p2]).await;
+        let err = try_search(&dataset).await.unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidInput { .. }), "{err}");
+        assert!(
+            err.to_string().contains("must share identical parameters"),
+            "{err}"
+        );
+
+        // (c) Multiple withdrawn (stored-empty) segments with mismatched params must fail closed.
+        let mut withdrawn_p1 = seg_p1.clone();
+        withdrawn_p1.uuid = Uuid::new_v4();
+        withdrawn_p1.fragment_bitmap = Some(RoaringBitmap::new());
+        let mut withdrawn_p2 = seg_p2.clone();
+        withdrawn_p2.uuid = Uuid::new_v4();
+        withdrawn_p2.fragment_bitmap = Some(RoaringBitmap::new());
+        dataset = replace_segments(dataset, vec![withdrawn_p1.clone(), withdrawn_p2]).await;
+        let err = try_search(&dataset).await.unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidInput { .. }), "{err}");
+        assert!(
+            err.to_string().contains("must share identical parameters"),
+            "{err}"
+        );
+
+        // (d) Withdrawn segment paired with an unusable sibling of the same logical index
+        //     must fail closed instead of falling back to flat search with the withdrawn params.
+        let mut unusable_sibling = seg_p1.clone();
+        unusable_sibling.uuid = Uuid::new_v4();
+        unusable_sibling.index_version = i32::MAX;
+        dataset = replace_segments(dataset, vec![withdrawn_p1, unusable_sibling]).await;
+        let err = try_search(&dataset).await.unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidInput { .. }), "{err}");
+        assert!(
+            err.to_string().contains("incompatible or excluded sibling"),
+            "{err}"
+        );
     }
 }

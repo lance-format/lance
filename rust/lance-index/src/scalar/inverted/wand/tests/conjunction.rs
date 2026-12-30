@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::cell::Cell;
+use std::ops::ControlFlow;
 
 use arrow::array::{Array, LargeBinaryArray};
 use arrow::buffer::NullBuffer;
@@ -11,6 +12,56 @@ use super::*;
 use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::impact::ImpactSkipData;
 use crate::scalar::inverted::wand::conjunction::member_split_may_shorten;
+
+#[rstest]
+fn reqopt_skips_optional_misses_after_the_floor_rises(#[values(1, 2, 3)] sources: u32) {
+    let docs = CostOnlyDocuments {
+        total_docs: 8,
+        visible_cost_upper_bound: 8,
+    };
+    let scorer = MemBM25Scorer::new(8, 8, Default::default());
+    let posting = |id: u32, ids| {
+        PostingIterator::new(
+            format!("t{id}"),
+            id,
+            id,
+            generate_posting_list(ids, 1.0, None, true),
+            8,
+        )
+    };
+    let mut required = posting(0, (0..8).collect());
+    let mut layout = reqopt::Layout::new(1);
+    let mut optional = (1..=sources)
+        .map(|id| {
+            layout.push_new();
+            posting(id, vec![0, 2 * id])
+        })
+        .collect_vec();
+
+    // The first hit raises the floor after MUST has already produced the batch.
+    // Every source has a private hit. No odd document should reach the collector.
+    let floor = Cell::new(0.0);
+    let mut collected = Vec::new();
+    let result = reqopt::score::<false, _>(
+        layout,
+        &docs,
+        (&mut required, &scorer),
+        optional.iter_mut().map(|p| (p, &scorer)),
+        &NoOpMetricsCollector,
+        || floor.get(),
+        |doc, _| {
+            collected.push(doc);
+            floor.set(1.5);
+            Ok(ControlFlow::Continue(()))
+        },
+    )
+    .unwrap();
+    assert!(result.is_continue());
+    assert_eq!(
+        collected,
+        (0..=u64::from(sources)).map(|i| 2 * i).collect_vec()
+    );
+}
 
 struct CandidateOnlyBm25ShapeScorer {
     norm_calls: Arc<AtomicUsize>,

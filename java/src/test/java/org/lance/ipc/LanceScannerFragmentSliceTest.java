@@ -19,9 +19,15 @@ import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.FragmentOperation;
 import org.lance.LanceConstants;
+import org.lance.ReadOptions;
+import org.lance.Session;
 import org.lance.TestUtils;
 import org.lance.Transaction;
 import org.lance.WriteParams;
+import org.lance.index.IndexOptions;
+import org.lance.index.IndexParams;
+import org.lance.index.IndexType;
+import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.operation.ReserveFragments;
 import org.lance.update.UpdateParams;
 
@@ -35,6 +41,9 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -45,6 +54,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -353,6 +363,10 @@ class LanceScannerFragmentSliceTest {
       SplitOptions fourRows = SplitOptions.builder().maxRows(4).build();
       assertEquals(Optional.empty(), noCaps.getMaxRows());
       assertEquals(Optional.empty(), noCaps.getMaxBytes());
+      assertEquals(Optional.empty(), noCaps.getIndexedMaxFragments());
+      assertEquals(Optional.empty(), noCaps.getUnindexedMaxFragments());
+      assertEquals(Optional.empty(), noCaps.getUnindexedMaxRows());
+      assertEquals(Optional.empty(), noCaps.getUnindexedMaxBytes());
       assertEquals(Optional.of(4L), fourRows.getMaxRows());
 
       try (LanceScanner scanner = dataset.newScan(new ScanOptions.Builder().build())) {
@@ -421,6 +435,241 @@ class LanceScannerFragmentSliceTest {
       }
       assertEquals(Arrays.asList(2, 3, 4, 5, 7, 8, 9, 10, 11), unsplit);
       assertEquals(unsplit, fromSplits);
+    }
+  }
+
+  private static Stream<Arguments> partialStateScans() {
+    return Stream.of(
+        Arguments.of(
+            "whole fragments",
+            Optional.empty(),
+            SplitOptions.builder().build(),
+            MaterializationStyle.allEarly()),
+        Arguments.of(
+            "sliced",
+            Optional.empty(),
+            SplitOptions.builder().maxRows(4).build(),
+            MaterializationStyle.allLate()),
+        Arguments.of(
+            "sliced with a filter",
+            Optional.of("id >= 2"),
+            SplitOptions.builder().maxRows(4).build(),
+            MaterializationStyle.allEarlyExcept(Collections.singletonList("name"))));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("partialStateScans")
+  void testPartialStatesReturnUnsplitScan(
+      String name,
+      Optional<String> filter,
+      SplitOptions caps,
+      MaterializationStyle lateMaterialization,
+      @TempDir Path tempDir)
+      throws Exception {
+    WriteParams writeParams =
+        new WriteParams.Builder()
+            .withDataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_STABLE)
+            .withMaxRowsPerFile(5)
+            .build();
+    List<String> columns = Arrays.asList("id", "name");
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDataset(allocator, tempDir, writeParams, 12);
+        Session session = Session.builder().build()) {
+      dataset.delete("id = 6");
+      dataset.createIndex(
+          IndexOptions.builder(
+                  Collections.singletonList("id"),
+                  IndexType.BTREE,
+                  IndexParams.builder()
+                      .setScalarIndexParams(ScalarIndexParams.create("btree", "{}"))
+                      .build())
+              .build());
+      ScanOptions.Builder scan = new ScanOptions.Builder().columns(columns);
+      filter.ifPresent(scan::filter);
+      List<byte[]> states = new ArrayList<>();
+      List<Integer> unsplit;
+      try (LanceScanner planner = dataset.newScan(scan.build())) {
+        for (List<FragmentSlice> split : planner.planSplits(caps)) {
+          states.add(dataset.serializePartialState(split));
+        }
+        unsplit = readIds(planner);
+      }
+      assertTrue(states.size() > 1, "splits: " + states.size());
+      // Workers read the planned snapshot, not the latest version.
+      dataset.delete("id = 11");
+
+      ReadOptions readOptions = new ReadOptions.Builder().setSession(session).build();
+      PartialScanOptions options =
+          new PartialScanOptions.Builder()
+              .batchSize(1)
+              .batchReadahead(2)
+              .fragmentReadahead(1)
+              .ioBufferSize(1 << 20)
+              .lateMaterialization(lateMaterialization)
+              .build();
+      List<Integer> fromStates = new ArrayList<>();
+      for (byte[] state : states) {
+        try (ArrowReader reader =
+            LanceScanner.scanPartialState(
+                allocator, tempDir.toString(), state, columns, filter, readOptions, options)) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          while (reader.loadNextBatch()) {
+            assertTrue(root.getRowCount() <= 1, "batch rows: " + root.getRowCount());
+            for (int index = 0; index < root.getRowCount(); index++) {
+              int id = ((IntVector) root.getVector("id")).get(index);
+              assertEquals("Person " + id, root.getVector("name").getObject(index).toString());
+              fromStates.add(id);
+            }
+          }
+        }
+      }
+      assertTrue(unsplit.contains(11), unsplit.toString());
+      assertEquals(unsplit, fromStates);
+    }
+  }
+
+  @Test
+  void testPartialStateErrors(@TempDir Path tempDir) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDataset(allocator, tempDir, stableStorageWriteParams(false), 3)) {
+      int fragmentId = dataset.getFragments().get(0).getId();
+      byte[] state = dataset.serializePartialState(List.of(new FragmentSlice(fragmentId, 0, 3)));
+      String uri = tempDir.toString();
+      List<String> columns = List.of("id");
+      ReadOptions readOptions = new ReadOptions.Builder().build();
+      PartialScanOptions options =
+          new PartialScanOptions.Builder()
+              .lateMaterialization(MaterializationStyle.heuristic())
+              .build();
+
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> dataset.serializePartialState(List.of(new FragmentSlice(99, 0, 1))));
+      byte[] truncated = Arrays.copyOf(state, state.length - 1);
+      String truncatedError =
+          assertThrows(
+                  IllegalArgumentException.class,
+                  () ->
+                      LanceScanner.scanPartialState(
+                          allocator,
+                          uri,
+                          truncated,
+                          columns,
+                          Optional.empty(),
+                          readOptions,
+                          options))
+              .getMessage();
+      assertTrue(truncatedError.contains("partial table state"), truncatedError);
+      // Zero the first tag of the manifest embedded as the state's first field.
+      byte[] corrupt = state.clone();
+      int lengthEnd = 1;
+      while ((corrupt[lengthEnd] & 0x80) != 0) {
+        lengthEnd++;
+      }
+      corrupt[lengthEnd + 1] = 0;
+      String corruptError =
+          assertThrows(
+                  IllegalArgumentException.class,
+                  () ->
+                      LanceScanner.scanPartialState(
+                          allocator, uri, corrupt, columns, Optional.empty(), readOptions, options))
+              .getMessage();
+      assertTrue(corruptError.contains("failed to decode Protobuf"), corruptError);
+      String rowOffsetError =
+          assertThrows(
+                  UnsupportedOperationException.class,
+                  () ->
+                      LanceScanner.scanPartialState(
+                          allocator,
+                          uri,
+                          state,
+                          List.of("_rowoffset"),
+                          Optional.empty(),
+                          readOptions,
+                          options))
+              .getMessage();
+      assertTrue(rowOffsetError.contains("_rowoffset"), rowOffsetError);
+      PartialScanOptions negative = new PartialScanOptions.Builder().batchSize(-1).build();
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              LanceScanner.scanPartialState(
+                  allocator, uri, state, columns, Optional.empty(), readOptions, negative));
+    }
+  }
+
+  @Test
+  void testIndexLimitsAcrossPlanners(@TempDir Path tempDir) throws Exception {
+    SplitOptions.Builder builder =
+        SplitOptions.builder()
+            .maxRows(Long.MAX_VALUE)
+            .maxBytes(Long.MAX_VALUE)
+            .indexedMaxFragments(Long.MAX_VALUE)
+            .unindexedMaxFragments(Long.MAX_VALUE)
+            .unindexedMaxRows(Long.MAX_VALUE)
+            .unindexedMaxBytes(Long.MAX_VALUE);
+    SplitOptions caps = builder.build();
+    builder
+        .indexedMaxFragments(3)
+        .unindexedMaxFragments(1)
+        .unindexedMaxRows(2)
+        .unindexedMaxBytes(4);
+    assertEquals(Optional.of(Long.MAX_VALUE), caps.getIndexedMaxFragments());
+    assertEquals(Optional.of(Long.MAX_VALUE), caps.getUnindexedMaxFragments());
+    assertEquals(Optional.of(Long.MAX_VALUE), caps.getUnindexedMaxRows());
+    assertEquals(Optional.of(Long.MAX_VALUE), caps.getUnindexedMaxBytes());
+
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDataset(allocator, tempDir, stableStorageWriteParams(false), 5, 3);
+        LanceScanner rows = dataset.newScan(new ScanOptions.Builder().build());
+        LanceScanner aggregate = dataset.newScan(TestUtils.aggregateScan("count").build());
+        AggregateSplitPlan plan = aggregate.planAggregateSplits(caps)) {
+      List<List<FragmentSlice>> splits = rows.planSplits(caps);
+      assertEquals(1, splits.size());
+      assertEquals(2, splits.get(0).size());
+      assertEquals(splits, plan.getSplits());
+      rows.close();
+      aggregate.close();
+      assertThrows(IllegalArgumentException.class, () -> rows.planSplits(caps));
+      assertThrows(IllegalArgumentException.class, () -> aggregate.planAggregateSplits(caps));
+    }
+  }
+
+  private static Stream<Arguments> invalidIndexLimits() {
+    return Stream.of(
+        Arguments.of(SplitOptions.builder().indexedMaxFragments(-1), "indexedMaxFragments=-1"),
+        Arguments.of(SplitOptions.builder().unindexedMaxFragments(-1), "unindexedMaxFragments=-1"),
+        Arguments.of(SplitOptions.builder().unindexedMaxRows(-1), "unindexedMaxRows=-1"),
+        Arguments.of(SplitOptions.builder().unindexedMaxBytes(-1), "unindexedMaxBytes=-1"),
+        Arguments.of(SplitOptions.builder().indexedMaxFragments(0), "indexed_max_fragments=0"),
+        Arguments.of(SplitOptions.builder().unindexedMaxFragments(0), "unindexed_max_fragments=0"),
+        Arguments.of(SplitOptions.builder().unindexedMaxRows(0), "unindexed_max_rows=0"),
+        Arguments.of(SplitOptions.builder().unindexedMaxBytes(0), "unindexed_max_bytes=0"),
+        Arguments.of(
+            SplitOptions.builder().maxRows(8).unindexedMaxRows(9),
+            "unindexed_max_rows=9 exceeding max_rows=8"),
+        Arguments.of(
+            SplitOptions.builder().maxBytes(8).unindexedMaxBytes(9),
+            "unindexed_max_bytes=9 exceeding max_bytes=8"));
+  }
+
+  @ParameterizedTest(name = "{1}")
+  @MethodSource("invalidIndexLimits")
+  void rejectInvalidIndexLimitsOnEmptyDataset(
+      SplitOptions.Builder builder, String message, @TempDir Path tempDir) throws Exception {
+    SplitOptions caps = builder.build();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            new TestUtils.SimpleTestDataset(allocator, tempDir.toString()).createEmptyDataset();
+        LanceScanner rows = dataset.newScan(new ScanOptions.Builder().build());
+        LanceScanner aggregate = dataset.newScan(TestUtils.aggregateScan("count").build())) {
+      String readError =
+          assertThrows(IllegalArgumentException.class, () -> rows.planSplits(caps)).getMessage();
+      String aggregateError =
+          assertThrows(IllegalArgumentException.class, () -> aggregate.planAggregateSplits(caps))
+              .getMessage();
+      assertTrue(readError.contains(message), readError);
+      assertTrue(aggregateError.contains(message), aggregateError);
     }
   }
 

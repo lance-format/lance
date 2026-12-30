@@ -27,6 +27,7 @@ import java.util.Optional;
 public class OptimizeOptions {
 
   private final Optional<Integer> numIndicesToMerge;
+  private final Optional<Float> segmentSizeRatio;
   private final boolean enablePartitionRebalancing;
   private final Optional<List<String>> indexNames;
   private final boolean retrain;
@@ -37,6 +38,7 @@ public class OptimizeOptions {
 
   private OptimizeOptions(
       Optional<Integer> numIndicesToMerge,
+      Optional<Float> segmentSizeRatio,
       boolean enablePartitionRebalancing,
       Optional<List<String>> indexNames,
       boolean retrain,
@@ -45,6 +47,7 @@ public class OptimizeOptions {
       Optional<Long> maxRowsToConsolidate,
       Optional<Long> maxRowsToUpgrade) {
     this.numIndicesToMerge = numIndicesToMerge;
+    this.segmentSizeRatio = segmentSizeRatio;
     this.enablePartitionRebalancing = enablePartitionRebalancing;
     this.indexNames = indexNames;
     this.retrain = retrain;
@@ -57,6 +60,20 @@ public class OptimizeOptions {
   /** Number of indices to merge per index name. */
   public Optional<Integer> getNumIndicesToMerge() {
     return numIndicesToMerge;
+  }
+
+  /**
+   * Choose the number of segments to merge by their size, for each index. Empty by default.
+   *
+   * <p>When set (finite and greater than zero, for example 1.5), the oldest segments are left as
+   * they are for as long as each covers more than this many times the rows of all newer ones
+   * together. The rest is merged; new rows count as the newest segment. A full-text index counts
+   * the deleted rows of a segment that stays in its BM25 statistics until the segment is merged.
+   * Cannot be combined with {@link #getNumIndicesToMerge()}, {@link #isRetrain()}, {@link
+   * #getMaxRowsToConsolidate()} or {@link #getMaxRowsToUpgrade()}.
+   */
+  public Optional<Float> getSegmentSizeRatio() {
+    return segmentSizeRatio;
   }
 
   /**
@@ -146,6 +163,7 @@ public class OptimizeOptions {
   /** Builder for {@link OptimizeOptions}. */
   public static class Builder {
     private Optional<Integer> numIndicesToMerge = Optional.empty();
+    private Optional<Float> segmentSizeRatio = Optional.empty();
     private boolean enablePartitionRebalancing = false;
     private Optional<List<String>> indexNames = Optional.empty();
     private boolean retrain = false;
@@ -163,6 +181,21 @@ public class OptimizeOptions {
      */
     public Builder numIndicesToMerge(int numIndicesToMerge) {
       this.numIndicesToMerge = Optional.of(numIndicesToMerge);
+      return this;
+    }
+
+    /**
+     * Merge the newest segments and leave large older ones as they are; see {@link
+     * OptimizeOptions#getSegmentSizeRatio()}.
+     *
+     * <pre>{@code
+     * dataset.optimizeIndices(OptimizeOptions.builder().segmentSizeRatio(1.5f).build());
+     * }</pre>
+     *
+     * @param segmentSizeRatio finite and greater than zero
+     */
+    public Builder segmentSizeRatio(float segmentSizeRatio) {
+      this.segmentSizeRatio = Optional.of(segmentSizeRatio);
       return this;
     }
 
@@ -257,6 +290,7 @@ public class OptimizeOptions {
     public OptimizeOptions build() {
       return new OptimizeOptions(
           numIndicesToMerge,
+          segmentSizeRatio,
           enablePartitionRebalancing,
           indexNames,
           retrain,

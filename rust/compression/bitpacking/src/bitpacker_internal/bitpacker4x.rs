@@ -18,13 +18,23 @@ mod sse3 {
     use std::arch::x86_64::_mm_lddqu_si128 as load_unaligned;
     use std::arch::x86_64::_mm_or_si128 as op_or;
     use std::arch::x86_64::_mm_set1_epi32 as set1;
-    use std::arch::x86_64::_mm_slli_epi32 as left_shift_32;
-    use std::arch::x86_64::_mm_srli_epi32 as right_shift_32;
     use std::arch::x86_64::_mm_storeu_si128 as store_unaligned;
     use std::arch::x86_64::{
-        _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_slli_si128, _mm_srli_si128,
-        _mm_sub_epi32,
+        _mm_add_epi32, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_sll_epi32,
+        _mm_slli_si128, _mm_srl_epi32, _mm_srli_si128, _mm_sub_epi32,
     };
+
+    #[target_feature(enable = "sse3")]
+    #[inline]
+    unsafe fn left_shift_32(el: DataType, count: usize) -> DataType {
+        _mm_sll_epi32(el, _mm_cvtsi64_si128(count as i64))
+    }
+
+    #[target_feature(enable = "sse3")]
+    #[inline]
+    unsafe fn right_shift_32(el: DataType, count: usize) -> DataType {
+        _mm_srl_epi32(el, _mm_cvtsi64_si128(count as i64))
+    }
 
     #[allow(non_snake_case)]
     #[inline]
@@ -96,14 +106,9 @@ mod neon {
     }
 
     #[inline]
-    unsafe fn right_shift_32<const N: i32>(el: DataType) -> DataType {
-        const {
-            assert!(N >= 0);
-            assert!(N <= 32);
-        }
-
+    unsafe fn right_shift_32(el: DataType, count: usize) -> DataType {
         // We unroll here because vshrq_n_u32 only accepts constants from 1 to 32.
-        match N {
+        match count {
             0 => el,
             1 => vshrq_n_u32::<1>(el),
             2 => vshrq_n_u32::<2>(el),
@@ -142,14 +147,9 @@ mod neon {
     }
 
     #[inline]
-    unsafe fn left_shift_32<const N: i32>(el: DataType) -> DataType {
-        const {
-            assert!(N >= 0);
-            assert!(N <= 32);
-        }
-
+    unsafe fn left_shift_32(el: DataType, count: usize) -> DataType {
         // We unroll here because vshlq_n_u32 only accepts constants from 0 to 31.
-        match N {
+        match count {
             0 => el,
             1 => vshlq_n_u32::<1>(el),
             2 => vshlq_n_u32::<2>(el),
@@ -263,12 +263,22 @@ mod scalar {
         [el as u32; 4]
     }
 
-    pub(crate) fn right_shift_32<const N: i32>(el: DataType) -> DataType {
-        [el[0] >> N, el[1] >> N, el[2] >> N, el[3] >> N]
+    pub(crate) fn right_shift_32(el: DataType, count: usize) -> DataType {
+        [
+            el[0] >> count,
+            el[1] >> count,
+            el[2] >> count,
+            el[3] >> count,
+        ]
     }
 
-    pub(crate) fn left_shift_32<const N: i32>(el: DataType) -> DataType {
-        [el[0] << N, el[1] << N, el[2] << N, el[3] << N]
+    pub(crate) fn left_shift_32(el: DataType, count: usize) -> DataType {
+        [
+            el[0] << count,
+            el[1] << count,
+            el[2] << count,
+            el[3] << count,
+        ]
     }
 
     pub(crate) fn op_or(left: DataType, right: DataType) -> DataType {
@@ -646,6 +656,10 @@ mod tests {
     use super::{BLOCK_LEN, BitPacker4x};
     use crate::bitpacker_internal::BitPacker;
     use bitpacking::{BitPacker as ExternalBitPacker, BitPacker4x as ExternalBitPacker4x};
+    use rstest::rstest;
+
+    /// `BLOCK_LEN` deltas of this width still sum to less than `u32::MAX`.
+    const MAX_DELTA_WIDTH: u8 = 24;
 
     fn mask_for_width(width: u8) -> u32 {
         match width {
@@ -657,8 +671,14 @@ mod tests {
 
     fn raw_values(width: u8) -> Vec<u32> {
         let mask = mask_for_width(width);
+        let mut state = 123456789u64;
         (0..BLOCK_LEN)
-            .map(|idx| ((idx * 17 + 3) as u32) & mask)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u32 & mask
+            })
             .collect()
     }
 
@@ -670,12 +690,12 @@ mod tests {
             return (0, vec![u32::MAX; BLOCK_LEN]);
         }
 
-        let mask = mask_for_width(width).min(127);
         let initial = 11u32;
         let mut current = initial;
-        let values = (0..BLOCK_LEN)
-            .map(|idx| {
-                current += (idx as u32 * 7 + 1) & mask;
+        let values = raw_values(width.min(MAX_DELTA_WIDTH))
+            .into_iter()
+            .map(|delta| {
+                current += delta;
                 current
             })
             .collect();
@@ -683,14 +703,13 @@ mod tests {
     }
 
     fn strictly_sorted_values(width: u8) -> (Option<u32>, Vec<u32>) {
-        let mask = mask_for_width(width).min(127);
         let mut current = 0u32;
-        let values = (0..BLOCK_LEN)
-            .map(|idx| {
-                if idx == 0 {
-                    current = 0;
-                } else {
-                    current += 1 + ((idx as u32 * 5) & mask);
+        let values = raw_values(width)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, delta)| {
+                if idx > 0 {
+                    current += 1 + delta;
                 }
                 current
             })
@@ -744,19 +763,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn scalar_backend_matches_external_strictly_sorted_bitpacker4x() {
-        let scalar = BitPacker4x::new_scalar();
+    #[rstest]
+    #[case::detected(BitPacker4x::new())]
+    #[case::scalar(BitPacker4x::new_scalar())]
+    fn strictly_sorted_matches_external_bitpacker4x(#[case] ours: BitPacker4x) {
         let external = ExternalBitPacker4x::new();
 
-        for width in 0..=16 {
+        for width in 0..=MAX_DELTA_WIDTH {
             let (initial, values) = strictly_sorted_values(width);
             let num_bits = external.num_bits_strictly_sorted(initial, &values);
-            assert_eq!(scalar.num_bits_strictly_sorted(initial, &values), num_bits);
+            assert_eq!(ours.num_bits_strictly_sorted(initial, &values), num_bits);
 
             let mut actual = vec![0u8; BitPacker4x::compressed_block_size(num_bits)];
-            let actual_len =
-                scalar.compress_strictly_sorted(initial, &values, &mut actual, num_bits);
+            let actual_len = ours.compress_strictly_sorted(initial, &values, &mut actual, num_bits);
 
             let mut expected = vec![0u8; ExternalBitPacker4x::compressed_block_size(num_bits)];
             let expected_len =
@@ -767,7 +786,7 @@ mod tests {
 
             let mut decoded = vec![0u32; BLOCK_LEN];
             assert_eq!(
-                scalar.decompress_strictly_sorted(initial, &actual, &mut decoded, num_bits),
+                ours.decompress_strictly_sorted(initial, &actual, &mut decoded, num_bits),
                 actual_len
             );
             assert_eq!(decoded, values);

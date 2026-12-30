@@ -21,6 +21,15 @@ Also see [root AGENTS.md](../AGENTS.md) for cross-language standards.
 
 - The closure passed to `spawn_cpu()` must only consume CPU and return — it must **never** wait on anything: **no channels** (blocking send/recv), **no I/O**, **no locks**, and no `block_on`/`.blocking_*`. The CPU pool can collapse to a single worker in resource-constrained environments (a 1-vCPU machine, or `LANCE_CPU_THREADS=1`), so a parked closure can deadlock the whole pool with a silent 0% hang. Keep the waiting in surrounding async code and hand only the pure-CPU work to `spawn_cpu()`. Only dispatch substantial work (rule of thumb: ~100µs+ of CPU); below that the pool overhead outweighs the benefit and the work is better left inline. See the doc comment on `spawn_cpu` for the rationale.
 
+## Compile Time
+
+rustc caches the proof that a future is `Send` only when no where-clauses or lifetime bounds are in scope. In a large async function, redoing that proof can add seconds to every build.
+
+- Use `lance_derive::async_trait`, not `async_trait::async_trait`, on trait impls. Trait definitions can use either.
+- Don't use `#[async_recursion]` on large functions. Write a plain `fn` that returns `BoxFuture<'a, _>` and calls `Box::pin(self.foo_impl(..))`, with the body in an `async fn foo_impl`. See `vector_search` in `rust/lance/src/dataset/scanner/vector.rs`.
+- Keep large async bodies out of functions with generic or `impl Trait` arguments. Convert the argument first, then call a non-generic boxed function.
+- Leave out lifetime bounds that the argument types already imply, such as `'index: 'call`.
+
 ## API Design
 
 - Use `with_`-prefixed builder methods for optional config (e.g., `MyStruct::new(required).with_option(v)`) — don't create separate constructor variants.

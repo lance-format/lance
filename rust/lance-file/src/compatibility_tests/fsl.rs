@@ -1228,7 +1228,7 @@ fn integer_fsl_batch(array: ArrayRef, metadata: HashMap<String, String>) -> Reco
 async fn write_integer_fsl_file(batch: &RecordBatch, params: CompressionParams) -> Vec<u8> {
     let fs = FsFixture::default();
     let schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
-    let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+    let object_writer = fs.storage.create(&fs.tmp_path).await.unwrap();
     let options = FileWriterOptions {
         data_cache_bytes: Some(4 * 1024 * 1024),
         max_page_bytes: Some(4 * 1024 * 1024),
@@ -1242,7 +1242,7 @@ async fn write_integer_fsl_file(batch: &RecordBatch, params: CompressionParams) 
         writer.write_batch(&slice).await.unwrap();
     }
     let summary = writer.finish().await.unwrap();
-    fs.object_store
+    fs.storage
         .open(&fs.tmp_path)
         .await
         .unwrap()

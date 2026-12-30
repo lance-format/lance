@@ -5,6 +5,32 @@
 
 use super::*;
 
+/// Scan-wide Blob v2 payload reader paired with a ticket-ordering mutex so
+/// concurrent callers always allocate `BudgetReader::admission` and
+/// `BlobMaterializationContext::admission` tickets in the same FIFO order.
+#[derive(Clone)]
+pub(super) struct SharedPayloadReader {
+    reader: BudgetReader,
+    ticket_order: Arc<Mutex<()>>,
+}
+
+impl SharedPayloadReader {
+    pub(super) fn new(reader: BudgetReader) -> Self {
+        Self {
+            reader,
+            ticket_order: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(super) fn materialization_admission(
+        &self,
+        materialization_context: &BlobMaterializationContext,
+    ) -> crate::dataset::blob::BlobMaterializationAdmission {
+        let _order = self.ticket_order.lock().unwrap();
+        materialization_context.admission(Some(self.reader.admission()))
+    }
+}
+
 /// What every fragment of one read is opened with.
 #[derive(Clone)]
 pub(super) struct FragmentOpener {
@@ -13,6 +39,12 @@ pub(super) struct FragmentOpener {
     /// Stop reading each fragment after this many rows.
     pub(super) soft_limit: Option<u64>,
     pub(super) materialization_context: Arc<BlobMaterializationContext>,
+    /// Optional per-fragment dynamic filter pruner (present only for `Watching`
+    /// dynamic filters; `None` for static or already-completed dynamic filters).
+    pub(super) dynamic_pruner: Option<Arc<dynamic_filter::DynamicFragmentPruner>>,
+    /// Combined pushed dynamic filter conjunction evaluated post-projection on
+    /// `FilteredReadExec::schema()`.
+    pub(super) pushed_dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
 }
 
 impl FragmentOpener {
@@ -20,7 +52,14 @@ impl FragmentOpener {
     pub(super) async fn open(
         &self,
         mut fragment_read_task: ScopedFragmentRead,
-    ) -> Result<Arc<OpenedFragmentRead>> {
+    ) -> Result<Option<Arc<OpenedFragmentRead>>> {
+        if let Some(pruner) = &self.dynamic_pruner
+            && !pruner
+                .fragment_may_match(fragment_read_task.fragment.id() as u32)
+                .await?
+        {
+            return Ok(None);
+        }
         let batch_size_bytes = fragment_read_task
             .file_reader_options
             .as_ref()
@@ -50,15 +89,34 @@ impl FragmentOpener {
         if selected_offsets.is_some() {
             frag_read_config = frag_read_config.with_row_address(true);
         }
-        let mut reader = fragment_read_task
-            .fragment
-            .open_with_open_cache(
-                schemas.read_schema.as_ref(),
-                frag_read_config,
-                &schemas.open_cache,
-                self.global_metrics.scoped_io_stats.clone(),
-            )
-            .await?;
+        let fragment = fragment_read_task.fragment.clone();
+        let open = fragment.open_with_open_cache(
+            schemas.read_schema.as_ref(),
+            frag_read_config,
+            &schemas.open_cache,
+            self.global_metrics.scoped_io_stats.clone(),
+        );
+        let mut reader = if fragment_read_task.all_live_rows {
+            // Load the deletions while the data files are opened, so that they
+            // do not add a round trip.
+            let (loaded, reader) = futures::try_join!(
+                FilteredReadStream::load_fragment(
+                    self.dataset.clone(),
+                    Arc::new(self.dataset.table_view().to_table()),
+                    fragment.metadata().clone(),
+                    /*include_deleted_rows=*/ false,
+                    /*needs_row_ids=*/ false,
+                ),
+                open
+            )?;
+            fragment_read_task.ranges = FilteredReadStream::full_frag_range(
+                loaded.num_physical_rows,
+                &loaded.deletion_vector,
+            );
+            reader
+        } else {
+            open.await?
+        };
 
         if fragment_read_task.with_deleted_rows {
             reader.with_make_deletions_null();
@@ -71,7 +129,7 @@ impl FragmentOpener {
             reader.observe_widths_for_full_read(&fragment_read_task.ranges);
         }
 
-        Ok(Arc::new(OpenedFragmentRead {
+        Ok(Some(Arc::new(OpenedFragmentRead {
             dataset: self.dataset.clone(),
             reader,
             range_tracker: physical_windows.is_none().then(|| {
@@ -84,6 +142,7 @@ impl FragmentOpener {
             batch_size: fragment_read_task.batch_size,
             batch_size_bytes,
             physical_filter: fragment_read_task.physical_filter,
+            pushed_dynamic_filter: self.pushed_dynamic_filter.clone(),
             schemas,
             selected_offsets,
             drop_row_addr,
@@ -97,7 +156,7 @@ impl FragmentOpener {
             fragment_counted: Arc::new(AtomicBool::new(false)),
             soft_limit: self.soft_limit,
             rows_read: Arc::new(AtomicUsize::new(0)),
-        }))
+        })))
     }
 
     /// Reads all of a fragment's planned ranges into a stream of batch tasks.
@@ -106,7 +165,10 @@ impl FragmentOpener {
         self,
         fragment_read_task: ScopedFragmentRead,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
-        self.open(fragment_read_task).await?.read_all(None).await
+        let Some(opened) = self.open(fragment_read_task).await? else {
+            return Ok(futures::stream::empty().boxed());
+        };
+        opened.read_all(None).await
     }
 }
 
@@ -121,6 +183,7 @@ pub(super) struct OpenedFragmentRead {
     batch_size: u32,
     batch_size_bytes: Option<u64>,
     physical_filter: Option<Arc<dyn PhysicalExpr>>,
+    pushed_dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
     schemas: Arc<FragmentReadSchemas>,
     /// Physical offsets selected before coalescing reads across small holes;
     /// other rows in the ranges are dropped from each batch.
@@ -252,6 +315,16 @@ impl OpenedFragmentRead {
         ranges: Vec<Range<u64>>,
         unit_reservation: Option<Arc<UnitReservation>>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
+        self.read_ranges_with_payload_reader(ranges, unit_reservation, None)
+            .await
+    }
+
+    pub(super) async fn read_ranges_with_payload_reader(
+        &self,
+        ranges: Vec<Range<u64>>,
+        unit_reservation: Option<Arc<UnitReservation>>,
+        shared_payload_reader: Option<SharedPayloadReader>,
+    ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
         let dataset = self.dataset.clone();
         let global_metrics = self.global_metrics.clone();
         let fragment_counted = self.fragment_counted.clone();
@@ -263,6 +336,7 @@ impl OpenedFragmentRead {
         let output_read_schema = self.schemas.output_read_schema.clone();
         let materialization_context = self.materialization_context.clone();
         let physical_filter = self.physical_filter.clone();
+        let pushed_dynamic_filter = self.pushed_dynamic_filter.clone();
         let output_schema = self.schemas.output_schema.clone();
         let batch_size_bytes = self.batch_size_bytes;
         let selected_offsets = self.selected_offsets.clone();
@@ -270,7 +344,11 @@ impl OpenedFragmentRead {
         let fragment_id = self.fragment_id;
         let fragment_id_column = self.fragment_id_column.clone();
         let unit_reservation_for_output = unit_reservation.clone();
-        let payload_reader = unit_reservation.as_ref().map(|unit| unit.payload_reader());
+        let unit_payload_reader = if shared_payload_reader.is_none() {
+            unit_reservation.as_ref().map(|unit| unit.payload_reader())
+        } else {
+            None
+        };
         // A unit records its requests so its reservation covers what it loads.
         let unit_reader = unit_reservation
             .as_ref()
@@ -325,8 +403,11 @@ impl OpenedFragmentRead {
                     let dataset = dataset.clone();
                     let output_read_schema = output_read_schema.clone();
                     let materialization_context = materialization_context.clone();
-                    let admission = materialization_context
-                        .admission(payload_reader.as_ref().map(BudgetReader::admission));
+                    let admission = match &shared_payload_reader {
+                        Some(shared) => shared.materialization_admission(&materialization_context),
+                        None => materialization_context
+                            .admission(unit_payload_reader.as_ref().map(BudgetReader::admission)),
+                    };
                     let unit_reservation = unit_reservation.clone();
                     batch_fut
                         .and_then(move |batch| async move {
@@ -367,11 +448,29 @@ impl OpenedFragmentRead {
                 let batch_fut = batch_fut_result?;
                 let unit_reservation = unit_reservation_for_output.clone();
                 let fragment_id_column = fragment_id_column.clone();
+                let pushed_dynamic_filter = pushed_dynamic_filter.clone();
                 Ok(batch_fut
                     .and_then(move |mut batch| async move {
                         if let Some(column) = fragment_id_column {
                             let tagged = column.add_to_batch(batch.batch(), fragment_id)?;
                             batch = batch.with_batch(tagged);
+                        }
+                        if let Some(dynamic_filter) = pushed_dynamic_filter
+                            && batch.batch().num_rows() > 0
+                        {
+                            let inner = batch.batch().clone();
+                            let filtered = if inner.num_rows() <= INLINE_FILTER_MAX_ROWS {
+                                dynamic_filter::apply_dynamic_batch_filter(inner, &dynamic_filter)?
+                            } else {
+                                lance_core::utils::tokio::spawn_cpu(move || {
+                                    dynamic_filter::apply_dynamic_batch_filter(
+                                        inner,
+                                        &dynamic_filter,
+                                    )
+                                })
+                                .await?
+                            };
+                            batch = batch.with_batch(filtered);
                         }
                         // Blob batches were charged before materialization.
                         let batch = match unit_reservation.filter(|_| !materialize_blob_v2_binary) {
@@ -397,5 +496,150 @@ impl OpenedFragmentRead {
             fragment_stream.boxed()
         };
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::blob_field;
+    use crate::dataset::WriteParams;
+    use arrow_array::{Int32Array, RecordBatchIterator};
+    use arrow_schema::{DataType, Field};
+    use lance_core::datatypes::BlobHandling;
+    use lance_core::utils::tempfile::TempStrDir;
+    use lance_file::version::LanceFileVersion;
+    use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+    use std::time::Duration;
+
+    /// Regression test for Blob v2 paired FIFO ticket ordering: concurrent
+    /// callers allocating `(payload_reader.admission(), materialization_context.admission())`
+    /// through `SharedPayloadReader::materialization_admission` must never
+    /// invert ticket order and deadlock under 1-batch materialization capacity
+    /// + a tight session read budget, even when callers begin reserving in
+    /// reverse order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn test_shared_payload_reader_paired_ticket_ordering_no_inversion() {
+        const WORKERS: usize = 8;
+        const ROWS_PER_BATCH: usize = 8;
+        const PAYLOAD_BYTES: usize = 64 * 1024;
+        const ONE_BATCH_BYTES: u64 = (ROWS_PER_BATCH * PAYLOAD_BYTES) as u64;
+
+        let dir = TempStrDir::default();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            blob_field("blobs", true),
+        ]));
+        let ids = Arc::new(Int32Array::from_iter_values(0..ROWS_PER_BATCH as i32));
+        let mut builder = crate::blob::BlobArrayBuilder::new(ROWS_PER_BATCH);
+        for r in 0..ROWS_PER_BATCH {
+            builder.push_bytes(vec![r as u8; PAYLOAD_BYTES]).unwrap();
+        }
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![ids, builder.finish().unwrap()]).unwrap();
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: ROWS_PER_BATCH,
+                data_storage_version: Some(LanceFileVersion::Stable),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let dataset = Arc::new(Dataset::open(&dir).await.unwrap());
+        let projection = dataset
+            .empty_projection()
+            .union_columns(["id", "blobs"], OnMissing::Error)
+            .unwrap()
+            .with_blob_handling(BlobHandling::AllBinary);
+        let output_schema = Arc::new(projection.to_schema());
+        let read_schema =
+            crate::dataset::blob::blob_v2_descriptor_schema(&projection.to_bare_schema());
+        let reader = dataset.get_fragments()[0]
+            .open(
+                &read_schema,
+                FragReadConfig::default().with_row_address(true),
+            )
+            .await
+            .unwrap();
+        let desc_batch = reader
+            .read_ranges(vec![0..ROWS_PER_BATCH as u64].into(), ROWS_PER_BATCH as u32)
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+
+        // Run multiple synchronized rounds where an initial held 1-batch
+        // reservation forces all concurrent workers to allocate paired tickets
+        // together and queue on both FIFOs before the blocker is released; any
+        // ticket-order inversion between the materialization and read-budget
+        // FIFOs deadlocks immediately once the blocker drops.
+        for _round in 0..8 {
+            let budget = Arc::new(ReadMemoryBudget::new(ONE_BATCH_BYTES));
+            let shared = SharedPayloadReader::new(budget.reader(QueryId::unique()));
+            let mat_ctx = BlobMaterializationContext::new(None, Some(ONE_BATCH_BYTES));
+            let blocker_admission = shared.materialization_admission(&mat_ctx);
+            let blocker = crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
+                &dataset,
+                output_schema.as_ref(),
+                desc_batch.clone(),
+                &mat_ctx,
+                blocker_admission,
+            )
+            .await
+            .unwrap();
+            let alloc_barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+            let queued_barrier = Arc::new(tokio::sync::Barrier::new(WORKERS + 1));
+
+            let tasks: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    let dataset = dataset.clone();
+                    let desc_batch = desc_batch.clone();
+                    let output_schema = output_schema.clone();
+                    let shared = shared.clone();
+                    let mat_ctx = mat_ctx.clone();
+                    let alloc_barrier = alloc_barrier.clone();
+                    let queued_barrier = queued_barrier.clone();
+                    tokio::spawn(async move {
+                        alloc_barrier.wait().await;
+                        let admission = shared.materialization_admission(&mat_ctx);
+                        queued_barrier.wait().await;
+                        let materialized =
+                            crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
+                                &dataset,
+                                output_schema.as_ref(),
+                                desc_batch,
+                                &mat_ctx,
+                                admission,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(materialized.batch().num_rows(), ROWS_PER_BATCH);
+                        drop(materialized);
+                    })
+                })
+                .collect();
+
+            queued_barrier.wait().await;
+            tokio::task::yield_now().await;
+            drop(blocker);
+
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                futures::future::try_join_all(tasks),
+            )
+            .await
+            .expect(
+                "paired ticket allocation must not deadlock under 1-batch materialization capacity",
+            )
+            .unwrap();
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
     }
 }

@@ -24,6 +24,13 @@ impl<S: IvfSubIndex> DeepSizeOf for PqPartitionData<S> {
 }
 
 impl<S: IvfSubIndex> PqPartitionData<S> {
+    pub(super) fn row_id_column(&self) -> Result<ArrayRef> {
+        self.batch
+            .column_by_name(ROW_ID)
+            .cloned()
+            .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))
+    }
+
     pub(super) fn from_entry<Q: Quantization>(entry: PartitionEntry<S, Q>) -> Result<Self> {
         let mut batches = entry.storage.to_batches()?;
         let batch = batches

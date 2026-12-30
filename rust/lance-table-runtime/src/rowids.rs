@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Read and validate stable row IDs and per-row dataset versions.
+//! Read, validate and resolve stable row IDs, and read per-row dataset versions.
 
+mod cache;
 mod capture;
+mod group;
+#[doc(hidden)]
+pub mod resolve;
 mod spill;
 mod take;
+#[cfg(test)]
+mod test_tables;
 mod validate;
 
 use std::sync::Arc;
@@ -31,6 +37,7 @@ use crate::caches::{
 use crate::fragment::FragmentReadContext;
 use crate::io::deletion::read_table_deletion_file;
 
+pub(crate) use cache::RowIdFragmentRegistry;
 #[doc(hidden)]
 pub use capture::{CapturedRowIds, capture_unordered_rowids, make_rowid_capture_stream};
 #[doc(hidden)]
@@ -393,7 +400,7 @@ pub async fn load_spilled_row_lineage<'a>(
         }
     }
     let loaded: SpilledRowLineage = futures::stream::iter(loads)
-        .buffer_unordered(table.state.object_store.io_parallelism())
+        .buffer_unordered(table.state.storage.io_parallelism())
         .try_collect()
         .await?;
     Ok(Arc::new(loaded))
@@ -491,7 +498,7 @@ async fn load_row_id_index_for_fragments(
         loads.push(read_row_id_sequence_for_index(table, fragment).map_ok(Arc::new));
     }
     let sequences: Vec<Arc<RowIdSequence>> = futures::stream::iter(loads)
-        .buffered(table.state.object_store.io_parallelism())
+        .buffered(table.state.storage.io_parallelism())
         .try_collect()
         .await?;
 
@@ -524,7 +531,7 @@ async fn load_row_id_index_for_fragments(
         });
     }
     let fragment_indices: Vec<FragmentRowIdIndex> = futures::stream::iter(loads)
-        .buffer_unordered(table.state.object_store.io_parallelism())
+        .buffer_unordered(table.state.storage.io_parallelism())
         .try_collect()
         .await?;
     RowIdIndex::new(&fragment_indices)

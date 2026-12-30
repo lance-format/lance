@@ -29,6 +29,8 @@ use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_META_KEY};
 use lance_core::datatypes::Projection;
 use lance_datafusion::exec::HardCapBatchSizeExec;
 
+use crate::io::exec::take::batch::array_size;
+
 pub(super) fn sort_with_byte_views(
     input: Arc<dyn ExecutionPlan>,
     ordering: LexOrdering,
@@ -175,10 +177,7 @@ fn schema_shares_take_buffers(schema: &Schema) -> bool {
 /// - Wrap with `HardCapBatchSizeExec(max_bytes)` so oversized batches (e.g.
 ///   V2.0 wide strings or shared-backing views/dictionaries) are incrementally
 ///   split and compacted before entering `SortExec`.
-pub(super) fn bound_sort_input(
-    input: Arc<dyn ExecutionPlan>,
-    max_bytes: usize,
-) -> Arc<dyn ExecutionPlan> {
+pub fn bound_sort_input(input: Arc<dyn ExecutionPlan>, max_bytes: usize) -> Arc<dyn ExecutionPlan> {
     let min_bytes = (max_bytes / 4).min(4 << 20);
     let coalesced = if min_bytes > 0 && !schema_shares_take_buffers(input.schema().as_ref()) {
         Arc::new(CoalesceSortInputExec::new(input, min_bytes, max_bytes)) as Arc<dyn ExecutionPlan>
@@ -333,6 +332,17 @@ fn has_excess_byte_array_backing(batch: &RecordBatch) -> bool {
     total_excess >= MIN_SPARSE_SLICE_EXCESS_BYTES && total_excess > total_logical
 }
 
+/// Returns true iff the rows of `batch` take less than `min_bytes` and less than
+/// half of the memory it holds, e.g., 128 rows sliced zero-copy out of a large
+/// batch. Counted with that memory, such a slice would never be joined.
+fn is_small_slice(batch: &RecordBatch, min_bytes: usize) -> DFResult<bool> {
+    let mut row_bytes = 0;
+    for column in batch.columns() {
+        row_bytes += array_size(column.as_ref())?;
+    }
+    Ok(row_bytes < min_bytes && row_bytes < batch.get_array_memory_size() / 2)
+}
+
 fn coalesce_small_batches<S>(
     input: S,
     schema: Arc<Schema>,
@@ -399,7 +409,8 @@ where
                         }
                         let mut batch_bytes = batch.get_array_memory_size();
                         if batch_bytes >= MIN_SPARSE_SLICE_EXCESS_BYTES
-                            && has_excess_byte_array_backing(&batch)
+                            && (has_excess_byte_array_backing(&batch)
+                                || is_small_slice(&batch, state.min_bytes)?)
                         {
                             batch = lance_arrow::deepcopy::deep_copy_batch_sliced(&batch)?;
                             batch_bytes = batch.get_array_memory_size();
@@ -442,10 +453,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Array, StringArray, StringViewArray};
+    use arrow_array::{Array, Int64Array, StringArray, StringViewArray};
     use arrow_schema::Field;
+    use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
     use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+    use rstest::rstest;
 
     #[tokio::test]
     async fn test_bound_sort_input_coalesces_small_utf8_and_caps_oversized() {
@@ -521,9 +534,47 @@ mod tests {
         assert_eq!(out[0].column(0).len(), 2);
     }
 
+    #[rstest]
+    // The slices are joined up to 256 KiB.
+    #[case::whole_batch(512, 256 * 1024)]
+    // A slice alone does not keep the 512 KiB of its batch.
+    #[case::one_slice(1, 1024)]
+    #[tokio::test]
+    async fn test_bound_sort_input_joins_slices_of_large_batch(
+        #[case] slices: usize,
+        #[case] expected_bytes: usize,
+    ) {
+        let ids = Int64Array::from_iter_values(0..512 * 128);
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(ids) as _)]).unwrap();
+        let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter(
+                (0..slices)
+                    .map(|i| Ok(batch.slice(i * 128, 128)))
+                    .collect::<Vec<_>>(),
+            ),
+        ));
+        // min_bytes = 256 KiB
+        let plan = bound_sort_input(Arc::new(OneShotExec::new(input)), 1024 * 1024);
+        let out: Vec<RecordBatch> = execute_plan(plan, LanceExecutionOptions::default())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let bytes = out[0].get_array_memory_size();
+        assert!(
+            (expected_bytes / 2..expected_bytes * 2).contains(&bytes),
+            "the first batch holds {bytes} bytes, expected about {expected_bytes}"
+        );
+        assert_eq!(
+            concat_batches(&batch.schema(), &out).unwrap(),
+            batch.slice(0, slices * 128)
+        );
+    }
+
     #[tokio::test]
     async fn test_coalesce_compacts_sparse_byte_slice_and_preserves_dense_zero_copy() {
-        use arrow_array::{Int64Array, UInt64Array};
+        use arrow_array::UInt64Array;
 
         // 1) 1-row 4 KiB remainder (and a null row) sliced zero-copy out of a 2 MiB
         // StringArray must release the 2 MiB backing via `deep_copy_batch_sliced`,

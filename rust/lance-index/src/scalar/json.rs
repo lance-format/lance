@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-use lance_index_core::remapping::RowAddrTranslator;
+use lance_index_core::remapping::{
+    BatchRowIdRemapper, RowAddrTranslator, check_batch_remapping_entry,
+};
 use std::{
     mem,
     ops::Bound,
@@ -93,12 +95,6 @@ const JSON_MINOR_VERSION: u32 = 0;
 /// Memory budget for batches retained while looking for the first non-null value.
 /// The current batch and the spill I/O buffers are additional.
 const JSON_TYPE_INFERENCE_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
-
-#[cfg(test)]
-tokio::task_local! {
-    /// Overrides cgroup memory limit for JSON training sort tests without mutating env vars.
-    static TEST_JSON_SORT_MEMORY_LIMIT: u64;
-}
 
 /// The version a build predating `JsonIndexDetails::target_index_version` used
 /// when loading the target, for the targets whose format has changed since.
@@ -503,6 +499,7 @@ impl ScalarIndex for JsonIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("JSON remap")?;
         let target_created = self.target_index.remap(mapping, dest_store).await?;
         self.wrap_target(target_created)
     }
@@ -512,6 +509,7 @@ impl ScalarIndex for JsonIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("JSON remap")?;
         let target_created = self
             .target_index
             .remap_streaming(translator, dest_store)
@@ -525,6 +523,7 @@ impl ScalarIndex for JsonIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("JSON update")?;
         let new_data = self.prepare_update_data(new_data).await?;
         let target_created = self
             .target_index
@@ -1630,24 +1629,31 @@ impl JsonIndexPlugin {
     async fn sort_stream_by_value(
         data: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
-        #[cfg(test)]
-        let memory_limit = TEST_JSON_SORT_MEMORY_LIMIT
-            .try_with(|limit| *limit)
+        let explicit_pool = std::env::var("LANCE_MEM_POOL_SIZE")
             .ok()
-            .or_else(cgroup_memory_limit_bytes);
-        #[cfg(not(test))]
-        let memory_limit = cgroup_memory_limit_bytes();
-        let has_explicit_pool =
-            std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok());
+            .and_then(|bytes| bytes.parse::<u64>().ok());
+        let (plan, options) =
+            Self::sort_by_value_plan(data, cgroup_memory_limit_bytes(), explicit_pool)?;
+        execute_plan(plan, options)
+    }
+
+    /// Build the plan [`Self::sort_stream_by_value`] executes, given the process
+    /// memory limit and the pool size `LANCE_MEM_POOL_SIZE` sets explicitly, if any.
+    fn sort_by_value_plan(
+        data: SendableRecordBatchStream,
+        memory_limit: Option<u64>,
+        explicit_pool: Option<u64>,
+    ) -> Result<(Arc<dyn ExecutionPlan>, LanceExecutionOptions)> {
         let mut options = LanceExecutionOptions {
             use_spilling: true,
+            mem_pool_size: explicit_pool,
             ..Default::default()
         };
         let is_constrained = memory_limit
             .and_then(|l| lance_core::memory::constrained_cgroup_limit_bytes(Some(l)))
             .is_some();
         if let Some(limit) = memory_limit
-            && !has_explicit_pool
+            && explicit_pool.is_none()
             && options.use_spilling()
         {
             let pool_cap = if is_constrained {
@@ -1659,7 +1665,7 @@ impl JsonIndexPlugin {
         }
         let mut input: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
             Arc::new(OneShotExec::new(data));
-        if options.use_spilling() && (is_constrained || has_explicit_pool) {
+        if options.use_spilling() && (is_constrained || explicit_pool.is_some()) {
             let effective_pool = options.mem_pool_size();
             let max_input_bytes =
                 usize::try_from((effective_pool / 6).clamp(1, 16 << 20)).unwrap_or(16 << 20);
@@ -1678,7 +1684,26 @@ impl JsonIndexPlugin {
             },
         };
         let plan = Arc::new(SortExec::new([sort_expr].into(), input));
-        execute_plan(plan, options)
+        Ok((plan, options))
+    }
+
+    async fn wrap_loaded_target(
+        json_details: crate::pb::JsonIndexDetails,
+        target_plugin_name: &str,
+        target_index: Arc<dyn ScalarIndex>,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        let mut index = JsonIndex::new(target_index, json_details.path)
+            .with_target_data_type(json_details.target_data_type);
+        // Only fallback or unrecoverable types need all-null detection. Learned
+        // types, including unknown future variants, survive maintenance unchanged.
+        if matches!(
+            JsonTargetDataType::try_from(index.target_data_type_to_record()),
+            Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
+        ) {
+            index.is_target_all_null = index.target_index.is_all_null().await?;
+        }
+        index.target_plugin_name = Some(target_plugin_name.to_string());
+        Ok(Arc::new(index))
     }
 }
 
@@ -1739,6 +1764,7 @@ impl BasicTrainer for JsonIndexPlugin {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("json trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<JsonTrainingRequest>()
             .unwrap();
@@ -2159,6 +2185,7 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
                 ))
             })?;
         let target_index_version = json_details.effective_target_version(target_details);
+        let target_plugin_name = target_plugin.name().to_string();
 
         let target_index = target_plugin
             .load_index(
@@ -2169,19 +2196,121 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
                 &cache.with_key_prefix("json_target"),
             )
             .await?;
-        let target_plugin_name = target_plugin.name().to_string();
-        let mut index = JsonIndex::new(target_index, json_details.path)
-            .with_target_data_type(json_details.target_data_type);
-        // Only fallback or unrecoverable types need all-null detection. Learned
-        // types, including unknown future variants, survive maintenance unchanged.
-        if matches!(
-            JsonTargetDataType::try_from(index.target_data_type_to_record()),
-            Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
-        ) {
-            index.is_target_all_null = index.target_index.is_all_null().await?;
+        Self::wrap_loaded_target(json_details, &target_plugin_name, target_index).await
+    }
+
+    async fn load_index_with_remapping(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        index_details: &prost_types::Any,
+        _index_version: u32,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        if remapping.is_some() {
+            check_batch_remapping_entry()?;
         }
-        index.target_plugin_name = Some(target_plugin_name);
-        Ok(Arc::new(index))
+        let registry = self.registry()?;
+        let json_details = crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())?;
+        let (target_details, target_plugin) = json_details
+            .resolve_target(&registry)
+            .map_err(|error| {
+                Error::index(format!("JSON index path '{}': {error}", json_details.path))
+            })?
+            .ok_or_else(|| {
+                let target = json_details.target_details.as_ref();
+                Error::not_supported(format!(
+                    "JSON index path '{}' has no reader for target '{}' at version {:?}",
+                    json_details.path,
+                    target.map_or("", |target| target.type_url.as_str()),
+                    target.map(|target| json_details.effective_target_version(target)),
+                ))
+            })?;
+        if IndexDetailsType::from_url(&target_details.type_url) == Some(IndexDetailsType::Json) {
+            return Err(Error::not_supported(format!(
+                "JSON index path '{}' wraps a nested JSON index, which does not support asynchronous row-ID remapping",
+                json_details.path
+            )));
+        }
+        let target_index_version = json_details.effective_target_version(target_details);
+        let target_plugin_name = target_plugin.name().to_string();
+        let target_index = target_plugin
+            .load_index_with_remapping(
+                index_store,
+                target_details,
+                target_index_version,
+                remapping,
+                &cache.with_key_prefix("json_target"),
+            )
+            .await?;
+        Self::wrap_loaded_target(json_details, &target_plugin_name, target_index).await
+    }
+
+    fn cache_snapshot(&self, index: &dyn ScalarIndex) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        let state = JsonIndexState::from_index(index)?;
+        let json = index
+            .as_any()
+            .downcast_ref::<JsonIndex>()
+            .ok_or_else(|| Error::internal("JSON cache received a non-JSON index"))?;
+        let registry = self.registry()?;
+        let plugin = registry.get_plugin_by_name(&state.target_plugin_name)?;
+        Ok(plugin
+            .cache_snapshot(json.target_index.as_ref())?
+            .map(|target_snapshot| state.wrap(target_snapshot)))
+    }
+
+    fn rebind_with_remapping(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        check_batch_remapping_entry()?;
+        let state = JsonIndexState::from_index(index)?;
+        if state.target_plugin_name.eq_ignore_ascii_case("json") {
+            return Err(Error::not_supported(
+                "Nested JSON indices do not support asynchronous row-ID remapping",
+            ));
+        }
+        let json = index
+            .as_any()
+            .downcast_ref::<JsonIndex>()
+            .ok_or_else(|| Error::internal("JSON cache received a non-JSON index"))?;
+        let registry = self.registry()?;
+        let plugin = registry.get_plugin_by_name(&state.target_plugin_name)?;
+        Ok(plugin
+            .rebind_with_remapping(json.target_index.as_ref(), index_store, remapping)?
+            .map(|target| state.wrap(target)))
+    }
+
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        check_batch_remapping_entry()?;
+        let state = JsonIndexState::from_index(index)?;
+        if state.target_plugin_name.eq_ignore_ascii_case("json") {
+            return Err(Error::not_supported(
+                "Nested JSON indices do not support asynchronous row-ID remapping",
+            ));
+        }
+        let json = index
+            .as_any()
+            .downcast_ref::<JsonIndex>()
+            .ok_or_else(|| Error::internal("JSON cache received a non-JSON index"))?;
+        let registry = self.registry()?;
+        let plugin = registry.get_plugin_by_name(&state.target_plugin_name)?;
+        Ok(plugin
+            .rebind_with_remapping_and_cache(
+                json.target_index.as_ref(),
+                index_store,
+                remapping,
+                &cache.with_key_prefix("json_target"),
+            )?
+            .map(|target| state.wrap(target)))
     }
 
     async fn get_from_cache(
@@ -2492,7 +2621,7 @@ mod tests {
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_core::{ROW_ADDR, ROW_ID, utils::address::RowAddress};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
     use std::ops::Bound;
     use std::sync::{
@@ -3020,7 +3149,7 @@ mod tests {
     async fn test_json_lookup_forwards_to_target(#[case] results_are_row_addresses: bool) {
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3720,6 +3849,25 @@ mod tests {
         path: &str,
         json_docs: &[&str],
     ) -> CreatedIndex {
+        let json_docs = json_docs.iter().copied().map(Some).collect::<Vec<_>>();
+        train_json_index_with_nulls(
+            store,
+            target_index_type,
+            expected_ordering,
+            path,
+            &json_docs,
+        )
+        .await
+    }
+
+    /// Like [`train_json_index`], with `None` for a null document.
+    async fn train_json_index_with_nulls(
+        store: Arc<dyn IndexStore>,
+        target_index_type: &str,
+        expected_ordering: TrainingOrdering,
+        path: &str,
+        json_docs: &[Option<&str>],
+    ) -> CreatedIndex {
         use crate::progress::noop_progress;
         use arrow_array::{LargeBinaryArray, UInt64Array};
         use futures::stream;
@@ -3737,16 +3885,16 @@ mod tests {
 
         assert_eq!(request.criteria().ordering, expected_ordering);
 
-        let jsonb: Vec<Vec<u8>> = json_docs
+        let jsonb: Vec<Option<Vec<u8>>> = json_docs
             .iter()
-            .map(|s| s.parse::<lance_jsonb::OwnedJsonb>().unwrap().to_vec())
+            .map(|doc| doc.map(|s| s.parse::<lance_jsonb::OwnedJsonb>().unwrap().to_vec()))
             .collect();
 
         let mut fields = Vec::with_capacity(3);
         fields.push(Field::new(VALUE_COLUMN_NAME, DataType::LargeBinary, true));
         let mut columns = Vec::with_capacity(3);
         columns.push(Arc::new(LargeBinaryArray::from(
-            jsonb.iter().map(|v| Some(v.as_slice())).collect::<Vec<_>>(),
+            jsonb.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
         )) as ArrayRef);
         if request.criteria().needs_row_ids {
             fields.push(Field::new(ROW_ID, DataType::UInt64, false));
@@ -3781,11 +3929,11 @@ mod tests {
     fn local_json_index_store() -> (Arc<dyn IndexStore>, lance_core::utils::tempfile::TempObjDir) {
         use crate::scalar::lance_format::LanceIndexStore;
         use lance_core::utils::tempfile::TempObjDir;
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         )) as Arc<dyn IndexStore>;
@@ -3824,6 +3972,82 @@ mod tests {
             schema,
             stream::iter([Ok(batch)]),
         ))
+    }
+
+    fn nullable_json_stream(json_docs: &[Option<&str>]) -> SendableRecordBatchStream {
+        use arrow_array::LargeBinaryArray;
+        use futures::stream;
+
+        let jsonb = json_docs
+            .iter()
+            .map(|doc| doc.map(|json| json.parse::<lance_jsonb::OwnedJsonb>().unwrap().to_vec()))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            VALUE_COLUMN_NAME,
+            DataType::LargeBinary,
+            true,
+        )]));
+        let values = LargeBinaryArray::from(jsonb.iter().map(|v| v.as_deref()).collect::<Vec<_>>());
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+        Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter([Ok(batch)]),
+        ))
+    }
+
+    /// A target trained on no value at the path falls back to Utf8, and only a
+    /// new value of another type makes maintenance rebuild it: null-only input
+    /// and further strings merge incrementally. A target that learned its type
+    /// from a value never rebuilds.
+    #[rstest]
+    #[case::empty(&[], true)]
+    #[case::missing(&[Some("{}")], true)]
+    #[case::json_null(&[Some(r#"{"x":null}"#)], true)]
+    #[case::null_column(&[None], true)]
+    #[case::mixed_nulls(&[None, Some("{}"), Some(r#"{"x":null}"#)], true)]
+    #[case::learned_utf8(&[Some(r#"{"x":"a"}"#)], false)]
+    #[case::learned_int64(&[Some(r#"{"x":1}"#)], false)]
+    // Spill-enabled index builds share the cached DataFusion memory pool within the
+    // test process, so keep them in one resource group.
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_json_needs_type_rebuild(
+        #[case] initial_docs: &[Option<&str>],
+        #[case] is_fallback: bool,
+        #[values("btree", "bitmap", "zonemap", "bloomfilter")] target: &str,
+    ) {
+        let (store, _tmpdir) = local_json_index_store();
+        let ordering = match target {
+            "zonemap" | "bloomfilter" => TrainingOrdering::Addresses,
+            _ => TrainingOrdering::None,
+        };
+        let created =
+            train_json_index_with_nulls(store.clone(), target, ordering, "x", initial_docs).await;
+        let index = load_json_index(store, &created.index_details).await;
+        let json = index.as_any().downcast_ref::<JsonIndex>().unwrap();
+        assert_eq!(json.needs_type_inference(), is_fallback);
+
+        let cases: [(&[Option<&str>], bool); 7] = [
+            (&[Some(r#"{"x":5}"#)], true),
+            (&[Some(r#"{"x":1.5}"#)], true),
+            (&[Some(r#"{"x":true}"#)], true),
+            (&[Some(r#"{"x":"value"}"#)], false),
+            (&[None, Some("{}"), Some(r#"{"x":null}"#)], false),
+            // The first value decides, wherever it falls.
+            (&[None, Some(r#"{"x":null}"#), Some(r#"{"x":5}"#)], true),
+            (&[], false),
+        ];
+        for (new_docs, rebuilds_fallback) in cases {
+            let rebuilds = json
+                .needs_type_rebuild(nullable_json_stream(new_docs))
+                .await
+                .unwrap();
+            assert_eq!(
+                rebuilds,
+                is_fallback && rebuilds_fallback,
+                "{target} trained on {initial_docs:?}, appending {new_docs:?}"
+            );
+        }
     }
 
     #[rstest]
@@ -4823,9 +5047,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_json_sort_stream_by_value_8x12mib_constrained_intermediate_merge() {
+    async fn test_json_sort_by_value_8x12mib_constrained_intermediate_merge() {
         use arrow_array::{StringArray, UInt64Array};
         use futures::stream;
+        use lance_datafusion_exec::exec::{execute_plan_with_diagnostics, new_task_context};
 
         let schema = Arc::new(Schema::new(vec![
             Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
@@ -4850,14 +5075,27 @@ mod tests {
         }
         let input: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
-        let sorted = TEST_JSON_SORT_MEMORY_LIMIT
-            .scope(
-                256 * 1024 * 1024,
-                JsonIndexPlugin::sort_stream_by_value(input),
-            )
-            .await
-            .unwrap();
+        let (plan, options) =
+            JsonIndexPlugin::sort_by_value_plan(input, Some(256 * 1024 * 1024), None).unwrap();
+        let ctx = new_task_context(&options).unwrap();
+        let counts = Arc::new(std::sync::Mutex::new(None));
+        let report = Arc::clone(&counts);
+        let sorted = execute_plan_with_diagnostics(
+            plan,
+            options,
+            ctx,
+            Arc::new(move |diag| {
+                *report.lock().unwrap() = Some(diag.summary.all_counts.clone());
+            }),
+        )
+        .unwrap();
         let out: Vec<RecordBatch> = sorted.try_collect().await.unwrap();
+        let counts = counts.lock().unwrap().take().unwrap();
+        assert!(
+            counts.get("intermediate_merge_runs_written") > Some(&0)
+                && counts.get("intermediate_merge_runs_read") > Some(&0),
+            "expected an intermediate merge pass, got {counts:?}"
+        );
         let got_addrs: Vec<u64> = out
             .iter()
             .flat_map(|b| {
@@ -4871,5 +5109,455 @@ mod tests {
             })
             .collect();
         assert_eq!(got_addrs, (5000..5008u64).collect::<Vec<_>>());
+    }
+
+    #[derive(Debug)]
+    struct TestJsonBatchRemapper {
+        map: std::collections::HashMap<u64, Option<u64>>,
+    }
+
+    #[async_trait]
+    impl BatchRowIdRemapper for TestJsonBatchRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            Ok(row_ids
+                .iter()
+                .map(|id| self.map.get(id).copied().unwrap_or(Some(*id)))
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_plugin_batch_remapping_rebind_nested_and_targets() {
+        use crate::metrics::NoOpMetricsCollector;
+        use crate::progress::noop_progress;
+        use crate::scalar::LEGACY_TRAFFIC_ONLY;
+        use crate::scalar::minhash_lsh::{
+            MINHASH_LSH_INDEX_VERSION, MinHashLshIndex, MinHashLshIndexBuilder,
+            MinHashLshIndexParams, SIGNATURES_FILENAME,
+        };
+        use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
+        use std::collections::HashMap;
+
+        let registry = IndexPluginRegistry::with_default_plugins();
+        let plugin = registry.get_plugin_by_name("json").unwrap();
+
+        // Fail closed for details-less callers.
+        assert!(!plugin.supports_batch_row_id_remapping());
+
+        // 1. JSON over BTree, FM, and BloomFilter: load_index_with_remapping +
+        //    cache_snapshot + rebind_with_remapping_and_cache + LEGACY_TRAFFIC_ONLY guard.
+        for (target_type, expected_ordering, query, expects_rebind, expects_snapshot) in [
+            (
+                "btree",
+                TrainingOrdering::None,
+                JsonQuery::new(
+                    Arc::new(SargableQuery::Equals(ScalarValue::Utf8(Some(
+                        "bravo".into(),
+                    )))),
+                    "value".into(),
+                ),
+                false,
+                false,
+            ),
+            (
+                "fm",
+                TrainingOrdering::None,
+                JsonQuery::new(
+                    Arc::new(TextQuery::StringContains("bravo".into())),
+                    "value".into(),
+                ),
+                true,
+                false,
+            ),
+            (
+                "bloomfilter",
+                TrainingOrdering::Addresses,
+                JsonQuery::new(
+                    Arc::new(crate::scalar::BloomFilterQuery::Equals(ScalarValue::Utf8(
+                        Some("bravo".into()),
+                    ))),
+                    "value".into(),
+                ),
+                true,
+                true,
+            ),
+        ] {
+            let (store, _tmpdir) = local_json_index_store();
+            let docs = [
+                r#"{"value": "alpha"}"#,
+                r#"{"value": "bravo"}"#,
+                r#"{"value": "charlie"}"#,
+            ];
+            let created = train_json_index(
+                store.clone(),
+                target_type,
+                expected_ordering,
+                "value",
+                &docs,
+            )
+            .await;
+
+            let cache = LanceCache::with_capacity(16 << 20);
+            let remapper_a = Arc::new(TestJsonBatchRemapper {
+                map: HashMap::from([(1u64, Some((10u64 << 32) | 7))]),
+            });
+            let loaded_a = plugin
+                .load_index_with_remapping(
+                    store.clone(),
+                    &created.index_details,
+                    created.index_version,
+                    Some(remapper_a.clone()),
+                    &cache,
+                )
+                .await
+                .unwrap();
+            let res_a = loaded_a
+                .search(&query, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            if target_type == "bloomfilter" {
+                let SearchResult::AtMost(rows) = res_a else {
+                    panic!("expected AtMost for bloomfilter");
+                };
+                assert!(rows.true_rows().contains((10u64 << 32) | 7));
+            } else {
+                assert_eq!(
+                    res_a,
+                    SearchResult::exact(RowAddrTreeMap::from_iter([(10u64 << 32) | 7])),
+                    "target={target_type}"
+                );
+            }
+
+            // Rebind to remapper_b reusing the same cache.
+            let remapper_b = Arc::new(TestJsonBatchRemapper {
+                map: HashMap::from([(1u64, Some((20u64 << 32) | 9))]),
+            });
+            let rebound_opt = plugin
+                .rebind_with_remapping_and_cache(
+                    loaded_a.as_ref(),
+                    store.clone(),
+                    Some(remapper_b),
+                    &cache,
+                )
+                .unwrap();
+            assert_eq!(
+                rebound_opt.is_some(),
+                expects_rebind,
+                "target={target_type}"
+            );
+            if let Some(loaded_b) = rebound_opt {
+                let res_b = loaded_b
+                    .search(&query, &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+                if target_type == "bloomfilter" {
+                    let SearchResult::AtMost(rows) = res_b else {
+                        panic!("expected AtMost for bloomfilter");
+                    };
+                    assert!(rows.true_rows().contains((20u64 << 32) | 9));
+                } else {
+                    assert_eq!(
+                        res_b,
+                        SearchResult::exact(RowAddrTreeMap::from_iter([(20u64 << 32) | 9])),
+                        "rebound target={target_type}"
+                    );
+                }
+
+                // Snapshot + rebind_with_remapping to identity.
+                let snap = plugin.cache_snapshot(loaded_b.as_ref()).unwrap();
+                assert_eq!(
+                    snap.is_some(),
+                    expects_snapshot,
+                    "snapshot target={target_type}"
+                );
+                let loaded_id = plugin
+                    .rebind_with_remapping(loaded_b.as_ref(), store.clone(), None)
+                    .unwrap()
+                    .unwrap();
+                let res_id = loaded_id
+                    .search(&query, &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+                if target_type == "bloomfilter" {
+                    let SearchResult::AtMost(rows) = res_id else {
+                        panic!("expected AtMost for bloomfilter");
+                    };
+                    assert!(rows.true_rows().contains(1u64));
+                } else {
+                    assert_eq!(
+                        res_id,
+                        SearchResult::exact(RowAddrTreeMap::from_iter([1u64])),
+                        "identity target={target_type}"
+                    );
+                }
+            } else {
+                assert!(plugin.cache_snapshot(loaded_a.as_ref()).unwrap().is_none());
+            }
+
+            LEGACY_TRAFFIC_ONLY
+                .scope((), async {
+                    assert!(
+                        plugin
+                            .load_index_with_remapping(
+                                store.clone(),
+                                &created.index_details,
+                                created.index_version,
+                                Some(remapper_a.clone()),
+                                &LanceCache::no_cache(),
+                            )
+                            .await
+                            .is_err()
+                    );
+                    assert!(
+                        plugin
+                            .rebind_with_remapping(loaded_a.as_ref(), store.clone(), None)
+                            .is_err()
+                    );
+                })
+                .await;
+        }
+
+        // 2. Nested JsonIndexDetails is rejected fail-closed.
+        let (store, _tmpdir) = local_json_index_store();
+        let inner = prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
+            path: "inner".into(),
+            target_details: Some(
+                prost_types::Any::from_msg(&crate::pbold::BTreeIndexDetails::default()).unwrap(),
+            ),
+            target_index_version: Some(1),
+            target_data_type: 0,
+        })
+        .unwrap();
+        let nested = prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
+            path: "outer".into(),
+            target_details: Some(inner),
+            target_index_version: Some(1),
+            target_data_type: 0,
+        })
+        .unwrap();
+        let err = plugin
+            .load_index_with_remapping(
+                store,
+                &nested,
+                JSON_ROW_ADDR_DOMAIN_VERSION,
+                Some(Arc::new(TestJsonBatchRemapper {
+                    map: HashMap::new(),
+                })),
+                &LanceCache::no_cache(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("nested JSON"), "{err}");
+
+        // 3. Direct target-level verification for JSON-wrapped MinHashLsh v1 (valid +
+        //    declared-vs-physical v0 mismatch failing closed).
+        let (mh_store, _mh_dir) = local_json_index_store();
+        let mh_builder = MinHashLshIndexBuilder::try_new(MinHashLshIndexParams::default()).unwrap();
+        let mh_details = mh_builder.params().details_any().unwrap();
+        let mh_schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
+            Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let mh_batch = RecordBatch::try_new(
+            mh_schema.clone(),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec![
+                    "alpha beta gamma delta epsilon zeta eta theta",
+                    "one two three four five six seven eight",
+                ])),
+                Arc::new(arrow_array::UInt64Array::from(vec![0u64, 1u64])),
+            ],
+        )
+        .unwrap();
+        let mh_stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            mh_schema,
+            futures::stream::iter(vec![Ok(mh_batch)]),
+        ));
+        mh_builder
+            .train(mh_stream, mh_store.as_ref())
+            .await
+            .unwrap();
+
+        let json_mh_details = prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
+            path: "body".into(),
+            target_details: Some(mh_details),
+            target_index_version: Some(MINHASH_LSH_INDEX_VERSION),
+            target_data_type: crate::pb::JsonTargetDataType::Utf8 as i32,
+        })
+        .unwrap();
+        let mh_remapper = Arc::new(TestJsonBatchRemapper {
+            map: HashMap::from([(0u64, Some((5u64 << 32) | 3))]),
+        });
+        let loaded_json_mh = plugin
+            .load_index_with_remapping(
+                mh_store.clone(),
+                &json_mh_details,
+                JSON_ROW_ADDR_DOMAIN_VERSION,
+                Some(mh_remapper),
+                &LanceCache::with_capacity(16 << 20),
+            )
+            .await
+            .unwrap();
+        let json_mh = loaded_json_mh.as_any().downcast_ref::<JsonIndex>().unwrap();
+        let inner_mh = json_mh
+            .target_index
+            .as_any()
+            .downcast_ref::<MinHashLshIndex>()
+            .unwrap();
+        let hits = inner_mh
+            .search_text(
+                "alpha beta gamma delta epsilon zeta eta theta",
+                1,
+                &RowAddrMask::all_rows(),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits[0].row_id, (5u64 << 32) | 3);
+
+        // Rewrite target `signatures.lance` + `bands.lance` to genuine physical v0 (`_rowid`):
+        // JSON declaring target_index_version=1 must fail closed with CorruptFile.
+        let bands_reader = mh_store.open_index_file("bands.lance").await.unwrap();
+        let mut bands_meta = bands_reader.schema().metadata.clone();
+        bands_meta.insert("minhash_lsh_index_version".into(), "0".into());
+        let bands_batch = bands_reader
+            .read_range(0..bands_reader.num_rows(), None)
+            .await
+            .unwrap();
+        let mut bands_writer = mh_store
+            .new_index_file("bands.lance", bands_batch.schema())
+            .await
+            .unwrap();
+        let page_table_buf = bands_meta["minhash_lsh_page_table_buffer"]
+            .parse::<u32>()
+            .unwrap();
+        let page_table = bands_reader
+            .read_global_buffer(page_table_buf)
+            .await
+            .unwrap();
+        let new_buf = bands_writer.add_global_buffer(page_table).await.unwrap();
+        bands_meta.insert("minhash_lsh_page_table_buffer".into(), new_buf.to_string());
+        bands_writer.write_record_batch(bands_batch).await.unwrap();
+        bands_writer.finish_with_metadata(bands_meta).await.unwrap();
+
+        let reader = mh_store.open_index_file(SIGNATURES_FILENAME).await.unwrap();
+        let mut meta = reader.schema().metadata.clone();
+        meta.insert("minhash_lsh_index_version".into(), "0".into());
+        let batch = reader.read_range(0..reader.num_rows(), None).await.unwrap();
+        let v0_fields: Vec<Arc<Field>> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| {
+                if f.name() == lance_core::ROW_ADDR {
+                    Arc::new(Field::new(
+                        lance_core::ROW_ID,
+                        f.data_type().clone(),
+                        f.is_nullable(),
+                    ))
+                } else {
+                    Arc::clone(f)
+                }
+            })
+            .collect();
+        let v0_schema = Arc::new(Schema::new(v0_fields));
+        let v0_batch = RecordBatch::try_new(v0_schema.clone(), batch.columns().to_vec()).unwrap();
+        let mut writer = mh_store
+            .new_index_file(SIGNATURES_FILENAME, v0_schema)
+            .await
+            .unwrap();
+        writer.write_record_batch(v0_batch).await.unwrap();
+        writer.finish_with_metadata(meta).await.unwrap();
+
+        let err = plugin
+            .load_index_with_remapping(
+                mh_store,
+                &json_mh_details,
+                JSON_ROW_ADDR_DOMAIN_VERSION,
+                Some(Arc::new(TestJsonBatchRemapper {
+                    map: HashMap::new(),
+                })),
+                &LanceCache::no_cache(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+
+        // 4. Direct target-level verification for JSON-wrapped LabelList v2.
+        let (ll_store, _ll_dir) = local_json_index_store();
+        let ll_trainer = crate::scalar::label_list::LabelListIndexPlugin
+            .basic_trainer()
+            .unwrap();
+        let ll_field = Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        );
+        let ll_req = ll_trainer.new_training_request("{}", &ll_field).unwrap();
+        let mut lb =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+        lb.values().append_value("red");
+        lb.append(true);
+        lb.values().append_value("blue");
+        lb.append(true);
+        let ll_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                VALUE_COLUMN_NAME,
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let ll_batch = RecordBatch::try_new(
+            ll_schema.clone(),
+            vec![
+                Arc::new(lb.finish()),
+                Arc::new(arrow_array::UInt64Array::from(vec![0u64, 1u64])),
+            ],
+        )
+        .unwrap();
+        let ll_stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            ll_schema,
+            futures::stream::iter(vec![Ok(ll_batch)]),
+        ));
+        let ll_created = ll_trainer
+            .train_index(ll_stream, ll_store.as_ref(), ll_req, None, noop_progress())
+            .await
+            .unwrap();
+        let json_ll_details = prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
+            path: "tags".into(),
+            target_details: Some(ll_created.index_details),
+            target_index_version: Some(ll_created.index_version),
+            target_data_type: 0,
+        })
+        .unwrap();
+        let ll_remapper = Arc::new(TestJsonBatchRemapper {
+            map: HashMap::from([(1u64, Some((9u64 << 32) | 4))]),
+        });
+        let loaded_json_ll = plugin
+            .load_index_with_remapping(
+                ll_store,
+                &json_ll_details,
+                JSON_ROW_ADDR_DOMAIN_VERSION,
+                Some(ll_remapper),
+                &LanceCache::with_capacity(16 << 20),
+            )
+            .await
+            .unwrap();
+        let ll_query = JsonQuery::new(
+            Arc::new(crate::scalar::LabelListQuery::HasAnyLabel(vec![
+                ScalarValue::Utf8(Some("blue".into())),
+            ])),
+            "tags".into(),
+        );
+        assert_eq!(
+            loaded_json_ll
+                .search(&ll_query, &NoOpMetricsCollector)
+                .await
+                .unwrap(),
+            SearchResult::exact(RowAddrTreeMap::from_iter([(9u64 << 32) | 4]))
+        );
     }
 }

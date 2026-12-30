@@ -24,9 +24,9 @@ use roaring::RoaringBitmap;
 
 use lance::dataset::fragment::write::FragmentCreateBuilder;
 use lance::dataset::{NewColumnTransform, UpdateJoinOptions};
-use lance::io::ObjectStoreParams;
+use lance::io::StorageParams;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
+use lance_io::storage::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
 use std::collections::HashMap;
 use std::num::NonZero;
 use std::sync::Arc;
@@ -384,7 +384,7 @@ fn create_fragment<'a>(
                 ),
             )
         };
-        write_params.store_params = Some(ObjectStoreParams {
+        write_params.store_params = Some(StorageParams {
             storage_options_accessor: Some(accessor),
             ..Default::default()
         });

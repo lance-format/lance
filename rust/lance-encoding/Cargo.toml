@@ -43,6 +43,7 @@ zstd = { version = "0.14", optional = true }
 pco = { version = "~1.0.4", optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["time"] }
 lance-datagen.workspace = true
 arrow-ord.workspace = true
 rand.workspace = true
@@ -91,6 +92,10 @@ harness = false
 
 [[bench]]
 name = "synthetic_distributions"
+harness = false
+
+[[bench]]
+name = "shifted_bitpacking"
 harness = false
 
 [lints]

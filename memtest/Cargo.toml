@@ -18,6 +18,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+rstest = { version = "0.26.1", default-features = false }
+
 [profile.release]
 lto = true
 codegen-units = 1

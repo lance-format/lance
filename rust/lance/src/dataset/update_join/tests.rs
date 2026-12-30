@@ -8,9 +8,15 @@ use std::sync::Mutex;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
 use arrow_array::{
-    ArrayRef, Int32Array, Int64Array, LargeBinaryArray, ListArray, StringArray, record_batch,
+    ArrayRef, DictionaryArray, Int32Array, Int64Array, LargeBinaryArray, ListArray, NullArray,
+    StringArray, record_batch,
 };
 use arrow_schema::{ArrowError, Field, Fields};
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::{
+    FairSpillPool, GreedyMemoryPool, MemoryPool, PeakRecordingPool,
+};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
 use lance_arrow::ARROW_EXT_NAME_KEY;
@@ -99,7 +105,7 @@ async fn test_prepare_rhs_limits_and_empty_batches() {
     .unwrap();
     assert!(matches!(
         prepared,
-        PreparedRhs::InMemory(batches, stats)
+        PreparedRhs::InMemory(batches, stats, None)
             if batches.len() == 1
                 && stats.rows_at_selection == 2
                 && stats.estimated_bytes_at_selection > 0
@@ -226,7 +232,7 @@ async fn test_explicit_strategy_overrides_auto_thresholds() {
     )
     .await
     .unwrap();
-    assert!(matches!(prepared, PreparedRhs::InMemory(_, _)));
+    assert!(matches!(prepared, PreparedRhs::InMemory(_, _, None)));
 
     let mut force_sort_merge = options(usize::MAX, usize::MAX);
     force_sort_merge.strategy = UpdateJoinStrategy::SortMerge;
@@ -1348,27 +1354,28 @@ async fn test_external_update_nulls_deletions_and_row_address() {
 
 #[tokio::test]
 async fn test_external_update_requires_spilling_and_valid_key_types() {
-    let test_dir = TempStrDir::default();
     let input = record_batch!(("key", Int32, [1]), ("value", Int32, [10])).unwrap();
-    let dataset = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-        test_dir.as_ref(),
-        None,
-    )
-    .await
-    .unwrap();
+    let dataset = runtime_test_dataset(input).await;
     let update = record_batch!(("key", Int32, [1]), ("value", Int32, [20])).unwrap();
-    let mut no_spill = options(0, usize::MAX);
-    no_spill.execution_options.use_spilling = false;
-    let error = update_columns_with_options(
-        &mut dataset.get_fragment(0).unwrap(),
-        reader(update.schema(), vec![Ok(update)]),
-        "key",
-        "key",
-        no_spill,
-    )
-    .await
-    .unwrap_err();
+    let runtime = RuntimeEnvBuilder::new()
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()
+        .unwrap();
+    let error = dataset
+        .get_fragment(0)
+        .unwrap()
+        .update_columns_with_options(
+            reader(update.schema(), vec![Ok(update)]),
+            "key",
+            "key",
+            UpdateJoinOptions::default()
+                .with_hash_thresholds(0, usize::MAX)
+                .with_runtime_env(runtime),
+        )
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }));
     assert!(
         error
@@ -2747,4 +2754,893 @@ async fn test_update_join_sort_merge_enforces_codec_pool_on_compressed_v20_join_
             || err.to_string().contains("exceeds shared memory budget"),
         "expected NotSupported / budget rejection when compressed V2.0 join key exceeds SortMerge codec pool, got {err:?}"
     );
+}
+
+const MIB: usize = 1024 * 1024;
+const AMPLE_DISK: u64 = 1024 * 1024 * 1024;
+const SPILL_REFUSING_DISK: u64 = 1;
+
+fn bounded_runtime(memory_limit: usize, disk_limit: u64) -> Arc<RuntimeEnv> {
+    let pool = GreedyMemoryPool::new(memory_limit);
+    RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(PeakRecordingPool::new(Arc::new(pool))))
+        .with_max_temp_directory_size(disk_limit)
+        .build_arc()
+        .unwrap()
+}
+
+async fn runtime_test_dataset(input: RecordBatch) -> Dataset {
+    let schema = input.schema();
+    Dataset::write(
+        RecordBatchIterator::new([Ok(input)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+async fn update_with_caller_runtime(
+    strategy: UpdateJoinStrategy,
+    memory_limit: usize,
+    disk_limit: u64,
+) -> Result<usize> {
+    // Match keys from all four update batches and leave the last fragment row untouched.
+    let input = list_batch(vec![0, 1024, 2048, 3072, 4095, 4096], false);
+    let schema = input.schema();
+    let dataset = runtime_test_dataset(input).await;
+    let runtime = bounded_runtime(memory_limit, disk_limit);
+    let pool = runtime.memory_pool.clone();
+    let first = list_batch((0..1024).rev().collect(), true);
+    let payload = first["payload"].get_buffer_memory_size();
+    let metadata = first.num_rows() * (size_of::<u64>() + size_of::<i64>());
+    let rest = (1024..4096).step_by(1024).map(move |start| {
+        if strategy == UpdateJoinStrategy::SortMerge && start == 1024 {
+            // Before sorting starts, both sides of the first split must be charged.
+            assert!(pool.reserved() >= payload + metadata);
+        }
+        Ok(list_batch((start..start + 1024).rev().collect(), true))
+    });
+    let batches = std::iter::once(Ok(first)).chain(rest);
+    let result = dataset
+        .get_fragment(0)
+        .unwrap()
+        .update_columns_with_options(
+            RecordBatchIterator::new(batches, schema),
+            "key",
+            "key",
+            UpdateJoinOptions::default()
+                .with_strategy(strategy)
+                .with_runtime_env(runtime.clone()),
+        )
+        .await;
+    assert_eq!(runtime.memory_pool.reserved(), 0);
+    assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+    let result = result?;
+    assert_eq!(
+        result.matched_offsets.iter().collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4]
+    );
+    let updated = FileFragment::new(Arc::new(dataset), result.fragment)
+        .scan()
+        .try_into_batch()
+        .await?;
+    let expected = list_batch(vec![0, 1024, 2048, 3072, 4095, -1], true);
+    assert_eq!(updated["payload"].as_ref(), expected["payload"].as_ref());
+    Ok(PeakRecordingPool::from_pool(runtime.memory_pool.as_ref())
+        .unwrap()
+        .max_reserved())
+}
+
+#[rstest]
+#[case::sort_merge(UpdateJoinStrategy::SortMerge, 8 * MIB)]
+#[case::hash_fallback(UpdateJoinStrategy::Auto, 2 * MIB)]
+#[tokio::test]
+async fn test_external_update_uses_caller_runtime(
+    #[case] strategy: UpdateJoinStrategy,
+    #[case] memory_limit: usize,
+    #[values(AMPLE_DISK, SPILL_REFUSING_DISK)] disk_limit: u64,
+) {
+    let result = update_with_caller_runtime(strategy, memory_limit, disk_limit).await;
+    if disk_limit == SPILL_REFUSING_DISK {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Arrow { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("exceeded the allowable limit"),
+            "{error}"
+        );
+    } else {
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_hash_update_reserves_from_caller_runtime() {
+    // A one-byte spill limit rules out a successful sort-merge fallback for this input.
+    let peak = update_with_caller_runtime(UpdateJoinStrategy::Auto, 8 * MIB, SPILL_REFUSING_DISK)
+        .await
+        .unwrap();
+    assert!(
+        peak > 2 * MIB,
+        "the hash input alone occupies 2 MiB, peak was {peak}"
+    );
+}
+
+#[tokio::test]
+async fn test_forced_hash_update_fails_when_caller_pool_refuses() {
+    let error = update_with_caller_runtime(UpdateJoinStrategy::Hash, 2 * MIB, AMPLE_DISK)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::IO { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(
+        message.contains("Resources exhausted") && message.contains(HASH_UPDATE_MEMORY_CONSUMER),
+        "{message}"
+    );
+}
+
+#[rstest]
+#[case::full_replay_reservation(true)]
+#[case::keep_previous_grant(false)]
+#[tokio::test]
+async fn test_refused_hash_update_keeps_prefetched_batches_reserved(#[case] fits: bool) {
+    let batches = [0, 1, 2].map(|key| binary_row(key, 4096));
+    let mut memory = RetainedBatchMemory::default();
+    memory.record_batch(&batches[0]);
+    let batch_bytes = memory.total();
+
+    // Either pool can hold one hash batch. Only the larger one can cover both batches
+    // after the second hash reservation fails and Auto switches to replay.
+    let limit = if fits {
+        2 * batch_bytes
+    } else {
+        batch_bytes * 3 / 2
+    };
+    let runtime = bounded_runtime(limit, AMPLE_DISK);
+    let pool = runtime.memory_pool.clone();
+    let options =
+        UpdateColumnsOptions::from(UpdateJoinOptions::default().with_runtime_env(runtime));
+    let prepared = prepare_rhs(
+        reader(
+            batches[0].schema(),
+            batches.iter().cloned().map(Ok).collect(),
+        ),
+        "key",
+        &options,
+    )
+    .await
+    .unwrap();
+    let PreparedRhs::External(mut stream, stats) = prepared else {
+        panic!("a refused reservation must select the external plan");
+    };
+    assert_eq!(stats.rows_at_selection, 2);
+    let peak = PeakRecordingPool::from_pool(pool.as_ref())
+        .unwrap()
+        .max_reserved();
+    assert_eq!(pool.reserved(), peak);
+    if fits {
+        assert_eq!(peak, 2 * batch_bytes);
+    } else {
+        assert!((batch_bytes..=limit).contains(&peak));
+    }
+    // Each poll releases the previous batch's charge. The third batch comes from the reader.
+    for (batch, remaining) in batches.iter().zip([peak, batch_bytes, 0]) {
+        assert_eq!(&stream.try_next().await.unwrap().unwrap(), batch);
+        assert_eq!(pool.reserved(), remaining);
+    }
+    assert!(stream.try_next().await.unwrap().is_none());
+}
+
+async fn update_wide_rows(
+    options: UpdateJoinOptions,
+    rows: i32,
+    wide_rows: i32,
+    wide_bytes: usize,
+) -> Result<()> {
+    // Opposite key orders make the final sort restore fragment order.
+    let batch = |is_update: bool| {
+        let keys = Int32Array::from_iter_values(
+            (0..rows).map(|row| if is_update { row } else { rows - 1 - row }),
+        );
+        let payload = LargeBinaryArray::from_iter_values((0..rows).map(|row| {
+            let fill = if is_update { (row + 1) as u8 } else { 0 };
+            vec![fill; if row < wide_rows { wide_bytes } else { 0 }]
+        }));
+        RecordBatch::try_from_iter([
+            ("key", Arc::new(keys) as ArrayRef),
+            ("payload", Arc::new(payload) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    let dataset = runtime_test_dataset(batch(false)).await;
+    let update = batch(true);
+    let result = dataset
+        .get_fragment(0)
+        .unwrap()
+        .update_columns_with_options(
+            RecordBatchIterator::new([Ok(update.clone())], update.schema()),
+            "key",
+            "key",
+            options.with_strategy(UpdateJoinStrategy::SortMerge),
+        )
+        .await?;
+    assert_eq!(result.matched_offsets.len(), rows as u64);
+    let updated = FileFragment::new(Arc::new(dataset), result.fragment)
+        .scan()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let payloads = updated["payload"].as_binary::<i64>();
+    let expected = update["payload"].as_binary::<i64>();
+    assert!(payloads.iter().eq(expected.iter().rev()));
+    Ok(())
+}
+
+#[rstest]
+#[case::budget_fits_remaining_pool(Some(4 * MIB))]
+#[case::whole_pool_planned(None)]
+#[tokio::test]
+async fn test_update_budget_leaves_room_for_other_pool_users(#[case] budget: Option<usize>) {
+    let runtime = bounded_runtime(16 * MIB, AMPLE_DISK);
+    let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
+    other.try_grow(12 * MIB).unwrap();
+
+    let mut options = UpdateJoinOptions::default().with_runtime_env(runtime.clone());
+    if let Some(bytes) = budget {
+        options = options.with_external_memory_pool_bytes(bytes as u64);
+    }
+    let result = update_wide_rows(options, 64, 64, 64 * 1024).await;
+    if budget.is_some() {
+        result.unwrap();
+    } else {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error:?}");
+        assert!(error.to_string().contains("Resources exhausted"), "{error}");
+    }
+    assert_eq!(runtime.memory_pool.reserved(), 12 * MIB);
+    assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+}
+
+enum PoolUsers {
+    Private,
+    Holding(usize),
+    /// Registration alone reduces the sort's share in a fair pool.
+    FairSpillers(usize),
+}
+
+#[rstest]
+#[case::private_pool(MIB, None, PoolUsers::Private, 5000, 1, 250 * 1024)]
+#[case::same_size_caller_pool(MIB, None, PoolUsers::Holding(0), 5000, 1, 250 * 1024)]
+#[case::small_update(64 * MIB, None, PoolUsers::Holding(40 * MIB), 10, 1, 64 * 1024)]
+#[case::budget_exceeds_free(16 * MIB, Some(8 * MIB), PoolUsers::Holding(13 * MIB), 64, 64, 64 * 1024)]
+#[case::fair_pool_with_budget(16 * MIB, Some(2 * MIB), PoolUsers::FairSpillers(7), 40, 40, 256 * 1024)]
+#[case::many_wide_rows_private_pool(MIB, None, PoolUsers::Private, 500, 8, 250 * 1024)]
+#[case::many_wide_rows_caller_pool(MIB, None, PoolUsers::Holding(0), 500, 8, 250 * 1024)]
+#[tokio::test]
+async fn test_final_sort_fits_wide_rows(
+    #[case] pool_size: usize,
+    #[case] budget: Option<usize>,
+    #[case] users: PoolUsers,
+    #[case] rows: i32,
+    #[case] wide_rows: i32,
+    #[case] wide_bytes: usize,
+) {
+    let mut options = UpdateJoinOptions::default();
+    let mut others = Vec::new();
+    match users {
+        PoolUsers::Private => {
+            options = options.with_external_memory_pool_bytes(pool_size as u64);
+        }
+        PoolUsers::Holding(bytes) => {
+            let runtime = bounded_runtime(pool_size, AMPLE_DISK);
+            let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
+            other.try_grow(bytes).unwrap();
+            others.push(other);
+            options = options.with_runtime_env(runtime);
+        }
+        PoolUsers::FairSpillers(count) => {
+            let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(pool_size));
+            others.extend((0..count).map(|_| {
+                MemoryConsumer::new("other")
+                    .with_can_spill(true)
+                    .register(&pool)
+            }));
+            let runtime = RuntimeEnvBuilder::new().with_memory_pool(pool);
+            options = options.with_runtime_env(runtime.build_arc().unwrap());
+        }
+    }
+    if let Some(bytes) = budget {
+        options = options.with_external_memory_pool_bytes(bytes as u64);
+    }
+    update_wide_rows(options, rows, wide_rows, wide_bytes)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_concurrent_updates_share_pool_with_budgets() {
+    const UPDATES: usize = 3;
+    let runtime = bounded_runtime(UPDATES * 4 * MIB, AMPLE_DISK);
+    let options = UpdateJoinOptions::default()
+        .with_runtime_env(runtime.clone())
+        .with_external_memory_pool_bytes((4 * MIB) as u64);
+    let updates =
+        (0..UPDATES).map(|_| tokio::spawn(update_wide_rows(options.clone(), 64, 64, 64 * 1024)));
+    for result in futures::future::join_all(updates).await {
+        result.unwrap().unwrap();
+    }
+    assert_eq!(runtime.memory_pool.reserved(), 0);
+    assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+}
+
+#[test]
+fn test_budgeted_pool_caps_and_rolls_back() {
+    let shared: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+    let budgeted: Arc<dyn MemoryPool> = Arc::new(BudgetedMemoryPool::new(shared.clone(), 60));
+    let other = MemoryConsumer::new("other").register(&shared);
+    let update = MemoryConsumer::new("update").register(&budgeted);
+
+    update.try_grow(60).unwrap();
+    let sort = MemoryConsumer::new("sort").register(&budgeted);
+    let error = sort.try_grow(1).unwrap_err();
+    assert!(
+        matches!(error, DataFusionError::ResourcesExhausted(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("60 byte budget"), "{error}");
+    assert_eq!(shared.reserved(), 60);
+
+    update.free();
+    other.try_grow(90).unwrap();
+    let error = update.try_grow(20).unwrap_err();
+    assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
+    assert!(error.to_string().contains("update"), "{error}");
+    assert_eq!((budgeted.reserved(), shared.reserved()), (0, 90));
+    update.try_grow(10).unwrap();
+    assert_eq!((budgeted.reserved(), shared.reserved()), (10, 100));
+}
+
+fn binary_row(key: i32, len: usize) -> RecordBatch {
+    let payload = vec![key as u8; len];
+    RecordBatch::try_from_iter([
+        ("key", Arc::new(Int32Array::from(vec![key])) as ArrayRef),
+        (
+            "payload",
+            Arc::new(LargeBinaryArray::from_iter_values([payload.as_slice()])) as ArrayRef,
+        ),
+    ])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_hash_reservation_counts_array_structures() {
+    const ROWS: usize = 8;
+    const COLUMNS: usize = 64;
+    let column = Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef;
+    let names = std::iter::once("key".to_string()).chain((0..COLUMNS).map(|i| format!("v{i}")));
+    let batch = RecordBatch::try_from_iter(names.map(|name| (name, column.clone()))).unwrap();
+
+    let runtime = bounded_runtime(MIB, AMPLE_DISK);
+    let prepared = prepare_rhs(
+        reader(
+            batch.schema(),
+            (0..ROWS).map(|row| Ok(batch.slice(row, 1))).collect(),
+        ),
+        "key",
+        &UpdateColumnsOptions::from(
+            UpdateJoinOptions::default()
+                .with_strategy(UpdateJoinStrategy::Hash)
+                .with_runtime_env(runtime),
+        ),
+    )
+    .await
+    .unwrap();
+    let PreparedRhs::InMemory(_, stats, Some(reservation)) = prepared else {
+        panic!("a forced hash update must reserve its batches");
+    };
+    // Each sliced payload column has its own array and Arc header. Both the input
+    // and the joiner's projection hold a reference to it.
+    let per_column = size_of::<Int32Array>() + 2 * size_of::<usize>() + 2 * size_of::<ArrayRef>();
+    assert!(reservation.size() >= stats.estimated_bytes_at_selection + ROWS * COLUMNS * per_column);
+}
+
+/// The hash build is queued behind another blocking task when the update is dropped.
+#[test]
+fn test_cancelled_hash_update_stays_reserved_until_worker_finishes() {
+    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio_runtime.block_on(async {
+        let dataset = runtime_test_dataset(binary_row(0, 16)).await;
+        let runtime = bounded_runtime(2 * MIB, AMPLE_DISK);
+        let update_batch = binary_row(0, 256 * 1024);
+        let payload = Arc::downgrade(&update_batch["payload"]);
+        let schema = update_batch.schema();
+
+        let (worker_busy, wait_worker_busy) = tokio::sync::oneshot::channel();
+        let (release_worker, worker_released) = std::sync::mpsc::channel::<()>();
+        let mut batch = Some(update_batch);
+        let mut occupy = Some((worker_busy, worker_released));
+        let batches = std::iter::from_fn(move || {
+            if let Some(batch) = batch.take() {
+                return Some(Ok(batch));
+            }
+            if let Some((busy, released)) = occupy.take() {
+                tokio::task::spawn_blocking(move || {
+                    let _ = busy.send(());
+                    let _ = released.recv();
+                });
+            }
+            None
+        });
+        let mut fragment = dataset.get_fragment(0).unwrap();
+        let mut update = Box::pin(
+            fragment.update_columns_with_options(
+                RecordBatchIterator::new(batches, schema),
+                "key",
+                "key",
+                UpdateJoinOptions::default()
+                    .with_strategy(UpdateJoinStrategy::Hash)
+                    .with_runtime_env(runtime.clone()),
+            ),
+        );
+        tokio::select! {
+            biased;
+            _ = &mut update => panic!("the update finished without its worker"),
+            busy = wait_worker_busy => busy.unwrap(),
+        }
+        assert!(futures::poll!(&mut update).is_pending());
+
+        drop(update);
+        assert!(payload.upgrade().is_some());
+        assert!(runtime.memory_pool.reserved() >= 256 * 1024);
+
+        release_worker.send(()).unwrap();
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+        assert!(payload.upgrade().is_none());
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+    });
+}
+
+/// The update is dropped while its reader is blocked and payloads are already spilled.
+#[tokio::test]
+async fn test_cancelled_sort_merge_update_releases_spill() {
+    let dataset = runtime_test_dataset(binary_row(0, 16)).await;
+    // This budget runs the external plan on a blocking thread with a 1 MiB payload stage limit.
+    let runtime = bounded_runtime(8 * MIB, AMPLE_DISK);
+    let (reader_blocked, wait_reader_blocked) = tokio::sync::oneshot::channel();
+    let (release_reader, reader_released) = std::sync::mpsc::channel::<()>();
+    let (extra_read, wait_extra_read) = tokio::sync::oneshot::channel();
+    let batches = (0..5)
+        .map(|key| Ok(binary_row(key, 256 * 1024)))
+        .chain(std::iter::once_with(move || {
+            let _ = reader_blocked.send(());
+            let _ = reader_released.recv();
+            Ok(binary_row(5, 16))
+        }))
+        .chain(std::iter::once_with(move || {
+            let _ = extra_read.send(());
+            Ok(binary_row(6, 16))
+        }));
+    let mut fragment = dataset.get_fragment(0).unwrap();
+    let mut update = Box::pin(
+        fragment.update_columns_with_options(
+            RecordBatchIterator::new(batches, binary_row(0, 16).schema()),
+            "key",
+            "key",
+            UpdateJoinOptions::default()
+                .with_strategy(UpdateJoinStrategy::SortMerge)
+                .with_runtime_env(runtime.clone()),
+        ),
+    );
+    tokio::select! {
+        biased;
+        _ = &mut update => panic!("the update finished while its reader was blocked"),
+        blocked = wait_reader_blocked => blocked.unwrap(),
+    }
+    assert!(runtime.disk_manager.used_disk_space() > 0);
+    assert!(runtime.disk_manager.spilling_progress().active_files_count > 0);
+    assert!(runtime.memory_pool.reserved() > 0);
+
+    // Cancellation must free both resources while the reader is still blocked.
+    drop(update);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while runtime.disk_manager.spilling_progress().active_files_count > 0
+            || runtime.disk_manager.used_disk_space() > 0
+            || runtime.memory_pool.reserved() > 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a cancelled update must release its spill files and reservations");
+    release_reader.send(()).unwrap();
+    // Wait for the iterator to drop the sender without requesting another batch.
+    tokio::time::timeout(std::time::Duration::from_secs(10), wait_extra_read)
+        .await
+        .expect("the cancelled reader must be dropped")
+        .expect_err("the cancelled update requested another batch");
+}
+
+#[rstest]
+#[case::private_pool(UpdateJoinStrategy::SortMerge, 1, false)]
+#[case::shared_pool(UpdateJoinStrategy::SortMerge, 1, true)]
+#[case::hash_fallback(UpdateJoinStrategy::Auto, 16_384, true)]
+#[tokio::test]
+async fn test_narrow_update_leaves_room_to_sort_wide_fragment_keys(
+    #[case] strategy: UpdateJoinStrategy,
+    #[case] update_rows: usize,
+    #[case] use_caller_runtime: bool,
+) {
+    // Force the fragment sort to spill while the join holds space for one distinct key.
+    const WIDE_KEYS: u32 = 512;
+    const BUDGET: usize = MIB;
+    let wide = (0..WIDE_KEYS).rev().map(|index| {
+        let mut key = vec![b'y'; 3500];
+        key[1..5].copy_from_slice(&index.to_be_bytes());
+        key
+    });
+    let batch = |keys: LargeBinaryArray, value: i32| {
+        let values = Int32Array::from(vec![value; keys.len()]);
+        RecordBatch::try_from_iter([
+            ("key", Arc::new(keys) as ArrayRef),
+            ("value", Arc::new(values) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    // Match the last key in sort order so the join consumes the full fragment.
+    let keys = LargeBinaryArray::from_iter_values(wide.chain([b"z".to_vec()]));
+    let dataset = runtime_test_dataset(batch(keys, 5)).await;
+    let keys = LargeBinaryArray::from_iter_values(std::iter::repeat_n(b"z", update_rows));
+    let update = batch(keys, 100);
+    let runtime = use_caller_runtime.then(|| bounded_runtime(BUDGET, AMPLE_DISK));
+    let mut options = UpdateJoinOptions::default()
+        .with_strategy(strategy)
+        .with_external_memory_pool_bytes(BUDGET as u64);
+    if let Some(runtime) = &runtime {
+        options = options.with_runtime_env(runtime.clone());
+    }
+    let mut options = UpdateColumnsOptions::from(options);
+    let reported = Arc::new(Mutex::new(None));
+    let metrics = reported.clone();
+    options.execution_options.execution_stats_callback = Some(Arc::new(move |counts| {
+        *metrics.lock().unwrap() = Some(counts.all_counts.clone());
+    }));
+    let result = update_columns_with_options(
+        &mut dataset.get_fragment(0).unwrap(),
+        reader(update.schema(), vec![Ok(update)]),
+        "key",
+        "key",
+        options,
+    )
+    .await
+    .unwrap();
+    let counts = reported.lock().unwrap().take().unwrap();
+    assert_eq!(counts["input_rows"], WIDE_KEYS as usize + 2);
+    assert!(counts["update_join_join_pipeline_spilled_bytes"] > 0);
+    assert_eq!(
+        result.matched_offsets.iter().collect::<Vec<_>>(),
+        [WIDE_KEYS]
+    );
+    if let Some(runtime) = runtime {
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+        assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+    }
+    let updated = FileFragment::new(Arc::new(dataset), result.fragment)
+        .scan()
+        .project(&["value"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = std::iter::repeat_n(5, WIDE_KEYS as usize).chain([100]);
+    assert_eq!(
+        updated["value"].as_ref(),
+        &Int32Array::from_iter_values(expected)
+    );
+}
+
+#[tokio::test]
+async fn test_wide_key_sort_merge_stays_within_budget() {
+    const ROWS: i32 = 256;
+    // The encoded keys exceed both the 128 KiB input cap and the stage limit.
+    let batch = |ids: Vec<i32>, values: Vec<i32>| {
+        let keys = StringArray::from_iter_values(ids.iter().map(|key| format!("{key:0>1900}")));
+        RecordBatch::try_from_iter([
+            ("key", Arc::new(keys) as ArrayRef),
+            ("value", Arc::new(Int32Array::from(values)) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    let dataset =
+        runtime_test_dataset(batch((0..ROWS).rev().collect(), vec![-1; ROWS as usize])).await;
+    let runtime = bounded_runtime(2 * MIB, AMPLE_DISK);
+    let update = batch((0..ROWS).collect(), (0..ROWS).collect());
+    let result = dataset
+        .get_fragment(0)
+        .unwrap()
+        .update_columns_with_options(
+            RecordBatchIterator::new([Ok(update.clone())], update.schema()),
+            "key",
+            "key",
+            UpdateJoinOptions::default()
+                .with_strategy(UpdateJoinStrategy::SortMerge)
+                .with_external_memory_pool_bytes(MIB as u64)
+                .with_runtime_env(runtime.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.matched_offsets.len(), ROWS as u64);
+    let peak = PeakRecordingPool::from_pool(runtime.memory_pool.as_ref())
+        .unwrap()
+        .max_reserved();
+    assert!(
+        (1..=MIB).contains(&peak),
+        "the update reserved {peak} bytes of its 1 MiB"
+    );
+    assert_eq!(runtime.memory_pool.reserved(), 0);
+    assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+    let updated = FileFragment::new(Arc::new(dataset), result.fragment)
+        .scan()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        updated["value"].as_ref(),
+        &Int32Array::from_iter_values((0..ROWS).rev())
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_small_wide_slices_leave_room_for_sorts(
+    #[values(UpdateJoinStrategy::Auto, UpdateJoinStrategy::SortMerge)] strategy: UpdateJoinStrategy,
+) {
+    const UPDATE_ROWS: usize = 905;
+    let batch = |keys: Vec<i32>, offset: i32| {
+        let columns = (0..64).map(|column| {
+            let values = keys.iter().map(|key| key + column + offset);
+            (
+                format!("v{column}"),
+                Arc::new(Int32Array::from_iter_values(values)) as ArrayRef,
+            )
+        });
+        let key = Arc::new(Int32Array::from(keys.clone())) as ArrayRef;
+        RecordBatch::try_from_iter(std::iter::once(("key".to_string(), key)).chain(columns))
+            .unwrap()
+    };
+    let dataset = runtime_test_dataset(batch(vec![0, 452, 904, 905], -10_000)).await;
+    let runtime = bounded_runtime(8 * MIB, AMPLE_DISK);
+    let disk = runtime.disk_manager.clone();
+    let update = batch((0..UPDATE_ROWS as i32).rev().collect(), 0);
+    let schema = update.schema();
+    let result = dataset
+        .get_fragment(0)
+        .unwrap()
+        .update_columns_with_options(
+            RecordBatchIterator::new(
+                (0..UPDATE_ROWS).map(move |row| {
+                    if row + 1 == UPDATE_ROWS {
+                        // The shared buffers fit, but retaining all the slice structures does not.
+                        assert!(disk.used_disk_space() > 0, "expected a payload spill");
+                    }
+                    Ok(update.slice(row, 1))
+                }),
+                schema,
+            ),
+            "key",
+            "key",
+            UpdateJoinOptions::default()
+                .with_strategy(strategy)
+                .with_runtime_env(runtime.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.matched_offsets.iter().collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    let updated = FileFragment::new(Arc::new(dataset), result.fragment)
+        .scan()
+        .try_into_batch()
+        .await
+        .unwrap();
+    for col in 0..64 {
+        let values = updated
+            .column_by_name(&format!("v{col}"))
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        assert_eq!(
+            values.values().as_ref(),
+            &[col, 452 + col, 904 + col, 905 + col - 10_000]
+        );
+    }
+    assert_eq!(runtime.memory_pool.reserved(), 0);
+    assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+}
+
+#[rstest]
+#[case::single_batch(&[0], 1)]
+#[case::unequal_batches(&[0, 256 * 1024], 1)]
+#[case::largest_in_middle(&[0, 3000, 3000, 0], 50)]
+#[tokio::test]
+async fn test_join_stays_within_its_reservation(
+    #[case] key_padding: &[usize],
+    #[case] rows_per_batch: usize,
+    #[values(false, true)] is_right_spilled: bool,
+) {
+    let batches = |value_name: &str| {
+        key_padding
+            .iter()
+            .enumerate()
+            .map(|(batch, &padding)| {
+                let rows = batch * rows_per_batch..(batch + 1) * rows_per_batch;
+                let suffix = "x".repeat(padding);
+                let keys = rows.clone().map(|row| format!("{row:04}{suffix}"));
+                RecordBatch::try_from_iter([
+                    (
+                        "key",
+                        Arc::new(LargeBinaryArray::from_iter_values(keys)) as ArrayRef,
+                    ),
+                    (
+                        value_name,
+                        Arc::new(UInt64Array::from_iter_values(rows.map(|row| row as u64))) as _,
+                    ),
+                ])
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (left, right) = (batches("left"), batches("right"));
+    let right = stream_from_batches(right[0].schema(), right);
+    let (right, largest_buffered_bytes) = track_largest_buffered_bytes(right, "key").unwrap();
+    // The unequal batches fit together, but charging twice for the larger one would fail.
+    let runtime = bounded_runtime(MIB, AMPLE_DISK);
+    let stage_limit = if is_right_spilled { 1 } else { usize::MAX };
+    let (right, metrics) = materialize_stream(right, runtime.clone(), stage_limit, "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        metrics.clone_inner().spill_count(),
+        Some(usize::from(is_right_spilled))
+    );
+
+    let state = SessionStateBuilder::new()
+        .with_runtime_env(runtime.clone())
+        .build();
+    let reserved = reserve_join(
+        MemoryConsumer::new("join").register(&runtime.memory_pool),
+        *largest_buffered_bytes.lock().unwrap(),
+        right,
+        is_right_spilled,
+        &state,
+    )
+    .unwrap();
+    let join_runtime = reserved.context.runtime_env();
+    let key = || Arc::new(Column::new("key", 0)) as Arc<dyn PhysicalExpr>;
+    let join = SortMergeJoinExec::try_new(
+        Arc::new(OneShotExec::new(stream_from_batches(
+            left[0].schema(),
+            left,
+        ))),
+        Arc::new(OneShotExec::new(reserved.right)),
+        vec![(key(), key())],
+        None,
+        JoinType::Inner,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNull,
+    )
+    .unwrap();
+    let mut joined = join.execute(0, reserved.context).unwrap();
+    let mut rows = 0;
+    while let Some(batch) = joined.try_next().await.unwrap() {
+        assert_eq!(batch["left"].as_ref(), batch["right"].as_ref());
+        rows += batch.num_rows();
+    }
+    assert_eq!(rows, key_padding.len() * rows_per_batch);
+
+    let metrics = join.metrics().unwrap();
+    assert_eq!(metrics.spill_count(), Some(0));
+    let peak = metrics.sum_by_name("peak_mem_used").unwrap().as_usize();
+    let bytes = reserved.reservation.size();
+    assert_eq!(runtime.memory_pool.reserved(), bytes);
+    if is_right_spilled {
+        assert!(
+            (bytes / 2 + 1..=bytes).contains(&peak),
+            "the join used {peak} of {bytes} reserved bytes"
+        );
+    } else {
+        assert_eq!(peak, bytes, "in-memory batches need no spill copy padding");
+    }
+    assert!(matches!(
+        join_runtime.memory_pool.memory_limit(),
+        MemoryLimit::Finite(limit) if limit == bytes
+    ));
+    assert!(Arc::ptr_eq(
+        &join_runtime.cache_manager,
+        &runtime.cache_manager
+    ));
+}
+
+#[tokio::test]
+async fn test_cancelled_isolated_update_finishes_spawned_cleanup() {
+    // Model ObjectWriter's drop path, which spawns a multipart abort on the current runtime.
+    struct SpawnCleanupOnDrop(Option<tokio::sync::oneshot::Sender<tokio::runtime::Id>>);
+    impl Drop for SpawnCleanupOnDrop {
+        fn drop(&mut self) {
+            let cleaned = self.0.take().unwrap();
+            tokio::runtime::Handle::current().spawn(async move {
+                tokio::task::yield_now().await;
+                let _ = cleaned.send(tokio::runtime::Handle::current().id());
+            });
+        }
+    }
+
+    let (started, is_started) = tokio::sync::oneshot::channel();
+    let (cleaned, is_cleaned) = tokio::sync::oneshot::channel();
+    let update = tokio::spawn(run_isolated(async move {
+        let _writer = SpawnCleanupOnDrop(Some(cleaned));
+        started.send(()).unwrap();
+        std::future::pending::<Result<()>>().await
+    }));
+    is_started.await.unwrap();
+    update.abort();
+    let cleanup_runtime = tokio::time::timeout(std::time::Duration::from_secs(10), is_cleaned)
+        .await
+        .expect("cancellation must drop the pending update")
+        .expect("the cleanup task must run");
+    assert_eq!(cleanup_runtime, tokio::runtime::Handle::current().id());
+}
+
+#[rstest]
+#[case::null(Arc::new(NullArray::new(1024)))]
+#[case::dictionary_with_null_value(Arc::new(DictionaryArray::new(
+    Int32Array::from(vec![0, 0]),
+    Arc::new(Int32Array::from(vec![None])),
+)))]
+#[case::dictionary_with_null_key(Arc::new(DictionaryArray::new(
+    Int32Array::from(vec![None, Some(0)]),
+    Arc::new(Int32Array::from(vec![1])),
+)))]
+#[case::dictionary_with_all_valid_value_bitmap(Arc::new(DictionaryArray::new(
+    Int32Array::from(vec![None, Some(0)]),
+    Arc::new(Int32Array::from(vec![None, Some(1)]).slice(1, 1)),
+)))]
+#[case::primitive(Arc::new(Int32Array::from(vec![None, Some(1)])))]
+#[tokio::test]
+async fn test_hash_reservation_covers_allocated_null_masks(#[case] payload: ArrayRef) {
+    let mask = payload.logical_nulls().unwrap();
+    let mask_bytes = match payload.nulls() {
+        Some(nulls) if nulls.buffer().ptr_eq(mask.buffer()) => 0,
+        _ => mask.buffer().capacity(),
+    };
+    let keys = Arc::new(Int32Array::from_iter_values(0..payload.len() as i32)) as ArrayRef;
+    // A second non-null payload keeps these rows eligible after skip_null filtering.
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("key", keys.clone(), false),
+        ("payload", payload, true),
+        ("other", keys, false),
+    ])
+    .unwrap();
+    let mut reserved = [0, 0];
+    for (reserved, skip_null) in reserved.iter_mut().zip([false, true]) {
+        let options = UpdateColumnsOptions {
+            strategy: UpdateJoinStrategy::Hash,
+            skip_null,
+            runtime_env: Some(bounded_runtime(MIB, AMPLE_DISK)),
+            ..Default::default()
+        };
+        let batches = vec![Ok(batch.clone())];
+        let prepared = prepare_rhs(reader(batch.schema(), batches), "key", &options)
+            .await
+            .unwrap();
+        let PreparedRhs::InMemory(_, _, Some(reservation)) = prepared else {
+            panic!("a hash update must hold a reservation");
+        };
+        *reserved = reservation.size();
+    }
+    let handles = batch.num_columns() * size_of::<Option<NullBuffer>>();
+    assert_eq!(reserved[1] - reserved[0], handles + mask_bytes);
 }

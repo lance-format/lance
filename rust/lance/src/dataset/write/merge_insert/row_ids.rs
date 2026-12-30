@@ -11,16 +11,14 @@ use futures::{StreamExt, stream};
 use lance_core::ROW_ID;
 use lance_datafusion::exec::provider_to_stream;
 
-/// Put all updates before inserts without relying on join output order.
+/// Split updates and inserts into separate streams while dropping `_rowid`.
 ///
-/// The commit assigns carried IDs to the output prefix and fresh IDs to its
-/// tail. The nullable row-ID column distinguishes the two groups until this
-/// final write boundary; order within each group must stay unchanged so the
-/// captured update IDs still align with their rows.
-pub(super) async fn updates_before_inserts(
+/// Both streams read from the same spooled replay in row order so captured
+/// updated row IDs stay aligned with the updated rows.
+pub(super) async fn split_updates_and_inserts(
     source: SendableRecordBatchStream,
     session: &SessionContext,
-) -> Result<SendableRecordBatchStream> {
+) -> Result<(SendableRecordBatchStream, SendableRecordBatchStream)> {
     let schema = source.schema();
     let row_id_col = schema.index_of(ROW_ID)?;
     let projection: Arc<[usize]> = (0..schema.fields().len())
@@ -51,11 +49,32 @@ pub(super) async fn updates_before_inserts(
                 Ok(Some(batch.project(&projection)?))
             })
             .filter_map(|batch| std::future::ready(batch.transpose()));
-        streams.push(selected);
+        streams.push(Box::pin(RecordBatchStreamAdapter::new(
+            output_schema.clone(),
+            selected,
+        )) as SendableRecordBatchStream);
     }
 
+    let mut iter = streams.into_iter();
+    let updates = iter.next().expect("updates stream");
+    let inserts = iter.next().expect("inserts stream");
+    Ok((updates, inserts))
+}
+
+/// Put all updates before inserts without relying on join output order.
+///
+/// The commit assigns carried IDs to the output prefix and fresh IDs to its
+/// tail. The nullable row-ID column distinguishes the two groups until this
+/// final write boundary; order within each group must stay unchanged so the
+/// captured update IDs still align with their rows.
+pub(super) async fn updates_before_inserts(
+    source: SendableRecordBatchStream,
+    session: &SessionContext,
+) -> Result<SendableRecordBatchStream> {
+    let (updates, inserts) = split_updates_and_inserts(source, session).await?;
+    let output_schema = updates.schema();
     Ok(Box::pin(RecordBatchStreamAdapter::new(
         output_schema,
-        stream::iter(streams).flatten(),
+        stream::iter([updates, inserts]).flatten(),
     )))
 }

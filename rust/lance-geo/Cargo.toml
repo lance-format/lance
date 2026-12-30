@@ -37,13 +37,12 @@ lance-select.workspace = true
 prost-types.workspace = true
 roaring.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
 bytes.workspace = true
 criterion.workspace = true
 lance-testing.workspace = true
-object_store.workspace = true
 rand.workspace = true
 rstest.workspace = true
 serial_test.workspace = true

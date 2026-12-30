@@ -48,6 +48,32 @@ pub trait Quantization:
         params: &Self::BuildParams,
     ) -> Result<Self>;
 
+    /// Prepare a quantizer build before dispatching its CPU work.
+    ///
+    /// This method may acquire locks or perform I/O and should run on a blocking
+    /// executor. The returned closure must only perform CPU work: implementations
+    /// whose [`Self::build`] does blocking setup must override this method.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance_index::vector::{pq::{PQBuildParams, ProductQuantizer}, quantizer::Quantization};
+    ///
+    /// let build = ProductQuantizer::prepare_build(Arc::new(PQBuildParams::new(2, 4)))?;
+    /// // Move `build` and the training data into a CPU job after preparation.
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn prepare_build(
+        params: Arc<Self::BuildParams>,
+    ) -> Result<impl FnOnce(&dyn Array, DistanceType) -> Result<Self> + Send + 'static>
+    where
+        Self: 'static,
+        Self::BuildParams: 'static,
+    {
+        Ok(move |data: &dyn Array, distance_type| Self::build(data, distance_type, &params))
+    }
+
     /// Load a supplied artifact using the indexed column's shape and original distance metric.
     /// The empty array has the type expected after preprocessing. By default artifacts
     /// are built with the L2 metric used for IVF quantizer training.
@@ -365,11 +391,14 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
                     }
                 }
 
-                let indices = UInt32Array::from(indices);
                 let new_row_ids = UInt64Array::from(new_row_ids);
-                let b = b
-                    .take(&indices)?
-                    .replace_column_by_name(ROW_ID, Arc::new(new_row_ids))?;
+                let b = if indices.len() == b.num_rows() {
+                    b.replace_column_by_name(ROW_ID, Arc::new(new_row_ids))?
+                } else {
+                    let indices = UInt32Array::from(indices);
+                    b.take(&indices)?
+                        .replace_column_by_name(ROW_ID, Arc::new(new_row_ids))?
+                };
                 Ok(b)
             })
             .collect::<Result<Vec<_>>>()?;

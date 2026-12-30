@@ -32,7 +32,6 @@ use super::{
     WalOnlyState, empty_flush_result, estimate_ipc_bytes, is_terminal_failure,
     serialize_appender_batches_into, validate_appender_batches,
 };
-use crate::dataset::mem_wal::MemTableDataTarget;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::util::WatchableOnceCell;
@@ -752,8 +751,10 @@ impl Drop for PooledWalBytes {
 struct PendingSlice {
     source: SliceSource,
     batches: Vec<RecordBatch>,
-    target: Option<MemTableDataTarget>,
     generation: Option<u64>,
+    oldest_write_millis: i64,
+    /// Earliest start of a put in the slice that uploaded Blob v2 payloads.
+    blob_write_millis: Option<i64>,
     global_end: usize,
     estimated_bytes: usize,
     started_at: Instant,
@@ -764,6 +765,7 @@ struct PendingSlice {
 struct EncodedWalSlice {
     source: SliceSource,
     wal_data: Bytes,
+    blob_write_millis: Option<i64>,
     num_batches: usize,
     num_rows: usize,
     global_end: usize,
@@ -806,6 +808,8 @@ pub struct WalPipelineConfig {
     pub flush_interval: Option<Duration>,
     pub max_wal_buffer_size: usize,
     pub max_in_flight_puts: usize,
+    /// See [`ShardWriterConfig::blob_upload_deadline`](crate::dataset::mem_wal::ShardWriterConfig::blob_upload_deadline).
+    pub blob_upload_deadline: Duration,
     pub fence_position: Option<u64>,
     pub initial_next_wal_position: u64,
     pub memory_budget: WalPipelineMemoryBudget,
@@ -1475,14 +1479,17 @@ impl WalFlushLoop {
                     .try_reserve_speculative(ipc_estimate)?
             };
 
-            let target = store.target().cloned();
             let generation = Some(store.generation());
+            // Every snapshotted batch was covered before it committed.
+            let oldest_write_millis = store.oldest_write_millis().unwrap_or(0);
+            let blob_write_millis = store.oldest_blob_write_millis(local_start..idx);
             let global_end = store.global_offset() + idx;
             return Some(PendingSlice {
                 source: SliceSource::BatchStore(store),
                 batches,
-                target,
                 generation,
+                oldest_write_millis,
+                blob_write_millis,
                 global_end,
                 estimated_bytes: ipc_estimate,
                 started_at: Instant::now(),
@@ -1509,8 +1516,10 @@ impl WalFlushLoop {
         Some(PendingSlice {
             source: SliceSource::WalOnly(Arc::clone(wal_only)),
             batches: slice.batches,
-            target: None,
             generation: None,
+            // WAL-only entries reference no Blob v2 uploads, so now is a valid bound.
+            oldest_write_millis: crate::utils::temporal::utc_now().timestamp_millis(),
+            blob_write_millis: None,
             global_end: slice.global_end,
             estimated_bytes: ipc_estimate,
             started_at: Instant::now(),
@@ -1576,6 +1585,13 @@ impl WalFlushLoop {
         let allow_conflict_advance = self.in_zone1() || limit <= 1;
 
         let appender = Arc::clone(self.wal_flusher.wal_appender());
+        // Cleanup keeps a payload only while it is younger than the deadline
+        // or a durable WAL entry covers it, so the entry must land within it.
+        let deadline_millis = encoded.blob_write_millis.map(|ts| {
+            let deadline =
+                i64::try_from(self.config.blob_upload_deadline.as_millis()).unwrap_or(i64::MAX);
+            ts.saturating_add(deadline)
+        });
         self.uncommitted_global_ends
             .insert(assigned_pos, encoded.global_end);
         self.in_flight_put_started_at = Some(Instant::now());
@@ -1584,6 +1600,7 @@ impl WalFlushLoop {
                 let EncodedWalSlice {
                     source,
                     wal_data,
+                    blob_write_millis: _,
                     num_batches,
                     num_rows,
                     global_end,
@@ -1600,6 +1617,7 @@ impl WalFlushLoop {
                         num_batches,
                         num_rows,
                         allow_conflict_advance,
+                        deadline_millis,
                     )
                     .await;
                 let wal_io_duration = io_start.elapsed();
@@ -1826,8 +1844,9 @@ async fn encode_slice_future(
     let PendingSlice {
         source,
         batches,
-        target,
         generation,
+        oldest_write_millis,
+        blob_write_millis,
         global_end,
         estimated_bytes,
         started_at,
@@ -1837,9 +1856,7 @@ async fn encode_slice_future(
     let result = async {
         // Blob descriptors must never enter the WAL before their shared pack
         // sidecar is finalized on storage.
-        if let SliceSource::BatchStore(store) = &source
-            && store.target().is_some()
-        {
+        if let SliceSource::BatchStore(store) = &source {
             store.finish_blob_pack().await.map_err(|error| {
                 Error::writer_poisoned(format!(
                     "failed to finalize Blob v2 pack before WAL append: {error}"
@@ -1865,8 +1882,8 @@ async fn encode_slice_future(
             &mut wal_bytes,
             &batches,
             writer_epoch,
-            target.as_ref(),
             generation,
+            Some(oldest_write_millis),
             pipelined,
         )?;
         let encode_duration = encode_start.elapsed();
@@ -1886,6 +1903,7 @@ async fn encode_slice_future(
         Ok(Some(EncodedWalSlice {
             source,
             wal_data,
+            blob_write_millis,
             num_batches,
             num_rows,
             global_end,

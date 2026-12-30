@@ -39,7 +39,7 @@ mod test_util;
 
 pub use base::TableStorage;
 pub use builder::TableBuilder;
-pub use commit::{CommitBuilder, CommitIndexHook};
+pub use commit::{CommitBuilder, CommitIndexHook, ReadSnapshot};
 pub use fragment::{
     BaseSchedulers, FileFragment, FragReadConfig, FragmentReadContext, FragmentReader,
     FragmentSession, ScanOptions, scan_fragments,
@@ -47,5 +47,8 @@ pub use fragment::{
 #[doc(hidden)]
 pub use manifest::AdmittedIndexSection;
 pub use session::TableSession;
-pub use table::{Table, TableState, TableView, Version, VersionRef, VersionTransaction};
+pub use table::{
+    Table, TableState, TableView, TransactionHistoryPage, TransactionSummary, Version, VersionRef,
+    VersionTransaction,
+};
 pub use take::{MissingRowPolicy, TakeOptions, TakeProjection, TakeSelection};

@@ -35,6 +35,9 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -167,6 +170,14 @@ public class PackEvacuationTest {
     }
   }
 
+  private static void agePacksForCleanup(Set<Path> packs) throws IOException {
+    // After version expiry, cleanup protects recent unverified uploads even with deleteUnverified.
+    FileTime beforeUploadWindow = FileTime.from(Instant.now().minus(Duration.ofHours(1)));
+    for (Path pack : packs) {
+      Files.setLastModifiedTime(pack, beforeUploadWindow);
+    }
+  }
+
   @Test
   public void testRoutineEvacuationAndNoOp(@TempDir Path tempDir) throws Exception {
     Path datasetPath = tempDir.resolve("routine_evac");
@@ -212,6 +223,7 @@ public class PackEvacuationTest {
       long v1 = dataset.version();
       Set<Path> oldFiles = listBlobFiles(datasetPath);
       assertEquals(1, oldFiles.size());
+      agePacksForCleanup(oldFiles);
       Path oldPack = oldFiles.iterator().next();
 
       dataset.tags().create("pin", Ref.ofMain(v1));
@@ -298,6 +310,7 @@ public class PackEvacuationTest {
                 allocator, uri, 0, 10, cols, packThresholds, Collections.emptyMap())) {
       Set<Path> packsBefore = listBlobFiles(datasetPath);
       assertEquals(2, packsBefore.size());
+      agePacksForCleanup(packsBefore);
       dataset.delete("id < 6");
 
       PackEvacuationMetrics onlyA =

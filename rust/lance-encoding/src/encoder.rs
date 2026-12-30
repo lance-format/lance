@@ -31,6 +31,9 @@ use crate::{
 
 pub use crate::array_encoding::ArrayFieldEncodingStrategy;
 
+mod workspace;
+pub use workspace::{bounded_array_workspace, validate_bounded_field};
+
 pub mod structural;
 
 /// The minimum alignment for a page buffer.  Writers must respect this.

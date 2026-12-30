@@ -11,13 +11,14 @@ use arrow_array::{Int32Array, RecordBatch, StringArray, record_batch};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
-use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler, RenameCommitHandler};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+use lance_io::storage::StorageParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult,
+    StorageBackend,
 };
+use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler, RenameCommitHandler};
 use rstest::rstest;
 
 use super::*;
@@ -38,7 +39,7 @@ fn make_commit_handler(use_rename: bool) -> Arc<dyn CommitHandler> {
 
 #[derive(Debug)]
 struct DelayStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     put_delay: Duration,
     list_delay: Duration,
     copy_delay: Duration,
@@ -51,13 +52,13 @@ impl Display for DelayStore {
 }
 
 #[async_trait::async_trait]
-impl object_store::ObjectStore for DelayStore {
+impl StorageBackend for DelayStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         if !self.put_delay.is_zero() {
             tokio::time::sleep(self.put_delay).await;
         }
@@ -68,15 +69,11 @@ impl object_store::ObjectStore for DelayStore {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         self.inner.get_opts(location, options).await
     }
 
@@ -84,18 +81,18 @@ impl object_store::ObjectStore for DelayStore {
         &self,
         location: &Path,
         ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<Bytes>> {
+    ) -> StorageResult<Vec<Bytes>> {
         self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let delay = self.list_delay;
         let inner = self.inner.clone();
         let prefix = prefix.cloned();
@@ -114,7 +111,7 @@ impl object_store::ObjectStore for DelayStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let delay = self.list_delay;
         let inner = self.inner.clone();
         let prefix = prefix.cloned();
@@ -130,23 +127,38 @@ impl object_store::ObjectStore for DelayStore {
         )
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         if !self.list_delay.is_zero() {
             tokio::time::sleep(self.list_delay).await;
         }
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn list_paginated(
         &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        if !self.list_delay.is_zero() {
+            tokio::time::sleep(self.list_delay).await;
+        }
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
         if !self.copy_delay.is_zero() {
             tokio::time::sleep(self.copy_delay).await;
         }
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -157,12 +169,12 @@ struct DelayWrapper {
     copy_delay: Duration,
 }
 
-impl WrappingObjectStore for DelayWrapper {
+impl BackendWrapper for DelayWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(DelayStore {
             inner: original,
             put_delay: self.put_delay,
@@ -170,19 +182,11 @@ impl WrappingObjectStore for DelayWrapper {
             copy_delay: self.copy_delay,
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct FailDataPutStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     fail_data_puts: Arc<AtomicBool>,
 }
 
@@ -193,20 +197,20 @@ impl Display for FailDataPutStore {
 }
 
 #[async_trait::async_trait]
-impl object_store::ObjectStore for FailDataPutStore {
+impl StorageBackend for FailDataPutStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         if self.fail_data_puts.load(Ordering::Acquire)
             && location.as_ref().contains("/data/")
             && location.as_ref().ends_with(".lance")
         {
             // Sleep slightly so manifest staging can overlap before the barrier fails.
             tokio::time::sleep(Duration::from_millis(15)).await;
-            return Err(object_store::Error::Generic {
+            return Err(StorageError::Generic {
                 store: "FailDataPutStore",
                 source: "injected data-file upload failure".into(),
             });
@@ -218,15 +222,11 @@ impl object_store::ObjectStore for FailDataPutStore {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         self.inner.get_opts(location, options).await
     }
 
@@ -234,18 +234,18 @@ impl object_store::ObjectStore for FailDataPutStore {
         &self,
         location: &Path,
         ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<Bytes>> {
+    ) -> StorageResult<Vec<Bytes>> {
         self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -253,21 +253,33 @@ impl object_store::ObjectStore for FailDataPutStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list_with_offset(prefix, offset)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
         &self,
         from: &Path,
         to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -276,24 +288,16 @@ struct FailDataPutWrapper {
     fail_data_puts: Arc<AtomicBool>,
 }
 
-impl WrappingObjectStore for FailDataPutWrapper {
+impl BackendWrapper for FailDataPutWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(FailDataPutStore {
             inner: original,
             fail_data_puts: self.fail_data_puts.clone(),
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -329,7 +333,7 @@ async fn read_all_kv(dataset: &Dataset) -> Vec<(i32, String)> {
 }
 
 async fn verify_all_data_files_present(dataset: &Dataset) {
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     for frag in dataset.get_fragments() {
         for file in &frag.metadata().files {
             let path = dataset
@@ -338,7 +342,7 @@ async fn verify_all_data_files_present(dataset: &Dataset) {
                 .clone()
                 .join("data")
                 .join(file.path.as_str());
-            let meta = store.inner.head(&path).await.unwrap();
+            let meta = store.stat(&path).await.unwrap();
             if let Some(expected_size) = file.file_size_bytes.get() {
                 assert_eq!(meta.size, expected_size.get());
             }
@@ -523,8 +527,8 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
     let wrapper = Arc::new(FailDataPutWrapper {
         fail_data_puts: fail_flag.clone(),
     });
-    let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(wrapper),
+    let store_params = StorageParams {
+        backend_wrappers: vec![wrapper],
         ..Default::default()
     };
     let handler = make_commit_handler(use_rename);
@@ -552,8 +556,7 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
     let versions_prefix = dataset.table_state.base.clone().join("_versions");
     let mut pre_entries: Vec<Path> = dataset
         .table_state
-        .object_store
-        .inner
+        .storage
         .list(Some(&versions_prefix))
         .try_collect::<Vec<ObjectMeta>>()
         .await
@@ -600,8 +603,7 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
 
     let mut post_entries: Vec<Path> = reloaded
         .table_state
-        .object_store
-        .inner
+        .storage
         .list(Some(&versions_prefix))
         .try_collect::<Vec<ObjectMeta>>()
         .await
@@ -651,8 +653,8 @@ async fn overlap_merge_reduces_latency_under_simulated_remote_io(
         list_delay: Duration::from_millis(25),
         copy_delay: Duration::from_millis(5),
     });
-    let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(wrapper),
+    let store_params = StorageParams {
+        backend_wrappers: vec![wrapper],
         ..Default::default()
     };
     let handler = make_commit_handler(use_rename);
@@ -733,8 +735,8 @@ async fn overlap_merge_execute_uncommitted_stays_synchronous() {
         list_delay: Duration::ZERO,
         copy_delay: Duration::ZERO,
     });
-    let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(wrapper),
+    let store_params = StorageParams {
+        backend_wrappers: vec![wrapper],
         ..Default::default()
     };
     let session = Arc::new(crate::session::Session::default());
@@ -785,13 +787,7 @@ async fn overlap_merge_execute_uncommitted_stays_synchronous() {
                 .clone()
                 .join("data")
                 .join(file.path.as_str());
-            let meta = dataset
-                .table_state
-                .object_store
-                .inner
-                .head(&path)
-                .await
-                .unwrap();
+            let meta = dataset.table_state.storage.stat(&path).await.unwrap();
             if let Some(expected_size) = file.file_size_bytes.get() {
                 assert_eq!(meta.size, expected_size.get());
             }

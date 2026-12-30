@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use arrow_array::{
     ArrayRef, BinaryArray, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
-    RecordBatchIterator, StringArray, UInt32Array, record_batch,
+    RecordBatchIterator, RecordBatchReader, StringArray, UInt32Array, cast::AsArray, record_batch,
+    types::Int32Type,
 };
 use arrow_ord::sort::{SortColumn, lexsort_to_indices};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SortOptions};
@@ -227,6 +228,74 @@ async fn test_byte_key_ordering_served_by_btree(#[case] prefix: bool) {
         );
         assert_eq!(scan.try_into_batch().await.unwrap(), expected);
     }
+}
+
+/// A fast search returns the same rows whether or not a B-tree supplies the
+/// order: those in fragments that the filter's index covers.
+#[rstest]
+#[case::same_column("ts >= 0", [10, 11])]
+#[case::other_column("cat = 1", [5, 6])]
+#[tokio::test]
+async fn test_ordered_fast_search_skips_fragments_outside_filter_index(
+    #[case] filter: &str,
+    #[case] expected: [i32; 2],
+) {
+    // Fragment 0 is in both indexes, fragment 1 only in `cat`, fragment 2 in neither.
+    let mut dataset = Dataset::write(
+        ordered_fast_search_batch([10, 11]),
+        "memory://",
+        Some(WriteParams::default()),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    dataset
+        .create_index(&["ts"], IndexType::BTree, None, &params, false)
+        .await
+        .unwrap();
+    dataset
+        .append(ordered_fast_search_batch([5, 6]), None)
+        .await
+        .unwrap();
+    dataset
+        .create_index(&["cat"], IndexType::BTree, None, &params, false)
+        .await
+        .unwrap();
+    dataset
+        .append(ordered_fast_search_batch([0, 1]), None)
+        .await
+        .unwrap();
+
+    for mode in [OrderedIndexMode::Off, OrderedIndexMode::Required] {
+        let mut scan = dataset.scan();
+        scan.ordered_index(mode)
+            .fast_search()
+            .filter(filter)
+            .unwrap()
+            .project(&["ts"])
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(2), None)
+            .unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert_eq!(
+            plan.contains("OrderedIndexScan"),
+            mode == OrderedIndexMode::Required,
+            "{plan}"
+        );
+        let rows = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            rows["ts"].as_primitive::<Int32Type>().values(),
+            &expected,
+            "{plan}"
+        );
+    }
+}
+
+fn ordered_fast_search_batch(ts: [i32; 2]) -> impl RecordBatchReader + Send + 'static {
+    let batch = record_batch!(("ts", Int32, ts.to_vec()), ("cat", Int32, [1, 1])).unwrap();
+    RecordBatchIterator::new([Ok(batch.clone())], batch.schema())
 }
 
 /// A top-k reads the sort keys and the narrow columns, and takes the wide

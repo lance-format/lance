@@ -195,3 +195,55 @@ def test_v1_style_field_nullable_vector_overrides_allow_none():
     # Plain (non-Vector) types still fall back to `allow_none`.
     assert is_nullable(FakeV1Field(str, allow_none=True)) is True
     assert is_nullable(FakeV1Field(str, allow_none=False)) is False
+
+
+def test_merge_insert_preserves_aliased_values_with_dataset_schema(tmp_path):
+    import lance
+    from pydantic import ConfigDict
+
+    class Reading(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        id: int
+        score: int | None = Field(serialization_alias="points")
+
+    ds = lance.write_dataset([Reading(id=1, score=7)], tmp_path)
+    ds.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        [Reading(id=1, score=9), Reading(id=2, score=10)], schema=ds.schema
+    )
+    assert ds.to_table().sort_by("id").to_pydict() == {"id": [1, 2], "score": [9, 10]}
+
+
+@pytest.mark.parametrize("custom_schema", [False, True])
+def test_pydantic_explicit_schema_preserves_custom_key(tmp_path, custom_schema):
+    from typing import Annotated
+
+    import lance
+    from pydantic import ConfigDict, PlainSerializer
+
+    def encode(value, info):
+        return value + 1000 if info.by_alias is False else value
+
+    Key = Annotated[int, PlainSerializer(encode, return_type=int)]
+
+    class CustomKey(BaseModel):
+        id: int
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            schema = handler(source)
+            schema["schema"]["fields"]["id"]["schema"] = handler.generate_schema(Key)
+            return schema
+
+    class AnnotatedKey(BaseModel):
+        id: Key
+
+    class Reading(CustomKey if custom_schema else AnnotatedKey):
+        model_config = ConfigDict(serialize_by_alias=True)
+        score: int | None = Field(serialization_alias="points")
+
+    ds = lance.write_dataset(
+        [Reading(id=7, score=9)], tmp_path, schema=pydantic_to_schema(Reading)
+    )
+    assert ds.to_table()["id"].to_pylist() == [7]

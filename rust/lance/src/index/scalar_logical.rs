@@ -6,9 +6,9 @@
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index::scalar::RowAddrTranslator;
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use futures::stream::{self, BoxStream};
@@ -85,7 +85,7 @@ impl SegmentFanout {
             let limit = match by_base.entry(index.base_id) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let store = dataset.object_store_for_index(index).await?;
+                    let store = dataset.storage_for_index(index).await?;
                     *entry.insert(store.is_local().then(|| store.io_parallelism()))
                 }
             };
@@ -415,9 +415,10 @@ fn combine_search_results(results: Vec<SearchResult>) -> Result<SearchResult> {
 }
 
 fn index_intersects_dataset(index: &IndexMetadata, dataset: &Dataset) -> bool {
-    index.fragment_bitmap.as_ref().is_some_and(|index_bitmap| {
-        index_bitmap.intersection_len(&dataset.table_state.fragment_bitmap) > 0
-    })
+    index
+        .fragment_bitmap
+        .as_ref()
+        .is_some_and(|index_bitmap| index_bitmap.intersection_len(dataset.fragment_bitmap()) > 0)
 }
 
 /// List the committed, dataset-intersecting segments of a named scalar index.
@@ -524,6 +525,170 @@ pub(super) fn segment_intersects_scope(index: &IndexMetadata, fragments: &Roarin
         .is_none_or(|coverage| !coverage.is_disjoint(fragments))
 }
 
+/// Default per-execution decoded-byte cap for [`OpenedScalarIndexCache`] (8 MiB).
+///
+/// Keeps execution-local reuse strictly bounded under tight worker memory limits
+/// while accommodating typical ZoneMap/BloomFilter segments reused within a scan.
+pub const DEFAULT_OPENED_SCALAR_INDEX_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+type OpenedSegmentKey = (String, uuid::Uuid);
+
+struct CachedOpenedSegment {
+    index: Arc<dyn ScalarIndex>,
+    bytes: usize,
+}
+
+struct OpenedScalarIndexCacheInner {
+    max_bytes: usize,
+    retained_bytes: usize,
+    peak_retained_bytes: usize,
+    order: VecDeque<OpenedSegmentKey>,
+    entries: HashMap<OpenedSegmentKey, CachedOpenedSegment>,
+}
+
+/// Execution-scoped, byte-bounded cache of already-opened scalar index segments
+/// keyed by `(column, segment_uuid)` for a single pinned [`Dataset`] snapshot.
+///
+/// Reuses opened fragment-pruning segment handles across compound predicates
+/// (e.g. `Between` + `IsIn`), watched dynamic-filter generations, and read-only
+/// lookups from child `ScalarIndexExec` nodes within the same scan execution so
+/// cold queries (`index_cache_size == 0`) do not issue redundant storage GETs
+/// while strictly bounding retained decoded memory.
+#[derive(Clone)]
+pub struct OpenedScalarIndexCache {
+    inner: Arc<StdMutex<OpenedScalarIndexCacheInner>>,
+}
+
+impl std::fmt::Debug for OpenedScalarIndexCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        f.debug_struct("OpenedScalarIndexCache")
+            .field("max_bytes", &guard.max_bytes)
+            .field("retained_bytes", &guard.retained_bytes)
+            .field("entries", &guard.entries.len())
+            .finish()
+    }
+}
+
+impl Default for OpenedScalarIndexCache {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_OPENED_SCALAR_INDEX_CACHE_MAX_BYTES)
+    }
+}
+
+impl OpenedScalarIndexCache {
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(OpenedScalarIndexCacheInner {
+                max_bytes,
+                retained_bytes: 0,
+                peak_retained_bytes: 0,
+                order: VecDeque::new(),
+                entries: HashMap::new(),
+            })),
+        }
+    }
+
+    pub fn get(&self, column: &str, uuid: &uuid::Uuid) -> Option<Arc<dyn ScalarIndex>> {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .entries
+            .get(&(column.to_string(), *uuid))
+            .map(|entry| entry.index.clone())
+    }
+
+    /// Insert an opened segment if its decoded footprint fits within `max_bytes`,
+    /// evicting oldest entries as needed so `retained_bytes <= max_bytes` always holds.
+    /// Oversized entries (`bytes > max_bytes`) are skipped immediately to preserve
+    /// streaming release.
+    pub fn insert(&self, column: String, uuid: uuid::Uuid, index: Arc<dyn ScalarIndex>) {
+        let bytes = std::mem::size_of_val(index.as_ref())
+            .saturating_add(index.deep_size_of_children(&mut Context::default()))
+            .max(1);
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if bytes > guard.max_bytes {
+            return;
+        }
+        let key = (column, uuid);
+        if let Some(prev) = guard.entries.remove(&key) {
+            guard.retained_bytes = guard.retained_bytes.saturating_sub(prev.bytes);
+            if let Some(pos) = guard.order.iter().position(|k| k == &key) {
+                guard.order.remove(pos);
+            }
+        }
+        while guard.retained_bytes.saturating_add(bytes) > guard.max_bytes {
+            let Some(evict_key) = guard.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = guard.entries.remove(&evict_key) {
+                guard.retained_bytes = guard.retained_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        if guard.retained_bytes.saturating_add(bytes) <= guard.max_bytes {
+            guard.retained_bytes = guard.retained_bytes.saturating_add(bytes);
+            guard.peak_retained_bytes = guard.peak_retained_bytes.max(guard.retained_bytes);
+            guard.order.push_back(key.clone());
+            guard
+                .entries
+                .insert(key, CachedOpenedSegment { index, bytes });
+        }
+    }
+
+    #[cfg(test)]
+    pub fn max_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .max_bytes
+    }
+
+    #[cfg(test)]
+    pub fn retained_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retained_bytes
+    }
+
+    #[cfg(test)]
+    pub fn peak_retained_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .peak_retained_bytes
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Reuse an already-opened segment from `opened_cache` (read-only lookup) or open it
+/// from `dataset`. Never inserts into `opened_cache` so child `ScalarIndexExec` nodes
+/// cannot retain unrelated scalar indices (e.g. BTree/Bitmap/FTS) during watched scans.
+async fn open_or_reuse_scalar_segment(
+    dataset: &Dataset,
+    column: &str,
+    uuid: &uuid::Uuid,
+    metrics: &dyn MetricsCollector,
+    opened_cache: Option<&OpenedScalarIndexCache>,
+) -> Result<Arc<dyn ScalarIndex>> {
+    if let Some(index) = opened_cache.and_then(|cache| cache.get(column, uuid)) {
+        return Ok(index);
+    }
+    dataset.open_scalar_index(column, uuid, metrics).await
+}
+
 /// Open selected scalar index segments whose coverage intersects `fragments`.
 ///
 /// A `None` scope preserves the unscoped behavior for that dimension. UUID selection happens
@@ -535,6 +700,27 @@ pub async fn open_scalar_index_segments(
     fragments: Option<&RoaringBitmap>,
     segment_uuids: Option<&HashSet<uuid::Uuid>>,
     metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    open_scalar_index_segments_with_cache(
+        dataset,
+        column,
+        index_name,
+        fragments,
+        segment_uuids,
+        metrics,
+        None,
+    )
+    .await
+}
+
+pub async fn open_scalar_index_segments_with_cache(
+    dataset: &Dataset,
+    column: &str,
+    index_name: &str,
+    fragments: Option<&RoaringBitmap>,
+    segment_uuids: Option<&HashSet<uuid::Uuid>>,
+    metrics: &dyn MetricsCollector,
+    opened_cache: Option<&OpenedScalarIndexCache>,
 ) -> Result<Arc<dyn ScalarIndex>> {
     let mut indices = load_named_scalar_segments(dataset, column, index_name).await?;
     if let Some(segment_uuids) = segment_uuids {
@@ -557,8 +743,7 @@ pub async fn open_scalar_index_segments(
             index_name, column
         ))),
         1 => {
-            dataset
-                .open_scalar_index(column, &indices[0].uuid, metrics)
+            open_or_reuse_scalar_segment(dataset, column, &indices[0].uuid, metrics, opened_cache)
                 .await
         }
         _ => {
@@ -569,9 +754,14 @@ pub async fn open_scalar_index_segments(
                     async move {
                         Ok::<_, Error>((
                             i,
-                            dataset
-                                .open_scalar_index(column, &index.uuid, metrics)
-                                .await?,
+                            open_or_reuse_scalar_segment(
+                                dataset,
+                                column,
+                                &index.uuid,
+                                metrics,
+                                opened_cache,
+                            )
+                            .await?,
                         ))
                     }
                 })
@@ -951,17 +1141,14 @@ mod tests {
                 .unwrap();
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let combined_bitmap = scalar_index_fragment_bitmap(&dataset, "value", "value_zonemap")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            combined_bitmap,
-            dataset.table_state.fragment_bitmap.as_ref().clone()
-        );
+        assert_eq!(combined_bitmap, dataset.fragment_bitmap().as_ref().clone());
     }
 
     #[rstest]
@@ -974,9 +1161,9 @@ mod tests {
         let dir = TempStrDir::default();
         let local_clone_dir = TempStrDir::default();
         let local_clone_url = url::Url::from_directory_path(local_clone_dir.as_str()).unwrap();
-        let object_store_clone_uri = format!("file-object-store://{}", local_clone_url.path());
+        let storage_clone_uri = format!("file-object-store://{}", local_clone_url.path());
         let (source_uri, clone_uri) = if local_source {
-            (dir.as_str(), object_store_clone_uri.as_str())
+            (dir.as_str(), storage_clone_uri.as_str())
         } else {
             ("memory:///fanout-source", dir.as_str())
         };
@@ -987,15 +1174,15 @@ mod tests {
             ..Default::default()
         };
         if !local_source {
-            #[allow(deprecated)]
-            let store = lance_io::object_store::ObjectStoreParams {
-                object_store: Some((
-                    Arc::new(object_store::memory::InMemory::new()),
-                    lance_io::object_store::uri_to_url(source_uri)?,
-                )),
-                ..Default::default()
-            };
-            params.store_params = Some(store);
+            let session = Arc::new(crate::session::Session::default());
+            session.store_registry().insert(
+                "memory",
+                Arc::new(
+                    lance_io::storage::providers::shared_memory::SharedMemoryStoreProvider::default(
+                    ),
+                ),
+            );
+            params.session = Some(session);
             params.commit_handler = Some(Arc::new(
                 lance_table::io::commit::ConditionalPutCommitHandler,
             ));
@@ -1031,12 +1218,12 @@ mod tests {
             open_named_scalar_index(&clone, "key", "key_idx", &NoOpMetricsCollector).await?;
         let logical = index.as_any().downcast_ref::<LogicalScalarIndex>().unwrap();
         let plan = &logical.fanout;
-        assert_eq!(clone.table_state.object_store.is_local(), !local_source);
+        assert_eq!(clone.table_state.storage.is_local(), !local_source);
         if local_source {
             assert_eq!(plan.local, [0, 1]);
             assert_eq!(
                 plan.local_limit,
-                source.table_state.object_store.io_parallelism()
+                source.table_state.storage.io_parallelism()
             );
             assert!(plan.remote.is_empty());
         } else {
@@ -1220,7 +1407,7 @@ mod tests {
         assert_eq!(logical.index_type(), IndexType::BTree);
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let query = SargableQuery::Equals(ScalarValue::Int32(Some(99)));
@@ -1245,10 +1432,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            combined_bitmap,
-            dataset.table_state.fragment_bitmap.as_ref().clone()
-        );
+        assert_eq!(combined_bitmap, dataset.fragment_bitmap().as_ref().clone());
     }
 
     #[tokio::test]
@@ -1534,7 +1718,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let logical =
@@ -1704,7 +1888,7 @@ mod tests {
         );
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let query = SargableQuery::Range(
@@ -1801,7 +1985,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let live_frags = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let live_frags = dataset.fragment_bitmap().as_ref().clone();
         assert!(!live_frags.contains(0), "compaction should retire frag 0");
 
         let merged = dataset
@@ -1895,7 +2079,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let live_frags = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let live_frags = dataset.fragment_bitmap().as_ref().clone();
         assert!(!live_frags.contains(0), "compaction should retire frag 0");
 
         let merged = dataset
@@ -2034,7 +2218,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
     }
 
@@ -2138,7 +2322,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
     }
 
@@ -2539,7 +2723,7 @@ mod tests {
                 )
             })
             .collect();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.io_stats_incremental();
         let rebuild_version = dataset.version().version;
         let merged = dataset
@@ -2549,9 +2733,10 @@ mod tests {
         let reads = store.io_stats_incremental();
         assert!(
             reads.requests.iter().all(|request| {
-                old_postings
-                    .iter()
-                    .all(|file| !request.path.as_ref().ends_with(file))
+                request.method == "head"
+                    || old_postings
+                        .iter()
+                        .all(|file| !request.path.as_ref().ends_with(file))
             }),
             "rebuilding must not read the old postings"
         );
@@ -2566,7 +2751,7 @@ mod tests {
         assert_eq!(committed[0].dataset_version, rebuild_version);
         assert_eq!(
             committed[0].fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
 
         let logical =

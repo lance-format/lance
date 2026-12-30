@@ -61,18 +61,6 @@ impl DeletionVector {
         }
     }
 
-    fn range_cardinality(&self, range: Range<u32>) -> u64 {
-        match self {
-            Self::NoDeletions => 0,
-            // Iterate the set's members instead of the range: the write path
-            // keeps a set below BITMAP_THRESDHOLD while the range can span
-            // millions of rows, and OffsetMapper::map_offset calls this once
-            // per binary-search step.
-            Self::Set(set) => set.iter().filter(|i| range.contains(i)).count() as u64,
-            Self::Bitmap(bitmap) => bitmap.range_cardinality(range),
-        }
-    }
-
     pub fn iter(&self) -> Box<dyn Iterator<Item = u32> + Send + '_> {
         match self {
             Self::NoDeletions => Box::new(std::iter::empty()),
@@ -227,6 +215,30 @@ impl KeepMaskBuilder {
     }
 }
 
+/// Count the deleted rows before the live row with logical index `index`.
+///
+/// The live row with logical index `i` sits at physical row `i + k`, where `k`
+/// is the number of deleted rows before it. The `j`-th deletion (0-based) has
+/// `deleted[j] - j` live rows before it, a count that never decreases with
+/// `j`, so it comes before the live row exactly when `deleted[j] - j <= i`.
+/// One binary search over the sorted deletions finds `k`. For example, if
+/// deleted rows are [2, 3, 5], the counts are [2, 2, 3], and row 4 has all
+/// three deletions before it, so it is at physical row 7.
+/// `sorted_deletions` must be unique and ascending, so `deleted[j] >= j`.
+#[doc(hidden)]
+pub fn deletions_before_live_row(sorted_deletions: &[u32], index: u32) -> usize {
+    let (mut lo, mut hi) = (0, sorted_deletions.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if sorted_deletions[mid] as usize - mid <= index as usize {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// Maps a naive offset into a fragment to the local row offset that is
 /// not deleted.
 ///
@@ -243,29 +255,52 @@ impl KeepMaskBuilder {
 /// is re-used between calls to `map_offset` to make the mapping more efficient.
 pub struct OffsetMapper {
     dv: Arc<DeletionVector>,
+    /// Copy of a [`DeletionVector::Set`], sorted for the first offset that is not
+    /// before `first_deletion`. Empty for a bitmap, which counts ranges itself.
+    deletions: Vec<u32>,
+    first_deletion: u32,
+    is_sorted: bool,
     left: u32,
     last_diff: u32,
 }
 
 impl OffsetMapper {
     pub fn new(dv: Arc<DeletionVector>) -> Self {
+        let deletions = match dv.as_ref() {
+            DeletionVector::Set(set) => set.iter().copied().collect(),
+            DeletionVector::NoDeletions | DeletionVector::Bitmap(_) => Vec::new(),
+        };
+        let first_deletion = deletions.iter().copied().min().unwrap_or(u32::MAX);
         Self {
             dv,
+            deletions,
+            first_deletion,
+            is_sorted: false,
             left: 0,
             last_diff: 0,
         }
     }
 
     pub fn map_offset(&mut self, offset: u32) -> u32 {
+        let DeletionVector::Bitmap(bitmap) = self.dv.as_ref() else {
+            if offset < self.first_deletion {
+                return offset;
+            }
+            if !self.is_sorted {
+                self.deletions.sort_unstable();
+                self.is_sorted = true;
+            }
+            return offset + deletions_before_live_row(&self.deletions, offset) as u32;
+        };
         // The best initial guess is the offset + last diff. That's the right
         // answer if there are no deletions in the range between the last
         // offset and the current one.
         let mut mid = offset + self.last_diff;
-        let mut right = offset + self.dv.len() as u32;
+        let mut right = offset + bitmap.len() as u32;
         loop {
-            let deleted_in_range = self.dv.range_cardinality(0..(mid + 1)) as u32;
+            let deleted_in_range = bitmap.range_cardinality(0..(mid + 1)) as u32;
             match mid.cmp(&(offset + deleted_in_range)) {
-                std::cmp::Ordering::Equal if !self.dv.contains(mid) => {
+                std::cmp::Ordering::Equal if !bitmap.contains(mid) => {
                     self.last_diff = mid - offset;
                     return mid;
                 }
@@ -422,6 +457,7 @@ mod test {
     }
 
     #[rstest]
+    #[case::no_deletions(&[], &[0, 1, 2])]
     #[case::middle_deletions(&[3, 5], &[0, 1, 2, 4, 6, 7, 8])]
     #[case::start_deletions(&[0, 1, 2], &[3, 4, 5, 6, 7, 8, 9])]
     fn test_map_offsets(#[case] deleted: &[u32], #[case] expected: &[u32]) {
@@ -431,6 +467,37 @@ mod test {
             .map(|o| mapper.map_offset(o))
             .collect();
         assert_eq!(output, expected);
+    }
+
+    #[rstest]
+    fn test_map_offsets_matches_a_walk_over_live_rows(
+        #[values(set_dv, bitmap_dv)] make_dv: fn(Vec<u32>) -> DeletionVector,
+        #[values(
+            |_| false,
+            |row| row % 97 == 5,
+            |row| row < 7_000 && row % 3 != 0,
+            |row| row < 4_999,
+            |row| row > 5_000,
+        )]
+        is_deleted: fn(u32) -> bool,
+        #[values(1, 7, 1_000)] stride: usize,
+    ) {
+        let (deleted, live): (Vec<u32>, Vec<u32>) = (0..10_000).partition(|row| is_deleted(*row));
+        let mut mapper = OffsetMapper::new(Arc::new(make_dv(deleted)));
+        for index in (0..live.len()).step_by(stride).chain([live.len() - 1; 2]) {
+            assert_eq!(mapper.map_offset(index as u32), live[index]);
+        }
+    }
+
+    // The timeout is the regression guard: a walk over the set per offset takes minutes.
+    #[rstest]
+    #[timeout(std::time::Duration::from_secs(5))]
+    fn test_map_offsets_does_not_walk_a_large_set() {
+        let mut mapper = OffsetMapper::new(Arc::new(set_dv((0..50_000).map(|i| i * 1_000))));
+        // Each deleted row is followed by 999 live rows.
+        for block in 0..50_000 {
+            assert_eq!(mapper.map_offset(block * 999), block * 1_000 + 1);
+        }
     }
 
     #[test]
@@ -475,27 +542,6 @@ mod test {
         #[case] expected: bool,
     ) {
         assert_eq!(dv.contains_range(range), expected);
-    }
-
-    #[rstest]
-    #[case::no_deletions(DeletionVector::NoDeletions, 0..100, 0)]
-    #[case::bitmap_all(bitmap_dv([5, 10, 15]), 0..20, 3)]
-    #[case::bitmap_middle(bitmap_dv([5, 10, 15]), 6..14, 1)]
-    #[case::set_all(set_dv([5, 10, 15]), 0..20, 3)]
-    #[case::set_middle(set_dv([5, 10, 15]), 6..14, 1)]
-    // The two wide ranges are the regression guard: counting by range walks
-    // every offset in the range, so they only finish when the count is driven
-    // by the set's members. The timeout turns that into a failure rather than
-    // a hung job.
-    #[case::set_whole_u32_range(set_dv([5, 10, 15]), 0..u32::MAX, 3)]
-    #[case::set_above_all_members(set_dv([5, 10, 15]), 16..u32::MAX, 0)]
-    #[timeout(std::time::Duration::from_secs(5))]
-    fn test_range_cardinality(
-        #[case] dv: DeletionVector,
-        #[case] range: std::ops::Range<u32>,
-        #[case] expected: u64,
-    ) {
-        assert_eq!(dv.range_cardinality(range), expected);
     }
 
     #[rstest]

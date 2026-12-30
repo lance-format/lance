@@ -30,6 +30,24 @@ use crate::vector::kmeans::{KMeansParams, train_kmeans};
 /// of e-means.
 const EMEANS_MIN_ROWS_PER_CODE: usize = 16;
 
+/// Admission and memory discovery must finish before entering the CPU pool.
+pub(super) struct PQTrainingContext {
+    is_memory_constrained: bool,
+}
+
+impl PQTrainingContext {
+    pub(super) fn new() -> Result<Self> {
+        let _span = tracing::info_span!("prepare PQ training").entered();
+        crate::resources::admission::check_unscoped_index_build("PQ training")?;
+        Ok(Self {
+            is_memory_constrained: lance_core::memory::constrained_cgroup_limit_bytes(
+                lance_core::memory::cgroup_memory_limit_bytes(),
+            )
+            .is_some(),
+        })
+    }
+}
+
 /// Parameters for building product quantizer.
 #[derive(Debug, Clone)]
 pub struct PQBuildParams {
@@ -156,6 +174,7 @@ impl PQBuildParams {
         &self,
         data: &FixedSizeListArray,
         distance_type: DistanceType,
+        context: &PQTrainingContext,
     ) -> Result<ProductQuantizer>
     where
         T::Native: Dot + L2 + Normalize,
@@ -240,11 +259,7 @@ impl PQBuildParams {
         // at a time so we never hold a second full-width copy of `data` or run
         // `num_sub_vectors` k-means scratch buffers simultaneously; inner k-means
         // still parallelizes across Rayon workers.
-        let constrained = lance_core::memory::constrained_cgroup_limit_bytes(
-            lance_core::memory::cgroup_memory_limit_bytes(),
-        )
-        .is_some();
-        let d = if constrained {
+        let d = if context.is_memory_constrained {
             (0..self.num_sub_vectors)
                 .map(|sub_vec_idx| {
                     let sub_vec = extract_subvector::<T>(
@@ -291,6 +306,7 @@ impl PQBuildParams {
         &self,
         fsl: &FixedSizeListArray,
         distance_type: DistanceType,
+        context: &PQTrainingContext,
     ) -> Result<ProductQuantizer> {
         let f32_list = DataType::FixedSizeList(
             Arc::new(arrow_schema::Field::new("item", DataType::Float32, true)),
@@ -308,8 +324,11 @@ impl PQBuildParams {
         // `divide_to_subvectors`), so only the rows that are used get widened.
         let training_rows = fsl.len().min(self.try_sample_size()?);
         let training = cast(&fsl.slice(0, training_rows), &f32_list)?;
-        let pq =
-            params.build_from_fsl::<Float32Type>(training.as_fixed_size_list(), distance_type)?;
+        let pq = params.build_from_fsl::<Float32Type>(
+            training.as_fixed_size_list(),
+            distance_type,
+            context,
+        )?;
         let codebook = cast(pq.codebook.values(), &DataType::Float16)?;
         let codebook = FixedSizeListArray::try_new_from_values(
             codebook.as_primitive::<Float16Type>().clone(),
@@ -329,7 +348,19 @@ impl PQBuildParams {
     /// Each sub-vector codebook is trained with [`Self::kmeans_algorithm`].
     ///
     /// If the [`DistanceType`] is [`DistanceType::Cosine`], the input data will be normalized.
+    ///
+    /// Returns [`Error::NotSupported`] under a process-wide index build policy.
+    /// A supplied codebook seeds training and is subject to the same admission check.
     pub fn build(&self, data: &dyn Array, distance_type: DistanceType) -> Result<ProductQuantizer> {
+        self.build_prepared(data, distance_type, PQTrainingContext::new()?)
+    }
+
+    pub(super) fn build_prepared(
+        &self,
+        data: &dyn Array,
+        distance_type: DistanceType,
+        context: PQTrainingContext,
+    ) -> Result<ProductQuantizer> {
         assert_eq!(data.null_count(), 0);
         let fsl = data.as_fixed_size_list_opt().ok_or(Error::index(format!(
             "PQ builder: input is not a FixedSizeList: {}",
@@ -365,9 +396,9 @@ impl PQBuildParams {
 
         // TODO: support bf16 later.
         match fsl.value_type() {
-            DataType::Float16 => self.build_from_f16(fsl, distance_type),
-            DataType::Float32 => self.build_from_fsl::<Float32Type>(fsl, distance_type),
-            DataType::Float64 => self.build_from_fsl::<Float64Type>(fsl, distance_type),
+            DataType::Float16 => self.build_from_f16(fsl, distance_type, &context),
+            DataType::Float32 => self.build_from_fsl::<Float32Type>(fsl, distance_type, &context),
+            DataType::Float64 => self.build_from_fsl::<Float64Type>(fsl, distance_type, &context),
             _ => Err(Error::index(format!(
                 "PQ builder: unsupported data type: {}",
                 fsl.value_type()
@@ -383,8 +414,10 @@ mod tests {
     use lance_linalg::distance::l2::l2;
     use rand::prelude::*;
 
-    #[test]
-    fn test_build_samples_before_materializing_subvectors() {
+    #[rstest::rstest]
+    #[case::parallel(false)]
+    #[case::memory_constrained(true)]
+    fn test_build_samples_before_materializing_subvectors(#[case] is_memory_constrained: bool) {
         const N: usize = 4096;
         const DIM: usize = 8;
         const NUM_SUB_VECTORS: usize = 2;
@@ -413,7 +446,13 @@ mod tests {
         );
 
         let pq = PQBuildParams::with_codebook(NUM_SUB_VECTORS, NUM_BITS, init_codebook)
-            .build(&fsl, DistanceType::L2)
+            .build_prepared(
+                &fsl,
+                DistanceType::L2,
+                PQTrainingContext {
+                    is_memory_constrained,
+                },
+            )
             .unwrap();
 
         let mut expected = Vec::with_capacity(K * DIM);
@@ -547,8 +586,10 @@ mod tests {
 
     /// An f16 column is trained on a widened copy and gets an f16 codebook back:
     /// the same values as training on the f32 copy and narrowing the result.
-    #[test]
-    fn test_build_f16_trains_widened_and_narrows_codebook() {
+    #[rstest::rstest]
+    #[case::parallel(false)]
+    #[case::memory_constrained(true)]
+    fn test_build_f16_trains_widened_and_narrows_codebook(#[case] is_memory_constrained: bool) {
         const N: usize = 1024;
         const DIM: usize = 8;
         const NUM_SUB_VECTORS: usize = 2;
@@ -590,7 +631,13 @@ mod tests {
         .unwrap();
 
         let pq_f16 = PQBuildParams::with_codebook(NUM_SUB_VECTORS, NUM_BITS, init_f16)
-            .build(&f16_data, DistanceType::L2)
+            .build_prepared(
+                &f16_data,
+                DistanceType::L2,
+                PQTrainingContext {
+                    is_memory_constrained,
+                },
+            )
             .unwrap();
         let pq_f32 = PQBuildParams::with_codebook(NUM_SUB_VECTORS, NUM_BITS, init_f32)
             .build(&f32_data, DistanceType::L2)

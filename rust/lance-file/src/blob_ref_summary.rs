@@ -552,7 +552,7 @@ mod tests {
         let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
         let mut writer = create_writer(
             ConcreteFileVersion::V2_3,
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             schema,
             Default::default(),
         )
@@ -602,7 +602,7 @@ mod tests {
         let batch = record_batch!(("value", Int32, [1])).unwrap();
         let mut writer = create_writer(
             ConcreteFileVersion::V2_3,
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             Schema::try_from(batch.schema_ref().as_ref()).unwrap(),
             Default::default(),
         )
@@ -639,7 +639,7 @@ mod tests {
         let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
         let mut writer = create_writer(
             ConcreteFileVersion::V2_2,
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             schema,
             Default::default(),
         )
@@ -663,7 +663,7 @@ mod tests {
         let out = FsFixture::default();
         let mut writer = create_writer(
             ConcreteFileVersion::V2_3,
-            out.object_store.create(&out.tmp_path).await.unwrap(),
+            out.storage.create(&out.tmp_path).await.unwrap(),
             inherited,
             Default::default(),
         )

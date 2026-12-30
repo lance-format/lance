@@ -13,7 +13,7 @@ use aws_sdk_sts::Client as StsClient;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use lance_core::Result;
 use lance_derive::async_trait;
-use lance_io::object_store::uri_to_url;
+use lance_io::storage::uri_to_url;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::Identity;
 use log::{debug, info, warn};
@@ -218,7 +218,7 @@ impl AwsCredentialVendor {
 
         // The URL path is percent-encoded, while the policy names raw object
         // keys. Decode it the same way lance-io maps a URI to an object path.
-        let prefix = object_store::path::Path::from_url_path(url.path())
+        let prefix = lance_io::storage::Path::from_url_path(url.path())
             .map_err(|err| {
                 lance_core::Error::from(NamespaceError::InvalidInput {
                     message: format!("S3 URI '{}' has an invalid path: {}", uri, err),

@@ -10,11 +10,11 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use lance::dataset::NewColumnTransform;
 use lance_file::reader::FileReaderOptions;
-use lance_io::object_store::WrappingObjectStore;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
+    StorageBackend,
 };
 use tokio::sync::{Notify, Semaphore};
 
@@ -173,7 +173,7 @@ impl PayloadReads {
             permit.forget();
         }
         if self.fail.load(Ordering::SeqCst) {
-            return Err(object_store::Error::Generic {
+            return Err(StorageError::Generic {
                 store: "hybrid payload test",
                 source: std::io::Error::other("injected payload read failure").into(),
             });
@@ -185,26 +185,18 @@ impl PayloadReads {
 #[derive(Debug)]
 struct PayloadWrapper(Arc<PayloadReads>);
 
-impl WrappingObjectStore for PayloadWrapper {
-    fn wrap(&self, _: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for PayloadWrapper {
+    fn wrap(&self, _: &str, target: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(PayloadStore {
             target,
             reads: self.0.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct PayloadStore {
-    target: Arc<dyn ObjectStore>,
+    target: Arc<dyn StorageBackend>,
     reads: Arc<PayloadReads>,
 }
 
@@ -217,7 +209,7 @@ impl std::fmt::Display for PayloadStore {
 // Delegate storage unchanged except for the payload-only read barrier, following
 // the existing controlled-store fixtures. RAII counts cancelled reads too.
 #[lance_derive::async_trait]
-impl ObjectStore for PayloadStore {
+impl StorageBackend for PayloadStore {
     async fn put_opts(
         &self,
         path: &Path,
@@ -264,6 +256,13 @@ impl ObjectStore for PayloadStore {
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
         self.target.list_with_delimiter(prefix).await
     }
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StoreResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
+    }
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
         self.target.copy_opts(from, to, opts).await
     }
@@ -303,8 +302,8 @@ async fn hybrid_payload_lifecycle(#[case] stable: bool, #[case] outcome: &str) {
         fail: AtomicBool::new(outcome == "error"),
     });
     let ctx = context(
-        Arc::new(data.with_object_store_wrappers([
-            Arc::new(PayloadWrapper(reads.clone())) as Arc<dyn WrappingObjectStore>
+        Arc::new(data.with_backend_wrappers([
+            Arc::new(PayloadWrapper(reads.clone())) as Arc<dyn BackendWrapper>
         ])),
         4,
         1,

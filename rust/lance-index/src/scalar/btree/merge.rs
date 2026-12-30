@@ -101,6 +101,7 @@ impl BTreeIndex {
         dest_store: &dyn IndexStore,
         old_data_filters: &[Option<OldIndexDataFilter>],
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree segment merge")?;
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
                 "cannot merge BTree index without at least one source segment".to_string(),

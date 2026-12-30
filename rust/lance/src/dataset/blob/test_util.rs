@@ -23,7 +23,7 @@ use lance_core::{
 };
 use lance_datagen::{BatchCount, RowCount, array};
 use lance_file::version::LanceFileVersion;
-use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+use lance_io::{storage::StorageParams, utils::tracking_store::IOTracker};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use std::collections::HashMap;
@@ -116,9 +116,9 @@ impl TrackedExternalBlob {
         }
     }
 
-    pub(crate) fn store_params(&self) -> ObjectStoreParams {
-        ObjectStoreParams {
-            object_store_wrapper: Some(self.tracker.clone()),
+    pub(crate) fn store_params(&self) -> StorageParams {
+        StorageParams {
+            backend_wrappers: vec![self.tracker.clone()],
             ..Default::default()
         }
     }

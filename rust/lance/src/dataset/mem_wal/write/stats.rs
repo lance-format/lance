@@ -3,9 +3,12 @@
 
 //! MemWAL write, WAL, and memtable statistics.
 
+use std::cell::LazyCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use super::backpressure::{BackpressureController, ShardMemory};
 
 /// MemTable statistics: rows, generation, and what the memtable still owes the
 /// WAL.
@@ -176,6 +179,25 @@ impl WriteStats {
         }
     }
 
+    pub(super) fn log_periodic_summary(
+        &self,
+        shard: &str,
+        backpressure: &dyn BackpressureController,
+        memory: &ShardMemory,
+    ) {
+        self.snapshot().log_summary(shard);
+        // Sample the controller once, and only if this event is enabled.
+        let waits = LazyCell::new(|| backpressure.stats_snapshot());
+        tracing::info!(
+            prefix = shard,
+            backpressure_active_count = waits.active_count,
+            backpressure_total_count = waits.total_count,
+            backpressure_total_wait_ms = waits.total_wait_ms,
+            active_bytes = memory.active_bytes(),
+            "MemWAL backpressure and memory"
+        );
+    }
+
     /// Reset all statistics.
     pub fn reset(&self) {
         self.put_count.store(0, Ordering::Relaxed);
@@ -199,13 +221,15 @@ impl WriteStats {
 }
 
 impl WriteStatsSnapshot {
+    fn average(time: Duration, count: u64) -> Option<Duration> {
+        time.as_nanos()
+            .checked_div(u128::from(count))
+            .map(Duration::from_nanos_u128)
+    }
+
     /// Get average put latency.
     pub fn avg_put_latency(&self) -> Option<Duration> {
-        if self.put_count > 0 {
-            Some(self.put_time / self.put_count as u32)
-        } else {
-            None
-        }
+        Self::average(self.put_time, self.put_count)
     }
 
     /// Get put throughput (puts per second based on time spent in puts).
@@ -219,11 +243,7 @@ impl WriteStatsSnapshot {
 
     /// Get average WAL flush latency.
     pub fn avg_wal_flush_latency(&self) -> Option<Duration> {
-        if self.wal_flush_count > 0 {
-            Some(self.wal_flush_time / self.wal_flush_count as u32)
-        } else {
-            None
-        }
+        Self::average(self.wal_flush_time, self.wal_flush_count)
     }
 
     /// Get average WAL flush size in bytes.
@@ -242,20 +262,12 @@ impl WriteStatsSnapshot {
 
     /// Get average WAL I/O latency.
     pub fn avg_wal_io_latency(&self) -> Option<Duration> {
-        if self.wal_io_count > 0 {
-            Some(self.wal_io_time / self.wal_io_count as u32)
-        } else {
-            None
-        }
+        Self::average(self.wal_io_time, self.wal_io_count)
     }
 
     /// Get average index update latency.
     pub fn avg_index_update_latency(&self) -> Option<Duration> {
-        if self.index_update_count > 0 {
-            Some(self.index_update_time / self.index_update_count as u32)
-        } else {
-            None
-        }
+        Self::average(self.index_update_time, self.index_update_count)
     }
 
     /// Get average rows per index update.
@@ -265,11 +277,7 @@ impl WriteStatsSnapshot {
 
     /// Get average MemTable flush latency.
     pub fn avg_memtable_flush_latency(&self) -> Option<Duration> {
-        if self.memtable_flush_count > 0 {
-            Some(self.memtable_flush_time / self.memtable_flush_count as u32)
-        } else {
-            None
-        }
+        Self::average(self.memtable_flush_time, self.memtable_flush_count)
     }
 
     /// Get average MemTable flush size in rows.

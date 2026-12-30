@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-pub(crate) mod bitmap_builder;
-pub(crate) mod cache;
-pub(crate) mod group;
-pub(crate) mod resolve;
+#[cfg(test)]
+mod snapshots;
 mod spill;
 #[cfg(test)]
 mod validate;
@@ -20,14 +18,15 @@ use lance_select::{
     RowAddrTreeMap,
 };
 use lance_table::{
-    format::{Fragment, RowDatasetVersionSequence, RowIdMeta},
+    format::{Fragment, RowDatasetVersionSequence},
     rowids::{
-        RowIdIndex, RowIdSequence, read_row_ids, segment::U64Segment, version::SpilledRowLineage,
+        RowIdIndex, RowIdSequence, bitmap_builder, segment::U64Segment, version::SpilledRowLineage,
     },
 };
 use std::sync::{Arc, OnceLock};
 
 pub use lance_table_runtime::rowids::RowVersionKind;
+use lance_table_runtime::rowids::resolve::resolve_row_ids;
 pub(crate) use spill::place_carried_row_lineage;
 pub use spill::{
     DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES, INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY,
@@ -47,15 +46,6 @@ pub async fn load_row_id_sequence(
         fragment,
     )
     .await
-}
-
-/// Decode the row id sequence of `fragment`, bypassing every cache.
-async fn read_row_id_sequence(dataset: &Dataset, fragment: &Fragment) -> Result<RowIdSequence> {
-    match &fragment.row_id_meta {
-        None => Err(Error::internal("Missing row id meta")),
-        Some(RowIdMeta::Inline(data)) => read_row_ids(data),
-        Some(RowIdMeta::Column) => read_spilled_row_ids(dataset, fragment).await,
-    }
 }
 
 /// Load one of the fragment's per-row version sequences, wherever it is stored.
@@ -131,14 +121,12 @@ pub fn load_row_id_sequences<'a>(
                     .await
             }
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
 }
 
 pub async fn get_row_id_index(dataset: &Dataset) -> Result<Option<Arc<RowIdIndex>>> {
     get_row_id_index_with(dataset, true).await
 }
-
-pub(crate) use resolve::resolve_row_ids;
 
 /// The row id index, built with or without the deletion vectors.
 ///
@@ -158,21 +146,6 @@ pub(crate) async fn get_row_id_index_with(
     .await
 }
 
-pub(super) async fn resolve_take_row_ids(
-    dataset: &Dataset,
-    row_ids: &[u64],
-    with_deletions: bool,
-) -> Result<Option<Vec<Option<RowAddress>>>> {
-    if !dataset.manifest.uses_stable_row_ids() {
-        return Ok(None);
-    }
-    if let Some(addresses) =
-        resolve::try_resolve_inline_take_row_ids(dataset, row_ids, with_deletions).await?
-    {
-        return Ok(Some(addresses));
-    }
-    resolve_row_ids(dataset, row_ids, with_deletions).await
-}
 /// The [`RowIdIndex`] a row-id -> row-address translation needs, or `None` when
 /// the dataset has no stable row ids and an id already *is* an address, so there
 /// is nothing to translate.
@@ -621,7 +594,7 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
 ) -> Result<RowAddrTreeMap> {
     let max_batch_fragments = dataset
         .table_state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, MAX_TRANSLATE_BATCH_FRAGMENTS);
     translate_addr_treemap_with_loader(addrs, max_batch_fragments, |fragment_id| {
@@ -664,9 +637,11 @@ pub(crate) async fn translate_row_id_treemap_to_row_addrs(
         ));
     };
     let ids: Vec<u64> = id_iter.map(u64::from).collect();
-    let addrs = resolve_row_ids(dataset, &ids, true).await?.ok_or_else(|| {
-        Error::internal("dataset uses stable row ids but resolver returned no mapping")
-    })?;
+    let addrs = resolve_row_ids(dataset.table_view(), &ids, true)
+        .await?
+        .ok_or_else(|| {
+            Error::internal("dataset uses stable row ids but resolver returned no mapping")
+        })?;
     Ok(RowAddrTreeMap::from_iter(
         addrs.into_iter().flatten().map(u64::from),
     ))
@@ -993,7 +968,7 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
             let deletion_vector = fragment.get_deletion_vector().await?;
             Result::Ok((fragment_id, sequence, deletion_vector))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_collect()
         .await?;
     let fragments: std::collections::HashMap<_, _> = loaded
@@ -1038,7 +1013,7 @@ mod test {
     use lance_core::{ROW_ADDR, ROW_ID, utils::address::RowAddress};
     use lance_datagen::Dimension;
     use lance_index::{IndexType, scalar::ScalarIndexParams};
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use std::collections::HashMap;
     use std::collections::HashSet;
 
@@ -1338,7 +1313,7 @@ mod test {
 
         // A cold index build should leave the sequence cache empty.
         let mut dataset = Dataset::open(dir.as_str()).await?;
-        let store = dataset.object_store(None).await?;
+        let store = dataset.storage(None).await?;
         let before = get_row_id_index(&dataset).await?.unwrap();
         let fragments = &dataset.manifest().fragments;
         assert_eq!(fragments.len(), 3);
@@ -1415,8 +1390,8 @@ mod test {
         let failing = Arc::new(FailingProxyStore::new());
         let dataset = DatasetBuilder::from_uri(&uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![failing.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1424,7 +1399,7 @@ mod test {
             .load()
             .await
             .unwrap();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let visibility = IndexVisibility::from_physical_rows(
             Arc::new(dataset),
             HashMap::from([(fragment_id, [1, 2, 3].into_iter().collect())]),
@@ -1476,8 +1451,8 @@ mod test {
         );
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing_store.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![failing_store.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()

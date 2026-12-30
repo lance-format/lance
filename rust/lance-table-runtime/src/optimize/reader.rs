@@ -14,9 +14,9 @@ use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn};
 use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
 use lance_file::reader::{FileReaderOptions, ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
 use lance_io::read_budget::{QueryId, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Storage;
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::format::Fragment;
 
@@ -41,7 +41,7 @@ use crate::{BaseSchedulers, FileFragment, FragReadConfig, Table};
 /// store's max bandwidth when it is `None`.
 pub(super) fn with_io_schedulers(
     config: FragReadConfig,
-    store: &Arc<ObjectStore>,
+    store: &Arc<Storage>,
     io_buffer_size: Option<u64>,
 ) -> FragReadConfig {
     let scheduler_config = io_buffer_size.map_or_else(
@@ -301,7 +301,7 @@ pub(super) fn prepare_reader(
     }
     let schema = Arc::new(ArrowSchema::from(&output));
 
-    let store = &table.state.object_store;
+    let store = &table.state.storage;
     let file_version = table.manifest.data_storage_format.lance_file_format();
     let is_legacy = file_version == ConcreteFileVersion::V1;
     let default_batch_size = || {

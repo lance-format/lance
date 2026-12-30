@@ -42,8 +42,9 @@
 //! * `data_change = false` is a trusted claim apply does not enforce, so it
 //!   only appears on `_unchecked` constructors.
 //!
-//! Decoding goes through the same constructors, since a committed transaction
-//! file carries the certification of the writer that staged it.
+//! A committed transaction carries the certification of the writer that staged
+//! it. Decoding shares the constructors' structural checks but must still read
+//! transactions committed before a new write restriction.
 //!
 //! # Stability
 //!

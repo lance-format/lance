@@ -9,14 +9,14 @@ use std::sync::Arc;
 use lance_core::{Result, cache::LanceCache};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
+use lance_io::storage::Path;
 use lance_io::{
-    object_store::ObjectStore,
     scheduler::ScanScheduler,
     spill::{Spill, SpillStore},
+    storage::Storage,
     traits::Writer,
     utils::CachedFileSize,
 };
-use object_store::path::Path;
 
 pub(super) struct ShuffleFiles {
     pub data: ShuffleFile,
@@ -39,13 +39,13 @@ pub(super) struct ShuffleFile {
 }
 
 impl ShuffleFile {
-    fn new(path: Path) -> Self {
+    pub(super) fn new(path: Path) -> Self {
         Self { path, spill: None }
     }
 
     pub async fn create(
         &mut self,
-        store: &ObjectStore,
+        store: &Storage,
         spill_store: Option<&dyn SpillStore>,
     ) -> Result<Box<dyn Writer>> {
         if let Some(spill_store) = spill_store {
@@ -53,7 +53,7 @@ impl ShuffleFile {
             self.spill = Some(spill);
             Ok(writer)
         } else {
-            store.create(&self.path).await
+            store.create(&self.path).await.map_err(Into::into)
         }
     }
 

@@ -160,7 +160,7 @@ impl BlobReadBatchFootprint {
             let source_ranges = self.sources.entry(planned.source_key.clone()).or_default();
             let insertion = source_ranges.plan_insertion(
                 &planned.read.physical_range,
-                planned.source.object_store.block_size() as u64,
+                planned.source.storage.block_size() as u64,
             )?;
             let Some(insertion) = insertion else {
                 return Ok(true);
@@ -338,20 +338,19 @@ mod tests {
     use crate::blob::file::{BlobFile, BlobSource};
     use crate::blob::read::{BlobReadRange, ReadBlobsExecution, execute_blob_read_batches_stream};
     use crate::blob::test_util::{
-        RecordingRangeObjectStore, recording_range_store,
-        recording_range_store_with_url_and_block_size,
+        RecordingRangeStorage, recording_range_store, recording_range_store_with_url_and_block_size,
     };
     use bytes::Bytes;
     use futures::TryStreamExt;
     use lance_core::datatypes::BlobKind;
-    use lance_io::object_store::ObjectStore;
-    use object_store::path::Path;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use std::sync::Arc;
 
     fn recording_range_store_with_block_size(
         data: Bytes,
         block_size: usize,
-    ) -> (Arc<ObjectStore>, Arc<RecordingRangeObjectStore>) {
+    ) -> (Arc<Storage>, Arc<RecordingRangeStorage>) {
         recording_range_store_with_url_and_block_size(
             data,
             "mock://recording/blob-range-tests",

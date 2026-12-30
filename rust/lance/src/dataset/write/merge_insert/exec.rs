@@ -4,11 +4,15 @@
 mod condition;
 mod delete;
 mod in_place;
+mod ledger;
 mod write;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use arrow_schema::SchemaRef;
+use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 use lance_core::Result;
@@ -31,9 +35,10 @@ use crate::dataset::WhenMatched;
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder, UpdateMode};
 use crate::dataset::write::{CommitArtifacts, TargetBaseInfo};
+use ledger::ControlColumnIndices;
 
 #[derive(Debug)]
-pub(super) enum MergeInsertWriteResult {
+pub(in crate::dataset) enum MergeInsertWriteResult {
     RewriteRows {
         deletions: DeletionArtifacts,
         updated_fragments: Vec<Fragment>,
@@ -50,13 +55,14 @@ pub(super) enum MergeInsertWriteResult {
 
 /// Physical outputs emitted by merge-insert execution before lowering into a
 /// legacy or staged transaction.
-pub(super) struct MergeInsertOutput {
+pub(in crate::dataset) struct MergeInsertOutput {
     pub(super) read_version: u64,
-    pub(super) write_result: MergeInsertWriteResult,
-    pub(super) inserted_rows_filter: Option<KeyExistenceFilter>,
-    pub(super) target_bases_info: Option<Vec<TargetBaseInfo>>,
+    pub(in crate::dataset) write_result: MergeInsertWriteResult,
+    pub(in crate::dataset) inserted_rows_filter: Option<KeyExistenceFilter>,
+    pub(in crate::dataset) condition_target_columns: Vec<String>,
+    pub(in crate::dataset) target_bases_info: Option<Vec<TargetBaseInfo>>,
     pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
-    pub(super) stats: MergeStats,
+    pub(in crate::dataset) stats: MergeStats,
 }
 
 impl std::fmt::Debug for MergeInsertOutput {
@@ -65,6 +71,7 @@ impl std::fmt::Debug for MergeInsertOutput {
             .field("read_version", &self.read_version)
             .field("write_result", &self.write_result)
             .field("inserted_rows_filter", &self.inserted_rows_filter)
+            .field("condition_target_columns", &self.condition_target_columns)
             .field(
                 "target_bases_count",
                 &self.target_bases_info.as_ref().map(Vec::len),
@@ -101,7 +108,7 @@ impl MergeInsertOutput {
         }
     }
 
-    pub(super) fn commit_artifacts(&self) -> CommitArtifacts {
+    pub(in crate::dataset) fn commit_artifacts(&self) -> CommitArtifacts {
         let (data_fragments, data_files, deletion_files) = match &self.write_result {
             MergeInsertWriteResult::RewriteRows {
                 deletions,
@@ -236,6 +243,7 @@ pub(super) fn when_matched_label(when_matched: &WhenMatched, update_if_deferred:
     }
 }
 
+#[derive(Clone)]
 pub(super) struct MergeInsertMetrics {
     pub num_inserted_rows: Count,
     pub num_updated_rows: Count,
@@ -243,6 +251,32 @@ pub(super) struct MergeInsertMetrics {
     pub bytes_written: Count,
     pub num_files_written: Count,
     pub num_skipped_duplicates: Count,
+}
+
+/// Where a write node finds its control and data columns, and the schema of
+/// the batches it writes.
+pub(super) struct WriteInputLayout {
+    controls: ControlColumnIndices,
+    /// Input positions of the data columns, in output order.
+    data_column_indices: Vec<usize>,
+    output_schema: SchemaRef,
+}
+
+/// Folds in the duplicates the source stream dropped before the join in
+/// `FirstSeen` mode; a write node only sees the rows that survived.
+fn add_source_skipped_duplicates(
+    stats: &mut MergeStats,
+    source_skipped_duplicates: &AtomicU64,
+) -> DFResult<()> {
+    stats.num_skipped_duplicates = stats
+        .num_skipped_duplicates
+        .checked_add(source_skipped_duplicates.load(Ordering::Relaxed))
+        .ok_or_else(|| {
+            DataFusionError::Execution(
+                "merge insert skipped duplicate count overflowed u64".to_string(),
+            )
+        })?;
+    Ok(())
 }
 
 impl From<&MergeInsertMetrics> for MergeStats {

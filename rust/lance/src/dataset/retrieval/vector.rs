@@ -24,8 +24,10 @@ use lance_table_runtime::{BaseSchedulers, FragReadConfig, TakeOptions, TakeSelec
 
 use crate::dataset::rowids::RowAddrToRowId;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::vector::details::vector_index_distance_scales;
-use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
+use crate::index::vector::details::{rq_ignores_lower_bound, vector_index_distance_scales};
+use crate::index::vector::utils::{
+    get_vector_dim, get_vector_type, has_zero_norm, validate_distance_type_for,
+};
 use crate::index::vector::vector_segments_row_addr_to_row_id;
 use crate::{Dataset, Error, Result};
 
@@ -299,6 +301,9 @@ pub enum VectorScoringMode {
 
 /// Classify candidate budgets and distance-bound units for `query` against
 /// `target`.
+///
+/// An L2 or cosine RQ index gets no lower bound when `query` has one of zero or
+/// less: its scores are estimates that can be negative, but no exact distance is.
 pub fn classify_vector_scoring(
     target: &ResolvedVectorTarget,
     query: &Query,
@@ -339,10 +344,17 @@ pub fn classify_vector_scoring(
             reason: "quantized refinement",
         });
     }
+    let index_types = target
+        .segments
+        .iter()
+        .map(|segment| segment.index.index_type());
+    let lower_bound = query
+        .lower_bound
+        .filter(|_| !rq_ignores_lower_bound(target.index_metric, query.lower_bound, index_types));
     if query.refine_factor.is_some() || has_tail_or_overlay {
         let (coarse_lower_bound, coarse_upper_bound) = ScoreDomain::scale_metric_bounds(
             target.distance_scale,
-            query.lower_bound,
+            lower_bound,
             query.upper_bound,
         )?;
         Ok(VectorScoringMode::SameColExact {
@@ -354,13 +366,9 @@ pub fn classify_vector_scoring(
         })
     } else {
         let (index_lower_bound, index_upper_bound) = if target.output_distance_scale != 1.0 {
-            ScoreDomain::scale_metric_bounds(
-                target.distance_scale,
-                query.lower_bound,
-                query.upper_bound,
-            )?
+            ScoreDomain::scale_metric_bounds(target.distance_scale, lower_bound, query.upper_bound)?
         } else {
-            (query.lower_bound, query.upper_bound)
+            (lower_bound, query.upper_bound)
         };
         Ok(VectorScoringMode::QuantizedOnly {
             coarse_k,
@@ -498,6 +506,14 @@ pub async fn search_vector_segment(
         return Ok(VectorCandidates::empty(is_batch, score_domain));
     }
 
+    // A zero vector has no cosine distance to any row, so it has no candidates.
+    let is_zero = |idx: usize| {
+        metric == DistanceType::Cosine && has_zero_norm(&query.key.slice(idx * dim, dim))
+    };
+    if (0..query_count).all(is_zero) {
+        return Ok(VectorCandidates::empty(is_batch, score_domain));
+    }
+
     let mut query = query.clone();
     query.metric_type = Some(metric);
     query.k = k;
@@ -509,6 +525,12 @@ pub async fn search_vector_segment(
             normalize_batch_query_for_index(index.as_ref(), query.clone(), query_count, dim)?;
         let mut rankings = Vec::with_capacity(query_count);
         for query_index in 0..query_count {
+            if is_zero(query_index) {
+                let ids = Arc::new(UInt32Array::from(Vec::<u32>::new()));
+                let distances = Arc::new(Float32Array::from(Vec::<f32>::new()));
+                rankings.push((ids, distances, 0, 0));
+                continue;
+            }
             let mut single = normalized.clone();
             single.key = normalized.key.slice(query_index * dim, dim);
             let (partitions, distances, initial, maximum) = match preselected_partitions {
@@ -591,6 +613,9 @@ pub async fn search_vector_segment(
         }
     } else {
         for idx in 0..query_count {
+            if is_zero(idx) {
+                continue;
+            }
             let mut single = query.clone();
             single.key = query.key.slice(idx * dim, dim);
             single = normalize_query_for_index(index.as_ref(), single)?;
@@ -868,7 +893,7 @@ pub async fn flat_search_fragments(
     let filter_by_row_addr =
         matches!(mask, Some((_, MaskDomain::RowAddress))) && dataset.manifest.uses_stable_row_ids();
     let schema = dataset.schema().project(&[&query.column])?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let config = SchedulerConfig::max_bandwidth(store);
     let read_config = FragReadConfig::default()
         .with_row_id(true)

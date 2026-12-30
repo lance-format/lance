@@ -7,6 +7,7 @@ use lance_core::{Error, Result};
 use proptest::prelude::*;
 use rstest::rstest;
 
+use super::{encode_holes_slice, encode_sorted_gaps, prev_zero_bit, take_bitmap};
 use crate::rowids::bitmap::Bitmap;
 use crate::rowids::encoded_array::EncodedU64Array;
 use crate::rowids::runs::HoleRuns;
@@ -569,4 +570,188 @@ fn test_seeded_161604_all_variants_and_masks() {
             assert_rechunk_parity(sequences.clone(), cuts.clone(), allow_incomplete, false);
         }
     }
+}
+
+#[test]
+fn test_encode_holes_slice_exact_parity() {
+    let cases: Vec<(EncodedU64Array, usize, usize)> = vec![
+        // Empty slices across all variants
+        (
+            EncodedU64Array::U16 {
+                base: 100,
+                offsets: vec![0, 5],
+            },
+            1,
+            1,
+        ),
+        (
+            EncodedU64Array::U32 {
+                base: 100,
+                offsets: vec![0, 100_000],
+            },
+            0,
+            0,
+        ),
+        (EncodedU64Array::U64(vec![0, u64::MAX]), 2, 2),
+        // Single element from each variant (must encode as U16 { base: v, offsets: [0] })
+        (
+            EncodedU64Array::U16 {
+                base: 500,
+                offsets: vec![1, 10, 20],
+            },
+            1,
+            2,
+        ),
+        (
+            EncodedU64Array::U32 {
+                base: 10_000,
+                offsets: vec![0, 70_000, 90_000],
+            },
+            1,
+            2,
+        ),
+        (EncodedU64Array::U64(vec![0, u64::MAX - 10, u64::MAX]), 2, 3),
+        // U32 sub-slice fitting in U16 (exact boundary u16::MAX)
+        (
+            EncodedU64Array::U32 {
+                base: 1_000,
+                offsets: vec![0, 10, 10 + u16::MAX as u32, 100_000],
+            },
+            1,
+            3,
+        ),
+        // U32 sub-slice at u16::MAX + 1 (must remain U32)
+        (
+            EncodedU64Array::U32 {
+                base: 1_000,
+                offsets: vec![0, 10, 10 + u16::MAX as u32 + 1, 200_000],
+            },
+            1,
+            3,
+        ),
+        // U64 sub-slice demoting to U16, U32 (at u32::MAX), and staying U64 (at u32::MAX + 1)
+        (
+            EncodedU64Array::U64(vec![
+                0,
+                50_000,
+                50_000 + u16::MAX as u64,
+                50_000 + u32::MAX as u64,
+                50_000 + u32::MAX as u64 + 1,
+                u64::MAX,
+            ]),
+            1,
+            3,
+        ),
+        (
+            EncodedU64Array::U64(vec![
+                0,
+                50_000,
+                50_000 + u16::MAX as u64 + 1,
+                50_000 + u32::MAX as u64,
+                u64::MAX,
+            ]),
+            1,
+            4,
+        ),
+        (
+            EncodedU64Array::U64(vec![0, 50_000, 50_000 + u32::MAX as u64 + 1, u64::MAX]),
+            1,
+            3,
+        ),
+        // Full 0..=u64::MAX span (no overflow)
+        (EncodedU64Array::U64(vec![0, u64::MAX]), 0, 2),
+    ];
+
+    for (src, lo, hi) in cases {
+        let expected_vals: Vec<u64> = (lo..hi).map(|i| src.get(i).unwrap()).collect();
+        let expected = EncodedU64Array::from(expected_vals);
+        let actual = encode_holes_slice(&src, lo, hi);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn test_encode_sorted_gaps_exact_parity() {
+    let cases: Vec<Vec<Range<u64>>> = vec![
+        vec![],
+        vec![5..5, 10..10],
+        vec![42..43],
+        vec![100..105],
+        vec![10..10, 50..52, 60..60, 70..73, 80..80],
+        // Exact u16::MAX span vs u16::MAX + 1
+        vec![
+            1000..1001,
+            (1000 + u16::MAX as u64)..(1001 + u16::MAX as u64),
+        ],
+        vec![
+            1000..1001,
+            (1001 + u16::MAX as u64)..(1002 + u16::MAX as u64),
+        ],
+        // Exact u32::MAX span vs u32::MAX + 1
+        vec![10..11, (10 + u32::MAX as u64)..(11 + u32::MAX as u64)],
+        vec![10..11, (11 + u32::MAX as u64)..(12 + u32::MAX as u64)],
+        // High boundary near u64::MAX
+        vec![0..1, (u64::MAX - 2)..u64::MAX],
+        vec![(u64::MAX - 3)..(u64::MAX - 2), (u64::MAX - 1)..u64::MAX],
+    ];
+
+    for gaps in cases {
+        let expected_vals: Vec<u64> = gaps.iter().cloned().flatten().collect();
+        let n_holes = expected_vals.len();
+        let expected = EncodedU64Array::from(expected_vals);
+        let actual = encode_sorted_gaps(n_holes, gaps.into_iter());
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn test_prev_zero_bit_boundaries() {
+    // Empty range
+    assert_eq!(prev_zero_bit(&[0x00], 5, 5), None);
+    assert_eq!(prev_zero_bit(&[0x00], 6, 5), None);
+    // All ones in range
+    assert_eq!(prev_zero_bit(&[0xFF, 0xFF], 0, 16), None);
+    assert_eq!(prev_zero_bit(&[0b1111_1110, 0xFF], 1, 16), None);
+    // Single byte, head & tail masks
+    assert_eq!(prev_zero_bit(&[0b1111_0111], 0, 8), Some(3));
+    assert_eq!(prev_zero_bit(&[0b1111_0111], 3, 4), Some(3));
+    assert_eq!(prev_zero_bit(&[0b1111_0111], 4, 8), None);
+    assert_eq!(prev_zero_bit(&[0b0111_1111], 0, 7), None);
+    assert_eq!(prev_zero_bit(&[0b0111_1111], 0, 8), Some(7));
+    // Multi-byte with all-ones tail and all-ones middle
+    assert_eq!(prev_zero_bit(&[0b1111_1011, 0xFF, 0xFF], 0, 24), Some(2));
+    assert_eq!(prev_zero_bit(&[0b1111_1011, 0xFF, 0xFF], 3, 24), None);
+    assert_eq!(prev_zero_bit(&[0xFF, 0b1110_1111, 0xFF], 0, 24), Some(12));
+    assert_eq!(prev_zero_bit(&[0xFF, 0xFF, 0b1111_1110], 0, 17), Some(16));
+}
+
+#[test]
+fn test_take_bitmap_holes_exact_base_and_width() {
+    // Single hole far from window start: base MUST be the hole itself (50_000), not x+1 (1).
+    let total = 100_000_usize;
+    let mut bm = Bitmap::new_full(total);
+    bm.clear(50_000);
+    let seg = take_bitmap(&(0..total as u64), &bm, 0, (total - 1) as u64, total - 1).unwrap();
+    assert_eq!(
+        seg,
+        U64Segment::RangeWithHoles {
+            range: 0..total as u64,
+            holes: EncodedU64Array::from(vec![50_000]),
+        }
+    );
+
+    // Two holes separated by u16::MAX + 1 -> must promote to U32 with base = first hole.
+    let mut bm2 = Bitmap::new_full(total);
+    let h1 = 10_000_usize;
+    let h2 = h1 + u16::MAX as usize + 1;
+    bm2.clear(h1);
+    bm2.clear(h2);
+    let seg2 = take_bitmap(&(5..5 + total as u64), &bm2, 5, 4 + total as u64, total - 2).unwrap();
+    assert_eq!(
+        seg2,
+        U64Segment::RangeWithHoles {
+            range: 5..(5 + total as u64),
+            holes: EncodedU64Array::from(vec![5 + h1 as u64, 5 + h2 as u64]),
+        }
+    );
 }

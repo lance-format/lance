@@ -18,6 +18,9 @@ import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
+import org.lance.merge.MergeInsertParams;
+import org.lance.operation.Overwrite;
+import org.lance.update.UpdateParams;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
@@ -33,6 +36,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -42,10 +46,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -528,6 +535,33 @@ public class SessionTest {
   }
 
   @Test
+  void testOpenWithClosedSessionUsesFreshOwnedSession(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("dataset_closed_session").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      new TestUtils.SimpleTestDataset(allocator, datasetPath).createEmptyDataset().close();
+      Session closed = Session.builder().build();
+      closed.close();
+
+      ReadOptions options = new ReadOptions.Builder().setSession(closed).build();
+      for (OpenDatasetBuilder builder :
+          Arrays.asList(Dataset.open().session(closed), Dataset.open().readOptions(options))) {
+        Session fresh;
+        try (Dataset ds = builder.allocator(allocator).uri(datasetPath).build()) {
+          fresh = ds.session();
+          assertFalse(fresh.isClosed());
+          assertTrue(fresh.sizeBytes() >= 0);
+          try (Dataset shared =
+              Dataset.open().allocator(allocator).uri(datasetPath).session(fresh).build()) {
+            assertSame(fresh, shared.session());
+          }
+          assertFalse(fresh.isClosed());
+        }
+        assertTrue(fresh.isClosed());
+      }
+    }
+  }
+
+  @Test
   void testCheckedOutDatasetsShareInternalSession(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("dataset_checkout_session").toString();
 
@@ -558,6 +592,72 @@ public class SessionTest {
         }
       }
     }
+  }
+
+  @Test
+  void testReturnedDatasetsHaveSession(@TempDir Path tempDir) throws Exception {
+    String uri = tempDir.resolve("source").toString();
+    try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Session shared = Session.builder().build()) {
+      TestUtils.SimpleTestDataset source = new TestUtils.SimpleTestDataset(allocator, uri);
+      Session own;
+      try (Dataset created = source.createEmptyDataset()) {
+        // The first calls run at the same time, so they must agree on one session.
+        List<Session> sessions =
+            IntStream.range(0, 8)
+                .parallel()
+                .mapToObj(i -> created.session())
+                .distinct()
+                .collect(Collectors.toList());
+        assertEquals(1, sessions.size());
+        own = sessions.get(0);
+        assertNotNull(own);
+      }
+      assertTrue(own.isClosed());
+
+      try (Dataset ds = Dataset.open().allocator(allocator).uri(uri).session(shared).build()) {
+        assertReturnedSession(
+            shared,
+            ds.shallowClone(
+                tempDir.resolve("clone").toString(), Ref.ofMain(1), Collections.emptyMap()));
+        assertReturnedSession(
+            shared,
+            ds.update(new UpdateParams(Collections.singletonMap("name", "'x'"))).getDataset());
+        try (LanceScanner scanner = ds.newScan();
+            ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+          Data.exportArrayStream(allocator, scanner.scanBatches(), stream);
+          assertReturnedSession(
+              shared,
+              ds.mergeInsert(new MergeInsertParams(Collections.singletonList("id")), stream)
+                  .dataset());
+        }
+        ds.checkoutLatest();
+        try (Transaction overwrite =
+            new Transaction.Builder()
+                .readVersion(ds.version())
+                .operation(
+                    Overwrite.builder()
+                        .fragments(Collections.emptyList())
+                        .schema(source.getSchema())
+                        .build())
+                .build()) {
+          assertReturnedSession(shared, new CommitBuilder(ds).execute(overwrite));
+        }
+      }
+    }
+  }
+
+  /** Checks that closing the dataset closes only its own handle to the shared session. */
+  private static void assertReturnedSession(Session shared, Dataset returned) {
+    Session session;
+    try (Dataset ds = returned) {
+      session = ds.session();
+      assertNotNull(session);
+      assertSame(session, ds.session());
+      assertTrue(session.isSameAs(shared));
+    }
+    assertTrue(session.isClosed());
+    assertFalse(shared.isClosed());
   }
 
   @Test

@@ -20,7 +20,6 @@ import org.apache.arrow.util.Preconditions;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -71,9 +70,22 @@ public class ScanOptions {
     }
   }
 
+  // JNI reads these arrays directly. The builder copies inputs and never mutates them.
+  static final class RowFilters {
+    private final byte[] physicalRowAddresses;
+    private final byte[] rowIdAllowlist;
+    private final byte[] rowIdBlocklist;
+
+    private RowFilters(byte[] physicalRowAddresses, byte[] rowIdAllowlist, byte[] rowIdBlocklist) {
+      this.physicalRowAddresses = physicalRowAddresses;
+      this.rowIdAllowlist = rowIdAllowlist;
+      this.rowIdBlocklist = rowIdBlocklist;
+    }
+  }
+
   private final Optional<List<Integer>> fragmentIds;
   private final Optional<List<FragmentSlice>> fragmentSlices;
-  private final Optional<byte[]> physicalRowAddresses;
+  private final RowFilters rowFilters;
   private final Optional<List<UUID>> indexSegments;
   private final Optional<Long> batchSize;
   private final Optional<Long> batchSizeBytes;
@@ -277,7 +289,7 @@ public class ScanOptions {
     this(
         fragmentIds,
         Optional.empty(),
-        Optional.empty(),
+        new RowFilters(null, null, null),
         indexSegments,
         batchSize,
         Optional.empty(),
@@ -313,7 +325,7 @@ public class ScanOptions {
   private ScanOptions(
       Optional<List<Integer>> fragmentIds,
       Optional<List<FragmentSlice>> fragmentSlices,
-      Optional<byte[]> physicalRowAddresses,
+      RowFilters rowFilters,
       Optional<List<UUID>> indexSegments,
       Optional<Long> batchSize,
       Optional<Long> batchSizeBytes,
@@ -367,11 +379,11 @@ public class ScanOptions {
         !(strictBatchSize && batchSizeBytes.isPresent()),
         "strictBatchSize=true cannot be combined with batchSizeBytes");
     Preconditions.checkArgument(
-        !(fragmentSlices.isPresent() && physicalRowAddresses.isPresent()),
+        !(fragmentSlices.isPresent() && rowFilters.physicalRowAddresses != null),
         "Cannot set both fragmentSlices and physicalRowAddresses");
     this.fragmentIds = fragmentIds;
     this.fragmentSlices = fragmentSlices;
-    this.physicalRowAddresses = physicalRowAddresses;
+    this.rowFilters = rowFilters;
     this.indexSegments = indexSegments;
     this.batchSize = batchSize;
     this.batchSizeBytes = batchSizeBytes;
@@ -445,7 +457,29 @@ public class ScanOptions {
    *     empty.
    */
   public Optional<byte[]> getPhysicalRowAddresses() {
-    return physicalRowAddresses.map(bytes -> Arrays.copyOf(bytes, bytes.length));
+    return Optional.ofNullable(rowFilters.physicalRowAddresses).map(byte[]::clone);
+  }
+
+  /** Returns a copy of the serialized logical row IDs to keep, if specified. */
+  public Optional<byte[]> getRowIdAllowlist() {
+    return Optional.ofNullable(rowFilters.rowIdAllowlist).map(byte[]::clone);
+  }
+
+  /** Returns a copy of the serialized logical row IDs to exclude, if specified. */
+  public Optional<byte[]> getRowIdBlocklist() {
+    return Optional.ofNullable(rowFilters.rowIdBlocklist).map(byte[]::clone);
+  }
+
+  // Share the immutable arrays across split workers, but honor subclasses that supply
+  // their own selection through the public getters.
+  RowFilters getRowFilters() {
+    if (getClass() == ScanOptions.class) {
+      return rowFilters;
+    }
+    return new RowFilters(
+        getPhysicalRowAddresses().map(byte[]::clone).orElse(null),
+        getRowIdAllowlist().map(byte[]::clone).orElse(null),
+        getRowIdBlocklist().map(byte[]::clone).orElse(null));
   }
 
   /**
@@ -706,13 +740,18 @@ public class ScanOptions {
     return disableScoringAutoprojection;
   }
 
+  private static String byteCount(byte[] bytes) {
+    return bytes == null ? null : bytes.length + " bytes";
+  }
+
   @Override
   public String toString() {
     return MoreObjects.toStringHelper(this)
         .add("fragmentIds", fragmentIds.orElse(null))
         .add("fragmentSlices", fragmentSlices.orElse(null))
-        .add(
-            "physicalRowAddresses", physicalRowAddresses.map(b -> b.length + " bytes").orElse(null))
+        .add("physicalRowAddresses", byteCount(rowFilters.physicalRowAddresses))
+        .add("rowIdAllowlist", byteCount(rowFilters.rowIdAllowlist))
+        .add("rowIdBlocklist", byteCount(rowFilters.rowIdBlocklist))
         .add("indexSegments", indexSegments.orElse(null))
         .add("batchSize", batchSize.orElse(null))
         .add("batchSizeBytes", batchSizeBytes.orElse(null))
@@ -754,7 +793,9 @@ public class ScanOptions {
   public static class Builder {
     private Optional<List<Integer>> fragmentIds = Optional.empty();
     private Optional<List<FragmentSlice>> fragmentSlices = Optional.empty();
-    private Optional<byte[]> physicalRowAddresses = Optional.empty();
+    private byte[] physicalRowAddresses;
+    private byte[] rowIdAllowlist;
+    private byte[] rowIdBlocklist;
     private Optional<List<UUID>> indexSegments = Optional.empty();
     private Optional<Long> batchSize = Optional.empty();
     private Optional<Long> batchSizeBytes = Optional.empty();
@@ -796,7 +837,10 @@ public class ScanOptions {
     public Builder(ScanOptions options) {
       this.fragmentIds = options.getFragmentIds();
       this.fragmentSlices = options.getFragmentSlices();
-      this.physicalRowAddresses = options.getPhysicalRowAddresses();
+      RowFilters filters = options.getRowFilters();
+      this.physicalRowAddresses = filters.physicalRowAddresses;
+      this.rowIdAllowlist = filters.rowIdAllowlist;
+      this.rowIdBlocklist = filters.rowIdBlocklist;
       this.indexSegments = options.getIndexSegments();
       this.batchSize = options.getBatchSize();
       this.batchSizeBytes = options.getBatchSizeBytes();
@@ -875,8 +919,42 @@ public class ScanOptions {
      */
     public Builder physicalRowAddresses(byte[] physicalRowAddresses) {
       Preconditions.checkNotNull(physicalRowAddresses, "physicalRowAddresses must not be null");
-      this.physicalRowAddresses =
-          Optional.of(Arrays.copyOf(physicalRowAddresses, physicalRowAddresses.length));
+      this.physicalRowAddresses = physicalRowAddresses.clone();
+      return this;
+    }
+
+    /**
+     * Keep only rows whose {@code _rowid} is in the serialized set. An empty set selects no rows.
+     * Read the IDs from the same dataset snapshot. With stable IDs enabled, {@code _rowid} can
+     * differ from {@code _rowaddr}. The mask intersects with physical selection and filters before
+     * aggregation. Plain scans with a row ID mask require V2 storage and cannot require full scalar
+     * index coverage.
+     *
+     * <p>For split scans, copy these options to every worker with {@link
+     * Builder#Builder(ScanOptions)}. Splits contain only physical slices. A {@link
+     * #rowIdBlocklist(byte[])} takes precedence.
+     *
+     * @param rowIdAllowlist bytes from {@link LanceScanner#serializeRowIds(long[])}
+     * @return this builder
+     */
+    public Builder rowIdAllowlist(byte[] rowIdAllowlist) {
+      Preconditions.checkNotNull(rowIdAllowlist, "rowIdAllowlist must not be null");
+      this.rowIdAllowlist = rowIdAllowlist.clone();
+      return this;
+    }
+
+    /**
+     * Exclude rows whose {@code _rowid} is in the serialized set, even if they also appear in the
+     * {@link #rowIdAllowlist(byte[])}. Without an allowlist, all other eligible rows are kept. An
+     * empty blocklist excludes no rows. The same storage and index restrictions apply to both
+     * lists. Apply the same blocklist on each split worker.
+     *
+     * @param rowIdBlocklist bytes from {@link LanceScanner#serializeRowIds(long[])}
+     * @return this builder
+     */
+    public Builder rowIdBlocklist(byte[] rowIdBlocklist) {
+      Preconditions.checkNotNull(rowIdBlocklist, "rowIdBlocklist must not be null");
+      this.rowIdBlocklist = rowIdBlocklist.clone();
       return this;
     }
 
@@ -1295,14 +1373,14 @@ public class ScanOptions {
      * @return LanceScanOptions instance with the specified parameters.
      */
     public ScanOptions build() {
-      if (fragmentSlices.isPresent() && physicalRowAddresses.isPresent()) {
+      if (fragmentSlices.isPresent() && physicalRowAddresses != null) {
         throw new IllegalArgumentException(
             "Cannot set both fragmentSlices and physicalRowAddresses");
       }
       return new ScanOptions(
           fragmentIds,
           fragmentSlices,
-          physicalRowAddresses,
+          new RowFilters(physicalRowAddresses, rowIdAllowlist, rowIdBlocklist),
           indexSegments,
           batchSize,
           batchSizeBytes,

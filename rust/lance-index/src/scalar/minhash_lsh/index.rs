@@ -181,7 +181,7 @@ pub struct MinHashLshIndex {
     signatures: Arc<dyn IndexReader>,
     page_rows: usize,
     /// Largest band key of each logical page of `bands.lance`.
-    page_max_keys: Vec<u64>,
+    page_max_keys: Arc<Vec<u64>>,
     num_docs: usize,
     /// Documents per resident signature chunk; see [`RESIDENT_CHUNK_BYTES`].
     signature_chunk_docs: usize,
@@ -192,7 +192,8 @@ pub struct MinHashLshIndex {
     /// buckets not yet walked to their end.
     pub(super) window_pages: usize,
     cache: WeakLanceCache,
-    frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    frag_reuse_index: Option<MinHashRemapper>,
+    signatures_version: u32,
     /// Whether this segment's stored row identifiers are physical row
     /// addresses (format version [`MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION`] or
     /// later) or row ids (an older segment, still supported for reading).
@@ -309,6 +310,22 @@ async fn open_validated_files(
             ),
         ));
     }
+    let signatures_has_row_addr = signatures.schema().field(ROW_ADDR).is_some();
+    let expected_row_addr = signatures_version >= MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION;
+    if signatures_has_row_addr != expected_row_addr {
+        return Err(Error::corrupt_file_named(
+            SIGNATURES_FILENAME,
+            format!(
+                "format version {signatures_version} requires {} column, but found {}",
+                if expected_row_addr { ROW_ADDR } else { ROW_ID },
+                if signatures_has_row_addr {
+                    ROW_ADDR
+                } else {
+                    ROW_ID
+                }
+            ),
+        ));
+    }
 
     let metadata = &bands.schema().metadata;
     let corrupt = |message: String| Error::corrupt_file_named(BANDS_FILENAME, message);
@@ -374,6 +391,47 @@ impl MinHashLshIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<Self>> {
+        Self::load_internal(
+            store,
+            details,
+            None,
+            frag_reuse_index.map(MinHashRemapper::Legacy),
+            cache,
+        )
+        .await
+    }
+
+    pub(super) async fn load_with_declared_version(
+        store: Arc<dyn IndexStore>,
+        details: &prost_types::Any,
+        declared_version: u32,
+        frag_reuse_index: Option<MinHashRemapper>,
+        cache: &LanceCache,
+    ) -> Result<Arc<Self>> {
+        Self::load_internal(
+            store,
+            details,
+            Some(declared_version),
+            frag_reuse_index,
+            cache,
+        )
+        .await
+    }
+
+    async fn load_internal(
+        store: Arc<dyn IndexStore>,
+        details: &prost_types::Any,
+        declared_version: Option<u32>,
+        frag_reuse_index: Option<MinHashRemapper>,
+        cache: &LanceCache,
+    ) -> Result<Arc<Self>> {
+        if let Some(declared_version) = declared_version
+            && declared_version > MINHASH_LSH_INDEX_VERSION
+        {
+            return Err(Error::not_supported(format!(
+                "MinHash LSH index version {declared_version} is newer than the supported version {MINHASH_LSH_INDEX_VERSION}"
+            )));
+        }
         let ValidatedFiles {
             bands,
             signatures,
@@ -383,6 +441,16 @@ impl MinHashLshIndex {
             num_docs,
             params,
         } = open_validated_files(store.as_ref(), details).await?;
+        if let Some(declared_version) = declared_version
+            && declared_version != signatures_version
+        {
+            return Err(Error::corrupt_file_named(
+                SIGNATURES_FILENAME,
+                format!(
+                    "declared MinHash LSH index version {declared_version} does not match file format version {signatures_version}"
+                ),
+            ));
+        }
         let results_are_row_addresses = signatures_version >= MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION;
         let corrupt = |message: String| Error::corrupt_file_named(BANDS_FILENAME, message);
         let page_table = bands.read_global_buffer(page_table_buffer).await?;
@@ -417,15 +485,72 @@ impl MinHashLshIndex {
             bands,
             signatures,
             page_rows,
-            page_max_keys,
+            page_max_keys: Arc::new(page_max_keys),
             num_docs,
             signature_chunk_docs,
             candidate_batch,
             window_pages: (rows_per_batch(BAND_ROW_BYTES) / page_rows).max(1),
             cache: WeakLanceCache::from(cache),
             frag_reuse_index,
+            signatures_version,
             results_are_row_addresses,
         }))
+    }
+
+    /// Share this index's page table with another request, which reads and
+    /// remaps through its own store, remapper and cache handle.
+    pub(super) async fn rebind_for_request(
+        &self,
+        store: &dyn IndexStore,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Self> {
+        let (bands, signatures) = futures::try_join!(
+            store.open_index_file(BANDS_FILENAME),
+            store.open_index_file(SIGNATURES_FILENAME)
+        )?;
+        let bands_version = check_index_file(
+            bands.as_ref(),
+            BANDS_FILENAME,
+            |_| BANDS_SCHEMA.clone(),
+            &self.params,
+        )?;
+        let signatures_version = check_index_file(
+            signatures.as_ref(),
+            SIGNATURES_FILENAME,
+            |row_addr_domain| signatures_schema(self.params.num_hashes as i32, row_addr_domain),
+            &self.params,
+        )?;
+        let signatures_has_row_addr = signatures.schema().field(ROW_ADDR).is_some();
+        let expected_row_addr = signatures_version >= MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION;
+        if bands_version != signatures_version
+            || signatures_version != self.signatures_version
+            || signatures_has_row_addr != expected_row_addr
+        {
+            return Err(Error::corrupt_file_named(
+                SIGNATURES_FILENAME,
+                format!(
+                    "rebound MinHash LSH files (bands v{bands_version}, signatures v{signatures_version}, row_addr={signatures_has_row_addr}) do not match cached version {}",
+                    self.signatures_version
+                ),
+            ));
+        }
+        Ok(Self {
+            params: self.params.clone(),
+            generator: self.generator.clone(),
+            bands,
+            signatures,
+            page_rows: self.page_rows,
+            page_max_keys: self.page_max_keys.clone(),
+            num_docs: self.num_docs,
+            signature_chunk_docs: self.signature_chunk_docs,
+            candidate_batch: self.candidate_batch,
+            window_pages: self.window_pages,
+            cache: WeakLanceCache::from(cache),
+            frag_reuse_index: frag_reuse_index.map(MinHashRemapper::Legacy),
+            signatures_version: self.signatures_version,
+            results_are_row_addresses: self.results_are_row_addresses,
+        })
     }
 
     pub fn params(&self) -> &MinHashLshIndexParams {
@@ -473,26 +598,54 @@ impl MinHashLshIndex {
             rows_per_batch(signature_row_bytes(num_hashes)),
             None,
         )
-        .map(move |batch| {
-            let (batch, _) = batch?;
-            let id_col = signature_id_col(&batch)?;
-            let (stored_ids, _) = signature_columns(&batch, num_hashes)?;
-            let mut row_ids = Vec::with_capacity(batch.num_rows());
-            let selected = BooleanArray::from_iter(stored_ids.values().iter().map(|&stored| {
-                let row_id = match remapper.as_deref() {
-                    Some(remapper) => remapper.remap_row_id(stored),
-                    None => Some(stored),
+        .then(move |batch| {
+            let mask = mask.clone();
+            let remapper = remapper.clone();
+            async move {
+                let (batch, _) = batch?;
+                let id_col = signature_id_col(&batch)?;
+                let (stored_ids, _) = signature_columns(&batch, num_hashes)?;
+                let mut row_ids = Vec::with_capacity(batch.num_rows());
+                let selected = match remapper.as_ref() {
+                    Some(MinHashRemapper::Batch(batch_remapper)) => {
+                        let mut flags = Vec::with_capacity(batch.num_rows());
+                        for chunk in stored_ids.values().chunks(MINHASH_BATCH_REMAP_CHUNK_SIZE) {
+                            let mapped =
+                                remap_row_ids_async(batch_remapper.as_ref(), chunk).await?;
+                            for remapped in mapped {
+                                let keep = remapped.filter(|&row_id| mask.selected(row_id));
+                                if let Some(row_id) = keep {
+                                    row_ids.push(row_id);
+                                }
+                                flags.push(keep.is_some());
+                            }
+                        }
+                        BooleanArray::from(flags)
+                    }
+                    Some(MinHashRemapper::Legacy(legacy)) => {
+                        BooleanArray::from_iter(stored_ids.values().iter().map(|&stored| {
+                            let keep = legacy
+                                .remap_row_id(stored)
+                                .filter(|&row_id| mask.selected(row_id));
+                            if let Some(row_id) = keep {
+                                row_ids.push(row_id);
+                            }
+                            Some(keep.is_some())
+                        }))
+                    }
+                    None => BooleanArray::from_iter(stored_ids.values().iter().map(|&stored| {
+                        let keep = mask.selected(stored);
+                        if keep {
+                            row_ids.push(stored);
+                        }
+                        Some(keep)
+                    })),
                 };
-                let keep = row_id.filter(|&row_id| mask.selected(row_id));
-                if let Some(row_id) = keep {
-                    row_ids.push(row_id);
-                }
-                Some(keep.is_some())
-            }));
-            let filtered = filter_record_batch(&batch, &selected)?;
-            let mut columns = filtered.columns().to_vec();
-            columns[filtered.schema().index_of(id_col)?] = Arc::new(UInt64Array::from(row_ids));
-            Ok(RecordBatch::try_new(filtered.schema(), columns)?)
+                let filtered = filter_record_batch(&batch, &selected)?;
+                let mut columns = filtered.columns().to_vec();
+                columns[filtered.schema().index_of(id_col)?] = Arc::new(UInt64Array::from(row_ids));
+                Ok(RecordBatch::try_new(filtered.schema(), columns)?)
+            }
         })
         .boxed()
     }
@@ -534,6 +687,7 @@ impl MinHashLshIndex {
         dest_store: &dyn IndexStore,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH segment merge")?;
         let Some((first, _)) = sources.first() else {
             return Err(Error::invalid_input(
                 "merging MinHash LSH segments requires at least one segment".to_string(),
@@ -1045,11 +1199,15 @@ impl MinHashLshIndex {
         let num_hashes = query.len();
         let num_bands = self.params.num_bands as usize;
         let cap = self.candidate_batch;
+        let legacy_remapper = match &self.frag_reuse_index {
+            Some(MinHashRemapper::Legacy(remapper)) => Some(remapper.as_ref()),
+            _ => None,
+        };
         let mut scorer = Scorer {
             hits: TopHits::new(limit),
             query,
             mask,
-            remapper: self.frag_reuse_index.as_deref(),
+            remapper: legacy_remapper,
             row_addr_to_row_id,
         };
         let mut levels = CandidateLevels::new(num_bands, cap);
@@ -1222,18 +1380,44 @@ impl MinHashLshIndex {
             metrics.record_index_cache_hit();
             let (row_ids, signatures) = signature_columns(&resident.batch, num_hashes)?;
             let first_doc = chunk * chunk_docs;
-            for &doc_id in group {
-                let offset = doc_id as usize - first_doc;
-                let Some(row_id) = row_ids.values().get(offset) else {
-                    return Err(Error::corrupt_file_named(
-                        SIGNATURES_FILENAME,
-                        format!("resident signature chunk {chunk} has no doc {doc_id}"),
-                    ));
-                };
-                scorer.score(
-                    *row_id,
-                    &signatures[offset * num_hashes..(offset + 1) * num_hashes],
-                );
+            if let Some(MinHashRemapper::Batch(batch_remapper)) = &self.frag_reuse_index {
+                let mut raw_ids =
+                    Vec::with_capacity(group.len().min(MINHASH_BATCH_REMAP_CHUNK_SIZE));
+                for sub_group in group.chunks(MINHASH_BATCH_REMAP_CHUNK_SIZE) {
+                    raw_ids.clear();
+                    for &doc_id in sub_group {
+                        let offset = doc_id as usize - first_doc;
+                        let Some(&row_id) = row_ids.values().get(offset) else {
+                            return Err(Error::corrupt_file_named(
+                                SIGNATURES_FILENAME,
+                                format!("resident signature chunk {chunk} has no doc {doc_id}"),
+                            ));
+                        };
+                        raw_ids.push(row_id);
+                    }
+                    let mapped = remap_row_ids_async(batch_remapper.as_ref(), &raw_ids).await?;
+                    for (remapped, &doc_id) in mapped.into_iter().zip(sub_group) {
+                        let offset = doc_id as usize - first_doc;
+                        scorer.score_resolved(
+                            remapped,
+                            &signatures[offset * num_hashes..(offset + 1) * num_hashes],
+                        );
+                    }
+                }
+            } else {
+                for &doc_id in group {
+                    let offset = doc_id as usize - first_doc;
+                    let Some(row_id) = row_ids.values().get(offset) else {
+                        return Err(Error::corrupt_file_named(
+                            SIGNATURES_FILENAME,
+                            format!("resident signature chunk {chunk} has no doc {doc_id}"),
+                        ));
+                    };
+                    scorer.score(
+                        *row_id,
+                        &signatures[offset * num_hashes..(offset + 1) * num_hashes],
+                    );
+                }
             }
         }
         if pending.is_empty() {
@@ -1261,12 +1445,29 @@ impl MinHashLshIndex {
             ));
         }
         let (row_ids, signatures) = signature_columns(&batch, num_hashes)?;
-        for (row_id, signature) in row_ids
-            .values()
-            .iter()
-            .zip(signatures.chunks_exact(num_hashes))
-        {
-            scorer.score(*row_id, signature);
+        if let Some(MinHashRemapper::Batch(batch_remapper)) = &self.frag_reuse_index {
+            for chunk_start in (0..row_ids.len()).step_by(MINHASH_BATCH_REMAP_CHUNK_SIZE) {
+                let chunk_end = (chunk_start + MINHASH_BATCH_REMAP_CHUNK_SIZE).min(row_ids.len());
+                let mapped = remap_row_ids_async(
+                    batch_remapper.as_ref(),
+                    &row_ids.values()[chunk_start..chunk_end],
+                )
+                .await?;
+                for (remapped, signature) in mapped.into_iter().zip(
+                    signatures[chunk_start * num_hashes..chunk_end * num_hashes]
+                        .chunks_exact(num_hashes),
+                ) {
+                    scorer.score_resolved(remapped, signature);
+                }
+            }
+        } else {
+            for (row_id, signature) in row_ids
+                .values()
+                .iter()
+                .zip(signatures.chunks_exact(num_hashes))
+            {
+                scorer.score(*row_id, signature);
+            }
         }
         Ok(())
     }
@@ -1301,6 +1502,62 @@ impl MinHashLshIndex {
             rows_per_batch(signature_row_bytes(num_hashes)),
             metrics.read_budget(),
         ));
+        if let Some(MinHashRemapper::Batch(batch_remapper)) = &self.frag_reuse_index {
+            let mut matched_offsets: Vec<usize> = Vec::new();
+            let mut matched_raw_ids: Vec<u64> = Vec::new();
+            while let Some((batch, _reservation)) = stream.try_next().await? {
+                let end_row = first_row + batch.num_rows();
+                let (row_ids, signatures) = signature_columns(&batch, num_hashes)?;
+                let mut scored = 0usize;
+                let mut exhausted = false;
+                matched_offsets.clear();
+                matched_raw_ids.clear();
+                while (pending as usize) < end_row {
+                    let offset = pending as usize - first_row;
+                    matched_offsets.push(offset);
+                    matched_raw_ids.push(row_ids.value(offset));
+                    if matched_raw_ids.len() >= MINHASH_BATCH_REMAP_CHUNK_SIZE {
+                        let mapped =
+                            remap_row_ids_async(batch_remapper.as_ref(), &matched_raw_ids).await?;
+                        for (&off, remapped) in matched_offsets.iter().zip(mapped) {
+                            scorer.score_resolved(
+                                remapped,
+                                &signatures[off * num_hashes..(off + 1) * num_hashes],
+                            );
+                        }
+                        scored += matched_raw_ids.len();
+                        matched_offsets.clear();
+                        matched_raw_ids.clear();
+                    }
+                    match self.next_in_level(scan, shared, metrics).await? {
+                        Some(doc_id) => pending = doc_id,
+                        None => {
+                            exhausted = true;
+                            break;
+                        }
+                    }
+                }
+                if !matched_raw_ids.is_empty() {
+                    let mapped =
+                        remap_row_ids_async(batch_remapper.as_ref(), &matched_raw_ids).await?;
+                    for (&off, remapped) in matched_offsets.iter().zip(mapped) {
+                        scorer.score_resolved(
+                            remapped,
+                            &signatures[off * num_hashes..(off + 1) * num_hashes],
+                        );
+                    }
+                    scored += matched_raw_ids.len();
+                    matched_offsets.clear();
+                    matched_raw_ids.clear();
+                }
+                metrics.record_comparisons(scored);
+                if exhausted || scorer.done(floor) {
+                    return Ok(());
+                }
+                first_row = end_row;
+            }
+            return Ok(());
+        }
         while let Some((batch, _reservation)) = stream.try_next().await? {
             let end_row = first_row + batch.num_rows();
             let (row_ids, signatures) = signature_columns(&batch, num_hashes)?;
@@ -1523,23 +1780,39 @@ impl BucketScan {
     fn pop_linear_candidate(&mut self) -> Option<(u32, u32)> {
         let mut doc_id = u32::MAX;
         let mut shared = 0;
-        for cursor in &self.cursors {
+        let mut first_idx = 0;
+        let mut last_idx = 0;
+        for (idx, cursor) in self.cursors.iter().enumerate() {
             if let Some(&head) = cursor.window.as_slice().first() {
-                if head < doc_id {
+                if shared == 0 || head < doc_id {
                     doc_id = head;
                     shared = 1;
+                    first_idx = idx;
+                    last_idx = idx;
                 } else if head == doc_id {
                     shared += 1;
+                    last_idx = idx;
                 }
             }
         }
         if shared == 0 {
             return None;
         }
-        for cursor in &mut self.cursors {
+        if shared == 1 {
+            let cursor = &mut self.cursors[first_idx];
+            cursor.window.next();
+            cursor.next += 1;
+            return Some((doc_id, 1));
+        }
+        let mut remaining = shared;
+        for cursor in &mut self.cursors[first_idx..=last_idx] {
             if cursor.window.as_slice().first() == Some(&doc_id) {
                 cursor.window.next();
                 cursor.next += 1;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
         Some((doc_id, shared))
@@ -1637,11 +1910,15 @@ struct Scorer<'a> {
 impl Scorer<'_> {
     fn score(&mut self, row_addr: u64, signature: &[SignatureValue]) {
         let row_addr = match self.remapper {
-            Some(remapper) => match remapper.remap_row_id(row_addr) {
-                Some(row_addr) => row_addr,
-                None => return,
-            },
-            None => row_addr,
+            Some(remapper) => remapper.remap_row_id(row_addr),
+            None => Some(row_addr),
+        };
+        self.score_resolved(row_addr, signature);
+    }
+
+    fn score_resolved(&mut self, remapped_addr: Option<u64>, signature: &[SignatureValue]) {
+        let Some(row_addr) = remapped_addr else {
+            return;
         };
         let row_id = match self.row_addr_to_row_id {
             Some(row_addr_to_row_id) => match row_addr_to_row_id(row_addr) {
@@ -1874,6 +2151,7 @@ impl MinHashLshIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH remap")?;
         let files = MinHashLshIndexBuilder::try_new(self.params.clone())?
             .rebuild_from(
                 vec![self.signature_source(RowIdTransform::Remap(mapping))],
@@ -1923,6 +2201,7 @@ impl ScalarIndex for MinHashLshIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH update")?;
         let transform = match &old_data_filter {
             Some(filter) => RowIdTransform::Filter(filter),
             None => RowIdTransform::Keep,
@@ -1958,6 +2237,7 @@ pub async fn merge_minhash_indices(
     sources: &[(&MinHashLshIndex, Option<&OldIndexDataFilter>)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("MinHash LSH segment merge")?;
     MinHashLshIndex::merge_segments(sources, None, dest_store, noop_progress()).await
 }
 
@@ -2207,7 +2487,7 @@ mod selection_tests {
     use arrow_array::StringArray;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::utils::tempfile::TempObjDir;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
     use std::collections::{BTreeMap, HashSet};
 
@@ -2406,7 +2686,7 @@ mod selection_tests {
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2503,5 +2783,76 @@ mod selection_tests {
         assert!(heap_admitted);
         assert!(refilled, "the scan never consumed a refilled window");
         assert_eq!(actual, expected);
+    }
+
+    fn scan_with_windows(windows: Vec<Vec<u32>>) -> BucketScan {
+        let cursors = windows
+            .into_iter()
+            .map(|w| BucketCursor {
+                next: 0,
+                end: w.len(),
+                window: w.into_iter(),
+            })
+            .collect();
+        BucketScan::new(cursors)
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_empty_and_single() {
+        let mut empty = scan_with_windows(vec![]);
+        assert_eq!(empty.pop_linear_candidate(), None);
+
+        let mut all_empty = scan_with_windows(vec![vec![], vec![]]);
+        assert_eq!(all_empty.pop_linear_candidate(), None);
+
+        let mut single = scan_with_windows(vec![vec![7, 9]]);
+        assert_eq!(single.pop_linear_candidate(), Some((7, 1)));
+        assert_eq!(single.cursors[0].next, 1);
+        assert_eq!(single.pop_linear_candidate(), Some((9, 1)));
+        assert_eq!(single.cursors[0].next, 2);
+        assert_eq!(single.pop_linear_candidate(), None);
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_sparse_positions() {
+        // Unique minimum at start, middle, and end.
+        let mut at_start = scan_with_windows(vec![vec![1, 10], vec![5], vec![9]]);
+        assert_eq!(at_start.pop_linear_candidate(), Some((1, 1)));
+        assert_eq!(at_start.positions(), vec![1, 0, 0]);
+
+        let mut at_middle = scan_with_windows(vec![vec![5], vec![1, 10], vec![9]]);
+        assert_eq!(at_middle.pop_linear_candidate(), Some((1, 1)));
+        assert_eq!(at_middle.positions(), vec![0, 1, 0]);
+
+        let mut at_end = scan_with_windows(vec![vec![5], vec![9], vec![1, 10]]);
+        assert_eq!(at_end.pop_linear_candidate(), Some((1, 1)));
+        assert_eq!(at_end.positions(), vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_dense_with_gaps_and_all_match() {
+        // Matching cursors at indices 1 and 3 with non-matching cursors before,
+        // between, and after.
+        let mut gapped =
+            scan_with_windows(vec![vec![10], vec![2, 20], vec![5], vec![2, 30], vec![8]]);
+        assert_eq!(gapped.pop_linear_candidate(), Some((2, 2)));
+        assert_eq!(gapped.positions(), vec![0, 1, 0, 1, 0]);
+        assert_eq!(gapped.cursors[1].window.as_slice(), &[20]);
+        assert_eq!(gapped.cursors[3].window.as_slice(), &[30]);
+
+        // All cursors matching the same minimum doc id.
+        let mut all_match = scan_with_windows(vec![vec![4, 5], vec![4, 6], vec![4, 7]]);
+        assert_eq!(all_match.pop_linear_candidate(), Some((4, 3)));
+        assert_eq!(all_match.positions(), vec![1, 1, 1]);
+        assert_eq!(all_match.pop_linear_candidate(), Some((5, 1)));
+        assert_eq!(all_match.positions(), vec![2, 1, 1]);
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_u32_max_head() {
+        let mut scan = scan_with_windows(vec![vec![], vec![u32::MAX], vec![u32::MAX]]);
+        assert_eq!(scan.pop_linear_candidate(), Some((u32::MAX, 2)));
+        assert_eq!(scan.positions(), vec![0, 1, 1]);
+        assert_eq!(scan.pop_linear_candidate(), None);
     }
 }

@@ -151,7 +151,7 @@ mod row_id_domain_writers {
 
         let (mut params, mut ivf) = single_centroid_ivf_flat(&batch);
         ivf.precomputed_shuffle_buffers = Some((
-            object_store::path::Path::from(format!("{}/data", aux.as_str())),
+            lance_io::storage::Path::from(format!("{}/data", aux.as_str())),
             vec![],
         ));
         params.stages[0] = crate::index::vector::StageParams::Ivf(ivf);
@@ -677,4 +677,205 @@ async fn legacy_vector_index_is_extended_in_its_own_domain() {
         .await
         .unwrap();
     assert_eq!(found.num_rows(), 8);
+}
+
+/// A query reads every segment of an index and merges their hits on the stored
+/// identifier alone, so a set that disagrees on the domain is refused by name
+/// rather than silently comparing a row id against a row address.
+#[tokio::test]
+async fn test_vector_search_rejects_mixed_identity_domains() {
+    const ROWS: usize = 256;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let mut mixed = segments.clone();
+    mixed.push(crate::utils::test::as_legacy_row_id_segment(
+        IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            ..segments[0].clone()
+        },
+    ));
+
+    let index = dataset
+        .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let error = crate::index::vector::LogicalVectorIndex::try_new(
+        "vector_idx".to_string(),
+        "vector".to_string(),
+        mixed
+            .iter()
+            .map(|segment| (segment.clone(), index.clone()))
+            .collect(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("disagree on the identity domain they store")
+            && error.contains("stores row addresses")
+            && error.contains("stores row ids"),
+        "the error must name both offenders: {error}"
+    );
+    let _ = batch;
+}
+
+/// A filtered vector search consults its prefilter against the identifiers the
+/// index stores. A filtered scan produces that mask in the index's domain; a
+/// scalar index produces it as addresses, which only a row-id-domain index
+/// translates.
+/// Getting either wrong admits or excludes a row whose id collides with
+/// another row's address.
+///
+/// The nearest row to the query is deleted after both indices were built, so
+/// each still lists it. It sits among live neighbours in its fragment, so only
+/// the deletion mask keeps it out: the scalar index's address mask names it.
+///
+/// In the scan cases the scalar index misses a fragment the vector index
+/// covers, so the prefilter joins the scalar index's mask with a scan of that
+/// fragment.
+///
+/// The row-id-domain cases pin the plan a row-id-domain index gets: its
+/// prefilter scan projects `_rowid`, never `_rowaddr`. Executors that predate
+/// address-domain prefilters can only load a `_rowid` scan, so this is what
+/// keeps a plan pushed down to one of them working.
+#[rstest]
+#[case::filtered_scan(false, false, true)]
+#[case::scalar_index(true, false, true)]
+#[case::scalar_index_and_scan(true, true, true)]
+#[case::filtered_scan_row_id_domain(false, false, false)]
+#[case::scalar_index_and_scan_row_id_domain(true, true, false)]
+#[tokio::test]
+async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
+    #[case] has_scalar_index: bool,
+    #[case] has_fragment_without_scalar_index: bool,
+    #[case] address_domain: bool,
+) {
+    const ROWS: usize = 256;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    if !address_domain {
+        dataset
+            .update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                None,
+            )])
+            .await
+            .unwrap();
+    }
+    if has_scalar_index {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &lance_index::scalar::ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    if has_fragment_without_scalar_index {
+        // A second copy of the rows that pass the filter below.
+        let copy = batch.slice(ROWS - ROWS / 4, ROWS / 4);
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(copy.clone())], copy.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let last_fragment = dataset.get_fragments().last().unwrap().id() as u64;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert!(
+        segments
+            .iter()
+            .all(|segment| segment.results_are_row_addrs() == address_domain)
+    );
+
+    // Only the last fragments' rows pass, which is exactly where a row id and
+    // a row address are furthest apart.
+    let predicate = format!("id >= {}", ROWS - ROWS / 4);
+    let nearest = ROWS - 1;
+    let before_delete = row_ids_matching(&dataset, &predicate).await;
+    dataset.delete(&format!("id = {nearest}")).await.unwrap();
+    let allowed = row_ids_matching(&dataset, &predicate).await;
+    let copies = 1 + usize::from(has_fragment_without_scalar_index);
+    assert_eq!(allowed.len(), before_delete.len() - copies);
+
+    let mut scan = dataset.scan();
+    scan.nearest(
+        "vector",
+        &batch["vector"].as_fixed_size_list().value(nearest),
+        16,
+    )
+    .unwrap()
+    .filter(&predicate)
+    .unwrap()
+    .prefilter(true)
+    .with_row_id()
+    .with_row_address();
+    let plan = scan.explain_plan(true).await.unwrap();
+    // Without it the scalar-index cases silently test the same path as
+    // `filtered_scan`.
+    assert_eq!(
+        plan.contains("ScalarIndexQuery"),
+        has_scalar_index,
+        "{plan}"
+    );
+    let prefilter_scans = plan
+        .lines()
+        .filter(|line| line.contains("LanceRead:") && line.contains("full_filter=id >="))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        !prefilter_scans.is_empty(),
+        has_fragment_without_scalar_index || !has_scalar_index,
+        "{plan}"
+    );
+    let identity = format!("row_id={}, row_addr={address_domain}", !address_domain);
+    assert!(
+        prefilter_scans.iter().all(|line| line.contains(&identity)),
+        "a prefilter scan must project only {identity}:\n{plan}"
+    );
+    let results = scan.try_into_batch().await.unwrap();
+    assert!(
+        results[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .any(|addr| addr >> 32 == last_fragment),
+        "no hit came from the last fragment"
+    );
+    let hits = results[ROW_ID]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    assert_eq!(hits.len(), 16);
+    assert!(
+        hits.is_subset(&allowed),
+        "the prefilter admitted rows outside {predicate}: {:?}",
+        hits.difference(&allowed).collect::<Vec<_>>()
+    );
 }

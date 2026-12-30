@@ -52,7 +52,7 @@ use lance_index::{
     frag_reuse::FRAG_REUSE_INDEX_NAME,
 };
 use lance_io::{
-    assert_io_eq, assert_io_lt, object_store::WrappingObjectStore, utils::tracking_store::IoStats,
+    assert_io_eq, assert_io_lt, storage::BackendWrapper, utils::tracking_store::IoStats,
 };
 use lance_linalg::distance::{DistanceType, MetricType};
 use lance_table::feature_flags::{
@@ -72,11 +72,16 @@ use lance_table::format::IndexMetadata;
 use lance_table::io::manifest::read_manifest_indexes;
 
 mod create;
+mod fts_covered_merge_receipt;
+mod fts_lone_task_receipt;
 mod lifecycle;
 mod loading_behaviors;
 mod merge;
 mod nested_fields;
 mod optimize;
 mod optimize_deletions;
+mod replayed_segment_commits;
+mod segment_merge;
 mod statistics;
 pub(super) mod support;
+mod vector_compatibility;

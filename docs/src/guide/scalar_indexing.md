@@ -461,7 +461,7 @@ A pass starts with the largest backlog, processes one index at a time, and publi
 
 Each attempt admits up to 1,048,576 physical rows by default and at most 64 fragment inputs across columns. A fragment indexed for two columns counts twice. Merge inputs count even when a merge can reuse zones, since incompatible segments can require a rebuild. A segment without any live fragments costs one input slot. These limits bound the data processed. Planning still examines index metadata, and memory also depends on the column type, zone size and index file sizes.
 
-Queries scan uncovered fragments until a later pass catches up. A single oversized fragment or segment is deferred. Increase the row budget or use `optimize_indices` for work that cannot fit. Reads, including statistics requests, never trigger maintenance. A dropped index stays dropped.
+Queries scan uncovered fragments until a later pass catches up. A single oversized fragment or segment is deferred. The same goes for a segment that Lance before 11.0.0 left without some of the fragments it claims, since indexing those rebuilds the whole segment. Increase the row budget, or use `optimize_indices` for work that cannot fit or needs more than 64 fragments. Reads, including statistics requests, never trigger maintenance. A dropped index stays dropped.
 
 The writer waits for the pass. Concurrent appends in the same session skip the check while one pass is active. The index commit honors the append's `skip_auto_cleanup` setting. After a retryable conflict, Lance replans once on the latest snapshot if the original indices are still present. Automatic failures produce a warning and leave the successful append intact. A later append can try again. Explicit calls return errors to the caller.
 

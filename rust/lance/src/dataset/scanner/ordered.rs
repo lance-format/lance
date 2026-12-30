@@ -746,14 +746,23 @@ impl Scanner {
 
         if let Some(mut chosen) = best_candidate {
             let unreadable = |source| OrderedIndexDecline::unreadable(column, None, source);
+            // A fast search reads only the fragments that the filter's index covers.
+            let in_scope = |fragment: &Fragment| {
+                !self.fast_search
+                    || filter_covered
+                        .as_ref()
+                        .is_none_or(|covered| covered.contains(fragment.id as u32))
+            };
+            let unindexed_frags: Vec<Fragment> = fragments
+                .iter()
+                .filter(|fragment| {
+                    !chosen.usable_bitmap.contains(fragment.id as u32) && in_scope(fragment)
+                })
+                .cloned()
+                .collect();
             if let Some(fetch) = fetch
-                && chosen.usable_fragments < fragments.len()
+                && !unindexed_frags.is_empty()
             {
-                let unindexed_frags: Vec<Fragment> = fragments
-                    .iter()
-                    .filter(|fragment| !chosen.usable_bitmap.contains(fragment.id as u32))
-                    .cloned()
-                    .collect();
                 let unindexed_filter = expr_filter
                     .full_expr
                     .as_ref()
@@ -1053,7 +1062,6 @@ mod tests {
     use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, utils::address::RowAddress};
     use lance_datafusion::exec::{
         ExecutionMetricValue, ExecutionOutcome, LanceExecutionOptions, analyze_plan_report,
@@ -1066,16 +1074,15 @@ mod tests {
     use lance_index::scalar::{
         BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
     };
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::utils::testing::TestBackendWrapper;
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
     use lance_table::format::IndexMetadata;
     use rstest::rstest;
 
     use super::super::{ColumnOrdering, RowAddrMask, RowAddrTreeMap, Scanner};
     use super::{OrderedIndexDecline, OrderedIndexMode};
     use crate::dataset::transaction::{Operation, Transaction};
-    use crate::dataset::{
-        ReadParams, UpdateBuilder, WriteDestination, WriteParams, builder::DatasetBuilder,
-    };
+    use crate::dataset::{UpdateBuilder, WriteDestination, WriteParams, builder::DatasetBuilder};
     use crate::index::DatasetIndexExt;
     use crate::utils::test::covering::declare_covering;
     use crate::{Dataset, Error};
@@ -2047,10 +2054,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
-        deprecated,
-        reason = "reopening the fixture must share the same memory store"
-    )]
+
     async fn test_ordered_stable_rows_reuses_one_publication_for_many_segments() {
         let mut dataset = write_stable_fragments(300, 3).await;
         let ids = (0..100).map(|id| [id]).collect::<Vec<_>>();
@@ -2058,7 +2062,7 @@ mod tests {
         index_segments(&mut dataset, &btree(), &scopes).await;
         let publication = dataset.manifest_location().path.clone();
         let reads = Arc::new(AtomicUsize::new(0));
-        let mut policy = ProxyObjectStorePolicy::new();
+        let mut policy = ProxyBackendPolicy::new();
         policy.set_before_policy("count_publication_reads", {
             let reads = reads.clone();
             Arc::new(move |method, path| {
@@ -2068,21 +2072,25 @@ mod tests {
                 Ok(())
             })
         });
-        let store = ProxyObjectStore::new(
-            dataset.table_state.object_store.inner.clone(),
-            Arc::new(Mutex::new(policy)),
-        );
-        let fresh = DatasetBuilder::from_uri("memory://")
-            .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store: Some((Arc::new(store), url::Url::parse("memory://").unwrap())),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .load()
-            .await
-            .unwrap();
+        let policy = Arc::new(Mutex::new(policy));
+        let mut store = dataset.table_state.storage.as_ref().clone();
+        store.apply_wrapper(&TestBackendWrapper::new(|inner| {
+            Arc::new(ProxyBackend::new(inner, policy.clone()))
+        }));
+        let fresh = DatasetBuilder::load_by_uri(
+            Arc::new(crate::session::Session::default()),
+            None,
+            None,
+            dataset.uri().to_owned(),
+            None,
+            Arc::new(store),
+            dataset.table_state.base.clone(),
+            dataset.commit_handler(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(fresh.load_indices_by_name(INDEX).await.unwrap().len(), 100);
         reads.store(0, Ordering::Relaxed);
         fresh
@@ -2378,7 +2386,7 @@ mod tests {
                 // A commit recomputes a missing bitmap from any segment it can open.
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .remove_dir_all(dataset.indices_dir().join(segment.uuid.to_string()))
                     .await
                     .unwrap();
@@ -2445,7 +2453,7 @@ mod tests {
                 let segment = dataset.load_indices_by_name(INDEX).await.unwrap().remove(0);
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .remove_dir_all(dataset.indices_dir().join(segment.uuid.to_string()))
                     .await
                     .unwrap();

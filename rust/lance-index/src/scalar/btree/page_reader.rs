@@ -8,13 +8,14 @@ use arrow_schema::Schema;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::stream::RecordBatchStream;
 use rangemap::RangeInclusiveMap;
 use tokio::sync::{Mutex, OnceCell};
-use tracing::info;
+use tracing::debug;
 
 use super::{
     BTREE_IDS_COLUMN, BTREE_PAGES_NAME, BTreeLookup, Matches, PAGE_PREFETCH_CHUNK_SIZE, PageQuery,
@@ -101,7 +102,8 @@ pub(super) async fn read_ids_only_pages(
     if pages.is_empty() {
         return Ok(out);
     }
-    let reader = page_reader.get().await?;
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
+    let reader = page_reader.get_with_io_stats(io_stats).await?;
     for chunk in pages.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
         let batch_numbers: Vec<u64> = chunk.iter().map(|m| m.page_id() as u64).collect();
         let _reservation = reserve_index_load(metrics, || {
@@ -132,7 +134,7 @@ pub(super) async fn read_ids_only_pages(
             let page_id = m.page_id();
             metrics.record_part_load();
             metrics.record_index_cache_miss();
-            info!(
+            debug!(
                 target: TRACE_IO_EVENTS,
                 r#type = IO_TYPE_LOAD_SCALAR_PART,
                 index_type = "btree",
@@ -265,21 +267,29 @@ async fn open_or_reuse_page_file(
     store: &Arc<dyn IndexStore>,
     file_name: &str,
     reader_cache: Option<&WeakLanceCache>,
+    open_io_stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> Result<Arc<dyn IndexReader>> {
+    let open_unbound = |open_stats: Option<Arc<dyn IoStatsRecorder>>| async move {
+        match open_stats {
+            Some(stats) => store.open_index_file_recording_open(file_name, stats).await,
+            None => store.open_index_file(file_name).await,
+        }
+    };
     let Some(cache) =
         reader_cache.filter(|cache| cache.is_enabled() && store.can_cache_readers_in(cache))
     else {
-        return store.open_index_file(file_name).await;
+        return open_unbound(open_io_stats).await;
     };
 
     if let Some(reader) = lookup_cached_page_file(store, file_name, Some(cache)).await {
         return Ok(reader);
     }
 
-    // Open on miss or storage-binding rotation. Only admit readers that report
-    // a complete retained-size estimate so legacy readers remain query scoped.
+    // Open on miss or storage-binding rotation. Only admit unbound readers
+    // that report a complete retained-size estimate so legacy readers remain
+    // query scoped and cached readers never retain per-query `IoStatsRecorder`.
     let key = BTreePageReaderKey { file_name };
-    let reader = store.open_index_file(file_name).await?;
+    let reader = open_unbound(open_io_stats).await?;
     if let Some(entry) = CachedPageFileReader::try_new(store.clone(), reader.clone()) {
         cache.insert_with_key(&key, Arc::new(entry)).await;
     }
@@ -361,6 +371,14 @@ impl LazyIndexReader {
     }
 
     pub(super) async fn get(&self) -> Result<Arc<dyn IndexReader>> {
+        self.get_with_io_stats(None).await
+    }
+
+    pub(super) async fn get_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let open_io_stats = io_stats.clone();
         let reader = self
             .index_reader
             .get_or_try_init(|| async {
@@ -375,12 +393,18 @@ impl LazyIndexReader {
                         &self.store,
                         BTREE_PAGES_NAME,
                         self.reader_cache.as_ref(),
+                        open_io_stats,
                     )
                     .await
                 }
             })
             .await?;
-        Ok(reader.clone())
+        Ok(match io_stats {
+            Some(stats) => reader
+                .with_io_stats(stats)
+                .unwrap_or_else(|| reader.clone()),
+            None => reader.clone(),
+        })
     }
 }
 
@@ -391,6 +415,7 @@ struct LazyRangedIndexReader {
     store: Arc<dyn IndexStore>,
     ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
     reader_cache: Option<WeakLanceCache>,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
 }
 
 impl LazyRangedIndexReader {
@@ -404,6 +429,7 @@ impl LazyRangedIndexReader {
             store,
             ranges_to_files,
             reader_cache,
+            io_stats: None,
         }
     }
 
@@ -415,12 +441,24 @@ impl LazyRangedIndexReader {
                 .or_insert_with(|| Arc::new(OnceCell::new()))
                 .clone()
         };
+        let open_io_stats = self.io_stats.clone();
         let reader = reader_cell
             .get_or_try_init(|| async {
-                open_or_reuse_page_file(&self.store, file_name, self.reader_cache.as_ref()).await
+                open_or_reuse_page_file(
+                    &self.store,
+                    file_name,
+                    self.reader_cache.as_ref(),
+                    open_io_stats,
+                )
+                .await
             })
             .await?;
-        Ok(reader.clone())
+        Ok(match &self.io_stats {
+            Some(stats) => reader
+                .with_io_stats(stats.clone())
+                .unwrap_or_else(|| reader.clone()),
+            None => reader.clone(),
+        })
     }
 
     async fn get_reader_and_local_page_idx(
@@ -440,6 +478,16 @@ impl LazyRangedIndexReader {
 
 #[async_trait]
 impl IndexReader for LazyRangedIndexReader {
+    fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Option<Arc<dyn IndexReader>> {
+        Some(Arc::new(Self {
+            readers: self.readers.clone(),
+            store: self.store.clone(),
+            ranges_to_files: self.ranges_to_files.clone(),
+            reader_cache: self.reader_cache.clone(),
+            io_stats: Some(stats),
+        }))
+    }
+
     async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
         let (reader, local_page_idx) = self.get_reader_and_local_page_idx(n as u32).await?;
         reader
@@ -589,9 +637,9 @@ mod tests {
     use futures::stream;
     use lance_core::{ROW_ADDR, cache::LanceCache, utils::address::RowAddress};
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_select::RowAddrTreeMap;
-    use object_store::path::Path;
 
     use super::super::{BTreeIndex, BTreeLookup, Matches, train_btree_index};
     use crate::metrics::LocalMetricsCollector;
@@ -600,7 +648,7 @@ mod tests {
     #[tokio::test]
     async fn test_null_heavy_range_reads_projected_pages() {
         let store = Arc::new(LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::default(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,

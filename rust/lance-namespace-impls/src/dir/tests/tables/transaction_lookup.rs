@@ -3,12 +3,13 @@
 
 use super::*;
 use futures::stream::BoxStream;
-use lance_io::object_store::{ObjectStoreProvider, WrappingObjectStore};
-use lance_namespace::models::DescribeTransactionRequest;
-use object_store::{
+use lance_io::storage::StorageProvider;
+use lance_io::storage::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutPayload, PutResult, Result as OSResult,
+    PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
+    RenameOptions, Result as OSResult,
 };
+use lance_namespace::models::DescribeTransactionRequest;
 
 const IO_PARALLELISM: usize = 4;
 
@@ -44,7 +45,7 @@ impl Drop for InFlightLookup<'_> {
 
 #[derive(Debug)]
 struct ProbeStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     probe: Arc<LookupProbe>,
 }
 
@@ -55,7 +56,7 @@ impl std::fmt::Display for ProbeStore {
 }
 
 #[async_trait]
-impl OSObjectStore for ProbeStore {
+impl StorageBackend for ProbeStore {
     async fn put_opts(
         &self,
         path: &Path,
@@ -84,7 +85,7 @@ impl OSObjectStore for ProbeStore {
             .peak_in_flight
             .fetch_max(in_flight, Ordering::SeqCst);
         if self.probe.failing_manifest.lock().unwrap().as_deref() == path.filename() {
-            return Err(ObjectStoreError::Generic {
+            return Err(StorageError::Generic {
                 store: "ProbeStore",
                 source: "injected lookup failure".into(),
             });
@@ -92,6 +93,14 @@ impl OSObjectStore for ProbeStore {
         // Let every lookup in the window start before any of them finishes.
         tokio::task::yield_now().await;
         self.inner.get_opts(path, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> OSResult<Vec<Bytes>> {
+        self.inner.get_ranges(path, ranges).await
     }
 
     fn delete_stream(
@@ -105,6 +114,22 @@ impl OSObjectStore for ProbeStore {
         self.inner.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
@@ -112,50 +137,41 @@ impl OSObjectStore for ProbeStore {
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
     }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> OSResult<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
 }
 
 #[derive(Debug)]
 struct ProbeProvider(Arc<LookupProbe>);
 
 #[async_trait]
-impl ObjectStoreProvider for ProbeProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        let params = ObjectStoreParams {
+impl StorageProvider for ProbeProvider {
+    async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
+        let params = StorageParams {
             io_parallelism: Some(IO_PARALLELISM),
             ..params.clone()
         };
-        let mut store = FileStoreProvider.new_store(base_path, &params).await?;
-        store.apply_wrapper(self);
-        Ok(store)
+        let mut config = FileStoreProvider.new_backend(base_path, &params).await?;
+        config.backend = Arc::new(ProbeStore {
+            inner: config.backend,
+            probe: self.0.clone(),
+        });
+        config.io_parallelism = IO_PARALLELISM;
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
         FileStoreProvider.extract_path(url)
     }
 
-    fn calculate_object_store_prefix(
+    fn calculate_storage_prefix(
         &self,
         url: &Url,
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
-        FileStoreProvider.calculate_object_store_prefix(url, storage_options)
-    }
-}
-
-impl WrappingObjectStore for ProbeProvider {
-    fn wrap(&self, _: &str, inner: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
-        Arc::new(ProbeStore {
-            inner,
-            probe: self.0.clone(),
-        })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _: &str,
-        lister: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(lister)
+        FileStoreProvider.calculate_storage_prefix(url, storage_options)
     }
 }
 
@@ -180,7 +196,7 @@ async fn test_describe_transaction_reads_older_versions_concurrently() {
     assert_eq!(dataset.version().version, NUM_VERSIONS);
 
     let probe = Arc::new(LookupProbe::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("file", Arc::new(ProbeProvider(probe.clone())));
     let reader = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
         .session(Arc::new(Session::new(0, 0, registry)))

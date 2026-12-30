@@ -89,8 +89,18 @@ pub async fn execute_delete_plan(
     let (mut spool, counts) = verify_outputs(header, streams).await?;
     let tags = Arc::new(RetentionTags::resolve(dataset).await?);
     let branches = dataset.branches().list().await?;
-    if plan::protection(dataset, tags.clone(), &branches, None).await? != header.options.protection
-    {
+    // Retain only the owners' read versions from the same listing we fence.
+    let versions: HashMap<_, _> = header
+        .owners
+        .iter()
+        .map(|owner| (owner.base.as_str(), owner.read_version))
+        .collect();
+    let (protection, anchors) =
+        plan::protection(dataset, tags.clone(), &branches, |base, version| {
+            versions.get(base.as_ref()) == Some(&version)
+        })
+        .await?;
+    if protection != header.options.protection {
         return Err(Error::Cleanup {
             message: "Cleanup protection snapshot changed since planning".into(),
         });
@@ -103,7 +113,13 @@ pub async fn execute_delete_plan(
     });
     let mut datasets = Vec::with_capacity(header.owners.len());
     for owner in &header.owners {
-        datasets.push(owner.open(dataset).await?);
+        let ds = owner.open(dataset).await?;
+        let locations = anchors
+            .get(&ds.table_state.base)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        crate::dataset::version_retention::verify_cleanup_snapshot(&ds, locations).await?;
+        datasets.push(ds);
     }
     let mut sweeps = BTreeMap::new();
     for (owner, ds) in header.owners.iter().zip(&datasets) {
@@ -198,6 +214,7 @@ pub async fn execute_delete_plan(
                         ExpiredManifest {
                             version: manifest.version,
                             size_bytes: Some(record.size),
+                            cache_location: None,
                         },
                     );
                 }

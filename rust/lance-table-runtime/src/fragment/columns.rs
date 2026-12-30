@@ -14,8 +14,8 @@ use lance_core::{
     datatypes::{NullabilityComparison, Schema, SchemaCompareOptions},
 };
 use lance_file::{version::ConcreteFileVersion, writer::FileWriterOptions};
+use lance_io::storage::Path;
 use lance_table::transaction::DataReplacementGroup;
-use object_store::path::Path;
 
 use crate::blob::{BlobWriteSources, logical_to_prepared_blob_schema};
 use crate::write::{SeedCollector, WriteSeedHook, open_update_writer_with_options, writes_blob_v2};
@@ -66,15 +66,11 @@ pub async fn discard_staged_file(dataset: &Table, path: &Path) {
         .filename()
         .and_then(|name| name.strip_suffix(".lance"))
         .map(|stem| dataset.data_dir().join(stem))
-        && let Err(delete_error) = dataset
-            .state
-            .object_store
-            .remove_dir_all(stem.clone())
-            .await
+        && let Err(delete_error) = dataset.state.storage.remove_dir_all(stem.clone()).await
     {
         log::warn!("failed to delete staged blob sidecars '{stem}': {delete_error}");
     }
-    if let Err(delete_error) = dataset.state.object_store.delete(path).await {
+    if let Err(delete_error) = dataset.state.storage.delete(path).await {
         log::warn!("failed to delete staged column file '{path}': {delete_error}");
     }
 }

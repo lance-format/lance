@@ -8,8 +8,8 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int32Type, Int64Type};
 use arrow_array::{
-    FixedSizeListArray, Float32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
-    record_batch,
+    Array, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, RecordBatchIterator,
+    StringArray, record_batch,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::prelude::SessionContext;
@@ -30,7 +30,9 @@ use datafusion_substrait::substrait::proto::{
         simple_extension_declaration::{ExtensionFunction, MappingType},
     },
     function_argument::ArgType,
+    plan_rel,
     rel::RelType,
+    rel_common::{Emit, EmitKind},
     sort_field::{SortDirection, SortKind},
 };
 use futures::{StreamExt, TryStreamExt, stream};
@@ -252,6 +254,121 @@ async fn create_numeric_dataset(uri: &str, num_fragments: u32, rows_per_fragment
         )
         .await
         .unwrap()
+}
+
+#[rstest]
+#[case::direct(false, None, false)]
+#[case::identity(false, Some(&[0, 1][..]), false)]
+#[case::swapped(false, Some(&[1, 0][..]), false)]
+#[case::projected(false, Some(&[1][..]), false)]
+#[case::group_key_order(true, Some(&[1, 0, 2][..]), false)]
+#[case::group_measure_order(true, Some(&[0, 1, 3, 2][..]), false)]
+#[case::hidden_group_key(true, Some(&[0, 2][..]), true)]
+#[case::interleaved_group_key(true, Some(&[0, 2, 1, 3][..]), true)]
+#[case::repeated_measure(false, Some(&[1, 1][..]), true)]
+#[case::no_outputs(false, Some(&[][..]), true)]
+#[tokio::test]
+async fn substrait_aggregate_emit(
+    #[case] grouped: bool,
+    #[case] mapping: Option<&[i32]>,
+    #[case] unsupported: bool,
+) -> crate::Result<()> {
+    let ds = create_numeric_dataset("memory://", 2, 3).await;
+    let (keys, groups, names) = if grouped {
+        (
+            vec![field_ref(2), field_ref(0)],
+            vec![Grouping {
+                expression_references: vec![0, 1],
+                ..Default::default()
+            }],
+            vec!["category", "id", "rows", "total"],
+        )
+    } else {
+        (vec![], vec![], vec!["rows", "total"])
+    };
+    let bytes = create_aggregate_rel(
+        vec![count_star_measure(1), simple_agg_measure(2, 0)],
+        keys,
+        groups,
+        vec![agg_extension(1, "count"), agg_extension(2, "sum")],
+        names.iter().map(|&s| s.into()).collect(),
+    );
+    let mut direct = ds.scan();
+    direct.aggregate(AggregateExpr::substrait(bytes.clone()))?;
+    let direct = direct.try_into_batch().await?;
+    let mut plan = Plan::decode(bytes.as_slice())?;
+    let indices = if let Some(mapping) = mapping {
+        let Some(plan_rel::RelType::Root(root)) = &mut plan.relations[0].rel_type else {
+            unreachable!()
+        };
+        let Some(RelType::Aggregate(agg)) = &mut root.input.as_mut().unwrap().rel_type else {
+            unreachable!()
+        };
+        agg.common.get_or_insert_default().emit_kind = Some(EmitKind::Emit(Emit {
+            output_mapping: mapping.to_vec(),
+        }));
+        let indices: Vec<_> = mapping.iter().map(|&i| i as usize).collect();
+        root.names = if mapping == [1, 1] {
+            vec!["total".into(), "same_total".into()]
+        } else {
+            indices.iter().map(|&i| names[i].into()).collect()
+        };
+        indices
+    } else {
+        (0..names.len()).collect()
+    };
+
+    let mut scan = ds.scan();
+    let parsed = scan.aggregate(AggregateExpr::substrait(plan.encode_to_vec()));
+    if unsupported {
+        let Err(error) = parsed else {
+            panic!("unexpectedly accepted {mapping:?}");
+        };
+        assert!(
+            matches!(error, crate::Error::NotSupported { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("output mapping"), "{error}");
+        return Ok(());
+    }
+    parsed?;
+    let canonical = |batch: RecordBatch| -> crate::Result<_> {
+        if grouped {
+            let order = arrow::compute::sort_to_indices(&batch["id"], None, None)?;
+            Ok(arrow::compute::take_record_batch(&batch, &order)?)
+        } else {
+            Ok(batch)
+        }
+    };
+    assert_eq!(direct.num_rows(), if grouped { 6 } else { 1 });
+    if !grouped {
+        assert_eq!(direct["rows"].as_primitive::<Int64Type>().value(0), 6);
+        assert_eq!(direct["total"].as_primitive::<Int64Type>().value(0), 15);
+    }
+    let expected = canonical(direct.project(&indices)?)?;
+    assert_eq!(canonical(scan.try_into_batch().await?)?, expected);
+    let plan = scan
+        .plan_aggregate_splits(&SplitOptions {
+            max_rows: Some(3),
+            max_bytes: None,
+        })
+        .await?;
+    assert_eq!(plan.splits().len(), 2);
+    let workers = stream::iter(plan.splits().to_vec())
+        .then(move |split| {
+            let scan = scan.clone();
+            async move { scan.execute_aggregate_split(&split).await }
+        })
+        .try_flatten();
+    let merged = plan.merge(workers)?.try_collect::<Vec<_>>().await?;
+    assert_eq!(
+        canonical(arrow::compute::concat_batches(
+            &merged[0].schema(),
+            &merged
+        )?)?,
+        expected
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1007,6 +1124,240 @@ async fn test_distinct_aggregate_splits_from_substrait(
             assert!(merged[name].is_null(0));
         }
     }
+}
+
+#[rstest]
+#[tokio::test]
+async fn dispersion_aggregate_splits_from_substrait(#[values(false, true)] grouped: bool) {
+    let data = record_batch!(
+        ("k", Int32, [1, 1, 2, 1, 3, 2, 3]),
+        (
+            "x",
+            Int32,
+            [Some(2), Some(4), Some(7), Some(12), None, None, None]
+        )
+    )
+    .unwrap();
+    let schema = data.schema();
+    let ctx = SessionContext::new();
+    ctx.register_batch("source", data.clone()).unwrap();
+    let functions = "VAR_SAMP(x), VAR_POP(x), STDDEV_SAMP(x), STDDEV_POP(x)";
+    let sql = if grouped {
+        format!("SELECT k, {functions} FROM source GROUP BY k")
+    } else {
+        format!("SELECT {functions} FROM source")
+    };
+    let query = ctx.sql(&sql).await.unwrap();
+    let bytes = to_substrait_plan(query.logical_plan().inputs()[0], &ctx.state())
+        .unwrap()
+        .encode_to_vec();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(data)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut scan = ds.scan();
+    scan.aggregate(AggregateExpr::substrait(bytes)).unwrap();
+    let unsplit = scan.try_into_batch().await.unwrap();
+    let plan = scan
+        .plan_aggregate_splits(&SplitOptions {
+            max_rows: Some(3),
+            max_bytes: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(plan.splits().len(), 3);
+    let worker = scan.clone();
+    let partials = stream::iter(plan.splits().to_vec().into_iter().rev())
+        .then(move |split| {
+            let worker = worker.clone();
+            async move { worker.execute_aggregate_split(&split).await }
+        })
+        .try_flatten();
+    let batches = plan
+        .merge(partials)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let merged = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(merged.schema(), unsplit.schema());
+    for batch in [&unsplit, &merged] {
+        assert_eq!(batch.num_rows(), if grouped { 3 } else { 1 });
+        for row in 0..batch.num_rows() {
+            let (sample, population): (Option<f64>, Option<f64>) = if grouped {
+                match batch["k"].as_primitive::<Int32Type>().value(row) {
+                    1 => (Some(28.0), Some(56.0 / 3.0)), // [2, 4, 12]
+                    2 => (None, Some(0.0)),              // one non-null value
+                    3 => (None, None),                   // all nulls
+                    key => panic!("unexpected group {key}"),
+                }
+            } else {
+                (Some(56.75 / 3.0), Some(56.75 / 4.0)) // [2, 4, 7, 12]
+            };
+            let expected = [
+                sample,
+                population,
+                sample.map(f64::sqrt),
+                population.map(f64::sqrt),
+            ];
+            for (i, expected) in expected.into_iter().enumerate() {
+                let column = i + usize::from(grouped);
+                let values = batch.column(column).as_primitive::<Float64Type>();
+                assert_eq!(
+                    values.is_null(row),
+                    expected.is_none(),
+                    "column {column}, row {row}"
+                );
+                if let Some(expected) = expected {
+                    let actual = values.value(row);
+                    assert!(
+                        (actual - expected).abs() < 1e-10,
+                        "column {column}: {actual} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn pairwise_aggregate_splits_from_substrait(#[values(false, true)] grouped: bool) {
+    let data = record_batch!(
+        ("k", Int32, [1, 1, 2, 3, 1, 2, 3, 4, 1, 4, 2]),
+        (
+            "x",
+            Int32,
+            [
+                Some(2),
+                Some(4),
+                Some(7),
+                None,
+                Some(12),
+                None,
+                Some(9),
+                Some(5),
+                Some(30),
+                Some(5),
+                None
+            ]
+        ),
+        (
+            "y",
+            Float64,
+            [
+                Some(4.0),
+                Some(8.0),
+                Some(3.0),
+                Some(4.0),
+                Some(24.0),
+                Some(2.0),
+                None,
+                Some(2.0),
+                None,
+                Some(6.0),
+                None
+            ]
+        )
+    )
+    .unwrap();
+    let schema = data.schema();
+    let ctx = SessionContext::new();
+    ctx.register_batch("source", data.clone()).unwrap();
+    let sql = if grouped {
+        "SELECT k, COVAR_SAMP(x,y), COVAR_POP(x,y) FROM source GROUP BY k"
+    } else {
+        "SELECT CORR(x,y), COVAR_SAMP(x,y), COVAR_POP(x,y), CORR(x,-y), CORR(x,1.0), CORR(x,y) FILTER (WHERE k = 2), CORR(x,y) FILTER (WHERE k = 3) FROM source"
+    };
+    let query = ctx.sql(sql).await.unwrap();
+    let bytes = to_substrait_plan(query.logical_plan().inputs()[0], &ctx.state())
+        .unwrap()
+        .encode_to_vec();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(data)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut scan = ds.scan();
+    scan.aggregate(AggregateExpr::substrait(bytes)).unwrap();
+    let unsplit = scan.try_into_batch().await.unwrap();
+
+    let check = |batch: &RecordBatch| {
+        assert_eq!(batch.num_rows(), if grouped { 4 } else { 1 });
+        for row in 0..batch.num_rows() {
+            let expected = if grouped {
+                match batch["k"].as_primitive::<Int32Type>().value(row) {
+                    1 => vec![Some(56.0), Some(112.0 / 3.0)],
+                    2 => vec![None, Some(0.0)],      // one pair
+                    3 => vec![None, None],           // no paired non-null inputs
+                    4 => vec![Some(0.0), Some(0.0)], // constant x
+                    key => panic!("unexpected group {key}"),
+                }
+            } else {
+                // Six non-null pairs: sums x=35, y=47, xy=389, x^2=263, y^2=705.
+                let cross = 389.0 - 35.0 * 47.0 / 6.0;
+                let xx: f64 = 263.0 - 35.0 * 35.0 / 6.0;
+                let yy: f64 = 705.0 - 47.0 * 47.0 / 6.0;
+                let corr = cross / (xx * yy).sqrt();
+                vec![
+                    Some(corr),
+                    Some(cross / 5.0),
+                    Some(cross / 6.0),
+                    Some(-corr),
+                    None, // constant argument
+                    None, // one pair
+                    None, // no paired non-null inputs
+                ]
+            };
+            for (i, expected) in expected.into_iter().enumerate() {
+                let column = i + usize::from(grouped);
+                let values = batch.column(column).as_primitive::<Float64Type>();
+                assert_eq!(
+                    values.is_null(row),
+                    expected.is_none(),
+                    "column {column}, row {row}"
+                );
+                if let Some(expected) = expected {
+                    let actual = values.value(row);
+                    assert!(
+                        (actual - expected).abs() < 1e-10,
+                        "column {column}: {actual} != {expected}"
+                    );
+                }
+            }
+        }
+    };
+    check(&unsplit);
+
+    let plan = scan
+        .plan_aggregate_splits(&SplitOptions {
+            max_rows: Some(4),
+            max_bytes: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(plan.splits().len(), 3);
+    let worker = scan.clone();
+    let partials = stream::iter(plan.splits().to_vec().into_iter().rev())
+        .then(move |split| {
+            let worker = worker.clone();
+            async move { worker.execute_aggregate_split(&split).await }
+        })
+        .try_flatten();
+    let batches = plan
+        .merge(partials)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let merged = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(merged.schema(), unsplit.schema());
+    check(&merged);
 }
 
 #[tokio::test]

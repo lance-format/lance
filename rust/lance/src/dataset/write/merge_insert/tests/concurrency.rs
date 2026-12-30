@@ -316,7 +316,7 @@ async fn test_merge_insert_concurrency(#[case] timeout: Duration) {
 
     // Increase likelihood of contention by throttling the store
     let throttled = Arc::new(ThrottledStoreWrapper {
-        config: ThrottleConfig {
+        config: DelayConfig {
             // For benchmarking: Increase this to simulate object storage.
             wait_list_per_call: Duration::from_millis(20),
             wait_get_per_call: Duration::from_millis(20),
@@ -328,8 +328,8 @@ async fn test_merge_insert_concurrency(#[case] timeout: Duration) {
 
     let mut dataset = InsertBuilder::new("memory://")
         .with_params(&WriteParams {
-            store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled.clone()),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![throttled.clone()],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -353,8 +353,8 @@ async fn test_merge_insert_concurrency(#[case] timeout: Duration) {
         let handle = tokio::task::spawn(async move {
             let dataset = DatasetBuilder::from_uri("memory://")
                 .with_read_params(ReadParams {
-                    store_options: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(throttled_ref.clone()),
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![throttled_ref.clone()],
                         ..Default::default()
                     }),
                     session: Some(session_ref.clone()),
@@ -446,7 +446,7 @@ async fn test_merge_insert_large_concurrent() {
 
     // Adding latency helps ensure we get contention
     let throttled = Arc::new(ThrottledStoreWrapper {
-        config: ThrottleConfig {
+        config: DelayConfig {
             wait_list_per_call: Duration::from_millis(10),
             wait_get_per_call: Duration::from_millis(10),
             ..Default::default()
@@ -456,8 +456,8 @@ async fn test_merge_insert_large_concurrent() {
 
     let dataset = InsertBuilder::new("memory://")
         .with_params(&WriteParams {
-            store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled.clone()),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![throttled.clone()],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -517,8 +517,8 @@ async fn test_merge_insert_large_concurrent() {
     );
     let dataset2 = DatasetBuilder::from_uri("memory://")
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled.clone()),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![throttled.clone()],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -614,7 +614,7 @@ async fn test_merge_insert_updates_indices() {
             let id_frags_bitmap = RoaringBitmap::from_iter(id_frags.iter().copied());
             // Check the effective bitmap (raw bitmap intersected with existing fragments)
             let effective_bitmap = id_index
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .effective_fragment_bitmap(dataset.fragment_bitmap())
                 .unwrap();
             assert_eq!(effective_bitmap, id_frags_bitmap);
         }
@@ -631,7 +631,7 @@ async fn test_merge_insert_updates_indices() {
             let value_frags_bitmap = RoaringBitmap::from_iter(value_frags.iter().copied());
             // Check the effective bitmap (raw bitmap intersected with existing fragments)
             let effective_bitmap = value_index
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .effective_fragment_bitmap(dataset.fragment_bitmap())
                 .unwrap();
             assert_eq!(effective_bitmap, value_frags_bitmap);
         }
@@ -645,7 +645,7 @@ async fn test_merge_insert_updates_indices() {
         // The other_value index retains its original bitmap [0,1,2,3] since
         // partial merges that don't modify other_value won't prune it.
         let effective_bitmap = other_value_index
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .unwrap();
 
         // The effective bitmap is the intersection of the index's original bitmap
@@ -653,11 +653,14 @@ async fn test_merge_insert_updates_indices() {
         // partial merges, it retains its validity for fragments it was originally trained on
         // that still exist in the dataset.
         let index_bitmap = other_value_index.fragment_bitmap.as_ref().unwrap();
-        let expected_bitmap = index_bitmap & dataset.table_state.fragment_bitmap.as_ref();
+        let expected_bitmap = index_bitmap & dataset.fragment_bitmap().as_ref();
         assert_eq!(
-            effective_bitmap, expected_bitmap,
+            effective_bitmap,
+            expected_bitmap,
             "other_value index effective bitmap should be intersection. index_bitmap: {:?}, dataset_fragments: {:?}, effective_bitmap: {:?}",
-            index_bitmap, dataset.table_state.fragment_bitmap, effective_bitmap
+            index_bitmap,
+            dataset.fragment_bitmap(),
+            effective_bitmap
         );
     };
 
@@ -761,7 +764,7 @@ async fn test_upsert_concurrent_full_frag() {
 
     // Increase likelihood of contention by throttling the store
     let throttled = Arc::new(ThrottledStoreWrapper {
-        config: ThrottleConfig {
+        config: DelayConfig {
             wait_list_per_call: Duration::from_millis(5),
             wait_get_per_call: Duration::from_millis(5),
             wait_put_per_call: Duration::from_millis(5),
@@ -772,8 +775,8 @@ async fn test_upsert_concurrent_full_frag() {
 
     let mut dataset = InsertBuilder::new("memory://")
         .with_params(&WriteParams {
-            store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled.clone()),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![throttled.clone()],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -1063,7 +1066,7 @@ async fn test_transaction_inserted_rows_filter_roundtrip(
         .unwrap();
     let tx_path = committed.manifest().transaction_file.clone().unwrap();
     let tx_read = read_transaction_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset.table_state.base,
         &tx_path,
     )
@@ -1868,11 +1871,26 @@ async fn test_merge_insert_conflict_with_update_without_filter() {
     );
 }
 
-/// Test that merge_insert with bloom filter fails when committing against
-/// an Append operation. We can't determine if the appended rows conflict
-/// with our inserted rows.
+/// Stable-ID index joins keep the legacy probe's append behavior. Other
+/// plans keep their existing primary-key conflict checks.
+#[rstest::rstest]
+#[case::upsert(false, WhenNotMatched::InsertAll, WhenNotMatchedBySource::Keep, false)]
+#[case::indexed_stable_upsert(true, WhenNotMatched::InsertAll, WhenNotMatchedBySource::Keep, false)]
+#[case::indexed_stable_update(true, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Keep, true)]
+#[case::update(false, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Keep, false)]
+#[case::update_and_delete(
+    false,
+    WhenNotMatched::DoNothing,
+    WhenNotMatchedBySource::Delete,
+    false
+)]
 #[tokio::test]
-async fn test_merge_insert_conflict_with_append() {
+async fn test_merge_insert_conflict_with_append(
+    #[case] indexed_stable: bool,
+    #[case] unmatched: WhenNotMatched,
+    #[case] by_source: WhenNotMatchedBySource,
+    #[case] can_rebase: bool,
+) {
     // Create schema with unenforced primary key on "id" column
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::UInt32, false).with_metadata(std::collections::HashMap::from([
@@ -1883,74 +1901,89 @@ async fn test_merge_insert_conflict_with_append() {
         ])),
         Field::new("value", DataType::UInt32, false),
     ]));
-    let initial = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(vec![0, 1, 2, 3])),
-            Arc::new(UInt32Array::from(vec![0, 0, 0, 0])),
-        ],
-    )
-    .unwrap();
-
-    let dataset = InsertBuilder::new("memory://")
-        .execute(vec![initial])
+    let batch = |ids: Vec<u32>, value: u32| {
+        let values = vec![value; ids.len()];
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(ids)),
+                Arc::new(UInt32Array::from(values)),
+            ],
+        )
+        .unwrap()
+    };
+    let mut dataset = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            enable_stable_row_ids: indexed_stable,
+            ..Default::default()
+        })
+        .execute(vec![batch(vec![0, 1, 2, 3], 0)])
         .await
         .unwrap();
+    if indexed_stable {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
     let dataset = Arc::new(dataset);
 
-    // Create merge insert job based on version 1
-    let batch1 = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(vec![100])),
-            Arc::new(UInt32Array::from(vec![1])),
-        ],
-    )
-    .unwrap();
-
-    let b1 = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()])
+    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
-        .when_not_matched(WhenNotMatched::InsertAll)
+        .when_not_matched(unmatched)
+        .when_not_matched_by_source(by_source)
         .conflict_retries(0)
         .try_build()
         .unwrap();
+    if indexed_stable {
+        let plan = job.explain_plan(None, false).await.unwrap();
+        assert!(plan.contains("IndexJoin"), "{plan}");
+    }
 
-    // Append commits first (creates version 2)
-    let append_batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(vec![50])),
-            Arc::new(UInt32Array::from(vec![2])),
-        ],
-    )
-    .unwrap();
-    let append_result = InsertBuilder::new(dataset.clone())
+    // Commit an unrelated append after the merge has taken its snapshot.
+    InsertBuilder::new(dataset)
         .with_params(&WriteParams {
             mode: WriteMode::Append,
             ..Default::default()
         })
-        .execute(vec![append_batch])
-        .await;
-    assert!(append_result.is_ok(), "Append should succeed");
+        .execute(vec![batch(vec![50], 2)])
+        .await
+        .unwrap();
 
-    // Now merge insert tries to commit based on version 1, needs to rebase against version 2
-    let s1 = RecordBatchStreamAdapter::new(
-        schema.clone(),
-        futures::stream::iter(vec![Ok(batch1.clone())]),
-    );
-    let merge_result = b1.execute(Box::pin(s1) as SendableRecordBatchStream).await;
-
-    // Merge insert should fail with retryable conflict because it can't
-    // determine if Append added conflicting keys
-    assert!(
-        matches!(
-            merge_result,
-            Err(crate::Error::TooMuchWriteContention { .. })
-        ),
-        "Expected TooMuchWriteContention (retryable conflict exhausted), got: {:?}",
-        merge_result
-    );
+    // Key 1 matches, while key 100 can only be inserted by the upsert.
+    let result = job.execute_batches(vec![batch(vec![1, 100], 1)]).await;
+    if !can_rebase {
+        assert!(
+            matches!(&result, Err(Error::TooMuchWriteContention { message, .. }) if message.contains("0 retries")),
+            "{result:?}"
+        );
+    } else {
+        let (merged, stats) = result.unwrap();
+        assert_eq!(stats.num_attempts, 1);
+        assert_eq!(stats.num_updated_rows, 1);
+        assert_eq!(stats.num_inserted_rows, 0);
+        assert_eq!(
+            merged
+                .count_rows(Some("id = 1 AND value = 1".into()))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            merged
+                .count_rows(Some("id = 50 AND value = 2".into()))
+                .await
+                .unwrap(),
+            1
+        );
+    }
 }
 
 // Regression test: after a partial-schema merge_insert invalidates a fragment,
@@ -2192,8 +2225,8 @@ async fn test_merge_insert_cleans_up_data_on_apply_deletions_failure() {
 
     let dataset = DatasetBuilder::from_uri(&routed_uri)
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             }),
             ..Default::default()

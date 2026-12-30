@@ -39,8 +39,15 @@
 //! Otherwise we will leave the file unless delete_unverified is set to true.
 //! (which should only be done if the caller can guarantee there are no updates
 //! happening at the same time)
+//!
+//! When a version policy expires a manifest that the listing shows was written
+//! before that 7-day threshold, cleanup does not read it: every file it names is
+//! older still, so the age rule already covers them. If copying or migrating a
+//! manifest made it look older than a file it names, that file is kept until it
+//! reaches the threshold itself.
 
 mod branches;
+mod cache_reclamation;
 mod deletion;
 pub mod distributed;
 mod expiry;
@@ -80,12 +87,12 @@ use lance_core::{
         tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS},
     },
 };
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
     io::commit::{ManifestLocation, ManifestNamingScheme},
 };
-use object_store::path::Path;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     path::PathBuf,
@@ -112,14 +119,14 @@ struct ReferencedFiles {
 #[derive(Default)]
 struct BaseDataReferences {
     directories: HashMap<u32, Path>,
-    bases_with_different_path_encoding: HashMap<u32, Arc<ObjectStore>>,
+    bases_with_different_path_encoding: HashMap<u32, Arc<Storage>>,
     local_external_data: Vec<((String, u32), LocalExternalData)>,
     skip_local_data_gc: bool,
 }
 
 #[derive(Clone, Debug)]
 struct LocalExternalData {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     paths: HashSet<Path>,
     sidecar_dirs: HashSet<Path>,
 }
@@ -373,23 +380,7 @@ fn staging_manifest_version(relative_path: &Path) -> Option<u64> {
         return None;
     }
 
-    let filename = filename.as_ref();
-    let uuid_start = filename.len().checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
-    if uuid_start == 0 || filename.as_bytes().get(uuid_start - 1) != Some(&b'-') {
-        return None;
-    }
-    let (Some(manifest_filename), Some(uuid_suffix)) =
-        (filename.get(..uuid_start - 1), filename.get(uuid_start..))
-    else {
-        return None;
-    };
-
-    if uuid::Uuid::parse_str(uuid_suffix).is_err() {
-        return None;
-    }
-    ManifestNamingScheme::parse_detached_version(manifest_filename).or_else(|| {
-        ManifestNamingScheme::detect_scheme(manifest_filename)?.parse_version(manifest_filename)
-    })
+    ManifestNamingScheme::parse_staging_version(filename.as_ref())
 }
 
 struct DeleteExecution {
@@ -467,6 +458,9 @@ struct CleanupTask<'a> {
 #[derive(Clone, Debug)]
 struct ExpiredManifest {
     version: u64,
+    // Distributed delete records lack the listing's ETag, so only local
+    // cleanup can reconstruct the exact session cache keys.
+    cache_location: Option<ManifestLocation>,
     /// Size from the manifest listing. `None` means it must be fetched before it can
     /// be counted in `RemovalStats::bytes_removed`.
     size_bytes: Option<u64>,
@@ -475,6 +469,7 @@ struct ExpiredManifest {
 /// Information about the dataset that we learn by inspecting all of the manifests
 #[derive(Debug, Default)]
 struct CleanupInspection {
+    verified_read_version: bool,
     column_plan: managed_blobs::ColumnPlan,
     file_summaries: managed_blobs::FileSummaries,
     summary_hits: u64,
@@ -517,9 +512,10 @@ struct CleanupInspection {
     skip_frag_reuse_gc: bool,
     /// MemWAL `dir_id` inspected on the initiating snapshot before scanning manifests.
     inspected_mem_wal_dir_id: Option<String>,
-    /// Unverified `_blobs/` objects at or after this watermark are kept, overriding `delete_unverified`.
+    /// `_blobs/` objects at or after this watermark are kept, overriding
+    /// `delete_unverified`, and with a MemWAL index even when verified.
     mem_wal_blobs_watermark: Option<DateTime<Utc>>,
-    /// Fail-closed veto: skip unverified `_blobs/` orphan collection for this run.
+    /// Fail-closed veto: keep every `_blobs/` object for this run.
     mem_wal_skip_blobs_orphan_gc: bool,
     /// MemWAL index entry UUIDs already verified to match `inspected_mem_wal_dir_id`,
     /// avoiding repeated protobuf decodes across retained manifests.
@@ -546,7 +542,7 @@ impl CleanupInspection {
         }
     }
 
-    /// Retained-manifest floor of the cutoff for `read_dir_all(..., unmodified_since)`.
+    /// Retained-manifest floor of the cutoff for `ListOptions::with_unmodified_since`.
     ///
     /// When every retained version is newer than every deleted one, the files of
     /// deleted versions are all at or below this floor. A tagged old version (or
@@ -906,7 +902,7 @@ impl<'a> CleanupTask<'a> {
         } else if delete_execution.is_none() {
             let concurrency = operation
                 .delete_concurrency
-                .unwrap_or_else(|| operation.dataset.table_state.object_store.io_parallelism());
+                .unwrap_or_else(|| operation.dataset.table_state.storage.io_parallelism());
             validate_delete_concurrency(concurrency)?;
             delete_execution = Some(Arc::new(DeleteExecution {
                 concurrency,
@@ -921,7 +917,7 @@ impl<'a> CleanupTask<'a> {
         }
         let managed_scan_permits = managed_scan_permits.unwrap_or_else(|| {
             Arc::new(Semaphore::new(
-                operation.dataset.table_state.object_store.io_parallelism(),
+                operation.dataset.table_state.storage.io_parallelism(),
             ))
         });
         Ok(Self {
@@ -1205,17 +1201,17 @@ impl<'a> CleanupTask<'a> {
             inspection.cached_reference_bytes = self.payload_merge.memory_budget_bytes / 4;
         }
         inspection.payloads.lock().await.config = self.payload_merge;
-        if !self.fast_path {
-            let guard = mem_wal::MemWalBlobsGuard::inspect(
-                self.dataset,
-                self.discovery_start,
-                self.unverified_min_age,
-            )
-            .await;
-            inspection.inspected_mem_wal_dir_id = guard.dir_id;
-            inspection.mem_wal_blobs_watermark = guard.watermark;
-            inspection.mem_wal_skip_blobs_orphan_gc = guard.skip_orphan_gc;
-        }
+        // The fast path needs the guard too: an expired manifest can verify a
+        // payload that a MemWAL SSTable still names.
+        let guard = mem_wal::MemWalBlobsGuard::inspect(
+            self.dataset,
+            self.discovery_start,
+            self.unverified_min_age,
+        )
+        .await;
+        inspection.inspected_mem_wal_dir_id = guard.dir_id;
+        inspection.mem_wal_blobs_watermark = guard.watermark;
+        inspection.mem_wal_skip_blobs_orphan_gc = guard.skip_orphan_gc;
         if !referenced_branches.is_empty() {
             let _phase = telemetry::PhaseTimer::start("branch_lineage");
             inspection = self
@@ -1233,7 +1229,8 @@ impl<'a> CleanupTask<'a> {
             .with_branch_held(branch_held);
         let inspection = {
             let _phase = telemetry::PhaseTimer::start("manifest_sweep");
-            self.process_manifests(&expiry, inspection).await?
+            self.process_manifests(&expiry, Some(verification_threshold), inspection)
+                .await?
         };
 
         if self.policy.error_if_tagged_old_versions && !inspection.tagged_old_versions.is_empty() {
@@ -1271,9 +1268,12 @@ pub struct CleanupPolicy {
     /// transaction and deletion files of a failed commit, even if they are recent.
     /// Only safe when no other operation is in progress on the dataset.
     ///
-    /// Exception: on a table with a MemWAL, objects under `_blobs/` that may
-    /// belong to data not yet compacted into the table are kept regardless of
-    /// this flag. Compact the MemWAL and run cleanup again to reclaim them.
+    /// Exception: objects under `_blobs/` modified within the Blob v2 upload
+    /// deadline (five minutes by default) before cleanup starts are kept
+    /// regardless of this flag or the unverified minimum age, because a MemWAL
+    /// writer may not have recorded them yet. On a table with a MemWAL, cleanup
+    /// also keeps those that may belong to data not yet compacted into the
+    /// table. Compact the MemWAL and run cleanup again to reclaim them.
     pub delete_unverified: bool,
     /// If true, return an Error if a tagged version is old
     pub error_if_tagged_old_versions: bool,
@@ -1324,11 +1324,26 @@ pub async fn auto_cleanup_hook(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<RemovalStats>> {
-    let Some(operation) = build_cleanup_operation(dataset, manifest, false).await? else {
+    let Some(operation) = auto_cleanup_prepare(dataset, manifest).await? else {
         return Ok(None);
     };
     // Bound the cleanup future's type depth in commit callers.
     Ok(Some(operation.execute().boxed().await?))
+}
+
+/// Evaluates the dataset's `lance.auto_cleanup` config and lists manifests
+/// to decide what, if anything, is eligible -- without deleting anything.
+///
+/// Split out from [`auto_cleanup_hook`] so a caller can bound just this step
+/// (listing-heavy, but never destructive) on its own, and always run the
+/// resulting [`CleanupOperation::execute`] to completion once it starts,
+/// rather than risk cutting off a delete that has already been submitted to
+/// the object store backend.
+pub async fn auto_cleanup_prepare<'a>(
+    dataset: &'a Dataset,
+    manifest: &Manifest,
+) -> Result<Option<CleanupOperation<'a>>> {
+    build_cleanup_operation(dataset, manifest, false).await
 }
 
 /// This is trigger when a parent branch is cleaning and `clean_referenced_branches` is set as true

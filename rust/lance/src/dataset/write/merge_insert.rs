@@ -49,6 +49,7 @@ use inserted_rows::KeyExistenceFilter;
 use super::{
     TargetBaseInfo, WriteMode, WriteParams, validate_and_resolve_target_bases_with_primary,
 };
+use crate::dataset::utils::trim_source_dictionaries;
 use crate::{
     Dataset, dataset::blob::BlobPayloadInventory, dataset::rowids::inline_row_lineage_max_bytes,
     dataset::transaction::Transaction, io::exec::Planner,
@@ -107,10 +108,11 @@ pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
 mod builder;
-mod exec;
+pub(in crate::dataset) mod exec;
 mod job;
 mod logical_plan;
 mod merger;
+mod route;
 mod row_ids;
 mod update_fragments;
 
@@ -252,6 +254,81 @@ pub fn create_duplicate_row_error(
     ))))
 }
 
+/// Error for a source row that matched a target row under `WhenMatched::Fail`.
+fn create_matched_row_error(
+    batch: &RecordBatch,
+    row_idx: usize,
+    on_columns: &[String],
+) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "Merge insert failed: found matching row with key values: {}",
+        format_key_values_on_columns(batch, row_idx, on_columns)
+    ))
+}
+
+/// Canonicalize top-level signed float zeros (`-0.0 -> +0.0`) to match
+/// DataFusion's `JoinKeyComparator`, without recursing into dictionaries.
+fn normalize_join_key_scalar(value: ScalarValue) -> ScalarValue {
+    type Float16Native =
+        <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native;
+    match value {
+        ScalarValue::Float16(Some(v)) if v == Float16Native::ZERO => {
+            ScalarValue::Float16(Some(Float16Native::ZERO))
+        }
+        ScalarValue::Float32(Some(0.0)) => ScalarValue::Float32(Some(0.0)),
+        ScalarValue::Float64(Some(0.0)) => ScalarValue::Float64(Some(0.0)),
+        other => other,
+    }
+}
+
+/// Extracts a normalized non-null join key for `row_idx`, returning `Ok(None)`
+/// if any key column is NULL (since NULL != NULL under SQL equality).
+fn extract_normalized_join_key(
+    batch: &RecordBatch,
+    row_idx: usize,
+    on_columns: &[String],
+) -> datafusion::common::Result<Option<Vec<ScalarValue>>> {
+    let mut key = Vec::with_capacity(on_columns.len());
+    for column_name in on_columns {
+        let column = batch.column_by_name(column_name).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "merge insert key column '{}' not found in source batch",
+                column_name
+            ))
+        })?;
+        let value = ScalarValue::try_from_array(column, row_idx)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        key.push(normalize_join_key_scalar(value));
+    }
+    Ok(Some(key))
+}
+
+/// Atomically adds `delta` to a skipped-duplicate counter, failing on `u64` overflow.
+fn add_skipped_duplicates_atomic(
+    counter: &AtomicU64,
+    delta: u64,
+) -> datafusion::common::Result<()> {
+    if delta == 0 {
+        return Ok(());
+    }
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let updated = current.checked_add(delta).ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "source duplicate count overflow at {} with batch count {}",
+                current, delta
+            ))
+        })?;
+        match counter.compare_exchange_weak(current, updated, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return Ok(()),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Tracks non-null join keys for source rows that will be inserted.
 ///
 /// NULL join keys are deliberately not tracked because merge insert uses SQL
@@ -269,20 +346,9 @@ impl InsertedKeyTracker {
         row_idx: usize,
         on_columns: &[String],
     ) -> datafusion::common::Result<bool> {
-        let mut key = Vec::with_capacity(on_columns.len());
-        for column_name in on_columns {
-            let column = batch.column_by_name(column_name).ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "merge insert key column '{}' not found in source batch",
-                    column_name
-                ))
-            })?;
-            let value = ScalarValue::try_from_array(column, row_idx)?;
-            if value.is_null() {
-                return Ok(true);
-            }
-            key.push(value);
-        }
+        let Some(key) = extract_normalized_join_key(batch, row_idx, on_columns)? else {
+            return Ok(true);
+        };
         Ok(self.keys.insert(key))
     }
 }
@@ -329,8 +395,8 @@ pub enum MergeInsertWriteMode {
     ///
     /// Errors if the merge cannot be expressed this way: it must update matched
     /// rows only (no inserts, no matched deletes, no delete-by-source) with a
-    /// source that omits at least one dataset column, carries at least one
-    /// column besides the join key, and carries no blob column.
+    /// source that omits at least one dataset column or struct field, carries
+    /// at least one column besides the join key, and carries no blob column.
     RewriteColumns,
 }
 
@@ -462,15 +528,15 @@ impl PartialOrd for PlanFileVersion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
-struct MergeInsertParams {
+pub(in crate::dataset) struct MergeInsertParams {
     // The column(s) to join on
-    on: Vec<String>,
+    pub(in crate::dataset) on: Vec<String>,
     // If true, then update all columns of the old data to the new data when there is a match
     when_matched: WhenMatched,
     // If true, then insert all columns of the new data when there is no match in the old data
     insert_not_matched: bool,
     // Controls whether data that is not matched by the source is deleted or not
-    delete_not_matched_by_source: WhenNotMatchedBySource,
+    pub(in crate::dataset) delete_not_matched_by_source: WhenNotMatchedBySource,
     conflict_retries: u32,
     // When the source is a one-shot stream and `conflict_retries > 0`, the source
     // is spilled (memory, then disk) so it can be replayed on each retry. Set to
@@ -491,6 +557,8 @@ struct MergeInsertParams {
     // Controls whether to use indices for the merge operation. Default is true.
     // Setting to false forces a full table scan even if an index exists.
     use_index: bool,
+    // Allow IndexJoin for eligible indexed merges. Independent of legacy index probes.
+    use_index_join: bool,
     // How the merged rows are written to disk. Default is `Auto`, which today
     // always rewrites whole rows.
     write_mode: MergeInsertWriteMode,
@@ -510,7 +578,39 @@ struct MergeInsertParams {
     data_storage_version: Option<PlanFileVersion>,
 }
 
+/// Resolve a top-level column identifier (which may be a literal `field.name` containing dots or
+/// backticks, or a quoted `field_path`) to its field ID without dropping special characters.
+pub(in crate::dataset) fn resolve_top_level_field_id(
+    schema: &lance_core::datatypes::Schema,
+    name: &str,
+) -> Option<i32> {
+    schema
+        .fields
+        .iter()
+        .find(|f| f.name == name)
+        .or_else(|| {
+            schema
+                .fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(name))
+        })
+        .map(|f| f.id)
+        .or_else(|| {
+            schema
+                .resolve_case_insensitive(name)
+                .and_then(|path| path.first().map(|f| f.id))
+        })
+}
+
 impl MergeInsertParams {
+    /// Whether new data files are routed to registered bases rather than the
+    /// dataset's primary storage.
+    fn routes_to_target_bases(&self) -> bool {
+        self.target_bases.is_some()
+            || self.target_base_names_or_paths.is_some()
+            || self.target_all_bases.is_some()
+    }
+
     fn deletes_only_unmatched_targets(&self) -> bool {
         !self.insert_not_matched
             && matches!(self.when_matched, WhenMatched::DoNothing)
@@ -521,11 +621,15 @@ impl MergeInsertParams {
     }
 
     /// Return ON field IDs only when they match the declared primary key.
-    fn primary_key_field_ids(&self, schema: &lance_core::datatypes::Schema) -> Option<Vec<i32>> {
+    pub(in crate::dataset) fn primary_key_field_ids(
+        &self,
+        schema: &lance_core::datatypes::Schema,
+    ) -> Option<Vec<i32>> {
         let field_ids: Vec<i32> = self
             .on
             .iter()
-            .filter_map(|name| schema.field(name).map(|field| field.id))
+            .filter_map(|name| schema.fields.iter().find(|field| &field.name == name))
+            .map(|field| field.id)
             .collect();
         let pk_field_ids: Vec<i32> = schema
             .unenforced_primary_key()
@@ -535,7 +639,7 @@ impl MergeInsertParams {
         (!pk_field_ids.is_empty() && field_ids == pk_field_ids).then_some(field_ids)
     }
 
-    fn write_version(&self, dataset: &Dataset) -> ConcreteFileVersion {
+    pub(in crate::dataset) fn write_version(&self, dataset: &Dataset) -> ConcreteFileVersion {
         self.data_storage_version
             .map(|version| version.0)
             .unwrap_or_else(|| dataset.manifest.data_storage_format.lance_file_format())
@@ -556,6 +660,13 @@ impl MergeInsertParams {
     }
 }
 
+/// Staged-transaction execution overrides for [`MergeInsertJob`].
+#[derive(Debug, Clone)]
+pub(in crate::dataset) struct StagedWriteContext {
+    pub(in crate::dataset) deletion_write_options: lance_table_runtime::write::DeletionWriteOptions,
+    pub(in crate::dataset) preserve_row_lineage_below: Option<u64>,
+}
+
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
 /// part of a single transaction.
 pub struct MergeInsertJob {
@@ -573,9 +684,16 @@ pub struct MergeInsertJob {
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
     uses_caller_runtime: bool,
+    // Overrides applied when running inside a StagedTransaction.
+    staged_context: Option<StagedWriteContext>,
     // Active only during a committed attempt when `overlap_data_manifest_write`
     // is enabled and the merge is eligible for deferred single-PUT uploads.
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    // The lookup index on a single merge key, loaded by routing only for a
+    // merge it may send to the index join, and handed to the index join rule
+    // so both decide from the same state. Cleared when a retry replaces the dataset.
+    key_lookup_index:
+        tokio::sync::OnceCell<Option<Arc<crate::datafusion::lookup_index::LookupIndex>>>,
 }
 
 /// Build a merge insert operation.
@@ -641,10 +759,7 @@ async fn resolve_target_bases(
     dataset: &Dataset,
     params: &MergeInsertParams,
 ) -> Result<Option<Vec<TargetBaseInfo>>> {
-    if params.target_bases.is_none()
-        && params.target_base_names_or_paths.is_none()
-        && params.target_all_bases.is_none()
-    {
+    if !params.routes_to_target_bases() {
         return Ok(None);
     }
     // Reuse the normal write path resolution (validation, name/path lookup,
@@ -662,16 +777,11 @@ async fn resolve_target_bases(
     validate_and_resolve_target_bases_with_primary(
         &mut write_params,
         Some(&dataset.manifest.base_paths),
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.base,
         dataset.uri(),
     )
     .await
-}
-
-enum SchemaComparison {
-    FullCompatible,
-    Subschema,
 }
 
 /// Wrap a one-shot stream in a non-replayable [`StreamingTable`] provider.
@@ -680,6 +790,8 @@ enum SchemaComparison {
 /// underlying stream), so it must not be used where retries may re-scan it.
 fn one_shot_provider(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableProvider>> {
     let schema = stream.schema();
+    // Not a wrapper around the provider: planning tells sources apart by their provider type.
+    let stream = trim_source_dictionaries(stream);
     let partition = Arc::new(OneShotPartitionStream::new(stream));
     Ok(Arc::new(StreamingTable::try_new(schema, vec![partition])?))
 }
@@ -909,24 +1021,7 @@ impl PartitionStream for DeduplicatingSourcePartitionStream {
                 }
             }
 
-            let mut current = skipped_duplicates.load(Ordering::Relaxed);
-            loop {
-                let updated = current.checked_add(num_skipped).ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "source duplicate count overflow at {} with batch count {}",
-                        current, num_skipped
-                    ))
-                })?;
-                match skipped_duplicates.compare_exchange_weak(
-                    current,
-                    updated,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => current = actual,
-                }
-            }
+            add_skipped_duplicates_atomic(&skipped_duplicates, num_skipped)?;
 
             if num_skipped == 0 {
                 Ok(batch)
@@ -1159,12 +1254,13 @@ pub struct MergeInsertAnalysis {
     pub merge_write_duration: Option<Duration>,
     /// Rows emitted by join nodes before merge actions; not distinct target addresses.
     pub joined_rows: Option<usize>,
-    /// Distinct mapped target addresses emitted by the index probe (an upper bound on matches).
+    /// Distinct target addresses from the index probe, excluding uncovered rows.
+    /// Multiple source rows can match a single address.
     pub mapped_target_rows: Option<usize>,
 }
 
 /// Resolved physical write behavior, distinct from the caller's rewrite policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MergeInsertWriteStrategy {
     /// Write whole rows, replacing matched rows or appending unmatched inserts.
     /// An insert-only merge also reports this strategy, even though it only appends.
@@ -1182,6 +1278,8 @@ pub enum MergeInsertJoinStrategy {
     Hash(PartitionMode),
     /// Merge of sorted inputs, which can spill while sorting.
     SortMerge,
+    /// Scalar index lookups with an in-memory map for uncovered rows.
+    Index,
 }
 
 /// A join in the analyzed physical plan, identified without parsing formatted text.
@@ -1204,6 +1302,9 @@ fn collect_merge_joins(plan: &dyn ExecutionPlan) -> Vec<MergeInsertJoin> {
                 MergeInsertJoinStrategy::Hash(*join.partition_mode()),
                 *join.join_type(),
             ))
+        } else if let Some(join) = plan.downcast_ref::<crate::io::exec::index_join::IndexJoinExec>()
+        {
+            Some((MergeInsertJoinStrategy::Index, join.join_type()))
         } else {
             plan.downcast_ref::<SortMergeJoinExec>()
                 .map(|join| (MergeInsertJoinStrategy::SortMerge, join.join_type()))

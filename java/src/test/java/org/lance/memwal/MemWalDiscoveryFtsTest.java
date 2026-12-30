@@ -18,6 +18,7 @@ import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.InvertedIndexParams;
+import org.lance.ipc.ColumnOrdering;
 import org.lance.ipc.FullTextQuery;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.MergeInsertResult;
@@ -52,6 +53,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -182,6 +184,19 @@ public class MemWalDiscoveryFtsTest {
     }
     assertEquals(expectedRows, rowCount, "Unexpected row count including any duplicates");
     return byId;
+  }
+
+  private static List<Long> readIds(LsmScanner scanner) throws Exception {
+    List<Long> ids = new ArrayList<>();
+    try (ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        BigIntVector column = (BigIntVector) reader.getVectorSchemaRoot().getVector("id");
+        for (int i = 0; i < column.getValueCount(); i++) {
+          ids.add(column.get(i));
+        }
+      }
+    }
+    return ids;
   }
 
   private static Set<Long> readFtsIdsAndCheckScores(ArrowReader reader) throws Exception {
@@ -456,6 +471,80 @@ public class MemWalDiscoveryFtsTest {
   }
 
   @Test
+  void testOrderByAcrossFlush(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    ColumnOrdering.Builder name = new ColumnOrdering.Builder();
+    name.setColumnName("name");
+    ColumnOrdering.Builder id = new ColumnOrdering.Builder();
+    id.setColumnName("id");
+    List<ColumnOrdering> defaults = List.of(name.build(), id.build());
+    name.setAscending(false);
+    name.setNullFirst(false);
+    List<ColumnOrdering> ranked = List.of(name.build(), id.build());
+
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            writeDataset(
+                allocator,
+                LOOKUP_SCHEMA,
+                path,
+                new long[] {3, 1, 5, 2, 4, 6},
+                new String[] {"x", "z", "m", "y", "m", null},
+                2)) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (ShardWriter writer =
+          dataset.memWalWriter(UUID.randomUUID().toString(), durableWriterConfig())) {
+        putText(writer, allocator, new long[] {1, 3, 7}, new String[] {"n", "w", "m"});
+        deleteKeys(writer, allocator, new long[] {2});
+        writer.flush();
+        putText(writer, allocator, new long[] {1, 8}, new String[] {"a", null});
+        deleteKeys(writer, allocator, new long[] {3});
+
+        // Published order: 3(w), 1(n), 4/5/7(m), 6(NULL).
+        try (Dataset reader = Dataset.open().allocator(allocator).uri(path).build();
+            LsmScanner scanner = LsmScanner.latest(reader)) {
+          assertEquals(List.of(1L, 4L), readIds(scanner.orderBy(ranked).limit(2, Optional.of(1L))));
+        }
+        // Writer order: 4/5/7(m), 1(a), 6/8(NULL).
+        try (LsmScanner scanner = writer.lsmScanner()) {
+          assertSame(scanner, scanner.orderBy(ranked));
+          assertEquals(List.of(5L, 7L), readIds(scanner.limit(2, Optional.of(1L))));
+          scanner.filter("id IN (8, 7, 6, 5, 4, 3, 2, 1, 1)");
+          assertEquals(List.of(4L, 5L, 7L), readIds(scanner.limit(3)));
+          assertEquals(List.of(5L, 7L), readIds(scanner.limit(2, Optional.of(1L))));
+          assertEquals(
+              List.of(6L, 8L, 1L, 4L, 5L, 7L),
+              readIds(scanner.orderBy(defaults).limit(Optional.empty(), Optional.empty())));
+        }
+      }
+    }
+  }
+
+  @Test
+  void testOrderByValidation(@TempDir Path tempDir) throws Exception {
+    ColumnOrdering.Builder key = new ColumnOrdering.Builder();
+    key.setColumnName("name");
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            writeLookupDataset(allocator, tempDir.toString(), new long[] {1}, "base");
+        LsmScanner scanner = LsmScanner.fromSnapshots(dataset, List.of())) {
+      assertThrows(NullPointerException.class, () -> scanner.orderBy(null));
+      assertThrows(
+          NullPointerException.class, () -> scanner.orderBy(Collections.singletonList(null)));
+      scanner.orderBy(List.of(key.build())).project(List.of("id"));
+      assertEquals(1L, scanner.countRows());
+      IllegalArgumentException missingProjection =
+          assertThrows(IllegalArgumentException.class, scanner::scanBatches);
+      assertTrue(missingProjection.getMessage().contains("not in the scan projection"));
+      assertEquals(List.of(1L), readIds(scanner.orderBy(List.of())));
+      key.setColumnName("missing");
+      IllegalArgumentException missingColumn =
+          assertThrows(IllegalArgumentException.class, () -> scanner.orderBy(List.of(key.build())));
+      assertTrue(missingColumn.getMessage().contains("order_by column 'missing' not found"));
+    }
+  }
+
+  @Test
   void testFullTextSearchErrors(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("fts_err").toString();
     String shardId = UUID.randomUUID().toString();
@@ -477,8 +566,14 @@ public class MemWalDiscoveryFtsTest {
           IllegalArgumentException dupError =
               assertThrows(IllegalArgumentException.class, () -> scanner.fullTextSearch(dup));
           assertTrue(dupError.getMessage().contains("unique"), dupError.getMessage());
-          try (ArrowReader hits =
-              scanner.fullTextSearch(FullTextQuery.match("ocean", "name")).scanBatches()) {
+          scanner.fullTextSearch(FullTextQuery.match("ocean", "name"));
+          ColumnOrdering.Builder key = new ColumnOrdering.Builder();
+          key.setColumnName("id");
+          scanner.orderBy(List.of(key.build()));
+          IllegalArgumentException conflict =
+              assertThrows(IllegalArgumentException.class, scanner::scanBatches);
+          assertTrue(conflict.getMessage().contains("order_by with vector or full-text search"));
+          try (ArrowReader hits = scanner.orderBy(List.of()).scanBatches()) {
             assertEquals(Set.of(1L, 2L), readFtsIdsAndCheckScores(hits));
           }
         }
@@ -525,6 +620,7 @@ public class MemWalDiscoveryFtsTest {
       closed.initializeMemWal(new InitializeMemWalParams());
       LsmScanner closedScanner = LsmScanner.latest(closed);
       closedScanner.close();
+      assertThrows(IllegalArgumentException.class, () -> closedScanner.orderBy(List.of()));
       assertThrows(
           IllegalArgumentException.class,
           () -> closedScanner.fullTextSearch(FullTextQuery.match("base", "name")));

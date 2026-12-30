@@ -121,6 +121,93 @@ def test_custom_udf_filter(tmp_path):
     assert result["i"].to_pylist() == [2]
 
 
+def test_float_column_comparison_filter(tmp_path):
+    pytest.importorskip("datafusion")
+    from datafusion import SessionContext, udf
+
+    # Lance plans comparisons between two float columns with its own function,
+    # which the caller's session does not know.
+    table = pa.table(
+        {
+            "id": range(6),
+            "a": [0.5, -0.0, 2.0, None, 1.0, 3.0],
+            "b": [1.0, 0.0, 1.0, 1.0, None, 3.0],
+            "i": pa.array([1, 0, 2, 3, None, 4], pa.int64()),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+
+    def is_even(values: pa.Array) -> pa.Array:
+        return pa.array(
+            [None if v is None else v % 2 == 0 for v in values.to_pylist()],
+            type=pa.bool_(),
+        )
+
+    ctx = SessionContext()
+    ctx.register_table("t", FFILanceTableProvider(dataset))
+    ctx.register_udf(
+        udf(
+            is_even,
+            input_fields=[pa.int64()],
+            return_field=pa.bool_(),
+            volatility="stable",
+            name="is_even",
+        )
+    )
+
+    rows = table.to_pylist()
+
+    def matching(predicate):
+        return [row["id"] for row in rows if predicate(row) is True]
+
+    def both(row):
+        return row["a"] is not None and row["b"] is not None
+
+    cases = {
+        "a > b": matching(lambda r: both(r) and r["a"] > r["b"]),
+        "a = b": matching(lambda r: both(r) and r["a"] == r["b"]),
+        "a < b + 1": matching(lambda r: both(r) and r["a"] < r["b"] + 1),
+        "a IS DISTINCT FROM b": matching(
+            lambda r: r["a"] != r["b"]
+            if both(r)
+            else (r["a"] is None) != (r["b"] is None)
+        ),
+        "CAST(i AS DOUBLE) > a": matching(
+            lambda r: r["i"] is not None and r["a"] is not None and r["i"] > r["a"]
+        ),
+        "is_even(i) AND a <= b": matching(
+            lambda r: both(r) and r["i"] % 2 == 0 and r["a"] <= r["b"]
+        ),
+    }
+    assert cases["a = b"] == [1, 5]
+    for where, expected in cases.items():
+        result = ctx.sql(f"SELECT id FROM t WHERE {where}").to_arrow_table()
+        assert sorted(result["id"].to_pylist()) == expected, where
+
+
+def test_float_column_comparison_filter_keeps_session_config(tmp_path):
+    pytest.importorskip("datafusion")
+    from datafusion import SessionConfig, SessionContext
+
+    # Midnight in the session's -05:00 time zone is 18000 seconds after the
+    # epoch. The float comparison must not drop that setting for the rest of
+    # the filter.
+    dataset = lance.write_dataset(
+        pa.table({"id": [1], "a": [2.0], "b": [1.0], "s": ["1970-01-01T00:00:00"]}),
+        tmp_path,
+    )
+    config = SessionConfig().set("datafusion.execution.time_zone", "-05:00")
+    ctx = SessionContext(config)
+    ctx.register_table("t", FFILanceTableProvider(dataset))
+
+    def ids(where):
+        result = ctx.sql(f"SELECT id FROM t WHERE {where}").to_arrow_table()
+        return result["id"].to_pylist()
+
+    assert ids("to_unixtime(s) = 18000") == [1]
+    assert ids("to_unixtime(s) = 18000 AND a > b") == [1]
+
+
 @pytest.fixture
 def annotated_blob_dataset(tmp_path):
     field = lance.blob_field("payload").with_metadata({b"fixture": b"nested-blob"})

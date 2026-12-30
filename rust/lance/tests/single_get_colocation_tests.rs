@@ -33,8 +33,8 @@ use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_io::ReadBatchParams;
-use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::{Storage, StorageRegistry};
 use lance_io::utils::CachedFileSize;
 use lance_linalg::distance::MetricType;
 use serial_test::serial;
@@ -49,7 +49,7 @@ use tempfile::tempdir;
 #[serial]
 async fn test_v21_v22_v23_colocated_single_get_deferred_and_legacy_fallback() {
     let dir = tempdir().unwrap();
-    let store = Arc::new(ObjectStore::local());
+    let store = Arc::new(Storage::local());
     let arrow_schema = Arc::new(Schema::new(vec![
         Field::new("_rowid", DataType::UInt64, false),
         Field::new(
@@ -88,7 +88,7 @@ async fn test_v21_v22_v23_colocated_single_get_deferred_and_legacy_fallback() {
     ] {
         for (colocate, pipeline_depth) in [(true, 0usize), (true, 2usize), (false, 0usize)] {
             let fname = format!("test_{}_{}_d{}.lance", version, colocate, pipeline_depth);
-            let fpath = object_store::path::Path::from(dir.path().join(&fname).to_str().unwrap());
+            let fpath = lance_io::storage::Path::from(dir.path().join(&fname).to_str().unwrap());
             let mut writer = lance_file::versions::create_writer(
                 version,
                 store.create(&fpath).await.unwrap(),
@@ -306,7 +306,7 @@ async fn test_ivf_rq_and_ivf_pq_default_colocation_and_exact_search_parity() {
             aux_file.file_metadata_size_bytes.is_some(),
             "{label}: auxiliary.idx manifest entry must preserve file_metadata_size_bytes hint"
         );
-        let store = ds.object_store(None).await.unwrap();
+        let store = ds.storage(None).await.unwrap();
         let aux_path = ds
             .indices_dir()
             .join(seg.uuid.to_string())
@@ -341,8 +341,7 @@ async fn test_ivf_rq_and_ivf_pq_default_colocation_and_exact_search_parity() {
                 unsafe {
                     std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", if sg { "1" } else { "0" });
                 }
-                let session =
-                    Arc::new(Session::new(0, 0, Arc::new(ObjectStoreRegistry::default())));
+                let session = Arc::new(Session::new(0, 0, Arc::new(StorageRegistry::default())));
                 let opened = lance::dataset::builder::DatasetBuilder::from_uri(uri)
                     .with_session(session)
                     .load()
@@ -401,13 +400,13 @@ async fn test_ivf_rq_and_ivf_pq_default_colocation_and_exact_search_parity() {
 #[tokio::test]
 async fn test_write_batch_deferred_propagates_errors() {
     let dir = tempdir().unwrap();
-    let (store, _) = ObjectStore::from_uri(dir.path().to_str().unwrap())
+    let (store, _) = Storage::from_uri(dir.path().to_str().unwrap())
         .await
         .unwrap();
     let arrow_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)]));
     let lance_schema = lance_core::datatypes::Schema::try_from(arrow_schema.as_ref()).unwrap();
     let fpath =
-        object_store::path::Path::from(dir.path().join("deferred_err.lance").to_str().unwrap());
+        lance_io::storage::Path::from(dir.path().join("deferred_err.lance").to_str().unwrap());
 
     let mut writer = lance_file::versions::create_writer(
         ConcreteFileVersion::V2_2,
@@ -731,7 +730,7 @@ async fn test_ivf_sq_and_ivf_flat_default_colocation_single_get_and_parity() {
             aux_file.file_metadata_size_bytes.is_some(),
             "{label}: auxiliary.idx manifest entry must preserve file_metadata_size_bytes hint"
         );
-        let store = ds.object_store(None).await.unwrap();
+        let store = ds.storage(None).await.unwrap();
         let aux_path = ds
             .indices_dir()
             .join(seg.uuid.to_string())
@@ -873,8 +872,7 @@ async fn test_ivf_sq_and_ivf_flat_default_colocation_single_get_and_parity() {
                 unsafe {
                     std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", if sg { "1" } else { "0" });
                 }
-                let session =
-                    Arc::new(Session::new(0, 0, Arc::new(ObjectStoreRegistry::default())));
+                let session = Arc::new(Session::new(0, 0, Arc::new(StorageRegistry::default())));
                 let opened = lance::dataset::builder::DatasetBuilder::from_uri(uri)
                     .with_session(session)
                     .load()

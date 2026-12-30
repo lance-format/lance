@@ -33,6 +33,7 @@ use arrow_select::{interleave::interleave, take::take};
 use rand::prelude::*;
 
 pub mod deepcopy;
+pub mod dictionary;
 pub mod schema;
 pub use schema::*;
 pub mod bfloat16;
@@ -43,6 +44,8 @@ pub use floats::*;
 pub mod ipc;
 pub mod json;
 pub mod list;
+#[doc(hidden)]
+pub mod list_merge_check;
 pub mod memory;
 pub mod scalar;
 pub mod stats;

@@ -18,8 +18,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 
 use crate::reader::{
     BufferDescriptor, CachedFileMetadata, FOOTER_LEN, FileMetadataIndex, FileReader, Footer,
@@ -159,7 +159,7 @@ impl Default for RawSectionOpenOptions {
 /// concurrent `store.read_range` calls by scaling chunk size up to 64 KiB multiples when
 /// `total > chunk_bytes * max_concurrency` (preventing multi-RTT spill on e.g. 19 MiB tails).
 pub(crate) async fn read_range_parallel(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
     range: Range<u64>,
     chunk_bytes: usize,
@@ -179,7 +179,7 @@ pub(crate) async fn read_range_parallel(
     let c = max_concurrency.clamp(1, 32);
     let base_chunk = chunk_bytes.max(64 * 1024);
     if total <= base_chunk || c == 1 {
-        let bytes = store.read_range(path, range.clone()).await?;
+        let bytes = store.read_range_raw(path, range.clone()).await?;
         verify_exact_len(&range, &bytes)?;
         return Ok(bytes);
     }
@@ -198,7 +198,7 @@ pub(crate) async fn read_range_parallel(
 
     let mut chunks: Vec<(usize, Bytes)> = stream::iter(ranges)
         .map(|(idx, chunk)| async move {
-            let b = store.read_range(path, chunk.clone()).await?;
+            let b = store.read_range_raw(path, chunk.clone()).await?;
             verify_exact_len(&chunk, &b)?;
             Ok::<_, Error>((idx, b))
         })
@@ -239,7 +239,7 @@ fn verify_exact_len(range: &Range<u64>, bytes: &Bytes) -> Result<()> {
 /// [`RawIoBudget`].
 #[derive(Clone)]
 pub struct RawSectionReader {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     path: Path,
     file_size: u64,
     version: ConcreteFileVersion,
@@ -287,7 +287,7 @@ impl RawSectionReader {
     /// and every subsequent non-retained read (`read_global_buffer`, `read_global_buffer_range`,
     /// and `read_global_buffer_ranges`).
     pub async fn open(
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         path: Path,
         opts: RawSectionOpenOptions,
         budget: Option<Arc<dyn RawIoBudget>>,
@@ -869,7 +869,10 @@ impl RawSectionReader {
             return Ok(Bytes::new());
         }
         let _lease = check_and_acquire_budget(self.budget.as_deref(), len, None).await?;
-        let got = self.store.read_range(&self.path, abs_range.clone()).await?;
+        let got = self
+            .store
+            .read_range_raw(&self.path, abs_range.clone())
+            .await?;
         verify_exact_len(&abs_range, &got)?;
         Ok(got)
     }
@@ -919,7 +922,7 @@ impl RawSectionReader {
                         return Ok::<_, Error>((idx, Bytes::new()));
                     }
                     let _lease = check_and_acquire_budget(budget.as_deref(), len, None).await?;
-                    let got = store.read_range(&path, abs.clone()).await?;
+                    let got = store.read_range_raw(&path, abs.clone()).await?;
                     verify_exact_len(&abs, &got)?;
                     Ok((idx, got))
                 }
@@ -1053,16 +1056,17 @@ mod tests {
         }
     }
 
-    use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore};
-    use object_store::list::PaginatedListStore;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-        ObjectMeta, ObjectStore as OSStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult,
+        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Result as StorageResult, StorageBackend,
     };
+    use lance_io::storage::{StorageParams, StorageRegistry};
 
     #[derive(Debug)]
     struct CountingStore {
-        inner: Arc<dyn OSStore>,
+        inner: Arc<dyn StorageBackend>,
         get_ranges: Arc<AtomicUsize>,
         heads: Arc<AtomicUsize>,
         truncate_next_range: Arc<AtomicUsize>,
@@ -1076,32 +1080,28 @@ mod tests {
     }
 
     #[async_trait]
-    impl OSStore for CountingStore {
+    impl StorageBackend for CountingStore {
         async fn put_opts(
             &self,
             location: &Path,
             payload: PutPayload,
             opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
+        ) -> StorageResult<PutResult> {
             self.inner.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(
             &self,
             location: &Path,
             opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
             if options.head {
                 self.heads.fetch_add(1, Ordering::SeqCst);
             } else {
                 self.get_ranges.fetch_add(1, Ordering::SeqCst);
-                if let Some(object_store::GetRange::Bounded(r)) = &options.range {
+                if let Some(r) = &options.range {
                     self.recorded_ranges.lock().unwrap().push(r.clone());
                 }
             }
@@ -1134,31 +1134,57 @@ mod tests {
             }
             Ok(res)
         }
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[Range<u64>],
+        ) -> StorageResult<Vec<Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
         fn delete_stream(
             &self,
-            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
+        ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
             self.inner.delete_stream(locations)
         }
         fn list(
             &self,
             prefix: Option<&Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
+        fn list_with_offset(
             &self,
             prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
+            offset: &Path,
+        ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
+        }
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
         }
         async fn copy_opts(
             &self,
             from: &Path,
             to: &Path,
             options: CopyOptions,
-        ) -> object_store::Result<()> {
+        ) -> StorageResult<()> {
             self.inner.copy_opts(from, to, options).await
+        }
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> StorageResult<()> {
+            self.inner.rename_opts(from, to, options).await
         }
     }
 
@@ -1170,8 +1196,12 @@ mod tests {
         recorded_ranges: Arc<Mutex<Vec<Range<u64>>>>,
     }
 
-    impl WrappingObjectStore for CountingWrapper {
-        fn wrap(&self, _store_prefix: &str, original: Arc<dyn OSStore>) -> Arc<dyn OSStore> {
+    impl BackendWrapper for CountingWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             Arc::new(CountingStore {
                 inner: original,
                 get_ranges: self.get_ranges.clone(),
@@ -1180,18 +1210,10 @@ mod tests {
                 recorded_ranges: self.recorded_ranges.clone(),
             })
         }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn PaginatedListStore>,
-        ) -> Option<Arc<dyn PaginatedListStore>> {
-            None
-        }
     }
 
     pub(super) struct CountingStoreHandles {
-        pub(super) store: Arc<ObjectStore>,
+        pub(super) store: Arc<Storage>,
         pub(super) get_ranges: Arc<AtomicUsize>,
         pub(super) heads: Arc<AtomicUsize>,
         #[allow(dead_code)]
@@ -1204,18 +1226,18 @@ mod tests {
         let heads = Arc::new(AtomicUsize::new(0));
         let truncate_next_range = Arc::new(AtomicUsize::new(0));
         let recorded_ranges = Arc::new(Mutex::new(Vec::new()));
-        let params = ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(CountingWrapper {
+        let params = StorageParams {
+            backend_wrappers: vec![Arc::new(CountingWrapper {
                 get_ranges: get_ranges.clone(),
                 heads: heads.clone(),
                 truncate_next_range: truncate_next_range.clone(),
                 recorded_ranges: recorded_ranges.clone(),
-            })),
+            })],
             ..Default::default()
         };
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let (store, _) =
-            ObjectStore::from_uri_and_params(registry, "memory://raw_section_test", &params)
+            Storage::from_uri_and_params(registry, "memory://raw_section_test", &params)
                 .await
                 .unwrap();
         CountingStoreHandles {
@@ -1382,7 +1404,7 @@ mod tests {
     /// across every single cell of both columns.
     #[tokio::test]
     async fn test_mixed_raw_gbo_and_arrow_covering_columns_single_file() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::UInt64, false),
             ArrowField::new("title", DataType::Utf8, false),
@@ -1522,7 +1544,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_gbo_stream_rejects_writes_without_mutating_state() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("active_stream_guard.lance");
         let obj_writer = store.create(&path).await.unwrap();
 
@@ -1758,7 +1780,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_public_file_writer_versions_and_stream_transitions() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
 
         // v2.0 must return NotSupported for all four new APIs.
         let v2_0_path = Path::from("public_v2_0_unsupported.lance");
@@ -1841,7 +1863,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_public_file_writer_unusable_rejects_tail_and_stream() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int64, false),
             ArrowField::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
@@ -2014,7 +2036,7 @@ mod tests {
         assert!(writer.finish().await.is_err());
 
         // 2. Leaving a stream open (abandoned) rejects finish().
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("abandoned_stream.lance");
         let mut writer = versions::create_writer(
             ConcreteFileVersion::V2_2,
@@ -2125,7 +2147,7 @@ mod tests {
 
         // Decode footer directly to get exact `[column_meta_start..column_meta_offsets_start)`.
         let footer_bytes = store
-            .read_range(&path, (file_size - FOOTER_LEN as u64)..file_size)
+            .read_range_raw(&path, (file_size - FOOTER_LEN as u64)..file_size)
             .await
             .unwrap();
         let footer = FileReader::decode_footer(&footer_bytes).unwrap();
@@ -2253,7 +2275,7 @@ mod tests {
         writer.write_batch(&batch).await.unwrap();
         let res = writer.finish_with_metadata_size().await.unwrap();
         let valid_bytes = store
-            .read_range(&base_path, 0..res.summary().size_bytes)
+            .read_range_raw(&base_path, 0..res.summary().size_bytes)
             .await
             .unwrap();
         let file_size = valid_bytes.len() as u64;

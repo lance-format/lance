@@ -1,23 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_array::{RecordBatchIterator, cast::AsArray, record_batch, types::Int32Type};
-use lance::{Dataset, dataset::WriteParams};
+use arrow_array::{Array, RecordBatchIterator, cast::AsArray, record_batch, types::Int32Type};
+use lance::{Dataset, dataset::WriteParams, index::DatasetIndexExt};
+use lance_index::{IndexType, scalar::ScalarIndexParams};
+use rstest::rstest;
 
-#[tokio::test]
-async fn scan_combining_row_offset_and_stable_row_id_filters() {
-    let batch = record_batch!(("id", Int32, [0, 1, 2, 3, 4, 5])).unwrap();
-    let mut dataset = Dataset::write(
+async fn dataset(max_rows_per_file: usize, stable_row_ids: bool) -> Dataset {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5]),
+        ("payload", Utf8, ["a", "b", "c", "d", "e", "f"])
+    )
+    .unwrap();
+    Dataset::write(
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
         "memory://",
         Some(WriteParams {
-            max_rows_per_file: 2,
-            enable_stable_row_ids: true,
+            max_rows_per_file,
+            enable_stable_row_ids: stable_row_ids,
             ..Default::default()
         }),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn scan_combining_row_offset_and_stable_row_id_filters() {
+    let mut dataset = dataset(2, true).await;
     dataset.delete("id = 0").await.unwrap();
 
     for (filter, expected) in [
@@ -41,5 +51,56 @@ async fn scan_combining_row_offset_and_stable_row_id_filters() {
         let mut actual = rows["id"].as_primitive::<Int32Type>().values().to_vec();
         actual.sort_unstable();
         assert_eq!(actual, expected, "{filter}");
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn deferred_offset_filter_includes_deleted_rows(
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] indexed: bool,
+) {
+    let mut dataset = dataset(3, stable_row_ids).await;
+    dataset.delete("id = 4").await.unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut scan = dataset.scan();
+    scan.with_row_id()
+        .include_deleted_rows()
+        .filter("id = 4 OR _rowoffset < 1")
+        .unwrap();
+    let full = scan.try_into_batch().await.unwrap();
+    assert_eq!(full["id"].as_primitive::<Int32Type>().values(), &[0, 4]);
+    assert_eq!(
+        full["payload"]
+            .as_string::<i32>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("e")]
+    );
+    assert!(full["_rowid"].is_valid(0));
+    assert!(full["_rowid"].is_null(1));
+
+    scan.project(&["payload"]).unwrap();
+    let projected = scan.try_into_batch().await.unwrap();
+    assert_eq!(projected, full.project(&[1, 2]).unwrap());
+    assert_eq!(
+        scan.count_rows().await.unwrap(),
+        projected.num_rows() as u64
+    );
+    for fragment in dataset.fragments().iter() {
+        scan.with_fragments(vec![fragment.clone()]);
+        assert_eq!(scan.count_rows().await.unwrap(), 1);
     }
 }

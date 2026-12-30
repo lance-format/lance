@@ -7,7 +7,7 @@ use arrow_array::record_batch;
 use lance::dataset::InsertBuilder;
 use lance::io::commit::read_transaction_file;
 use lance_core::utils::tempfile::TempStrDir;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 
 #[tokio::test]
 async fn test_read_transaction_file_matches_dataset_transaction() {
@@ -23,8 +23,8 @@ async fn test_read_transaction_file_matches_dataset_transaction() {
         .transaction_file
         .as_deref()
         .expect("a committed version names its transaction file");
-    let (object_store, base_path) = ObjectStore::from_uri(dataset.uri()).await.unwrap();
-    let from_file = read_transaction_file(&object_store, &base_path, transaction_file)
+    let (storage, base_path) = Storage::from_uri(dataset.uri()).await.unwrap();
+    let from_file = read_transaction_file(&storage, &base_path, transaction_file)
         .await
         .unwrap();
 

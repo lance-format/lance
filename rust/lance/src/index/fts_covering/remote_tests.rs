@@ -16,14 +16,16 @@ use lance_index::{
         inverted::{InvertedIndex, InvertedIndexPlugin},
     },
 };
-use lance_io::object_store::{ObjectStoreParams, uri_to_url};
-use object_store::{memory::InMemory, throttle::ThrottledStore};
+use lance_io::storage::BackendConfig;
+use lance_io::storage::StorageParams;
+use lance_io::utils::testing::{DelayedBackend, TestStorageProvider, memory_backend};
 use std::time::Duration;
 
 use crate::io::exec::fts::{FTS_DOC_LOCATION, MatchQueryExec};
+use crate::session::Session;
 use crate::{dataset::WriteParams, index::DatasetIndexExt};
 
-async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
+async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<DelayedBackend>)> {
     fixture_with_columns(rows, &["id"], false).await
 }
 
@@ -31,12 +33,15 @@ async fn fixture_with_columns(
     rows: usize,
     columns: &[&str],
     stable_row_ids: bool,
-) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
+) -> Result<(Payload, Uuid, u64, Arc<DelayedBackend>)> {
     let uri = "s3://example-bucket/remote-covering-test";
-    let backing = Arc::new(ThrottledStore::new(InMemory::new(), Default::default()));
-    #[allow(deprecated)]
-    let store = ObjectStoreParams {
-        object_store: Some((backing.clone(), uri_to_url(uri)?)),
+    let backing = Arc::new(DelayedBackend::new(memory_backend(), Default::default()));
+    let session = Arc::new(Session::default());
+    let config = BackendConfig::new(backing.clone(), "s3").with_block_size(64);
+    session
+        .store_registry()
+        .insert("s3", Arc::new(TestStorageProvider(config)));
+    let store = StorageParams {
         block_size: Some(64),
         ..Default::default()
     };
@@ -63,6 +68,7 @@ async fn fixture_with_columns(
         uri,
         Some(WriteParams {
             enable_stable_row_ids: stable_row_ids,
+            session: Some(session),
             store_params: Some(store),
             commit_handler: Some(Arc::new(
                 lance_table::io::commit::ConditionalPutCommitHandler,

@@ -185,10 +185,11 @@ class CompactionOptions(TypedDict, total=False):
     """
     Whether to defer index remapping during compaction (default: False).
 
-    On a dataset with stable row IDs, every index must store row addresses,
-    or compaction fails with "Cannot compact with defer_index_remap" and lists
-    the indices it cannot confirm. A vector index built on such a dataset
-    stores stable row IDs by default. The first deferred compaction also makes
+    On a dataset with stable row IDs, every index must store row addresses
+    and apply the fragment reuse index. Current built-in scalar indices
+    (including FM, MinHash LSH, and JSON over compatible address-domain scalar
+    targets) support deferred remapping when they store row addresses; vector
+    indices store stable row IDs by default. The first deferred compaction makes
     the dataset unreadable by Lance releases older than 17. See the
     ``defer_index_remap`` argument of ``DatasetOptimizer.compact_files`` for
     the details.

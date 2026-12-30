@@ -6,19 +6,13 @@
 //! `lance` itself does not depend on this crate.
 
 use lance_index_core::scalar::OldIndexDataFilter;
-use lance_select::RowSetOps;
 
 /// True if `filter` would keep no rows at all (its keep-set is empty), letting
 /// the merge skip reading the segment entirely.
 pub fn filter_keeps_nothing(filter: &Option<OldIndexDataFilter>) -> bool {
-    match filter {
-        Some(
-            OldIndexDataFilter::Fragments { to_keep, .. }
-            | OldIndexDataFilter::RowAddresses { to_keep, .. },
-        ) => to_keep.is_empty(),
-        Some(OldIndexDataFilter::RowIds(valid)) => valid.is_empty(),
-        None => false,
-    }
+    filter
+        .as_ref()
+        .is_some_and(OldIndexDataFilter::has_empty_allowlist)
 }
 
 #[cfg(test)]

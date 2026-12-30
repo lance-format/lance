@@ -16,7 +16,7 @@ use lance_table::rowids::{RowIdSequence, read_row_ids, write_row_ids};
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyRange, PyRangeMethods, PySequence, PyString, PyTuple};
+use pyo3::types::{PyInt, PyList, PyRange, PyRangeMethods, PySequence, PyString, PyTuple};
 use pyo3::{CastError, IntoPyObjectExt, PyTypeInfo, ffi, intern};
 
 use crate::error::PythonErrorExt;
@@ -220,6 +220,39 @@ fn row_ids_from_arrow(array: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
     let array = cast_with_options(&array, &DataType::UInt64, &cast_options)
         .map_err(|err| PyValueError::new_err(format!("Row ids must fit in a uint64: {}", err)))?;
     Ok(array.as_primitive::<UInt64Type>().values().to_vec())
+}
+
+/// Read absolute positions from Arrow integer buffers; keep PyO3's sequence
+/// conversion for other inputs, including extension scalars with `__index__`.
+pub(crate) fn extract_take_positions(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    if ob.is_instance_of::<PyList>() || ob.is_instance_of::<PyTuple>() {
+        return ob.extract();
+    }
+    let py = ob.py();
+    let pyarrow = PyModule::import(py, "pyarrow")?;
+    let ty = ob.get_type();
+    let chunked = ty.is_subclass(&pyarrow.getattr("ChunkedArray")?)?;
+    if chunked {
+        if !pyarrow
+            .getattr("types")?
+            .call_method1("is_integer", (ob.getattr("type")?,))?
+            .is_truthy()?
+        {
+            return ob.extract();
+        }
+    } else if !ty.is_subclass(&pyarrow.getattr("IntegerArray")?)? {
+        return ob.extract();
+    }
+
+    let mut positions = Vec::with_capacity(ob.len()?);
+    if chunked {
+        for chunk in ob.call_method0("iterchunks")?.try_iter()? {
+            append_arrow_row_ids(&chunk?, &mut positions)?;
+        }
+    } else {
+        append_arrow_row_ids(ob, &mut positions)?;
+    }
+    Ok(positions)
 }
 
 /// Read the row ids passed to `take_rows`: a `pyarrow.Array` or

@@ -22,8 +22,11 @@ use crate::transaction::{Operation, validate_non_reusable_field_id_transition};
 ///    against the parent manifest.
 /// 3. [`check_manifest_storage_version_for_commit`] validates the storage
 ///    contract for the candidate manifest.
-/// 4. [`check_fragment_ids`] rejects duplicate fragment ids after legacy
-///    fixups so rollback diagnostics from earlier steps surface first.
+/// 4. Duplicate fragment id checks reject commits on a parent manifest that
+///    already contains duplicate fragment ids (except [`Operation::Overwrite`]
+///    and [`Operation::Restore`]) and [`check_fragment_ids`] rejects duplicate
+///    fragment ids in the candidate manifest, after legacy fixups so rollback
+///    diagnostics from earlier steps surface first.
 pub fn seal_manifest_after_migration(
     previous_manifest: &Manifest,
     manifest: &mut Manifest,
@@ -32,7 +35,56 @@ pub fn seal_manifest_after_migration(
     fix_schema(manifest)?;
     validate_non_reusable_field_id_transition(previous_manifest, manifest, operation)?;
     check_manifest_storage_version_for_commit(manifest)?;
+    if !matches!(
+        operation,
+        Operation::Overwrite { .. } | Operation::Restore { .. }
+    ) {
+        check_previous_fragment_ids(previous_manifest)?;
+    }
     check_fragment_ids(manifest)?;
+    Ok(())
+}
+
+/// Return the first duplicate fragment id in `manifest`, if any.
+///
+/// Scans in a single pass with no allocation while fragment ids are
+/// non-decreasing. Falls back to a `HashSet` only if an out-of-order id is
+/// encountered (legacy manifests written before fragments were kept sorted).
+fn find_duplicate_fragment_id(manifest: &Manifest) -> Option<u64> {
+    let mut prev_id: Option<u64> = None;
+    for (idx, fragment) in manifest.fragments.iter().enumerate() {
+        let id = fragment.id;
+        if let Some(prev) = prev_id {
+            if id == prev {
+                return Some(id);
+            }
+            if id < prev {
+                let mut seen = HashSet::with_capacity(manifest.fragments.len());
+                for f in &manifest.fragments[..idx] {
+                    seen.insert(f.id);
+                }
+                for f in &manifest.fragments[idx..] {
+                    if !seen.insert(f.id) {
+                        return Some(f.id);
+                    }
+                }
+                return None;
+            }
+        }
+        prev_id = Some(id);
+    }
+    None
+}
+
+fn check_previous_fragment_ids(previous_manifest: &Manifest) -> Result<()> {
+    if let Some(id) = find_duplicate_fragment_id(previous_manifest) {
+        return Err(Error::invalid_input(format!(
+            "Cannot commit to a dataset whose manifest already contains two fragments \
+             with id {id}. Fragment ids must be unique. Datasets written before 11.0.0 \
+             may contain duplicate ids; overwrite the dataset or restore an older \
+             version without the duplicate."
+        )));
+    }
     Ok(())
 }
 
@@ -41,16 +93,13 @@ pub fn seal_manifest_after_migration(
 /// addresses — so a duplicate makes it ambiguous which rows that state describes.
 ///
 /// Runs after the legacy fixups above, so a dataset that needs a rollback for some
-/// other reason is diagnosed with that first. Relies on `build_manifest` leaving
-/// the fragments sorted by id.
+/// other reason is diagnosed with that first.
 pub fn check_fragment_ids(manifest: &Manifest) -> Result<()> {
-    if let Some(pair) = manifest.fragments.windows(2).find(|p| p[0].id == p[1].id) {
+    if let Some(id) = find_duplicate_fragment_id(manifest) {
         return Err(Error::invalid_input(format!(
-            "The commit would produce two fragments with id {}. Fragment ids must be \
-             unique. Datasets written by Lance 0.16 and earlier may already contain \
-             duplicate ids; those have to be rewritten, or rolled back to a version \
-             without the duplicate.",
-            pair[0].id
+            "The commit would produce two fragments with id {id}. Fragment ids must be \
+             unique. Datasets written before 11.0.0 may already contain duplicate ids; \
+             overwrite the dataset or restore an older version without the duplicate."
         )));
     }
     Ok(())
@@ -184,6 +233,7 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField};
     use lance_core::datatypes::{Field, Schema};
     use lance_file::version::ConcreteFileVersion;
+    use rstest::rstest;
 
     fn noop_operation() -> Operation {
         Operation::Append { fragments: vec![] }
@@ -609,5 +659,96 @@ mod tests {
             err.to_string().contains("non-reusable field identity"),
             "{err}"
         );
+    }
+
+    fn manifest_with_fragment_ids(ids: &[u64]) -> Manifest {
+        let mut manifest = sample_manifest();
+        manifest.fragments = Arc::new(ids.iter().copied().map(Fragment::new).collect());
+        manifest
+    }
+
+    #[rstest]
+    #[case::pair(&[0, 0])]
+    #[case::leading_dup(&[0, 0, 1])]
+    #[case::unsorted_dup(&[0, 1, 0])]
+    fn test_seal_duplicate_previous_fragment_ids(#[case] prev_ids: &[u64]) {
+        let previous = manifest_with_fragment_ids(prev_ids);
+        let refused_ops = [
+            noop_operation(),
+            Operation::Delete {
+                updated_fragments: vec![],
+                deleted_fragment_ids: vec![0],
+                predicate: "true".into(),
+            },
+            Operation::Update {
+                removed_fragment_ids: vec![0],
+                updated_fragments: vec![],
+                new_fragments: vec![],
+                fields_modified: vec![],
+                compacted_sstables: vec![],
+                mem_wal_dir_id: None,
+                fields_for_preserving_frag_bitmap: vec![],
+                update_mode: None,
+                inserted_rows_filter: None,
+                updated_fragment_offsets: None,
+            },
+            Operation::Rewrite {
+                groups: vec![],
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            },
+            Operation::Merge {
+                fragments: vec![],
+                schema: previous.schema.clone(),
+                preserves_nullability: false,
+            },
+        ];
+        for op in refused_ops {
+            let mut candidate = manifest_with_fragment_ids(&[]);
+            let err = seal_manifest_after_migration(&previous, &mut candidate, &op).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("already contains two fragments with id 0")
+                    && msg.contains("before 11.0.0")
+                    && msg.contains("overwrite the dataset or restore an older version"),
+                "{msg}"
+            );
+        }
+        let repair_ops = [
+            Operation::Overwrite {
+                fragments: vec![],
+                schema: previous.schema.clone(),
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            Operation::Restore { version: 1 },
+        ];
+        for op in repair_ops {
+            seal_manifest_after_migration(&previous, &mut manifest_with_fragment_ids(&[0, 1]), &op)
+                .unwrap();
+            for dup_ids in [&[0u64, 0][..], &[0, 1, 0][..]] {
+                let err = seal_manifest_after_migration(
+                    &previous,
+                    &mut manifest_with_fragment_ids(dup_ids),
+                    &op,
+                )
+                .unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+                assert!(
+                    err.to_string()
+                        .contains("would produce two fragments with id 0")
+                        && err.to_string().contains("before 11.0.0"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_seal_allows_unsorted_unique_fragment_ids() {
+        let previous = manifest_with_fragment_ids(&[2, 0, 1]);
+        let mut candidate = manifest_with_fragment_ids(&[2, 0, 1, 3]);
+        seal_manifest_after_migration(&previous, &mut candidate, &noop_operation()).unwrap();
     }
 }

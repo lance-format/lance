@@ -21,6 +21,146 @@ use lance_namespace::models::{
 
 use super::DirectoryNamespace;
 
+/// Matches `MIN_HNSW_M` in `lance_index::vector::hnsw::builder::HnswBuildParams::validate`.
+const MIN_HNSW_M: usize = 4;
+
+fn parse_positive_usize(index_type: IndexType, field: &str, value: i32) -> Result<usize> {
+    if value <= 0 {
+        return Err(NamespaceError::InvalidInput {
+            message: format!("{} {} must be positive, got {}", index_type, field, value),
+        }
+        .into());
+    }
+    Ok(value as usize)
+}
+
+fn build_ivf_params(
+    index_type: IndexType,
+    request: &CreateTableIndexRequest,
+) -> Result<IvfBuildParams> {
+    let mut params = IvfBuildParams::default();
+    if let Some(num_partitions) = request.num_partitions {
+        params.num_partitions = Some(parse_positive_usize(
+            index_type,
+            "num_partitions",
+            num_partitions,
+        )?);
+    }
+    if let Some(target_partition_size) = request.target_partition_size {
+        params.target_partition_size = Some(parse_positive_usize(
+            index_type,
+            "target_partition_size",
+            target_partition_size,
+        )?);
+    }
+    if let Some(sample_rate) = request.sample_rate {
+        params.sample_rate = parse_positive_usize(index_type, "sample_rate", sample_rate)?;
+    }
+    if let Some(max_iterations) = request.max_iterations {
+        params.max_iters = parse_positive_usize(index_type, "max_iterations", max_iterations)?;
+    }
+    Ok(params)
+}
+
+fn build_pq_params(
+    index_type: IndexType,
+    request: &CreateTableIndexRequest,
+) -> Result<PQBuildParams> {
+    let mut params = PQBuildParams::default();
+    if let Some(num_sub_vectors) = request.num_sub_vectors {
+        params.num_sub_vectors =
+            parse_positive_usize(index_type, "num_sub_vectors", num_sub_vectors)?;
+    }
+    if let Some(num_bits) = request.num_bits {
+        if !matches!(num_bits, 4 | 8) {
+            return Err(NamespaceError::InvalidInput {
+                message: format!("{} num_bits must be 4 or 8, got {}", index_type, num_bits),
+            }
+            .into());
+        }
+        params.num_bits = num_bits as usize;
+    }
+    if params.num_bits == 4 && !params.num_sub_vectors.is_multiple_of(2) {
+        return Err(NamespaceError::InvalidInput {
+            message: format!(
+                "{} num_sub_vectors must be even when num_bits is 4, got {}",
+                index_type, params.num_sub_vectors
+            ),
+        }
+        .into());
+    }
+    if let Some(sample_rate) = request.sample_rate {
+        params.sample_rate = parse_positive_usize(index_type, "sample_rate", sample_rate)?;
+    }
+    if let Some(max_iterations) = request.max_iterations {
+        params.max_iters = parse_positive_usize(index_type, "max_iterations", max_iterations)?;
+    }
+    Ok(params)
+}
+
+fn build_sq_params(
+    index_type: IndexType,
+    request: &CreateTableIndexRequest,
+) -> Result<SQBuildParams> {
+    let mut params = SQBuildParams::default();
+    if let Some(sample_rate) = request.sample_rate {
+        params.sample_rate = parse_positive_usize(index_type, "sample_rate", sample_rate)?;
+    }
+    Ok(params)
+}
+
+fn build_rq_params(
+    index_type: IndexType,
+    request: &CreateTableIndexRequest,
+) -> Result<RQBuildParams> {
+    if let Some(requested_num_bits) = request.num_bits {
+        let invalid_num_bits = || NamespaceError::InvalidInput {
+            message: format!(
+                "{} num_bits must be in {}..={}, got {}",
+                index_type, RABIT_MIN_NUM_BITS, RABIT_MAX_NUM_BITS, requested_num_bits
+            ),
+        };
+        let num_bits = u8::try_from(requested_num_bits).map_err(|_| invalid_num_bits())?;
+        validate_supported_rq_num_bits(num_bits).map_err(|_| invalid_num_bits())?;
+        Ok(RQBuildParams::new(num_bits))
+    } else {
+        Ok(RQBuildParams::default())
+    }
+}
+
+fn build_hnsw_params(
+    index_type: IndexType,
+    request: &CreateTableIndexRequest,
+) -> Result<HnswBuildParams> {
+    let mut params = HnswBuildParams::default();
+    if let Some(m) = request.m {
+        if m < MIN_HNSW_M as i32 {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "{} m must be at least {}, got {}",
+                    index_type, MIN_HNSW_M, m
+                ),
+            }
+            .into());
+        }
+        params.m = m as usize;
+    }
+    if let Some(ef_construction) = request.ef_construction {
+        params.ef_construction =
+            parse_positive_usize(index_type, "ef_construction", ef_construction)?;
+    }
+    if params.ef_construction < params.m {
+        return Err(NamespaceError::InvalidInput {
+            message: format!(
+                "{} ef_construction must be at least m ({}), got {}",
+                index_type, params.m, params.ef_construction
+            ),
+        }
+        .into());
+    }
+    Ok(params)
+}
+
 pub(super) enum DirectoryIndexParams {
     Scalar {
         index_type: IndexType,
@@ -162,81 +302,66 @@ impl DirectoryNamespace {
                 index_type,
                 params: VectorIndexParams::with_ivf_flat_params(
                     Self::parse_metric_type(request.distance_type.as_deref())?,
-                    IvfBuildParams::default(),
+                    build_ivf_params(index_type, request)?,
                 ),
             },
             IndexType::IvfPq => DirectoryIndexParams::Vector {
                 index_type,
                 params: VectorIndexParams::with_ivf_pq_params(
                     Self::parse_metric_type(request.distance_type.as_deref())?,
-                    IvfBuildParams::default(),
-                    PQBuildParams::default(),
+                    build_ivf_params(index_type, request)?,
+                    build_pq_params(index_type, request)?,
                 ),
             },
             IndexType::IvfSq => DirectoryIndexParams::Vector {
                 index_type,
                 params: VectorIndexParams::with_ivf_sq_params(
                     Self::parse_metric_type(request.distance_type.as_deref())?,
-                    IvfBuildParams::default(),
-                    SQBuildParams::default(),
+                    build_ivf_params(index_type, request)?,
+                    build_sq_params(index_type, request)?,
                 ),
             },
-            IndexType::IvfRq | IndexType::IvfHnswRq => {
-                let rq_params = if let Some(requested_num_bits) = request.num_bits {
-                    let invalid_num_bits = || NamespaceError::InvalidInput {
-                        message: format!(
-                            "{} num_bits must be in {}..={}, got {}",
-                            index_type, RABIT_MIN_NUM_BITS, RABIT_MAX_NUM_BITS, requested_num_bits
-                        ),
-                    };
-                    let num_bits =
-                        u8::try_from(requested_num_bits).map_err(|_| invalid_num_bits())?;
-                    validate_supported_rq_num_bits(num_bits).map_err(|_| invalid_num_bits())?;
-                    RQBuildParams::new(num_bits)
-                } else {
-                    RQBuildParams::default()
-                };
-                let metric_type = Self::parse_metric_type(request.distance_type.as_deref())?;
-                let params = if index_type == IndexType::IvfRq {
-                    VectorIndexParams::with_ivf_rq_params(
-                        metric_type,
-                        IvfBuildParams::default(),
-                        rq_params,
-                    )
-                } else {
-                    VectorIndexParams::with_ivf_hnsw_rq_params(
-                        metric_type,
-                        IvfBuildParams::default(),
-                        HnswBuildParams::default(),
-                        rq_params,
-                    )
-                };
-                DirectoryIndexParams::Vector { index_type, params }
-            }
+            IndexType::IvfRq => DirectoryIndexParams::Vector {
+                index_type,
+                params: VectorIndexParams::with_ivf_rq_params(
+                    Self::parse_metric_type(request.distance_type.as_deref())?,
+                    build_ivf_params(index_type, request)?,
+                    build_rq_params(index_type, request)?,
+                ),
+            },
+            IndexType::IvfHnswRq => DirectoryIndexParams::Vector {
+                index_type,
+                params: VectorIndexParams::with_ivf_hnsw_rq_params(
+                    Self::parse_metric_type(request.distance_type.as_deref())?,
+                    build_ivf_params(index_type, request)?,
+                    build_hnsw_params(index_type, request)?,
+                    build_rq_params(index_type, request)?,
+                ),
+            },
             IndexType::IvfHnswFlat => DirectoryIndexParams::Vector {
                 index_type,
                 params: VectorIndexParams::ivf_hnsw(
                     Self::parse_metric_type(request.distance_type.as_deref())?,
-                    IvfBuildParams::default(),
-                    HnswBuildParams::default(),
+                    build_ivf_params(index_type, request)?,
+                    build_hnsw_params(index_type, request)?,
                 ),
             },
             IndexType::IvfHnswSq => DirectoryIndexParams::Vector {
                 index_type,
                 params: VectorIndexParams::with_ivf_hnsw_sq_params(
                     Self::parse_metric_type(request.distance_type.as_deref())?,
-                    IvfBuildParams::default(),
-                    HnswBuildParams::default(),
-                    SQBuildParams::default(),
+                    build_ivf_params(index_type, request)?,
+                    build_hnsw_params(index_type, request)?,
+                    build_sq_params(index_type, request)?,
                 ),
             },
             IndexType::IvfHnswPq => DirectoryIndexParams::Vector {
                 index_type,
                 params: VectorIndexParams::with_ivf_hnsw_pq_params(
                     Self::parse_metric_type(request.distance_type.as_deref())?,
-                    IvfBuildParams::default(),
-                    HnswBuildParams::default(),
-                    PQBuildParams::default(),
+                    build_ivf_params(index_type, request)?,
+                    build_hnsw_params(index_type, request)?,
+                    build_pq_params(index_type, request)?,
                 ),
             },
             other => {

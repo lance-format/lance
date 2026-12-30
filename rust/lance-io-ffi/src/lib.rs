@@ -18,8 +18,8 @@
 //! - [`abi`] holds the types and the rules for reading them.
 //! - [`export`] (feature `export`) serves an `object_store` store through the interface. A
 //!   provider library depends only on this feature, which does not pull in Lance.
-//! - [`host`] (feature `host`) imports a provider as a lance-io `ObjectStoreProvider`, which
-//!   is registered in an `ObjectStoreRegistry` like any other.
+//! - [`host`] (feature `host`) imports a provider as a lance-io `StorageProvider`, which
+//!   is registered in a `StorageRegistry` like any other.
 //!
 //! # Contract
 //!
@@ -45,10 +45,17 @@
 //! provider to stop; the operation still completes exactly once.
 //!
 //! **Threads and runtimes.** All functions are thread-safe and none of them blocks. The
-//! provider runs its I/O on a runtime it owns and that runs on its own threads, since the host
-//! never drives it; the runtime lives until the last reference to the provider and its stores
-//! is released. [`export::ExportedProvider::new`] therefore requires a multi-thread Tokio
-//! runtime.
+//! provider runs its I/O on a runtime that runs on its own threads, since the host never drives
+//! it. [`export::ExportedProvider::new`] takes over a multi-thread Tokio runtime, which lives
+//! until the last reference to the provider and its stores is released.
+//! [`export::ExportedProvider::new_with_handle`] shares a multi-thread runtime its caller already
+//! owns and keeps alive; if that runtime shuts down first, operations in progress and later
+//! operations complete with [`abi::ErrorKind::Cancelled`].
+//!
+//! **Errors.** A provider reports a request it rejects as invalid, such as a malformed URL or
+//! storage option, with [`export::InvalidArgumentError`], which reaches the host as
+//! [`abi::ErrorKind::InvalidArgument`]; Lance reports a store that cannot be opened for this
+//! reason as invalid input.
 //!
 //! **Panics.** No panic crosses the boundary. A panic in provider code completes its operation
 //! with [`abi::ErrorKind::Panicked`].
@@ -63,7 +70,7 @@
 //! # tokio::runtime::Runtime::new().unwrap().block_on(async {
 //! use std::sync::Arc;
 //!
-//! use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+//! use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 //! use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
 //! use lance_io_ffi::host::ForeignProvider;
 //! use object_store::memory::InMemory;
@@ -86,12 +93,12 @@
 //!
 //! // SAFETY: `exported` is a valid provider for the duration of the call.
 //! let provider = unsafe { ForeignProvider::import(exported.as_ffi()) }?;
-//! let registry = Arc::new(ObjectStoreRegistry::default());
+//! let registry = Arc::new(StorageRegistry::default());
 //! registry.insert("example", Arc::new(provider));
-//! let (store, path) = ObjectStore::from_uri_and_params(
+//! let (store, path) = Storage::from_uri_and_params(
 //!     registry,
 //!     "example://bucket/table/data.bin",
-//!     &ObjectStoreParams::default(),
+//!     &StorageParams::default(),
 //! )
 //! .await?;
 //! assert_eq!(store.read_one_all(&path).await?.as_ref(), &[1, 2, 3]);

@@ -126,6 +126,7 @@ pub fn canonical_norm_sq_f32_x8_no_fma(a: &[f32]) -> f32 {
 }
 
 /// Canonical distance for `L2`, `Cosine`, or `Dot` under `CanonicalF32x8NoFma`.
+/// The cosine distance to a zero vector is `NaN`.
 pub fn canonical_distance_f32_x8_no_fma(metric: MetricType, a: &[f32], b: &[f32]) -> Result<f32> {
     if a.len() != b.len() {
         return Err(Error::invalid_input(format!(
@@ -142,7 +143,13 @@ pub fn canonical_distance_f32_x8_no_fma(metric: MetricType, a: &[f32], b: &[f32]
             let nb = canonical_norm_sq_f32_x8_no_fma(b).sqrt();
             let denom = na * nb;
             if denom == 0.0_f32 {
-                Ok(1.0_f32)
+                // The norm of a tiny vector can round to zero too.
+                let is_zero = |v: &[f32]| v.iter().all(|x| *x == 0.0);
+                Ok(if is_zero(a) || is_zero(b) {
+                    f32::NAN
+                } else {
+                    1.0
+                })
             } else {
                 Ok((1.0_f32 - (canonical_dot_f32_x8_no_fma(a, b) / denom)).clamp(0.0_f32, 2.0_f32))
             }
@@ -242,6 +249,7 @@ pub fn canonical_norm_sq_f64_x8_no_fma(a: &[f64]) -> f64 {
 
 /// Canonical distance for `L2`, `Cosine`, or `Dot` in `f64`, casting only the final
 /// scalar distance to `f32` so `Float64` subtraction/accumulation retains full precision.
+/// The cosine distance to a zero vector is `NaN`.
 pub fn canonical_distance_f64_x8_no_fma(metric: MetricType, a: &[f64], b: &[f64]) -> Result<f32> {
     if a.len() != b.len() {
         return Err(Error::invalid_input(format!(
@@ -258,7 +266,13 @@ pub fn canonical_distance_f64_x8_no_fma(metric: MetricType, a: &[f64], b: &[f64]
             let nb = canonical_norm_sq_f64_x8_no_fma(b).sqrt();
             let denom = na * nb;
             if denom == 0.0_f64 {
-                Ok(1.0_f32)
+                // The norm of a tiny vector can round to zero too.
+                let is_zero = |v: &[f64]| v.iter().all(|x| *x == 0.0);
+                Ok(if is_zero(a) || is_zero(b) {
+                    f32::NAN
+                } else {
+                    1.0
+                })
             } else {
                 Ok(
                     (1.0_f64 - (canonical_dot_f64_x8_no_fma(a, b) / denom)).clamp(0.0_f64, 2.0_f64)
@@ -321,8 +335,14 @@ pub fn canonical_score_fsl_row_f64(
         .downcast_ref::<Float64Array>()
         .ok_or_else(|| Error::internal("expected Float64Array values".to_owned()))?;
     let start = (fsl.offset() + row) * dim;
-    let dist =
-        canonical_distance_f64_x8_no_fma(metric, query_f64, &arr.values()[start..start + dim])?;
+    let dist = if arr.null_count() == 0 {
+        canonical_distance_f64_x8_no_fma(metric, query_f64, &arr.values()[start..start + dim])?
+    } else {
+        let row_values: Vec<f64> = (start..start + dim)
+            .map(|i| if arr.is_valid(i) { arr.value(i) } else { 0.0 })
+            .collect();
+        canonical_distance_f64_x8_no_fma(metric, query_f64, &row_values)?
+    };
     if dist.is_finite() {
         Ok(Some(dist))
     } else {
@@ -373,7 +393,11 @@ pub fn fsl_row_to_f32_buf(fsl: &FixedSizeListArray, row: usize, buf: &mut Vec<f3
                 .as_any()
                 .downcast_ref::<Float32Array>()
                 .ok_or_else(|| Error::internal("expected Float32Array values".to_owned()))?;
-            buf.extend_from_slice(&arr.values()[start..end]);
+            if arr.null_count() == 0 {
+                buf.extend_from_slice(&arr.values()[start..end]);
+            } else {
+                buf.extend((start..end).map(|i| if arr.is_valid(i) { arr.value(i) } else { 0.0 }));
+            }
             Ok(())
         }
         DataType::Float16 => {
@@ -382,7 +406,17 @@ pub fn fsl_row_to_f32_buf(fsl: &FixedSizeListArray, row: usize, buf: &mut Vec<f3
                 .as_any()
                 .downcast_ref::<Float16Array>()
                 .ok_or_else(|| Error::internal("expected Float16Array values".to_owned()))?;
-            buf.extend(arr.values()[start..end].iter().map(|v| v.to_f32()));
+            if arr.null_count() == 0 {
+                buf.extend(arr.values()[start..end].iter().map(|v| v.to_f32()));
+            } else {
+                buf.extend((start..end).map(|i| {
+                    if arr.is_valid(i) {
+                        arr.value(i).to_f32()
+                    } else {
+                        0.0
+                    }
+                }));
+            }
             Ok(())
         }
         DataType::Float64 => {
@@ -391,7 +425,17 @@ pub fn fsl_row_to_f32_buf(fsl: &FixedSizeListArray, row: usize, buf: &mut Vec<f3
                 .as_any()
                 .downcast_ref::<Float64Array>()
                 .ok_or_else(|| Error::internal("expected Float64Array values".to_owned()))?;
-            buf.extend(arr.values()[start..end].iter().map(|&v| v as f32));
+            if arr.null_count() == 0 {
+                buf.extend(arr.values()[start..end].iter().map(|&v| v as f32));
+            } else {
+                buf.extend((start..end).map(|i| {
+                    if arr.is_valid(i) {
+                        arr.value(i) as f32
+                    } else {
+                        0.0
+                    }
+                }));
+            }
             Ok(())
         }
         other => Err(Error::not_supported(format!(
@@ -413,7 +457,7 @@ pub fn canonical_score_fsl_row(
         return Ok(None);
     }
     let dim = fsl.value_length() as usize;
-    let dist = if fsl.value_type() == DataType::Float32 {
+    let dist = if fsl.value_type() == DataType::Float32 && fsl.values().null_count() == 0 {
         let arr = fsl
             .values()
             .as_any()
@@ -533,5 +577,191 @@ mod tests {
             canonical_distance_f64_x8_no_fma(MetricType::Cosine, &c, &c).unwrap(),
             0.0_f32
         );
+    }
+
+    #[test]
+    fn canonical_cosine_has_no_score_for_a_zero_row() {
+        use lance_arrow::FixedSizeListArrayExt;
+
+        // A zero row, and a row whose norm rounds to zero.
+        let f32_rows = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.0_f32, -0.0, 1e-30, 0.0]),
+            2,
+        )
+        .unwrap();
+        let f64_rows = FixedSizeListArray::try_new_from_values(
+            Float64Array::from(vec![0.0_f64, -0.0, 1e-200, 0.0]),
+            2,
+        )
+        .unwrap();
+        for (row, cosine) in [(0, None), (1, Some(1.0))] {
+            for (metric, expected) in [(MetricType::Cosine, cosine), (MetricType::Dot, Some(1.0))] {
+                let got =
+                    canonical_score_fsl_row(metric, &[3.0, 4.0], &f32_rows, row, &mut Vec::new());
+                assert_eq!(got.unwrap(), expected, "f32 {metric:?} row {row}");
+                let got = canonical_score_fsl_row_f64(metric, &[3.0, 4.0], &f64_rows, row);
+                assert_eq!(got.unwrap(), expected, "f64 {metric:?} row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_score_fsl_row_treats_child_nulls_as_zero() {
+        use arrow::buffer::NullBuffer;
+        use half::f16;
+        use lance_arrow::FixedSizeListArrayExt;
+
+        let unsliced_nulls = Some(NullBuffer::from(vec![true, true, true, false]));
+        let f16_unsliced = FixedSizeListArray::try_new_from_values(
+            Float16Array::new(
+                vec![
+                    f16::from_f32(0.0),
+                    f16::from_f32(1.0),
+                    f16::from_f32(1.0),
+                    f16::from_f32(2.0),
+                ]
+                .into(),
+                unsliced_nulls.clone(),
+            ),
+            2,
+        )
+        .unwrap();
+        let f32_unsliced = FixedSizeListArray::try_new_from_values(
+            Float32Array::new(vec![0.0_f32, 1.0, 1.0, 2.0].into(), unsliced_nulls.clone()),
+            2,
+        )
+        .unwrap();
+        let f64_unsliced = FixedSizeListArray::try_new_from_values(
+            Float64Array::new(vec![0.0_f64, 1.0, 1.0, 2.0].into(), unsliced_nulls),
+            2,
+        )
+        .unwrap();
+
+        let mut scratch = Vec::new();
+        for (label, fsl) in [("f16", &f16_unsliced), ("f32", &f32_unsliced)] {
+            for (metric, expected) in [
+                (MetricType::Cosine, 1.0_f32),
+                (MetricType::L2, 2.0_f32),
+                (MetricType::Dot, 1.0_f32),
+            ] {
+                let got = canonical_score_fsl_row(metric, &[0.0, 1.0], fsl, 1, &mut scratch)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    (got - expected).abs() < 1e-5,
+                    "{label} {metric:?}: expected {expected}, got {got}"
+                );
+            }
+        }
+        for (metric, expected) in [
+            (MetricType::Cosine, 1.0_f32),
+            (MetricType::L2, 2.0_f32),
+            (MetricType::Dot, 1.0_f32),
+        ] {
+            let got = canonical_score_fsl_row_f64(metric, &[0.0, 1.0], &f64_unsliced, 1)
+                .unwrap()
+                .unwrap();
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "f64 {metric:?}: expected {expected}, got {got}"
+            );
+        }
+
+        // Sliced dim = 3, slice(1, 2) starts at non-byte-aligned bit offset 3.
+        let odd_nulls = Some(NullBuffer::from(vec![
+            true, true, true, true, false, true, true, true, false,
+        ]));
+        let f16_odd = FixedSizeListArray::try_new_from_values(
+            Float16Array::new(
+                vec![
+                    99.0_f32,
+                    99.0,
+                    99.0,
+                    3.0,
+                    f32::NAN,
+                    4.0,
+                    3.0,
+                    4.0,
+                    f32::INFINITY,
+                ]
+                .into_iter()
+                .map(f16::from_f32)
+                .collect::<Vec<_>>()
+                .into(),
+                odd_nulls.clone(),
+            ),
+            3,
+        )
+        .unwrap()
+        .slice(1, 2);
+        let f32_odd = FixedSizeListArray::try_new_from_values(
+            Float32Array::new(
+                vec![
+                    99.0_f32,
+                    99.0,
+                    99.0,
+                    3.0,
+                    f32::NAN,
+                    4.0,
+                    3.0,
+                    4.0,
+                    f32::INFINITY,
+                ]
+                .into(),
+                odd_nulls.clone(),
+            ),
+            3,
+        )
+        .unwrap()
+        .slice(1, 2);
+        let f64_odd = FixedSizeListArray::try_new_from_values(
+            Float64Array::new(
+                vec![
+                    99.0_f64,
+                    99.0,
+                    99.0,
+                    3.0,
+                    f64::NAN,
+                    4.0,
+                    3.0,
+                    4.0,
+                    f64::INFINITY,
+                ]
+                .into(),
+                odd_nulls,
+            ),
+            3,
+        )
+        .unwrap()
+        .slice(1, 2);
+
+        for (label, fsl) in [("f16", &f16_odd), ("f32", &f32_odd)] {
+            for (metric, expected) in [
+                (MetricType::Cosine, 0.64_f32),
+                (MetricType::L2, 32.0_f32),
+                (MetricType::Dot, -8.0_f32),
+            ] {
+                let got = canonical_score_fsl_row(metric, &[3.0, 0.0, 4.0], fsl, 1, &mut scratch)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "{label} odd {metric:?}: expected {expected}, got {got}"
+                );
+            }
+        }
+        for (metric, expected) in [
+            (MetricType::Cosine, 0.64_f32),
+            (MetricType::L2, 32.0_f32),
+            (MetricType::Dot, -8.0_f32),
+        ] {
+            let got = canonical_score_fsl_row_f64(metric, &[3.0, 0.0, 4.0], &f64_odd, 1)
+                .unwrap()
+                .unwrap();
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "f64 odd {metric:?}: expected {expected}, got {got}"
+            );
+        }
     }
 }

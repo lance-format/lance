@@ -96,7 +96,7 @@ async fn commit_edited_manifest(
 ) -> Dataset {
     let mut manifest = dataset.manifest().clone();
     let mut indices = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &manifest,
     )
@@ -105,7 +105,7 @@ async fn commit_edited_manifest(
     edit(&mut manifest, &mut indices);
     manifest.version += 1;
     write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut manifest,
@@ -407,7 +407,7 @@ async fn branch_and_shallow_clone_carry_definitions_and_metadata() {
 
 async fn named_segments(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
     read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         dataset.manifest(),
     )
@@ -1738,7 +1738,7 @@ async fn a_prior_writers_index_list_cache_entry_is_not_consulted() {
         .insert_with_key(
             &PriorWriterIndexMetadataKey {
                 version: dataset.manifest().version,
-                store_identity: &dataset.table_state.object_store.store_prefix,
+                store_identity: &dataset.table_state.storage.store_prefix,
                 e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
             },
             Arc::new(stripped),

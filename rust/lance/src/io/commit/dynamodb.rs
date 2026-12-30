@@ -33,8 +33,9 @@ mod test {
         },
     };
     use futures::future::join_all;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
-    use object_store::{ObjectStoreExt, local::LocalFileSystem, path::Path};
 
     use crate::{
         Dataset,
@@ -326,7 +327,7 @@ mod test {
         }
 
         // manually simulate last version is out of sync
-        let localfs: Box<dyn object_store::ObjectStore> = Box::new(LocalFileSystem::new());
+        let localfs = Storage::local();
         // Move version 6 to a temporary location, put that in the store.
         let base_path = Path::parse(ds_uri).unwrap();
         let version_six_staging_location = base_path
@@ -339,11 +340,7 @@ mod test {
             )
             .await
             .unwrap();
-        let size = localfs
-            .head(&version_six_staging_location)
-            .await
-            .unwrap()
-            .size;
+        let size = localfs.size(&version_six_staging_location).await.unwrap();
         store
             .put_if_exists(
                 ds.table_state.base.as_ref(),

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use futures::stream::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
-use object_store::path::PathPart;
+use lance_io::storage::PathPart;
 
 use super::{TagContents, Tags, base_tags_path, select_ref_page, tag_name_from_selector, tag_path};
 
@@ -63,10 +63,7 @@ impl Tags<'_> {
         }
         let root_location = self.refs.root()?;
         let base_path = base_tags_path(&root_location.path);
-        let files = self
-            .object_store()
-            .list_with_delimiter(Some(&base_path))
-            .await?;
+        let files = self.storage().list_with_delimiter(Some(&base_path)).await?;
         let mut records = Vec::with_capacity(files.objects.len());
         let mut name_counts: HashMap<String, usize> = HashMap::new();
         for file in files.objects {
@@ -107,7 +104,7 @@ impl Tags<'_> {
         });
         let page = futures::stream::iter(tags)
             .map(|(name, path)| async move {
-                let contents = TagContents::from_path(&path, self.object_store()).await?;
+                let contents = TagContents::from_path(&path, self.storage()).await?;
                 Ok::<_, Error>((name, contents))
             })
             .buffer_unordered(10)

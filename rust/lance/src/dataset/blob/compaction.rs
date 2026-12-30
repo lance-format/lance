@@ -127,14 +127,13 @@ mod tests {
         for fragment in dataset.get_fragments() {
             let objects = dataset
                 .table_state
-                .object_store
-                .read_dir_all(
+                .storage
+                .list(Some(
                     &dataset
                         .data_file_dir(&fragment.metadata().files[0])
                         .unwrap()
                         .join(data_file_key_from_path(&fragment.metadata().files[0].path)),
-                    None,
-                )
+                ))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
@@ -148,8 +147,8 @@ mod tests {
         let version = dataset.manifest.version;
         let before = dataset
             .table_state
-            .object_store
-            .read_dir_all(&dataset.table_state.base, None)
+            .storage
+            .list(Some(&dataset.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -159,7 +158,7 @@ mod tests {
             .unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&sidecar.location)
             .await
             .unwrap();
@@ -171,12 +170,12 @@ mod tests {
         assert_eq!(dataset.manifest.version, version);
         let after = dataset
             .table_state
-            .object_store
-            .read_dir_all(&dataset.table_state.base, None)
+            .storage
+            .list(Some(&dataset.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        let data_paths = |objects: &[object_store::ObjectMeta]| {
+        let data_paths = |objects: &[lance_io::storage::ObjectMeta]| {
             objects
                 .iter()
                 .filter(|o| o.location.extension() == Some("lance"))
@@ -270,8 +269,8 @@ mod tests {
                 .join(data_file_key_from_path(&file.path));
             let retained = dataset
                 .table_state
-                .object_store
-                .read_dir_all(&sidecar_dir, None)
+                .storage
+                .list(Some(&sidecar_dir))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
@@ -307,8 +306,8 @@ mod tests {
         let batch = scan.try_into_batch().await.unwrap();
         let objects = dataset
             .table_state
-            .object_store
-            .read_dir_all(&dataset.table_state.base, None)
+            .storage
+            .list(Some(&dataset.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -318,7 +317,7 @@ mod tests {
         {
             dataset
                 .table_state
-                .object_store
+                .storage
                 .delete(&object.location)
                 .await
                 .unwrap();

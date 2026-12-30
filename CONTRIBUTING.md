@@ -8,7 +8,7 @@ For experienced developers, the issues you can work on run the gamut from warm-u
 If you have any questions, please join our [Discord](https://discord.gg/zMM32dvNtd) for real-time support. Your feedback is always welcome!
 
 For a map of the repository's domains, dependency direction, and test
-locations, start with [ARCHITECTURE.md](ARCHITECTURE.md).
+locations, start with [ARCHITECTURE.md](https://github.com/lance-format/lance/blob/main/ARCHITECTURE.md).
 
 ## Getting Started
 
@@ -97,10 +97,13 @@ Please consider the following when reviewing code contributions.
 
 There are two important labels to apply to relevant issues and PRs:
 
-1. `breaking-change`: Any PR that introduces a breaking change to the public API
-  (Rust or Python) must be labelled as such. This is used to determine how to
-  bump the version number when releasing. You can still add this label even
-  after merging a PR.
+1. `breaking-change`: Label breaking changes before merging so the release process
+   can select the correct version bump. CI checks that the PR updates the
+   [migration guide](https://lance.org/guide/migration/). Under **Unreleased**, describe
+   what changed, who is affected, and what they need to do. Include a before and
+   after example when it helps. If users need no action, explain why in the PR
+   and ask a maintainer to add `no-migration-needed`. Keep `breaking-change` on
+   the PR so it still counts toward the version bump.
 2. `critical-fix`: Any PR that fixes a critical bug (e.g., security issue, data
   corruption, crash) should be labelled as such. These are bugs that users might
   have without realizing. Fixes that aren't critical include bugs that return

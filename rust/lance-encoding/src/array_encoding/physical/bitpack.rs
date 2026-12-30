@@ -15,7 +15,7 @@ use crate::buffer::LanceBuffer;
 use crate::data::BlockInfo;
 use crate::data::{DataBlock, FixedWidthDataBlock};
 use crate::decoder::{PageScheduler, PrimitivePageDecoder};
-use bytemuck::cast_slice;
+use bytemuck::{cast_slice_mut, try_cast_slice};
 
 const LOG_ELEMS_PER_CHUNK: u8 = 10;
 const ELEMS_PER_CHUNK: u64 = 1 << LOG_ELEMS_PER_CHUNK;
@@ -154,6 +154,7 @@ macro_rules! bitpacked_decode {
         let mut decompressed: Vec<$uncompressed_type> = Vec::with_capacity($num_rows as usize);
         let packed_chunk_size_in_byte: usize = (ELEMS_PER_CHUNK * $compressed_bit_width) as usize / 8;
         let mut decompress_chunk_buf = vec![0 as $uncompressed_type; ELEMS_PER_CHUNK as usize];
+        let mut aligned_chunk_buf: Vec<$uncompressed_type> = Vec::new();
 
         for (i, bytes) in $data.iter().enumerate() {
             let mut ranges_idx = 0;
@@ -161,13 +162,21 @@ macro_rules! bitpacked_decode {
             let mut chunk_num = 0;
 
             while chunk_num * packed_chunk_size_in_byte < bytes.len() {
-                // Copy for memory alignment
-                // TODO: This copy should not be needed
-                let chunk_in_u8: Vec<u8> = bytes[chunk_num * packed_chunk_size_in_byte..]
-                    [..packed_chunk_size_in_byte]
-                    .to_vec();
+                let chunk_bytes =
+                    &bytes[chunk_num * packed_chunk_size_in_byte..][..packed_chunk_size_in_byte];
                 chunk_num += 1;
-                let chunk = cast_slice(&chunk_in_u8);
+                let chunk: &[$uncompressed_type] = match try_cast_slice(chunk_bytes) {
+                    Ok(aligned) => aligned,
+                    Err(_) => {
+                        if aligned_chunk_buf.is_empty() {
+                            let words = packed_chunk_size_in_byte
+                                / std::mem::size_of::<$uncompressed_type>();
+                            aligned_chunk_buf.resize(words, 0 as $uncompressed_type);
+                        }
+                        cast_slice_mut(&mut aligned_chunk_buf).copy_from_slice(chunk_bytes);
+                        &aligned_chunk_buf
+                    }
+                };
                 // SAFETY: `chunk` is the `128 * width` bytes of one packed chunk, which is the
                 // `1024 * width / T` words the kernel requires for any width it accepts (it
                 // panics on a width above `T` before touching memory), and
@@ -608,6 +617,7 @@ pub mod test {
     use crate::BufferScheduler;
 
     use arrow_buffer::ArrowNativeType;
+    use bytemuck::cast_slice;
 
     fn fixed_width_values<T: ArrowNativeType>(block: DataBlock) -> Vec<T> {
         let DataBlock::FixedWidth(FixedWidthDataBlock { data, .. }) = block else {
@@ -728,5 +738,73 @@ pub mod test {
             .collect::<Vec<_>>();
 
         assert_eq!(fixed_width_values::<u32>(decoded), expected);
+    }
+
+    #[test]
+    fn test_bitpacked_for_non_neg_decode_aligned_and_unaligned_all_widths() {
+        const NUM_CHUNKS: usize = 3;
+        const TOTAL_ELEMS: usize = ELEMS_PER_CHUNK as usize * NUM_CHUNKS;
+        const TAIL_END: usize = 2500; // 2 full chunks + 452-elem partial tail chunk
+
+        macro_rules! check_width {
+            ($ty:ty, $bits:expr, $bw:expr) => {{
+                let mask: u64 = (1u64 << $bw) - 1;
+                let values: Vec<$ty> = (0..TOTAL_ELEMS)
+                    .map(|i| {
+                        (((i as u64)
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407)
+                            >> 17)
+                            & mask) as $ty
+                    })
+                    .collect();
+                let words_per_chunk =
+                    ELEMS_PER_CHUNK as usize * $bw / std::mem::size_of::<$ty>() / 8;
+                let mut packed = vec![0 as $ty; words_per_chunk * NUM_CHUNKS];
+                for c in 0..NUM_CHUNKS {
+                    let v_start = c * ELEMS_PER_CHUNK as usize;
+                    let w_start = c * words_per_chunk;
+                    // SAFETY: Both slices have the exact input and output lengths required
+                    // for one 1,024-value chunk at this bit width.
+                    unsafe {
+                        BitPacking::unchecked_pack(
+                            $bw,
+                            &values[v_start..v_start + ELEMS_PER_CHUNK as usize],
+                            &mut packed[w_start..w_start + words_per_chunk],
+                        );
+                    }
+                }
+                let raw_bytes: &[u8] = cast_slice(&packed);
+                let ranges = vec![vec![0..TAIL_END as u64]];
+
+                // Test aligned (0) and unaligned (1, 2, 3 byte) offsets.
+                for offset in 0..4usize {
+                    let mut buf = vec![0xA5u8; offset + raw_bytes.len()];
+                    buf[offset..].copy_from_slice(raw_bytes);
+                    let data = [Bytes::from(buf).slice(offset..)];
+
+                    let decoded = bitpacked_for_non_neg_decode(
+                        $bw as u64,
+                        $bits,
+                        &data,
+                        &ranges,
+                        TAIL_END as u64,
+                    );
+                    assert_eq!(
+                        decoded.borrow_to_typed_slice::<$ty>().as_ref(),
+                        &values[..TAIL_END],
+                        "mismatch for {}-bit width (bw={}) at offset {}",
+                        $bits,
+                        $bw,
+                        offset
+                    );
+                }
+            }};
+        }
+
+        check_width!(u8, 8, 5);
+        check_width!(u16, 16, 10);
+        check_width!(u32, 32, 13);
+        check_width!(u64, 64, 23);
     }
 }

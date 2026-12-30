@@ -10,6 +10,7 @@ from .pq import PqModel
 
 IndexSegmentDescription = _lance.indices.IndexSegmentDescription
 IndexSegment = _lance.indices.IndexSegment
+ScalarIndexEvaluation = _lance.indices.ScalarIndexEvaluation
 IndexScanCoverage = _lance.indices.IndexScanCoverage
 IndexScanHnswPartitionStatistics = _lance.indices.IndexScanHnswPartitionStatistics
 IndexScanHnswStatistics = _lance.indices.IndexScanHnswStatistics
@@ -31,6 +32,7 @@ __all__ = [
     "IvfModel",
     "IndexFileVersion",
     "IndexSegment",
+    "ScalarIndexEvaluation",
     "IndexSegmentDescription",
     "IndexScanCoverage",
     "IndexScanHnswPartitionStatistics",

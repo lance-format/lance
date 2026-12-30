@@ -6,7 +6,7 @@
 //! Deduplicates [`ScanScheduler`] instances and per-store concurrency permits
 //! by [`IOTracker::counter_id`](lance_io::utils::tracking_store::IOTracker::counter_id)
 //! so multiple `base_id`s or store wrappers targeting the same underlying
-//! [`ObjectStore`] share one scheduler task and respect its concurrency limit.
+//! [`Storage`] share one scheduler task and respect its concurrency limit.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use lance_core::{Error, Result};
 use lance_file::reader::{CachedFileMetadata, FileReader as LFReader};
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::DataFile;
-use object_store::path::Path;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use super::budget::ConstrainedCompactionPolicy;
@@ -28,7 +28,7 @@ const MIN_BLOCK_SIZE_FLOOR: usize = 64 * 1024;
 
 /// Shared scheduler and concurrency permit pool for one underlying store.
 pub(super) struct StoreSlot {
-    pub(super) store: Arc<ObjectStore>,
+    pub(super) store: Arc<Storage>,
     pub(super) scheduler: Arc<ScanScheduler>,
     pub(super) permits: Arc<Semaphore>,
     pub(super) parallelism: usize,
@@ -58,7 +58,7 @@ impl CompactionIoPool {
         self.constrained
     }
 
-    fn build_slot(&self, store: Arc<ObjectStore>) -> StoreSlot {
+    fn build_slot(&self, store: Arc<Storage>) -> StoreSlot {
         let parallelism = if self.constrained {
             1
         } else {
@@ -101,7 +101,7 @@ impl CompactionIoPool {
             return Ok(slot);
         }
 
-        let store = dataset.object_store(base_id).await?;
+        let store = dataset.storage(base_id).await?;
         let cid = store.io_tracker().counter_id();
         let slot = {
             let mut by_counter = self.by_counter.lock().await;

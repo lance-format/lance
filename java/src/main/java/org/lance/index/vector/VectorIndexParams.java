@@ -35,10 +35,10 @@ public class VectorIndexParams {
     this.hnswParams = builder.hnswParams;
     this.sqParams = builder.sqParams;
     this.rqParams = builder.rqParams;
-    validate();
+    validate(builder.hnswFlat);
   }
 
-  private void validate() {
+  private void validate(boolean hnswFlat) {
     if ((pqParams.isPresent() ? 1 : 0)
             + (sqParams.isPresent() ? 1 : 0)
             + (rqParams.isPresent() ? 1 : 0)
@@ -46,10 +46,12 @@ public class VectorIndexParams {
       throw new IllegalArgumentException("Only one of PQ, SQ, or RQ can be specified at a time.");
     }
     if (hnswParams.isPresent()
+        && !hnswFlat
         && !pqParams.isPresent()
         && !sqParams.isPresent()
         && !rqParams.isPresent()) {
-      throw new IllegalArgumentException("HNSW must be combined with PQ, SQ, or RQ");
+      throw new IllegalArgumentException(
+          "HNSW must be combined with PQ, SQ, or RQ, or use withIvfHnswFlatParams");
     }
   }
 
@@ -138,6 +140,25 @@ public class VectorIndexParams {
   }
 
   /**
+   * Create a new IVF HNSW index with flat quantizer. The dataset is partitioned into IVF
+   * partitions, and each partition builds an HNSW graph over the original vectors.
+   *
+   * <p>{@link Builder} rejects HNSW parameters without a quantizer, so that a forgotten quantizer
+   * does not build this larger index.
+   *
+   * @param distanceType the distance type for calculating the distance between vectors
+   * @param ivf the IVF build parameters
+   * @param hnsw the HNSW build parameters
+   * @return the VectorIndexParams
+   */
+  public static VectorIndexParams withIvfHnswFlatParams(
+      DistanceType distanceType, IvfBuildParams ivf, HnswBuildParams hnsw) {
+    Builder builder = new Builder(ivf).setDistanceType(distanceType).setHnswParams(hnsw);
+    builder.hnswFlat = true;
+    return builder.build();
+  }
+
+  /**
    * Create a new IVF HNSW index with PQ quantizer. The dataset is partitioned into IVF partitions,
    * and each partition builds an HNSW graph.
    *
@@ -200,6 +221,7 @@ public class VectorIndexParams {
     private Optional<HnswBuildParams> hnswParams = Optional.empty();
     private Optional<SQBuildParams> sqParams = Optional.empty();
     private Optional<RQBuildParams> rqParams = Optional.empty();
+    private boolean hnswFlat = false;
 
     /**
      * Create a new builder to create a vector index.

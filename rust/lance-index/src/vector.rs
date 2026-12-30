@@ -742,6 +742,12 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         unimplemented!("only for IVF")
     }
 
+    /// Whether `partition_reader(partition_id, false, ...)` reads only row IDs
+    /// without loading partition vectors or the sub-index.
+    fn supports_row_id_only_partition_reader(&self) -> bool {
+        false
+    }
+
     /// A partition's stored rows, read without caching the partition.
     async fn partition_storage_batches(&self, _partition_id: usize) -> Result<Vec<RecordBatch>> {
         Err(Error::not_supported(

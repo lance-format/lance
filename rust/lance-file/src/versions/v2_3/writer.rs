@@ -5,27 +5,27 @@ use std::{collections::VecDeque, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::{BufMut, Bytes};
-use futures::stream::FuturesOrdered;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::{
     compression_config::CompressionParams,
-    encoder::{BatchEncoder, EncodeTask, EncodedBatch},
+    encoder::{BatchEncoder, EncodedBatch},
 };
-use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
-use object_store::path::Path;
+use lance_io::spill::SpillStore;
+use lance_io::storage::Path;
+use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
 
 use crate::{
     format::{MAGIC, pbfile},
     writer::{
         FileWriteResult, FileWriteSummary, FileWriterOptions,
         structural::{
-            EncodedBatchBody, EncodingPipeline, StructuralFileSink, drain_pending_encodes,
-            encode_batch_body, unusable_writer_error,
+            EncodedBatchBody, EncodedPages, EncodingPipeline, StructuralFileSink,
+            drain_pending_encodes, encode_batch_body, unusable_writer_error,
         },
     },
 };
 
-use super::encoding_strategy;
+use super::{compose_encoding_strategy, compression, encoding_strategy};
 
 // Bound both the owned page-buffer bytes and their relocation entries per file.
 const PAGE_BUFFER_TAIL_BUDGET: usize = 1024 * 1024;
@@ -40,7 +40,7 @@ pub struct Writer {
     encoding: EncodingPipeline,
     compression: CompressionParams,
     /// Batches whose pages are being encoded but are not yet written.
-    pending: VecDeque<FuturesOrdered<EncodeTask>>,
+    pending: VecDeque<EncodedPages>,
     /// Parallel flags indicating whether each pending batch ended a
     /// `prepare_for_flush()` boundary.
     pending_tail_flushes: VecDeque<bool>,
@@ -103,11 +103,28 @@ impl Writer {
         }
     }
 
+    pub(crate) fn try_new_with_resources(
+        object_writer: Box<dyn ObjectWriter>,
+        schema: Schema,
+        options: FileWriterOptions,
+        resources: Arc<dyn lance_io::spill::SpillResources>,
+        scratch: Option<Arc<dyn lance_io::spill::SpillStore>>,
+    ) -> Result<Self> {
+        let mut writer = Self::new_lazy(object_writer, options);
+        writer.sink.set_resources(resources, scratch);
+        writer.initialize(schema)?;
+        Ok(writer)
+    }
+
     fn initialize(&mut self, schema: Schema) -> Result<()> {
         self.encoding.validate_options()?;
         let encoding_options = self.encoding.encoding_options(&schema);
         schema.validate()?;
-        let strategy = encoding_strategy(self.compression.clone());
+        let strategy = if self.sink.has_resources() {
+            compose_encoding_strategy(compression::Strategy::bounded())
+        } else {
+            encoding_strategy(self.compression.clone())
+        };
         let encoder = BatchEncoder::try_new(&schema, strategy.as_ref(), &encoding_options)?;
         self.encoding.initialize(schema, encoder, &mut self.sink);
         Ok(())
@@ -121,9 +138,20 @@ impl Writer {
     }
 
     /// Spill page metadata to a sidecar file instead of retaining it in memory.
-    pub fn with_page_metadata_spill(mut self, object_store: Arc<ObjectStore>, path: Path) -> Self {
-        self.sink.with_page_metadata_spill(object_store, path);
+    pub fn with_page_metadata_spill(mut self, storage: Arc<Storage>, path: Path) -> Self {
+        self.sink.with_page_metadata_spill(storage, path);
         self
+    }
+
+    /// Flush buffered page metadata into `spill_store` once in-memory page
+    /// metadata reaches the spill threshold (256 KiB).
+    #[doc(hidden)]
+    pub async fn spill_page_metadata_if_needed(
+        &mut self,
+        spill_store: &dyn SpillStore,
+    ) -> Result<()> {
+        self.flush_pending().await?;
+        self.sink.spill_page_metadata_if_needed(spill_store).await
     }
 
     /// Schedule batches to be written in iteration order.
@@ -544,7 +572,7 @@ mod tests {
         })
         .collect::<Vec<_>>();
         let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays).unwrap();
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("clustered.lance");
         let mut writer = Writer::new_lazy(
             store.create(&path).await.unwrap(),
@@ -732,7 +760,7 @@ mod tests {
             let result = concat_files(
                 &FileConcatTarget::new(ConcreteFileVersion::V2_3, metadata.file_schema.clone()),
                 &[input.clone(), input],
-                || store.create(&concat_path),
+                || async { Ok(store.create(&concat_path).await?) },
                 FileConcatOptions {
                     read_batch_bytes: 1,
                     ..Default::default()
@@ -806,7 +834,7 @@ mod tests {
             .unwrap()
         };
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("colocated_tail.lance");
         let mut writer = Writer::new_lazy(
             store.create(&path).await.unwrap(),
@@ -921,7 +949,7 @@ mod tests {
         .unwrap();
 
         let lance_schema = Schema::try_from(schema.as_ref()).unwrap();
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("seeded_rollover.lance");
         let mut writer = Writer::try_new(
             store.create(&path).await.unwrap(),
@@ -983,7 +1011,7 @@ mod tests {
         use std::task::{Context, Poll};
 
         use arrow_schema::DataType;
-        use futures::FutureExt;
+        use futures::{FutureExt, StreamExt};
         use lance_derive::async_trait;
         use lance_io::object_writer::WriteResult;
         use tokio::io::AsyncWrite;
@@ -1036,7 +1064,7 @@ mod tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let inner = store
             .create(&Path::from("deferred_tail_fail.lance"))
             .await
@@ -1087,14 +1115,15 @@ mod tests {
         let b_drained = Arc::new(AtomicBool::new(false));
         let b_drained_task = b_drained.clone();
         let error_injected_task = error_injected.clone();
-        writer.pending[0].push_back(
-            async move {
-                error_injected_task.notified().await;
-                b_drained_task.store(true, Ordering::SeqCst);
-                Err(Error::internal("synthetic drained encode"))
-            }
-            .boxed(),
-        );
+        let gated = async move {
+            error_injected_task.notified().await;
+            b_drained_task.store(true, Ordering::SeqCst);
+            Err(Error::internal("synthetic drained encode"))
+        };
+        let batch_b = writer.pending.pop_front().unwrap();
+        writer
+            .pending
+            .push_front(batch_b.chain(gated.into_stream()).boxed());
 
         fail_next_write.store(true, Ordering::Release);
         let err = writer.write_pending().await.unwrap_err();
