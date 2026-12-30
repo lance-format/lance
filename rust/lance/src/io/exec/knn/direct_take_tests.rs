@@ -1032,18 +1032,35 @@ async fn test_direct_take_declines_partial_tagged_fri_segment_selection() {
 /// Four fragments of [`make_far_tenant_batch`] with an index on `tenant` and a vector
 /// index of 128 partitions, in one or two segments.
 async fn far_tenant_dataset(uri: &str, params: &VectorIndexParams, num_segments: usize) {
+    let mut fragments = (0..4)
+        .map(|frag| make_far_tenant_batch(frag as i32 * 512, frag, 32))
+        .collect::<Vec<_>>();
+    let schema = fragments[0].schema();
+    if num_segments == 2 {
+        // Move half of the rows of tenant 77 to the second segment.
+        let swapped = [(0, 2), (2, 0)].map(|(own, other)| {
+            let rows = [
+                fragments[own].slice(0, 12),
+                fragments[other].slice(12, 12),
+                fragments[own].slice(24, 488),
+            ];
+            arrow::compute::concat_batches(&schema, &rows).unwrap()
+        });
+        [fragments[0], fragments[2]] = swapped;
+    }
     let write = async |start: usize, mode| {
-        let batches = (start..start + 2)
-            .map(|frag| Ok(make_far_tenant_batch(frag as i32 * 512, frag, 32)))
+        let batches = fragments[start..start + 2]
+            .iter()
+            .cloned()
+            .map(Ok)
             .collect::<Vec<_>>();
-        let schema = make_far_tenant_batch(0, 0, 32).schema();
         let write_params = WriteParams {
             mode,
             max_rows_per_file: 512,
             ..Default::default()
         };
         Dataset::write(
-            RecordBatchIterator::new(batches, schema),
+            RecordBatchIterator::new(batches, schema.clone()),
             uri,
             Some(write_params),
         )
@@ -1219,14 +1236,14 @@ async fn test_direct_take_serves_a_batch_like_single_queries(
 /// The far-tenant table under an IVF_PQ index whose partitions 0 to 23 hold one row of
 /// tenant 77 each and whose other 104 partitions hold the rest, so that `-e_0` first
 /// probes all of the former and `+e_0` only some of the latter.
-async fn split_far_tenant_dataset(uri: &str) -> Dataset {
+async fn split_far_tenant_dataset(uri: &str, num_segments: usize) -> Dataset {
     let centroids = make_far_tenant_batch(0, 0, 32)["vec"].slice(0, 128);
     let ivf =
         IvfBuildParams::try_with_centroids(128, Arc::new(centroids.as_fixed_size_list().clone()))
             .unwrap();
     let params =
         VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf, PQBuildParams::new(4, 8));
-    far_tenant_dataset(uri, &params, 1).await;
+    far_tenant_dataset(uri, &params, num_segments).await;
     open_with_cache(uri, 64 << 20).await
 }
 
@@ -1239,11 +1256,14 @@ async fn warm_partitions(dataset: &Dataset, query: &dyn Array, nprobes: usize) {
 
 /// Each query of a batch decides by its own partitions. The first query finds its rows
 /// in partitions that are in memory and keeps the distances of the index, the second one
-/// reads the rows.
+/// reads the rows. A batch does not keep the partition rankings of both segments.
+#[rstest]
+#[case::one_segment(1)]
+#[case::two_segments(2)]
 #[tokio::test]
-async fn test_direct_take_serves_only_the_cold_queries_of_a_batch() {
+async fn test_direct_take_serves_only_the_cold_queries_of_a_batch(#[case] num_segments: usize) {
     let dir = TempStrDir::default();
-    let dataset = split_far_tenant_dataset(dir.as_str()).await;
+    let dataset = split_far_tenant_dataset(dir.as_str(), num_segments).await;
     let queries = far_tenant_queries(1.0);
     warm_partitions(&dataset, &queries.value(0), 32).await;
     let (single, batch) =
@@ -1252,15 +1272,41 @@ async fn test_direct_take_serves_only_the_cold_queries_of_a_batch() {
     assert_eq!(batch, single[0]);
 }
 
+/// Partitions that are not in memory lead to the direct take in whichever segment they
+/// are, although a batch keeps the partition rankings of the first segment only.
+#[rstest]
+#[case::first_segment_in_memory(0)]
+#[case::second_segment_in_memory(2)]
+#[tokio::test]
+async fn test_direct_take_counts_the_work_of_every_segment(#[case] first_fragment: usize) {
+    let dir = TempStrDir::default();
+    let dataset = split_far_tenant_dataset(dir.as_str(), 2).await;
+    let queries = far_tenant_queries(1.0);
+    for query_index in 0..2 {
+        let mut scan = dataset.scan();
+        scan.with_fragments(dataset.fragments()[first_fragment..first_fragment + 2].to_vec());
+        scan.nearest("vec", &queries.value(query_index), 10)
+            .unwrap();
+        scan.nprobes(128).try_into_batch().await.unwrap();
+    }
+    let (single, batch) =
+        assert_batch_takes_like_single(&dataset, &queries, DistanceType::L2, [true, true]).await;
+    assert_eq!((single, batch), ([0, 0], 0));
+}
+
 /// The first partitions of the second query are in memory but hold fewer than ten allowed
 /// rows, so the query reads all of them instead of the partitions of its late search.
 #[rstest]
-#[case::no_row_found(1.0)]
-#[case::some_rows_found(0.375)]
+#[case::no_row_found(1.0, 1)]
+#[case::some_rows_found(0.375, 1)]
+#[case::two_segments(1.0, 2)]
 #[tokio::test]
-async fn test_direct_take_replaces_the_late_search_of_a_batch(#[case] second: f32) {
+async fn test_direct_take_replaces_the_late_search_of_a_batch(
+    #[case] second: f32,
+    #[case] num_segments: usize,
+) {
     let dir = TempStrDir::default();
-    let dataset = split_far_tenant_dataset(dir.as_str()).await;
+    let dataset = split_far_tenant_dataset(dir.as_str(), num_segments).await;
     let queries = far_tenant_queries(second);
     warm_partitions(&dataset, &queries.value(1), 96).await;
     let (single, batch) =

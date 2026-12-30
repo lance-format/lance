@@ -503,9 +503,9 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     });
                 }
 
-                // Planned one at a time, so that only one full ranking of the partitions
-                // is held, unless the queries first compare the work of all segments.
-                let planning = window
+                // Each segment is planned when the early search awaits it, so that only one
+                // full ranking of the partitions is held.
+                let mut planning = window
                     .iter()
                     .zip(opened_indices)
                     .map(|(index_meta, index)| {
@@ -522,16 +522,19 @@ impl ExecutionPlan for ANNIvfBatchExec {
                         .boxed()
                     })
                     .collect::<Vec<_>>();
-                let mut deltas_to_search = stream::iter(planning).buffered(1).boxed();
                 if let Some(direct_take) = &mut direct_take {
-                    let mut planned = deltas_to_search.try_collect::<Vec<_>>().await?;
-                    direct_take.choose_before_early_search(&mut planned).await?;
-                    deltas_to_search = stream::iter(planned.into_iter().map(Ok)).boxed();
+                    let planned = direct_take.choose_before_early_search(planning).await?;
+                    let direct_take = &*direct_take;
+                    planning = planned
+                        .into_iter()
+                        .map(|delta| direct_take.rank_again(delta, &pre_filter).boxed())
+                        .collect();
                 }
 
                 // Early search: every delta probes each query's initial budget in one
                 // shared scan, mirroring the single-query initial search.
-                while let Some(mut delta) = deltas_to_search.try_next().await? {
+                for delta in planning {
+                    let mut delta = delta.await?;
                     if !delta.has_early_work() {
                         continue;
                     }
