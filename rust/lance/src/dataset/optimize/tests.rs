@@ -12,6 +12,7 @@ mod frag_reuse;
 mod frag_reuse_contract;
 mod index_remap;
 mod lineage;
+mod optimize_catchup;
 mod overlays;
 mod planning;
 mod progress;

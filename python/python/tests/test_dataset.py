@@ -582,6 +582,21 @@ def test_pydantic_passthrough_dump_aliases(tmp_path, write):
 @pytest.mark.parametrize(
     "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
 )
+def test_pydantic_float64_values(tmp_path, write):
+    class Row(BaseModel):
+        value: float
+
+    values = [1.0 + 2**-52, -0.0, sys.float_info.max, float("inf")]
+    rows = [Row(value=v) for v in values]
+    args = () if write is lance.write_dataset else (Row,)
+    ds = write(*args, rows, tmp_path, max_rows_per_file=2)
+    result = ds.to_table()["value"].to_numpy()
+    assert result.tobytes() == np.array(values, dtype=np.float64).tobytes()
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
 @pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
 def test_pydantic_wide_float_overflow(tmp_path, write, dtype):
     from pydantic import field_serializer

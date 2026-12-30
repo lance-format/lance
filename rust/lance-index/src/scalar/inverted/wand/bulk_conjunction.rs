@@ -14,7 +14,7 @@ use crate::scalar::inverted::index::dequantize_doc_length;
 use crate::scalar::inverted::query::FtsSearchParams;
 use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
 use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_vec};
-use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
+use crate::scalar::inverted::{DocInfo, FtsSearchMemory, QueryPosting, RawDocInfo};
 
 use super::WideWindowMode;
 use super::bounds::{
@@ -809,6 +809,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // starts where the previous one ended instead of at a binary search.
         let mut slice_prev: SmallVec<[(usize, usize); 8]> =
             std::iter::repeat_n((usize::MAX, 0), num_lists).collect();
+        // Fixed-size per-clause backing buffers for singleton clauses/groups so
+        // merge kernels can read `*const u32` without aliasing mutable writes:
+        // Phase 1 writes `singleton_docs[j]` while collecting `win_doc_sources`,
+        // and Phase 2 derives raw pointers strictly immutably after Phase 1 ends.
+        // `singleton_freqs` is immutable for the entire search.
+        let mut singleton_docs: SmallVec<[u32; 8]> = std::iter::repeat_n(0u32, num_lists).collect();
+        let singleton_freqs: SmallVec<[u32; 8]> = self
+            .lead
+            .iter()
+            .map(|posting| match &posting.list {
+                QueryPosting::Singleton(singleton) => singleton.frequency,
+                _ => 0,
+            })
+            .collect();
+        let mut win_doc_sources: SmallVec<[BlockDocs; 8]> = SmallVec::with_capacity(num_lists);
         let workspace_memory = self.memory.map(FtsSearchMemory::reservation);
         reserve_bytes(
             workspace_memory.as_ref(),
@@ -821,6 +836,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 + (score_order.capacity() + cursor_scratch.capacity()) * size_of::<usize>()
                 + if slice_prev.spilled() {
                     slice_prev.capacity() * size_of::<(usize, usize)>()
+                } else {
+                    0
+                }
+                + if singleton_docs.spilled() {
+                    singleton_docs.capacity() * size_of::<u32>()
+                } else {
+                    0
+                }
+                + if singleton_freqs.spilled() {
+                    singleton_freqs.capacity() * size_of::<u32>()
+                } else {
+                    0
+                }
+                + if win_doc_sources.spilled() {
+                    win_doc_sources.capacity() * size_of::<BlockDocs>()
                 } else {
                     0
                 }
@@ -924,16 +954,19 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             // follower block end, so the window setup is paid once per lead block.
             if ALLOW_WIDE && wide_enabled {
                 let lead_block = self.lead[0].block_idx;
-                let lead_block_end = {
-                    let PostingList::Compressed(ref list) = self.lead[0].list else {
+                let lead_block_end = match &self.lead[0].list {
+                    QueryPosting::Compressed(list) => {
+                        if lead_block + 1 < list.blocks.len() {
+                            u64::from(list.block_least_doc_id(lead_block + 1)).saturating_sub(1)
+                        } else {
+                            // The wide window ends the query once it reaches the
+                            // end of the u32 doc id space.
+                            u64::from(u32::MAX)
+                        }
+                    }
+                    QueryPosting::Singleton(_) => u64::from(u32::MAX),
+                    QueryPosting::Plain(_) => {
                         unreachable!("bulk AND requires compressed postings");
-                    };
-                    if lead_block + 1 < list.blocks.len() {
-                        u64::from(list.block_least_doc_id(lead_block + 1)).saturating_sub(1)
-                    } else {
-                        // The wide window ends the query once it reaches the
-                        // end of the u32 doc id space.
-                        u64::from(u32::MAX)
                     }
                 };
                 // Never shrink a wide window below the single-block narrow
@@ -1015,6 +1048,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
             // Decompress each clause's block and slice it to [target, win_end].
             wins.clear();
+            win_doc_sources.clear();
             let mut skip_window = false;
             let mut exhausted = false;
             // When a clause has no document in the window, the conjunction
@@ -1042,6 +1076,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             }
             let win_end32 = u32::try_from(win_end).unwrap_or(u32::MAX);
+            // Phase 1: slice every clause and write any singleton doc IDs into
+            // `singleton_docs` without deriving raw pointers into it yet.
             for (j, posting) in self.lead.iter().enumerate() {
                 // The group may have ruled the window out.
                 if skip_window {
@@ -1052,11 +1088,15 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     && j == group.clause
                 {
                     let (docs, pos, end) = group.window_list();
+                    if let BlockDocs::Singleton(doc) = docs {
+                        singleton_docs[j] = doc;
+                    }
+                    win_doc_sources.push(docs);
                     // Only its documents are read: pass B scores, records and
                     // parks the group through its members.
                     let block_start = 0;
                     wins.push(WindowList {
-                        docs,
+                        docs: std::ptr::null(),
                         freqs: std::ptr::null(),
                         pos,
                         end,
@@ -1071,6 +1111,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 {
                     let representative = reuse.representative(j);
                     debug_assert!(representative < j);
+                    let rep_source = win_doc_sources[representative];
+                    if let BlockDocs::Singleton(doc) = rep_source {
+                        singleton_docs[j] = doc;
+                    }
+                    win_doc_sources.push(rep_source);
                     wins.push(wins[representative]);
                     continue;
                 }
@@ -1087,8 +1132,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     skip_window = true;
                     break;
                 }
+                if let BlockDocs::Singleton(doc) = slice.docs {
+                    singleton_docs[j] = doc;
+                }
+                win_doc_sources.push(slice.docs);
                 wins.push(WindowList {
-                    docs: slice.docs,
+                    docs: std::ptr::null(),
                     freqs: std::ptr::null(),
                     pos: slice.lo,
                     end: slice.hi,
@@ -1097,6 +1146,17 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
             if exhausted {
                 break 'window;
+            }
+            // Phase 2: `singleton_docs` is strictly immutable until the next
+            // window iteration, so deriving raw pointers into it is alias-free.
+            if !skip_window {
+                let singleton_docs_ref = singleton_docs.as_slice();
+                for (j, (win, &source)) in wins.iter_mut().zip(win_doc_sources.iter()).enumerate() {
+                    win.docs = match source {
+                        BlockDocs::Slice(ptr) => ptr,
+                        BlockDocs::Singleton(_) => &singleton_docs_ref[j] as *const u32,
+                    };
+                }
             }
             if !skip_window {
                 // Constant within the window (block-anchored); mirrors
@@ -1173,16 +1233,22 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 freq_cannot_beat_key = Some(key);
                             }
                             let posting = &self.lead[0];
-                            let PostingList::Compressed(ref list) = posting.list else {
-                                unreachable!("bulk AND requires compressed postings");
+                            wins[0].freqs = match &posting.list {
+                                QueryPosting::Compressed(list) => {
+                                    // SAFETY: this posting owns the live state cell. Its doc-ID
+                                    // block is already prepared and nonempty, so adding frequencies
+                                    // does not replace the doc-ID buffer referenced by wins[0].
+                                    let state = unsafe {
+                                        &*posting
+                                            .ensure_compressed_block_ptr(list, posting.block_idx)
+                                    };
+                                    state.freqs.as_ptr()
+                                }
+                                QueryPosting::Singleton(_) => &singleton_freqs[0] as *const u32,
+                                QueryPosting::Plain(_) => {
+                                    unreachable!("bulk AND requires compressed postings");
+                                }
                             };
-                            // SAFETY: this posting owns the live state cell. Its doc-ID
-                            // block is already prepared and nonempty, so adding frequencies
-                            // does not replace the doc-ID buffer referenced by wins[0].
-                            let state = unsafe {
-                                &*posting.ensure_compressed_block_ptr(list, posting.block_idx)
-                            };
-                            wins[0].freqs = state.freqs.as_ptr();
                             use_frequency_prune = true;
                         }
                     }
@@ -1305,16 +1371,22 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             continue;
                         }
                         let posting = &self.lead[j];
-                        let PostingList::Compressed(ref list) = posting.list else {
-                            unreachable!("bulk AND requires compressed postings");
+                        wins[j].freqs = match &posting.list {
+                            QueryPosting::Compressed(list) => {
+                                // SAFETY: each posting owns its live state cell. The
+                                // doc-ID block is already prepared and nonempty, so decoding
+                                // frequencies preserves the buffer referenced by this window.
+                                let state = unsafe {
+                                    &mut *posting
+                                        .ensure_compressed_block_ptr(list, posting.block_idx)
+                                };
+                                state.freqs.as_ptr()
+                            }
+                            QueryPosting::Singleton(_) => &singleton_freqs[j] as *const u32,
+                            QueryPosting::Plain(_) => {
+                                unreachable!("bulk AND requires compressed postings");
+                            }
                         };
-                        // SAFETY: each posting owns its live state cell. The
-                        // doc-ID block is already prepared and nonempty, so decoding
-                        // frequencies preserves the buffer referenced by this window.
-                        let state = unsafe {
-                            &mut *posting.ensure_compressed_block_ptr(list, posting.block_idx)
-                        };
-                        wins[j].freqs = state.freqs.as_ptr();
                     }
                     if !norm_k_initialized {
                         norm_k = self.norm_k_cache();
@@ -1681,7 +1753,7 @@ fn park_logical_phrase_posting(
 /// `position_cursor` reads this iterator's `CompressedState` and must not
 /// observe an unprepared cell.
 fn prepare_logical_position_block(posting: &PostingIterator) {
-    let PostingList::Compressed(ref list) = posting.list else {
+    let QueryPosting::Compressed(ref list) = posting.list else {
         return;
     };
     let block_idx = posting.index >> list.block_shift();
@@ -1695,7 +1767,11 @@ fn prepare_logical_position_block(posting: &PostingIterator) {
 /// the last document that block covers (at least `target`).
 #[inline]
 fn position_block(posting: &mut PostingIterator, target: u32) -> u64 {
-    let PostingList::Compressed(ref list) = posting.list else {
+    let QueryPosting::Compressed(ref list) = posting.list else {
+        if matches!(posting.list, QueryPosting::Singleton(_)) {
+            posting.block_idx = 0;
+            return TERMINATED_DOC_ID;
+        }
         unreachable!("bulk AND requires compressed postings");
     };
     let next_block_idx = posting.block_idx + 1;
@@ -1719,11 +1795,63 @@ fn position_block(posting: &mut PostingIterator, target: u32) -> u64 {
         .max(u64::from(target))
 }
 
+/// Document-ID source for a clause's or member's current block.
+/// Singletons are carried by value so no raw pointer points into transient
+/// locals or mutable scratch before the window's immutable merge phase.
+#[derive(Clone, Copy)]
+enum BlockDocs {
+    Slice(*const u32),
+    Singleton(u32),
+}
+
+impl BlockDocs {
+    #[inline(always)]
+    unsafe fn get_unchecked(self, offset: usize) -> u32 {
+        match self {
+            Self::Slice(ptr) => {
+                // SAFETY: caller guarantees `ptr` points to a live decoded block
+                // slice and `offset` is strictly within that block's length.
+                unsafe { *ptr.add(offset) }
+            }
+            Self::Singleton(doc) => {
+                debug_assert_eq!(offset, 0);
+                doc
+            }
+        }
+    }
+}
+
+/// Frequency source for a group member on the bulk conjunction path.
+#[derive(Clone, Copy)]
+enum WindowFreqs {
+    None,
+    Slice(*const u32),
+    Singleton(u32),
+}
+
+impl WindowFreqs {
+    #[inline(always)]
+    unsafe fn get_unchecked(self, offset: usize) -> u32 {
+        match self {
+            Self::Slice(ptr) => {
+                // SAFETY: caller guarantees `ptr` points to a live decoded
+                // frequency slice and `offset` is strictly within its length.
+                unsafe { *ptr.add(offset) }
+            }
+            Self::Singleton(freq) => {
+                debug_assert_eq!(offset, 0);
+                freq
+            }
+            Self::None => unreachable!("member frequencies must be populated before read"),
+        }
+    }
+}
+
 /// A clause's or member's decoded doc-ID block in a window: `len` documents
 /// at `docs`, of which `[lo, hi)` lie in the window.
 #[derive(Clone, Copy)]
 struct BlockSlice {
-    docs: *const u32,
+    docs: BlockDocs,
     len: usize,
     lo: usize,
     hi: usize,
@@ -1761,8 +1889,23 @@ fn slice_block(
     target: u32,
     win_end: u32,
 ) -> BlockSlice {
-    let PostingList::Compressed(ref list) = posting.list else {
-        unreachable!("bulk AND requires compressed postings");
+    let list = match &posting.list {
+        QueryPosting::Compressed(list) => list,
+        QueryPosting::Singleton(singleton) => {
+            let doc = singleton.doc_id;
+            let start = if prev.0 == 0 { prev.1.min(1) } else { 0 };
+            let lo = if start == 0 && doc >= target { 0 } else { 1 };
+            let hi = if lo == 0 && doc <= win_end { 1 } else { lo };
+            *prev = (0, hi);
+            return BlockSlice {
+                docs: BlockDocs::Singleton(doc),
+                len: 1,
+                lo,
+                hi,
+                block_start: 0,
+            };
+        }
+        QueryPosting::Plain(_) => unreachable!("bulk AND requires compressed postings"),
     };
     let block_idx = posting.block_idx;
     // SAFETY: each posting owns a distinct live state cell, and no other
@@ -1805,7 +1948,7 @@ fn slice_block(
     };
     *prev = (block_idx, hi);
     BlockSlice {
-        docs: doc_ids.as_ptr(),
+        docs: BlockDocs::Slice(doc_ids.as_ptr()),
         len,
         lo,
         hi,
@@ -1817,14 +1960,16 @@ fn slice_block(
 /// block; `None` past its last document.
 fn first_doc_from(posting: &PostingIterator, slice: &BlockSlice, at: usize) -> Option<u32> {
     if at < slice.len {
-        // SAFETY: `docs` holds the `len` documents of a live decoded block.
-        return Some(unsafe { *slice.docs.add(at) });
+        // SAFETY: `docs` holds the `len` documents of a live decoded block or
+        // a by-value singleton doc ID.
+        return Some(unsafe { slice.docs.get_unchecked(at) });
     }
-    let PostingList::Compressed(ref list) = posting.list else {
-        unreachable!("bulk AND requires compressed postings");
-    };
-    (posting.block_idx + 1 < list.blocks.len())
-        .then(|| list.block_least_doc_id(posting.block_idx + 1))
+    match &posting.list {
+        QueryPosting::Compressed(list) => (posting.block_idx + 1 < list.blocks.len())
+            .then(|| list.block_least_doc_id(posting.block_idx + 1)),
+        QueryPosting::Singleton(_) => None,
+        QueryPosting::Plain(_) => unreachable!("bulk AND requires compressed postings"),
+    }
 }
 
 #[cfg(test)]
@@ -1834,6 +1979,7 @@ mod tests {
     use super::super::tests::generate_impact_posting_list_with_freqs_and_block_size;
     use super::*;
     use crate::scalar::inverted::LEGACY_BLOCK_SIZE;
+    use crate::scalar::inverted::PostingList;
     use crate::scalar::inverted::impact::IMPACT_LEVEL1_BLOCKS;
 
     #[rstest]

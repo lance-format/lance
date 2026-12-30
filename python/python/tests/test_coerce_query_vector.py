@@ -191,6 +191,23 @@ def vector_dataset(tmp_path):
     )
 
 
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+def test_nearest_snapshots_mapped_batch(vector_dataset, tmp_path, dtype):
+    path = tmp_path / "queries.npy"
+    np.save(path, np.array(QUERIES, dtype=dtype))
+    queries = np.load(path, mmap_mode="r+")
+    scanner = vector_dataset.scanner(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": queries, "k": 1, "use_index": False},
+    )
+    queries[:] = 0
+    assert scanner.to_table().to_pydict() == {
+        "query_index": [0, 1],
+        "id": [1, 4],
+        "_distance": [0.0, 0.0],
+    }
+
+
 @pytest.mark.parametrize(
     "list_type",
     [pa.list_, pa.large_list, lambda field: pa.list_(field, 2)],

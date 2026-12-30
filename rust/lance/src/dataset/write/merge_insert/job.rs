@@ -20,9 +20,10 @@ use super::{
     DeduplicatingSourcePartitionStream, INDEXED_JOIN_BATCH_ROWS, MERGE_ACTION_COLUMN,
     MERGE_SOURCE_SENTINEL, MergeInsertAnalysis, MergeInsertBudget, MergeInsertJob,
     MergeInsertWriteMode, MergeInsertWriteStrategy, MergeStats, SourceDedupeBehavior,
-    UncommittedMergeInsert, WhenMatched, WhenNotMatchedBySource, canonical_source_schema,
-    collect_merge_joins, created_blob_payloads, fill_missing_target_columns, logical_plan,
-    one_shot_provider, resolve_target_bases, source_in_table_representation, target_blob_handling,
+    UncommittedMergeInsert, WhenMatched, WhenNotMatchedBySource, add_skipped_duplicates_atomic,
+    canonical_source_schema, collect_merge_joins, created_blob_payloads,
+    extract_normalized_join_key, fill_missing_target_columns, logical_plan, one_shot_provider,
+    resolve_target_bases, source_in_table_representation, target_blob_handling,
 };
 use super::{analysis, row_ids};
 use crate::dataset::scanner::{BATCH_SIZE_FALLBACK, DEFAULT_IO_BUFFER_SIZE, bound_sort_input};
@@ -45,7 +46,7 @@ use crate::{
         utils::{estimated_projected_bytes_per_row, schema_fixes_width},
     },
 };
-use arrow_array::{RecordBatch, UInt64Array};
+use arrow_array::{BooleanArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use datafusion::common::{
     NullEquality,
@@ -63,7 +64,7 @@ use datafusion::{
         runtime_env::RuntimeEnv,
         session_state::SessionStateBuilder,
     },
-    logical_expr::{self, Expr, ExpressionPlacement, Extension, JoinType, LogicalPlan},
+    logical_expr::{self, Expr, ExpressionPlacement, Extension, JoinType, LogicalPlan, Operator},
     optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext},
     physical_plan::{
         ExecutionPlan, PhysicalExpr, SendableRecordBatchStream,
@@ -74,8 +75,12 @@ use datafusion::{
     },
     physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner},
     prelude::DataFrame,
+    scalar::ScalarValue,
 };
-use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
+use datafusion_physical_expr::{
+    LexOrdering, PhysicalSortExpr,
+    expressions::{BinaryExpr, CaseExpr, Column, Literal},
+};
 use futures::{
     StreamExt, TryStreamExt,
     stream::{self},
@@ -133,6 +138,110 @@ struct MergeInsertAttemptData {
     uncommitted: UncommittedMergeInsert,
     artifacts: CommitArtifacts,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
+}
+
+/// Normalize top-level signed float zeros (`-0.0 -> +0.0`) for indexed sort
+/// and sort-merge join keys, matching DataFusion's `JoinKeyComparator` without
+/// modifying stored payload values or recursing into dictionaries.
+fn normalize_float_zero_phys(
+    expr: Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    type Float16Native =
+        <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native;
+    let zero = match expr.data_type(schema)? {
+        DataType::Float16 => ScalarValue::Float16(Some(Float16Native::ZERO)),
+        DataType::Float32 => ScalarValue::Float32(Some(0.0)),
+        DataType::Float64 => ScalarValue::Float64(Some(0.0)),
+        _ => return Ok(expr),
+    };
+    let zero_lit = Arc::new(Literal::new(zero)) as Arc<dyn PhysicalExpr>;
+    let is_zero = Arc::new(BinaryExpr::new(
+        expr.clone(),
+        Operator::Eq,
+        zero_lit.clone(),
+    )) as Arc<dyn PhysicalExpr>;
+    Ok(Arc::new(CaseExpr::try_new(
+        None,
+        vec![(is_zero, zero_lit)],
+        Some(expr),
+    )?))
+}
+
+/// Drops adjacent duplicate non-NULL join keys from an already key-sorted
+/// source stream under `SourceDedupeBehavior::FirstSeen`, retaining O(1)
+/// cross-batch key state relative to source row count and counting each skipped
+/// source row once regardless of how many target rows share the key.
+fn deduplicate_sorted_source_stream(
+    input: SendableRecordBatchStream,
+    on_columns: Vec<String>,
+    skipped_duplicates: Arc<AtomicU64>,
+) -> SendableRecordBatchStream {
+    let schema = input.schema();
+    let stream = stream::unfold(
+        (input, None::<Vec<ScalarValue>>),
+        move |(mut input, mut last_key)| {
+            let on_columns = on_columns.clone();
+            let skipped_duplicates = skipped_duplicates.clone();
+            async move {
+                loop {
+                    let batch_result = input.next().await?;
+                    let batch = match batch_result {
+                        Ok(batch) => batch,
+                        Err(err) => return Some((Err(err), (input, last_key))),
+                    };
+                    if batch.num_rows() == 0 {
+                        continue;
+                    }
+                    let mut keep = Vec::with_capacity(batch.num_rows());
+                    let mut num_skipped = 0_u64;
+                    for row_idx in 0..batch.num_rows() {
+                        match extract_normalized_join_key(&batch, row_idx, &on_columns) {
+                            Ok(None) => {
+                                // NULL never equals NULL under SQL equality; keep row
+                                // without overwriting `last_key`.
+                                keep.push(true);
+                            }
+                            Ok(Some(key)) => {
+                                if last_key.as_ref() == Some(&key) {
+                                    keep.push(false);
+                                    let Some(next_skipped) = num_skipped.checked_add(1) else {
+                                        return Some((
+                                            Err(DataFusionError::Execution(
+                                                "source duplicate count overflowed u64".to_string(),
+                                            )),
+                                            (input, last_key),
+                                        ));
+                                    };
+                                    num_skipped = next_skipped;
+                                } else {
+                                    last_key = Some(key);
+                                    keep.push(true);
+                                }
+                            }
+                            Err(err) => return Some((Err(err), (input, last_key))),
+                        }
+                    }
+                    if num_skipped == 0 {
+                        return Some((Ok(batch), (input, last_key)));
+                    }
+                    if let Err(err) =
+                        add_skipped_duplicates_atomic(&skipped_duplicates, num_skipped)
+                    {
+                        return Some((Err(err), (input, last_key)));
+                    }
+                    if num_skipped == batch.num_rows() as u64 {
+                        continue;
+                    }
+                    let filtered =
+                        arrow::compute::filter_record_batch(&batch, &BooleanArray::from(keep))
+                            .map_err(DataFusionError::from);
+                    return Some((filtered, (input, last_key)));
+                }
+            }
+        },
+    );
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
 }
 
 impl MergeInsertJob {
@@ -209,7 +318,7 @@ impl MergeInsertJob {
         let shape = route::classify_source(&self.params, source_schema, &facts)?;
         let join_strategy = if route::may_join_index(&self.params, &shape, &facts)
             && let Ok(field) = source_schema.field_with_name(&self.params.on[0])
-            && index_join::supports_key(&self.dataset, field.data_type())
+            && index_join::supports_key(field.data_type())
         {
             let lookup = self
                 .key_lookup_index
@@ -332,6 +441,7 @@ impl MergeInsertJob {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_indexed_scan_joined_stream(
         &self,
         source_provider: Arc<dyn TableProvider>,
@@ -340,6 +450,7 @@ impl MergeInsertJob {
         source_projection: Option<Arc<Schema>>,
         source_comparison: SchemaComparison,
         update_condition: Option<&MergerCondition>,
+        source_skipped_duplicates: Arc<AtomicU64>,
     ) -> Result<SendableRecordBatchStream> {
         // This relies on a few non-standard physical operators and so we cannot use the
         // datafusion dataframe API and need to construct the plan manually :'(
@@ -653,8 +764,11 @@ impl MergeInsertJob {
                 let target_key =
                     Column::new_with_schema(&format!("target_{}", col), target.schema().as_ref())?;
                 Ok::<_, Error>((
-                    Arc::new(source_key) as Arc<dyn PhysicalExpr>,
-                    Arc::new(target_key) as Arc<dyn PhysicalExpr>,
+                    normalize_float_zero_phys(
+                        Arc::new(source_key),
+                        source_input.schema().as_ref(),
+                    )?,
+                    normalize_float_zero_phys(Arc::new(target_key), target.schema().as_ref())?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -711,6 +825,16 @@ impl MergeInsertJob {
             execution_options.clone(),
             session_ctx,
         )?;
+        let sorted_source = if self.params.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen
+        {
+            deduplicate_sorted_source_stream(
+                sorted_source,
+                self.params.on.clone(),
+                source_skipped_duplicates,
+            )
+        } else {
+            sorted_source
+        };
         let (sorted_source, materialization_metrics) = materialize_stream(
             sorted_source,
             session_ctx.runtime_env(),
@@ -783,6 +907,7 @@ impl MergeInsertJob {
         source_projection: Option<Arc<Schema>>,
         source_comparison: SchemaComparison,
         condition_columns: &[String],
+        source_skipped_duplicates: Arc<AtomicU64>,
     ) -> Result<SendableRecordBatchStream> {
         if !matches!(
             self.params.delete_not_matched_by_source,
@@ -793,6 +918,25 @@ impl MergeInsertJob {
             );
         }
 
+        // This join leaves the build side to DataFusion.
+        let session_ctx = merge_session_context(self, Some(1), true);
+        let source_provider =
+            if self.params.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen {
+                let source_plan = source_provider
+                    .scan(&session_ctx.state(), None, &[], None)
+                    .await?;
+                let deduplicated_partition = Arc::new(DeduplicatingSourcePartitionStream::new(
+                    source_plan,
+                    self.params.on.clone(),
+                    source_skipped_duplicates,
+                ));
+                Arc::new(StreamingTable::try_new(
+                    deduplicated_partition.schema().clone(),
+                    vec![deduplicated_partition],
+                )?) as Arc<dyn TableProvider>
+            } else {
+                source_provider
+            };
         let source = self.scan_source(source_provider).await?;
         let source = if let Some(projection_schema) = source_projection {
             let output_schema = projection_schema.clone();
@@ -809,8 +953,6 @@ impl MergeInsertJob {
             source
         };
 
-        // This join leaves the build side to DataFusion.
-        let session_ctx = merge_session_context(self, Some(1), true);
         let schema = source.schema();
         let new_data = session_ctx.read_one_shot(source)?;
         // Wrap column names in double quotes to preserve case (DataFusion lowercases unquoted identifiers)
@@ -1482,18 +1624,19 @@ impl MergeInsertJob {
             .map_err(crate::Error::from)?;
         let source_df_aliased = source_df.alias("source")?;
         let scan_aliased = scan.alias("target")?;
-        // A condition that reads target columns is evaluated after the join
-        // on the rows it gates (`MergeConditionExec`), which takes only the
-        // columns its input lacks; folded into `__action` it would pull them
+        // Every `UpdateIf` / `UpdateIfExpr` condition is evaluated in
+        // `MergeConditionExec` after matched-target duplicate detection so a
+        // rejected match still claims its target row and discarded duplicates
+        // never evaluate the guard. A `DeleteIf` condition that reads target
+        // columns is also evaluated after the join so it does not pull them
         // into the target scan.
-        let split = |condition: Option<Expr>| match condition {
+        let deferred_update_if = inputs.update_condition.clone();
+        let (delete_condition, mut deferred_delete_if) = match inputs.delete_condition.clone() {
             Some(condition) if condition_reads_target(&condition, self.dataset.schema()) => {
                 (None, Some(condition))
             }
             condition => (condition, None),
         };
-        let (update_condition, mut deferred_update_if) = split(inputs.update_condition.clone());
-        let (delete_condition, mut deferred_delete_if) = split(inputs.delete_condition.clone());
         let delete_unmatched = join_type == JoinType::RightAnti;
         let mut df = if budget.build_side == BuildSide::Source {
             source_df_aliased.join(scan_aliased, join_type, &on_cols_refs, &on_cols_refs, None)?
@@ -1511,8 +1654,8 @@ impl MergeInsertJob {
             // The deletion writer needs only its physical address, even with stable row IDs.
             df.select_columns(&[ROW_ADDR])?
         } else {
-            // The session optimizer below simplifies the conditions folded into
-            // the action, without the steps Lance adds to keep a filter exact.
+            // The session optimizer below simplifies any folded `DeleteIf`
+            // condition without the steps Lance adds to keep a filter exact.
             // A condition it would change is evaluated after the join instead.
             // So is one on a struct field, which the optimizer turns into a
             // column before it simplifies the condition again.
@@ -1543,7 +1686,6 @@ impl MergeInsertJob {
                 };
             let action = merge_insert_action(
                 &self.params,
-                prepare(update_condition, &mut deferred_update_if)?,
                 prepare(delete_condition, &mut deferred_delete_if)?,
             )?;
             DataFrame::new(state, plan).with_column(MERGE_ACTION_COLUMN, action)?
@@ -2019,6 +2161,7 @@ impl MergeInsertJob {
         route.check_supported()?;
         // Datafusion doesn't allow duplicate column names, so both joins prefix
         // the target's columns with `target_`.
+        let source_skipped_duplicates = Arc::new(AtomicU64::new(0));
         let joined = match route.join {
             LegacyJoin::IndexProbe => {
                 self.create_indexed_scan_joined_stream(
@@ -2030,6 +2173,7 @@ impl MergeInsertJob {
                     // This join projects a struct to the source's fields, so it
                     // also takes the nested fields the condition reads.
                     update_condition.as_ref(),
+                    source_skipped_duplicates.clone(),
                 )
                 .await?
             }
@@ -2039,6 +2183,7 @@ impl MergeInsertJob {
                     source_projection,
                     source_comparison,
                     &condition_columns,
+                    source_skipped_duplicates.clone(),
                 )
                 .await?
             }
@@ -2279,10 +2424,16 @@ impl MergeInsertJob {
             (write_result, inserted_rows_filter)
         };
 
-        let stats = Arc::into_inner(merge_statistics)
+        let mut stats = Arc::into_inner(merge_statistics)
             .unwrap()
             .into_inner()
             .unwrap();
+        stats.num_skipped_duplicates = stats
+            .num_skipped_duplicates
+            .checked_add(source_skipped_duplicates.load(Ordering::Relaxed))
+            .ok_or_else(|| {
+                Error::internal("merge insert skipped duplicate count overflowed u64")
+            })?;
 
         Ok(MergeInsertOutput {
             read_version: self.dataset.manifest.version,

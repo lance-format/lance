@@ -16,7 +16,8 @@ use crate::{
     index::{
         prefilter::DatasetPreFilter,
         scalar_logical::{
-            open_named_scalar_index, open_scalar_index_segments, scalar_index_fragment_bitmap,
+            OpenedScalarIndexCache, open_named_scalar_index, open_scalar_index_segments_with_cache,
+            scalar_index_fragment_bitmap,
         },
     },
 };
@@ -70,6 +71,24 @@ use lance_select::{
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 use tracing::{debug_span, instrument};
+
+/// Flushes accumulated per-query `IoStats` into `IndexMetrics` gauges when an
+/// async scalar-index execution future or stream finishes, errors, or is dropped.
+struct FlushIoGuard<'a>(&'a IndexMetrics);
+
+impl Drop for FlushIoGuard<'_> {
+    fn drop(&mut self) {
+        self.0.flush_io();
+    }
+}
+
+struct OwnedFlushIoGuard(Arc<IndexMetrics>);
+
+impl Drop for OwnedFlushIoGuard {
+    fn drop(&mut self) {
+        self.0.flush_io();
+    }
+}
 
 #[async_trait]
 impl ScalarIndexLoader for Dataset {
@@ -232,6 +251,7 @@ pub(crate) struct ScopedScalarIndexLoader<'a> {
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
     leaf_fragments: Option<&'a RoaringBitmap>,
+    opened_cache: Option<&'a OpenedScalarIndexCache>,
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
@@ -241,6 +261,16 @@ impl<'a> ScopedScalarIndexLoader<'a> {
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
     ) -> Self {
+        Self::for_expr_with_cache(expr, dataset, fragments, segment_uuids, None)
+    }
+
+    pub(crate) fn for_expr_with_cache(
+        expr: &ScalarIndexExpr,
+        dataset: &'a Dataset,
+        fragments: Option<&'a RoaringBitmap>,
+        segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
+        opened_cache: Option<&'a OpenedScalarIndexCache>,
+    ) -> Self {
         let leaf_fragments = fragments.filter(|scope| {
             *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
         });
@@ -249,6 +279,7 @@ impl<'a> ScopedScalarIndexLoader<'a> {
             fragments,
             segment_uuids,
             leaf_fragments,
+            opened_cache,
         }
     }
 
@@ -278,13 +309,14 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         index_name: &str,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index = open_scalar_index_segments(
+        let index = open_scalar_index_segments_with_cache(
             self.dataset,
             column,
             index_name,
             self.fragments,
             self.segment_uuids,
             metrics,
+            self.opened_cache,
         )
         .await?;
         // Without stable row IDs, native row IDs can be scoped as addresses.
@@ -367,6 +399,44 @@ pub(crate) fn prefilter_upper_in_coverage(
     upper
 }
 
+/// Recursively attach an execution-scoped [`OpenedScalarIndexCache`] to any
+/// [`ScalarIndexExec`] descendant bound to the same pinned `dataset` snapshot.
+pub(crate) fn attach_shared_opened_indices(
+    plan: &Arc<dyn ExecutionPlan>,
+    dataset: &Arc<Dataset>,
+    cache: &OpenedScalarIndexCache,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if let Some(scalar_exec) = plan.downcast_ref::<ScalarIndexExec>() {
+        if Arc::ptr_eq(scalar_exec.dataset(), dataset) {
+            return Ok(Arc::new(
+                scalar_exec.with_shared_opened_indices(cache.clone()),
+            ));
+        }
+        return Ok(plan.clone());
+    }
+    let children = plan.children();
+    if children.is_empty() {
+        return Ok(plan.clone());
+    }
+    let mut changed = false;
+    let mut new_children = Vec::with_capacity(children.len());
+    for child in children {
+        let updated = attach_shared_opened_indices(child, dataset, cache)?;
+        if !Arc::ptr_eq(&updated, child) {
+            changed = true;
+        }
+        new_children.push(updated);
+    }
+    if changed {
+        Ok(datafusion::physical_plan::replace_children_if_necessary(
+            plan.clone(),
+            new_children,
+        )?)
+    } else {
+        Ok(plan.clone())
+    }
+}
+
 /// An execution node that performs a scalar index search
 ///
 /// This does not actually scan any data.  We only look through the index to determine
@@ -388,6 +458,9 @@ pub struct ScalarIndexExec {
     /// `(indexed_rows, scan_rows)`. `None` when the planner did not supply
     /// coverage (e.g. an exec constructed directly in a test).
     row_coverage: Option<(u64, u64)>,
+    /// Execution-scoped cache of already-opened scalar index segments shared
+    /// with parent fragment pruning so cold scans avoid redundant segment reads.
+    shared_opened_indices: Option<OpenedScalarIndexCache>,
 }
 
 impl DisplayAs for ScalarIndexExec {
@@ -432,6 +505,21 @@ impl ScalarIndexExec {
             fragment_scope: None,
             segment_uuids: None,
             row_coverage: None,
+            shared_opened_indices: None,
+        }
+    }
+
+    pub(crate) fn with_shared_opened_indices(&self, cache: OpenedScalarIndexCache) -> Self {
+        Self {
+            dataset: self.dataset.clone(),
+            expr: self.expr.clone(),
+            properties: self.properties.clone(),
+            metrics: self.metrics.clone(),
+            result_format: self.result_format,
+            fragment_scope: self.fragment_scope.clone(),
+            segment_uuids: self.segment_uuids.clone(),
+            row_coverage: self.row_coverage,
+            shared_opened_indices: Some(cache),
         }
     }
 
@@ -575,26 +663,33 @@ impl ScalarIndexExec {
         let plan_metrics = self.metrics.clone();
         let fragment_scope = self.fragment_scope.clone();
         let segment_uuids = self.segment_uuids.clone();
+        let shared_opened_indices = self.shared_opened_indices.clone();
         let metrics =
             IndexMetrics::new(&plan_metrics, 0).with_read_budget(&dataset.session, context);
         async move {
+            let _flush_io = FlushIoGuard(&metrics);
             let (mask, domain, is_exact) = {
                 let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
                 let _timer = search_time.timer();
-                match (fragment_scope.as_deref(), segment_uuids.as_deref()) {
-                    (Some(fragments), _) if fragments.is_empty() => {
+                match (
+                    fragment_scope.as_deref(),
+                    segment_uuids.as_deref(),
+                    shared_opened_indices.as_ref(),
+                ) {
+                    (Some(fragments), _, _) if fragments.is_empty() => {
                         (RowAddrMask::allow_nothing(), MaskDomain::RowAddress, true)
                     }
-                    (None, None) => {
+                    (None, None, None) => {
                         expr.evaluate_prefilter_with_exactness(dataset.as_ref(), &metrics)
                             .await?
                     }
-                    (fragments, segment_uuids) => {
-                        let loader = ScopedScalarIndexLoader::for_expr(
+                    (fragments, segment_uuids, opened_cache) => {
+                        let loader = ScopedScalarIndexLoader::for_expr_with_cache(
                             &expr,
                             dataset.as_ref(),
                             fragments,
                             segment_uuids,
+                            opened_cache,
                         );
                         expr.evaluate_prefilter_with_exactness(&loader, &metrics)
                             .await?
@@ -660,6 +755,7 @@ impl ScalarIndexExec {
         Ok(covered)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_execute(
         expr: ScalarIndexExpr,
         dataset: Arc<Dataset>,
@@ -668,21 +764,28 @@ impl ScalarIndexExec {
         result_format: IndexExprResultWireFormat,
         fragment_scope: Option<Arc<RoaringBitmap>>,
         segment_uuids: Option<Arc<HashSet<uuid::Uuid>>>,
+        shared_opened_indices: Option<OpenedScalarIndexCache>,
     ) -> Result<RecordBatch> {
+        let _flush_io = FlushIoGuard(&metrics);
         let query_result = {
             let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
             let _timer = search_time.timer();
-            match (fragment_scope.as_deref(), segment_uuids.as_deref()) {
-                (Some(fragments), _) if fragments.is_empty() => {
+            match (
+                fragment_scope.as_deref(),
+                segment_uuids.as_deref(),
+                shared_opened_indices.as_ref(),
+            ) {
+                (Some(fragments), _, _) if fragments.is_empty() => {
                     IndexExprResult::exact(RowAddrMask::allow_nothing())
                 }
-                (None, None) => expr.evaluate(dataset.as_ref(), &metrics).await?,
-                (fragments, segment_uuids) => {
-                    let loader = ScopedScalarIndexLoader::for_expr(
+                (None, None, None) => expr.evaluate(dataset.as_ref(), &metrics).await?,
+                (fragments, segment_uuids, opened_cache) => {
+                    let loader = ScopedScalarIndexLoader::for_expr_with_cache(
                         &expr,
                         dataset.as_ref(),
                         fragments,
                         segment_uuids,
+                        opened_cache,
                     );
                     expr.evaluate(&loader, &metrics).await?
                 }
@@ -776,6 +879,7 @@ impl ExecutionPlan for ScalarIndexExec {
             self.result_format,
             self.fragment_scope.clone(),
             self.segment_uuids.clone(),
+            self.shared_opened_indices.clone(),
         );
         let stream = futures::stream::iter(vec![batch_fut])
             .then(|batch_fut| batch_fut.map_err(|err| err.into()))
@@ -1390,6 +1494,7 @@ impl MapIndexExec {
         let baseline = BaselineMetrics::new(&metrics_set, partition);
         let elapsed_compute = baseline.elapsed_compute().clone();
         let map_output_schema = output_schema.clone();
+        let flush_guard = OwnedFlushIoGuard(index_metrics.clone());
         let stream = input.then(move |batch_result| {
             let lookups = lookups.clone();
             let dataset = dataset.clone();
@@ -1403,16 +1508,18 @@ impl MapIndexExec {
                 // the per-batch sargable index evaluation, which is the work
                 // we want attributed here.
                 let _t = elapsed_compute.timer();
-                Self::map_batch(
+                let res = Self::map_batch(
                     lookups,
                     dataset,
                     output_domain,
                     filter_state,
                     output_schema,
                     batch,
-                    metrics,
+                    metrics.clone(),
                 )
-                .await
+                .await;
+                metrics.flush_io();
+                res
             }
         });
         let mut distinct_row_addrs = DistinctRowAddrs::new(candidate_reservation);
@@ -1430,6 +1537,7 @@ impl MapIndexExec {
             futures::future::ready(result)
         });
         let stream = stream.map(move |batch| {
+            let _flush_guard = &flush_guard;
             let poll = baseline.record_poll(std::task::Poll::Ready(Some(batch)));
             match poll {
                 std::task::Poll::Ready(Some(b)) => b,
@@ -1875,6 +1983,7 @@ impl MaterializeIndexExec {
         overlay_block: Option<RowAddrMask>,
         metrics: Arc<IndexMetrics>,
     ) -> Result<RecordBatch> {
+        let _flush_io = FlushIoGuard(metrics.as_ref());
         // Legacy storage materializes index hits here. UUID selection has to be applied at load
         // time; evaluating against the dataset opens every segment of the logical index.
         let loader = ScopedScalarIndexLoader::for_expr(
@@ -2484,6 +2593,7 @@ mod tests {
             fragments: Some(&scope),
             segment_uuids: None,
             leaf_fragments: Some(&scope),
+            opened_cache: None,
         };
         let id_mask = NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
             RowAddrTreeMap::from_iter([6]),
@@ -3800,5 +3910,475 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rebuilt.schema().field(0).name(), lance_core::ROW_ADDR);
+    }
+
+    fn metric_usize(plan: &dyn ExecutionPlan, name: &str) -> usize {
+        plan.metrics()
+            .and_then(|m| m.sum_by_name(name))
+            .map(|v| v.as_usize())
+            .unwrap_or(0)
+    }
+
+    fn parse_analyze_plan_metric<'a>(
+        analyzed: &'a str,
+        node_substring: &str,
+        metric_name: &str,
+    ) -> &'a str {
+        let line = analyzed
+            .lines()
+            .find(|line| line.contains(node_substring))
+            .unwrap_or_else(|| {
+                panic!("missing {node_substring} line in analyze_plan:\n{analyzed}")
+            });
+        let prefix = format!("{metric_name}=");
+        let rest = line
+            .split(&prefix)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {metric_name}= on line: {line}"));
+        rest.split([',', ']']).next().unwrap().trim()
+    }
+
+    #[tokio::test]
+    async fn test_scalar_index_exec_analyze_plan_reports_cold_vs_warm_io_metrics() {
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::session::Session;
+        use lance_datafusion::utils::{
+            BYTES_READ_METRIC, INDEX_CACHE_HITS_METRIC, INDEX_CACHE_MISSES_METRIC, IOPS_METRIC,
+            REQUESTS_METRIC,
+        };
+
+        let test_dir = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_dataset(
+                test_dir.as_str(),
+                FragmentCount::from(10),
+                FragmentRowCount::from(1000),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Reopen with a fresh cache so the first query is strictly cold and the
+        // second identical query is fully cache-resident.
+        let session = Arc::new(Session::new(
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+            Default::default(),
+        ));
+        let reopened = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(session)
+                .load()
+                .await
+                .unwrap(),
+        );
+
+        let cold_plan = reopened
+            .scan()
+            .filter("ordered >= 100 AND ordered < 5000")
+            .unwrap()
+            .analyze_plan()
+            .await
+            .unwrap();
+        assert_ne!(
+            parse_analyze_plan_metric(&cold_plan, "ScalarIndexQuery", "bytes_read"),
+            "0",
+            "cold BTree ScalarIndexQuery must report non-zero bytes_read:\n{cold_plan}"
+        );
+        assert_ne!(
+            parse_analyze_plan_metric(&cold_plan, "ScalarIndexQuery", "iops"),
+            "0",
+            "cold BTree ScalarIndexQuery must report non-zero iops:\n{cold_plan}"
+        );
+        assert_ne!(
+            parse_analyze_plan_metric(&cold_plan, "ScalarIndexQuery", "requests"),
+            "0",
+            "cold BTree ScalarIndexQuery must report non-zero requests:\n{cold_plan}"
+        );
+
+        let warm_plan = reopened
+            .scan()
+            .filter("ordered >= 100 AND ordered < 5000")
+            .unwrap()
+            .analyze_plan()
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_analyze_plan_metric(&warm_plan, "ScalarIndexQuery", "bytes_read"),
+            "0",
+            "warm cache-resident BTree ScalarIndexQuery must report 0 bytes_read:\n{warm_plan}"
+        );
+        assert_eq!(
+            parse_analyze_plan_metric(&warm_plan, "ScalarIndexQuery", "iops"),
+            "0",
+            "warm cache-resident BTree ScalarIndexQuery must report 0 iops:\n{warm_plan}"
+        );
+        assert_eq!(
+            parse_analyze_plan_metric(&warm_plan, "ScalarIndexQuery", "requests"),
+            "0",
+            "warm cache-resident BTree ScalarIndexQuery must report 0 requests:\n{warm_plan}"
+        );
+
+        // Also assert direct ScalarIndexExec metric counters on a fresh cold session.
+        let fresh_session = Arc::new(Session::new(
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+            Default::default(),
+        ));
+        let fresh_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(fresh_session)
+                .load()
+                .await
+                .unwrap(),
+        );
+        let expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".to_string(),
+            index_name: "ordered_idx".to_string(),
+            index_type: "BTree".to_string(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Included(ScalarValue::UInt64(Some(100))),
+                Bound::Excluded(ScalarValue::UInt64(Some(5000))),
+            )),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+
+        let cold_exec = ScalarIndexExec::new(
+            fresh_ds.clone(),
+            expr.clone(),
+            IndexExprResultWireFormat::TwoMask,
+        );
+        let _ = cold_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(metric_usize(&cold_exec, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&cold_exec, IOPS_METRIC) > 0);
+        assert!(metric_usize(&cold_exec, REQUESTS_METRIC) > 0);
+        assert!(metric_usize(&cold_exec, INDEX_CACHE_MISSES_METRIC) > 0);
+
+        let warm_exec = ScalarIndexExec::new(fresh_ds, expr, IndexExprResultWireFormat::TwoMask);
+        let _ = warm_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(metric_usize(&warm_exec, BYTES_READ_METRIC), 0);
+        assert_eq!(metric_usize(&warm_exec, IOPS_METRIC), 0);
+        assert_eq!(metric_usize(&warm_exec, REQUESTS_METRIC), 0);
+        assert!(metric_usize(&warm_exec, INDEX_CACHE_HITS_METRIC) > 0);
+    }
+
+    #[tokio::test]
+    async fn test_materialize_map_and_bitmap_scalar_index_cold_vs_warm_io_metrics() {
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::session::Session;
+        use lance_datafusion::utils::{BYTES_READ_METRIC, IOPS_METRIC, REQUESTS_METRIC};
+
+        let test_dir = TempStrDir::default();
+        let categories: Vec<i32> = (0..1000).map(|i| i % 8).collect();
+        let ordered: Vec<u64> = (0..1000).collect();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("ordered", Arc::new(UInt64Array::from(ordered)) as ArrayRef),
+            (
+                "category",
+                Arc::new(Int32Array::from(categories)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            test_dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["category"],
+                IndexType::Bitmap,
+                None,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                true,
+            )
+            .await
+            .unwrap();
+
+        // 1. MaterializeIndexExec cold vs warm on BTree
+        let mat_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    64 * 1024 * 1024,
+                    Default::default(),
+                )))
+                .load()
+                .await
+                .unwrap(),
+        );
+        let btree_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".to_string(),
+            index_name: "ordered_idx".to_string(),
+            index_type: "BTree".to_string(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Included(ScalarValue::UInt64(Some(10))),
+                Bound::Excluded(ScalarValue::UInt64(Some(200))),
+            )),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let mat_cold = MaterializeIndexExec::new(
+            mat_ds.clone(),
+            btree_expr.clone(),
+            mat_ds.fragments().clone(),
+        );
+        let batches = mat_cold
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 190);
+        assert!(metric_usize(&mat_cold, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&mat_cold, IOPS_METRIC) > 0);
+        assert!(metric_usize(&mat_cold, REQUESTS_METRIC) > 0);
+
+        let mat_warm =
+            MaterializeIndexExec::new(mat_ds.clone(), btree_expr, mat_ds.fragments().clone());
+        let _ = mat_warm
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(metric_usize(&mat_warm, BYTES_READ_METRIC), 0);
+        assert_eq!(metric_usize(&mat_warm, IOPS_METRIC), 0);
+        assert_eq!(metric_usize(&mat_warm, REQUESTS_METRIC), 0);
+
+        // 2. Sibling scalar index (Bitmap) cold vs warm on ScalarIndexExec
+        let bmp_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    64 * 1024 * 1024,
+                    Default::default(),
+                )))
+                .load()
+                .await
+                .unwrap(),
+        );
+        let bmp_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "category".to_string(),
+            index_name: "category_idx".to_string(),
+            index_type: "Bitmap".to_string(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(3)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let bmp_cold = ScalarIndexExec::new(
+            bmp_ds.clone(),
+            bmp_expr.clone(),
+            IndexExprResultWireFormat::TwoMask,
+        );
+        let _ = bmp_cold
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(metric_usize(&bmp_cold, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&bmp_cold, IOPS_METRIC) > 0);
+        assert!(metric_usize(&bmp_cold, REQUESTS_METRIC) > 0);
+
+        let bmp_warm = ScalarIndexExec::new(bmp_ds, bmp_expr, IndexExprResultWireFormat::TwoMask);
+        let _ = bmp_warm
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(metric_usize(&bmp_warm, BYTES_READ_METRIC), 0);
+        assert_eq!(metric_usize(&bmp_warm, IOPS_METRIC), 0);
+        assert_eq!(metric_usize(&bmp_warm, REQUESTS_METRIC), 0);
+
+        // 3. MapIndexExec cold vs warm (exercises lazy stream FlushIoGuard)
+        let map_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    64 * 1024 * 1024,
+                    Default::default(),
+                )))
+                .load()
+                .await
+                .unwrap(),
+        );
+        let probe_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![arrow_schema::Field::new(
+                "ordered",
+                arrow_schema::DataType::UInt64,
+                false,
+            )])),
+            vec![Arc::new(UInt64Array::from(vec![5u64, 50, 500]))],
+        )
+        .unwrap();
+        let map_cold = MapIndexExec::new(
+            map_ds.clone(),
+            "ordered".into(),
+            "ordered_idx".into(),
+            Arc::new(OneShotExec::from_batch(probe_batch.clone())),
+        );
+        let _ = map_cold
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(metric_usize(&map_cold, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&map_cold, IOPS_METRIC) > 0);
+        assert!(metric_usize(&map_cold, REQUESTS_METRIC) > 0);
+
+        let map_warm = MapIndexExec::new(
+            map_ds,
+            "ordered".into(),
+            "ordered_idx".into(),
+            Arc::new(OneShotExec::from_batch(probe_batch)),
+        );
+        let _ = map_warm
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(metric_usize(&map_warm, BYTES_READ_METRIC), 0);
+        assert_eq!(metric_usize(&map_warm, IOPS_METRIC), 0);
+        assert_eq!(metric_usize(&map_warm, REQUESTS_METRIC), 0);
+    }
+
+    #[tokio::test]
+    async fn test_scalar_index_exec_concurrent_btree_io_isolation() {
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::session::Session;
+        use lance_datafusion::utils::{BYTES_READ_METRIC, IOPS_METRIC};
+
+        let test_dir = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_dataset(
+                test_dir.as_str(),
+                FragmentCount::from(10),
+                FragmentRowCount::from(2000),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let shared_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    64 * 1024 * 1024,
+                    Default::default(),
+                )))
+                .load()
+                .await
+                .unwrap(),
+        );
+
+        let make_exec = |lo: u64, hi: u64| {
+            ScalarIndexExec::new(
+                shared_ds.clone(),
+                ScalarIndexExpr::Query(ScalarIndexSearch {
+                    column: "ordered".to_string(),
+                    index_name: "ordered_idx".to_string(),
+                    index_type: "BTree".to_string(),
+                    query: Arc::new(SargableQuery::Range(
+                        Bound::Included(ScalarValue::UInt64(Some(lo))),
+                        Bound::Excluded(ScalarValue::UInt64(Some(hi))),
+                    )),
+                    needs_recheck: false,
+                    fragment_bitmap: None,
+                }),
+                IndexExprResultWireFormat::TwoMask,
+            )
+        };
+
+        let exec_a = make_exec(0, 100);
+        let exec_b = make_exec(19_000, 19_100);
+        let (res_a, res_b) = tokio::join!(
+            async {
+                exec_a
+                    .execute(0, Arc::new(TaskContext::default()))
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            },
+            async {
+                exec_b
+                    .execute(0, Arc::new(TaskContext::default()))
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            },
+        );
+        assert_eq!(res_a.len(), 1);
+        assert_eq!(res_b.len(), 1);
+        let bytes_a_before = metric_usize(&exec_a, BYTES_READ_METRIC);
+        let bytes_b_before = metric_usize(&exec_b, BYTES_READ_METRIC);
+        let iops_a_before = metric_usize(&exec_a, IOPS_METRIC);
+        let iops_b_before = metric_usize(&exec_b, IOPS_METRIC);
+        assert!(bytes_a_before > 0 && bytes_b_before > 0);
+        assert!(iops_a_before > 0 && iops_b_before > 0);
+
+        // A third query on a disjoint cold page reuses the cached page reader.
+        // Its I/O must attribute strictly to exec_c and never leak into exec_a/exec_b.
+        let exec_c = make_exec(9_000, 9_100);
+        let _ = exec_c
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(metric_usize(&exec_c, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&exec_c, IOPS_METRIC) > 0);
+        assert_eq!(metric_usize(&exec_a, BYTES_READ_METRIC), bytes_a_before);
+        assert_eq!(metric_usize(&exec_b, BYTES_READ_METRIC), bytes_b_before);
+        assert_eq!(metric_usize(&exec_a, IOPS_METRIC), iops_a_before);
+        assert_eq!(metric_usize(&exec_b, IOPS_METRIC), iops_b_before);
     }
 }

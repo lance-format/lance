@@ -626,7 +626,16 @@ impl RowAddrSelection {
     fn is_subset_of(&self, other: Option<&Self>) -> bool {
         match (self, other) {
             (_, Some(Self::Full)) => true,
-            (Self::Partial(lhs), Some(Self::Partial(rhs))) => lhs.is_subset(rhs),
+            // roaring 0.11's `is_subset` checks a bitmap container against a run
+            // container one value at a time. That is the pairing a vector
+            // partition's stored rows (collected into bitmap containers) meet in
+            // a restricted deletion mask, whose fragments are inserted as ranges
+            // (run containers), so every probe walked the whole partition.
+            // Counting the intersection compares each pairing run- or word-wise.
+            (Self::Partial(lhs), Some(Self::Partial(rhs))) => {
+                let len = lhs.len();
+                len <= rhs.len() && lhs.intersection_len(rhs) == len
+            }
             (Self::Partial(lhs), None) => lhs.is_empty(),
             (Self::Full, Some(Self::Partial(rhs))) => rhs.is_full(),
             (Self::Full, None) => false,
@@ -2218,6 +2227,34 @@ mod tests {
         let allow = RowAddrMask::from_allowed(sparse_allow);
         assert!(allow.selects_all(&rows(&[10_u64 << 32 | 19])));
         assert!(!allow.selects_all(&rows(&[10_u64 << 32 | 20])));
+
+        // A large partition's stored rows collect into bitmap containers, while
+        // a restricted deletion mask inserts each fragment as a range (run
+        // containers), with deleted rows removed from it.
+        const PARTITION_ROWS: u64 = 3 << 16;
+        let stored = (0..PARTITION_ROWS)
+            .map(|offset| 40_u64 << 32 | offset)
+            .collect::<RowAddrTreeMap>();
+        let mut live = RoaringBitmap::new();
+        live.insert_range(0..PARTITION_ROWS as u32);
+        let mut ranged = RowAddrTreeMap::new();
+        ranged.insert_bitmap(40, live.clone());
+        let allow = RowAddrMask::from_allowed(ranged);
+        assert!(allow.selects_all(&stored));
+        let mut past_fragment_end = stored.clone();
+        past_fragment_end.insert(40_u64 << 32 | PARTITION_ROWS);
+        assert!(!allow.selects_all(&past_fragment_end));
+        let mut retired_entry = stored.clone();
+        retired_entry.insert(39_u64 << 32);
+        assert!(!allow.selects_all(&retired_entry));
+        live.remove(70_000);
+        let mut with_deletion = RowAddrTreeMap::new();
+        with_deletion.insert_bitmap(40, live);
+        let allow = RowAddrMask::from_allowed(with_deletion);
+        assert!(!allow.selects_all(&stored));
+        let mut stored_live = stored;
+        stored_live.remove(40_u64 << 32 | 70_000);
+        assert!(allow.selects_all(&stored_live));
     }
 
     /// The in-place predicates agree with the allocating set operations.
