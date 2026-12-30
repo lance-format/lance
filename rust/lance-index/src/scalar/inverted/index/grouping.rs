@@ -910,15 +910,15 @@ struct RowPlanWeight {
 type DecodedSingleton = (u32, u32, f32, Option<u8>);
 
 struct AdaptiveBatchCols<'a> {
-    postings: &'a ListArray,
     posting_offsets: &'a [i32],
     posting_blocks: &'a LargeBinaryArray,
     posting_block_offsets: &'a [i64],
+    posting_bytes: &'a [u8],
     posting_has_nulls: bool,
-    impact_list: Option<&'a ListArray>,
     impact_offsets: Option<&'a [i32]>,
     impact_values: Option<&'a LargeBinaryArray>,
     impact_value_offsets: Option<&'a [i64]>,
+    impact_bytes: Option<&'a [u8]>,
     impact_has_nulls: bool,
     batch_scores: Option<&'a [f32]>,
     batch_lengths: Option<&'a [u32]>,
@@ -984,15 +984,15 @@ impl<'a> AdaptiveBatchCols<'a> {
             && lengths.is_some_and(|l| l.len() >= num_rows);
 
         Ok(Self {
-            postings,
             posting_offsets: postings.value_offsets(),
             posting_blocks,
             posting_block_offsets: posting_blocks.value_offsets(),
+            posting_bytes: posting_blocks.values().as_slice(),
             posting_has_nulls: posting_blocks.null_count() > 0,
-            impact_list,
             impact_offsets: impact_list.map(|l| l.value_offsets()),
             impact_values,
             impact_value_offsets: impact_values.map(|v| v.value_offsets()),
+            impact_bytes: impact_values.map(|v| v.values().as_slice()),
             impact_has_nulls: impact_values.is_some_and(|v| v.null_count() > 0),
             batch_scores,
             batch_lengths,
@@ -1004,7 +1004,7 @@ impl<'a> AdaptiveBatchCols<'a> {
 
     #[inline]
     fn has_impacts(&self) -> bool {
-        self.impact_list.is_some()
+        self.impact_offsets.is_some()
     }
 
     #[inline]
@@ -1013,7 +1013,8 @@ impl<'a> AdaptiveBatchCols<'a> {
     }
 
     /// Zero-allocation streaming row inspection: computes logical source bytes
-    /// and classifies canonical `df = 1` singletons in a single pass with a
+    /// and classifies canonical `df = 1` singletons in a single pass directly
+    /// over hoisted Arrow byte slices (zero per-row downcasts) with a
     /// 1-instruction `length == 1` fast reject for multi-doc rows.
     #[inline]
     fn inspect_row(
@@ -1024,8 +1025,9 @@ impl<'a> AdaptiveBatchCols<'a> {
         let p_start = self.posting_offsets[slot] as usize;
         let p_end = self.posting_offsets[slot + 1] as usize;
         let p_blocks = p_end - p_start;
-        let p_payload =
-            (self.posting_block_offsets[p_end] - self.posting_block_offsets[p_start]) as usize;
+        let p_val_start = self.posting_block_offsets[p_start] as usize;
+        let p_val_end = self.posting_block_offsets[p_end] as usize;
+        let p_payload = p_val_end - p_val_start;
         let mut source_bytes = 8usize
             .checked_add(p_payload)
             .and_then(|s| s.checked_add(8 * p_blocks + 4))
@@ -1035,44 +1037,67 @@ impl<'a> AdaptiveBatchCols<'a> {
         let p_has_nulls =
             self.posting_has_nulls && (p_start..p_end).any(|idx| self.posting_blocks.is_null(idx));
 
-        let (i_entries, i_has_nulls) = if let (Some(i_offs), Some(i_val_offs), Some(i_vals)) = (
-            self.impact_offsets,
-            self.impact_value_offsets,
-            self.impact_values,
-        ) {
-            let i_start = i_offs[slot] as usize;
-            let i_end = i_offs[slot + 1] as usize;
-            let entries = i_end - i_start;
-            let i_payload = (i_val_offs[i_end] - i_val_offs[i_start]) as usize;
-            source_bytes = source_bytes
-                .checked_add(i_payload)
-                .and_then(|s| s.checked_add(8 * entries + 4))
-                .ok_or_else(|| {
-                    Error::index(format!("posting row {slot} buffer size overflows usize"))
-                })?;
-            let has_nulls =
-                self.impact_has_nulls && (i_start..i_end).any(|idx| i_vals.is_null(idx));
-            (entries, has_nulls)
-        } else {
-            (0, false)
-        };
+        let (i_start, i_entries, i_has_nulls) =
+            if let (Some(i_offs), Some(i_val_offs), Some(i_vals)) = (
+                self.impact_offsets,
+                self.impact_value_offsets,
+                self.impact_values,
+            ) {
+                let i_start = i_offs[slot] as usize;
+                let i_end = i_offs[slot + 1] as usize;
+                let entries = i_end - i_start;
+                let i_payload = (i_val_offs[i_end] - i_val_offs[i_start]) as usize;
+                source_bytes = source_bytes
+                    .checked_add(i_payload)
+                    .and_then(|s| s.checked_add(8 * entries + 4))
+                    .ok_or_else(|| {
+                        Error::index(format!("posting row {slot} buffer size overflows usize"))
+                    })?;
+                let has_nulls =
+                    self.impact_has_nulls && (i_start..i_end).any(|idx| i_vals.is_null(idx));
+                (i_start, entries, has_nulls)
+            } else {
+                (0, 0, false)
+            };
 
         let decoded = if self.can_classify
             && p_blocks == 1
+            && !p_has_nulls
             && self.lengths.expect("checked")[slot] == 1
-            && (!self.posting_has_nulls || !self.posting_blocks.is_null(p_start))
         {
             let max_score = self.scores.expect("checked")[slot];
-            super::cache::decode_canonical_singleton_row(
-                self.postings,
-                self.posting_blocks,
-                self.impact_list,
-                slot,
-                1,
-                max_score,
-                config.posting_tail_codec,
-                config.block_size,
-            )
+            let block_bytes = &self.posting_bytes[p_val_start..p_val_end];
+            if let Some((doc_id, freq)) =
+                super::super::encoding::decode_canonical_singleton_posting_block(
+                    block_bytes,
+                    max_score,
+                    config.posting_tail_codec,
+                    config.block_size,
+                )
+            {
+                if let (Some(i_val_offs), Some(i_bytes)) =
+                    (self.impact_value_offsets, self.impact_bytes)
+                {
+                    if i_entries == 2 && !i_has_nulls {
+                        let i0_start = i_val_offs[i_start] as usize;
+                        let i0_end = i_val_offs[i_start + 1] as usize;
+                        let i1_end = i_val_offs[i_start + 2] as usize;
+                        super::super::impact::decode_canonical_singleton_impact_entry(
+                            &i_bytes[i0_start..i0_end],
+                            &i_bytes[i0_end..i1_end],
+                            doc_id,
+                            freq,
+                        )
+                        .map(|norm| (doc_id, freq, max_score, Some(norm)))
+                    } else {
+                        None
+                    }
+                } else {
+                    Some((doc_id, freq, max_score, None))
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1620,9 +1645,158 @@ impl ByteGroupPlanner {
         };
 
         let cols = AdaptiveBatchCols::extract(&batch, external_max_scores, external_lengths)?;
+        if let (Some(inl), Some(ext)) = (cols.batch_lengths, external_lengths)
+            && inl[..num_rows] != ext[..num_rows]
+        {
+            let row = inl[..num_rows]
+                .iter()
+                .zip(&ext[..num_rows])
+                .position(|(a, b)| a != b)
+                .unwrap();
+            let tok = chunk_start + row as u32;
+            return Err(Error::index(format!(
+                "posting group inline length {} disagrees with external length {} for token {tok}",
+                inl[row], ext[row]
+            )));
+        }
+
         let has_impacts = cols.has_impacts();
         let has_batch_metadata = cols.has_batch_metadata();
         let store_inline_metadata = inline_metadata || has_batch_metadata;
+
+        // Zero-overhead fast path for 0%-singleton chunks when no singletons
+        // are pending: skip per-row singleton inspection, PendingGroupStats
+        // copies, and fallback index tracking, executing the exact raw-slice
+        // byte loop of the non-adaptive planner.
+        let chunk_has_no_singletons =
+            !cols.can_classify || !cols.lengths.expect("checked")[..num_rows].contains(&1);
+        if self.pending_stats.singletons == 0 && chunk_has_no_singletons {
+            let mut groups = Vec::new();
+            let mut local_start = 0usize;
+            let mut bytes = self.pending_stats.source_bytes;
+            let mut has_head = self.pending_adaptive.fallback_head.is_some();
+            for row in 0..num_rows {
+                let p_start = cols.posting_offsets[row] as usize;
+                let p_end = cols.posting_offsets[row + 1] as usize;
+                let p_blocks = p_end - p_start;
+                let p_payload = (cols.posting_block_offsets[p_end]
+                    - cols.posting_block_offsets[p_start]) as usize;
+                let mut size = 8usize
+                    .checked_add(p_payload)
+                    .and_then(|s| s.checked_add(8 * p_blocks + 4))
+                    .ok_or_else(|| {
+                        Error::index(format!("posting row {row} buffer size overflows usize"))
+                    })?;
+                if let (Some(i_offs), Some(i_val_offs)) =
+                    (cols.impact_offsets, cols.impact_value_offsets)
+                {
+                    let i_start = i_offs[row] as usize;
+                    let i_end = i_offs[row + 1] as usize;
+                    let i_payload = (i_val_offs[i_end] - i_val_offs[i_start]) as usize;
+                    size = size
+                        .checked_add(i_payload)
+                        .and_then(|s| s.checked_add(8 * (i_end - i_start) + 4))
+                        .ok_or_else(|| {
+                            Error::index(format!("posting row {row} buffer size overflows usize"))
+                        })?;
+                }
+                if (has_head || row > local_start) && size > self.max_bytes.saturating_sub(bytes) {
+                    let end = chunk_start + row as u32;
+                    let tail = batch.slice(local_start, row - local_start);
+                    let (start, grp) = match self.pending_adaptive.fallback_head.take() {
+                        Some(head) => {
+                            let start = self.pending_adaptive.start_token;
+                            self.pending_adaptive.clear(end);
+                            has_head = false;
+                            if tail.num_rows() == 0 {
+                                (start, head)
+                            } else {
+                                (
+                                    start,
+                                    arrow_select::concat::concat_batches(
+                                        &batch.schema(),
+                                        [&head, &tail],
+                                    )?,
+                                )
+                            }
+                        }
+                        None => (chunk_start + local_start as u32, tail),
+                    };
+                    groups.push(PlannedPostingGroup::RawBatch(start, end, grp));
+                    local_start = row;
+                    bytes = 0;
+                    self.pending_stats = PendingGroupStats::default();
+                }
+                bytes = bytes
+                    .checked_add(size)
+                    .ok_or_else(|| Error::index("posting group buffer size overflows usize"))?;
+            }
+            if num_rows > local_start || has_head {
+                let end = chunk_start + count;
+                if last || bytes >= self.max_bytes {
+                    let tail = batch.slice(local_start, num_rows - local_start);
+                    let (start, grp) = match self.pending_adaptive.fallback_head.take() {
+                        Some(head) => {
+                            let start = self.pending_adaptive.start_token;
+                            self.pending_adaptive.clear(end);
+                            if tail.num_rows() == 0 {
+                                (start, head)
+                            } else {
+                                (
+                                    start,
+                                    arrow_select::concat::concat_batches(
+                                        &batch.schema(),
+                                        [&head, &tail],
+                                    )?,
+                                )
+                            }
+                        }
+                        None => (chunk_start + local_start as u32, tail),
+                    };
+                    groups.push(PlannedPostingGroup::RawBatch(start, end, grp));
+                    self.pending_stats = PendingGroupStats::default();
+                } else {
+                    if !has_head {
+                        self.pending_adaptive
+                            .clear(chunk_start + local_start as u32);
+                        self.pending_stats = PendingGroupStats::default();
+                    }
+                    self.pending_stats.has_impacts |= has_impacts;
+                    for row in local_start..num_rows {
+                        let (weight, _) = cols.inspect_row(row, adaptive)?;
+                        self.pending_stats = self.pending_stats.try_add_row(weight, has_impacts)?;
+                        self.pending_adaptive.num_slots += 1;
+                    }
+                    let mut empty_fallback_indices = Vec::new();
+                    self.pending_adaptive.carry_across_chunk(
+                        &batch,
+                        local_start,
+                        num_rows,
+                        &mut empty_fallback_indices,
+                        self.pending_stats,
+                        store_inline_metadata,
+                        has_batch_metadata,
+                        external_max_scores,
+                        external_lengths,
+                    )?;
+                }
+            }
+            return Ok(groups);
+        }
+
+        let pure_singleton_overhead =
+            std::mem::size_of::<PostingListGroup>() + super::cache::CACHE_ARC_OVERHEAD_BYTES;
+        if self.pending_adaptive.doc_ids.capacity() == 0 {
+            let init_cap = num_rows.min(2_560);
+            self.pending_adaptive.doc_ids.reserve(init_cap);
+            self.pending_adaptive.freqs_u8.reserve(init_cap);
+            if has_impacts {
+                self.pending_adaptive.norms_u8.reserve(init_cap);
+            }
+            if store_inline_metadata {
+                self.pending_adaptive.singleton_max_scores.reserve(init_cap);
+            }
+        }
         let mut groups = Vec::new();
         let mut local_start = 0usize;
         let mut chunk_fallback_indices = Vec::<u32>::new();
@@ -1633,15 +1807,6 @@ impl ByteGroupPlanner {
         stats.has_impacts |= has_impacts;
 
         for row in 0..num_rows {
-            if let (Some(inl), Some(ext)) = (cols.batch_lengths, external_lengths)
-                && inl[row] != ext[row]
-            {
-                let tok = chunk_start + row as u32;
-                return Err(Error::index(format!(
-                    "posting group inline length {} disagrees with external length {} for token {tok}",
-                    inl[row], ext[row]
-                )));
-            }
             let (weight, decoded) = cols.inspect_row(row, adaptive)?;
             if let (Some(num_docs), Some((doc_id, _, _, _))) = (validate_num_docs, decoded)
                 && doc_id as usize >= num_docs
@@ -1650,6 +1815,41 @@ impl ByteGroupPlanner {
                 return Err(Error::index(format!(
                     "modern FTS posting for token \"token id {tok}\" contains DocId {doc_id}, outside [0, {num_docs})"
                 )));
+            }
+            // Fast path for pure-singleton runs: avoid copying 72-byte
+            // PendingGroupStats and recomputing mixed overhead per row.
+            if stats.fallbacks == 0
+                && let (Some(decoded), Some(s_bytes)) = (decoded, weight.singleton_reload_bytes)
+            {
+                let next_source = stats.source_bytes + weight.source_bytes;
+                let next_singleton_reload = stats.singleton_reload_bytes + s_bytes;
+                let next_retained = pure_singleton_overhead + next_singleton_reload;
+                if stats.singletons > 0
+                    && (next_retained > self.max_bytes || next_source > adaptive.source_cap)
+                {
+                    groups.push(self.pending_adaptive.finish(
+                        &batch,
+                        local_start,
+                        row,
+                        chunk_start,
+                        &mut chunk_fallback_indices,
+                        stats,
+                        adaptive,
+                        store_inline_metadata,
+                        has_batch_metadata,
+                        external_max_scores,
+                        external_lengths,
+                    )?);
+                    local_start = row;
+                    stats = PendingGroupStats::from_single_row(weight, has_impacts);
+                } else {
+                    stats.singletons += 1;
+                    stats.singleton_reload_bytes = next_singleton_reload;
+                    stats.source_bytes = next_source;
+                }
+                self.pending_adaptive
+                    .push_singleton(decoded, store_inline_metadata, false);
+                continue;
             }
             let next = stats.try_add_row(weight, has_impacts)?;
             let next_retained = next.expected_retained_bytes()?;

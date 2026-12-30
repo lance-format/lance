@@ -916,12 +916,26 @@ impl PostingListReader {
                 }
             })
             .buffered(read_concurrency);
-        // Planning is ordered, but packing runs concurrently. Position columns
-        // have already been stripped and published, so the unfinished tail owns
-        // only compact posting buffers.
+        // Overlap S3 chunk reads with ordered single-pass planning via a small
+        // bounded channel so `reads` stays saturated while `spawn_blocking`
+        // encodes compact groups, without sacrificing strict chunk ordering or
+        // increasing peak buffered chunks.
+        let (read_tx, read_rx) = tokio::sync::mpsc::channel(read_concurrency);
+        let read_driver = async move {
+            futures::pin_mut!(reads);
+            while let Some(item) = reads.next().await {
+                let is_err = item.is_err();
+                if read_tx.send(item).await.is_err() || is_err {
+                    break;
+                }
+            }
+        };
         let pinned_for_plan = pinned_v2_metadata.clone();
         let num_docs_for_plan = self.modern_num_docs;
-        let prepared = reads.then(move |result| {
+        let ordered_reads = stream::unfold(read_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let prepared = ordered_reads.then(move |result| {
             let planner = planner.clone();
             let pinned_for_plan = pinned_for_plan.clone();
             async move {
@@ -956,34 +970,43 @@ impl PostingListReader {
             }
         });
         let pinned_for_groups = &pinned_v2_metadata;
-        let published = prepared
-            .map(|result| {
-                let warm_cache = &warm_cache;
-                async move {
-                    let groups = self
-                        .build_planned_groups(result?, inline_metadata, pinned_for_groups.clone())
-                        .await?;
-                    // Keep publication inside the buffered future: a spill waiting for
-                    // backpressure must not stop polling other chunks' reads and builds.
-                    let mut ends = Vec::with_capacity(groups.len());
-                    for (start, end, group) in groups {
-                        warm_cache
-                            .insert_with_key(
-                                &posting_list_group_cache_key(start, end, self.has_impacts),
-                                Arc::new(group),
+        let consume_driver = async {
+            let published = prepared
+                .map(|result| {
+                    let warm_cache = &warm_cache;
+                    async move {
+                        let groups = self
+                            .build_planned_groups(
+                                result?,
+                                inline_metadata,
+                                pinned_for_groups.clone(),
                             )
-                            .await;
-                        ends.push(end);
+                            .await?;
+                        // Keep publication inside the buffered future: a spill waiting for
+                        // backpressure must not stop polling other chunks' reads and builds.
+                        let mut ends = Vec::with_capacity(groups.len());
+                        for (start, end, group) in groups {
+                            warm_cache
+                                .insert_with_key(
+                                    &posting_list_group_cache_key(start, end, self.has_impacts),
+                                    Arc::new(group),
+                                )
+                                .await;
+                            ends.push(end);
+                        }
+                        Result::Ok(ends)
                     }
-                    Result::Ok(ends)
-                }
-            })
-            .buffered(effective_concurrency);
-        futures::pin_mut!(published);
-        let mut ends = Vec::new();
-        while let Some(chunk_ends) = published.try_next().await? {
-            ends.extend(chunk_ends);
-        }
+                })
+                .buffered(effective_concurrency);
+            futures::pin_mut!(published);
+            let mut ends = Vec::new();
+            while let Some(chunk_ends) = published.try_next().await? {
+                ends.extend(chunk_ends);
+            }
+            Result::Ok(ends)
+        };
+        let ((), ends) = futures::future::join(read_driver, consume_driver).await;
+        let ends = ends?;
         if !ends.is_empty() {
             let bounds = Arc::new(PostingGroupBoundaries { ends });
             // Publish only a complete directory. A missing/evicted group is a

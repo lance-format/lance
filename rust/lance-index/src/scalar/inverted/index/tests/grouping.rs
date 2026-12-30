@@ -1088,9 +1088,93 @@ fn test_adaptive_planner_mixed_groups_r3_8192_slice_r2_case_chunk_invariance_and
         build_synthetic_posting_batch(InvertedListFormatVersion::V3, &r3_rows);
     for source_cap in [64 * 1024, 128 * 1024, 192 * 1024] {
         // Full 8,192-row single-chunk slice — exact trigger for Arrow 59.3.3 take_list over-allocation.
-        assert_adaptive_groups_within_budget(
+        let ref_summary = assert_adaptive_groups_within_budget(
             &r3_batch, &r3_scores, &r3_lens, tail_codec, block_size, source_cap, 8_192,
         );
+        let ref_ranges: Vec<(u32, u32)> = ref_summary.iter().map(|(s, e, _, _)| (*s, *e)).collect();
+
+        // Also exercise the exact production `push_planned_with_metadata` path
+        // on the 8,192-row alternating slice (full-chunk and cross-chunk, both
+        // inline_metadata = false and true).
+        for (chunk_rows, inline_meta) in [(8_192, false), (8_192, true), (513, false), (513, true)]
+        {
+            let mut planner = ByteGroupPlanner::new_adaptive(
+                DEFAULT_POSTING_GROUP_BYTES,
+                source_cap,
+                tail_codec,
+                block_size,
+            );
+            let mut planned = Vec::new();
+            for start in (0..r3_batch.num_rows()).step_by(chunk_rows) {
+                let end = (start + chunk_rows).min(r3_batch.num_rows());
+                planned.extend(
+                    planner
+                        .push_planned_with_metadata(
+                            r3_batch.slice(start, end - start),
+                            end == r3_batch.num_rows(),
+                            Some(&r3_scores[start..end]),
+                            Some(&r3_lens[start..end]),
+                            inline_meta,
+                            None,
+                        )
+                        .unwrap(),
+                );
+            }
+            let arc_overhead = super::super::cache::CACHE_ARC_OVERHEAD_BYTES;
+            let mut planned_ranges = Vec::with_capacity(planned.len());
+            for item in planned {
+                let (s, e, group) = match item {
+                    PlannedPostingGroup::Prebuilt(s, e, g) => (s, e, *g),
+                    PlannedPostingGroup::RawBatch(s, e, gb) => {
+                        let g = PostingListGroup::new_compact_or_packed(
+                            gb,
+                            tail_codec,
+                            block_size,
+                            inline_meta,
+                            Some(&r3_scores[s as usize..e as usize]),
+                            Some(&r3_lens[s as usize..e as usize]),
+                            None,
+                        )
+                        .unwrap();
+                        (s, e, g)
+                    }
+                    PlannedPostingGroup::MixedCompact {
+                        start,
+                        end,
+                        data,
+                        fallback_batch,
+                        num_slots,
+                        num_singletons,
+                        num_wide_freqs,
+                        flags,
+                    } => {
+                        let g = PostingListGroup::from_compact_data(
+                            data,
+                            Some(fallback_batch),
+                            num_slots,
+                            num_singletons,
+                            num_wide_freqs,
+                            tail_codec,
+                            block_size,
+                            flags,
+                        )
+                        .unwrap();
+                        (start, end, g)
+                    }
+                };
+                let adj = group.deep_size_of() - fallback_derived_state_bytes(&group);
+                assert!(
+                    adj + arc_overhead <= DEFAULT_POSTING_GROUP_BYTES,
+                    "production push_planned_with_metadata group [{s}, {e}) exceeded 32 KiB: {} (source_cap={source_cap}, chunk_rows={chunk_rows}, inline_meta={inline_meta})",
+                    adj + arc_overhead
+                );
+                planned_ranges.push((s, e));
+            }
+            assert_eq!(
+                planned_ranges, ref_ranges,
+                "production push_planned_with_metadata cuts diverged on 8,192-row alternating slice (source_cap={source_cap}, chunk_rows={chunk_rows}, inline_meta={inline_meta})"
+            );
+        }
     }
 
     // Also verify single-block mixed max_entry_deep_size <= baseline all-df=2 max_entry_deep_size.

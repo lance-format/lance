@@ -1908,9 +1908,13 @@ pub(super) fn encode_compact_singleton_buffer(
         }
         debug_assert_eq!(running, num_singletons_u32);
     }
-    for (idx, &doc_id) in doc_ids.iter().enumerate() {
-        let off = offsets.doc_ids_off + idx * 4;
-        buf[off..off + 4].copy_from_slice(&doc_id.to_le_bytes());
+    for (dst, &doc_id) in buf[offsets.doc_ids_off..offsets.doc_ids_off + num_singletons * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(doc_ids)
+    {
+        *dst = doc_id.to_le_bytes();
     }
     for (idx, &(singleton_idx, freq)) in wide_freqs.iter().enumerate() {
         let off = offsets.wide_freqs_off + idx * 8;
@@ -1918,9 +1922,14 @@ pub(super) fn encode_compact_singleton_buffer(
         buf[off + 4..off + 8].copy_from_slice(&freq.to_le_bytes());
     }
     if store_inline_metadata {
-        for (idx, &score) in singleton_max_scores.iter().enumerate() {
-            let off = offsets.max_scores_off + idx * 4;
-            buf[off..off + 4].copy_from_slice(&score.to_le_bytes());
+        for (dst, &score) in buf
+            [offsets.max_scores_off..offsets.max_scores_off + num_singletons * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(singleton_max_scores)
+        {
+            *dst = score.to_le_bytes();
         }
     }
     buf[offsets.freqs_u8_off..offsets.freqs_u8_off + num_singletons].copy_from_slice(freqs_u8);
