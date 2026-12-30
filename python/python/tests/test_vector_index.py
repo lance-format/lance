@@ -1440,6 +1440,41 @@ def test_validate_vector_index_does_not_read_payload(tmp_path, sample_size):
     assert dataset.io_stats_incremental().read_bytes < width
 
 
+@pytest.mark.parametrize("sample_size", [None, 8], ids=["scan", "take"])
+def test_validate_multivector_index(tmp_path, sample_size, monkeypatch):
+    east, north = [1.0, 0.0], [0.0, 1.0]
+    docs = [
+        [east, north],
+        [[-1.0, 0.0], [0.0, -1.0]],
+        None,
+        [],
+        [None],
+        [[0.0, 0.0]],
+        [None, east, [np.nan, 0.0]],
+        [[None, 1.0], north],
+    ]
+    column = pa.array(docs, type=pa.list_(pa.list_(pa.float32(), 2)))
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(docs)), "v": column}), tmp_path, max_rows_per_file=4
+    )
+    ds.create_index("v", "IVF_FLAT", metric="cosine", num_partitions=1)
+
+    for i, query in enumerate(docs[:2]):
+        found = ds.to_table(columns=["id"], nearest={"column": "v", "q": query, "k": 1})
+        assert found["id"].to_pylist() == [i]
+    to_table = ds.to_table
+    query_sizes = []
+
+    def record_query(**kwargs):
+        if "nearest" in kwargs:
+            query_sizes.append(len(kwargs["nearest"]["q"]))
+        return to_table(**kwargs)
+
+    monkeypatch.setattr(ds, "to_table", record_query)
+    validate_vector_index(ds, "v", sample_size=sample_size)
+    assert sorted(query_sizes) == [1, 1, 2, 2]
+
+
 def test_validate_vector_index_dot_metric(tmp_path):
     # The dot distance of a vector to itself is 1 - |v|^2, so an exact index
     # must still pass the in-sample check.

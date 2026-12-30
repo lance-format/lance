@@ -227,7 +227,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt};
 use lance_arrow::DataTypeExt;
-use lance_core::cache::{Context, DeepSizeOf, LanceCache};
+use lance_core::cache::{Context, DeepSizeOf, LanceCache, with_current_admission};
 use lance_core::datatypes::{
     BLOB_DESC_LANCE_FIELD, Field, Schema, validate_fixed_size_list_dimensions,
 };
@@ -240,7 +240,7 @@ use tokio::sync::mpsc::{self, unbounded_channel};
 
 use lance_core::error::{CloneableError, LanceOptionExt};
 use lance_core::{ArrowResult, Error, Result};
-use tracing::instrument;
+use tracing::{Instrument, instrument};
 
 use crate::array_encoding::logical::list::OffsetPageInfo;
 use crate::array_encoding::logical::r#struct::{SimpleStructDecoder, SimpleStructScheduler};
@@ -3854,10 +3854,23 @@ impl ReusableStructuralScheduler {
         {
             return Ok(pinned);
         }
+        // Initialization holds per-column single-flight locks across I/O. A task
+        // keeps them moving even if the caller stops polling this read.
+        let root_scheduler = self.root_scheduler.clone();
+        let requested_ranges = requested_ranges.to_vec();
+        let filter = FilterExpression(filter.0.clone());
         let context = SchedulerContext::new(io.clone(), self.cache.clone());
-        self.root_scheduler
-            .initialize_and_pin(Some(requested_ranges), filter, &context)
-            .await
+        let initialize = async move {
+            root_scheduler
+                .initialize_and_pin(Some(&requested_ranges), &filter, &context)
+                .await
+        };
+        // Dropping the handle cancels the task; a panic resumes in the caller.
+        let (task, handle) = with_current_admission(initialize)
+            .in_current_span()
+            .remote_handle();
+        lance_core::utils::tokio::spawn(task);
+        handle.await
     }
 
     /// Schedules and returns a stream of [`ReadBatchTask`]s using the reusable
@@ -8962,6 +8975,71 @@ mod tests {
             inits_after_full,
             "overlapping projection should reuse initialized page schedulers without rebuilding"
         );
+    }
+
+    async fn pooled_int32_scheduler(
+        cache: Arc<LanceCache>,
+    ) -> (ReusableStructuralScheduler, Arc<dyn EncodingsIo>) {
+        let input = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(arrow_array::Int32Array::from_iter_values(0..128)) as ArrayRef,
+        )])
+        .unwrap();
+        let encoded = encode_structural_batch(&input).await;
+        let scheduler = ReusableStructuralScheduler::try_new(
+            &encoded.schema,
+            &encoded.top_level_columns,
+            &encoded.page_table,
+            &DecoderConfig::default(),
+            &PageSchedulerPool::new(cache),
+        )
+        .unwrap();
+        (scheduler, Arc::new(BufferScheduler::new(encoded.data)))
+    }
+
+    async fn read_row(
+        scheduler: &ReusableStructuralScheduler,
+        io: &Arc<dyn EncodingsIo>,
+        row: u64,
+    ) -> i32 {
+        let rows = RequestedRows::Ranges(vec![row..row + 1]);
+        let stream = scheduler
+            .schedule_and_decode_direct(rows, FilterExpression::no_filter(), 1, None, io.clone())
+            .await
+            .unwrap();
+        let batches = stream.try_collect::<Vec<RecordBatch>>().await.unwrap();
+        batches[0]
+            .column(0)
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .value(0)
+    }
+
+    /// A read paused mid-initialization (for example, unpolled in a buffered
+    /// stream while its consumer awaits another read) must not block other
+    /// reads of the same column.
+    #[tokio::test]
+    async fn test_paused_page_initialization_does_not_block_other_reads() {
+        let cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+        let (scheduler, io) = pooled_int32_scheduler(cache).await;
+        let mut paused = Box::pin(read_row(&scheduler, &io, 0));
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(paused.as_mut().poll(&mut cx).is_pending());
+        let value = tokio::time::timeout(Duration::from_secs(10), read_row(&scheduler, &io, 5))
+            .await
+            .expect("a read must not wait on a paused read of the same column");
+        assert_eq!(value, 5);
+    }
+
+    /// Initialization runs in its own task but must keep the caller's cache
+    /// admission policy.
+    #[tokio::test]
+    async fn test_page_initialization_keeps_cache_admission_policy() {
+        let cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+        let (scheduler, io) = pooled_int32_scheduler(cache.clone()).await;
+        cache.without_admission(read_row(&scheduler, &io, 0)).await;
+        assert_eq!(cache.size().await, 0);
+        read_row(&scheduler, &io, 0).await;
+        assert!(cache.size().await > 0);
     }
 
     #[test]
