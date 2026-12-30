@@ -339,32 +339,41 @@ Once the column exists, SET rejects these keys, even when setting the current va
 If a SET names any protected existing column, the entire statement is rejected.
 Concurrent column additions can cause a commit conflict. Retry only if the columns named by
 the schema or encoding properties still do not exist; otherwise, SET is rejected.</p>
-<p>The <code>enable_stable_row_ids</code> property also can only be set at table creation;
-both SET and UNSET through <code>ALTER TABLE</code> are rejected. <code>REPLACE TABLE</code> and
-<code>CREATE OR REPLACE TABLE</code> preserve the existing table's <code>enable_stable_row_ids</code>
-state from the Lance manifest and reject a contradicting value. Reading the
-<code>_row_created_at_version</code> and <code>_row_last_updated_at_version</code> metadata columns
-requires stable row IDs, so set it when creating a table whose row versions you
-will read.</p>
-<div class="language-sql highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1">-- Correct: set at creation time</span>
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="p">(</span><span class="n">id</span><span class="w"> </span><span class="nb">BIGINT</span><span class="p">,</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="n">STRING</span><span class="p">)</span>
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">    </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">);</span>
-</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>
-</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="c1">-- Existing table: copy it into a new one, whose</span>
-</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="c1">-- row versions start over with the copy</span>
-</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users_v2</span>
-</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="w">    </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">)</span>
-</span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a><span class="w">    </span><span class="k">AS</span><span class="w"> </span><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">users</span><span class="p">;</span>
-</span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>
-</span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a><span class="c1">-- Rejected: this property is creation-only</span>
-</span><span id="__span-5-12"><a id="__codelineno-5-12" name="__codelineno-5-12" href="#__codelineno-5-12"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">);</span>
+<h2 id="enable-stable-row-ids">Enable Stable Row IDs<a class="headerlink" href="#enable-stable-row-ids" title="Permanent link">&para;</a></h2>
+<p>Enable stable row IDs on an existing table with a metadata-only commit:</p>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">);</span>
+</span></code></pre></div>
+<p>Running this on a table that already has stable row IDs enabled is an idempotent no-op.
+Enabling stable row IDs is one-way: setting <code>'enable_stable_row_ids' = 'false'</code> and
+<code>UNSET TBLPROPERTIES ('enable_stable_row_ids')</code> are rejected. <code>REPLACE TABLE</code> and
+<code>CREATE OR REPLACE TABLE</code> preserve the existing table's <code>enable_stable_row_ids</code> state from the
+Lance manifest and reject a contradicting value. Reading the <code>_row_created_at_version</code> and
+<code>_row_last_updated_at_version</code> metadata columns requires stable row IDs.</p>
+<p>Before migrating an existing table:</p>
+<ul>
+<li><strong>Drop secondary indexes first</strong>: migration is refused if any secondary indexes exist on the
+  table. Drop them with <code>ALTER TABLE users DROP INDEX &lt;name&gt;</code>, run the migration, and recreate
+  them afterwards.</li>
+<li><strong>Quiesce concurrent writers</strong>: stop concurrent writes while running the migration so commits
+  do not conflict with the metadata-only transition.</li>
+<li><strong>Existing <code>_rowid</code> values change</strong>: at the migration commit, rows are assigned stable row IDs
+  that differ from their previous row-address-based <code>_rowid</code> values. Migration cannot be reversed.</li>
+</ul>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="c1">-- If the table has secondary indexes, drop them before migrating</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">DROP</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_id</span><span class="p">;</span>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="c1">-- Enable stable row IDs (metadata-only commit)</span>
+</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">);</span>
+</span><span id="__span-6-6"><a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>
+</span><span id="__span-6-7"><a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a><span class="c1">-- Recreate indexes afterwards</span>
+</span><span id="__span-6-8"><a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_id</span><span class="w"> </span><span class="k">USING</span><span class="w"> </span><span class="n">btree</span><span class="w"> </span><span class="p">(</span><span class="n">id</span><span class="p">);</span>
 </span></code></pre></div>
 <h2 id="rename-table">Rename Table<a class="headerlink" href="#rename-table" title="Permanent link">&para;</a></h2>
 <p>Rename a table within the same namespace:</p>
-<div class="language-sql highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">RENAME</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">new_users</span><span class="p">;</span>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">RENAME</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">new_users</span><span class="p">;</span>
 </span></code></pre></div>
 <p>Rename a table to a different namespace:</p>
-<div class="language-sql highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">ns1</span><span class="p">.</span><span class="n">users</span><span class="w"> </span><span class="k">RENAME</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">ns2</span><span class="p">.</span><span class="n">new_users</span><span class="p">;</span>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">ns1</span><span class="p">.</span><span class="n">users</span><span class="w"> </span><span class="k">RENAME</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">ns2</span><span class="p">.</span><span class="n">new_users</span><span class="p">;</span>
 </span></code></pre></div>
 <p>The target name is resolved relative to the catalog, so do not prefix it with
 the catalog name.</p>
@@ -418,6 +427,7 @@ cannot be renamed.</p>
       <a class="ld-toc__h2" href="#set-tblproperties">SET TBLPROPERTIES</a>
       <a class="ld-toc__h2" href="#unset-tblproperties">UNSET TBLPROPERTIES</a>
       <a class="ld-toc__h2" href="#limitations">Limitations</a>
+      <a class="ld-toc__h2" href="#enable-stable-row-ids">Enable Stable Row IDs</a>
       <a class="ld-toc__h2" href="#rename-table">Rename Table</a>
       <a class="ld-toc__h2" href="#error-behavior">Error Behavior</a>
     </aside>
