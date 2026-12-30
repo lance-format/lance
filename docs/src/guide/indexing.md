@@ -127,7 +127,7 @@ for index in dataset.describe_indices():
         print(f"{index.name} does not store row addresses")
 ```
 
-Even if every segment passes, JSON, FM and MinHash LSH indices still block deferred compaction on these datasets. See [FRI support for tables with stable row IDs](performance.md#tables-with-stable-row-ids).
+Even if every segment passes, custom or legacy index plugins without fragment reuse index support (or JSON indices over unsupported target indices) still block deferred compaction on these datasets. See [FRI support for tables with stable row IDs](performance.md#tables-with-stable-row-ids).
 
 To verify that a query uses a scalar index, inspect the execution plan. Scalar-index acceleration appears as `ScalarIndexQuery` or `MaterializeIndex`:
 

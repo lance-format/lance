@@ -170,6 +170,201 @@ async fn assert_merged_index_recall(dataset: &Dataset, column: &str, min_recall:
     );
 }
 
+#[rstest]
+#[case::legacy_flat(IndexType::IvfFlat, false, false)]
+#[case::flat(IndexType::IvfFlat, true, false)]
+#[case::sq(IndexType::IvfSq, true, false)]
+#[case::pq(IndexType::IvfPq, true, false)]
+#[case::rq(IndexType::IvfRq, true, false)]
+#[case::lone_rq(IndexType::IvfRq, true, true)]
+#[tokio::test]
+async fn test_staged_merge_filters_ivf_shards_in_their_stored_domain(
+    #[case] subtype: IndexType,
+    #[case] address_domain: bool,
+    #[case] lone: bool,
+) {
+    const ROWS_PER_FRAGMENT: usize = 32;
+    const ROWS: usize = 4 * ROWS_PER_FRAGMENT;
+    const INDEX_NAME: &str = "vector_idx";
+    let dir = TempStrDir::default();
+    let (fragment, schema) = make_seeded_vector_batch(ROWS_PER_FRAGMENT);
+    let batches = (0..4).map(|i| {
+        let ids = (i * ROWS_PER_FRAGMENT..(i + 1) * ROWS_PER_FRAGMENT).map(|id| id as u64);
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from_iter_values(ids)),
+                fragment["vector"].clone(),
+            ],
+        )
+    });
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(batches.collect::<Vec<_>>(), schema),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT,
+            max_rows_per_group: ROWS_PER_FRAGMENT,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if address_domain {
+        dataset
+            .update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                "true",
+            )])
+            .await
+            .unwrap();
+    }
+    let vectors = fragment["vector"].as_fixed_size_list();
+    let centroids = Arc::new(vectors.slice(0, 1));
+    let ivf = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    // Identical vector batches yield matching SQ bounds. PQ and RQ explicitly
+    // share the codebook and rotation across shards.
+    let mut params = match subtype {
+        IndexType::IvfFlat => VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf),
+        IndexType::IvfSq => {
+            VectorIndexParams::with_ivf_sq_params(DistanceType::L2, ivf, SQBuildParams::default())
+        }
+        IndexType::IvfPq => VectorIndexParams::with_ivf_pq_params(
+            DistanceType::L2,
+            ivf,
+            PQBuildParams::with_codebook(
+                8,
+                4,
+                Arc::new(generate_random_array_with_seed::<Float32Type>(
+                    DIM * 16,
+                    [7; 32],
+                )),
+            ),
+        ),
+        IndexType::IvfRq => ivf_rq_params(ivf, 1),
+        _ => unreachable!(),
+    };
+    let groups = if lone {
+        // Full coverage selects the table writer, which packs RQ by default.
+        params.skip_transpose(true);
+        vec![vec![0, 1, 2, 3]]
+    } else {
+        vec![vec![0, 1, 2], vec![2, 3]]
+    };
+    let mut shards =
+        build_segments_for_fragment_groups(&mut dataset, groups, &params, INDEX_NAME).await;
+    assert!(
+        shards
+            .iter()
+            .all(|shard| shard.results_are_row_addrs() == address_domain)
+    );
+    if !lone {
+        // The first file physically contains fragment 2, but only the second
+        // shard owns it. The merged file must contain each row once.
+        assert!(shards[0].fragment_bitmap.as_mut().unwrap().remove(2));
+    }
+    if subtype == IndexType::IvfRq {
+        assert!(!read_rq_segment_packed(&dataset, &shards[0].uuid).await);
+    }
+    dataset.delete("id = 33").await.unwrap();
+    let merged = dataset.merge_existing_index_segments(shards).await.unwrap();
+    assert_eq!(merged.results_are_row_addrs(), address_domain);
+    assert_eq!(merged.fragment_bitmap.as_ref().unwrap().len(), 4);
+    if subtype == IndexType::IvfRq {
+        assert!(read_rq_segment_packed(&dataset, &merged.uuid).await);
+    }
+    let merged_uuid = merged.uuid;
+    dataset
+        .commit_existing_index_segments(INDEX_NAME, "vector", vec![merged])
+        .await
+        .unwrap();
+
+    let query = vectors.value(0);
+    let indexed = dataset
+        .scan()
+        .fast_search()
+        .with_row_id()
+        .nearest("vector", query.as_ref(), ROWS)
+        .unwrap()
+        .nprobes(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let exhaustive = dataset
+        .scan()
+        .with_row_id()
+        .nearest("vector", query.as_ref(), ROWS)
+        .unwrap()
+        .use_index(false)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let sorted_ids = |batch: &RecordBatch| {
+        let mut rows = batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+        rows.sort_unstable();
+        rows
+    };
+    assert_eq!(
+        sorted_ids(&indexed),
+        sorted_ids(&exhaustive),
+        "indexed={} exhaustive={}",
+        indexed.num_rows(),
+        exhaustive.num_rows(),
+    );
+    assert_eq!(indexed.num_rows(), ROWS - 1);
+
+    let index = dataset
+        .open_vector_index("vector", &merged_uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let mut stored = Vec::new();
+    for batch in index.partition_storage_batches(0).await.unwrap() {
+        stored.extend_from_slice(batch[ROW_ID].as_primitive::<UInt64Type>().values());
+    }
+    assert_eq!(stored.len(), ROWS - 1);
+    let row_ids = row_ids_matching(&dataset, "id >= 0").await;
+    let row_addrs = row_addrs_matching(&dataset, "id >= 0").await;
+    assert_ne!(row_ids, row_addrs);
+    assert_eq!(
+        stored.into_iter().collect::<HashSet<_>>(),
+        if address_domain { row_addrs } else { row_ids },
+    );
+}
+
+#[tokio::test]
+async fn test_staged_merge_rejects_mixed_vector_identity_domains() {
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), 64).await;
+    let centroids = Arc::new(batch["vector"].as_fixed_size_list().slice(0, 1));
+    let ivf = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf);
+    let mut shards =
+        build_segments_for_fragment_groups(&mut dataset, vec![vec![0]], &params, "vector_idx")
+            .await;
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            None,
+        )])
+        .await
+        .unwrap();
+    shards.extend(
+        build_segments_for_fragment_groups(&mut dataset, vec![vec![1]], &params, "vector_idx")
+            .await,
+    );
+    assert!(shards[0].results_are_row_addrs());
+    assert!(!shards[1].results_are_row_addrs());
+    let err = dataset
+        .merge_existing_index_segments(shards)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("must all have the same index version"),
+        "{err}"
+    );
+}
+
 fn ivf_rq_params(ivf_params: IvfBuildParams, num_bits: u8) -> VectorIndexParams {
     // Pin one shared RaBitQ rotation so every segment's binary codes are
     // comparable when merged. Without it each segment trains an independent

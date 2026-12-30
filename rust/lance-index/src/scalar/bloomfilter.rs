@@ -1420,10 +1420,7 @@ static BLOOMFILTER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 // NumberOfItems: 8192 + Probability: 0.00057(1 in 1754) -> NumberOfBytes: 16384(16KiB) + 8 SALT values
 // reference: https://hur.st/bloomfilter/?n=8192&p=&m=16KiB&k=8
 static DEFAULT_NUMBER_OF_ITEMS: LazyLock<u64> = LazyLock::new(|| {
-    std::env::var("LANCE_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS")
-        .unwrap_or_else(|_| "8192".to_string())
-        .parse()
-        .expect("failed to parse Lance_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS", 8192, 0)
 });
 
 #[allow(clippy::manual_inspect)]

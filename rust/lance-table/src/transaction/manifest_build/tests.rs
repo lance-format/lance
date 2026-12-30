@@ -4,10 +4,11 @@
 mod append;
 mod delete;
 mod rewrite;
+mod update;
 
 use super::*;
 use crate::feature_flags::{FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS, FLAG_ZONE_WRITE_SEEDS};
-use crate::format::overlay::{OverlayCoverage, TOMBSTONE_FIELD_ID};
+use crate::format::overlay::{DataOverlayFile, OverlayCoverage, TOMBSTONE_FIELD_ID};
 use crate::format::pb;
 use crate::format::{
     DeletionFile, DeletionFileType, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -15,12 +16,15 @@ use crate::format::{
     RowIdMeta,
 };
 use crate::rowids::{RowIdSequence, write_row_ids};
+use crate::transaction::UpdateMode::RewriteRows;
 use crate::transaction::test_support::{
     created_at_versions, default_build_config, last_updated_at_versions,
     make_stable_row_id_manifest, overlay_with_field, sample_index_metadata, sample_manifest,
     tagged_entry,
 };
-use crate::transaction::{DataOverlayGroup, UpdateMode, validate_operation};
+use crate::transaction::{
+    DataOverlayGroup, DataReplacementGroup, UpdateMode, UpdatedFragmentOffsets, validate_operation,
+};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
@@ -98,6 +102,39 @@ fn tagged_history_allows_row_mutations(#[case] kind: &str) {
         .expect("the tagged entry is carried through");
     assert_eq!(carried.uuid, fri.uuid);
     assert_eq!(carried.index_version, fri.index_version);
+}
+
+#[test]
+fn overwrite_assigns_fresh_ids_above_the_watermark() {
+    let mut parent = make_stable_row_id_manifest(vec![]);
+    parent.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+    parent.max_fragment_id = Some(8);
+    let tx = Transaction::new(
+        parent.version,
+        Operation::Overwrite {
+            fragments: vec![
+                Fragment::new(99).with_physical_rows(2),
+                Fragment::new(0).with_physical_rows(3),
+            ],
+            schema: parent.schema.clone(),
+            config_upsert_values: Some(
+                [(RANGE_SEGMENTS_CONFIG_KEY.to_owned(), "true".to_owned())].into(),
+            ),
+            initial_bases: None,
+        },
+        None,
+    );
+    let (result, _) = tx
+        .build_manifest(Some(&parent), vec![], "", &default_build_config())
+        .unwrap();
+    assert_eq!((result.fragments[0].id, result.fragments[1].id), (9, 10));
+    assert_eq!(result.max_fragment_id, Some(10));
+    assert_eq!(result.next_row_id, parent.next_row_id + 5);
+    assert_eq!(created_at_versions(&result, 9), vec![result.version; 2]);
+    assert_eq!(
+        last_updated_at_versions(&result, 10),
+        vec![result.version; 3]
+    );
 }
 
 /// An overwrite replaces every fragment and drops every index, the tagged
@@ -1309,6 +1346,75 @@ fn prepare_indices_keeps_coverage_for_moved_values() {
     assert_eq!(prepared.prepared(), &[segment]);
 }
 
+#[rstest]
+#[case::older_target(2, 8)]
+#[case::newer_target(8, 2)]
+fn restore_keeps_the_snapshot_and_the_higher_watermarks(
+    #[case] target_id: u32,
+    #[case] current_id: u32,
+) {
+    let snapshot = |id: u32, fragments| {
+        let mut manifest = make_stable_row_id_manifest(fragments);
+        manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS | FLAG_NON_REUSABLE_FIELD_IDS;
+        manifest.version = u64::from(id);
+        manifest.max_fragment_id = Some(id);
+        manifest.next_row_id = u64::from(id) * 10;
+        manifest.max_allocated_field_id = Some(i32::try_from(id).unwrap() + 2);
+        manifest.max_clustering_id = id + 1;
+        manifest
+    };
+    let current = snapshot(current_id, vec![]);
+    let target = snapshot(target_id, vec![Fragment::new(1)]);
+    let original = target.fragments.clone();
+    let config = default_build_config().with_timestamp_nanos(123);
+    Transaction::validate_restore_source(&target, &[], &current, &config).unwrap();
+    Transaction::validate_restore_parent(&target, &current, &[]).unwrap();
+    let restored = Transaction::prepare_restore(target, &current, &config, "restore.txn").unwrap();
+    assert_eq!(restored.max_fragment_id, Some(8));
+    assert_eq!(restored.next_row_id, 80);
+    assert_eq!(restored.max_allocated_field_id, Some(10));
+    assert_eq!(restored.max_clustering_id, 9);
+    assert_ne!(
+        restored.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        0
+    );
+    assert!(Arc::ptr_eq(&restored.fragments, &original));
+    assert_eq!(restored.timestamp_nanos, 123);
+    assert_eq!(restored.transaction_file.as_deref(), Some("restore.txn"));
+}
+
+#[test]
+fn restore_checks_mem_wal_before_field_id_activation() {
+    let target = sample_manifest();
+    let mut current = target.clone();
+    current.version = 3;
+    current.activate_non_reusable_field_ids();
+    let mem_wal = [sample_index_metadata(MEM_WAL_INDEX_NAME)];
+    let config = default_build_config();
+    let source_error =
+        Transaction::validate_restore_source(&target, &mem_wal, &current, &config).unwrap_err();
+    assert!(matches!(source_error, Error::NotSupported { .. }));
+    assert!(source_error.to_string().contains("the target version"));
+
+    Transaction::validate_restore_source(&target, &[], &current, &config).unwrap();
+    let parent_error =
+        Transaction::validate_restore_parent(&target, &current, &mem_wal).unwrap_err();
+    assert!(matches!(parent_error, Error::NotSupported { .. }));
+    assert!(
+        parent_error
+            .to_string()
+            .contains("the current version (current is 3) has a MemWAL")
+    );
+
+    let error = Transaction::validate_restore_parent(&target, &current, &[]).unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("non-reusable field IDs were activated")
+    );
+}
+
 /// Operations that rewrite no column in place, `Restore` included,
 /// prepare the list unchanged.
 #[test]
@@ -1666,20 +1772,28 @@ fn test_assign_fragment_id_deletion_path() {
 }
 
 #[rstest]
-#[case::btree("BTreeIndexDetails", 1, true, true)]
-#[case::newer_btree("BTreeIndexDetails", 2, true, true)]
-#[case::legacy_btree("BTreeIndexDetails", 0, true, false)]
-#[case::without_stable_ids("BTreeIndexDetails", 1, false, false)]
-#[case::bitmap("BitmapIndexDetails", 1, true, true)]
-#[case::legacy_bitmap("BitmapIndexDetails", 0, true, false)]
-#[case::label_list("LabelListIndexDetails", 2, true, true)]
-#[case::legacy_label_list("LabelListIndexDetails", 1, true, false)]
-#[case::row_id_index("InvertedIndexDetails", 0, true, false)]
+#[case::btree("BTreeIndexDetails", 1, true, true, false)]
+#[case::newer_btree("BTreeIndexDetails", 2, true, true, false)]
+#[case::legacy_btree("BTreeIndexDetails", 0, true, false, false)]
+#[case::without_stable_ids("BTreeIndexDetails", 1, false, false, false)]
+#[case::bitmap("BitmapIndexDetails", 1, true, true, false)]
+#[case::legacy_bitmap("BitmapIndexDetails", 0, true, false, false)]
+#[case::label_list("LabelListIndexDetails", 2, true, true, false)]
+#[case::legacy_label_list("LabelListIndexDetails", 1, true, false, false)]
+#[case::row_id_index("InvertedIndexDetails", 0, true, false, false)]
+#[case::row_id_inverted("InvertedIndexDetails", 3, true, false, false)]
+#[case::inverted("InvertedIndexDetails", 4, true, true, true)]
+#[case::inverted_without_stable_ids("InvertedIndexDetails", 4, false, false, false)]
+#[case::row_id_vector("VectorIndexDetails", 3, true, false, false)]
+#[case::vector("VectorIndexDetails", 4, true, true, true)]
+#[case::newer_vector("VectorIndexDetails", 5, true, true, true)]
+#[case::vector_without_stable_ids("VectorIndexDetails", 4, false, false, false)]
 fn row_addr_index_writer_fence_follows_final_indices(
     #[case] details_type: &str,
     #[case] index_version: i32,
     #[case] stable_row_ids: bool,
     #[case] needs_fence: bool,
+    #[case] needs_v15_fence: bool,
     #[values(false, true)] has_object_metadata: bool,
 ) {
     let mut manifest = sample_manifest_with_fragments(0..2);
@@ -1694,6 +1808,7 @@ fn row_addr_index_writer_fence_follows_final_indices(
     }
     let mut index = sample_index_metadata("id_idx");
     index.index_version = index_version;
+    index.minor_version = 2;
     index.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1]));
     index.index_details = Some(Arc::new(prost_types::Any {
         type_url: format!("type.googleapis.com/lance.index.pb.{details_type}"),
@@ -1716,6 +1831,17 @@ fn row_addr_index_writer_fence_follows_final_indices(
         .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
         .unwrap();
     let flag = crate::feature_flags::FLAG_ROW_ADDR_INDICES;
+    let v15_fence = crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS;
+    assert_eq!(manifest.reader_feature_flags & v15_fence, 0);
+    assert_eq!(
+        manifest.writer_feature_flags & v15_fence != 0,
+        needs_v15_fence
+    );
+    // The commit that sets the bit already records minor versions.
+    assert_eq!(
+        indices[0].minor_version,
+        if needs_v15_fence { 2 } else { 0 }
+    );
     assert_eq!(manifest.reader_feature_flags & flag, 0);
     assert_eq!(manifest.writer_feature_flags & flag != 0, needs_fence);
     assert_eq!(manifest.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
@@ -1735,6 +1861,10 @@ fn row_addr_index_writer_fence_follows_final_indices(
     // The final manifest write applies flags a second time.
     apply_feature_flags(&mut manifest, stable_row_ids, false).unwrap();
     assert_eq!(manifest.writer_feature_flags & flag != 0, needs_fence);
+    assert_eq!(
+        manifest.writer_feature_flags & v15_fence != 0,
+        needs_v15_fence
+    );
     assert_eq!(manifest.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
     assert_eq!(
         manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
@@ -1754,6 +1884,11 @@ fn row_addr_index_writer_fence_follows_final_indices(
         .unwrap();
     assert!(indices.is_empty());
     assert_eq!(manifest.writer_feature_flags & flag, 0);
+    // Unlike the row-address bit, this one is never cleared.
+    assert_eq!(
+        manifest.writer_feature_flags & v15_fence != 0,
+        needs_v15_fence
+    );
     assert_eq!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
 }
 
@@ -2211,44 +2346,32 @@ fn test_create_index_build_manifest_keeps_unremoved_same_name_indices() {
 }
 
 #[test]
-fn test_create_index_build_manifest_deduplicates_relisted_indices_by_uuid() {
-    let manifest = sample_manifest();
-    let first_index = sample_index_metadata("vector_idx");
-    let second_index = sample_index_metadata("vector_idx");
-    let third_index = sample_index_metadata("vector_idx");
+fn create_index_replaces_relisted_segments_by_uuid_in_request_order() {
+    let manifest = sample_manifest_with_fragments(0..4);
+    let original = sample_index_metadata("vector_idx");
+    let mut retained = sample_index_metadata("vector_idx");
+    retained.fragment_bitmap = Some(RoaringBitmap::from_iter([1]));
+    let mut removed = sample_index_metadata("vector_idx");
+    removed.fragment_bitmap = Some(RoaringBitmap::from_iter([2]));
+    let mut replacement = original.clone();
+    replacement.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 3]));
+    let mut added = sample_index_metadata("vector_idx");
+    added.fragment_bitmap = removed.fragment_bitmap.clone();
 
     let transaction = Transaction::new(
         manifest.version,
         Operation::CreateIndex {
-            new_indices: vec![first_index.clone(), third_index.clone()],
-            removed_indices: vec![second_index.clone()],
+            new_indices: vec![replacement.clone(), added.clone()],
+            removed_indices: vec![removed.clone()],
         },
         None,
     );
-
+    let parent = vec![original, removed, retained.clone()];
+    let expected = vec![retained, replacement, added];
     let (_, final_indices) = transaction
-        .build_manifest(
-            Some(&manifest),
-            vec![first_index.clone(), second_index.clone()],
-            "txn",
-            &default_build_config(),
-        )
+        .build_manifest(Some(&manifest), parent, "txn", &default_build_config())
         .unwrap();
-
-    assert_eq!(final_indices.len(), 2);
-    assert_eq!(
-        final_indices
-            .iter()
-            .filter(|idx| idx.uuid == first_index.uuid)
-            .count(),
-        1
-    );
-    assert!(final_indices.iter().any(|idx| idx.uuid == third_index.uuid));
-    assert!(
-        !final_indices
-            .iter()
-            .any(|idx| idx.uuid == second_index.uuid)
-    );
+    assert_eq!(final_indices, expected);
 }
 
 #[test]

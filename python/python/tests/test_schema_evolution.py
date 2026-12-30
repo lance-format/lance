@@ -137,6 +137,27 @@ def test_add_columns_udf(tmp_path, use_fragments):
     check_add_columns(dataset, expected, use_fragments, triple_a, read_columns=["a"])
 
 
+class UdfError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("use_fragments", [False, True])
+def test_add_columns_udf_error_is_raised_unchanged(tmp_path, use_fragments):
+    dataset = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", pa.int64())]))
+    def failing_udf(batch):
+        raise UdfError("udf failed")
+
+    with pytest.raises(UdfError, match="udf failed") as exc_info:
+        if use_fragments:
+            dataset.get_fragments()[0].merge_columns(failing_udf)
+        else:
+            dataset.add_columns(failing_udf)
+    assert exc_info.traceback[-1].name == "failing_udf"
+    assert dataset.schema.names == ["a"]
+
+
 @pytest.mark.parametrize("use_fragments", [False, True])
 def test_add_columns_udf_infers_schema_for_each_dataset(tmp_path, use_fragments):
     @lance.batch_udf()
@@ -357,6 +378,46 @@ def test_add_columns_udf_infers_schema_from_nested_columns(
 
     sample, batch = seen
     assert sample.equals(batch)
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+@pytest.mark.parametrize("decorated", [False, True])
+def test_add_columns_udf_without_rows_needs_a_schema(tmp_path, deleted, decorated):
+    data = pa.table({"a": pa.array([1] if deleted else [], pa.int64())})
+    ds = lance.write_dataset(data, tmp_path)
+    if deleted:
+        ds.delete("true")
+
+    def double(batch):
+        return pa.record_batch({"b": pc.multiply(batch["a"], 2)})
+
+    udf = lance.batch_udf()(double) if decorated else double
+    with pytest.raises(ValueError, match="no rows to call it with.*output_schema"):
+        ds.add_columns(udf, read_columns=["a"])
+    assert ds.schema.names == ["a"]
+
+    output_schema = pa.schema([pa.field("b", pa.int64())])
+    ds.add_columns(lance.batch_udf(output_schema)(double), read_columns=["a"])
+    assert ds.schema.field("b").type == pa.int64()
+    assert ds.count_rows() == 0
+
+
+def test_add_columns_udf_read_errors_do_not_blame_the_function(tmp_path):
+    ds = lance.write_dataset(pa.table({"a": [1]}), tmp_path)
+
+    def broken(batch):
+        raise ValueError("broken function")
+
+    with pytest.raises(ValueError, match="missing"):
+        ds.add_columns(broken, read_columns=["missing"])
+    with pytest.raises(TypeError, match="gave an error when called.*broken function"):
+        ds.add_columns(broken, read_columns=["a"])
+
+
+def test_add_columns_names_the_type_of_a_bad_expression(tmp_path):
+    ds = lance.write_dataset(pa.table({"a": [1]}), tmp_path)
+    with pytest.raises(TypeError, match="must be a string. Got <class 'int'>"):
+        ds.add_columns({"b": 1})
 
 
 def test_add_columns_udf_infers_schema_without_read_columns(tmp_path):

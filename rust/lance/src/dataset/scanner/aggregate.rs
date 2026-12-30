@@ -81,6 +81,9 @@ impl AggregateExpr {
     /// or use a read of the scanned table that preserves field positions.
     /// Apply WHERE with [`Scanner::filter`] and keep per-measure filters in the plan.
     /// Only global aggregation and a single grouping set are supported.
+    /// Output mappings may reorder grouping keys and select or reorder measures.
+    /// Keep all grouping keys before measures; repeated fields and empty outputs
+    /// require a separate projection after the scan.
     #[cfg(feature = "substrait")]
     pub fn substrait(bytes: impl Into<Vec<u8>>) -> Self {
         Self::Substrait(bytes.into())

@@ -646,10 +646,16 @@ def test_ndarray():
         vec_to_table(np.array(vectors))
 
 
-def test_ndarray_explicit_width():
+@pytest.mark.parametrize("mapped", [False, True])
+def test_ndarray_explicit_width(tmp_path, mapped):
     vectors = np.arange(12, dtype=np.float32).reshape(3, 4).T
+    if mapped:
+        path = tmp_path / "vectors.npy"
+        np.save(path, vectors)
+        vectors = np.load(path, mmap_mode="r+")
     expected = vectors.tolist()
     table = vec_to_table(vectors, ndim=3)
+    assert vec_to_table(vectors).equals(table)
     vectors[:] = -1
     assert table["vector"].to_pylist() == expected
     with pytest.raises(ValueError, match="Expected 2 dimensions but got 3"):

@@ -414,6 +414,20 @@ def test_ivf_centroids_fragment_ids(tmpdir):
     assert np.allclose(second_centroid, 10.0, atol=1e-4)
 
 
+def test_training_counts_distinct_fragments(tmp_path):
+    ds = make_ds(48, 16, tmp_path, np.float32)
+    builder = IndicesBuilder(ds, "vectors")
+    first, second, third = [fragment.fragment_id for fragment in ds.get_fragments()]
+    fragment_ids = [first, second, second, third]
+
+    ivf = builder.train_ivf(sample_rate=2, max_iters=2, fragment_ids=fragment_ids)
+    assert ivf.num_partitions == round(math.sqrt(ds.count_rows()))
+    with pytest.raises(ValueError, match="64 rows needed and there are 48"):
+        builder.train_pq(
+            ivf, num_subvectors=1, num_bits=4, sample_rate=4, fragment_ids=fragment_ids
+        )
+
+
 def test_ivf_centroids_multivector_fragment_ids(tmpdir):
     ds, dimension = make_multivector_dataset(tmpdir)
     builder = IndicesBuilder(ds, "embeddings")
@@ -846,8 +860,6 @@ def test_indices_builder_nested_vector_column(tmpdir):
 
     builder = IndicesBuilder(ds, "item.vectors")
     assert builder.dimension == DIMENSION
-    with pytest.raises(NotImplementedError, match="accelerator=None"):
-        builder.train_ivf(4, accelerator="cuda", sample_rate=TRAINING_SAMPLE_RATE)
     ivf = builder.train_ivf(
         4, sample_rate=TRAINING_SAMPLE_RATE, max_iters=TRAINING_MAX_ITERS
     )
@@ -872,6 +884,76 @@ def test_indices_builder_nested_vector_column(tmpdir):
         nearest={"column": "item.vectors", "q": query, "k": 1, "refine_factor": 50},
     )
     assert result["item"].combine_chunks().field("id").to_pylist() == [42]
+
+
+def test_indices_builder_int8_vector_column(tmpdir):
+    vectors = np.random.default_rng(7).integers(
+        -128, 128, (SMALL_NUM_ROWS, DIMENSION), dtype=np.int8
+    )
+    column = pa.FixedSizeListArray.from_arrays(vectors.reshape(-1), DIMENSION)
+    ds = lance.write_dataset(
+        pa.table({"id": range(SMALL_NUM_ROWS), "vectors": column}),
+        str(tmpdir / "dataset"),
+        max_rows_per_file=SMALL_ROWS_PER_FRAGMENT,
+    )
+
+    builder = IndicesBuilder(ds, "vectors")
+    with pytest.raises(NotImplementedError, match="int8"):
+        builder.train_ivf(4, accelerator="cuda", sample_rate=TRAINING_SAMPLE_RATE)
+    # create_index refuses these for int8 as well.
+    refused = pytest.raises(ValueError, match="does not support the (cosine|dot)")
+    for distance_type in ("cosine", "dot"):
+        for accelerator in (None, "cuvs"):
+            with refused:
+                builder.prepare_global_ivf_pq(
+                    4,
+                    NUM_SUBVECTORS,
+                    distance_type=distance_type,
+                    accelerator=accelerator,
+                )
+    with refused:
+        builder.train_ivf(4, distance_type="cosine", sample_rate=TRAINING_SAMPLE_RATE)
+    dot = builder.train_ivf(4, distance_type="dot", sample_rate=TRAINING_SAMPLE_RATE)
+    with refused:
+        builder.train_pq(
+            dot, NUM_SUBVECTORS, sample_rate=TRAINING_SAMPLE_RATE, num_bits=4
+        )
+    multivectors = pa.ListArray.from_arrays([0, 1, 2], column[:2])
+    ds_multi = lance.write_dataset(
+        pa.table({"vectors": multivectors}), str(tmpdir / "multi")
+    )
+    with pytest.raises(TypeError, match="Multivector column"):
+        IndicesBuilder(ds_multi, "vectors")
+
+    ivf = builder.train_ivf(
+        4, sample_rate=TRAINING_SAMPLE_RATE, max_iters=TRAINING_MAX_ITERS
+    )
+    with pytest.raises(NotImplementedError, match="int8"):
+        builder.assign_ivf_partitions(ivf, "cuda")
+    pq = builder.train_pq(
+        ivf,
+        NUM_SUBVECTORS,
+        sample_rate=TRAINING_SAMPLE_RATE,
+        max_iters=TRAINING_MAX_ITERS,
+        num_bits=4,
+    )
+    with refused:
+        builder.transform_vectors(dot, pq, str(tmpdir / "refused"))
+    builder.transform_vectors(ivf, pq, str(tmpdir / "transformed"))
+    filenames = builder.shuffle_transformed_vectors(
+        ["transformed"], str(tmpdir), ivf, "sorted"
+    )
+    with refused:
+        builder.load_shuffled_vectors(filenames, str(tmpdir), dot, pq, "int8_idx")
+    builder.load_shuffled_vectors(filenames, str(tmpdir), ivf, pq, "int8_idx")
+
+    ds = lance.dataset(str(tmpdir / "dataset"))
+    assert ds.stats.index_stats("int8_idx")["num_indexed_rows"] == SMALL_NUM_ROWS
+    nearest = {"column": "vectors", "q": vectors[42], "k": 1}
+    nearest.update(nprobes=4, refine_factor=SMALL_NUM_ROWS)
+    scanner = ds.scanner(columns=["id"], nearest=nearest)
+    assert "ANNSubIndex" in scanner.explain_plan()
+    assert scanner.to_table()["id"].to_pylist() == [42]
 
 
 @pytest.mark.parametrize("stable_row_ids", [False, True])

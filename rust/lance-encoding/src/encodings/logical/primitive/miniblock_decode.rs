@@ -824,8 +824,9 @@ impl DecodeMiniBlockTask {
             }
             (None, None) => None,
             _ => {
-                return Err(Error::invalid_input_source(
-                    "miniblock repetition codec and payload presence disagree".into(),
+                return Err(Error::corrupt_file_named(
+                    "miniblock_levels",
+                    "the page layout and the chunk disagree on whether repetition levels are present",
                 ));
             }
         };
@@ -835,19 +836,20 @@ impl DecodeMiniBlockTask {
             }
             (None, None) => None,
             _ => {
-                return Err(Error::invalid_input_source(
-                    "miniblock definition codec and payload presence disagree".into(),
+                return Err(Error::corrupt_file_named(
+                    "miniblock_levels",
+                    "the page layout and the chunk disagree on whether definition levels are present",
                 ));
             }
         };
 
         let inferred_num_levels = match (rep_num_levels, def_num_levels) {
             (Some(rep_num_levels), Some(def_num_levels)) if rep_num_levels != def_num_levels => {
-                return Err(Error::invalid_input_source(
+                return Err(Error::corrupt_file_named(
+                    "miniblock_levels",
                     format!(
-                        "miniblock structural streams disagree on the level count: repetition inferred {rep_num_levels}, definition inferred {def_num_levels}"
-                    )
-                    .into(),
+                        "structural streams disagree on the level count: repetition proves {rep_num_levels} levels, definition proves {def_num_levels}"
+                    ),
                 ));
             }
             (Some(num_levels), _) | (_, Some(num_levels)) => num_levels,
@@ -862,19 +864,19 @@ impl DecodeMiniBlockTask {
         if inferred_num_levels <= declared_num_levels
             || inferred_num_levels % u16_modulus != declared_num_levels
         {
-            return Err(Error::invalid_input_source(
+            return Err(Error::corrupt_file_named(
+                "miniblock_levels",
                 format!(
-                    "miniblock payload proves {inferred_num_levels} levels but the header declared {declared_num_levels}; the counts are not congruent modulo 65536"
-                )
-                .into(),
+                    "the chunk proves {inferred_num_levels} levels but the page declares {declared_num_levels}; the counts are not congruent modulo {u16_modulus}"
+                ),
             ));
         }
         if inferred_num_levels > MAX_LEGACY_RLE_LEVELS {
-            return Err(Error::invalid_input_source(
+            return Err(Error::corrupt_file_named(
+                "miniblock_levels",
                 format!(
-                    "miniblock payload proves {inferred_num_levels} levels, exceeding the legacy RLE payload bound of {MAX_LEGACY_RLE_LEVELS}"
-                )
-                .into(),
+                    "the chunk proves {inferred_num_levels} levels, exceeding the legacy RLE payload bound of {MAX_LEGACY_RLE_LEVELS}"
+                ),
             ));
         }
         Ok(inferred_num_levels)
@@ -887,41 +889,42 @@ impl DecodeMiniBlockTask {
     ) -> Result<ScalarBuffer<u16>> {
         let levels = decompressor.decompress(Some(levels), expected_num_levels)?;
         let levels = levels.as_fixed_width().ok_or_else(|| {
-            Error::invalid_input_source(
-                "miniblock levels did not decode to fixed-width data".into(),
+            Error::corrupt_file_named(
+                "miniblock_levels",
+                "the levels did not decode to fixed-width data",
             )
         })?;
         if levels.num_values != expected_num_levels {
-            return Err(Error::invalid_input_source(
+            return Err(Error::corrupt_file_named(
+                "miniblock_levels",
                 format!(
-                    "miniblock levels decoded {} values, expected {expected_num_levels}",
+                    "the levels decoded {} values, expected {expected_num_levels}",
                     levels.num_values
-                )
-                .into(),
+                ),
             ));
         }
         if levels.bits_per_value != 16 {
-            return Err(Error::invalid_input_source(
+            return Err(Error::corrupt_file_named(
+                "miniblock_levels",
                 format!(
-                    "miniblock levels decoded {} bits per value, expected 16",
+                    "the levels decoded {} bits per value, expected 16",
                     levels.bits_per_value
-                )
-                .into(),
+                ),
             ));
         }
         let expected_bytes = expected_num_levels.checked_mul(2).ok_or_else(|| {
-            Error::invalid_input_source(
-                format!("miniblock level byte count overflowed for {expected_num_levels} levels")
-                    .into(),
+            Error::corrupt_file_named(
+                "miniblock_levels",
+                format!("the level byte count overflowed for {expected_num_levels} levels"),
             )
         })?;
         if levels.data.len() as u64 != expected_bytes {
-            return Err(Error::invalid_input_source(
+            return Err(Error::corrupt_file_named(
+                "miniblock_levels",
                 format!(
-                    "miniblock levels decoded {} bytes, expected {expected_bytes}",
+                    "the levels decoded {} bytes, expected {expected_bytes}",
                     levels.data.len()
-                )
-                .into(),
+                ),
             ));
         }
         Ok(levels.data.borrow_to_typed_slice::<u16>())
@@ -1373,13 +1376,13 @@ impl DecodeMiniBlockTask {
         if let (Some(rep), Some(def)) = (&rep, &def)
             && rep.len() != def.len()
         {
-            return Err(Error::invalid_input_source(
+            return Err(Error::corrupt_file_named(
+                "miniblock_levels",
                 format!(
-                    "miniblock structural streams decoded different level counts: repetition {}, definition {}",
+                    "the repetition stream decoded {} levels but the definition stream decoded {}",
                     rep.len(),
                     def.len()
-                )
-                .into(),
+                ),
             ));
         }
 

@@ -27,7 +27,7 @@ use crate::scalar::inverted::scorer::{
 };
 use crate::scalar::inverted::{
     CompressedPositionStorage, CompressedPostingList, DocInfo, DocSet, PlainPostingList,
-    PostingList, PostingListBuilder, SharedPositionStream,
+    PostingList, PostingListBuilder, QueryPosting, SharedPositionStream, SingletonPostingList,
 };
 
 use super::super::documents::resident_row_address_projection_for_test;

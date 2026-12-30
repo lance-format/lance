@@ -388,11 +388,14 @@ async fn test_moved_rows_read_fragments_concurrently() {
             schema.clone(),
         ))),
         "_fragment_id",
-        ds.manifest.data_storage_format.lance_file_format(),
-        &WriteParams::default(),
-        &None,
-        None,
-        None,
+        super::super::adaptive::MoveRowsTarget {
+            write_version: ds.manifest.data_storage_format.lance_file_format(),
+            write_params: &WriteParams::default(),
+            target_bases_info: &None,
+            deletion_write_options: None,
+            created_blob_payloads: None,
+            pending_data_uploads: None,
+        },
     )
     .await
     .unwrap();

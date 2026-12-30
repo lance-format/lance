@@ -24,6 +24,7 @@ on:
       - deny.toml
       - ci/check_dependency_age.py
       - ci/check_advisory_ignores.py
+      - ci/check_no_datafusion.py
       - ci/arrow_upgrade.py
       - ci/check_arrow_row_goldens.py
 
@@ -145,6 +146,11 @@ jobs:
       - name: Check advisory ignores
         if: ${{ !cancelled() }}
         run: python3 ci/check_advisory_ignores.py
+      # Fails if lance-index depends on the `datafusion` crate again, which
+      # would make it wait for all of DataFusion to compile.
+      - name: Check lance-index does not depend on datafusion
+        if: ${{ !cancelled() }}
+        run: python3 ci/check_no_datafusion.py
 
   arrow-ordering-detect:
     # Lance inherits its comparison semantics from Arrow, DataFusion and `half`.

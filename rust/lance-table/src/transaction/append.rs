@@ -78,6 +78,7 @@ impl Transaction {
                 fragments: FragmentChanges {
                     removed: Vec::new(),
                     deletion_updates: Vec::new(),
+                    replaced: Vec::new(),
                     added,
                 },
                 was_auto_ids,

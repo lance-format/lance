@@ -283,6 +283,17 @@ def test_pydantic_enum_values_in_mixed_collections_and_dict_keys(tmp_path: Path)
     assert _enum_values(
         (("count", _Priority.HIGH), ("color", _Color.RED)), preserve_tuples=True
     ) == (("count", 2), ("color", "red"))
+
+    class Weight(float, Enum):
+        HALF = 0.5
+
+    class Label(int, Enum):
+        FIRST = 1
+
+    numeric = _enum_values({"score": 2.5, "weight": Weight.HALF, "label": Label.FIRST})
+    assert numeric == {"score": 2.5, "weight": 0.5, "label": 1}
+    assert type(numeric["weight"]) is float
+    assert type(numeric["label"]) is int
     plain_vec = [0.5, 1.5, 2.5]
     assert _enum_values(plain_vec) is plain_vec
     plain_nested_tuple = (1, [2])
@@ -366,6 +377,404 @@ def test_pydantic_tuple_preserved_for_positional_struct_and_map_pairs(tmp_path: 
         ),
     )
     assert ds_named.to_table().to_pylist() == [{"pair": {"c": "red", "n": 2}}]
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize("dtype", [None, pa.int64(), pa.float32(), pa.float64()])
+def test_pydantic_serialized_list(tmp_path, entry_point, dtype):
+    from pydantic import computed_field, field_serializer
+
+    class Payment(BaseModel):
+        amounts: list[int | None] | None
+
+        @computed_field
+        @property
+        def currency(self) -> str:
+            return "USD"
+
+        @field_serializer("amounts")
+        def dollars(self, values):
+            if values is None:
+                return None
+            return [v / 100 if v is not None else None for v in values]
+
+    schema = pa.schema([("amounts", pa.list_(dtype))]) if dtype else None
+
+    def write(rows, mode="create"):
+        if entry_point == "write_dataset":
+            return lance.write_dataset(
+                rows, tmp_path, schema=schema, mode=mode, max_rows_per_file=1
+            )
+        return lance.LanceDataset.from_pydantic_model(
+            Payment, rows, tmp_path, schema=schema, mode=mode, max_rows_per_file=1
+        )
+
+    rows = [Payment(amounts=None), Payment(amounts=[]), Payment(amounts=[200, None])]
+    fractional = Payment(amounts=[175, 101])
+    if dtype in (None, pa.int64()):
+        with pytest.raises(ValueError, match=r"1\.75.*amounts"):
+            write([*rows, fractional])
+        assert not list(tmp_path.iterdir())
+        ds = write(rows)
+        assert len(ds.get_fragments()) == 3
+        assert ds.schema.field("amounts").type == pa.list_(pa.int64())
+        with pytest.raises(ValueError, match=r"1\.75.*amounts"):
+            write([fractional], mode="append")
+        reopened = lance.dataset(tmp_path)
+        assert reopened.version == ds.version
+        assert reopened.to_table().to_pydict() == {"amounts": [None, [], [2, None]]}
+    else:
+        write([fractional])
+        write([fractional], mode="append")
+        expected = pa.Table.from_pylist([fractional.model_dump()] * 2, schema=schema)
+        assert lance.dataset(tmp_path).to_table() == expected
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize("dtype", [None, pa.int32(), pa.float64()])
+def test_pydantic_mutated_nested_list(tmp_path, entry_point, dtype):
+    class Payment(BaseModel):
+        amounts: list[list[int]]
+
+    class Invoice(BaseModel):
+        payment: Payment
+
+    row = Invoice(payment=Payment(amounts=[[], [1]]))
+    row.payment.amounts[1][0] = 1.75
+    schema = None
+    if dtype is not None:
+        payment = pa.struct([("amounts", pa.list_(pa.list_(dtype)))])
+        schema = pa.schema([("payment", payment)])
+
+    def write():
+        if entry_point == "write_dataset":
+            return lance.write_dataset([row], tmp_path, schema=schema)
+        return lance.LanceDataset.from_pydantic_model(
+            Invoice, [row], tmp_path, schema=schema
+        )
+
+    with pytest.warns(UserWarning, match="Pydantic serializer warnings"):
+        if dtype == pa.float64():
+            assert write().to_table().to_pylist() == [
+                {"payment": {"amounts": [[], [1.75]]}}
+            ]
+        else:
+            with pytest.raises(ValueError, match=r"1\.75.*payment.amounts"):
+                write()
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+@pytest.mark.parametrize(
+    "dtype, good, bad",
+    [
+        (pa.int8(), 127, 128),
+        (pa.int64(), 1.0, float(2**63)),
+        (pa.float32(), 1.01, 1e40),
+        (pa.timestamp("ms"), datetime(2024, 1, 1), datetime(2024, 1, 1, microsecond=1)),
+        (
+            pa.time64("us"),
+            pa.scalar(1000, pa.time64("ns")),
+            pa.scalar(1, pa.time64("ns")),
+        ),
+        (pa.duration("us"), np.timedelta64(1000, "ns"), np.timedelta64(1, "ns")),
+        (pa.timestamp("us"), pd.Timestamp(1000), pd.Timestamp(1)),
+        (
+            pa.timestamp("us"),
+            np.array(np.datetime64(1000, "ns")),
+            np.array(np.datetime64(1, "ns")),
+        ),
+        (
+            pa.timestamp("us"),
+            pa.scalar(1000, pa.timestamp("ns")),
+            pa.scalar(1000, pa.timestamp("us", "America/New_York")),
+        ),
+        (
+            pa.timestamp("us", "America/New_York"),
+            pa.scalar(1000, pa.timestamp("ns", "America/New_York")),
+            pa.scalar(1000, pa.timestamp("us", "UTC")),
+        ),
+    ],
+)
+def test_pydantic_checked_append(tmp_path, write, dtype, good, bad):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        items: int
+
+        @field_serializer("items")
+        def serialize_items(self, value):
+            return [{"value": bad if value else good}]
+
+    schema = pa.schema([("items", pa.list_(pa.struct([("value", dtype)])))])
+    args = () if write is lance.write_dataset else (Row,)
+    ds = write(*args, [Row(items=0)], tmp_path, schema=schema)
+    before = ds.to_table()
+    stored = before["items"].combine_chunks().values.field("value")
+    expected = good[()] if isinstance(good, np.ndarray) else good
+    assert stored[0].equals(pa.scalar(expected).cast(dtype))
+    with pytest.raises((ValueError, OverflowError)):
+        write(*args, [Row(items=1)], tmp_path, mode="append", schema=schema)
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == ds.version
+    assert reopened.to_table() == before
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+def test_pydantic_ambiguous_nested_alias_append(tmp_path, write):
+    from pydantic import Field, field_serializer
+
+    class Pair(BaseModel):
+        left: int = Field(serialization_alias="right")
+        right: int = Field(serialization_alias="left")
+
+    class Row(BaseModel):
+        pairs: list[Pair]
+
+        @field_serializer("pairs")
+        def serialize_pairs(self, pairs):
+            return [pair.model_dump(by_alias=True) for pair in pairs]
+
+    args = () if write is lance.write_dataset else (Row,)
+    ds = write(*args, [Row(pairs=[])], tmp_path)
+    rows = [Row(pairs=[Pair(left=1, right=2)])]
+    with pytest.raises(ValueError, match="Ambiguous aliases.*Pair"):
+        write(*args, rows, tmp_path, schema=ds.schema, mode="append")
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == ds.version
+    assert reopened.to_table().to_pylist() == [{"pairs": []}]
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+def test_pydantic_passthrough_dump_aliases(tmp_path, write):
+    from pydantic import ConfigDict, Field
+
+    class Payment(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        amount: int | None = Field(serialization_alias="price")
+
+    class Row(Payment):
+        payments: list[Payment]
+
+        def model_dump(self, **kwargs):
+            return super().model_dump(**kwargs)
+
+    row = Row(amount=42, payments=[Payment(amount=17)])
+    args = () if write is lance.write_dataset else (Row,)
+    ds = write(*args, [row], tmp_path)
+    expected = {"amount": 42, "payments": [{"amount": 17}]}
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [expected]
+    if write is lance.write_dataset:
+        # An explicit schema here uses the model's default serialization keys.
+        schema = pa.schema([("price", pa.int64())])
+        explicit = write([row], tmp_path / "explicit", schema=schema)
+        assert explicit.to_table().to_pylist() == [{"price": 42}]
+    else:
+        write(*args, [row], tmp_path, schema=ds.schema, mode="append")
+        assert lance.dataset(tmp_path).to_table().to_pylist() == [expected] * 2
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_pydantic_wide_float_overflow(tmp_path, write, dtype):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        value: int
+
+        @field_serializer("value")
+        def serialize_value(self, value):
+            if value:
+                return np.finfo(np.longdouble).max
+            return np.longdouble("inf")
+
+    args = () if write is lance.write_dataset else (Row,)
+    schema = pa.schema([("value", dtype)])
+    ds = write(*args, [Row(value=0)], tmp_path, schema=schema)
+    assert ds.to_table()["value"].to_pylist() == [float("inf")]
+    if np.finfo(np.longdouble).max > np.finfo(dtype.to_pandas_dtype()).max:
+        with pytest.raises(ValueError, match="overflow.*value"):
+            write(*args, [Row(value=1)], tmp_path, mode="append", schema=schema)
+        assert lance.dataset(tmp_path).version == ds.version
+
+
+@pytest.mark.parametrize("dump", ["override", "forced_alias", "pairs"])
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+def test_pydantic_emitted_alias(tmp_path, write, dump):
+    from pydantic import Field, model_serializer
+
+    calls = []
+
+    class Payment(BaseModel):
+        amount: int | None = Field(serialization_alias="price")
+
+        if dump != "pairs":
+
+            def model_dump(self, **kwargs):
+                calls.append(kwargs.copy())
+                if dump == "forced_alias":
+                    return super().model_dump(by_alias=True, **kwargs)
+                kwargs["by_alias"] = True
+                return super().model_dump(**kwargs)
+        else:
+
+            @model_serializer
+            def serialize(self):
+                return (("price", self.amount),)
+
+    args = () if write is lance.write_dataset else (Payment,)
+    row = Payment(amount=42)
+    ds = write(*args, [row], tmp_path)
+    write(*args, [row], tmp_path, mode="append", schema=ds.schema)
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [{"amount": 42}] * 2
+    if dump != "pairs":
+        assert calls == [{}, {}]
+    if write is lance.write_dataset:
+        schema = pa.schema([("price", pa.int64())])
+        explicit = write([row], tmp_path / "projected", schema=schema)
+        assert explicit.to_table().to_pylist() == [{"price": 42}]
+
+
+def test_pydantic_declared_schema_append_with_serializer(tmp_path):
+    from pydantic import ConfigDict, Field, field_serializer
+
+    class Reading(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        score: int | None = Field(serialization_alias="points")
+        other: int
+
+        @field_serializer("other")
+        def serialize_other(self, value):
+            return value
+
+    class Batch(Reading):
+        readings: list[Reading]
+
+    def row(score):
+        return Batch(score=score, other=1, readings=[Reading(score=score + 1, other=2)])
+
+    ds = lance.write_dataset([row(7)], tmp_path)
+    lance.write_dataset([row(9)], tmp_path, schema=ds.schema, mode="append")
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [
+        row(score).model_dump(by_alias=False) for score in (7, 9)
+    ]
+
+
+@pytest.mark.parametrize("as_list", [False, True])
+def test_pydantic_projected_field_serializer_aliases(tmp_path, as_list):
+    from pydantic import ConfigDict, Field, field_serializer
+
+    class Pair(BaseModel):
+        amount: int | None = Field(serialization_alias="price")
+        left: int = Field(serialization_alias="right")
+        right: int = Field(serialization_alias="left")
+
+    class Row(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        pair: list[Pair] if as_list else Pair = Field(serialization_alias="p")
+
+        @field_serializer("pair")
+        def serialize_pair(self, value):
+            if as_list:
+                return [pair.model_dump(by_alias=True) for pair in value]
+            return value.model_dump(by_alias=True)
+
+    def schema(*names):
+        dtype = pa.struct([(name, pa.int64()) for name in names])
+        return pa.schema([("p", pa.list_(dtype) if as_list else dtype)])
+
+    pair = Pair(amount=42, left=1, right=2)
+    row = Row(pair=[pair] if as_list else pair)
+    ds = lance.write_dataset([row], tmp_path, schema=schema("amount"))
+    expected = {"amount": 42}
+    assert ds.to_table().to_pylist() == [{"p": [expected] if as_list else expected}]
+    with pytest.raises(ValueError, match="Ambiguous aliases.*Pair"):
+        lance.write_dataset(
+            [row], tmp_path / "ambiguous", schema=schema("left", "right")
+        )
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+@pytest.mark.parametrize("array_dtype", [float, object])
+def test_pydantic_zero_dimensional_array(tmp_path, write, array_dtype):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        amount: int
+
+        @field_serializer("amount")
+        def dollars(self, value):
+            return np.array(value / 100, dtype=array_dtype)
+
+    args = () if write is lance.write_dataset else (Row,)
+    row = Row(amount=175)
+    ds = write(*args, [Row(amount=200)], tmp_path)
+    for schema in (None, ds.schema):
+        with pytest.raises(ValueError, match=r"1\.75.*amount"):
+            write(*args, [row], tmp_path, schema=schema, mode="append")
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == ds.version
+    assert reopened.to_table().to_pylist() == [{"amount": 2}]
+    schema = pa.schema([("amount", pa.float64())])
+    explicit = write(*args, [row], tmp_path / "double", schema=schema)
+    assert explicit.to_table().to_pylist() == [{"amount": 1.75}]
+
+
+def test_pydantic_nested_object_arrays(tmp_path):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        values: list[int]
+
+        @field_serializer("values")
+        def serialize_values(self, values):
+            result = np.empty(len(values), dtype=object)
+            for i, value in enumerate(values):
+                scalar = np.empty((), dtype=object)
+                scalar[()] = np.array(value / 100) if value else scalar
+                result[i] = scalar
+            return result
+
+    schema = pa.schema([("values", pa.list_(pa.float64()))])
+    ds = lance.write_dataset([Row(values=[175])], tmp_path, schema=schema)
+    assert ds.to_table().to_pylist() == [{"values": [1.75]}]
+    with pytest.raises(ValueError, match="Cyclic scalar array"):
+        lance.write_dataset([Row(values=[0])], tmp_path, schema=schema, mode="append")
+    assert lance.dataset(tmp_path).version == ds.version
+
+
+def test_pydantic_projected_aliases(tmp_path):
+    from pydantic import ConfigDict, Field, field_serializer
+
+    class Reading(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        score: int = Field(serialization_alias="points")
+        left: int = Field(serialization_alias="right")
+        right: int = Field(serialization_alias="left")
+
+        @field_serializer("score")
+        def serialize_score(self, score):
+            return score / 100
+
+    row = Reading(score=175, left=1, right=2)
+    schema = pa.schema([("points", pa.float64())])
+    ds = lance.write_dataset([row], tmp_path, schema=schema)
+    assert ds.to_table().to_pylist() == [{"points": 1.75}]
+    with pytest.raises(ValueError, match="Ambiguous aliases"):
+        lance.write_dataset(
+            [row], tmp_path / "ambiguous", schema=pa.schema([("left", pa.int64())])
+        )
 
 
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
@@ -465,7 +874,7 @@ def test_from_pydantic_model_explicit_nested_tuple_schema(tmp_path: Path):
         Record, rows, uri=tmp_path, schema=schema
     )
     assert ds.to_table()["reading"].to_pylist() == [
-        {"vector": [1.0], "pairs": [[0.875, 7.0]]},
+        {"vector": [1.00000001], "pairs": [[0.875, 7.0]]},
         None,
     ]
 
@@ -688,7 +1097,7 @@ def test_from_pydantic_model_append_unsupported_annotation(
     ds = lance.write_dataset(
         pa.table({"score": pa.array([None], type=dtype)}), tmp_path
     )
-    with pytest.raises(TypeError, match="unsupported type"):
+    with pytest.raises(ValueError, match="fractional value"):
         lance.LanceDataset.from_pydantic_model(
             Row, [Row(score=value)], tmp_path, mode="append", schema=ds.schema
         )
@@ -971,6 +1380,27 @@ def test_write_conflict_after_overwrite(tmp_path: Path, operation):
         else:
             stale.insert(data)
     assert exc_info.value.retryable is False
+
+
+@pytest.mark.parametrize("operation", ["delete", "update"])
+def test_write_contention_raises_commit_conflict(tmp_path: Path, operation):
+    data = pa.table({"id": range(8), "v": range(8)})
+    ds = lance.write_dataset(data, tmp_path)
+    stale = lance.dataset(tmp_path)
+    ds.update({"v": "v + 100"}, where="id < 4")
+
+    def write(dataset, retries):
+        if operation == "delete":
+            dataset.delete("id < 4", conflict_retries=retries)
+        else:
+            dataset.update({"v": "v + 1"}, where="id < 4", conflict_retries=retries)
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        write(stale, 0)
+    assert exc_info.value.retryable is True
+
+    write(stale, 10)
+    assert stale.version == ds.version + 1
 
 
 def test_write_dataset_conflict_after_overwrite(tmp_path: Path):
@@ -10976,14 +11406,16 @@ def test_merge_insert_structured_analysis_empty_and_null(ids, indexed):
         ds.merge_insert("id").when_not_matched_insert_all().analyze_plan_report(source)
     )
     assert report["outcome"] == "complete"
-    if not indexed:
-        assert report["stats"]["num_inserted_rows"] == len(ids)
+    assert report["stats"]["num_inserted_rows"] == len(ids)
+    if indexed:
+        assert len(report["joins"]) == 1
+        assert report["joins"][0]["strategy"] == "index"
+        assert report["joins"][0]["partition_mode"] is None
     assert report["stats"]["num_updated_rows"] == 0
     assert report["fragments_touched"] == 0
     assert report["index_used"] == indexed
     assert ds.version == version
     assert ds.to_table() == data
-    # The current indexed writer discards null source keys. Report that same behavior.
     result = ds.merge_insert("id").when_not_matched_insert_all().execute(source)
     assert report["stats"]["num_inserted_rows"] == result["num_inserted_rows"]
 
@@ -12104,20 +12536,23 @@ def test_merge_insert_use_index():
     assert isinstance(plan, str)
     assert "MergeInsert" in plan
     # Should use hash join, not index scan
-    assert "HashJoinExec" in plan or "Join" in plan
+    assert "HashJoinExec" in plan
+    assert "IndexJoin" not in plan
 
-    # Test 2: use_index=True (default) should fail explain_plan with index present
+    # Test 2: use_index=True (default)
     builder_with_index = (
         dataset.merge_insert("id")
         .when_matched_update_all()
         .when_not_matched_insert_all()
         .use_index(True)  # Explicitly set to use index (though it's the default)
     )
+    plan = builder_with_index.explain_plan()
+    assert "IndexJoin" in plan
+    assert "HashJoinExec" not in plan
 
-    # With use_index=True and an index present, explain_plan should fail
-    with pytest.raises(Exception) as exc_info:
-        builder_with_index.explain_plan()
-    assert "does not support explain_plan" in str(exc_info.value)
+    legacy = builder_with_index.use_index_join(False).analyze_plan_report(source_data)
+    assert legacy["index_used"]
+    assert any(p["purpose"] == "index_probe" for p in legacy["subplans"])
 
     # Test 3: Verify actual execution works with no index
     result = builder_no_index.execute(source_data)

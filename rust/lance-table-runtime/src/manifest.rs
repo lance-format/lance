@@ -4,7 +4,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::TryStreamExt;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::deepsize::{Context, DeepSizeOf};
@@ -14,7 +14,8 @@ use lance_io::storage::{Error as StorageError, GetOptions, ObjectMeta, Result as
 use lance_io::storage::{Storage, strong_etag};
 use lance_io::traits::{ByteStream, Reader};
 use lance_io::utils::{
-    read_message, read_message_from_buf, read_metadata_offset, read_struct, read_struct_from_buf,
+    ChunkedBuf, METADATA_READ_CHUNK_SIZE, read_message, read_message_from_buf,
+    read_metadata_offset, read_range_in_chunks_u64, read_struct, read_struct_from_buf,
 };
 use lance_table::feature_flags::{CoveringContract, ensure_can_read_manifest};
 use lance_table::format::{
@@ -171,6 +172,74 @@ fn is_not_supported_error(err: &Error) -> bool {
             .is_some_and(|e| matches!(e, StorageError::NotSupported { .. })),
         _ => false,
     }
+}
+
+/// Cap coalesced leading-prefix prefetch to 64 KiB even when storage block_size
+/// is configured larger, preventing over-reading large non-index prefixes.
+const MAX_COALESCED_PREFIX_BYTES: usize = 64 * 1024;
+
+/// Read a manifest struct at `offset`, optionally coalescing the small leading
+/// prefix (`0..offset`, bounded by `min(reader.block_size(), 64 KiB)`) into the
+/// first range read so a subsequent `index_section` prefetch requires no extra GET.
+///
+/// Preserves the caller's `reader` semantics (conditional ETag checks,
+/// snapshot identity, chunked concurrent decoding) and falls back to plain
+/// `read_struct` whenever coalescing is disabled or `offset` exceeds the bound.
+async fn read_manifest_with_optional_prefix(
+    reader: &dyn Reader,
+    offset: usize,
+    prefetch_indices: bool,
+) -> Result<(Manifest, Option<Bytes>)> {
+    let max_prefix = reader.block_size().min(MAX_COALESCED_PREFIX_BYTES);
+    if !prefetch_indices || offset == 0 || offset > max_prefix {
+        let manifest = read_struct::<pb::Manifest, Manifest>(reader, offset).await?;
+        return Ok((manifest, None));
+    }
+
+    let pos = offset as u64;
+    let file_size = reader.size_u64().await?;
+    let body_start = pos
+        .checked_add(4)
+        .filter(|end| *end <= file_size)
+        .ok_or_else(|| Error::io("file size is too small"))?;
+    let end = pos
+        .saturating_add(reader.block_size().max(4) as u64)
+        .min(file_size);
+    let buf = reader.get_range_u64(0..end).await?;
+    let body_offset_in_buf = offset
+        .checked_add(4)
+        .ok_or_else(|| Error::io("manifest offset overflow"))?;
+    if buf.len() < body_offset_in_buf {
+        return Err(Error::io("file size is too small"));
+    }
+
+    let prefix = buf.slice(0..offset);
+    let msg_len = LittleEndian::read_u32(&buf[offset..body_offset_in_buf]) as usize;
+    let body_end = body_start
+        .checked_add(msg_len as u64)
+        .filter(|end| *end <= file_size)
+        .ok_or_else(|| Error::io("file size is too small"))?;
+
+    let avail = buf.len() - body_offset_in_buf;
+    let msg = if msg_len > avail {
+        let remaining_range = buf.len() as u64..body_end;
+        let mut full = ChunkedBuf::default();
+        full.push(buf.slice(body_offset_in_buf..));
+        let mut chunks =
+            read_range_in_chunks_u64(reader, remaining_range, METADATA_READ_CHUNK_SIZE);
+        while let Some(chunk) = chunks.try_next().await? {
+            full.push(chunk);
+        }
+        if full.remaining() < msg_len {
+            return Err(Error::io("file size is too small".to_string()));
+        }
+        full.truncate(msg_len);
+        pb::Manifest::decode(full)?
+    } else {
+        pb::Manifest::decode(buf.slice(body_offset_in_buf..body_offset_in_buf + msg_len))?
+    };
+
+    Ok((Manifest::try_from(msg)?, Some(prefix)))
 }
 
 async fn read_consistent_manifest_from_offset(
@@ -513,8 +582,21 @@ impl Table {
             } => (None, Some(reader), prefetch_indices),
         };
         let mut storage_reader: Option<Box<dyn Reader>> = None;
-        let expected_size = prefetched_tail.as_ref().and_then(|t| t.expected_size);
-        let (mut manifest_size, mut last_block, from_prefetched_tail) = if let (
+        let ordinary_conditional_etag = (!tagged && !catch_up && snapshot_reader.is_none())
+            .then(|| {
+                manifest_location
+                    .e_tag
+                    .clone()
+                    .filter(|etag| strong_etag(etag))
+            })
+            .flatten();
+        let expected_size = match &prefetched_tail {
+            Some(tail) => tail.expected_size,
+            None => ordinary_conditional_etag
+                .as_ref()
+                .and(manifest_location.size),
+        };
+        let (mut manifest_size, mut last_block, generation_bound_tail) = if let (
             Some(tail),
             Some(size),
             false,
@@ -596,71 +678,277 @@ impl Table {
                 ));
             }
 
-            let conditional_reader;
-            let tail_reader: &dyn Reader = if tagged && let Some(etag) = &manifest_location.e_tag {
-                conditional_reader = tagged_reader::TaggedReader::conditional(
-                    storage,
-                    manifest_location,
-                    manifest_size,
-                    etag,
-                );
-                &conditional_reader
-            } else {
-                object_reader
-            };
-            // Always read the complete 16-byte footer, even with a smaller I/O hint.
-            let tail_start = manifest_size.saturating_sub(tail_reader.block_size().max(16));
-            let last_block = tail_reader
-                .get_range_u64(tail_start as u64..manifest_size as u64)
-                .await
-                .map_err(|err| match err {
-                    err @ StorageError::NotSupported { .. }
-                        if tagged && manifest_location.e_tag.is_some() =>
-                    {
-                        Error::not_supported_source(box_error(err))
-                    }
-                    StorageError::Precondition { .. } if tagged => Error::RefConflict {
-                        message: format!(
-                            "manifest {} changed during tag checkout",
-                            manifest_location.path
-                        ),
-                    },
-                    StorageError::NotFound { path, source } => {
-                        Error::dataset_not_found(path, source)
-                    }
-                    _ => Error::io(format!(
-                        "failed to read manifest {}: {}",
-                        manifest_location.path, err
-                    )),
-                })?;
-
-            // A stale cached size yields a bogus footer offset. Detect it (the block
-            // lacks the trailing magic) and retry with the true size, like
-            // read_manifest. At the true size, the file itself is damaged.
-            if !last_block.ends_with(MAGIC) {
-                if snapshot_reader.is_none() && manifest_location.size.is_some() {
-                    manifest_location.size = None;
-                    return Box::pin(Self::load_manifest_sections(
+            if let Some(etag) = ordinary_conditional_etag {
+                enum ConditionalTailOutcome {
+                    Ready(usize, Bytes),
+                    Reload,
+                }
+                let outcome: Result<ConditionalTailOutcome> = Box::pin(async {
+                    let conditional_reader = tagged_reader::TaggedReader::conditional(
                         storage,
                         manifest_location,
-                        uri,
-                        session,
-                        if tagged {
-                            ManifestRead::Tagged(None)
-                        } else {
-                            ManifestRead::Ordinary(OrdinaryManifestRead::Storage)
-                        },
-                    ))
-                    .await;
+                        manifest_size,
+                        &etag,
+                    );
+                    // Always read the complete 16-byte footer, even with a smaller I/O hint.
+                    let tail_start =
+                        manifest_size.saturating_sub(conditional_reader.block_size().max(16));
+                    match conditional_reader
+                        .get_range_u64(tail_start as u64..manifest_size as u64)
+                        .await
+                    {
+                        Ok(last_block) => {
+                            if !last_block.ends_with(MAGIC) {
+                                if manifest_location.size.is_some() {
+                                    let meta =
+                                        storage.stat(&manifest_location.path).await.map_err(
+                                            |err| match err {
+                                                StorageError::NotFound { path, source } => {
+                                                    Error::dataset_not_found(path, source)
+                                                }
+                                                _ => Error::io(format!(
+                                                    "failed to stat manifest {}: {}",
+                                                    manifest_location.path, err
+                                                )),
+                                            },
+                                        )?;
+                                    if meta.e_tag.as_deref() == Some(etag.as_str()) {
+                                        if meta.size != manifest_size as u64 {
+                                            // Stale size hint for the exact same physical generation
+                                            // (e.g. caller cached `size - 1`): recover with real size.
+                                            manifest_location.size = Some(meta.size);
+                                            return Ok(ConditionalTailOutcome::Reload);
+                                        }
+                                    } else {
+                                        check_expected_manifest_size(
+                                            &manifest_location.path,
+                                            expected_size,
+                                            meta.size,
+                                        )?;
+                                        manifest_location.size = Some(meta.size);
+                                        manifest_location.e_tag = meta.e_tag;
+                                        return Ok(ConditionalTailOutcome::Reload);
+                                    }
+                                }
+                                return Err(Error::corrupt_file(
+                                    manifest_location.path.clone(),
+                                    format!(
+                                        "Invalid format: magic number does not match, manifest is {manifest_size} bytes"
+                                    ),
+                                ));
+                            }
+                            Ok(ConditionalTailOutcome::Ready(manifest_size, last_block))
+                        }
+                        Err(StorageError::NotSupported { .. }) => {
+                            let (meta, bytes) =
+                                match read_manifest_suffix(storage, &manifest_location.path).await?
+                                {
+                                    ManifestSuffixRead::Ok { meta, bytes }
+                                        if usize::try_from(meta.size).ok() == Some(bytes.len()) =>
+                                    {
+                                        (meta, bytes)
+                                    }
+                                    ManifestSuffixRead::NotFound { path, source } => {
+                                        return Err(Error::dataset_not_found(path, source));
+                                    }
+                                    ManifestSuffixRead::Ok { .. }
+                                    | ManifestSuffixRead::Fallback => {
+                                        let (meta2, _range2, bytes2, _offset2) =
+                                            read_consistent_manifest_from_offset(
+                                                storage,
+                                                &manifest_location.path,
+                                                0,
+                                                None,
+                                            )
+                                            .await?;
+                                        (meta2, bytes2)
+                                    }
+                                };
+                            if meta.e_tag.as_deref() != Some(etag.as_str()) {
+                                check_expected_manifest_size(
+                                    &manifest_location.path,
+                                    expected_size,
+                                    meta.size,
+                                )?;
+                            }
+                            let refreshed_size = usize::try_from(meta.size).map_err(|_| {
+                                Error::invalid_input(format!(
+                                    "manifest size {} exceeds usize::MAX",
+                                    meta.size
+                                ))
+                            })?;
+                            if refreshed_size < 16 {
+                                return Err(Error::corrupt_file(
+                                    manifest_location.path.clone(),
+                                    format!(
+                                        "Invalid format: manifest is only {refreshed_size} bytes (minimum 16)"
+                                    ),
+                                ));
+                            }
+                            if !bytes.ends_with(MAGIC) {
+                                return Err(Error::corrupt_file(
+                                    manifest_location.path.clone(),
+                                    format!(
+                                        "Invalid format: magic number does not match, manifest is {refreshed_size} bytes"
+                                    ),
+                                ));
+                            }
+                            manifest_location.size = Some(meta.size);
+                            manifest_location.e_tag = meta.e_tag;
+                            // `bytes` always covers the entire manifest (`0..refreshed_size`) from
+                            // a single consistent GET, so body, index, and V1 dictionary decoding
+                            // all read from this exact snapshot with zero follow-up storage GETs.
+                            Ok(ConditionalTailOutcome::Ready(refreshed_size, bytes))
+                        }
+                        Err(StorageError::Precondition { .. }) => {
+                            match read_manifest_suffix(storage, &manifest_location.path).await? {
+                                ManifestSuffixRead::Ok { meta, bytes } => {
+                                    check_expected_manifest_size(
+                                        &manifest_location.path,
+                                        expected_size,
+                                        meta.size,
+                                    )?;
+                                    let refreshed_size = usize::try_from(meta.size).map_err(|_| {
+                                        Error::invalid_input(format!(
+                                            "manifest size {} exceeds usize::MAX",
+                                            meta.size
+                                        ))
+                                    })?;
+                                    if refreshed_size < 16 {
+                                        return Err(Error::corrupt_file(
+                                            manifest_location.path.clone(),
+                                            format!(
+                                                "Invalid format: manifest is only {refreshed_size} bytes (minimum 16)"
+                                            ),
+                                        ));
+                                    }
+                                    if !bytes.ends_with(MAGIC) {
+                                        return Err(Error::corrupt_file(
+                                            manifest_location.path.clone(),
+                                            format!(
+                                                "Invalid format: magic number does not match, manifest is {refreshed_size} bytes"
+                                            ),
+                                        ));
+                                    }
+                                    manifest_location.size = Some(meta.size);
+                                    manifest_location.e_tag = meta.e_tag;
+                                    Ok(ConditionalTailOutcome::Ready(refreshed_size, bytes))
+                                }
+                                ManifestSuffixRead::NotFound { path, source } => {
+                                    Err(Error::dataset_not_found(path, source))
+                                }
+                                ManifestSuffixRead::Fallback => {
+                                    let (meta2, _range2, bytes2, _offset2) =
+                                        read_consistent_manifest_from_offset(
+                                            storage,
+                                            &manifest_location.path,
+                                            0,
+                                            expected_size,
+                                        )
+                                        .await?;
+                                    let refreshed_size = usize::try_from(meta2.size).map_err(|_| {
+                                        Error::invalid_input(format!(
+                                            "manifest size {} exceeds usize::MAX",
+                                            meta2.size
+                                        ))
+                                    })?;
+                                    manifest_location.size = Some(meta2.size);
+                                    manifest_location.e_tag = meta2.e_tag;
+                                    Ok(ConditionalTailOutcome::Ready(refreshed_size, bytes2))
+                                }
+                            }
+                        }
+                        Err(StorageError::NotFound { path, source }) => {
+                            Err(Error::dataset_not_found(path, source))
+                        }
+                        Err(err) => Err(Error::io(format!(
+                            "failed to read manifest {}: {}",
+                            manifest_location.path, err
+                        ))),
+                    }
+                })
+                .await;
+                match outcome? {
+                    ConditionalTailOutcome::Ready(size, bytes) => (size, bytes, true),
+                    ConditionalTailOutcome::Reload => {
+                        return Box::pin(Self::load_manifest_sections(
+                            storage,
+                            manifest_location,
+                            uri,
+                            session,
+                            ManifestRead::Ordinary(OrdinaryManifestRead::Storage),
+                        ))
+                        .await;
+                    }
                 }
-                return Err(Error::corrupt_file(
-                    manifest_location.path.clone(),
-                    format!(
-                        "Invalid format: magic number does not match, manifest is {manifest_size} bytes"
-                    ),
-                ));
+            } else {
+                let conditional_reader;
+                let tail_reader: &dyn Reader =
+                    if tagged && let Some(etag) = &manifest_location.e_tag {
+                        conditional_reader = tagged_reader::TaggedReader::conditional(
+                            storage,
+                            manifest_location,
+                            manifest_size,
+                            etag,
+                        );
+                        &conditional_reader
+                    } else {
+                        object_reader
+                    };
+                // Always read the complete 16-byte footer, even with a smaller I/O hint.
+                let tail_start = manifest_size.saturating_sub(tail_reader.block_size().max(16));
+                let last_block = tail_reader
+                    .get_range_u64(tail_start as u64..manifest_size as u64)
+                    .await
+                    .map_err(|err| match err {
+                        err @ StorageError::NotSupported { .. }
+                            if tagged && manifest_location.e_tag.is_some() =>
+                        {
+                            Error::not_supported_source(box_error(err))
+                        }
+                        StorageError::Precondition { .. } if tagged => Error::RefConflict {
+                            message: format!(
+                                "manifest {} changed during tag checkout",
+                                manifest_location.path
+                            ),
+                        },
+                        StorageError::NotFound { path, source } => {
+                            Error::dataset_not_found(path, source)
+                        }
+                        _ => Error::io(format!(
+                            "failed to read manifest {}: {}",
+                            manifest_location.path, err
+                        )),
+                    })?;
+
+                // A stale cached size yields a bogus footer offset. Detect it (the block
+                // lacks the trailing magic) and retry with the true size, like
+                // read_manifest. At the true size, the file itself is damaged.
+                if !last_block.ends_with(MAGIC) {
+                    if snapshot_reader.is_none() && manifest_location.size.is_some() {
+                        manifest_location.size = None;
+                        return Box::pin(Self::load_manifest_sections(
+                            storage,
+                            manifest_location,
+                            uri,
+                            session,
+                            if tagged {
+                                ManifestRead::Tagged(None)
+                            } else {
+                                ManifestRead::Ordinary(OrdinaryManifestRead::Storage)
+                            },
+                        ))
+                        .await;
+                    }
+                    return Err(Error::corrupt_file(
+                        manifest_location.path.clone(),
+                        format!(
+                            "Invalid format: magic number does not match, manifest is {manifest_size} bytes"
+                        ),
+                    ));
+                }
+                (manifest_size, last_block, false)
             }
-            (manifest_size, last_block, false)
         };
 
         let mut offset = read_metadata_offset(&last_block)?;
@@ -672,146 +960,168 @@ impl Table {
                 format!("invalid manifest offset {offset} for {manifest_size} bytes"),
             ));
         }
-        let mut manifest = if manifest_size - offset <= last_block.len() {
+        let (mut manifest, manifest_prefix): (Manifest, Option<Bytes>) = if manifest_size - offset
+            <= last_block.len()
+        {
             let manifest_len = manifest_size - offset;
             let offset_in_block = last_block.len() - manifest_len;
             read_struct_from_buf::<pb::Manifest, Manifest>(&last_block.slice(offset_in_block..))
-        } else if from_prefetched_tail {
-            // Large manifest on the fused suffix-GET path: box the retry/fallback
-            // future so the common small-manifest path does not inflate the caller's
-            // async stack frame. Reads concurrently in chunks via
-            // `TaggedReader::conditional_with_tail` + `read_struct` (preserving
-            // `if_match`, parallel chunked reads, and `ChunkedBuf` decoding without
-            // double-buffering). On `Precondition`, refresh once via suffix GET while
-            // enforcing any committed `expected_size` from an external manifest store.
-            // If ETag is absent or `if_match` is unsupported, re-read in a single
-            // consistent GET and enforce `expected_size` + EOF/footer validation.
+                .map(|m| (m, None))
+        } else if generation_bound_tail {
+            // Large manifest with a generation-bound tail (either from a fused
+            // suffix GET or from an ordinary conditional tail GET bound to the
+            // listed/statted strong ETag): box the retry/fallback future so the
+            // common small-manifest path does not inflate the caller's async
+            // stack frame. Reads concurrently in chunks via
+            // `TaggedReader::conditional_with_tail` +
+            // `read_manifest_with_optional_prefix` (preserving `if_match`, parallel
+            // chunked reads, bounded prefix coalescing, and `ChunkedBuf` decoding
+            // without double-buffering). Prefix bytes are strictly bound to the
+            // winning attempt and discarded on ETag refresh or consistent reread.
+            // On `Precondition`, refresh once via suffix GET while enforcing any
+            // committed `expected_size` from an external manifest store. If ETag is
+            // absent or `if_match` is unsupported, re-read in a single consistent
+            // GET and enforce `expected_size` + EOF/footer validation.
             Box::pin(async {
-                let mut attempt = 0u8;
-                loop {
-                    if manifest_size - offset <= last_block.len() {
+                    let mut attempt = 0u8;
+                    loop {
+                        if manifest_size - offset <= last_block.len() {
+                            let manifest_len = manifest_size - offset;
+                            let offset_in_block = last_block.len() - manifest_len;
+                            let mut m: Manifest =
+                                read_struct_from_buf(&last_block.slice(offset_in_block..))?;
+                            m.detach_sparse_inline_row_ids(manifest_len);
+                            break Ok((m, None));
+                        }
+
+                        let mut need_consistent_reread = manifest_location.e_tag.is_none();
+                        if let Some(etag) = manifest_location.e_tag.clone() {
+                            let reader = tagged_reader::TaggedReader::conditional_with_tail(
+                                storage,
+                                manifest_location,
+                                manifest_size,
+                                &etag,
+                                last_block.clone(),
+                            );
+                            match read_manifest_with_optional_prefix(
+                                &reader,
+                                offset,
+                                prefetch_indices,
+                            )
+                            .await
+                            {
+                                Ok((mut m, prefix)) => {
+                                    m.detach_sparse_inline_row_ids(manifest_size - offset);
+                                    break Ok((m, prefix));
+                                }
+                                Err(ref err) if is_precondition_error(err) && attempt == 0 => {
+                                    attempt += 1;
+                                    match read_manifest_suffix(storage, &manifest_location.path)
+                                        .await?
+                                    {
+                                        ManifestSuffixRead::Ok { meta, bytes } => {
+                                            check_expected_manifest_size(
+                                                &manifest_location.path,
+                                                expected_size,
+                                                meta.size,
+                                            )?;
+                                            let refreshed_size = usize::try_from(meta.size)
+                                                .map_err(|_| {
+                                                    Error::invalid_input(format!(
+                                                        "manifest size {} exceeds usize::MAX",
+                                                        meta.size
+                                                    ))
+                                                })?;
+                                            if refreshed_size < 16 {
+                                                return Err(Error::corrupt_file(
+                                                    manifest_location.path.clone(),
+                                                    format!(
+                                                        "Invalid format: manifest is only {refreshed_size} bytes (minimum 16)"
+                                                    ),
+                                                ));
+                                            }
+                                            if !bytes.ends_with(MAGIC) {
+                                                return Err(Error::corrupt_file(
+                                                    manifest_location.path.clone(),
+                                                    format!(
+                                                        "Invalid format: magic number does not match, manifest is {refreshed_size} bytes"
+                                                    ),
+                                                ));
+                                            }
+                                            let refreshed_offset = read_metadata_offset(&bytes)?;
+                                            if refreshed_offset > refreshed_size.saturating_sub(20)
+                                            {
+                                                return Err(Error::corrupt_file(
+                                                    manifest_location.path.clone(),
+                                                    format!(
+                                                        "invalid manifest offset {refreshed_offset} for {refreshed_size} bytes"
+                                                    ),
+                                                ));
+                                            }
+                                            manifest_location.size = Some(meta.size);
+                                            manifest_location.e_tag = meta.e_tag;
+                                            manifest_size = refreshed_size;
+                                            offset = refreshed_offset;
+                                            last_block = bytes;
+                                            continue;
+                                        }
+                                        ManifestSuffixRead::NotFound { path, source } => {
+                                            return Err(Error::dataset_not_found(path, source));
+                                        }
+                                        ManifestSuffixRead::Fallback => {
+                                            need_consistent_reread = true;
+                                        }
+                                    }
+                                }
+                                Err(ref err) if is_precondition_error(err) => {
+                                    return Err(Error::RefConflict {
+                                        message: format!(
+                                            "manifest {} changed while reading",
+                                            manifest_location.path
+                                        ),
+                                    });
+                                }
+                                Err(ref err) if is_not_supported_error(err) => {
+                                    need_consistent_reread = true;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+
+                        debug_assert!(need_consistent_reread);
+                        let max_prefix = storage.block_size().min(MAX_COALESCED_PREFIX_BYTES);
+                        let hint_offset = if prefetch_indices && offset <= max_prefix {
+                            0
+                        } else {
+                            offset as u64
+                        };
+                        let (meta2, _range2, bytes2, offset2) =
+                            read_consistent_manifest_from_offset(
+                                storage,
+                                &manifest_location.path,
+                                hint_offset,
+                                expected_size,
+                            )
+                            .await?;
+                        manifest_location.size = Some(meta2.size);
+                        manifest_location.e_tag = meta2.e_tag;
+                        manifest_size = usize::try_from(meta2.size).map_err(|_| {
+                            Error::invalid_input(format!(
+                                "manifest size {} exceeds usize::MAX",
+                                meta2.size
+                            ))
+                        })?;
+                        offset = offset2;
+                        last_block = bytes2;
                         let manifest_len = manifest_size - offset;
                         let offset_in_block = last_block.len() - manifest_len;
                         let mut m: Manifest =
                             read_struct_from_buf(&last_block.slice(offset_in_block..))?;
                         m.detach_sparse_inline_row_ids(manifest_len);
-                        break Ok(m);
+                        break Ok((m, None));
                     }
-
-                    let mut need_consistent_reread = manifest_location.e_tag.is_none();
-                    if let Some(etag) = manifest_location.e_tag.clone() {
-                        let reader = tagged_reader::TaggedReader::conditional_with_tail(
-                            storage,
-                            manifest_location,
-                            manifest_size,
-                            &etag,
-                            last_block.clone(),
-                        );
-                        match read_struct::<pb::Manifest, Manifest>(&reader, offset).await {
-                            Ok(mut m) => {
-                                m.detach_sparse_inline_row_ids(manifest_size - offset);
-                                break Ok(m);
-                            }
-                            Err(ref err) if is_precondition_error(err) && attempt == 0 => {
-                                attempt += 1;
-                                match read_manifest_suffix(storage, &manifest_location.path)
-                                    .await?
-                                {
-                                    ManifestSuffixRead::Ok { meta, bytes } => {
-                                        check_expected_manifest_size(
-                                            &manifest_location.path,
-                                            expected_size,
-                                            meta.size,
-                                        )?;
-                                        let refreshed_size =
-                                            usize::try_from(meta.size).map_err(|_| {
-                                                Error::invalid_input(format!(
-                                                    "manifest size {} exceeds usize::MAX",
-                                                    meta.size
-                                                ))
-                                            })?;
-                                        if refreshed_size < 16 {
-                                            return Err(Error::corrupt_file(
-                                                manifest_location.path.clone(),
-                                                format!(
-                                                    "Invalid format: manifest is only {refreshed_size} bytes (minimum 16)"
-                                                ),
-                                            ));
-                                        }
-                                        if !bytes.ends_with(MAGIC) {
-                                            return Err(Error::corrupt_file(
-                                                manifest_location.path.clone(),
-                                                format!(
-                                                    "Invalid format: magic number does not match, manifest is {refreshed_size} bytes"
-                                                ),
-                                            ));
-                                        }
-                                        let refreshed_offset = read_metadata_offset(&bytes)?;
-                                        if refreshed_offset > refreshed_size.saturating_sub(20) {
-                                            return Err(Error::corrupt_file(
-                                                manifest_location.path.clone(),
-                                                format!(
-                                                    "invalid manifest offset {refreshed_offset} for {refreshed_size} bytes"
-                                                ),
-                                            ));
-                                        }
-                                        manifest_location.size = Some(meta.size);
-                                        manifest_location.e_tag = meta.e_tag;
-                                        manifest_size = refreshed_size;
-                                        offset = refreshed_offset;
-                                        last_block = bytes;
-                                        continue;
-                                    }
-                                    ManifestSuffixRead::NotFound { path, source } => {
-                                        return Err(Error::dataset_not_found(path, source));
-                                    }
-                                    ManifestSuffixRead::Fallback => {
-                                        need_consistent_reread = true;
-                                    }
-                                }
-                            }
-                            Err(ref err) if is_precondition_error(err) => {
-                                return Err(Error::RefConflict {
-                                    message: format!(
-                                        "manifest {} changed while reading",
-                                        manifest_location.path
-                                    ),
-                                });
-                            }
-                            Err(ref err) if is_not_supported_error(err) => {
-                                need_consistent_reread = true;
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-
-                    debug_assert!(need_consistent_reread);
-                    let (meta2, _range2, bytes2, offset2) = read_consistent_manifest_from_offset(
-                        storage,
-                        &manifest_location.path,
-                        offset as u64,
-                        expected_size,
-                    )
-                    .await?;
-                    manifest_location.size = Some(meta2.size);
-                    manifest_location.e_tag = meta2.e_tag;
-                    manifest_size = usize::try_from(meta2.size).map_err(|_| {
-                        Error::invalid_input(format!(
-                            "manifest size {} exceeds usize::MAX",
-                            meta2.size
-                        ))
-                    })?;
-                    offset = offset2;
-                    last_block = bytes2;
-                    let manifest_len = manifest_size - offset;
-                    let offset_in_block = last_block.len() - manifest_len;
-                    let mut m: Manifest =
-                        read_struct_from_buf(&last_block.slice(offset_in_block..))?;
-                    m.detach_sparse_inline_row_ids(manifest_len);
-                    break Ok(m);
-                }
-            })
-            .await
+                })
+                .await
         } else if tagged && manifest_location.e_tag.is_none() && snapshot_reader.is_none() {
             let frame = tagged_manifest::read_range(
                 storage,
@@ -830,7 +1140,7 @@ impl Table {
             }
             let mut manifest: Manifest = read_struct_from_buf(&frame)?;
             manifest.detach_sparse_inline_row_ids(manifest_size - offset);
-            Ok(manifest)
+            Ok((manifest, None))
         } else {
             let conditional_reader;
             let body_reader: &dyn Reader = if tagged && let Some(etag) = &manifest_location.e_tag {
@@ -846,9 +1156,18 @@ impl Table {
             } else {
                 storage_reader.as_deref().expect("storage_reader opened")
             };
-            let mut manifest: Manifest = read_struct(body_reader, offset).await?;
+            // Only coalesce the leading prefix when `body_reader` is bound to a
+            // consistent generation (immutable snapshot/spill reader or conditional
+            // ETag reader). Unconditional `Ordinary(Storage)` reads could otherwise
+            // observe a same-size replacement between the footer and body GETs and
+            // attach generation B's index metadata to generation A's ETag.
+            let generation_bound_prefix = prefetch_indices
+                && (snapshot_reader.is_some() || (tagged && manifest_location.e_tag.is_some()));
+            let (mut manifest, prefix) =
+                read_manifest_with_optional_prefix(body_reader, offset, generation_bound_prefix)
+                    .await?;
             manifest.detach_sparse_inline_row_ids(manifest_size - offset);
-            Ok(manifest)
+            Ok((manifest, prefix))
         }?;
 
         // A zeroed length prefix decodes to an empty message without an error, which would
@@ -899,7 +1218,7 @@ impl Table {
             return load_dictionary_snapshot(manifest_location).await;
         }
         let mut dictionaries_populated = false;
-        if from_prefetched_tail
+        if generation_bound_tail
             && has_dictionary(&manifest)
             && let Some(reloaded) = Box::pin(async {
                 if last_block.len() == manifest_size {
@@ -967,17 +1286,33 @@ impl Table {
         ensure_can_read_manifest(&manifest)?;
         check_manifest_storage_version(&mut manifest)?;
 
-        // If indices were also in the last block, we can take the opportunity to
+        // If indices were in the last block or in the coalesced leading prefix,
         // decode them now and cache them.
         let mut prefetched_indices: Option<Arc<Vec<IndexMetadata>>> = None;
-        if prefetch_indices
+        let prefetched_index_section = if prefetch_indices
             && let Some(index_offset) = manifest.index_section
-            && index_offset <= manifest_size
-            && manifest_size - index_offset <= last_block.len()
         {
-            let offset_in_block = last_block.len() - (manifest_size - index_offset);
-            let section =
-                read_message_from_buf::<pb::IndexSection>(&last_block.slice(offset_in_block..))?;
+            if index_offset <= manifest_size && manifest_size - index_offset <= last_block.len() {
+                let offset_in_block = last_block.len() - (manifest_size - index_offset);
+                Some(read_message_from_buf::<pb::IndexSection>(
+                    &last_block.slice(offset_in_block..),
+                )?)
+            } else if let Some(prefix) = manifest_prefix.as_ref()
+                && let Some(frame) = prefix.get(index_offset..)
+                && let Some((len_bytes, payload)) = frame.split_at_checked(4)
+                && let msg_len = LittleEndian::read_u32(len_bytes) as usize
+                && msg_len <= payload.len()
+            {
+                Some(read_message_from_buf::<pb::IndexSection>(
+                    &prefix.slice(index_offset..index_offset + 4 + msg_len),
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(section) = prefetched_index_section {
             // Cached unfiltered: this is the same cache the commit path reads
             // from, and an index this build cannot decode still has to survive
             // into the next manifest. Version filtering happens on the way out,
@@ -1178,7 +1513,7 @@ impl Table {
                 ));
                 // Path-only V1 reads must not populate the shared transaction cache.
                 let isolated = session.with_cache_identity(None);
-                let sections = Box::pin(Self::load_manifest_sections(
+                let mut sections = Box::pin(Self::load_manifest_sections(
                     storage,
                     &mut observed,
                     uri,
@@ -1195,10 +1530,19 @@ impl Table {
                     && observed.e_tag.as_deref().is_some_and(strong_etag)
                 {
                     *location = observed;
+                } else {
+                    // Path-only V1 reads keep `location.e_tag = None`; do not
+                    // carry generation-bound prefetched indices from `observed`
+                    // onto an unpinned handle whose deferred index reads rely
+                    // on the path-only V1 contract and shared I/O scheduling.
+                    sections.indices = None;
                 }
                 return Ok(sections);
             }
-            Self::load_manifest_sections(storage, location, uri, session, read).await
+            Box::pin(Self::load_manifest_sections(
+                storage, location, uri, session, read,
+            ))
+            .await
         };
         if (session.require_manifest_etag || manifest_location.identity.is_some())
             && !manifest_location.e_tag.as_deref().is_some_and(strong_etag)
@@ -1837,5 +2181,168 @@ mod tests {
         .unwrap();
         let decoded = decode_inline_transaction(&known.encode_to_vec(), 42).unwrap();
         assert!(matches!(decoded.operation, Operation::Append { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_large_manifest_prefix_coalescing_offset_zero_nonzero_and_edge_cases() {
+        use lance_core::datatypes::Schema;
+        use lance_table::format::DataStorageFormat;
+        use prost_types::Any;
+        use std::collections::HashMap;
+        use uuid::Uuid;
+
+        let build_manifest_bytes = |leading_padding: usize,
+                                    index_meta: Option<&IndexMetadata>,
+                                    corrupt_index_len_exceeds_prefix: bool,
+                                    extra_config_bytes: usize|
+         -> Vec<u8> {
+            let mut buf = vec![0xAAu8; leading_padding];
+            let index_offset = if let Some(idx) = index_meta {
+                let pos = buf.len();
+                let section = pb::IndexSection {
+                    indices: vec![pb::IndexMetadata::from(idx)],
+                };
+                let encoded = section.encode_to_vec();
+                let declared_len = if corrupt_index_len_exceeds_prefix {
+                    (encoded.len() + 64) as u32
+                } else {
+                    encoded.len() as u32
+                };
+                buf.extend_from_slice(&declared_len.to_le_bytes());
+                buf.extend_from_slice(&encoded);
+                Some(pos)
+            } else {
+                None
+            };
+
+            let manifest_offset = buf.len();
+            let arrow_schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "id",
+                arrow_schema::DataType::Int32,
+                false,
+            )]);
+            let schema = Schema::try_from(&arrow_schema).unwrap();
+            let mut manifest = Manifest::new(
+                schema,
+                Arc::new(vec![]),
+                DataStorageFormat::new(ConcreteFileVersion::V2_1),
+                HashMap::new(),
+            );
+            manifest.version = 1;
+            manifest.index_section = index_offset;
+            if extra_config_bytes > 0 {
+                manifest
+                    .config
+                    .insert("pad".to_string(), "x".repeat(extra_config_bytes));
+            }
+            let pb_manifest = pb::Manifest::from(&manifest);
+            let encoded_manifest = pb_manifest.encode_to_vec();
+            buf.extend_from_slice(&(encoded_manifest.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&encoded_manifest);
+
+            // 16-byte footer: u64 manifest_offset, u16 major, u16 minor, 4-byte MAGIC.
+            buf.extend_from_slice(&(manifest_offset as u64).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(MAGIC);
+            buf
+        };
+
+        let idx = IndexMetadata {
+            uuid: Uuid::new_v4(),
+            name: "id_btree".to_string(),
+            fields: vec![0],
+            covering_fields: vec![],
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: Some(Arc::new(Any {
+                type_url: "type.googleapis.com/example.BTree".into(),
+                value: vec![1, 2, 3],
+            })),
+            index_version: 1,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: HashMap::new(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+
+        let run_case = |bytes: Vec<u8>, block_size: usize, prefetch_indices: bool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap().to_string();
+            let session = Arc::new(TableSession::default());
+            let params = lance_io::storage::StorageParams {
+                block_size: Some(block_size),
+                ..Default::default()
+            };
+            let (storage, base) =
+                Storage::from_uri_and_params(session.store_registry(), &uri, &params)
+                    .await
+                    .unwrap();
+            let path = ManifestNamingScheme::V2.manifest_path(&base, 1);
+            storage.put(&path, &bytes).await.unwrap();
+            let mut location = ManifestLocation {
+                version: 1,
+                path: path.clone(),
+                size: Some(bytes.len() as u64),
+                naming_scheme: ManifestNamingScheme::V2,
+                e_tag: None,
+                identity: None,
+                last_modified: None,
+            };
+            let reader = storage
+                .open_with_size_u64(&path, bytes.len() as u64)
+                .await
+                .unwrap();
+            Table::load_manifest_sections(
+                &storage,
+                &mut location,
+                &uri,
+                &session,
+                ManifestRead::CatchUp {
+                    reader: reader.as_ref(),
+                    prefetch_indices,
+                },
+            )
+            .await
+            .unwrap()
+        };
+
+        // 1. Large manifest (> block_size=256) with index_offset == 0: prefetched!
+        let s1 = run_case(build_manifest_bytes(0, Some(&idx), false, 2048), 256, true).await;
+        assert_eq!(
+            s1.indices.as_deref().map(Vec::as_slice),
+            Some(&[idx.clone()][..])
+        );
+
+        // 2. Large manifest (> block_size=256) with nonzero index_offset == 48 (V1 dict style): prefetched!
+        let s2 = run_case(build_manifest_bytes(48, Some(&idx), false, 2048), 256, true).await;
+        assert_eq!(
+            s2.indices.as_deref().map(Vec::as_slice),
+            Some(&[idx.clone()][..])
+        );
+
+        // 3. index_section == None: decodes cleanly, no indices.
+        let s3 = run_case(build_manifest_bytes(32, None, false, 2048), 256, true).await;
+        assert!(s3.indices.is_none());
+
+        // 4. offset > block_size (leading padding pushes offset past 256): falls back cleanly.
+        let s4 = run_case(
+            build_manifest_bytes(300, Some(&idx), false, 2048),
+            256,
+            true,
+        )
+        .await;
+        assert!(s4.indices.is_none());
+
+        // 5. Truncated/straddling index_section frame (declared length exceeds prefix): falls back cleanly.
+        let s5 = run_case(build_manifest_bytes(0, Some(&idx), true, 2048), 256, true).await;
+        assert!(s5.indices.is_none());
+
+        // 6. CatchUp with prefetch_indices == false: skips prefetching.
+        let s6 = run_case(build_manifest_bytes(0, Some(&idx), false, 2048), 256, false).await;
+        assert!(s6.indices.is_none());
     }
 }

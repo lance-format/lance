@@ -563,10 +563,21 @@ fn create_temp_dir(parent_dir: Option<&std::path::Path>) -> Result<tempfile::Tem
         )
     };
     // object_store rejects `..` segments in spill file paths.
-    let resolved_parent_dir = parent_dir
-        .map(|dir| create_private_dir(dir).and_then(|()| std::fs::canonicalize(dir)))
-        .transpose()
-        .map_err(with_context)?;
+    let resolved_parent_dir = match parent_dir {
+        Some(dir) => Some(
+            create_private_dir(dir)
+                .and_then(|()| std::fs::canonicalize(dir))
+                .map_err(with_context)?,
+        ),
+        // `TMPDIR` is set by the user and may hold them too.
+        None => {
+            let dir = std::env::temp_dir();
+            match Path::from_absolute_path(&dir) {
+                Ok(_) => None,
+                Err(_) => std::fs::canonicalize(dir).ok(),
+            }
+        }
+    };
     #[cfg(unix)]
     let builder = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))

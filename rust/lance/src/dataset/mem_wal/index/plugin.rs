@@ -702,6 +702,28 @@ impl MemIndexSpec {
         self.plugin
             .create(&self.build_context(schema, capacity_rows, capacity_batches))
     }
+
+    /// Build the index for read-only WAL recovery.
+    ///
+    /// Built-in [`FtsMemIndexPlugin`](super::FtsMemIndexPlugin) disables
+    /// background tiered-merge threads so dropped, cancelled, or retried
+    /// recovery attempts never retain detached partitions on background
+    /// threads.
+    pub(crate) fn build_for_recovery(
+        &self,
+        schema: &LanceSchema,
+        capacity_rows: usize,
+        capacity_batches: usize,
+    ) -> Result<Arc<dyn MemIndex>> {
+        check_column_count(&self.name, &self.columns, &self.field_ids)?;
+        let ctx = self.build_context(schema, capacity_rows, capacity_batches);
+        if let Some(fts_plugin) =
+            (self.plugin.as_ref() as &dyn Any).downcast_ref::<super::FtsMemIndexPlugin>()
+        {
+            return fts_plugin.create_with_maintenance(&ctx, false);
+        }
+        self.plugin.create(&ctx)
+    }
 }
 
 /// Columns and field ids are parallel lists; a plugin indexes them pairwise.

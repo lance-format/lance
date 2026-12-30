@@ -1725,6 +1725,64 @@ impl RepDefBuilder {
         self.repdefs.len() == 1 && matches!(self.repdefs[0], RawRepDef::Validity(_))
     }
 
+    /// Returns true if every layer is a validity layer (no lists or fixed-size lists).
+    pub(crate) fn has_only_validity(&self) -> bool {
+        self.repdefs
+            .iter()
+            .all(|r| matches!(r, RawRepDef::Validity(_)))
+    }
+
+    /// Number of rep/def layers recorded in this builder.
+    pub(crate) fn layer_count(&self) -> usize {
+        self.repdefs.len()
+    }
+
+    /// Returns true if any validity layer carries a null bitmap.
+    pub(crate) fn has_any_nulls(&self) -> bool {
+        self.repdefs.iter().any(RawRepDef::has_nulls)
+    }
+
+    /// Returns true if slot `index` is valid across all validity layers.
+    ///
+    /// Caller must ensure `self.has_only_validity()` is true and `index` is in bounds.
+    #[inline]
+    pub(crate) fn validity_slot_is_valid(&self, index: usize) -> bool {
+        for layer in &self.repdefs {
+            if let RawRepDef::Validity(ValidityDesc {
+                validity: Some(buf),
+                ..
+            }) = layer
+                && !buf.value(index)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Byte size of one `RawRepDef` layer entry for peak-memory accounting.
+    pub(crate) const fn raw_layer_size() -> usize {
+        std::mem::size_of::<RawRepDef>()
+    }
+
+    /// Conservative heap footprint of this `RepDefBuilder`, including inner layer
+    /// vector capacity and backing allocation capacities of retained validity buffers.
+    pub(crate) fn retained_heap_bytes(&self) -> u64 {
+        let vec_bytes = (self.repdefs.capacity() * std::mem::size_of::<RawRepDef>()) as u64;
+        let validity_bytes: u64 = self
+            .repdefs
+            .iter()
+            .map(|layer| match layer {
+                RawRepDef::Validity(ValidityDesc {
+                    validity: Some(buf),
+                    ..
+                }) => buf.inner().capacity().max(buf.inner().len()) as u64,
+                _ => 0,
+            })
+            .sum();
+        vec_bytes.saturating_add(validity_bytes)
+    }
+
     /// Registers a nullable validity bitmap
     pub fn add_validity_bitmap(&mut self, validity: NullBuffer) {
         self.check_validity_len(validity.len());

@@ -190,6 +190,7 @@ mod flat_search;
 mod format_and_builder;
 mod grouping;
 mod lifecycle;
+mod physical_handle;
 mod position_cache;
 mod prewarm_cache;
 mod query;

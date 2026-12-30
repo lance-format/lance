@@ -321,6 +321,7 @@ pub struct MergeInsertPlanner {
     /// The job's write parameters for the data files the planned node writes.
     /// They live on the planner because the logical node must stay comparable.
     pub(crate) write_params: Arc<WriteParams>,
+    pub(in crate::dataset) staged_context: Option<super::StagedWriteContext>,
     /// Optional collector for deferred single-PUT uploads on eligible
     /// committed merge-insert attempts.
     pub(crate) pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
@@ -357,12 +358,18 @@ impl ExtensionPlanner for MergeInsertPlanner {
 
                 let exec: Arc<dyn ExecutionPlan> = match write_node.write {
                     MergeInsertWriteStrategy::DeleteOnly => {
-                        Arc::new(DeleteOnlyMergeInsertExec::try_new(
+                        let mut exec = DeleteOnlyMergeInsertExec::try_new(
                             input,
                             write_node.dataset.clone(),
                             write_node.params.clone(),
                             write_node.source_skipped_duplicates.clone(),
-                        )?)
+                        )?;
+                        if let Some(context) = &self.staged_context {
+                            exec = exec.with_deletion_write_options(
+                                context.deletion_write_options.clone(),
+                            );
+                        }
+                        Arc::new(exec)
                     }
                     MergeInsertWriteStrategy::RewriteColumns => {
                         let exec = InPlaceMergeInsertExec::try_new(
@@ -381,7 +388,7 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         }
                     }
                     MergeInsertWriteStrategy::RewriteRows => {
-                        let exec = FullSchemaMergeInsertExec::try_new(
+                        let mut exec = FullSchemaMergeInsertExec::try_new(
                             input,
                             write_node.dataset.clone(),
                             write_node.params.clone(),
@@ -390,6 +397,9 @@ impl ExtensionPlanner for MergeInsertPlanner {
                             self.write_params.clone(),
                         )?
                         .with_pending_data_uploads(self.pending_data_uploads.clone());
+                        if let Some(context) = &self.staged_context {
+                            exec = exec.with_staged_context(context.clone());
+                        }
                         match update_if_deferred {
                             true => Arc::new(exec.with_update_if_deferred()),
                             false => Arc::new(exec),
