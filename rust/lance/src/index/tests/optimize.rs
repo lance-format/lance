@@ -2365,13 +2365,13 @@ async fn test_optimize_skips_mixed_version_index_with_pending_fri() {
     )
     .await
     .unwrap();
-    let btree_params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    let zonemap_params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap);
     dataset
         .create_index(
             &["id"],
-            IndexType::BTree,
+            IndexType::ZoneMap,
             Some("id_idx".into()),
-            &btree_params,
+            &zonemap_params,
             false,
         )
         .await
