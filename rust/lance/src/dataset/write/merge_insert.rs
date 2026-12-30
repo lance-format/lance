@@ -266,6 +266,69 @@ fn create_matched_row_error(
     ))
 }
 
+/// Canonicalize top-level signed float zeros (`-0.0 -> +0.0`) to match
+/// DataFusion's `JoinKeyComparator`, without recursing into dictionaries.
+fn normalize_join_key_scalar(value: ScalarValue) -> ScalarValue {
+    type Float16Native =
+        <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native;
+    match value {
+        ScalarValue::Float16(Some(v)) if v == Float16Native::ZERO => {
+            ScalarValue::Float16(Some(Float16Native::ZERO))
+        }
+        ScalarValue::Float32(Some(0.0)) => ScalarValue::Float32(Some(0.0)),
+        ScalarValue::Float64(Some(0.0)) => ScalarValue::Float64(Some(0.0)),
+        other => other,
+    }
+}
+
+/// Extracts a normalized non-null join key for `row_idx`, returning `Ok(None)`
+/// if any key column is NULL (since NULL != NULL under SQL equality).
+fn extract_normalized_join_key(
+    batch: &RecordBatch,
+    row_idx: usize,
+    on_columns: &[String],
+) -> datafusion::common::Result<Option<Vec<ScalarValue>>> {
+    let mut key = Vec::with_capacity(on_columns.len());
+    for column_name in on_columns {
+        let column = batch.column_by_name(column_name).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "merge insert key column '{}' not found in source batch",
+                column_name
+            ))
+        })?;
+        let value = ScalarValue::try_from_array(column, row_idx)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        key.push(normalize_join_key_scalar(value));
+    }
+    Ok(Some(key))
+}
+
+/// Atomically adds `delta` to a skipped-duplicate counter, failing on `u64` overflow.
+fn add_skipped_duplicates_atomic(
+    counter: &AtomicU64,
+    delta: u64,
+) -> datafusion::common::Result<()> {
+    if delta == 0 {
+        return Ok(());
+    }
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let updated = current.checked_add(delta).ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "source duplicate count overflow at {} with batch count {}",
+                current, delta
+            ))
+        })?;
+        match counter.compare_exchange_weak(current, updated, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return Ok(()),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Tracks non-null join keys for source rows that will be inserted.
 ///
 /// NULL join keys are deliberately not tracked because merge insert uses SQL
@@ -283,20 +346,9 @@ impl InsertedKeyTracker {
         row_idx: usize,
         on_columns: &[String],
     ) -> datafusion::common::Result<bool> {
-        let mut key = Vec::with_capacity(on_columns.len());
-        for column_name in on_columns {
-            let column = batch.column_by_name(column_name).ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "merge insert key column '{}' not found in source batch",
-                    column_name
-                ))
-            })?;
-            let value = ScalarValue::try_from_array(column, row_idx)?;
-            if value.is_null() {
-                return Ok(true);
-            }
-            key.push(value);
-        }
+        let Some(key) = extract_normalized_join_key(batch, row_idx, on_columns)? else {
+            return Ok(true);
+        };
         Ok(self.keys.insert(key))
     }
 }
@@ -969,24 +1021,7 @@ impl PartitionStream for DeduplicatingSourcePartitionStream {
                 }
             }
 
-            let mut current = skipped_duplicates.load(Ordering::Relaxed);
-            loop {
-                let updated = current.checked_add(num_skipped).ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "source duplicate count overflow at {} with batch count {}",
-                        current, num_skipped
-                    ))
-                })?;
-                match skipped_duplicates.compare_exchange_weak(
-                    current,
-                    updated,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => current = actual,
-                }
-            }
+            add_skipped_duplicates_atomic(&skipped_duplicates, num_skipped)?;
 
             if num_skipped == 0 {
                 Ok(batch)
