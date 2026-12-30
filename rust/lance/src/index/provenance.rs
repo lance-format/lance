@@ -51,14 +51,15 @@ pub(super) use fts::{
     is_plain_address_fts, local_build_version, plain_fts_coverage_requires_verification,
     plain_fts_merge_source_coverage, plain_fts_rewrite_candidates,
 };
-pub(crate) use receipt::record_written_coverage;
 use receipt::{
     CoverageComparison, StagedCoverageRecord, check_staged_coverage_record, local_built_coverage,
-    read_staged_coverage_record, validate_staged_coverage_record,
+    read_staged_coverage_record, validate_same_snapshot_fts_record,
+    validate_staged_coverage_record, verify_fts_receipt_files,
 };
+pub(crate) use receipt::{STAGED_COVERAGE_FILE, record_written_coverage};
 pub(super) use receipt::{
-    STAGED_COVERAGE_FILE, in_local_optimize_scope, record_built_coverage,
-    record_built_segment_coverage, with_local_optimize_coverage,
+    in_local_optimize_scope, record_built_coverage, record_built_segment_coverage,
+    with_local_optimize_coverage,
 };
 
 use row_id_moves::{
@@ -1280,7 +1281,8 @@ async fn verify_srid_fri_zonemap_source(
             None,
             CoverageComparison::Endpoints(mode),
         )
-        .await?;
+        .await?
+        .verified;
     }
     if !live.is_empty() {
         live -= super::scalar::zonemap::verify_staged_coverage(dataset, segment, &live).await?;
@@ -1451,6 +1453,38 @@ pub(super) async fn sources_have_build_proof<'a>(
     Ok(true)
 }
 
+/// Check whether every source segment copied by an `OptimizeIndexTask` is
+/// either an authoritative committed segment of `dataset` or backed by an
+/// independent build receipt.
+pub(super) async fn optimize_task_sources_have_build_proof(
+    dataset: &Dataset,
+    sources: &[&IndexMetadata],
+) -> Result<bool> {
+    if sources.is_empty() {
+        return Ok(true);
+    }
+    let listing = if dataset.staged_indices.is_none() {
+        Some(load_all_indices(dataset).await?)
+    } else {
+        None
+    };
+    let unproven: Vec<&IndexMetadata> = sources
+        .iter()
+        .copied()
+        .filter(|source| {
+            !listing.as_ref().is_some_and(|stored| {
+                stored
+                    .iter()
+                    .any(|entry| same_optimize_source_metadata(entry, source))
+            })
+        })
+        .collect();
+    if unproven.is_empty() {
+        return Ok(true);
+    }
+    sources_have_build_proof(dataset, unproven.into_iter(), &[]).await
+}
+
 async fn unverified_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
@@ -1461,14 +1495,34 @@ async fn unverified_coverage(
     walks: Option<&CoverageWalks>,
 ) -> Result<RoaringBitmap> {
     let merging = matches!(mode, StagedCoverageMode::Merge);
-    let Some(coverage) = &segment.fragment_bitmap else {
-        return Ok(RoaringBitmap::new());
+    let is_fts = segment_has_inverted_details(segment);
+    let rebased_build = rebased_from == Some(segment.dataset_version);
+    let is_local_built = (rebased_build || segment.dataset_version == dataset.manifest.version)
+        && local_built_indices
+            .iter()
+            .any(|built| same_physical_segment(built, segment));
+    let mut coverage = match &segment.fragment_bitmap {
+        Some(bitmap) => bitmap & dataset.fragment_bitmap().as_ref(),
+        None => RoaringBitmap::new(),
     };
-    let mut coverage = coverage & dataset.fragment_bitmap().as_ref();
     if coverage.is_empty() {
+        if is_fts && !is_local_built {
+            let registered = dataset
+                .table_view()
+                .to_table()
+                .load_index_metadata()
+                .await?;
+            let is_registered = registered
+                .iter()
+                .any(|stored| same_physical_segment(stored, segment));
+            if !is_registered
+                && let Some((record, _)) = read_staged_coverage_record(dataset, segment).await?
+            {
+                verify_fts_receipt_files(dataset, segment, &record).await?;
+            }
+        }
         return Ok(coverage);
     }
-    let rebased_build = rebased_from == Some(segment.dataset_version);
     if (rebased_build || segment.dataset_version == dataset.manifest.version)
         && let Some(built) = local_built_coverage(local_built_indices, segment)
     {
@@ -1502,39 +1556,72 @@ async fn unverified_coverage(
         .as_ref()
         .is_some_and(|(record, _)| other_detached(record.snapshot_version))
     {
+        if is_fts && let Some((record, _)) = &record {
+            verify_fts_receipt_files(dataset, segment, record).await?;
+        }
         return Ok(coverage);
     }
     if segment.dataset_version >= dataset.manifest.version {
-        let matches_snapshot = match &record {
-            None => true,
-            Some((record, _)) if record.snapshot_version == segment.dataset_version => true,
-            Some((record, _)) if merging => {
-                staged_v0::tagged_zoned_merge_will_refuse(dataset, segment, &coverage, record)
-                    .await?
+        if is_fts {
+            if let Some((record, snapshot)) = &record {
+                if segment.dataset_version == dataset.manifest.version
+                    && record.snapshot_version == segment.dataset_version
+                {
+                    return validate_same_snapshot_fts_record(
+                        dataset,
+                        segment,
+                        &coverage,
+                        record,
+                        snapshot.clone(),
+                    )
+                    .await;
+                }
+                if segment.dataset_version > dataset.manifest.version {
+                    verify_fts_receipt_files(dataset, segment, record).await?;
+                    return Ok(coverage);
+                }
+            } else {
+                return Ok(RoaringBitmap::new());
             }
-            Some(_) => false,
-        };
-        if matches_snapshot {
-            return Ok(RoaringBitmap::new());
+        } else {
+            let matches_snapshot = match &record {
+                None => true,
+                Some((record, _)) if record.snapshot_version == segment.dataset_version => true,
+                Some((record, _)) if merging => {
+                    staged_v0::tagged_zoned_merge_will_refuse(dataset, segment, &coverage, record)
+                        .await?
+                }
+                Some(_) => false,
+            };
+            if matches_snapshot {
+                return Ok(RoaringBitmap::new());
+            }
         }
     }
 
+    let mut unrecorded_fts = RoaringBitmap::new();
     let standalone_btree = !merging && segment_has_btree_details(segment);
     if let Some(record) = record
         && (record.0.snapshot_version != segment.dataset_version
             || rebased_build
             || standalone_btree
-            || segment_has_inverted_details(segment))
+            || is_fts)
     {
         let direct_build = record.0.snapshot_version == segment.dataset_version;
+        let fts_recorded = is_fts.then(|| {
+            record
+                .0
+                .fragments
+                .iter()
+                .copied()
+                .collect::<RoaringBitmap>()
+        });
         let comparison = if direct_build && rebased_build {
             CoverageComparison::Rebased
         } else {
             CoverageComparison::Endpoints(mode)
         };
-        let covering = if !merging
-            && segment.dataset_version >= dataset.manifest.version
-            && segment_has_inverted_details(segment)
+        let covering = if !merging && segment.dataset_version >= dataset.manifest.version && is_fts
         {
             // Query-time covering projection verifies COVERING_SOURCE in *_docs.lance
             // independently of segment.dataset_version; staged publication reconciles
@@ -1544,7 +1631,7 @@ async fn unverified_coverage(
             &segment.covering_fields
         };
         let indexed = indexed_field_ids(dataset.schema(), &segment.fields, covering)?;
-        coverage -= check_staged_coverage_record(
+        let check = check_staged_coverage_record(
             dataset,
             segment,
             &coverage,
@@ -1554,8 +1641,24 @@ async fn unverified_coverage(
             comparison,
         )
         .await?;
+        coverage -= check.verified;
         if !direct_build || coverage.is_empty() {
             return Ok(coverage);
+        }
+        if is_fts {
+            if !check.unversioned_files {
+                return Ok(coverage);
+            }
+            if let Some(recorded) = fts_recorded {
+                // On stores without object ETags/versions, fall back to the
+                // contiguous history walk only for fragments recorded in the
+                // receipt; extra bits from a widened bitmap remain unverified.
+                unrecorded_fts = &coverage - &recorded;
+                coverage &= &recorded;
+                if coverage.is_empty() {
+                    return Ok(unrecorded_fts);
+                }
+            }
         }
     }
 
@@ -1609,7 +1712,7 @@ async fn unverified_coverage(
         coverage -= built.fragment_bitmap().as_ref();
     }
     if coverage.is_empty() {
-        return Ok(coverage);
+        return Ok(unrecorded_fts);
     }
 
     if resumed.is_none() {
@@ -1651,7 +1754,7 @@ async fn unverified_coverage(
         coverage -=
             super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
     }
-    Ok(coverage)
+    Ok(coverage | unrecorded_fts)
 }
 
 /// Coverage walks of one commit, kept across its attempts so that an attempt
@@ -1948,15 +2051,6 @@ pub(super) async fn normalize_staged_publication(
 ) -> Result<Option<Arc<CompactFragReuseIndex>>> {
     let mut recovered = None;
     for segment in segments {
-        // An unchanged snapshot proves row coverage, but the FTS files may
-        // have been removed or replaced between the build and publication.
-        if segment.dataset_version == dataset.manifest.version
-            && segment_has_inverted_details(segment)
-            && let Some((record, snapshot)) = read_staged_coverage_record(dataset, segment).await?
-        {
-            validate_staged_coverage_record(dataset, segment, &record, snapshot, Some(dataset))
-                .await?;
-        }
         let mut unverified = unverified_staged_coverage(dataset, segment, walks).await?;
         if unverified.is_empty() {
             continue;

@@ -3,13 +3,14 @@
 
 //! Compose mapping readers along fragment lineage to reach live fragments.
 
+use super::frag_reuse_with_stable_row_ids::{JsonTargetSupport, inspect_json_target};
 use super::lifecycle::DerivedIndexListing;
 use crate::Dataset;
 use crate::index::frag_reuse::MissingCoverageReason;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_index::scalar::inverted::is_inverted_details_type;
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexDetailsType, IndexMetadata};
 use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -111,15 +112,19 @@ pub(super) async fn load_indices(
             .into_iter()
             .zip(mapping.segment_coverage(&provenance))
         {
-            // FTS needs tokenizer settings when stored provenance yields no
-            // live coverage. A stored empty bitmap instead denotes withdrawn
-            // coverage, whose stale postings must stay excluded from queries.
-            let has_fts_provenance = super::segment::segment_has_inverted_details(index)
-                && index
-                    .fragment_bitmap
-                    .as_ref()
-                    .is_some_and(|bitmap| !bitmap.is_empty());
-            if coverage.is_empty() && !has_fts_provenance {
+            // FTS and MinHash need index settings (tokenizer / hashing params)
+            // when stored provenance yields no live coverage so queries can fall
+            // back to flat search. A stored empty bitmap instead denotes
+            // withdrawn coverage, whose stale postings/signatures must stay
+            // excluded from queries.
+            let needs_empty_coverage_definition =
+                (super::segment::segment_has_inverted_details(index)
+                    || super::segment::segment_has_minhashlsh_details(index))
+                    && index
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|bitmap| !bitmap.is_empty());
+            if coverage.is_empty() && !needs_empty_coverage_definition {
                 empty_segments.insert(index.uuid);
                 continue;
             }
@@ -198,12 +203,13 @@ pub(super) async fn coverage_membership(
 }
 
 /// Whether [`segment_supports_batch_remapping`] answers for `index`'s type
-/// rather than for its own files: vector and inverted segments are decided by
-/// their file format, the other scalar types by their plugin.
+/// rather than for its own files/target details: vector, inverted, and JSON
+/// segments are decided per segment, the other scalar types by their plugin.
 fn batch_remapping_is_decided_by_type(index: &IndexMetadata) -> bool {
     index.index_details.as_ref().is_some_and(|details| {
         !super::segment::segment_has_vector_details(index)
             && !is_inverted_details_type(&details.type_url)
+            && IndexDetailsType::from_url(&details.type_url) != Some(IndexDetailsType::Json)
     })
 }
 
@@ -226,6 +232,16 @@ pub(crate) async fn segment_supports_batch_remapping(
         return Ok(Some(
             super::frag_reuse_remapping::inverted_supports_batch_remapping(dataset, index).await?,
         ));
+    }
+    if IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json) {
+        return Ok(match inspect_json_target(details) {
+            JsonTargetSupport::Corrupt(_) => None,
+            JsonTargetSupport::Unsupported(_) => Some(false),
+            JsonTargetSupport::Supported {
+                target_supports_batch,
+                ..
+            } => Some(target_supports_batch),
+        });
     }
     Ok(super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
         .get_plugin_by_details(details)
