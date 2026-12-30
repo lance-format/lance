@@ -2139,6 +2139,19 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
         }
     };
     segment.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
+    // Rewriting `METADATA_FILE` invalidates the pre-mutation build receipt;
+    // remove it to model a segment written by a foreign process.
+    dataset
+        .table_state
+        .storage
+        .delete(
+            &dataset
+                .indices_dir()
+                .join(segment.uuid.to_string())
+                .join(crate::index::provenance::STAGED_COVERAGE_FILE),
+        )
+        .await
+        .unwrap();
     dataset
         .apply_commit(
             Transaction::new(
@@ -2323,6 +2336,119 @@ async fn test_optimize_skips_an_index_with_an_unsupported_segment() {
         segments_of(raw_manifest_indices(&dataset).await),
         before,
         "optimize touched a name carrying a segment this build cannot read"
+    );
+    dataset.validate().await.unwrap();
+}
+
+/// Even with a pending fragment-reuse index affecting the readable sibling,
+/// `optimize_indices()` must still leave a mixed-version index name completely
+/// untouched rather than remapping the readable segment and relisting the
+/// newer unsupported sibling.
+#[tokio::test]
+async fn test_optimize_skips_mixed_version_index_with_pending_fri() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+
+    let test_dir = tempfile::tempdir().unwrap();
+    let test_uri = test_dir.path().to_str().unwrap();
+    let reader = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(4), BatchCount::from(2));
+    let mut dataset = Dataset::write(
+        reader,
+        test_uri,
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let zonemap_params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap);
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::ZoneMap,
+            Some("id_idx".into()),
+            &zonemap_params,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Append a larger fragment so deferred compaction rewrites only [0, 1] -> [3]
+    // while leaving fragment [2] untouched for the newer unsupported sibling.
+    let extra = gen_batch()
+        .col("id", array::step_custom::<Int32Type>(100, 1))
+        .into_reader_rows(RowCount::from(10), BatchCount::from(1));
+    dataset.append(extra, None).await.unwrap();
+
+    let readable = manifest_index(&dataset, "id_idx").await;
+    let unsupported_sibling = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        index_version: readable.index_version + 10,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([2])),
+        ..readable
+    };
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![unsupported_sibling],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 8,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let raw_before = raw_manifest_indices(&dataset).await;
+    assert!(
+        raw_before
+            .iter()
+            .any(|idx| idx.name == FRAG_REUSE_INDEX_NAME),
+        "expected a pending fragment reuse index after deferred compaction"
+    );
+    let segments_of = |indices: Vec<IndexMetadata>| {
+        indices
+            .into_iter()
+            .filter(|idx| idx.name == "id_idx")
+            .collect::<Vec<_>>()
+    };
+    let before = segments_of(raw_before);
+    assert_eq!(
+        before.len(),
+        2,
+        "expected mixed readable + unsupported group"
+    );
+    let version_before = dataset.manifest.version;
+
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        dataset.manifest.version, version_before,
+        "catch-up must not commit when the index carries an unsupported segment"
+    );
+    assert_eq!(
+        segments_of(raw_manifest_indices(&dataset).await),
+        before,
+        "optimize touched a mixed-version name under pending FRI"
     );
     dataset.validate().await.unwrap();
 }

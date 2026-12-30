@@ -322,23 +322,25 @@ def test_remove_pop_clear():
         b.pop()
 
 
+@pytest.mark.parametrize("same_operand", [False, True], ids=["iterable", "self"])
 @pytest.mark.parametrize(
-    ("op", "expected"),
+    ("op", "expected", "self_expected"),
     [
-        ("__iand__", {2, 3}),
-        ("__ior__", {1, 2, 3, 4}),
-        ("__isub__", {1}),
-        ("__ixor__", {1, 4}),
+        ("update", {1, 2, 3, 4}, {1, 2, 3}),
+        ("__iand__", {2, 3}, {1, 2, 3}),
+        ("__ior__", {1, 2, 3, 4}, {1, 2, 3}),
+        ("__isub__", {1}, set()),
+        ("__ixor__", {1, 4}, set()),
     ],
 )
-def test_in_place_set_operators(op, expected):
+def test_in_place_set_operators(op, expected, self_expected, same_operand):
     b = Bitmap([1, 2, 3])
     shared = Bitmap(b)
 
-    getattr(b, op)([2, 3, 4])
+    result = getattr(b, op)(b if same_operand else [2, 3, 4])
 
-    assert b == expected
-    # In-place mutation still copies on write, so the alias is untouched.
+    assert result is (None if op == "update" else b)
+    assert b == (self_expected if same_operand else expected)
     assert shared == {1, 2, 3}
 
 

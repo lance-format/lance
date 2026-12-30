@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, SortOptions};
-use async_recursion::async_recursion;
 use datafusion::common::DFSchema;
 use datafusion::logical_expr::{Expr, Operator, col, lit};
 use datafusion::physical_expr::PhysicalSortExpr;
@@ -34,6 +33,7 @@ use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{LexOrdering, Partitioning, PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::projection::ProjectionExec;
+use futures::future::BoxFuture;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
@@ -190,8 +190,17 @@ impl Scanner {
     }
 
     // ANN/KNN search execution node with optional prefilter
-    #[async_recursion]
-    pub(super) async fn vector_search(
+    // Boxed by hand: the lifetime bounds `#[async_recursion]` adds stop rustc from caching
+    // the `Send` proof, which made this slow to compile. See `lance_derive::async_trait`.
+    pub(super) fn vector_search<'a>(
+        &'a self,
+        filter_plan: &'a VectorFilter<'a>,
+        q: &'a Query,
+    ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
+        Box::pin(self.vector_search_impl(filter_plan, q))
+    }
+
+    async fn vector_search_impl(
         &self,
         filter_plan: &VectorFilter<'_>,
         q: &Query,
@@ -1536,8 +1545,16 @@ impl Scanner {
         }
     }
 
-    #[async_recursion]
-    async fn fragments_covered_by_index_query(
+    // Boxed by hand: the lifetime bounds `#[async_recursion]` adds stop rustc from caching
+    // the `Send` proof, which made this slow to compile. See `lance_derive::async_trait`.
+    fn fragments_covered_by_index_query<'a>(
+        &'a self,
+        index_expr: &'a ScalarIndexExpr,
+    ) -> BoxFuture<'a, Result<RoaringBitmap>> {
+        Box::pin(self.fragments_covered_by_index_query_impl(index_expr))
+    }
+
+    async fn fragments_covered_by_index_query_impl(
         &self,
         index_expr: &ScalarIndexExpr,
     ) -> Result<RoaringBitmap> {

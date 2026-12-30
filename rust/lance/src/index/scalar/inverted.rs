@@ -86,9 +86,13 @@ pub(crate) fn covering_training_params(
             .map(|&id| {
                 dataset
                     .schema()
-                    .field_by_id(id)
+                    .fields
+                    .iter()
+                    .find(|field| field.id == id)
                     .map(|field| &field.name)
-                    .ok_or_else(|| Error::invalid_input(format!("no covering field {id}")))
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!("no top-level covering field {id}"))
+                    })
             })
             .collect::<Result<Vec<_>>>()?;
         let mut json: serde_json::Value =

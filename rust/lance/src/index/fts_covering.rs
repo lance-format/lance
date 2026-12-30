@@ -306,6 +306,8 @@ pub fn rebuild_segment<'a>(
             index_details: Some(Arc::new(built.index_details)),
             index_version: built.index_version as i32,
             files: Some(built.files),
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
             ..reference.clone()
         };
         record_build(&mut segment, dataset).await?;

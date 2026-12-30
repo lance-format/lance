@@ -223,23 +223,27 @@ pub trait Shuffler: Send + Sync {
 
 /// Where a shuffler writes its partition files, and who removes them afterwards.
 ///
-/// The owning variant pairs the directory with its guard in one place so the two
+/// The owning variants pair the directory with its guard in one place so the two
 /// cannot drift apart: a shuffler cannot be handed a guard for some directory
 /// other than the one it writes into.
 enum ScratchDir {
     /// The caller owns `output_dir` and cleans it up, e.g. a subdirectory of a
     /// larger staging area.
     CallerOwned(Path),
-    /// The shuffler owns the directory. It is removed once the shuffler and every
-    /// reader that still needs it are dropped.
+    /// The shuffler owns an already-created directory (used by ownership lifetime tests).
+    #[cfg(test)]
     ShufflerOwned {
         output_dir: Path,
         guard: Arc<tempfile::TempDir>,
     },
+    /// Create a temporary directory lazily only if a path-based shuffle runs
+    /// (`spill_store` is `None`). SpillStore-backed shuffles never touch `/tmp`.
+    LazyTemp,
 }
 
 impl ScratchDir {
     /// Take ownership of `scratch`, deriving the output path from it.
+    #[cfg(test)]
     fn owning(scratch: Arc<tempfile::TempDir>) -> Result<Self> {
         Ok(Self::ShufflerOwned {
             output_dir: Path::from_filesystem_path(scratch.path())?,
@@ -247,32 +251,47 @@ impl ScratchDir {
         })
     }
 
-    fn output_dir(&self) -> &Path {
+    /// Resolve a filesystem path and optional ownership guard for path-based
+    /// shuffles (`spill_store` is `None`).
+    fn resolve_for_path_shuffle(&self) -> Result<(Path, Option<Arc<tempfile::TempDir>>)> {
         match self {
-            Self::CallerOwned(output_dir) => output_dir,
-            Self::ShufflerOwned { output_dir, .. } => output_dir,
+            Self::CallerOwned(output_dir) => Ok((output_dir.clone(), None)),
+            #[cfg(test)]
+            Self::ShufflerOwned { output_dir, guard } => {
+                Ok((output_dir.clone(), Some(guard.clone())))
+            }
+            Self::LazyTemp => {
+                let scratch_dir = tempfile::TempDir::new().map_err(|e| {
+                    Error::io(format!(
+                        "failed to create a shuffle scratch directory under {}: {}",
+                        std::env::temp_dir().display(),
+                        e
+                    ))
+                })?;
+                let guard = Arc::new(scratch_dir);
+                let output_dir = Path::from_filesystem_path(guard.path())?;
+                Ok((output_dir, Some(guard)))
+            }
         }
     }
 
-    /// The guard to keep alive, or `None` when the caller owns cleanup.
-    fn guard(&self) -> Option<Arc<tempfile::TempDir>> {
+    /// Logical path prefix for diagnostics when backed by a `SpillStore` (never
+    /// creates a directory on disk).
+    fn diagnostic_dir(&self) -> Path {
         match self {
-            Self::CallerOwned(_) => None,
-            Self::ShufflerOwned { guard, .. } => Some(guard.clone()),
+            Self::CallerOwned(output_dir) => output_dir.clone(),
+            #[cfg(test)]
+            Self::ShufflerOwned { output_dir, .. } => output_dir.clone(),
+            Self::LazyTemp => Path::from("spill"),
         }
     }
 }
 
 pub struct IvfShuffler {
     storage: Arc<Storage>,
-    output_dir: Path,
+    scratch: ScratchDir,
     num_partitions: usize,
     format_version: ConcreteFileVersion,
-
-    /// `Some` when this shuffler owns the directory `output_dir` points at: it is
-    /// removed once this shuffler and every reader it produced are dropped.
-    /// `None` when the caller owns the directory and its cleanup.
-    owned_scratch_dir: Option<Arc<tempfile::TempDir>>,
 
     progress: Arc<dyn crate::progress::IndexBuildProgress>,
 }
@@ -285,10 +304,9 @@ impl IvfShuffler {
     fn new_in(scratch: ScratchDir, num_partitions: usize) -> Self {
         Self {
             storage: Arc::new(Storage::local()),
-            output_dir: scratch.output_dir().clone(),
+            scratch,
             num_partitions,
             format_version: ConcreteFileVersion::V2_0,
-            owned_scratch_dir: scratch.guard(),
             progress: crate::progress::noop_progress(),
         }
     }
@@ -310,38 +328,65 @@ impl Shuffler for IvfShuffler {
         &self,
         data: Box<dyn RecordBatchStream + Unpin + 'static>,
     ) -> Result<Box<dyn ShuffleReader>> {
+        self.shuffle_with_spill_store(data, None).await
+    }
+
+    async fn shuffle_with_spill_store(
+        &self,
+        data: Box<dyn RecordBatchStream + Unpin + 'static>,
+        spill_store: Option<&dyn SpillStore>,
+    ) -> Result<Box<dyn ShuffleReader>> {
         let num_partitions = self.num_partitions;
         let mut partition_sizes = vec![0; num_partitions];
-        let schema = data.schema().without_column(PART_ID_COLUMN);
+        let schema = Arc::new(data.schema().without_column(PART_ID_COLUMN));
+        let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref())?;
         let estimated_row_bytes = estimate_decoded_row_bytes(&schema)?;
-        let mut writers = stream::iter(0..num_partitions)
-            .map(|partition_id| {
-                let part_path = self
-                    .output_dir
-                    .clone()
-                    .join(format!("ivf_{}.lance", partition_id));
-                let spill_path = self
-                    .output_dir
-                    .clone()
-                    .join(format!("ivf_{}.spill", partition_id));
-                let storage = self.storage.clone();
-                let schema = schema.clone();
-                let format_version = self.format_version;
-                async move {
-                    let writer = storage.create(&part_path).await?;
-                    let file_writer = versions::create_writer(
-                        format_version,
-                        writer,
-                        lance_core::datatypes::Schema::try_from(&schema)?,
-                        FileWriterOptions::default(),
-                    )?
-                    .with_page_metadata_spill(storage.clone(), spill_path);
-                    Result::Ok(file_writer)
-                }
-            })
-            .buffered(self.storage.io_parallelism())
-            .try_collect::<Vec<_>>()
-            .await?;
+
+        let (output_dir, scratch_guard) = if spill_store.is_some() {
+            (self.scratch.diagnostic_dir(), None)
+        } else {
+            self.scratch.resolve_for_path_shuffle()?
+        };
+
+        let mut spill_files: Option<Vec<Option<ShuffleFile>>> = if spill_store.is_some() {
+            Some((0..num_partitions).map(|_| None).collect())
+        } else {
+            None
+        };
+
+        let mut writers: Vec<Option<lance_file::writer::FileWriter>> = if spill_store.is_some() {
+            // Allocate partition spills lazily so empty partitions create zero
+            // files and zero file descriptors.
+            (0..num_partitions).map(|_| None).collect()
+        } else {
+            stream::iter(0..num_partitions)
+                .map(|partition_id| {
+                    let part_path = output_dir
+                        .clone()
+                        .join(format!("ivf_{}.lance", partition_id));
+                    let spill_path = output_dir
+                        .clone()
+                        .join(format!("ivf_{}.spill", partition_id));
+                    let storage = self.storage.clone();
+                    let lance_schema = lance_schema.clone();
+                    let format_version = self.format_version;
+                    async move {
+                        let writer = storage.create(&part_path).await?;
+                        let file_writer = versions::create_writer(
+                            format_version,
+                            writer,
+                            lance_schema,
+                            FileWriterOptions::default(),
+                        )?
+                        .with_page_metadata_spill(storage.clone(), spill_path);
+                        Result::Ok(Some(file_writer))
+                    }
+                })
+                .buffered(self.storage.io_parallelism())
+                .try_collect::<Vec<_>>()
+                .await?
+        };
+
         let mut parallel_sort_stream = data
             .map(|batch| {
                 spawn_cpu(move || {
@@ -387,42 +432,84 @@ impl Shuffler for IvfShuffler {
             let (shuffled, loss) = shuffled?;
             total_loss += loss;
 
-            let mut futs = Vec::new();
-            for (part_id, (writer, batches)) in writers.iter_mut().zip(shuffled.iter()).enumerate()
-            {
-                if !batches.is_empty() {
+            if let Some(store) = spill_store {
+                let files = spill_files
+                    .as_mut()
+                    .expect("spill_files initialized when spill_store is Some");
+                for (part_id, batches) in shuffled.iter().enumerate() {
+                    if batches.is_empty() {
+                        continue;
+                    }
+                    if writers[part_id].is_none() {
+                        let mut sf = ShuffleFile::new(
+                            output_dir.clone().join(format!("ivf_{}.lance", part_id)),
+                        );
+                        let object_writer = sf.create(&self.storage, Some(store)).await?;
+                        let file_writer = versions::create_writer(
+                            self.format_version,
+                            object_writer,
+                            lance_schema.clone(),
+                            FileWriterOptions::default(),
+                        )?;
+                        files[part_id] = Some(sf);
+                        writers[part_id] = Some(file_writer);
+                    }
+                    let writer = writers[part_id]
+                        .as_mut()
+                        .expect("partition writer initialized above");
                     let rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
                     partition_sizes[part_id] += rows;
                     num_rows += rows as u64;
-                    futs.push(writer.write_batches(batches.iter()));
+                    writer.write_batches(batches.iter()).await?;
+                    writer.spill_page_metadata_if_needed(store).await?;
                 }
+            } else {
+                let mut futs = Vec::new();
+                for (part_id, (writer_opt, batches)) in
+                    writers.iter_mut().zip(shuffled.iter()).enumerate()
+                {
+                    if !batches.is_empty() {
+                        let rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
+                        partition_sizes[part_id] += rows;
+                        num_rows += rows as u64;
+                        let writer = writer_opt
+                            .as_mut()
+                            .expect("path-based partition writer initialized upfront");
+                        futs.push(writer.write_batches(batches.iter()));
+                    }
+                }
+                try_join_all(futs).await?;
             }
-            try_join_all(futs).await?;
 
             self.progress.stage_progress("shuffle", num_rows).await?;
         }
 
-        // finish all writers
-        for writer in writers.iter_mut() {
+        // Finish and drop all active writers before constructing the reader so
+        // every Spill handle satisfies write-before-read.
+        for mut writer in writers.into_iter().flatten() {
             writer.finish().await?;
         }
 
-        Ok(Box::new(
-            IvfShufflerReader::new(
-                self.storage.clone(),
-                self.output_dir.clone(),
-                partition_sizes,
-                total_loss,
-            )
-            .with_estimated_row_bytes(estimated_row_bytes)
-            .with_scratch_dir_guard(self.owned_scratch_dir.clone()),
-        ))
+        let mut reader = IvfShufflerReader::new(
+            self.storage.clone(),
+            output_dir,
+            partition_sizes,
+            total_loss,
+        )
+        .with_estimated_row_bytes(estimated_row_bytes)
+        .with_scratch_dir_guard(scratch_guard);
+        if let Some(files) = spill_files {
+            reader = reader.with_spill_files(files, schema);
+        }
+        Ok(Box::new(reader))
     }
 }
 
 pub struct IvfShufflerReader {
     scheduler: Arc<ScanScheduler>,
     output_dir: Path,
+    files: Option<Vec<Option<ShuffleFile>>>,
+    empty_schema: Option<Arc<Schema>>,
     partition_sizes: Vec<usize>,
     estimated_row_bytes: Option<usize>,
     loss: f64,
@@ -447,11 +534,23 @@ impl IvfShufflerReader {
         Self {
             scheduler,
             output_dir,
+            files: None,
+            empty_schema: None,
             partition_sizes,
             estimated_row_bytes: None,
             loss,
             _scratch_dir_guard: None,
         }
+    }
+
+    fn with_spill_files(
+        mut self,
+        files: Vec<Option<ShuffleFile>>,
+        empty_schema: Arc<Schema>,
+    ) -> Self {
+        self.files = Some(files);
+        self.empty_schema = Some(empty_schema);
+        self
     }
 
     /// Tie the lifetime of an owned scratch directory to this reader. Pass `None`
@@ -477,21 +576,37 @@ impl ShuffleReader for IvfShufflerReader {
             return Ok(None);
         }
 
-        let partition_path = self
-            .output_dir
-            .clone()
-            .join(format!("ivf_{}.lance", partition_id));
+        let reader = if let Some(files) = &self.files {
+            match &files[partition_id] {
+                Some(file) => file.open(&self.scheduler).await?,
+                None => {
+                    let schema = self
+                        .empty_schema
+                        .clone()
+                        .ok_or_else(|| Error::internal("missing schema for empty partition"))?;
+                    return Ok(Some(Box::new(RecordBatchStreamAdapter::new(
+                        schema,
+                        stream::empty(),
+                    ))));
+                }
+            }
+        } else {
+            let partition_path = self
+                .output_dir
+                .clone()
+                .join(format!("ivf_{}.lance", partition_id));
 
-        let reader = FileReader::try_open(
-            self.scheduler
-                .open_file(&partition_path, &CachedFileSize::unknown())
-                .await?,
-            None,
-            Arc::<DecoderPlugins>::default(),
-            &LanceCache::no_cache(),
-            FileReaderOptions::default(),
-        )
-        .await?;
+            FileReader::try_open(
+                self.scheduler
+                    .open_file(&partition_path, &CachedFileSize::unknown())
+                    .await?,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                FileReaderOptions::default(),
+            )
+            .await?
+        };
         let schema: Schema = reader.schema().as_ref().into();
         let row_bytes = self
             .estimated_row_bytes
@@ -614,15 +729,8 @@ pub fn create_owned_ivf_shuffler(
     format_version: ConcreteFileVersion,
     progress: Option<Arc<dyn crate::progress::IndexBuildProgress>>,
 ) -> Result<Box<dyn Shuffler>> {
-    let scratch_dir = tempfile::TempDir::new().map_err(|e| {
-        Error::io(format!(
-            "failed to create a shuffle scratch directory under {}: {}",
-            std::env::temp_dir().display(),
-            e
-        ))
-    })?;
     Ok(create_shuffler(
-        ScratchDir::owning(Arc::new(scratch_dir))?,
+        ScratchDir::LazyTemp,
         num_partitions,
         format_version,
         progress,
@@ -771,14 +879,9 @@ fn shuffle_batch_bytes() -> usize {
 /// Then we read those ranges from the data file.
 pub struct TwoFileShuffler {
     storage: Arc<Storage>,
-    output_dir: Path,
+    scratch: ScratchDir,
     num_partitions: usize,
     batch_size_bytes: usize,
-
-    /// `Some` when this shuffler owns the directory `output_dir` points at: it is
-    /// removed once this shuffler and every reader it produced are dropped.
-    /// `None` when the caller owns the directory and its cleanup.
-    owned_scratch_dir: Option<Arc<tempfile::TempDir>>,
 
     progress: Arc<dyn crate::progress::IndexBuildProgress>,
 }
@@ -791,10 +894,9 @@ impl TwoFileShuffler {
     fn new_in(scratch: ScratchDir, num_partitions: usize) -> Self {
         Self {
             storage: Arc::new(Storage::local()),
-            output_dir: scratch.output_dir().clone(),
+            scratch,
             num_partitions,
             batch_size_bytes: shuffle_batch_bytes(),
-            owned_scratch_dir: scratch.guard(),
             progress: crate::progress::noop_progress(),
         }
     }
@@ -914,25 +1016,35 @@ impl Shuffler for TwoFileShuffler {
         let offsets_schema = OFFSETS_SCHEMA.clone();
         let batch_size_bytes = self.batch_size_bytes;
 
-        // Page metadata still uses the file writer's local sidecars.
-        let mut files = ShuffleFiles::from(self.output_dir.clone());
-        let spill_path = self.output_dir.clone().join("shuffle_data.spill");
+        let (output_dir, scratch_guard) = if spill_store.is_some() {
+            (self.scratch.diagnostic_dir(), None)
+        } else {
+            self.scratch.resolve_for_path_shuffle()?
+        };
+
+        let mut files = ShuffleFiles::from(output_dir.clone());
         let writer = files.data.create(&self.storage, spill_store).await?;
         let mut file_writer = versions::v2_1::create_writer(
             writer,
             lance_core::datatypes::Schema::try_from(&schema)?,
             Default::default(),
-        )?
-        .with_page_metadata_spill(self.storage.clone(), spill_path);
+        )?;
+        if spill_store.is_none() {
+            let spill_path = output_dir.clone().join("shuffle_data.spill");
+            file_writer = file_writer.with_page_metadata_spill(self.storage.clone(), spill_path);
+        }
 
-        let spill_path = self.output_dir.clone().join("shuffle_offsets.spill");
         let writer = files.offsets.create(&self.storage, spill_store).await?;
         let mut offsets_writer = versions::v2_1::create_writer(
             writer,
             lance_core::datatypes::Schema::try_from(offsets_schema.as_ref())?,
             Default::default(),
-        )?
-        .with_page_metadata_spill(self.storage.clone(), spill_path);
+        )?;
+        if spill_store.is_none() {
+            let spill_path = output_dir.clone().join("shuffle_offsets.spill");
+            offsets_writer =
+                offsets_writer.with_page_metadata_spill(self.storage.clone(), spill_path);
+        }
 
         let mut num_batches: u64 = 0;
         let mut partition_counts: Vec<u64> = vec![0; num_partitions];
@@ -967,6 +1079,7 @@ impl Shuffler for TwoFileShuffler {
                     num_partitions,
                     global_row_count,
                     &mut written_offsets,
+                    spill_store,
                 )
                 .await?;
                 acc_bytes = 0;
@@ -991,6 +1104,7 @@ impl Shuffler for TwoFileShuffler {
                 num_partitions,
                 global_row_count,
                 &mut written_offsets,
+                spill_store,
             )
             .await?;
             for (p, c) in counts.iter().enumerate() {
@@ -1003,9 +1117,11 @@ impl Shuffler for TwoFileShuffler {
                 .await?;
         }
 
-        // Finish files
+        // Finish and drop writers before opening Spill readers.
         file_writer.finish().await?;
         offsets_writer.finish().await?;
+        drop(file_writer);
+        drop(offsets_writer);
 
         TwoFileShuffleReader::try_new_with_preload_limit(
             self.storage.clone(),
@@ -1014,7 +1130,7 @@ impl Shuffler for TwoFileShuffler {
             num_batches,
             partition_counts,
             total_loss,
-            self.owned_scratch_dir.clone(),
+            scratch_guard,
             max_preloaded_offsets_bytes,
             written_offsets.into_offsets(),
         )
@@ -1026,6 +1142,7 @@ impl Shuffler for TwoFileShuffler {
 /// and offsets files.
 ///
 /// Returns `(total_rows_written, per_partition_row_counts)`.
+#[allow(clippy::too_many_arguments)]
 async fn flush_shuffle_batch(
     accumulated: Vec<RecordBatch>,
     file_writer: &mut versions::v2_1::Writer,
@@ -1034,6 +1151,7 @@ async fn flush_shuffle_batch(
     num_partitions: usize,
     global_row_count: u64,
     written_offsets: &mut BoundedWrittenOffsets,
+    spill_store: Option<&dyn SpillStore>,
 ) -> Result<(u64, Vec<u64>)> {
     // Clone part-id columns into the CPU task (cheap: Arc ref bump, not data copy).
     let part_id_cols: Vec<UInt32Array> = accumulated
@@ -1074,6 +1192,9 @@ async fn flush_shuffle_batch(
     for chunk in interleave_indices.chunks(SHUFFLE_WRITE_CHUNK_ROWS) {
         let out = interleave_batches(&source_batches, chunk)?;
         file_writer.write_batch(&out).await?;
+        if let Some(store) = spill_store {
+            file_writer.spill_page_metadata_if_needed(store).await?;
+        }
     }
 
     // Compute cumulative end-row offsets (adjusted by global position) and write
@@ -1098,6 +1219,9 @@ async fn flush_shuffle_batch(
         vec![Arc::new(UInt64Array::from(adjusted_offsets))],
     )?;
     offsets_writer.write_batch(&offsets_batch).await?;
+    if let Some(store) = spill_store {
+        offsets_writer.spill_page_metadata_if_needed(store).await?;
+    }
 
     Ok((total_rows, batch_partition_counts))
 }
@@ -3659,5 +3783,205 @@ mod tests {
         let (indices, counts) = sort_to_interleave_indices(&[&col0, &col1], 1).unwrap();
         assert_eq!(counts, vec![3]);
         assert_eq!(indices, vec![(0, 0), (0, 1), (1, 0)]);
+    }
+
+    #[tokio::test]
+    async fn test_owned_shuffler_spill_store_lazy_dir_and_cleanup() {
+        let spill_parent = tempfile::TempDir::new().unwrap();
+        let store = LocalSpillStore::new()
+            .unwrap()
+            .with_parent_dir(spill_parent.path());
+        let metrics = store.metrics();
+
+        let shuffler = create_owned_ivf_shuffler(4, ConcreteFileVersion::V2_1, None).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(PART_ID_COLUMN, DataType::UInt32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(vec![0, 2, 0, 3, 2])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])),
+            ],
+        )
+        .unwrap();
+        let stream: Box<dyn RecordBatchStream + Unpin + 'static> =
+            Box::new(lance_io::stream::RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter(vec![Ok(batch)]),
+            ));
+        let reader = shuffler
+            .shuffle_with_spill_store(stream, Some(&store))
+            .await
+            .unwrap();
+        // Below 256 KiB metadata threshold: exactly 2 spill files (data + offsets), 0 local temp dirs.
+        // Offsets are preloaded into RAM for tiny shuffles, so only the data spill remains live.
+        assert_eq!(metrics.snapshot().files_created, 2);
+        assert_eq!(metrics.snapshot().live_files, 1);
+        assert_eq!(reader.partition_size(0).unwrap(), 2);
+        assert_eq!(reader.partition_size(1).unwrap(), 0);
+        assert_eq!(reader.partition_size(2).unwrap(), 2);
+        assert_eq!(reader.partition_size(3).unwrap(), 1);
+        assert!(reader.read_partition(1).await.unwrap().is_none());
+
+        let p0_batches: Vec<RecordBatch> = reader
+            .read_partition(0)
+            .await
+            .unwrap()
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let p0_vals: Vec<i32> = p0_batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("val")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(p0_vals, vec![10, 30]);
+
+        drop(reader);
+        let usage = metrics.snapshot();
+        assert_eq!(usage.live_files, 0, "{usage:?}");
+        assert_eq!(usage.charged_bytes, 0, "{usage:?}");
+    }
+
+    #[tokio::test]
+    async fn test_legacy_ivf_shuffler_spill_store_lazy_partitions_and_disk_cap() {
+        let spill_parent = tempfile::TempDir::new().unwrap();
+        let store = LocalSpillStore::new()
+            .unwrap()
+            .with_parent_dir(spill_parent.path());
+        let metrics = store.metrics();
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(PART_ID_COLUMN, DataType::UInt32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        // Only partitions 1 and 5 receive rows out of 8 partitions.
+        let batch1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(vec![1, 5, 1])),
+                Arc::new(Int32Array::from(vec![100, 500, 101])),
+            ],
+        )
+        .unwrap();
+        let batch2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(vec![5])),
+                Arc::new(Int32Array::from(vec![501])),
+            ],
+        )
+        .unwrap();
+
+        let shuffler = IvfShuffler::new_in(ScratchDir::LazyTemp, 8);
+        let stream: Box<dyn RecordBatchStream + Unpin + 'static> =
+            Box::new(lance_io::stream::RecordBatchStreamAdapter::new(
+                schema.clone(),
+                futures::stream::iter(vec![Ok(batch1.clone()), Ok(batch2)]),
+            ));
+        let reader = shuffler
+            .shuffle_with_spill_store(stream, Some(&store))
+            .await
+            .unwrap();
+
+        // Lazy per-partition allocation: only the 2 non-empty partitions allocate spill files.
+        assert_eq!(metrics.snapshot().files_created, 2);
+        assert_eq!(metrics.snapshot().live_files, 2);
+        for pid in 0..8 {
+            match pid {
+                1 => {
+                    assert_eq!(reader.partition_size(pid).unwrap(), 2);
+                    let batches: Vec<RecordBatch> = reader
+                        .read_partition(pid)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .try_collect()
+                        .await
+                        .unwrap();
+                    let vals: Vec<i32> = batches
+                        .iter()
+                        .flat_map(|b| {
+                            b.column_by_name("val")
+                                .unwrap()
+                                .as_primitive::<arrow_array::types::Int32Type>()
+                                .values()
+                                .iter()
+                                .copied()
+                        })
+                        .collect();
+                    assert_eq!(vals, vec![100, 101]);
+                }
+                5 => {
+                    assert_eq!(reader.partition_size(pid).unwrap(), 2);
+                    let batches: Vec<RecordBatch> = reader
+                        .read_partition(pid)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .try_collect()
+                        .await
+                        .unwrap();
+                    let vals: Vec<i32> = batches
+                        .iter()
+                        .flat_map(|b| {
+                            b.column_by_name("val")
+                                .unwrap()
+                                .as_primitive::<arrow_array::types::Int32Type>()
+                                .values()
+                                .iter()
+                                .copied()
+                        })
+                        .collect();
+                    assert_eq!(vals, vec![500, 501]);
+                }
+                _ => {
+                    assert_eq!(reader.partition_size(pid).unwrap(), 0);
+                    let empty_batches: Vec<RecordBatch> = reader
+                        .read_partition(pid)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .try_collect()
+                        .await
+                        .unwrap();
+                    assert!(empty_batches.is_empty());
+                }
+            }
+        }
+        drop(reader);
+        assert_eq!(metrics.snapshot().live_files, 0);
+        assert_eq!(metrics.snapshot().charged_bytes, 0);
+
+        // Zero-byte disk cap fails with DiskCapExceeded and leaves 0 live files.
+        let capped = LocalSpillStore::with_cap(0).unwrap();
+        let capped_metrics = capped.metrics();
+        let shuffler = IvfShuffler::new_in(ScratchDir::LazyTemp, 8);
+        let stream: Box<dyn RecordBatchStream + Unpin + 'static> =
+            Box::new(lance_io::stream::RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter(vec![Ok(batch1)]),
+            ));
+        let Err(err) = shuffler
+            .shuffle_with_spill_store(stream, Some(&capped))
+            .await
+        else {
+            panic!("expected DiskCapExceeded");
+        };
+        assert!(
+            matches!(err, Error::DiskCapExceeded { cap_bytes: 0, .. }),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(capped_metrics.snapshot().live_files, 0);
+        assert_eq!(capped_metrics.snapshot().charged_bytes, 0);
     }
 }

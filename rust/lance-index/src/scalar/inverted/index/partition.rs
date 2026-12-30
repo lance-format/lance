@@ -938,11 +938,18 @@ impl InvertedPartition {
             // `posting_len_for_token` count the unrestricted path uses.
             let posting = self
                 .inverted_list
-                .posting_list(token_id, false, metrics.unwrap_or(&NoOpMetricsCollector))
+                .query_posting(token_id, false, metrics.unwrap_or(&NoOpMetricsCollector))
                 .await?;
             let mut rows = RoaringTreemap::new();
             match (&posting, &stale_docs) {
-                (PostingList::Compressed(posting), Some((doc_ids, addresses))) => {
+                (QueryPosting::Singleton(singleton), Some((doc_ids, addresses))) => {
+                    let mut idx = doc_ids.partition_point(|&doc| doc < singleton.doc_id);
+                    while doc_ids.get(idx) == Some(&singleton.doc_id) {
+                        rows.insert(addresses[idx]);
+                        idx += 1;
+                    }
+                }
+                (QueryPosting::Compressed(posting), Some((doc_ids, addresses))) => {
                     for (address, contained) in addresses.iter().zip(posting.contains_each(doc_ids))
                     {
                         if contained {
@@ -951,6 +958,7 @@ impl InvertedPartition {
                     }
                 }
                 _ => {
+                    let posting = posting.into_posting_list();
                     for (row_id, _) in live_posting_rows(&posting, &docs, is_legacy) {
                         if stale.contains(row_id) {
                             rows.insert(row_id);
@@ -1639,12 +1647,12 @@ impl InvertedPartition {
                     let posting = match read_policy {
                         PostingReadPolicy::ReadAhead => {
                             self.inverted_list
-                                .posting_list(token_id, read_positions, metrics)
+                                .query_posting(token_id, read_positions, metrics)
                                 .await?
                         }
                         PostingReadPolicy::CacheAwareExact => {
                             self.inverted_list
-                                .posting_list_with_policy(
+                                .query_posting_with_policy(
                                     token_id,
                                     read_positions,
                                     metrics,
@@ -1686,17 +1694,12 @@ impl InvertedPartition {
             // The preceding source reads and decoder staging belong to the reader.
             let allocations = loaded_postings
                 .iter()
-                .map(|(_, _, _, posting)| match posting {
-                    PostingList::Compressed(posting) => posting.allocations(),
-                    PostingList::Plain(_) => Default::default(),
-                })
+                .map(|(_, _, _, posting)| posting.allocations())
                 .collect::<Vec<_>>();
             let strict = index_payload_budget(self.store.as_ref()).is_some();
             let pins = memory.pin_postings(&allocations, strict)?;
             for ((_, _, _, posting), pins) in loaded_postings.iter_mut().zip(pins) {
-                if let PostingList::Compressed(posting) = posting {
-                    posting.pin_for_query(pins);
-                }
+                posting.pin_for_query(pins);
             }
         }
 
@@ -1711,7 +1714,7 @@ impl InvertedPartition {
             && (is_same_position_union_eager
                 || loaded_postings
                     .iter()
-                    .any(|(_, _, _, posting)| matches!(posting, PostingList::Plain(_))))
+                    .any(|(_, _, _, posting)| matches!(posting, QueryPosting::Plain(_))))
         {
             let io_stats = metrics.io_stats().map(|s| s.recorder());
             Some(match &self.docs {
@@ -3305,7 +3308,7 @@ impl InvertedPartition {
 pub(super) struct FetchedPostings {
     /// `(token_id, token_index, position, posting)` sorted by
     /// `(position, token_id)`; `token_index` indexes the fetched `Tokens`.
-    postings: Vec<(u32, usize, u32, PostingList)>,
+    postings: Vec<(u32, usize, u32, QueryPosting)>,
     num_docs: usize,
     is_and_query: bool,
     is_phrase_query: bool,
@@ -3327,8 +3330,8 @@ impl FetchedPostings {
             .iter()
             .fold(0usize, |total, (_, _, _, posting)| {
                 let bytes = match posting {
-                    PostingList::Plain(posting) => posting.row_ids.len().saturating_mul(12),
-                    PostingList::Compressed(posting) => {
+                    QueryPosting::Plain(posting) => posting.row_ids.len().saturating_mul(12),
+                    QueryPosting::Compressed(posting) => {
                         let positions = match &posting.positions {
                             Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
                                 positions.get_buffer_memory_size()
@@ -3348,6 +3351,15 @@ impl FetchedPostings {
                             .saturating_add(positions)
                             .saturating_add(impacts)
                     }
+                    QueryPosting::Singleton(posting) => match &posting.positions {
+                        Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
+                            positions.get_buffer_memory_size()
+                        }
+                        Some(CompressedPositionStorage::SharedStream(positions)) => {
+                            positions.size()
+                        }
+                        None => 0,
+                    },
                 };
                 total.saturating_add(bytes)
             })
@@ -3363,8 +3375,8 @@ impl FetchedPostings {
             .iter()
             .fold(0usize, |total, (_, _, _, posting)| {
                 let bytes = match posting {
-                    PostingList::Plain(posting) => posting.deep_size_of_children(&mut context),
-                    PostingList::Compressed(posting) => {
+                    QueryPosting::Plain(posting) => posting.deep_size_of_children(&mut context),
+                    QueryPosting::Compressed(posting) => {
                         let positions = match &posting.positions {
                             Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
                                 super::cache::retained_cache_bytes(positions, &mut context)
@@ -3381,6 +3393,15 @@ impl FetchedPostings {
                             .saturating_add(positions)
                             .saturating_add(impacts)
                     }
+                    QueryPosting::Singleton(posting) => match &posting.positions {
+                        Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
+                            super::cache::retained_cache_bytes(positions, &mut context)
+                        }
+                        Some(CompressedPositionStorage::SharedStream(positions)) => {
+                            positions.size()
+                        }
+                        None => 0,
+                    },
                 };
                 total.saturating_add(bytes)
             })
@@ -3549,9 +3570,12 @@ impl FetchedPostings {
             let (token_id, token_index, posting) = if group.len() == 1 {
                 group.pop().expect("single-item group must exist")
             } else if !is_same_position_union_eager
-                && group
-                    .iter()
-                    .all(|(_, _, posting)| matches!(posting, PostingList::Compressed(_)))
+                && group.iter().all(|(_, _, posting)| {
+                    matches!(
+                        posting,
+                        QueryPosting::Compressed(_) | QueryPosting::Singleton(_)
+                    )
+                })
             {
                 let token = tokens.get_token(group[0].1).to_owned();
                 let first_term_index = next_term_index;
@@ -3613,7 +3637,11 @@ impl FetchedPostings {
                 let token = tokens.get_token(group[0].1).to_owned();
                 let first_term_index = next_term_index;
                 let mut terms = FtsSearchResults::with_capacity(group.len(), memory)?;
-                for (_, token_index, posting) in &group {
+                let postings = group
+                    .into_iter()
+                    .map(|(_, token_index, posting)| (token_index, posting.into_posting_list()))
+                    .collect::<Vec<_>>();
+                for (token_index, posting) in &postings {
                     terms.rows.push(
                         GroupedTermScorer::for_query(
                             impact_scorer.query_weight(tokens.get_token(*token_index)),
@@ -3647,9 +3675,9 @@ impl FetchedPostings {
                     query_weights: terms.iter().map(GroupedTermScorer::query_weight).collect(),
                     _terms_memory: terms_memory,
                 });
-                let postings = group
+                let postings = postings
                     .into_iter()
-                    .map(|(_, _, posting)| posting)
+                    .map(|(_, posting)| posting)
                     .collect::<Vec<_>>();
                 let docs = docs_for_union.as_ref().ok_or_else(|| {
                     Error::index("union docs were not loaded for grouped query terms".to_string())
@@ -3750,7 +3778,7 @@ mod tests {
             None,
         ));
         let fetched = FetchedPostings {
-            postings: vec![(0, 0, 0, posting.clone()), (1, 1, 1, posting)],
+            postings: vec![(0, 0, 0, posting.clone().into()), (1, 1, 1, posting.into())],
             num_docs: 1,
             is_and_query: true,
             is_phrase_query: false,

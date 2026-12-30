@@ -690,6 +690,102 @@ fn for_each_entry_pair(bytes: &[u8], mut visit: impl FnMut(u32, u32)) -> Result<
     Ok(())
 }
 
+/// Maximum encoded size of a canonical singleton impact entry:
+/// `doc_up_to` (<= 5 B) + `pair_count = 1` (1 B) + `packed_freq_delta` (<= 5 B)
+/// + optional explicit norm byte (<= 1 B) <= 12 bytes.
+pub const MAX_SINGLETON_IMPACT_ENTRY_BYTES: usize = 16;
+
+/// Encode a canonical singleton (`df = 1`) impact entry into a stack buffer.
+#[inline]
+pub fn encode_singleton_impact_entry_into(
+    doc_id: u32,
+    frequency: u32,
+    norm: u8,
+    out: &mut [u8; MAX_SINGLETON_IMPACT_ENTRY_BYTES],
+) -> usize {
+    debug_assert!(frequency >= 1);
+    let mut len = 0usize;
+    let mut v = doc_id;
+    while v >= 0x80 {
+        out[len] = (v as u8) | 0x80;
+        v >>= 7;
+        len += 1;
+    }
+    out[len] = v as u8;
+    len += 1;
+
+    // pair_count = 1
+    out[len] = 1;
+    len += 1;
+
+    let has_explicit_norm_delta = norm != 1;
+    let mut packed = (u64::from(frequency - 1) << 1) | u64::from(has_explicit_norm_delta);
+    while packed >= 0x80 {
+        out[len] = (packed as u8) | 0x80;
+        packed >>= 7;
+        len += 1;
+    }
+    out[len] = packed as u8;
+    len += 1;
+
+    if has_explicit_norm_delta {
+        out[len] = norm;
+        len += 1;
+    }
+    len
+}
+
+/// Decode a canonical singleton impact pair (`level0 == level1`) only if both
+/// entries are identical, match `(expected_doc_id, expected_frequency)`, and
+/// match canonical re-encoding byte-for-byte.
+#[inline]
+pub fn decode_canonical_singleton_impact_entry(
+    entry0: &[u8],
+    entry1: &[u8],
+    expected_doc_id: u32,
+    expected_frequency: u32,
+) -> Option<u8> {
+    if expected_frequency == 0
+        || entry0 != entry1
+        || entry0.len() > MAX_SINGLETON_IMPACT_ENTRY_BYTES
+    {
+        return None;
+    }
+    let mut offset = 0usize;
+    let doc_up_to = super::encoding::decode_varint_u32(entry0, &mut offset).ok()?;
+    let pair_count = super::encoding::decode_varint_u32(entry0, &mut offset).ok()?;
+    if doc_up_to != expected_doc_id || pair_count != 1 {
+        return None;
+    }
+    let packed_freq_delta = decode_varint_u64(entry0, &mut offset).ok()?;
+    let freq_delta_minus_one = u32::try_from(packed_freq_delta >> 1).ok()?;
+    let freq = freq_delta_minus_one.checked_add(1)?;
+    if freq != expected_frequency {
+        return None;
+    }
+    let norm = if packed_freq_delta & 1 != 0 {
+        let byte = *entry0.get(offset)?;
+        offset += 1;
+        byte
+    } else {
+        1
+    };
+    if offset != entry0.len() {
+        return None;
+    }
+    let mut reencoded = [0u8; MAX_SINGLETON_IMPACT_ENTRY_BYTES];
+    let reencoded_len = encode_singleton_impact_entry_into(
+        expected_doc_id,
+        expected_frequency,
+        norm,
+        &mut reencoded,
+    );
+    if &reencoded[..reencoded_len] != entry0 {
+        return None;
+    }
+    Some(norm)
+}
+
 #[inline]
 fn encode_varint_u64(dst: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {

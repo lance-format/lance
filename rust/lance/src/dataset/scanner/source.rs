@@ -463,6 +463,12 @@ impl Scanner {
                 read_options.with_materialization_readahead_bytes(materialization_readahead_bytes);
         }
 
+        read_options.use_scalar_index = self.use_scalar_index;
+        if !self.ignored_scalar_index_names.is_empty() {
+            read_options.ignored_scalar_index_names =
+                Arc::new(self.ignored_scalar_index_names.clone());
+        }
+
         Ok(read_options)
     }
 
@@ -1069,10 +1075,11 @@ impl Scanner {
         index_expr: &ScalarIndexExpr,
         fragments: impl IntoIterator<Item = &'a Fragment> + Clone,
     ) -> Result<IndexVisibility> {
-        if fragments
-            .clone()
-            .into_iter()
-            .all(|fragment| fragment.overlays.is_empty())
+        if !self.dataset.manifest.uses_stable_row_ids()
+            && fragments
+                .clone()
+                .into_iter()
+                .all(|fragment| fragment.overlays.is_empty())
         {
             return Ok(IndexVisibility::from_physical_rows(
                 self.dataset.clone(),

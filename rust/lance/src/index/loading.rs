@@ -920,6 +920,17 @@ async fn resolve_query_parsers(
             }
             let mut segment = pending.index.clone();
             segment.fragment_bitmap = Some(coverage);
+            if super::provenance::legacy_row_id_coverage_requires_verification(&segment) {
+                dataset
+                    .apply_legacy_row_id_withdrawals(std::slice::from_mut(&mut segment))
+                    .await?;
+                if segment
+                    .effective_fragment_bitmap(dataset.fragment_bitmap())
+                    .is_none_or(|b| b.is_empty())
+                {
+                    continue;
+                }
+            }
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
         } else if dataset.manifest().uses_stable_row_ids()
             && super::provenance::plain_fts_coverage_requires_verification(pending.index)
@@ -955,7 +966,40 @@ async fn resolve_query_parsers(
             dataset
                 .verify_fts_coverage(std::slice::from_mut(&mut segment))
                 .await?;
+            if segment
+                .effective_fragment_bitmap(dataset.fragment_bitmap())
+                .is_none_or(|b| b.is_empty())
+            {
+                continue;
+            }
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
+        } else if dataset.manifest().uses_stable_row_ids()
+            && super::provenance::legacy_row_id_coverage_requires_verification(pending.index)
+        {
+            if let Some(filter) = filter
+                && !dataset.index_key_referenced(pending.index, &filter.column_refs())
+            {
+                continue;
+            }
+            if matches!(planning, ScalarIndexPlanning::MetadataOnly) {
+                if super::provenance::legacy_row_id_has_suspect_fragments(dataset, pending.index) {
+                    return Ok(None);
+                }
+                union_fragment_bitmap(fragment_bitmaps, &pending.field_path, pending.index);
+            } else {
+                let mut segment = pending.index.clone();
+                dataset
+                    .apply_legacy_row_id_withdrawals(std::slice::from_mut(&mut segment))
+                    .await?;
+                let Some(coverage) = segment
+                    .effective_fragment_bitmap(dataset.fragment_bitmap())
+                    .filter(|b| !b.is_empty())
+                else {
+                    continue;
+                };
+                segment.fragment_bitmap = Some(coverage);
+                union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
+            }
         } else {
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, pending.index);
         }
@@ -1105,6 +1149,8 @@ impl Dataset {
                         IndexDetailsType::from_url(&details.type_url)
                             == Some(IndexDetailsType::Json)
                     })
+                    || (self.manifest.uses_stable_row_ids()
+                        && super::provenance::legacy_row_id_coverage_requires_verification(index))
             })
             .map(|index| &index.name)
             .collect();

@@ -10,6 +10,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_table::format::RowIdMeta;
+use lance_table::rowids::prepared::duplicate_live_row_id;
 use lance_table::rowids::{
     InlineRowIdSpan, inspect_inline_row_id_span, read_row_ids, segment::U64Segment,
 };
@@ -279,9 +280,7 @@ async fn lookup_inline_row_id(
         if let Some(address) = candidate
             && live.replace(address).is_some()
         {
-            return Err(Error::internal(format!(
-                "row id index corrupt: stable row id {row_id} is live in multiple fragments"
-            )));
+            return Err(duplicate_live_row_id(row_id));
         }
     }
     Ok(Some(live))

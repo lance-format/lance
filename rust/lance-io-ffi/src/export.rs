@@ -4,10 +4,16 @@
 //! Provider side: serve object stores through the C interface.
 //!
 //! Implement [`ExportProvider`] and wrap it with [`ExportedProvider::new`], which takes the
-//! multi-thread runtime the provider runs its I/O on. The exporter keeps every promise of the
-//! interface for you: each operation runs on that runtime and completes exactly once, including
-//! when the host cancels it, when provider code panics and when the runtime shuts down; every
-//! buffer it hands out is freed by this side's code; and no panic crosses the boundary.
+//! multi-thread runtime the provider runs its I/O on, or with
+//! [`ExportedProvider::new_with_handle`], which runs it on a multi-thread runtime the caller
+//! already owns. The exporter keeps every promise of the interface for you: each operation runs
+//! on that runtime and completes exactly once, including when the host cancels it, when provider
+//! code panics and when the runtime shuts down; every buffer it hands out is freed by this side's
+//! code; and no panic crosses the boundary.
+//!
+//! Provider errors are [`object_store::Error`]s, sent to the host with the matching
+//! [`ErrorKind`]. To reject a request as invalid, such as a malformed URL or storage option,
+//! return an [`InvalidArgumentError`].
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -23,7 +29,8 @@ use std::sync::{Arc, Mutex, Weak};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::future::Abortable;
+use futures::channel::oneshot;
+use futures::future::{Abortable, Either, Shared};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt, future};
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
@@ -115,18 +122,78 @@ impl fmt::Debug for ExportStore {
     }
 }
 
+/// A request the provider rejects as invalid, such as a malformed URL or an unknown or
+/// malformed storage option.
+///
+/// Convert it into an [`object_store::Error`] with `into()`, from
+/// [`ExportProvider::open_store`] or from a served store, and the host receives
+/// [`ErrorKind::InvalidArgument`] with this message. Lance reports a store that cannot be
+/// opened for this reason as invalid input, which Python raises as `ValueError`. Other errors
+/// keep the kind of their [`object_store::Error`] variant.
+///
+/// ```
+/// use lance_io_ffi::export::{ExportProvider, ExportStore, InvalidArgumentError, OpenStoreRequest};
+///
+/// #[derive(Debug)]
+/// struct StrictProvider;
+///
+/// #[async_trait::async_trait]
+/// impl ExportProvider for StrictProvider {
+///     async fn open_store(&self, request: OpenStoreRequest) -> object_store::Result<ExportStore> {
+///         if let Some(key) = request.storage_options.keys().find(|key| *key != "region") {
+///             return Err(InvalidArgumentError::new(format!("unknown storage option '{key}'")).into());
+///         }
+///         Err(object_store::Error::NotImplemented {
+///             operation: "open_store".to_string(),
+///             implementer: "StrictProvider".to_string(),
+///         })
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidArgumentError {
+    message: String,
+}
+
+impl InvalidArgumentError {
+    /// An error that tells the host why the request is invalid.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for InvalidArgumentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InvalidArgumentError {}
+
+impl From<InvalidArgumentError> for object_store::Error {
+    fn from(error: InvalidArgumentError) -> Self {
+        Self::Generic {
+            store: "provider",
+            source: Box::new(error),
+        }
+    }
+}
+
 /// A provider that serves stores through the interface.
 #[async_trait]
 pub trait ExportProvider: Send + Sync + 'static {
-    /// Open the store for `request.url`. Runs on the runtime given to [`ExportedProvider::new`].
+    /// Open the store for `request.url`. Runs on the runtime the provider was exported with.
     async fn open_store(&self, request: OpenStoreRequest) -> object_store::Result<ExportStore>;
 }
 
 /// An [`ExportProvider`] as an [`FfiProvider`] that holds one reference.
 ///
-/// Dropping it releases the reference; cloning it adds one. The provider's multi-thread runtime
-/// stays alive until the last reference to the provider and to every store it opened is
-/// released, and then shuts down without blocking.
+/// Dropping it releases the reference; cloning it adds one. A runtime given to
+/// [`ExportedProvider::new`] stays alive until the last reference to the provider and to every
+/// store it opened is released, and then shuts down without blocking. A runtime shared through
+/// [`ExportedProvider::new_with_handle`] stays with its owner.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -178,9 +245,69 @@ impl ExportedProvider {
         provider: impl ExportProvider,
         runtime: Runtime,
     ) -> object_store::Result<Self> {
-        let name = name.into();
         let handle = runtime.handle().clone();
-        let runtime = RuntimeHolder(Some(runtime));
+        Self::build(name.into(), provider, handle, RuntimeHolder::owned(runtime))
+    }
+
+    /// Export `provider`, which runs its operations on the existing runtime of `handle`.
+    /// `name` appears in host messages and logs.
+    ///
+    /// The caller owns that runtime and keeps it running for as long as the provider is used:
+    /// the provider and its stores do not keep it alive. Releasing the last reference to the
+    /// provider and its stores cancels their running operations, as with
+    /// [`ExportedProvider::new`], and leaves the runtime running. If the runtime shuts down
+    /// first, operations in progress and every later operation complete with
+    /// [`ErrorKind::Cancelled`] instead of hanging.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
+    /// use object_store::memory::InMemory;
+    ///
+    /// #[derive(Debug)]
+    /// struct MemoryProvider(Arc<InMemory>);
+    ///
+    /// #[async_trait::async_trait]
+    /// impl ExportProvider for MemoryProvider {
+    ///     async fn open_store(&self, _request: OpenStoreRequest) -> object_store::Result<ExportStore> {
+    ///         Ok(ExportStore::new(self.0.clone()))
+    ///     }
+    /// }
+    ///
+    /// // A runtime the provider library already runs, and keeps running.
+    /// let runtime = tokio::runtime::Builder::new_multi_thread()
+    ///     .worker_threads(1)
+    ///     .enable_all()
+    ///     .build()
+    ///     .unwrap();
+    /// let provider = ExportedProvider::new_with_handle(
+    ///     "memory",
+    ///     MemoryProvider(Arc::new(InMemory::new())),
+    ///     runtime.handle().clone(),
+    /// )
+    /// .unwrap();
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`object_store::Error::NotSupported`] if `handle` belongs to a current-thread
+    /// runtime, as [`ExportedProvider::new`] does.
+    pub fn new_with_handle(
+        name: impl Into<String>,
+        provider: impl ExportProvider,
+        handle: Handle,
+    ) -> object_store::Result<Self> {
+        Self::build(name.into(), provider, handle, RuntimeHolder::shared())
+    }
+
+    /// `runtime` holds the runtime of `handle` when the provider owns it.
+    fn build(
+        name: String,
+        provider: impl ExportProvider,
+        handle: Handle,
+        runtime: RuntimeHolder,
+    ) -> object_store::Result<Self> {
         if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
             return Err(object_store::Error::NotSupported {
                 source: format!(
@@ -245,12 +372,69 @@ impl fmt::Debug for ExportedProvider {
     }
 }
 
-/// Keeps the provider's runtime alive while any provider or store reference exists.
-struct RuntimeHolder(Option<Runtime>);
+/// Lives while any provider, store or body stream reference exists. Dropping it cancels every
+/// running operation.
+enum RuntimeHolder {
+    /// A runtime the provider owns, kept alive by the holder; shutting it down when the holder
+    /// is dropped cancels the operations still running on it.
+    Owned(Option<Runtime>),
+    /// A runtime the provider shares with its caller, which keeps running after the holder is
+    /// dropped. Dropping the holder drops `_release`, which resolves `released`.
+    Shared {
+        _release: oneshot::Sender<()>,
+        released: Shared<oneshot::Receiver<()>>,
+    },
+}
+
+impl RuntimeHolder {
+    fn owned(runtime: Runtime) -> Self {
+        Self::Owned(Some(runtime))
+    }
+
+    fn shared() -> Self {
+        let (release, released) = oneshot::channel();
+        Self::Shared {
+            _release: release,
+            released: released.shared(),
+        }
+    }
+
+    /// End `operation` as cancelled once the last provider, store and body stream reference is
+    /// released.
+    ///
+    /// An owned runtime cancels its operations itself when it shuts down, so only operations on
+    /// a shared runtime are wrapped.
+    fn cancel_on_release<T, F>(
+        &self,
+        operation: F,
+    ) -> impl Future<Output = Result<T, ExportError>> + Send + 'static + use<T, F>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, ExportError>> + Send + 'static,
+    {
+        match self {
+            Self::Owned(_) => Either::Left(operation),
+            Self::Shared { released, .. } => {
+                let released = released.clone();
+                Either::Right(async move {
+                    match future::select(Box::pin(operation), released).await {
+                        Either::Left((outcome, _)) => outcome,
+                        Either::Right(_) => Err(ExportError::new(
+                            ErrorKind::Cancelled,
+                            "the provider and its stores were released",
+                        )),
+                    }
+                })
+            }
+        }
+    }
+}
 
 impl Drop for RuntimeHolder {
     fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
+        if let Self::Owned(runtime) = self
+            && let Some(runtime) = runtime.take()
+        {
             // The last reference may be released on any thread, including a worker of some
             // other runtime, where a blocking shutdown would panic. Tasks still running are
             // dropped, and their completion guards report them as cancelled.
@@ -266,8 +450,8 @@ struct ProviderState {
     runtime: Arc<RuntimeHolder>,
 }
 
-// Running operations hold no strong reference to the runtime, so releasing the last provider,
-// store and stream reference shuts it down and cancels them, as the interface promises.
+// Running operations hold no strong reference to the runtime holder, so releasing the last
+// provider, store and stream reference drops it and cancels them, as the interface promises.
 struct StoreState {
     store: Arc<dyn ObjectStore>,
     paginated_lister: Option<Arc<dyn PaginatedListStore>>,
@@ -283,7 +467,7 @@ struct StreamState {
     // abort it to cancel the rest of the body.
     next_abort: Mutex<Option<future::AbortHandle>>,
     handle: Handle,
-    _runtime: Arc<RuntimeHolder>,
+    runtime: Arc<RuntimeHolder>,
 }
 
 impl Drop for StreamState {
@@ -370,6 +554,9 @@ impl From<object_store::Error> for ExportError {
         // The host rebuilds the variant around the message, so send the source rather than
         // the variant's own wording ("Object at location ... not found: ...").
         let (kind, message) = match &error {
+            Error::Generic { source, .. } if source.is::<InvalidArgumentError>() => {
+                (ErrorKind::InvalidArgument, source.to_string())
+            }
             Error::NotFound { source, .. } => (ErrorKind::NotFound, source.to_string()),
             Error::AlreadyExists { source, .. } => (ErrorKind::AlreadyExists, source.to_string()),
             Error::Precondition { source, .. } => (ErrorKind::Precondition, source.to_string()),
@@ -619,7 +806,10 @@ extern "C" fn provider_open_store(
             let store = provider.open_store(request).await?;
             Ok((store, handle, upgrade_runtime(&runtime)?))
         };
-        Ok((state.handle.clone(), operation))
+        Ok((
+            state.handle.clone(),
+            state.runtime.cancel_on_release(operation),
+        ))
     })
 }
 
@@ -782,7 +972,10 @@ extern "C" fn store_get(
             state.handle.clone(),
             Arc::downgrade(&state.runtime),
         );
-        Ok((state.handle.clone(), operation))
+        Ok((
+            state.handle.clone(),
+            state.runtime.cancel_on_release(operation),
+        ))
     })
 }
 
@@ -876,7 +1069,7 @@ fn stream_to_ffi(
         stream: Mutex::new(Some(stream)),
         next_abort: Mutex::new(None),
         handle,
-        _runtime: runtime,
+        runtime,
     });
     FfiByteStream {
         data: Arc::into_raw(state).cast_mut().cast(),
@@ -963,7 +1156,7 @@ extern "C" fn stream_next(data: *mut c_void, done: FfiChunkCompletion) -> FfiOpe
                 ))
             })
         });
-        Ok((handle, operation))
+        Ok((handle, state.runtime.cancel_on_release(operation)))
     })
 }
 
@@ -1055,7 +1248,10 @@ extern "C" fn store_list(
             state.is_list_lexically_ordered,
             request,
         );
-        Ok((state.handle.clone(), operation))
+        Ok((
+            state.handle.clone(),
+            state.runtime.cancel_on_release(operation),
+        ))
     })
 }
 
@@ -1250,7 +1446,8 @@ mod tests {
 
     /// A store whose reads delegate to memory, except at `panic`, which panics, at `pending`,
     /// which never finishes, at `pending-body`, whose body streams but never yields a chunk,
-    /// and at `versioned`, which reads any requested version.
+    /// at `versioned`, which reads any requested version, and at `invalid`, which rejects the
+    /// request as invalid.
     #[derive(Debug, Default)]
     struct ScriptedStore {
         inner: InMemory,
@@ -1316,6 +1513,7 @@ mod tests {
         ) -> object_store::Result<GetResult> {
             match location.as_ref() {
                 "panic" => panic!("scripted panic"),
+                "invalid" => Err(InvalidArgumentError::new("scripted invalid argument").into()),
                 "pending" => {
                     let _dropped = SetOnDrop(self.pending_dropped.clone());
                     self.pending_started.store(true, Ordering::SeqCst);
@@ -1534,13 +1732,26 @@ mod tests {
 
     /// Export `backend` and open a store of it through the interface.
     fn serve(backend: Arc<dyn ObjectStore>) -> (ExportedProvider, FfiStore) {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let provider = ExportedProvider::new(
+            "scripted",
+            ScriptedProvider(backend),
+            multi_thread_runtime(),
+        )
+        .unwrap();
+        let store = open_store(&provider).store.lock().unwrap().take().unwrap();
+        (provider, store)
+    }
+
+    fn multi_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
-            .unwrap();
-        let provider =
-            ExportedProvider::new("scripted", ScriptedProvider(backend), runtime).unwrap();
+            .unwrap()
+    }
+
+    /// Open a store through the interface and return the completion it received.
+    fn open_store(provider: &ExportedProvider) -> Arc<Recorder> {
         let recorder = Arc::new(Recorder::default());
         let url = "scripted://bucket";
         let request = FfiOpenStoreRequest {
@@ -1557,8 +1768,7 @@ mod tests {
         let operation = unsafe { (ffi.open_store.unwrap())(ffi.data, &request, done) };
         recorder.wait_for(1);
         release_operation(operation);
-        let store = recorder.store.lock().unwrap().take().unwrap();
-        (provider, store)
+        recorder
     }
 
     fn get(
@@ -1650,6 +1860,47 @@ mod tests {
     }
 
     #[test]
+    fn test_invalid_argument_from_the_store_reaches_the_host() {
+        let fixture = Fixture::new();
+        let recorder = Arc::new(Recorder::default());
+        let operation = fixture.get(
+            b"invalid",
+            &get_options(FfiRange::default(), false),
+            &recorder,
+        );
+        recorder.wait_for(1);
+        release_operation(operation);
+        assert_eq!(
+            recorder.error(),
+            Some((
+                ErrorKind::InvalidArgument,
+                "scripted invalid argument".to_string()
+            ))
+        );
+        unsafe { (fixture.store.release.unwrap())(fixture.store.data) };
+    }
+
+    #[rstest]
+    #[case::invalid_argument(
+        InvalidArgumentError::new("bad option").into(),
+        ErrorKind::InvalidArgument,
+        "bad option"
+    )]
+    #[case::other_generic_error(
+        object_store::Error::Generic { store: "test", source: "bad option".into() },
+        ErrorKind::Generic,
+        "Generic test error: bad option"
+    )]
+    fn test_provider_errors_keep_their_kind(
+        #[case] error: object_store::Error,
+        #[case] kind: ErrorKind,
+        #[case] message: &str,
+    ) {
+        let error = ExportError::from(error);
+        assert_eq!((error.kind, error.message.as_str()), (kind, message));
+    }
+
+    #[test]
     fn test_cancel_completes_exactly_once() {
         let fixture = Fixture::new();
         let recorder = Arc::new(Recorder::default());
@@ -1698,30 +1949,49 @@ mod tests {
         unsafe { (fixture.store.release.unwrap())(fixture.store.data) };
     }
 
-    #[test]
-    fn test_releasing_everything_cancels_running_operations() {
-        let fixture = Fixture::new();
+    #[rstest]
+    fn test_releasing_everything_cancels_running_operations(
+        #[values(false, true)] shared_runtime: bool,
+    ) {
+        // A runtime shared with the caller keeps running after the release, so only the
+        // release itself can cancel the operation there.
+        let caller_runtime = multi_thread_runtime();
+        let backend = Arc::new(ScriptedStore::default());
+        let provider = if shared_runtime {
+            ExportedProvider::new_with_handle(
+                "scripted",
+                ScriptedProvider(backend.clone()),
+                caller_runtime.handle().clone(),
+            )
+        } else {
+            ExportedProvider::new(
+                "scripted",
+                ScriptedProvider(backend.clone()),
+                multi_thread_runtime(),
+            )
+        }
+        .unwrap();
+        let store = open_store(&provider).store.lock().unwrap().take().unwrap();
         let recorder = Arc::new(Recorder::default());
-        let operation = fixture.get(
+        let operation = get(
+            &store,
             b"pending",
             &get_options(FfiRange::default(), false),
             &recorder,
         );
-        fixture.backend.wait_for_pending();
+        backend.wait_for_pending();
         release_operation(operation);
-        let Fixture {
-            provider,
-            store,
-            backend,
-        } = fixture;
         unsafe { (store.release.unwrap())(store.data) };
         assert_eq!(recorder.calls.load(Ordering::SeqCst), 0);
 
-        // The last reference shuts the runtime down, which drops the operation.
         drop(provider);
         recorder.wait_for(1);
         assert_eq!(recorder.error().unwrap().0, ErrorKind::Cancelled);
         assert!(backend.pending_dropped.load(Ordering::SeqCst));
+        // The caller's runtime is still running.
+        caller_runtime
+            .block_on(caller_runtime.spawn(async {}))
+            .unwrap();
     }
 
     #[test]
@@ -1851,14 +2121,28 @@ mod tests {
     #[rstest]
     #[case::outside_a_runtime(false)]
     #[case::inside_a_runtime(true)]
-    fn test_current_thread_runtime_is_rejected(#[case] inside_runtime: bool) {
+    fn test_current_thread_runtime_is_rejected(
+        #[case] inside_runtime: bool,
+        #[values(false, true)] by_handle: bool,
+    ) {
         let export = || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            let backend = Arc::new(ScriptedStore::default());
-            ExportedProvider::new("scripted", ScriptedProvider(backend), runtime)
+            let provider = ScriptedProvider(Arc::new(ScriptedStore::default()));
+            if by_handle {
+                let result = ExportedProvider::new_with_handle(
+                    "scripted",
+                    provider,
+                    runtime.handle().clone(),
+                );
+                // A blocking shutdown would panic inside the other runtime.
+                runtime.shutdown_background();
+                result
+            } else {
+                ExportedProvider::new("scripted", provider, runtime)
+            }
         };
         let result = if inside_runtime {
             tokio::runtime::Runtime::new()
@@ -1878,6 +2162,65 @@ mod tests {
                 .contains("\"scripted\" needs a multi-thread Tokio runtime"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn test_shutting_down_a_shared_runtime_fails_operations() {
+        let runtime = multi_thread_runtime();
+        let backend = Arc::new(ScriptedStore::default());
+        runtime
+            .block_on(backend.put(&Path::from("a"), "hello".into()))
+            .unwrap();
+        let provider = ExportedProvider::new_with_handle(
+            "scripted",
+            ScriptedProvider(backend.clone()),
+            runtime.handle().clone(),
+        )
+        .unwrap();
+        let store = open_store(&provider).store.lock().unwrap().take().unwrap();
+
+        let recorder = Arc::new(Recorder::default());
+        let operation = get(
+            &store,
+            b"a",
+            &get_options(FfiRange::default(), false),
+            &recorder,
+        );
+        recorder.wait_for(1);
+        release_operation(operation);
+        assert_eq!(recorder.error(), None);
+        assert_eq!(recorder.body.lock().unwrap().as_slice(), b"hello");
+
+        let in_flight = Arc::new(Recorder::default());
+        let operation = get(
+            &store,
+            b"pending",
+            &get_options(FfiRange::default(), false),
+            &in_flight,
+        );
+        backend.wait_for_pending();
+        // The provider and its store do not keep the caller's runtime alive.
+        drop(runtime);
+        in_flight.wait_for(1);
+        release_operation(operation);
+        assert_eq!(in_flight.error().unwrap().0, ErrorKind::Cancelled);
+        assert!(backend.pending_dropped.load(Ordering::SeqCst));
+
+        let later = Arc::new(Recorder::default());
+        let operation = get(
+            &store,
+            b"a",
+            &get_options(FfiRange::default(), false),
+            &later,
+        );
+        later.wait_for(1);
+        release_operation(operation);
+        assert_eq!(later.error().unwrap().0, ErrorKind::Cancelled);
+        assert_eq!(
+            open_store(&provider).error().unwrap().0,
+            ErrorKind::Cancelled
+        );
+        unsafe { (store.release.unwrap())(store.data) };
     }
 
     #[test]

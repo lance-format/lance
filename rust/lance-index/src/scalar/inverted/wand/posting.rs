@@ -31,7 +31,8 @@ use crate::scalar::inverted::scorer::{
 };
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes, reserve_vec};
 use crate::scalar::inverted::{
-    CompressedPositionStorage, CompressedPostingList, DocInfo, PostingList, RawDocInfo,
+    CompressedPositionStorage, CompressedPostingList, DocInfo, PostingList, QueryPosting,
+    RawDocInfo,
 };
 
 use super::TERMINATED_DOC_ID;
@@ -496,7 +497,7 @@ pub struct PostingIterator {
     pub(super) token_id: u32,
     pub(super) position: u32,
     pub(super) query_weight: f32,
-    pub(super) list: PostingList,
+    pub(super) list: QueryPosting,
     // the index of current doc, this can be changed only by `next()`
     pub(super) index: usize,
     // the index of current block, this can be changed by `next() and shallow_next()`
@@ -577,6 +578,31 @@ pub(super) struct CompressedState {
 }
 
 impl CompressedState {
+    fn new_singleton(doc_id: u32, frequency: u32) -> Self {
+        Self {
+            block_idx: 0,
+            doc_ids: vec![doc_id],
+            freqs: vec![frequency],
+            frequency_offset: 0,
+            frequency_block_idx: Some(0),
+            #[cfg(test)]
+            frequency_blocks_decoded: 0,
+            #[cfg(test)]
+            impact_bound_computations: 0,
+            position_block_idx: None,
+            position_values: Vec::new(),
+            position_offsets: Vec::new(),
+            position_group_offsets: Vec::new(),
+            position_unpacked_group: None,
+            position_unpacked_group_idx: None,
+            position_tail: Vec::new(),
+            position_total_deltas: 0,
+            block_max_window: BlockMaxWindow::new(),
+            level0_cache: None,
+            level1_cache: None,
+        }
+    }
+
     fn new(block_size: usize) -> Self {
         Self {
             block_idx: 0,
@@ -895,9 +921,29 @@ pub(in crate::scalar::inverted) struct PostingSeed {
     token_id: u32,
     position: u32,
     query_weight: f32,
-    list: PostingList,
+    list: QueryPosting,
     approximate_upper_bound: f32,
     use_scorer_upper_bound: bool,
+}
+
+fn init_compressed_state(list: &QueryPosting) -> Option<UnsafeCell<CompressedState>> {
+    match list {
+        QueryPosting::Compressed(list) => {
+            Some(UnsafeCell::new(CompressedState::new(list.block_size)))
+        }
+        QueryPosting::Singleton(singleton)
+            if matches!(
+                singleton.positions,
+                Some(CompressedPositionStorage::SharedStream(_))
+            ) =>
+        {
+            Some(UnsafeCell::new(CompressedState::new_singleton(
+                singleton.doc_id,
+                singleton.frequency,
+            )))
+        }
+        QueryPosting::Singleton(_) | QueryPosting::Plain(_) => None,
+    }
 }
 
 impl PostingSeed {
@@ -909,12 +955,7 @@ impl PostingSeed {
         self,
         memory: Option<&FtsSearchMemory>,
     ) -> Result<PostingIterator> {
-        let compressed = match &self.list {
-            PostingList::Compressed(list) => {
-                Some(UnsafeCell::new(CompressedState::new(list.block_size)))
-            }
-            PostingList::Plain(_) => None,
-        };
+        let compressed = init_compressed_state(&self.list);
         let mut posting = PostingIterator {
             token: self.token,
             token_id: self.token_id,
@@ -1038,7 +1079,7 @@ impl PostingIterator {
             return None;
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 let impacts = list.impacts.as_ref()?;
                 let (doc_up_to, score) = self.impact_level1(impacts, scorer);
                 if doc_up_to == u32::MAX {
@@ -1046,7 +1087,10 @@ impl PostingIterator {
                 }
                 Some((u64::from(doc_up_to), score))
             }
-            PostingList::Plain(_) => None,
+            QueryPosting::Singleton(ref singleton) => singleton
+                .impact_score(self.query_weight, scorer)
+                .map(|score| (u64::from(singleton.doc_id), score)),
+            QueryPosting::Plain(_) => None,
         }
     }
 
@@ -1109,7 +1153,7 @@ impl PostingIterator {
         token: String,
         token_id: u32,
         position: u32,
-        list: PostingList,
+        list: impl Into<QueryPosting>,
         num_doc: usize,
     ) -> Self {
         Self::with_query_weight(token, token_id, position, 1.0, list, num_doc)
@@ -1120,15 +1164,20 @@ impl PostingIterator {
         token_id: u32,
         position: u32,
         query_weight: f32,
-        list: PostingList,
+        list: impl Into<QueryPosting>,
         num_doc: usize,
     ) -> Self {
+        let list = list.into();
         // Keep a finite scorer-independent BM25 ceiling even when index stats
         // drift after appends.  The ceiling includes f32 evaluation error; an
         // INFINITY bound can never park the iterator in the WAND tail.
         let approximate_upper_bound = match &list {
-            PostingList::Compressed(posting) if posting.impacts.is_some() => f32::INFINITY,
-            PostingList::Compressed(posting) if posting.block_size == MAX_POSTING_BLOCK_SIZE => {
+            QueryPosting::Compressed(posting) if posting.impacts.is_some() => f32::INFINITY,
+            QueryPosting::Compressed(posting) if posting.block_size == MAX_POSTING_BLOCK_SIZE => {
+                conservative_bm25_upper_bound(query_weight)
+            }
+            QueryPosting::Singleton(posting) if posting.impact_norm.is_some() => f32::INFINITY,
+            QueryPosting::Singleton(posting) if posting.block_size == MAX_POSTING_BLOCK_SIZE => {
                 conservative_bm25_upper_bound(query_weight)
             }
             _ => match list.max_score() {
@@ -1136,12 +1185,7 @@ impl PostingIterator {
                 None => conservative_bm25_upper_bound(idf(list.len(), num_doc)),
             },
         };
-        let compressed = match &list {
-            PostingList::Compressed(list) => {
-                Some(UnsafeCell::new(CompressedState::new(list.block_size)))
-            }
-            PostingList::Plain(_) => None,
-        };
+        let compressed = init_compressed_state(&list);
 
         let mut posting = Self {
             token,
@@ -1327,12 +1371,7 @@ impl PostingIterator {
             posting.refresh_member_doc();
             return posting;
         }
-        let compressed = match &self.list {
-            PostingList::Compressed(list) => {
-                Some(UnsafeCell::new(CompressedState::new(list.block_size)))
-            }
-            PostingList::Plain(_) => None,
-        };
+        let compressed = init_compressed_state(&self.list);
         let mut posting = Self {
             token: self.token.clone(),
             token_id: self.token_id,
@@ -1375,36 +1414,53 @@ impl PostingIterator {
     /// cursor's block. The wide conjunction window bounds follower blocks by
     /// index, so the cursor-anchored level0 memo would answer for another block.
     pub(super) fn block_bound_at<S: Scorer + ?Sized>(&self, block: usize, scorer: &S) -> f32 {
-        let PostingList::Compressed(ref list) = self.list else {
-            return self.block_max_score(scorer);
-        };
-        // Grouped terms have no per-block bound for their exact score.
-        if self.has_grouped_terms() {
-            return self.approximate_upper_bound;
+        match self.list {
+            QueryPosting::Singleton(ref singleton) => {
+                if self.has_grouped_terms() {
+                    return self.approximate_upper_bound;
+                }
+                if block >= 1 {
+                    return f32::INFINITY;
+                }
+                if let Some(score) = singleton.impact_score(self.query_weight, scorer) {
+                    return score;
+                }
+                if self.use_scorer_upper_bound || singleton.block_size == MAX_POSTING_BLOCK_SIZE {
+                    return scorer_upper_bound(self.query_weight, scorer);
+                }
+                singleton.max_score
+            }
+            QueryPosting::Compressed(ref list) => {
+                // Grouped terms have no per-block bound for their exact score.
+                if self.has_grouped_terms() {
+                    return self.approximate_upper_bound;
+                }
+                // Callers prune with the answer, so a block past the list must not
+                // read as a finite bound.
+                if block >= list.blocks.len() {
+                    return f32::INFINITY;
+                }
+                if let Some(impacts) = list.impacts.as_ref() {
+                    // SAFETY: the compressed variant owns this state cell. The cache
+                    // mutation is exclusive for this call and no state reference escapes.
+                    let compressed = unsafe { &mut *self.compressed_state_ptr() };
+                    let level0 = impacts.level0_doc_weight_bounds_cached(
+                        scorer,
+                        &mut compressed.block_max_window.impact_score_cache,
+                    );
+                    return match level0.get(block) {
+                        Some(_) if self.query_weight <= 0.0 => 0.0,
+                        Some(&doc_weight) => self.query_weight * doc_weight,
+                        None => f32::INFINITY,
+                    };
+                }
+                if self.use_scorer_upper_bound || list.block_size == MAX_POSTING_BLOCK_SIZE {
+                    return scorer_upper_bound(self.query_weight, scorer);
+                }
+                list.block_max_score(block)
+            }
+            QueryPosting::Plain(_) => self.block_max_score(scorer),
         }
-        // Callers prune with the answer, so a block past the list must not
-        // read as a finite bound.
-        if block >= list.blocks.len() {
-            return f32::INFINITY;
-        }
-        if let Some(impacts) = list.impacts.as_ref() {
-            // SAFETY: the compressed variant owns this state cell. The cache
-            // mutation is exclusive for this call and no state reference escapes.
-            let compressed = unsafe { &mut *self.compressed_state_ptr() };
-            let level0 = impacts.level0_doc_weight_bounds_cached(
-                scorer,
-                &mut compressed.block_max_window.impact_score_cache,
-            );
-            return match level0.get(block) {
-                Some(_) if self.query_weight <= 0.0 => 0.0,
-                Some(&doc_weight) => self.query_weight * doc_weight,
-                None => f32::INFINITY,
-            };
-        }
-        if self.use_scorer_upper_bound || list.block_size == MAX_POSTING_BLOCK_SIZE {
-            return scorer_upper_bound(self.query_weight, scorer);
-        }
-        list.block_max_score(block)
     }
 
     /// Score upper bounds by frequency with the document length dropped: entry
@@ -1441,38 +1497,57 @@ impl PostingIterator {
     /// `None` means this list is not PackedDelta, the compressed cell is
     /// missing, or the current block's frequencies are not decoded.
     pub(super) fn packed_delta_parked_range(&self) -> Result<Option<PackedDeltaSeek>> {
-        let PostingList::Compressed(ref list) = self.list else {
-            return Ok(None);
-        };
-        let Some(CompressedPositionStorage::SharedStream(stream)) = list.positions.as_ref() else {
-            return Ok(None);
-        };
-        if !matches!(stream.codec(), PositionStreamCodec::PackedDelta) {
-            return Ok(None);
+        match self.list {
+            QueryPosting::Singleton(ref singleton) => {
+                let Some(CompressedPositionStorage::SharedStream(stream)) =
+                    singleton.positions.as_ref()
+                else {
+                    return Ok(None);
+                };
+                if !matches!(stream.codec(), PositionStreamCodec::PackedDelta) || self.index != 0 {
+                    return Ok(None);
+                }
+                let freq = singleton.frequency as usize;
+                Ok(Some(PackedDeltaSeek {
+                    delta_start: 0,
+                    delta_end: freq,
+                    total_deltas: freq,
+                }))
+            }
+            QueryPosting::Compressed(ref list) => {
+                let Some(CompressedPositionStorage::SharedStream(stream)) = list.positions.as_ref()
+                else {
+                    return Ok(None);
+                };
+                if !matches!(stream.codec(), PositionStreamCodec::PackedDelta) {
+                    return Ok(None);
+                }
+                if self.compressed.is_none() {
+                    return Ok(None);
+                }
+                let block_idx = self.index >> list.block_shift();
+                let block_offset = self.index & list.block_mask();
+                // SAFETY: this iterator owns the live state cell. Frequencies for the
+                // parked block are already decoded; this only writes prefix offsets
+                // and PackedDelta seek fields, and does not touch the frequency buffer.
+                let compressed = unsafe { &mut *self.compressed_state_ptr() };
+                if compressed.frequency_block_idx != Some(block_idx)
+                    || block_offset >= compressed.freqs.len()
+                {
+                    return Ok(None);
+                }
+                reset_packed_delta_position_block(compressed, block_idx, self.memory.as_ref())?;
+                if compressed.position_offsets.is_empty() {
+                    fill_position_offsets(compressed, self.memory.as_ref())?;
+                }
+                Ok(Some(PackedDeltaSeek {
+                    delta_start: compressed.position_offsets[block_offset],
+                    delta_end: compressed.position_offsets[block_offset + 1],
+                    total_deltas: compressed.position_total_deltas,
+                }))
+            }
+            QueryPosting::Plain(_) => Ok(None),
         }
-        if self.compressed.is_none() {
-            return Ok(None);
-        }
-        let block_idx = self.index >> list.block_shift();
-        let block_offset = self.index & list.block_mask();
-        // SAFETY: this iterator owns the live state cell. Frequencies for the
-        // parked block are already decoded; this only writes prefix offsets
-        // and PackedDelta seek fields, and does not touch the frequency buffer.
-        let compressed = unsafe { &mut *self.compressed_state_ptr() };
-        if compressed.frequency_block_idx != Some(block_idx)
-            || block_offset >= compressed.freqs.len()
-        {
-            return Ok(None);
-        }
-        reset_packed_delta_position_block(compressed, block_idx, self.memory.as_ref())?;
-        if compressed.position_offsets.is_empty() {
-            fill_position_offsets(compressed, self.memory.as_ref())?;
-        }
-        Ok(Some(PackedDeltaSeek {
-            delta_start: compressed.position_offsets[block_offset],
-            delta_end: compressed.position_offsets[block_offset + 1],
-            total_deltas: compressed.position_total_deltas,
-        }))
     }
 
     /// Upper bound for the frequency clamp used by bulk conjunction search.
@@ -1508,25 +1583,35 @@ impl PostingIterator {
         if self.query_weight <= 0.0 {
             return 0.0;
         }
-        if let PostingList::Compressed(ref list) = self.list
-            && let Some(impacts) = list.impacts.as_ref()
-        {
-            // SAFETY: the compressed variant owns this state cell. The cache
-            // mutation is exclusive for this call and no state reference escapes.
-            let compressed = unsafe { &mut *self.compressed_state_ptr() };
-            return self.query_weight
-                * impacts.global_max_doc_weight_cached(
-                    scorer,
-                    &mut compressed.block_max_window.impact_score_cache,
-                );
-        }
-        if self.use_scorer_upper_bound {
-            return scorer_upper_bound(self.query_weight, scorer);
-        }
-        if let PostingList::Compressed(ref list) = self.list
-            && list.block_size == MAX_POSTING_BLOCK_SIZE
-        {
-            return scorer_upper_bound(self.query_weight, scorer);
+        match self.list {
+            QueryPosting::Compressed(ref list) => {
+                if let Some(impacts) = list.impacts.as_ref() {
+                    // SAFETY: the compressed variant owns this state cell. The cache
+                    // mutation is exclusive for this call and no state reference escapes.
+                    let compressed = unsafe { &mut *self.compressed_state_ptr() };
+                    return self.query_weight
+                        * impacts.global_max_doc_weight_cached(
+                            scorer,
+                            &mut compressed.block_max_window.impact_score_cache,
+                        );
+                }
+                if self.use_scorer_upper_bound || list.block_size == MAX_POSTING_BLOCK_SIZE {
+                    return scorer_upper_bound(self.query_weight, scorer);
+                }
+            }
+            QueryPosting::Singleton(ref singleton) => {
+                if let Some(score) = singleton.impact_score(self.query_weight, scorer) {
+                    return score;
+                }
+                if self.use_scorer_upper_bound || singleton.block_size == MAX_POSTING_BLOCK_SIZE {
+                    return scorer_upper_bound(self.query_weight, scorer);
+                }
+            }
+            QueryPosting::Plain(_) => {
+                if self.use_scorer_upper_bound {
+                    return scorer_upper_bound(self.query_weight, scorer);
+                }
+            }
         }
         self.approximate_upper_bound
     }
@@ -1619,13 +1704,16 @@ impl PostingIterator {
         if let Some(members) = &self.members {
             return members.iter().all(Self::has_impacts);
         }
-        matches!(&self.list, PostingList::Compressed(list) if list.impacts.is_some())
+        self.list.has_impacts()
     }
 
     #[cfg(test)]
     pub(in crate::scalar::inverted) fn impact_block_size_for_test(&self) -> Option<usize> {
         match &self.list {
-            PostingList::Compressed(list) if list.impacts.is_some() => Some(list.block_size),
+            QueryPosting::Compressed(list) if list.impacts.is_some() => Some(list.block_size),
+            QueryPosting::Singleton(singleton) if singleton.impact_norm.is_some() => {
+                Some(singleton.block_size)
+            }
             _ => None,
         }
     }
@@ -1650,7 +1738,7 @@ impl PostingIterator {
         let current_doc = self.current_doc.as_ref()?;
         if self.members.is_none() {
             let freq = current_doc.frequency();
-            if freq != 0 || matches!(self.list, PostingList::Plain(_)) {
+            if freq != 0 || matches!(self.list, QueryPosting::Plain(_)) {
                 return Some(freq);
             }
         }
@@ -1666,7 +1754,7 @@ impl PostingIterator {
             return Some(self.group_doc(current_doc));
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 if current_doc.frequency() != 0 {
                     return Some(current_doc);
                 }
@@ -1680,7 +1768,7 @@ impl PostingIterator {
                     frequency: compressed.freqs[block_offset],
                 }))
             }
-            PostingList::Plain(_) => Some(current_doc),
+            QueryPosting::Singleton(_) | QueryPosting::Plain(_) => Some(current_doc),
         }
     }
 
@@ -1776,7 +1864,7 @@ impl PostingIterator {
         }
 
         let current_doc = match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 let block_idx = self.index >> list.block_shift();
                 let block_offset = self.index & list.block_mask();
                 let compressed =
@@ -1793,7 +1881,11 @@ impl PostingIterator {
                 });
                 Some(doc)
             }
-            PostingList::Plain(ref list) => Some(DocInfo::Located(list.doc(self.index))),
+            QueryPosting::Singleton(ref singleton) => Some(DocInfo::Raw(RawDocInfo {
+                doc_id: singleton.doc_id,
+                frequency: singleton.frequency,
+            })),
+            QueryPosting::Plain(ref list) => Some(DocInfo::Located(list.doc(self.index))),
         };
         self.current_doc = current_doc;
     }
@@ -1819,7 +1911,7 @@ impl PostingIterator {
             return self.merged_member_position_cursor(members);
         }
         match self.list {
-            PostingList::Plain(ref list) => {
+            QueryPosting::Plain(ref list) => {
                 let positions = list.positions.as_ref().ok_or_else(|| {
                     Error::index(format!(
                         "positions are missing for token {:?} (token id {}, query position {})",
@@ -1838,152 +1930,196 @@ impl PostingIterator {
                     self.position,
                 ))
             }
-            PostingList::Compressed(ref list) => match list.positions.as_ref().ok_or_else(|| {
-                Error::index(format!(
-                    "positions are missing for token {:?} (token id {}, query position {})",
-                    self.token, self.token_id, self.position
-                ))
-            })? {
-                CompressedPositionStorage::LegacyPerDoc(positions) => {
-                    let positions = positions.value(self.index);
-                    let positions = positions.as_binary();
-                    let values = if self.memory.is_some() {
-                        let mut values = self.recycled_positions();
-                        values.values.clear();
-                        reserve_vec(
-                            &mut values.values,
-                            read_num_positions(positions) as usize,
-                            self.memory.as_ref(),
-                        )?;
-                        decompress_positions_into(positions, &mut values.values);
-                        PositionValues::Recycled(values)
-                    } else {
-                        PositionValues::Owned(decompress_positions(positions))
-                    };
-                    Ok(PositionCursor::new(values, self.position))
-                }
-                CompressedPositionStorage::SharedStream(stream) => {
-                    let block_idx = self.index >> list.block_shift();
-                    let block_offset = self.index & list.block_mask();
-                    let seek =
-                        seek.filter(|_| matches!(stream.codec(), PositionStreamCodec::PackedDelta));
-                    // A caller-supplied PackedDelta seek needs neither the doc
-                    // ids nor the frequencies of the block.
-                    let compressed = match seek {
-                        Some(_) => {
-                            // SAFETY: this iterator owns the live state cell and has
-                            // exclusive logical access while seeking with a copied range.
-                            unsafe { &mut *self.compressed_state_ptr() }
-                        }
-                        None => {
-                            // SAFETY: this iterator owns the live state cell and has exclusive
-                            // logical access while preparing positions for the current block.
-                            unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) }
-                        }
-                    };
-                    match stream.codec() {
-                        PositionStreamCodec::PackedDelta => {
-                            // Seekable layout: decode only the candidate doc's
-                            // positions. Per-block seek state resets when the
-                            // block cursor moves; the group header index and
-                            // varint tail fill in lazily as candidates touch
-                            // them.
-                            reset_packed_delta_position_block(
-                                compressed,
-                                block_idx,
-                                self.memory.as_ref(),
-                            )?;
-                            let (delta_start, delta_end) = match seek {
-                                Some(seek) => {
-                                    compressed.position_total_deltas = seek.total_deltas;
-                                    (seek.delta_start, seek.delta_end)
-                                }
-                                None => {
-                                    // A previous seek may have set up this
-                                    // block without its offsets.
-                                    if compressed.position_offsets.is_empty() {
-                                        fill_position_offsets(compressed, self.memory.as_ref())?;
-                                    }
-                                    (
-                                        compressed.position_offsets[block_offset],
-                                        compressed.position_offsets[block_offset + 1],
-                                    )
-                                }
-                            };
-                            let mut values = self.recycled_positions();
-                            if compressed.position_unpacked_group.is_none() {
-                                reserve_bytes(
-                                    self.memory.as_ref(),
-                                    size_of::<[u32; BLOCK_SIZE]>(),
-                                )?;
-                            }
-                            seek_packed_doc_positions(
-                                stream.block(block_idx),
-                                compressed.position_total_deltas,
-                                delta_start..delta_end,
-                                &mut compressed.position_group_offsets,
-                                compressed
-                                    .position_unpacked_group
-                                    .get_or_insert_with(|| Box::new([0; BLOCK_SIZE])),
-                                &mut compressed.position_unpacked_group_idx,
-                                &mut compressed.position_tail,
-                                &mut values.values,
-                                self.memory.as_ref(),
-                            ).map_err(|error| match error {
-                                Error::External { .. } => error,
-                                other => Error::index(format!(
-                                    "failed to decode positions for token {:?} (token id {}, query position {}) at posting index {}: {other}",
-                                    self.token, self.token_id, self.position, self.index
-                                )),
-                            })?;
-                            Ok(PositionCursor::new(
-                                PositionValues::Recycled(values),
-                                self.position,
-                            ))
-                        }
-                        PositionStreamCodec::VarintDocDelta => {
-                            if compressed.position_block_idx != Some(block_idx) {
-                                compressed.position_values.clear();
-                                if self.memory.is_some() {
-                                    let count =
-                                        compressed.freqs.iter().map(|&freq| freq as usize).sum();
-                                    reserve_vec(
-                                        &mut compressed.position_values,
-                                        count,
-                                        self.memory.as_ref(),
-                                    )?;
-                                }
-                                decode_position_stream_block(
-                                    stream.block(block_idx),
-                                    compressed.freqs.as_slice(),
-                                    stream.codec(),
-                                    &mut compressed.position_values,
-                                )
-                                .map_err(|error| {
-                                    Error::index(format!(
-                                        "failed to decode positions for token {:?} (token id {}, query position {}) in block {block_idx}: {error}",
-                                        self.token, self.token_id, self.position
-                                    ))
-                                })?;
-                                fill_position_offsets(compressed, self.memory.as_ref())?;
-                                compressed.position_block_idx = Some(block_idx);
-                            }
-                            let start = compressed.position_offsets[block_offset];
-                            let end = compressed.position_offsets[block_offset + 1];
+            QueryPosting::Compressed(ref list) => {
+                match list.positions.as_ref().ok_or_else(|| {
+                    Error::index(format!(
+                        "positions are missing for token {:?} (token id {}, query position {})",
+                        self.token, self.token_id, self.position
+                    ))
+                })? {
+                    CompressedPositionStorage::LegacyPerDoc(positions) => {
+                        let positions = positions.value(self.index);
+                        let positions = positions.as_binary();
+                        let values = if self.memory.is_some() {
                             let mut values = self.recycled_positions();
                             values.values.clear();
-                            reserve_vec(&mut values.values, end - start, self.memory.as_ref())?;
-                            values
-                                .values
-                                .extend_from_slice(&compressed.position_values[start..end]);
-                            Ok(PositionCursor::new(
-                                PositionValues::Recycled(values),
-                                self.position,
-                            ))
-                        }
+                            reserve_vec(
+                                &mut values.values,
+                                read_num_positions(positions) as usize,
+                                self.memory.as_ref(),
+                            )?;
+                            decompress_positions_into(positions, &mut values.values);
+                            PositionValues::Recycled(values)
+                        } else {
+                            PositionValues::Owned(decompress_positions(positions))
+                        };
+                        Ok(PositionCursor::new(values, self.position))
+                    }
+                    CompressedPositionStorage::SharedStream(stream) => {
+                        let block_idx = self.index >> list.block_shift();
+                        let block_offset = self.index & list.block_mask();
+                        let seek = seek
+                            .filter(|_| matches!(stream.codec(), PositionStreamCodec::PackedDelta));
+                        // A caller-supplied PackedDelta seek needs neither the doc
+                        // ids nor the frequencies of the block.
+                        let compressed = match seek {
+                            Some(_) => {
+                                // SAFETY: this iterator owns the live state cell and has
+                                // exclusive logical access while seeking with a copied range.
+                                unsafe { &mut *self.compressed_state_ptr() }
+                            }
+                            None => {
+                                // SAFETY: this iterator owns the live state cell and has exclusive
+                                // logical access while preparing positions for the current block.
+                                unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) }
+                            }
+                        };
+                        self.decode_shared_position_stream(
+                            stream,
+                            compressed,
+                            block_idx,
+                            block_offset,
+                            seek,
+                        )
                     }
                 }
-            },
+            }
+            QueryPosting::Singleton(ref singleton) => {
+                match singleton.positions.as_ref().ok_or_else(|| {
+                    Error::index(format!(
+                        "positions are missing for token {:?} (token id {}, query position {})",
+                        self.token, self.token_id, self.position
+                    ))
+                })? {
+                    CompressedPositionStorage::LegacyPerDoc(positions) => {
+                        let positions = positions.value(self.index);
+                        let positions = positions.as_binary();
+                        let values = if self.memory.is_some() {
+                            let mut values = self.recycled_positions();
+                            values.values.clear();
+                            reserve_vec(
+                                &mut values.values,
+                                read_num_positions(positions) as usize,
+                                self.memory.as_ref(),
+                            )?;
+                            decompress_positions_into(positions, &mut values.values);
+                            PositionValues::Recycled(values)
+                        } else {
+                            PositionValues::Owned(decompress_positions(positions))
+                        };
+                        Ok(PositionCursor::new(values, self.position))
+                    }
+                    CompressedPositionStorage::SharedStream(stream) => {
+                        let seek = seek
+                            .filter(|_| matches!(stream.codec(), PositionStreamCodec::PackedDelta));
+                        // SAFETY: SharedStream singletons always initialize
+                        // `self.compressed` with `CompressedState::new_singleton`
+                        // (`doc_ids = [doc_id]`, `freqs = [freq]`, `frequency_block_idx = Some(0)`).
+                        let compressed = unsafe { &mut *self.compressed_state_ptr() };
+                        self.decode_shared_position_stream(stream, compressed, 0, 0, seek)
+                    }
+                }
+            }
+        }
+    }
+
+    fn decode_shared_position_stream(
+        &self,
+        stream: &crate::scalar::inverted::SharedPositionStream,
+        compressed: &mut CompressedState,
+        block_idx: usize,
+        block_offset: usize,
+        seek: Option<PackedDeltaSeek>,
+    ) -> Result<PositionCursor<'_>> {
+        match stream.codec() {
+            PositionStreamCodec::PackedDelta => {
+                // Seekable layout: decode only the candidate doc's
+                // positions. Per-block seek state resets when the
+                // block cursor moves; the group header index and
+                // varint tail fill in lazily as candidates touch
+                // them.
+                reset_packed_delta_position_block(compressed, block_idx, self.memory.as_ref())?;
+                let (delta_start, delta_end) = match seek {
+                    Some(seek) => {
+                        compressed.position_total_deltas = seek.total_deltas;
+                        (seek.delta_start, seek.delta_end)
+                    }
+                    None => {
+                        // A previous seek may have set up this
+                        // block without its offsets.
+                        if compressed.position_offsets.is_empty() {
+                            fill_position_offsets(compressed, self.memory.as_ref())?;
+                        }
+                        (
+                            compressed.position_offsets[block_offset],
+                            compressed.position_offsets[block_offset + 1],
+                        )
+                    }
+                };
+                let mut values = self.recycled_positions();
+                if compressed.position_unpacked_group.is_none() {
+                    reserve_bytes(self.memory.as_ref(), size_of::<[u32; BLOCK_SIZE]>())?;
+                }
+                seek_packed_doc_positions(
+                    stream.block(block_idx),
+                    compressed.position_total_deltas,
+                    delta_start..delta_end,
+                    &mut compressed.position_group_offsets,
+                    compressed
+                        .position_unpacked_group
+                        .get_or_insert_with(|| Box::new([0; BLOCK_SIZE])),
+                    &mut compressed.position_unpacked_group_idx,
+                    &mut compressed.position_tail,
+                    &mut values.values,
+                    self.memory.as_ref(),
+                )
+                .map_err(|error| match error {
+                    Error::External { .. } => error,
+                    other => Error::index(format!(
+                        "failed to decode positions for token {:?} (token id {}, query position {}) at posting index {}: {other}",
+                        self.token, self.token_id, self.position, self.index
+                    )),
+                })?;
+                Ok(PositionCursor::new(
+                    PositionValues::Recycled(values),
+                    self.position,
+                ))
+            }
+            PositionStreamCodec::VarintDocDelta => {
+                if compressed.position_block_idx != Some(block_idx) {
+                    compressed.position_values.clear();
+                    if self.memory.is_some() {
+                        let count = compressed.freqs.iter().map(|&freq| freq as usize).sum();
+                        reserve_vec(&mut compressed.position_values, count, self.memory.as_ref())?;
+                    }
+                    decode_position_stream_block(
+                        stream.block(block_idx),
+                        compressed.freqs.as_slice(),
+                        stream.codec(),
+                        &mut compressed.position_values,
+                    )
+                    .map_err(|error| {
+                        Error::index(format!(
+                            "failed to decode positions for token {:?} (token id {}, query position {}) in block {block_idx}: {error}",
+                            self.token, self.token_id, self.position
+                        ))
+                    })?;
+                    fill_position_offsets(compressed, self.memory.as_ref())?;
+                    compressed.position_block_idx = Some(block_idx);
+                }
+                let start = compressed.position_offsets[block_offset];
+                let end = compressed.position_offsets[block_offset + 1];
+                let mut values = self.recycled_positions();
+                values.values.clear();
+                reserve_vec(&mut values.values, end - start, self.memory.as_ref())?;
+                values
+                    .values
+                    .extend_from_slice(&compressed.position_values[start..end]);
+                Ok(PositionCursor::new(
+                    PositionValues::Recycled(values),
+                    self.position,
+                ))
+            }
         }
     }
 
@@ -2047,7 +2183,7 @@ impl PostingIterator {
             return;
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 debug_assert!(least_id <= u32::MAX as u64);
                 let least_id = least_id as u32;
                 let shift = list.block_shift();
@@ -2092,7 +2228,20 @@ impl PostingIterator {
                 self.block_idx = self.index >> shift;
                 self.current_doc = None;
             }
-            PostingList::Plain(ref list) => {
+            QueryPosting::Singleton(ref singleton) => {
+                if self.index == 0 && u64::from(singleton.doc_id) >= least_id {
+                    self.block_idx = 0;
+                    self.current_doc = Some(DocInfo::Raw(RawDocInfo {
+                        doc_id: singleton.doc_id,
+                        frequency: singleton.frequency,
+                    }));
+                } else {
+                    self.index = 1;
+                    self.block_idx = 0;
+                    self.current_doc = None;
+                }
+            }
+            QueryPosting::Plain(ref list) => {
                 self.index += list.row_ids[self.index..].partition_point(|&id| id < least_id);
                 self.current_doc = (!self.empty()).then(|| DocInfo::Located(list.doc(self.index)));
             }
@@ -2133,7 +2282,7 @@ impl PostingIterator {
             return;
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 debug_assert!(least_id <= u32::MAX as u64);
                 let least_id = least_id as u32;
                 let shift = list.block_shift();
@@ -2182,7 +2331,20 @@ impl PostingIterator {
                 self.block_idx = self.index >> shift;
                 self.current_doc = None;
             }
-            PostingList::Plain(ref list) => {
+            QueryPosting::Singleton(ref singleton) => {
+                if self.index == 0 && u64::from(singleton.doc_id) >= least_id {
+                    self.block_idx = 0;
+                    self.current_doc = Some(DocInfo::Raw(RawDocInfo {
+                        doc_id: singleton.doc_id,
+                        frequency: singleton.frequency,
+                    }));
+                } else {
+                    self.index = 1;
+                    self.block_idx = 0;
+                    self.current_doc = None;
+                }
+            }
+            QueryPosting::Plain(ref list) => {
                 self.index += list.row_ids[self.index..].partition_point(|&id| id < least_id);
                 self.current_doc = (!self.empty()).then(|| DocInfo::Located(list.doc(self.index)));
             }
@@ -2195,14 +2357,13 @@ impl PostingIterator {
             return;
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 debug_assert!(least_id <= u32::MAX as u64);
                 let least_id = least_id as u32;
                 self.block_idx = self.block_idx_for_doc(list, self.block_idx, least_id);
             }
-            PostingList::Plain(_) => {
-                // we don't have block max score for legacy index,
-                // and no compression, so just do nothing
+            QueryPosting::Singleton(_) | QueryPosting::Plain(_) => {
+                // Singletons have only block 0; plain lists have no blocks.
             }
         }
     }
@@ -2294,7 +2455,7 @@ impl PostingIterator {
             return self.group_block_max_score(scorer);
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 if self.has_grouped_terms() && list.block_size == MAX_POSTING_BLOCK_SIZE {
                     return self.approximate_upper_bound;
                 }
@@ -2309,10 +2470,22 @@ impl PostingIterator {
                 }
                 list.block_max_score(self.block_idx)
             }
-            PostingList::Plain(_) if self.use_scorer_upper_bound => {
+            QueryPosting::Singleton(ref singleton) => {
+                if self.has_grouped_terms() && singleton.block_size == MAX_POSTING_BLOCK_SIZE {
+                    return self.approximate_upper_bound;
+                }
+                if let Some(score) = singleton.impact_score(self.query_weight, scorer) {
+                    return score;
+                }
+                if self.use_scorer_upper_bound || singleton.block_size == MAX_POSTING_BLOCK_SIZE {
+                    return scorer_upper_bound(self.query_weight, scorer);
+                }
+                singleton.max_score
+            }
+            QueryPosting::Plain(_) if self.use_scorer_upper_bound => {
                 scorer_upper_bound(self.query_weight, scorer)
             }
-            PostingList::Plain(_) => self.approximate_upper_bound,
+            QueryPosting::Plain(_) => self.approximate_upper_bound,
         }
     }
 
@@ -2380,7 +2553,7 @@ impl PostingIterator {
             };
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 if self.has_grouped_terms() && list.block_size == MAX_POSTING_BLOCK_SIZE {
                     return BlockMaxScore {
                         score: self.approximate_upper_bound,
@@ -2416,7 +2589,30 @@ impl PostingIterator {
                     scorer,
                 )
             }
-            PostingList::Plain(_) => BlockMaxScore {
+            QueryPosting::Singleton(ref singleton) => {
+                let score = if self.has_grouped_terms()
+                    && singleton.block_size == MAX_POSTING_BLOCK_SIZE
+                {
+                    self.approximate_upper_bound
+                } else if let Some(impact_score) = singleton.impact_score(self.query_weight, scorer)
+                {
+                    impact_score
+                } else if self.use_scorer_upper_bound {
+                    scorer_upper_bound(self.query_weight, scorer)
+                } else if self.block_idx >= 1 || u64::from(singleton.doc_id) > up_to {
+                    0.0
+                } else if singleton.block_size == MAX_POSTING_BLOCK_SIZE {
+                    scorer_upper_bound(self.query_weight, scorer)
+                } else {
+                    singleton.max_score
+                };
+                BlockMaxScore {
+                    score,
+                    #[cfg(test)]
+                    blocks_scanned: 0,
+                }
+            }
+            QueryPosting::Plain(_) => BlockMaxScore {
                 score: if self.use_scorer_upper_bound {
                     scorer_upper_bound(self.query_weight, scorer)
                 } else {
@@ -2434,7 +2630,10 @@ impl PostingIterator {
         scorer: &S,
     ) -> f32 {
         if let Some(up_to) = up_to
-            && let PostingList::Compressed(_) = self.list
+            && matches!(
+                self.list,
+                QueryPosting::Compressed(_) | QueryPosting::Singleton(_)
+            )
         {
             // The window end can come from other postings' block ends, so it can
             // cover several of this posting's blocks; bound all of them,
@@ -2446,7 +2645,10 @@ impl PostingIterator {
 
     #[inline]
     pub(super) fn is_compressed(&self) -> bool {
-        matches!(self.list, PostingList::Compressed(_))
+        matches!(
+            self.list,
+            QueryPosting::Compressed(_) | QueryPosting::Singleton(_)
+        )
     }
 
     #[inline]
@@ -2455,8 +2657,8 @@ impl PostingIterator {
             return self.live_members().any(Self::has_next_compressed_block);
         }
         match self.list {
-            PostingList::Compressed(ref list) => self.block_idx + 1 < list.blocks.len(),
-            PostingList::Plain(_) => false,
+            QueryPosting::Compressed(ref list) => self.block_idx + 1 < list.blocks.len(),
+            QueryPosting::Singleton(_) | QueryPosting::Plain(_) => false,
         }
     }
 
@@ -2465,10 +2667,11 @@ impl PostingIterator {
             return self.live_members().filter_map(Self::block_first_doc).min();
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 Some(list.block_least_doc_id(self.block_idx) as u64)
             }
-            PostingList::Plain(ref plain) => plain.row_ids.get(self.index).copied(),
+            QueryPosting::Singleton(ref singleton) => Some(u64::from(singleton.doc_id)),
+            QueryPosting::Plain(ref plain) => plain.row_ids.get(self.index).copied(),
         }
     }
 
@@ -2480,17 +2683,14 @@ impl PostingIterator {
             return self.group_next_block_first_doc();
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            QueryPosting::Compressed(ref list) => {
                 if self.block_idx + 1 >= list.blocks.len() {
                     return None;
                 }
                 Some(list.block_least_doc_id(self.block_idx + 1) as u64)
             }
-            // The one score bound of a plain list covers all of it, so the
-            // whole list is one block. The next entry is no boundary: indexes
-            // from 0.26 and 0.27 repeat a row ID when two elements of a list
-            // hold the same token.
-            PostingList::Plain(_) => None,
+            // Singletons have only one block; plain lists have one score bound.
+            QueryPosting::Singleton(_) | QueryPosting::Plain(_) => None,
         }
     }
 
@@ -2504,7 +2704,7 @@ impl PostingIterator {
 
     #[cfg(test)]
     pub(super) fn validate_modern_doc_ids(&self, num_docs: usize) -> Result<()> {
-        validate_modern_posting_doc_ids(&self.list, &self.token, num_docs)
+        validate_modern_query_posting_doc_ids(&self.list, &self.token, num_docs)
     }
 }
 
@@ -2565,6 +2765,49 @@ impl ModernPostingValidator {
             )));
         }
         Ok(())
+    }
+}
+
+/// Validate the dense-DocId boundary for a crate-private [`QueryPosting`],
+/// avoiding Arrow reconstruction for canonical [`QueryPosting::Singleton`].
+pub(in crate::scalar::inverted) fn validate_modern_query_posting_doc_ids(
+    posting: &QueryPosting,
+    token: &str,
+    num_docs: usize,
+) -> Result<()> {
+    match posting {
+        QueryPosting::Singleton(singleton) => {
+            if singleton.doc_id as usize >= num_docs {
+                return Err(Error::index(format!(
+                    "modern FTS posting for token {token:?} contains DocId {}, outside [0, {num_docs})",
+                    singleton.doc_id
+                )));
+            }
+            Ok(())
+        }
+        QueryPosting::Compressed(list) => {
+            if list.length == 0 {
+                return Ok(());
+            }
+            let last_block = list
+                .blocks
+                .len()
+                .checked_sub(1)
+                .map(|idx| list.blocks.value(idx));
+            let mut validator = ModernPostingValidator::new(list.block_size);
+            validator.validate_compressed(
+                last_block,
+                list.blocks.len(),
+                list.length,
+                list.posting_tail_codec,
+                list.block_size,
+                token,
+                num_docs,
+            )
+        }
+        QueryPosting::Plain(_) => Err(Error::index(format!(
+            "modern FTS posting for token {token:?} uses a legacy row-address layout"
+        ))),
     }
 }
 

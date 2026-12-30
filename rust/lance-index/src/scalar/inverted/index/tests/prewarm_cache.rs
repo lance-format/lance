@@ -781,6 +781,7 @@ async fn test_packed_group_validate_modern_doc_ids_rejects_out_of_range_without_
         builder.posting_lists[0].add(doc_id, PositionRecorder::Count(1));
         builder.docs.append(1000 + doc_id as u64, 1);
     }
+    builder.posting_lists[1].add(doc_count - 2, PositionRecorder::Count(1));
     builder.posting_lists[1].add(doc_count - 1, PositionRecorder::Count(1));
     builder.write(store.as_ref()).await.unwrap();
 
@@ -802,7 +803,7 @@ async fn test_packed_group_validate_modern_doc_ids_rejects_out_of_range_without_
         ))
         .await
         .unwrap();
-    let lengths = [doc_count, 1];
+    let lengths = [doc_count, 2];
 
     group
         .validate_modern_doc_ids(0, Some(&lengths), doc_count as usize)
@@ -842,7 +843,12 @@ async fn test_packed_prewarm_groups_do_not_retain_the_full_chunk() {
     for token_id in 0..4u32 {
         builder.tokens.get_or_add(&format!("t{token_id}"));
         let mut posting = PostingListBuilder::new(false);
-        posting.add(token_id, PositionRecorder::Count(1));
+        // Use df=2 (sorted doc IDs) so the prewarm groups exercise multi-doc `Packed` Arrow
+        // buffer sharing (singletons use `Compact`, covered by dedicated tests).
+        let d0 = token_id;
+        let d1 = (token_id + 1) % 4;
+        posting.add(d0.min(d1), PositionRecorder::Count(1));
+        posting.add(d0.max(d1), PositionRecorder::Count(1));
         builder.posting_lists.push(posting);
         builder.docs.append(1000 + token_id as u64, 1);
     }
