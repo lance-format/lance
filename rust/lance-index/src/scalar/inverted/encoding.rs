@@ -587,6 +587,10 @@ impl PositionBlockBuilder {
         self.encoded_bytes.len()
     }
 
+    pub(super) fn encoded_bytes_capacity(&self) -> usize {
+        self.encoded_bytes.capacity()
+    }
+
     pub(super) fn first_append_growth_bound() -> usize {
         // Initial `pending_deltas` Vec growth (4 u32s) + worst-case varint bytes.
         super::builder::memory_pool::vec_growth_bound_bytes::<u32>(0, 0, 1).max(
@@ -693,25 +697,9 @@ impl PositionBlockBuilder {
         }
     }
 
-    /// Worst-case single-occurrence nested capacity doubling bound for fast-path
-    /// prepayment tracking.
-    pub(super) fn max_block_flush_growth_bound(&self) -> usize {
-        let encoded_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
-            self.encoded_bytes.len(),
-            self.encoded_bytes.capacity(),
-            BLOCK_SIZE * 4 + 1,
-        );
-        let pending_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
-            self.pending_deltas.len(),
-            self.pending_deltas.capacity(),
-            1,
-        );
-        encoded_growth.saturating_add(pending_growth)
-    }
-
-    /// Capacity-only upper bound on `max_block_flush_growth_bound()` so
-    /// fast-path callers only need to refresh it when buffer capacity grows
-    /// (`delta > 0`).
+    /// Capacity-only upper bound on single-occurrence packed-block flush growth
+    /// so fast-path callers only need to refresh `max_nested_bound` when buffer
+    /// capacity grows (`delta > 0`).
     #[inline]
     pub(super) fn capacity_based_flush_bound(&self) -> usize {
         let encoded_bound = self.encoded_bytes.capacity().max(2048);

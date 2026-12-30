@@ -2165,3 +2165,132 @@ async fn test_two_tier_tail_merge_admission_sound_and_fallback(
     assert_eq!(fallback_pool.reserved(), 0);
     Ok(())
 }
+
+/// Step 2A R5 P1 regression: Doc 0 doubles `tail_positions.encoded_bytes` to
+/// >= 8 KiB via `index_doc_into_empty_builder_reserved`, subsequent fast-path
+/// docs fill the existing `8 KiB` capacity with `delta == 0`, and a 1-token
+/// fast-path doc triggers the `8 KiB -> 16 KiB` capacity doubling. Because
+/// `max_single_doc_nested_growth_bound()` is capacity-based across all writers,
+/// `credit_lease` never underflows and `builder_lease.bytes()` stays exact.
+#[tokio::test]
+async fn test_positional_capacity_based_nested_bound_after_doc0_and_zero_delta_fills() -> Result<()>
+{
+    let dir = TempDir::default();
+    let store = make_local_store(&dir);
+    let pool_limit = 4 * 1024 * 1024;
+    let pool = PeakTrackingPool::fair(pool_limit);
+    let stats = Arc::new(FtsMemoryStats::default());
+    let broker = FtsMemoryBroker::new(pool.clone(), 1, false, None, stats);
+    let stop = pipeline::Stop::default();
+    let id_alloc = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let params = InvertedIndexParams::default().with_position(true);
+    let tokenizer = params.build()?;
+    let cfg = IndexWorkerConfig {
+        with_position: true,
+        format_version: InvertedListFormatVersion::V3,
+        token_set_format: TokenSetFormat::default(),
+        single_doc_memory_limit_bytes: Some(pool_limit as u64),
+        write_options: PartitionWriteOptions::default(),
+        block_size: params.block_size,
+        coordinate_rank: 0,
+        identity_column: ROW_ADDR,
+        tokenizer_bounds: TokenizerExpansionBounds::from_params(&params),
+    };
+
+    // Probe on a standalone PostingListBuilder to find the exact occurrence
+    // counts (allocator/Vec-growth independent) where doc 0 doubles
+    // `encoded_bytes` to >= 8 KiB, doc 1 fills the remaining capacity with
+    // `delta == 0`, and doc 2 (a single `"alpha"`) triggers the >= 8 KiB
+    // capacity doubling.
+    let mut probe = PostingListBuilder::new_with_block_size(true, 128);
+    let mut doc0_occ = 0usize;
+    let mut pos = 0u32;
+    while (probe.size() as usize) < 8_192 {
+        probe.add_occurrence(0, pos)?;
+        pos += 8;
+        doc0_occ += 1;
+    }
+    probe.finish_open_doc(0)?;
+    let mut fill_occ = 0usize;
+    pos = 0;
+    loop {
+        let before = probe.size() as usize;
+        probe.add_occurrence(1, pos)?;
+        if probe.size() as usize > before {
+            break;
+        }
+        pos += 8;
+        fill_occ += 1;
+    }
+    assert!(
+        fill_occ >= 128,
+        "doc 1 must perform substantial delta==0 fills (got {fill_occ})"
+    );
+
+    let mut worker =
+        IndexWorker::new_with_broker(1, tokenizer, store, id_alloc, cfg, broker, stop).await?;
+
+    // Doc 0: `"alpha"` every 8 tokens (delta = 8 -> 4 bits/pos -> 65 B per
+    // 128-pos packed block) doubles `encoded_bytes` capacity to >= 8 KiB while
+    // leaving ~4 KiB of slack (`len + 513 < cap`).
+    let block_repeat = "alpha b c d e f g h ";
+    let doc0 = block_repeat.repeat(doc0_occ);
+    worker.process_batch(make_batch(&[(0u64, doc0)])).await?;
+
+    let alpha_tid = worker
+        .builder
+        .tokens
+        .get_bytes(b"alpha")
+        .expect("alpha token present") as usize;
+    let size_after_doc0 = worker.builder.posting_lists[alpha_tid].size() as usize;
+    assert!(
+        size_after_doc0 >= 8_192,
+        "doc 0 must grow alpha posting list to >= 8 KiB (got {size_after_doc0})"
+    );
+    assert!(
+        worker.builder.max_posting_nested_growth_bytes >= 8_192,
+        "capacity-based nested bound after doc 0 must cover full 8 KiB capacity (got {})",
+        worker.builder.max_posting_nested_growth_bytes
+    );
+    assert_eq!(
+        worker.builder_lease.bytes(),
+        worker.builder.memory_size() as usize
+    );
+
+    // Doc 1 (fast path): fills remaining `encoded_bytes` capacity and
+    // `pending_deltas` to 127/128 with `delta == 0` on every occurrence.
+    let fill_doc = block_repeat.repeat(fill_occ);
+    worker
+        .process_batch(make_batch(&[(1u64, fill_doc)]))
+        .await?;
+    let size_before_single = worker.builder.posting_lists[alpha_tid].size() as usize;
+    assert_eq!(
+        size_before_single, size_after_doc0,
+        "fill doc must stay inside the existing >= 8 KiB encoded_bytes capacity (delta == 0)"
+    );
+    assert_eq!(
+        worker.builder_lease.bytes(),
+        worker.builder.memory_size() as usize
+    );
+
+    // Doc 2 (1-token fast-path doc): pushes the 128th pending delta, flushing
+    // a 65 B packed block into `encoded_bytes` and doubling capacity by >= 8 KiB.
+    // Must not underflow `credit_lease` and must keep `builder_lease` exact.
+    worker
+        .process_batch(make_batch(&[(2u64, "alpha".to_owned())]))
+        .await?;
+    let size_after_single = worker.builder.posting_lists[alpha_tid].size() as usize;
+    assert!(
+        size_after_single >= size_before_single + 8_192,
+        "1-token fast-path doc must trigger the >= 8 KiB doubling (before={size_before_single}, after={size_after_single})"
+    );
+    assert_eq!(
+        worker.builder_lease.bytes(),
+        worker.builder.memory_size() as usize,
+        "builder_lease must stay exact after 1-token doubling"
+    );
+    assert!(pool.peak() <= pool_limit);
+    drop(worker);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}

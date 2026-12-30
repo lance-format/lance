@@ -435,13 +435,20 @@ impl PostingListBuilder {
             .saturating_add(flush_scratch)
     }
 
-    /// Conservative O(1) per-token nested growth bound used by `InnerBuilder`
-    /// to track `max_posting_nested_growth_bytes` for the fast path.
+    /// Conservative O(1) capacity-based per-token nested growth bound used by
+    /// `InnerBuilder` to track `max_posting_nested_growth_bytes` for the fast
+    /// path. Because every component depends on buffer capacities rather than
+    /// current lengths, fast-path callers only need to refresh it when buffer
+    /// capacity grows (`delta > 0`) or `tail_len + 1 == block_size`.
     pub(in super::super) fn max_single_doc_nested_growth_bound(&self) -> usize {
         let block_size = self.block_size();
-        let tail_growth = smallvec_tail_growth_bound(&self.tail, 10);
+        let tail_growth = if self.tail.spilled() {
+            self.tail.capacity()
+        } else {
+            64
+        };
         let occ_growth = match self.overflow.as_deref() {
-            Some(o) => o.tail_positions.max_block_flush_growth_bound(),
+            Some(o) => o.tail_positions.capacity_based_flush_bound(),
             None if self.with_positions => {
                 std::mem::size_of::<PostingListOverflow>()
                     + PositionBlockBuilder::first_append_growth_bound()
@@ -449,7 +456,21 @@ impl PostingListBuilder {
             None => 0,
         };
         let finish_growth = if usize::from(self.tail_len) + 1 >= block_size {
-            self.next_doc_finish_growth_bound()
+            let base_flush = self.next_doc_finish_growth_bound().max(tail_growth);
+            // `next_doc_finish_growth_bound()` uses current `encoded_bytes.len()`,
+            // which may grow up to `encoded_bytes.capacity()` during the next
+            // doc before flushing without triggering a capacity doubling.
+            let pos_cap_headroom = if self.with_positions {
+                self.overflow.as_deref().map_or(0, |o| {
+                    o.tail_positions
+                        .encoded_bytes_capacity()
+                        .saturating_sub(o.tail_positions.encoded_bytes_len())
+                        .saturating_add(super::super::builder::BLOCK_SIZE * 5)
+                })
+            } else {
+                0
+            };
+            base_flush.saturating_add(pos_cap_headroom)
         } else {
             tail_growth
         };
@@ -815,11 +836,12 @@ impl PostingListBuilder {
             } else {
                 0
             };
-            if new_cap > *max_nested_bound {
-                *max_nested_bound = new_cap;
+            let tail_bound = if new_cap > 0 { new_cap } else { 64 };
+            if tail_bound > *max_nested_bound {
+                *max_nested_bound = tail_bound;
             }
             if next_tail_len + 1 == block_size {
-                let bound = self.next_doc_finish_growth_bound();
+                let bound = self.max_single_doc_nested_growth_bound();
                 if bound > *max_nested_bound {
                     *max_nested_bound = bound;
                 }
@@ -1165,17 +1187,7 @@ impl PostingListBuilder {
     ) -> Result<(bool, i64)> {
         let (is_new_doc, delta) = self.add_occurrence_with_size_delta(doc_id, position)?;
         if delta > 0 {
-            let cap_bound = self
-                .overflow
-                .as_deref()
-                .map_or(0, |o| o.tail_positions.capacity_based_flush_bound())
-                .saturating_add(if self.tail.spilled() {
-                    self.tail.capacity()
-                } else {
-                    64
-                });
-            let exact_bound = self.max_single_doc_nested_growth_bound();
-            let bound = cap_bound.max(exact_bound);
+            let bound = self.max_single_doc_nested_growth_bound();
             if bound > *max_nested_bound {
                 *max_nested_bound = bound;
             }
