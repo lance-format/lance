@@ -248,7 +248,7 @@ impl Dataset {
     fn evaluate_fragment_filter<'a>(
         &'a self,
         expr: &'a Expr,
-        indices: Option<&'a LazyPruningIndices<'a>>,
+        indices: Option<PruningIndexSource<'a>>,
         all_fragments: &'a RoaringBitmap,
     ) -> BoxFuture<'a, Result<RoaringBitmap>> {
         Box::pin(self.evaluate_fragment_filter_impl(expr, indices, all_fragments))
@@ -257,7 +257,7 @@ impl Dataset {
     async fn evaluate_fragment_filter_impl(
         &self,
         expr: &Expr,
-        indices: Option<PruningIndexSource<'async_recursion>>,
+        indices: Option<PruningIndexSource<'_>>,
         all_fragments: &RoaringBitmap,
     ) -> Result<RoaringBitmap> {
         let columns = expr.column_refs();
