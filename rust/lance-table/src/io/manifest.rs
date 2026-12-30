@@ -481,6 +481,13 @@ impl ScanTarget {
     fn wants_transaction(self) -> bool {
         matches!(self, Self::Transaction)
     }
+
+    fn is_observed(self, header: &ManifestSectionHeader) -> bool {
+        match self {
+            Self::IndexSection => header.index_section.is_some(),
+            Self::Transaction => header.transaction_section.is_some(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -915,12 +922,16 @@ async fn scan_manifest_sections_with_chunk_size(
         }
         match tag {
             1 | 2 => {
-                // The current writer puts both flag words and all section
-                // fields before the first schema or fragment field. Older
-                // writers can place them later, requiring a full wire scan.
+                // Early termination is only safe once both feature flag words
+                // and the requested section pointer have been observed before
+                // the body. If a requested section has not appeared yet (e.g.
+                // an unindexed manifest, an external-only transaction, or a
+                // writer that places pointers after fragments), keep scanning
+                // to EOF so field order affects speed only, never correctness.
                 if reader.is_some()
                     && header.seen_reader_feature_flags
                     && header.seen_writer_feature_flags
+                    && target.is_observed(&header)
                     && !seen_body_field
                 {
                     break;
@@ -1139,9 +1150,11 @@ pub struct ManifestIndex {
 /// A manifest without an index section returns an empty list.
 ///
 /// Large manifests with an early header stop at the first schema or fragment
-/// field. Legacy manifests scan all top-level fields. Although the scan skips
-/// schema and fragment payloads, it can read much of a legacy manifest when
-/// the field headers are close together.
+/// field once both feature flag words and `index_section` have been observed.
+/// Legacy manifests and manifests without an `index_section` scan all
+/// top-level fields without decoding fragments. Although the scan skips schema
+/// and fragment payloads, it can read much of the file when field headers are
+/// close together.
 ///
 /// # Example
 ///
@@ -3942,8 +3955,58 @@ mod test {
         }
 
         #[tokio::test]
-        async fn test_read_manifest_sections_bounds_large_unindexed_external_transaction() {
-            let (store, _) = Storage::from_uri("memory://sections-external-bound")
+        async fn test_read_manifest_sections_early_flags_with_late_pointers() {
+            let store = Storage::memory();
+            let path = Path::from("early-flags-late-sections.manifest");
+            let index = sample_index("live-index");
+            let section = pb::IndexSection {
+                indices: vec![pb::IndexMetadata::from(&index)],
+            };
+            let mut sections = Vec::new();
+            let index_pos = append_section_frame(&mut sections, &section.encode_to_vec());
+            let tx_proto = transaction("live-transaction");
+            let tx_pos = append_section_frame(&mut sections, &tx_proto.encode_to_vec());
+            let mut rest = pb::Manifest::from(&large_manifest(1, 70 * 1024));
+            rest.index_section = Some(index_pos);
+            rest.transaction_section = Some(tx_pos);
+            let location = write_custom_manifest(
+                &store,
+                &path,
+                &sections,
+                &[
+                    encode_varint_field(9, 0),
+                    encode_varint_field(10, 0),
+                    encode_bytes_field(12, b"early-external.txn"),
+                    rest.encode_to_vec(),
+                ],
+            )
+            .await;
+            assert!(location.size.unwrap() > MANIFEST_TAIL_SIZE);
+
+            let full = read_manifest(&store, &path, location.size).await.unwrap();
+            assert_eq!(
+                read_manifest_indexes(&store, &location, &full)
+                    .await
+                    .unwrap(),
+                vec![index.clone()]
+            );
+            assert_eq!(full.transaction_section, Some(tx_pos as usize));
+
+            assert_eq!(
+                read_manifest_index_metadata(&store, &location)
+                    .await
+                    .unwrap(),
+                vec![index]
+            );
+            assert_eq!(
+                read_manifest_transaction(&store, &location).await.unwrap(),
+                ManifestTransaction::Inline(SemanticTransaction::try_from(tx_proto).unwrap())
+            );
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_sections_scans_large_unindexed_external_transaction() {
+            let (store, _) = Storage::from_uri("memory://sections-external-scan")
                 .await
                 .unwrap();
             let store = store.with_block_size(8 * 1024 * 1024);
@@ -3954,21 +4017,23 @@ mod test {
             assert!(location.size.unwrap() > 2 * 1024 * 1024);
             assert!(location.size.unwrap() < 8 * 1024 * 1024);
 
-            store.io_stats_incremental();
+            let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
+            assert_eq!(corrupt_fragment_payloads(&mut bytes), 3000);
+            store
+                .put_payload(&path, Bytes::from(bytes).into())
+                .await
+                .unwrap();
+
             assert_eq!(
                 read_manifest_transaction(&store, &location).await.unwrap(),
                 ManifestTransaction::ExternalFile("7-external.txn".to_string())
             );
-            assert_bounded_io(&store.io_stats_incremental());
-
-            store.io_stats_incremental();
             assert!(
                 read_manifest_index_metadata(&store, &location)
                     .await
                     .unwrap()
                     .is_empty()
             );
-            assert_bounded_io(&store.io_stats_incremental());
         }
 
         #[tokio::test]
@@ -4045,8 +4110,10 @@ mod test {
             );
             assert_bounded_io(&store.io_stats_incremental());
 
-            // Without an index section, both transaction and index-metadata
-            // reads stop at the first schema/fragment field in <= 2 reads.
+            // Without an index section, reading the inline transaction still
+            // stops at the first schema/fragment field in <= 2 reads, while
+            // reading index metadata scans the remaining wire fields without
+            // decoding fragments so a late index_section is never missed.
             assert_eq!(
                 read_manifest_transaction(&store, &without_location)
                     .await
@@ -4061,7 +4128,7 @@ mod test {
                     .unwrap()
                     .is_empty()
             );
-            assert_bounded_io(&store.io_stats_incremental());
+            store.io_stats_incremental();
         }
 
         #[test]
