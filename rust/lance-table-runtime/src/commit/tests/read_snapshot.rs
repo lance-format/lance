@@ -211,6 +211,88 @@ async fn read_snapshot_refuses_recreated_main(
     assert_eq!(latest, recreated.version_id());
 }
 
+#[rstest]
+#[case::main(false, false)]
+#[case::main_inline(false, true)]
+#[case::branch(true, false)]
+#[case::branch_inline(true, true)]
+#[tokio::test]
+async fn read_snapshot_refuses_reused_version(
+    #[case] on_branch: bool,
+    #[case] disable_transaction_file: bool,
+    #[values(false, true)] newer_version: bool,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let main = create_main(directory.path().to_str().unwrap(), &main_params(true), 0).await;
+    let first = if on_branch {
+        create_branch(&main, "x", 0).await
+    } else {
+        main
+    };
+    // Equal timestamps must not hide two different publications of version 2.
+    let clock = super::publication::fixed_clock();
+    let second = CommitBuilder::new(Arc::new(first.clone()))
+        .with_disable_transaction_file(disable_transaction_file)
+        .execute_with_lifecycle(stage(&first).await, Some(&clock))
+        .await
+        .unwrap();
+    assert_eq!(second.manifest().fragments.len(), 2);
+    assert_eq!(
+        second.manifest().transaction_file.is_none(),
+        disable_transaction_file
+    );
+    let snapshot = second.read_snapshot().await.unwrap();
+    let snapshot =
+        serde_json::from_str::<ReadSnapshot>(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+    let transaction = stage(&second).await;
+
+    // batch_delete_table_versions removes the manifest without changing either UUID.
+    second
+        .state
+        .storage
+        .delete(&second.manifest_location().path)
+        .await
+        .unwrap();
+    let replacement = CommitBuilder::new(Arc::new(first.clone()))
+        .with_disable_transaction_file(disable_transaction_file)
+        .execute_with_lifecycle(stage(&first).await, Some(&clock))
+        .await
+        .unwrap();
+    assert_eq!(replacement.version_id(), snapshot.version());
+    assert_eq!(
+        replacement.manifest().table_uuid,
+        second.manifest().table_uuid
+    );
+    assert_eq!(
+        replacement.state.branch_identifier,
+        second.state.branch_identifier
+    );
+    assert_eq!(
+        replacement.manifest().timestamp_nanos,
+        second.manifest().timestamp_nanos
+    );
+
+    if newer_version {
+        CommitBuilder::new(Arc::new(replacement.clone()))
+            .execute(stage(&replacement).await)
+            .await
+            .unwrap();
+    }
+    let fresh = TableBuilder::from_uri(first.uri()).load().await.unwrap();
+    let error = CommitBuilder::new(Arc::new(fresh))
+        .with_read_snapshot(snapshot)
+        .execute(transaction)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("version 2"), "{error}");
+    assert!(error.to_string().contains("replaced"), "{error}");
+    assert_eq!(
+        replacement.latest_version_id().await.unwrap(),
+        if newer_version { 3 } else { 2 }
+    );
+}
+
 /// When a table is recreated while a commit to it runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum During {
@@ -222,15 +304,17 @@ enum During {
     Restore,
 }
 
-/// Recreates the table once during a commit, with appends that carry the same
-/// [`job_id`] as the commit. Listings have no ETag, which some stores do not
-/// provide, so they cannot show that a manifest was replaced.
+/// Recreates the table or reuses its latest version once during a commit.
+/// Recreated table commits carry the same [`job_id`] as the pending commit.
+/// Listings have no ETag, which some stores do not provide, so they cannot show
+/// that a manifest was replaced.
 #[derive(Clone, Debug)]
 struct RecreateTable {
     during: During,
     uri: String,
     enable_table_uuid: bool,
     appends: usize,
+    reuse_version: bool,
     done: Arc<AtomicBool>,
 }
 
@@ -238,6 +322,26 @@ impl RecreateTable {
     async fn reach(&self, step: During) -> bool {
         let recreate = self.during == step && !self.done.swap(true, Ordering::Relaxed);
         if recreate {
+            if self.reuse_version {
+                let head = TableBuilder::from_uri(&self.uri).load().await.unwrap();
+                let parent = head.checkout_version(head.version_id() - 1).await.unwrap();
+                head.state
+                    .storage
+                    .delete(&head.manifest_location().path)
+                    .await
+                    .unwrap();
+                let mut table = CommitBuilder::new(Arc::new(parent.clone()))
+                    .execute(stage(&parent).await)
+                    .await
+                    .unwrap();
+                for _ in 0..self.appends {
+                    table = CommitBuilder::new(Arc::new(table.clone()))
+                        .execute(stage(&table).await)
+                        .await
+                        .unwrap();
+                }
+                return true;
+            }
             std::fs::remove_dir_all(&self.uri).unwrap();
             let params = WriteParams {
                 transaction_properties: job_id(),
@@ -346,6 +450,7 @@ async fn read_snapshot_refuses_main_recreated_during_commit(
         uri: uri.into(),
         enable_table_uuid,
         appends,
+        reuse_version: false,
         done: Arc::default(),
     };
 
@@ -374,6 +479,51 @@ async fn read_snapshot_refuses_main_recreated_during_commit(
     assert_eq!(latest.version_id(), 1 + appends as u64);
 }
 
+#[rstest]
+#[case::catch_up(During::Listing, 1)]
+#[case::retry(During::Write, 0)]
+#[tokio::test]
+async fn read_snapshot_rechecks_reused_version_during_commit(
+    #[case] during: During,
+    #[case] appends: usize,
+    #[values(false, true)] on_branch: bool,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let main = create_main(directory.path().to_str().unwrap(), &main_params(true), 1).await;
+    let table = if on_branch {
+        create_branch(&main, "x", 1).await
+    } else {
+        main
+    };
+    let snapshot = table.read_snapshot().await.unwrap();
+    let handler = Arc::new(RecreateTable {
+        during,
+        uri: table.uri().into(),
+        enable_table_uuid: true,
+        appends,
+        reuse_version: true,
+        done: Arc::default(),
+    });
+    let error = CommitBuilder::new(table.uri())
+        .with_commit_handler(handler.clone())
+        .with_read_snapshot(snapshot)
+        .execute(stage(&table).await)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        if on_branch {
+            Refusal::RefNotFound
+        } else {
+            Refusal::DatasetNotFound
+        },
+        "{error}"
+    );
+    assert!(error.to_string().contains("recreated"), "{error}");
+    assert!(handler.done.load(Ordering::Relaxed));
+    assert_eq!(table.latest_version_id().await.unwrap(), 2 + appends as u64);
+}
+
 #[tokio::test]
 async fn restore_rechecks_the_held_source_after_head_validation() {
     let directory = tempfile::tempdir().unwrap();
@@ -386,6 +536,7 @@ async fn restore_rechecks_the_held_source_after_head_validation() {
         uri: uri.into(),
         enable_table_uuid: false,
         appends: 1,
+        reuse_version: false,
         done: Arc::default(),
     };
     let result = CommitBuilder::new(Arc::new(source))
@@ -580,6 +731,7 @@ async fn read_snapshot_does_not_create_missing_table() {
 #[case::table_uuid_without_transaction_file(false, true, true)]
 #[case::transaction_file(false, false, false)]
 #[case::branch(true, false, false)]
+#[case::branch_without_transaction_file(true, false, true)]
 #[tokio::test]
 async fn read_snapshot_accepts_unchanged_history(
     #[case] on_branch: bool,
@@ -589,7 +741,12 @@ async fn read_snapshot_accepts_unchanged_history(
     let directory = tempfile::tempdir().unwrap();
     let uri = directory.path().to_str().unwrap();
     let table = if on_branch {
-        create_branch(&test_commit_table_at_uri(uri, 2, 1).await, "x", 1).await
+        let first = create_branch(&test_commit_table_at_uri(uri, 2, 1).await, "x", 0).await;
+        CommitBuilder::new(Arc::new(first.clone()))
+            .with_disable_transaction_file(disable_transaction_file)
+            .execute(stage(&first).await)
+            .await
+            .unwrap()
     } else {
         let params = WriteParams {
             disable_transaction_file,
@@ -616,7 +773,7 @@ async fn read_snapshot_accepts_unchanged_history(
     assert_eq!(committed.version_id(), 4);
 }
 
-/// The commit resolves and reads one more manifest. On main, it does that again if
+/// The commit resolves and reads one more manifest, and does that again if
 /// it finds a newer version. Taking a snapshot of a branch does it once, and reads
 /// the branch metadata.
 #[rstest]
@@ -657,7 +814,7 @@ async fn read_snapshot_extra_reads(
         *commit_reads = store.io_stats_incremental().read_iops;
     }
     let [plain, protected] = commit_reads;
-    let checks = if newer_version && !on_branch { 2 } else { 1 };
+    let checks = if newer_version { 2 } else { 1 };
     assert_eq!(protected - plain, 2 * checks);
 }
 

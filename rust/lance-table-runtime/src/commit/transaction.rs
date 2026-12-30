@@ -1363,7 +1363,7 @@ async fn commit_transaction_inner(
                         .as_ref()
                         .is_ok_and(|window| window.dataset.manifest.version == read_version))
             {
-                snapshot.recheck_main(&read_version_dataset).await?;
+                snapshot.recheck(&read_version_dataset).await?;
             }
             let CommitWindow {
                 dataset: loaded_dataset,
@@ -1727,7 +1727,7 @@ async fn commit_transaction_inner(
                 }
                 if duplicate_append {
                     if let Some(snapshot) = read_snapshot {
-                        snapshot.recheck_main(&read_version_dataset).await?;
+                        snapshot.recheck(&read_version_dataset).await?;
                     }
                     return Err(Error::append_already_committed(target_version));
                 }

@@ -677,7 +677,8 @@ impl<'a> CommitBuilder<'a> {
     /// A transaction names the version it read by number. If the table or branch
     /// was deleted and recreated since, that number can name a version the writer
     /// never saw. With a snapshot, the commit then fails. Versions committed since
-    /// the snapshot are handled as in any other commit.
+    /// the snapshot are handled as in any other commit. A reused version number
+    /// within the same table and branch is also refused.
     ///
     /// # Errors
     ///
@@ -687,6 +688,7 @@ impl<'a> CommitBuilder<'a> {
     ///   a branch that was deleted with its table.
     /// - [`Error::VersionNotFound`] if the version that was read was removed. If the
     ///   table has no table UUID, this can also mean that it was recreated.
+    /// - [`Error::RefConflict`] if the version that was read was replaced.
     /// - [`Error::InvalidInput`] if the transaction read another version, or the
     ///   destination is another branch.
     /// - [`Error::NotSupported`] for [`Self::with_detached`], [`Self::execute_batch`]
