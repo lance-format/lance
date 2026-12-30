@@ -2428,44 +2428,26 @@ async fn test_flush_headroom_pool_backed_admission_and_zero_leak() -> Result<()>
 /// `pool_limit / 8` fixed bytes.
 #[test]
 fn test_resolve_flush_headroom_policy_skips_already_halved_default_cgroup() {
-    let default_params = InvertedIndexParams::default();
-    let default_2w = super::memory::resolve_build_memory_policy_for_limit(
-        &default_params,
-        2,
-        None,
-        2048,
-        None,
-        4,
-        Some(256 << 20),
-    );
+    let inputs = |explicit_limit_bytes, cgroup_limit| super::memory::FtsBuildMemoryInputs {
+        explicit_limit_bytes,
+        env_partition_size_mib: None,
+        default_partition_size_mib: 2048,
+        env_write_queue_size: None,
+        default_write_queue_size: 4,
+        cgroup_limit,
+    };
+    let default_2w = inputs(None, Some(256 << 20)).policy(2);
     assert_eq!(
         super::resolve_flush_headroom_policy(&default_2w, MemoryLimit::Finite(32 << 20), 2),
         super::memory_pool::FlushHeadroomPolicy::default(),
     );
-    let default_4w = super::memory::resolve_build_memory_policy_for_limit(
-        &default_params,
-        4,
-        None,
-        2048,
-        None,
-        4,
-        Some(256 << 20),
-    );
+    let default_4w = inputs(None, Some(256 << 20)).policy(4);
     assert_eq!(
         super::resolve_flush_headroom_policy(&default_4w, MemoryLimit::Finite(32 << 20), 4),
         super::memory_pool::FlushHeadroomPolicy::default(),
     );
 
-    let explicit_64m = InvertedIndexParams::default().memory_limit_mb(64);
-    let explicit_cg256 = super::memory::resolve_build_memory_policy_for_limit(
-        &explicit_64m,
-        4,
-        None,
-        2048,
-        None,
-        4,
-        Some(256 << 20),
-    );
+    let explicit_cg256 = inputs(Some(64 << 20), Some(256 << 20)).policy(4);
     assert_eq!(
         super::resolve_flush_headroom_policy(&explicit_cg256, MemoryLimit::Finite(64 << 20), 4),
         super::memory_pool::FlushHeadroomPolicy {
@@ -2476,15 +2458,7 @@ fn test_resolve_flush_headroom_policy_skips_already_halved_default_cgroup() {
 
     // Even inside a 512 MiB cgroup where write_buffer + posting_batch = 16 MiB,
     // fixed_bytes is capped at pool_limit / 8 = 8 MiB.
-    let explicit_cg512 = super::memory::resolve_build_memory_policy_for_limit(
-        &explicit_64m,
-        4,
-        None,
-        2048,
-        None,
-        4,
-        Some(512 << 20),
-    );
+    let explicit_cg512 = inputs(Some(64 << 20), Some(512 << 20)).policy(4);
     assert_eq!(
         super::resolve_flush_headroom_policy(&explicit_cg512, MemoryLimit::Finite(64 << 20), 4),
         super::memory_pool::FlushHeadroomPolicy {
@@ -2494,15 +2468,7 @@ fn test_resolve_flush_headroom_policy_skips_already_halved_default_cgroup() {
     );
 
     // Uncapped host: always zero flush headroom.
-    let uncapped = super::memory::resolve_build_memory_policy_for_limit(
-        &InvertedIndexParams::default().memory_limit_mb(2048),
-        4,
-        None,
-        2048,
-        None,
-        4,
-        None,
-    );
+    let uncapped = inputs(Some(2048 << 20), None).policy(4);
     assert_eq!(
         super::resolve_flush_headroom_policy(&uncapped, MemoryLimit::Finite(2048 << 20), 4),
         super::memory_pool::FlushHeadroomPolicy::default(),

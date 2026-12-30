@@ -57,12 +57,10 @@ use lance_index_core::remapping::RowAddrTranslator;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_select::RowSetOps;
-#[cfg(test)]
-use memory::FtsBuildMemoryPolicy;
 pub(super) use memory::constrained_posting_read_chunk_target_bytes;
 use memory::{
-    PartitionWriteOptions, bounded_write_store, resolve_build_memory_policy,
-    resolve_finalize_budget_bytes, resolve_num_workers_with_cgroup,
+    FtsBuildMemoryInputs, FtsBuildMemoryPolicy, PartitionWriteOptions, bounded_write_store,
+    resolve_num_workers_with_cgroup, validate_memory_limit,
 };
 use memory_pool::{
     AcquireError, DrainGuard, FtsMemoryBroker, FtsMemoryStats, IngestWorkerGuard, SegmentLease,
@@ -133,10 +131,6 @@ fn default_num_workers() -> usize {
 pub fn resolve_num_workers(params: &InvertedIndexParams) -> usize {
     let max_workers = get_num_compute_intensive_cpus().max(1);
     resolve_num_workers_with_cgroup(params, max_workers)
-}
-
-fn resolve_worker_memory_limit_bytes(params: &InvertedIndexParams, num_workers: usize) -> u64 {
-    resolve_build_memory_policy(params, num_workers).worker_memory_limit_bytes
 }
 
 /// Compute pool-backed flush serialization headroom for constrained Linux
@@ -422,6 +416,7 @@ pub struct InvertedIndexBuilder {
     src_store: Option<Arc<dyn IndexStore>>,
     progress: Arc<dyn IndexBuildProgress>,
     deleted_fragments: RoaringBitmap,
+    memory: FtsBuildMemoryInputs,
     /// The column documents' identities are written under, derived from the
     /// `index_version` the build will be committed at (see
     /// [`Self::at_index_version`]). Defaults to the row-address domain every
@@ -474,6 +469,7 @@ impl InvertedIndexBuilder {
         deleted_fragments: RoaringBitmap,
     ) -> Self {
         let format_version = params.resolved_format_version();
+        let memory = FtsBuildMemoryInputs::capture(&params);
         Self {
             params,
             partitions,
@@ -486,10 +482,23 @@ impl InvertedIndexBuilder {
             posting_tail_codec: format_version.posting_tail_codec(),
             progress: noop_progress(),
             deleted_fragments,
+            memory,
             identity_column: ROW_ADDR,
             memory_pool: None,
             memory_stats: Arc::new(FtsMemoryStats::default()),
         }
+    }
+
+    /// Like `memory_limit_mb`, at byte granularity, so tests can split a small
+    /// corpus into several partitions.
+    #[cfg(test)]
+    pub(crate) fn with_memory_limit_bytes(mut self, memory_limit_bytes: u64) -> Self {
+        self.memory.explicit_limit_bytes = Some(memory_limit_bytes);
+        self
+    }
+
+    fn memory_policy(&self) -> FtsBuildMemoryPolicy {
+        self.memory.policy(resolve_num_workers(&self.params))
     }
 
     #[allow(dead_code)]
@@ -527,6 +536,7 @@ impl InvertedIndexBuilder {
                 "FTS fragment_mask {mask} is no longer supported. Build independent segments."
             )));
         }
+        validate_memory_limit(&self.params)?;
         validate_format_version_block_size(self.format_version, self.params.block_size)
     }
 
@@ -755,14 +765,14 @@ impl InvertedIndexBuilder {
         retained_segments_resident_bytes: usize,
         mut peeked_next_resident_bytes: usize,
     ) -> Result<(Vec<IndexFile>, BTreeSet<u64>)> {
-        let num_workers = resolve_num_workers(&self.params);
-        let policy = resolve_build_memory_policy(&self.params, num_workers);
-        let total_budget_bytes =
-            finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes);
+        let policy = self.memory_policy();
+        let total_budget_bytes = self
+            .memory
+            .finalize_budget_bytes(policy.worker_memory_limit_bytes);
         let (_, group_max_decoded_bytes) =
             consolidation_limits(policy.worker_memory_limit_bytes, total_budget_bytes);
         let memory_limit_bytes = if let Some(cgroup_limit) = policy.constrained_cgroup_limit {
-            if self.params.memory_limit_mb.is_none() {
+            if self.memory.explicit_limit_bytes.is_none() {
                 group_max_decoded_bytes
             } else {
                 policy
@@ -824,18 +834,19 @@ impl InvertedIndexBuilder {
 
                 if estimated_incoming >= memory_limit_bytes && !partition.is_legacy() {
                     let mut reserved_output_id: Option<u64> = None;
-                    let base_stream_budget_bytes = if self.params.memory_limit_mb == Some(0) {
+                    let base_stream_budget_bytes = if self.memory.explicit_limit_bytes == Some(0) {
                         1 << 20
                     } else {
-                        finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes)
+                        self.memory
+                            .finalize_budget_bytes(policy.worker_memory_limit_bytes)
                     };
                     let stream_strict_limit = policy.constrained_cgroup_limit.is_some()
-                        || self.params.memory_limit_mb.is_some()
-                        || lance_core::memory::cgroup_memory_limit_bytes().is_some();
+                        || self.memory.explicit_limit_bytes.is_some()
+                        || self.memory.cgroup_limit.is_some();
                     let stream_budget_bytes =
                         base_stream_budget_bytes.saturating_sub(other_live_resident_bytes as u64);
                     let (stream_dest_store, applied_stream_write_buffer) = {
-                        let explicit = self.params.memory_limit_mb.map(|_| {
+                        let explicit = self.memory.explicit_limit_bytes.map(|_| {
                             let limit = stream_budget_bytes.max(1);
                             (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
                         });
@@ -1326,15 +1337,7 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
         let num_workers = resolve_num_workers(&self.params);
-        let worker_limit = resolve_worker_memory_limit_bytes(&self.params, num_workers);
-        let total_budget = self
-            .params
-            .memory_limit_mb
-            .map(|mib| mib.checked_mul(1 << 20))
-            .unwrap_or_else(|| worker_limit.checked_mul(num_workers as u64))
-            .ok_or_else(|| {
-                Error::invalid_input("FTS total worker memory budget overflow".to_string())
-            })?;
+        let total_budget = self.memory.total_worker_budget_bytes(num_workers)?;
         let config = pipeline::Config::from_env(total_budget, num_workers)?;
         self.update_index_with_pipeline(stream, dest_store, config)
             .await
@@ -1348,7 +1351,7 @@ impl InvertedIndexBuilder {
         pipeline_config: Option<pipeline::Config>,
     ) -> Result<Vec<IndexFile>> {
         let num_workers = resolve_num_workers(&self.params);
-        let policy = resolve_build_memory_policy(&self.params, num_workers);
+        let policy = self.memory.policy(num_workers);
         if let Some(config) = pipeline_config {
             let budget = (config.run_memory_limit_bytes / 4).max(1).min(
                 policy
@@ -1363,8 +1366,8 @@ impl InvertedIndexBuilder {
         let tokenizer = self.params.build()?;
         let with_position = self.params.with_position;
         let is_external_pool = self.memory_pool.is_some();
-        let total_pool_bytes: u64 = if let Some(mb) = self.params.memory_limit_mb {
-            mb.saturating_mul(1024 * 1024)
+        let total_pool_bytes: u64 = if let Some(limit) = self.memory.explicit_limit_bytes {
+            limit
         } else {
             policy
                 .worker_memory_limit_bytes
@@ -1855,9 +1858,9 @@ impl InvertedIndexBuilder {
                     .await?;
             }
         }
-        let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
+        let policy = self.memory_policy();
         let memory_limit_bytes = policy.worker_memory_limit_bytes;
-        let total_budget_bytes = finalize_budget_bytes(&self.params, memory_limit_bytes);
+        let total_budget_bytes = self.memory.finalize_budget_bytes(memory_limit_bytes);
         let (candidate_max_stored_bytes, group_max_decoded_bytes) =
             consolidation_limits(memory_limit_bytes, total_budget_bytes);
         let candidate_ids: Vec<u64> = partitions
@@ -1934,7 +1937,7 @@ impl InvertedIndexBuilder {
             }
             let destination = bounded_write_store(dest_store, &policy)?;
             let consolidate_memory_limit_bytes = if policy.constrained_cgroup_limit.is_some()
-                && self.params.memory_limit_mb.is_none()
+                && self.memory.explicit_limit_bytes.is_none()
             {
                 group_max_decoded_bytes
             } else {
@@ -5175,9 +5178,6 @@ fn consolidation_limits(memory_limit_bytes: u64, total_budget_bytes: u64) -> (u6
     (candidate_max_stored_bytes, group_max_decoded_bytes)
 }
 
-fn finalize_budget_bytes(params: &InvertedIndexParams, memory_limit_bytes: u64) -> u64 {
-    resolve_finalize_budget_bytes(params, memory_limit_bytes)
-}
 /// The memory budget is accounted in this granularity.
 const BUDGET_UNIT_SHIFT: u32 = 20;
 
@@ -7073,10 +7073,12 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_worker_memory_limit_uses_default_when_unset() {
+    fn test_worker_memory_limit_uses_default_when_unset() {
         let params = InvertedIndexParams::default();
         assert_eq!(
-            resolve_worker_memory_limit_bytes(&params, 8),
+            FtsBuildMemoryInputs::capture(&params)
+                .policy(8)
+                .worker_memory_limit_bytes,
             *LANCE_FTS_PARTITION_SIZE << 20
         );
     }
@@ -7104,9 +7106,14 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_worker_memory_limit_splits_total_memory_limit() {
+    fn test_worker_memory_limit_splits_total_memory_limit() {
         let params = InvertedIndexParams::default().memory_limit_mb(4096);
-        assert_eq!(resolve_worker_memory_limit_bytes(&params, 16), 256 << 20);
+        assert_eq!(
+            FtsBuildMemoryInputs::capture(&params)
+                .policy(16)
+                .worker_memory_limit_bytes,
+            256 << 20
+        );
     }
 
     fn tail_with_docs(id: u64, num_docs: u64) -> TailPartition {
@@ -8546,9 +8553,8 @@ mod tests {
     #[tokio::test]
     async fn test_remap_concurrency_stays_within_the_callers_limit() -> Result<()> {
         let concurrency = |store: Arc<dyn IndexStore>, limit: usize| async move {
-            let params = InvertedIndexParams::default();
-            let policy = resolve_build_memory_policy(&params, resolve_num_workers(&params));
-            let mut builder = InvertedIndexBuilder::new(params);
+            let mut builder = InvertedIndexBuilder::new(InvertedIndexParams::default());
+            let policy = builder.memory_policy();
             builder.partitions = vec![0, 1, 2, 3];
             with_compute_concurrency(
                 NonZeroUsize::new(limit).unwrap(),
@@ -8944,18 +8950,19 @@ mod tests {
     #[test]
     fn test_finalize_budget_bytes_ignores_worker_count() {
         let limit = 1u64 << 30;
-        let few = InvertedIndexParams::default().num_workers(2);
-        let many = InvertedIndexParams::default().num_workers(64);
+        let few = FtsBuildMemoryInputs::capture(&InvertedIndexParams::default().num_workers(2));
+        let many = FtsBuildMemoryInputs::capture(&InvertedIndexParams::default().num_workers(64));
         assert_eq!(
-            finalize_budget_bytes(&few, limit),
-            finalize_budget_bytes(&many, limit)
+            few.finalize_budget_bytes(limit),
+            many.finalize_budget_bytes(limit)
         );
         assert_eq!(
-            finalize_budget_bytes(&few, limit),
+            few.finalize_budget_bytes(limit),
             limit * (MERGE_WORKING_SET_NUM / MERGE_WORKING_SET_DEN + 1)
         );
-        let explicit = InvertedIndexParams::default().memory_limit_mb(3);
-        assert_eq!(finalize_budget_bytes(&explicit, limit), 3 << 20);
+        let explicit =
+            FtsBuildMemoryInputs::capture(&InvertedIndexParams::default().memory_limit_mb(3));
+        assert_eq!(explicit.finalize_budget_bytes(limit), 3 << 20);
     }
 
     #[tokio::test]
