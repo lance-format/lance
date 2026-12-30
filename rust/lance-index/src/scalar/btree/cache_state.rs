@@ -2326,4 +2326,114 @@ mod tests {
             "warm BTreePageReaderKey must skip speculative page_data.lance GET"
         );
     }
+
+    #[tokio::test]
+    async fn test_btree_speculative_prefetch_io_stats_exact_and_unbound() {
+        use crate::metrics::MetricsCollector;
+        use lance_io::scheduler::IoStats;
+
+        struct IoOnlyMetrics {
+            io_stats: IoStats,
+        }
+
+        impl MetricsCollector for IoOnlyMetrics {
+            fn record_parts_loaded(&self, _num_parts: usize) {}
+            fn record_index_loads(&self, _num_indexes: usize) {}
+            fn record_comparisons(&self, _num_comparisons: usize) {}
+            fn io_stats(&self) -> Option<IoStats> {
+                Some(self.io_stats.clone())
+            }
+        }
+
+        let os = Arc::new(Storage::memory().with_io_parallelism(4).unwrap());
+        let dir = Path::from("prefetch_io_stats_exact");
+        let store = Arc::new(LanceIndexStore::new(
+            os.clone(),
+            dir,
+            Arc::new(LanceCache::no_cache()),
+        ));
+
+        // 512 rows with batch_size=64 produces 8 distinct pages so query 1 and
+        // query 2 can target disjoint pages while sharing the prefetched reader.
+        let stream = gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(512), BatchCount::from(1));
+        train_btree_index(stream, store.as_ref(), 64, None, None)
+            .await
+            .unwrap();
+        assert!(store.can_prefetch_index_file(BTREE_PAGES_NAME));
+
+        let cache = LanceCache::with_capacity(64 << 20);
+        // Drain training I/O before measuring query 1.
+        let _ = os.io_stats_incremental();
+
+        let q1_metrics = IoOnlyMetrics {
+            io_stats: IoStats::new(),
+        };
+        let q1_recorder = Some(q1_metrics.io_stats.recorder());
+        let index = crate::scalar::lance_format::scope_index_io_stats(q1_recorder.clone(), async {
+            let index = BTreeIndex::load(store.clone(), None, &cache, true).await?;
+            let res = index
+                .search(
+                    &SargableQuery::Equals(ScalarValue::Int32(Some(10))),
+                    &q1_metrics,
+                )
+                .await?;
+            assert_eq!(res.row_addrs().len(), Some(1));
+            Result::Ok(index)
+        })
+        .await
+        .unwrap();
+
+        let q1_storage = os.io_stats_incremental();
+        let q1_snap = q1_metrics.io_stats.snapshot();
+        assert!(
+            super::super::page_reader::get_cached_page_reader(&cache, BTREE_PAGES_NAME)
+                .await
+                .is_some(),
+            "speculative prefetch must seed BTreePageReaderKey into index_cache"
+        );
+        assert!(q1_snap.bytes_read > 0);
+        assert!(q1_snap.iops > 0);
+        assert_eq!(
+            q1_snap.bytes_read, q1_storage.read_bytes,
+            "cold BTree load+search bytes_read must match actual storage bytes (including speculative prefetch)"
+        );
+        assert_eq!(
+            q1_snap.iops, q1_storage.read_iops,
+            "cold BTree load+search iops must match actual storage read_iops (including speculative prefetch)"
+        );
+
+        // Query 2 reuses the cached prefetched page reader for a disjoint cold page.
+        // Its reads must attribute strictly to q2_metrics and must NEVER leak into q1_metrics.
+        let q2_metrics = IoOnlyMetrics {
+            io_stats: IoStats::new(),
+        };
+        let q2_recorder = Some(q2_metrics.io_stats.recorder());
+        crate::scalar::lance_format::scope_index_io_stats(q2_recorder, async {
+            let res = index
+                .search(
+                    &SargableQuery::Equals(ScalarValue::Int32(Some(450))),
+                    &q2_metrics,
+                )
+                .await?;
+            assert_eq!(res.row_addrs().len(), Some(1));
+            Result::Ok(())
+        })
+        .await
+        .unwrap();
+
+        let q2_storage = os.io_stats_incremental();
+        let q2_snap = q2_metrics.io_stats.snapshot();
+        assert!(q2_snap.bytes_read > 0);
+        assert!(q2_snap.iops > 0);
+        assert_eq!(q2_snap.bytes_read, q2_storage.read_bytes);
+        assert_eq!(q2_snap.iops, q2_storage.read_iops);
+        assert_eq!(
+            q1_metrics.io_stats.snapshot(),
+            q1_snap,
+            "cached prefetched reader must remain unbound and never leak query 2 I/O into query 1"
+        );
+    }
 }
