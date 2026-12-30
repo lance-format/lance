@@ -5,7 +5,7 @@
 //!
 //! Avoids materializing whole-partition `PostingListBuilder`s, skips obsolete
 //! `MAX_SCORE_COL` / `IMPACT_COL` reads, streams positional deltas with a
-//! constant 512-byte stack cursor (`PositionDeltaCursor`), copies aligned
+//! constant 512-byte stack cursor (`PositionDeltaCore`), copies aligned
 //! zero-delete posting and position blocks verbatim, and enforces deadlock-free
 //! byte-budgeted oversized serialization (`oversized_gate`).
 
@@ -156,43 +156,123 @@ fn advance_removed_cursor(removed: &[u32], mut cursor: usize, doc_id: u32) -> us
     cursor
 }
 
-/// Constant-memory (512 B stack buffer) streaming cursor over an in-memory
-/// encoded position block.
-pub(super) struct SlicePositionDeltaCursor<'a> {
-    src: &'a [u8],
+/// Progress returned by [`PositionDeltaCore`] synchronous step methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorStep {
+    Done,
+    NeedBytes(usize),
+    SkipBytes(usize),
+}
+
+/// Borrowed slice window into either a complete block (`COMPLETE = true`) or
+/// the resident portion of a [`WindowedBinaryReader`] (`COMPLETE = false`).
+struct ByteWindow<'a> {
+    bytes: &'a [u8],
+    off: usize,
+    block_rem: u64,
+}
+
+impl<'a> ByteWindow<'a> {
+    #[inline]
+    fn from_slice(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            off: 0,
+            block_rem: bytes.len() as u64,
+        }
+    }
+
+    #[inline]
+    fn from_reader(reader: &'a WindowedBinaryReader, block_end: u64) -> Self {
+        Self {
+            bytes: reader.available_slice(block_end),
+            off: 0,
+            block_rem: block_end.saturating_sub(reader.pos),
+        }
+    }
+
+    #[inline]
+    fn rem_in_block(&self) -> u64 {
+        self.block_rem.saturating_sub(self.off as u64)
+    }
+
+    #[inline]
+    fn rem_in_slice(&self) -> usize {
+        self.bytes.len() - self.off
+    }
+
+    #[inline]
+    fn next_varint_need<const COMPLETE: bool>(&self) -> Result<Option<usize>> {
+        if COMPLETE {
+            return Ok(None);
+        }
+        let need = self.rem_in_block().min(5) as usize;
+        if need == 0 {
+            return Err(Error::index(
+                "unexpected EOF while decoding varint in position stream".to_owned(),
+            ));
+        }
+        Ok((self.rem_in_slice() < need).then_some(need))
+    }
+
+    #[inline]
+    fn read_packed_header<const COMPLETE: bool>(
+        &self,
+    ) -> Result<std::result::Result<(u8, usize), CursorStep>> {
+        if self.rem_in_block() == 0 {
+            return Err(Error::index(
+                "unexpected EOF reading packed position group header".to_owned(),
+            ));
+        }
+        if !COMPLETE && self.rem_in_slice() == 0 {
+            return Ok(Err(CursorStep::NeedBytes(1)));
+        }
+        let num_bits = self.bytes[self.off];
+        if num_bits > u32::BITS as u8 {
+            return Err(Error::index(format!(
+                "invalid packed position group bit width {num_bits}"
+            )));
+        }
+        let needed = 1 + usize::from(num_bits) * BLOCK_SIZE / 8;
+        if self.rem_in_block() < needed as u64 {
+            return Err(Error::index(format!(
+                "unexpected EOF reading packed position group payload: need {needed} bytes, remaining {}",
+                self.rem_in_block()
+            )));
+        }
+        Ok(Ok((num_bits, needed)))
+    }
+}
+
+/// Shared Sans-IO state machine for both sync slice and async windowed
+/// position-delta streaming. Monomorphizing on `const COMPLETE: bool`
+/// dead-code-eliminates every refill branch on the synchronous fast path.
+struct PositionDeltaCore {
     codec: PositionStreamCodec,
-    offset: usize,
     remaining_full_groups: usize,
     remaining_tail: usize,
     group_buf: [u32; BLOCK_SIZE],
     group_pos: usize,
 }
 
-impl<'a> SlicePositionDeltaCursor<'a> {
-    pub(super) fn new(
-        src: &'a [u8],
-        total_positions: usize,
-        codec: PositionStreamCodec,
-    ) -> Result<Self> {
+impl PositionDeltaCore {
+    fn new(block_len: usize, total_positions: usize, codec: PositionStreamCodec) -> Result<Self> {
         let (remaining_full_groups, remaining_tail) = match codec {
             PositionStreamCodec::VarintDocDelta => (0, total_positions),
             PositionStreamCodec::PackedDelta => {
                 let full = total_positions / BLOCK_SIZE;
                 let tail = total_positions % BLOCK_SIZE;
-                if full + tail > src.len() {
+                if full + tail > block_len {
                     return Err(Error::index(format!(
-                        "position stream truncated: need at least {} bytes for {total_positions} positions, got {}",
-                        full + tail,
-                        src.len()
+                        "position stream truncated: need at least {} bytes for {total_positions} positions, got {block_len}",
+                        full + tail
                     )));
                 }
                 (full, tail)
             }
         };
         Ok(Self {
-            src,
             codec,
-            offset: 0,
             remaining_full_groups,
             remaining_tail,
             group_buf: [0u32; BLOCK_SIZE],
@@ -201,159 +281,163 @@ impl<'a> SlicePositionDeltaCursor<'a> {
     }
 
     #[inline]
-    fn read_packed_group_header(&self) -> Result<(u8, usize)> {
-        let num_bits = *self.src.get(self.offset).ok_or_else(|| {
-            Error::index(format!(
-                "unexpected EOF reading packed position group header at offset {}; len {}",
-                self.offset,
-                self.src.len()
-            ))
-        })?;
-        if num_bits > u32::BITS as u8 {
-            return Err(Error::index(format!(
-                "invalid packed position group bit width {num_bits} at offset {}",
-                self.offset
-            )));
+    fn load_next_group<const COMPLETE: bool>(
+        &mut self,
+        win: &mut ByteWindow<'_>,
+    ) -> Result<CursorStep> {
+        let (num_bits, needed) = match win.read_packed_header::<COMPLETE>()? {
+            Ok(hdr) => hdr,
+            Err(step) => return Ok(step),
+        };
+        if !COMPLETE && win.rem_in_slice() < needed {
+            return Ok(CursorStep::NeedBytes(needed));
         }
-        let payload_len = usize::from(num_bits) * BLOCK_SIZE / 8;
-        let next_offset = self
-            .offset
-            .checked_add(1 + payload_len)
-            .filter(|&end| end <= self.src.len())
-            .ok_or_else(|| {
-                Error::index(format!(
-                    "unexpected EOF reading packed position group payload at offset {}; need {payload_len} bytes, len {}",
-                    self.offset,
-                    self.src.len()
-                ))
-            })?;
-        Ok((num_bits, next_offset))
+        let payload = &win.bytes[win.off + 1..win.off + needed];
+        let consumed = BitPacker4x::new().decompress(payload, &mut self.group_buf, num_bits);
+        debug_assert_eq!(consumed, payload.len());
+        win.off += needed;
+        self.remaining_full_groups -= 1;
+        self.group_pos = 0;
+        Ok(CursorStep::Done)
     }
 
     #[inline]
-    fn load_next_group(&mut self) -> Result<()> {
-        let (num_bits, next_offset) = self.read_packed_group_header()?;
-        let payload = &self.src[self.offset + 1..next_offset];
-        let consumed = BitPacker4x::new().decompress(payload, &mut self.group_buf, num_bits);
-        debug_assert_eq!(consumed, payload.len());
-        self.offset = next_offset;
-        self.remaining_full_groups -= 1;
-        self.group_pos = 0;
-        Ok(())
-    }
-
-    /// Skip `count` deltas, hopping aligned 128-delta BitPacker4x groups
-    /// without decompressing them.
-    pub(super) fn skip(&mut self, mut count: usize) -> Result<()> {
-        match self.codec {
-            PositionStreamCodec::VarintDocDelta => {
-                if count > self.remaining_tail {
-                    return Err(Error::index(format!(
-                        "position cursor skip ({count}) exceeds remaining tail ({})",
-                        self.remaining_tail
-                    )));
-                }
-                for _ in 0..count {
-                    let _ = decode_varint_u32(self.src, &mut self.offset)?;
-                }
-                self.remaining_tail -= count;
-                Ok(())
-            }
-            PositionStreamCodec::PackedDelta => {
-                if self.group_pos < BLOCK_SIZE {
-                    let take = count.min(BLOCK_SIZE - self.group_pos);
-                    self.group_pos += take;
-                    count -= take;
-                }
-                while count >= BLOCK_SIZE && self.remaining_full_groups > 0 {
-                    let (_, next_offset) = self.read_packed_group_header()?;
-                    self.offset = next_offset;
-                    self.remaining_full_groups -= 1;
-                    count -= BLOCK_SIZE;
-                }
-                if count > 0 && self.remaining_full_groups > 0 {
-                    self.load_next_group()?;
-                    self.group_pos = count;
-                    return Ok(());
-                }
-                if count > 0 {
-                    if count > self.remaining_tail {
-                        return Err(Error::index(format!(
-                            "position cursor skip ({count}) exceeds remaining tail ({})",
-                            self.remaining_tail
-                        )));
-                    }
-                    for _ in 0..count {
-                        let _ = decode_varint_u32(self.src, &mut self.offset)?;
-                    }
-                    self.remaining_tail -= count;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Stream `count` raw deltas directly into `dst` without allocating an
-    /// intermediate per-document `Vec<u32>`.
-    pub(super) fn copy_to(
+    fn skip_varints<const COMPLETE: bool>(
         &mut self,
-        mut count: usize,
-        dst: &mut PositionBlockBuilder,
-    ) -> Result<()> {
-        match self.codec {
-            PositionStreamCodec::VarintDocDelta => {
-                if count > self.remaining_tail {
-                    return Err(Error::index(format!(
-                        "position cursor copy ({count}) exceeds remaining tail ({})",
-                        self.remaining_tail
-                    )));
-                }
-                let mut tmp = [0u32; BLOCK_SIZE];
-                while count > 0 {
-                    let batch = count.min(BLOCK_SIZE);
-                    for slot in &mut tmp[..batch] {
-                        *slot = decode_varint_u32(self.src, &mut self.offset)?;
-                    }
-                    dst.append_deltas(&tmp[..batch])?;
-                    self.remaining_tail -= batch;
-                    count -= batch;
-                }
-                Ok(())
-            }
-            PositionStreamCodec::PackedDelta => {
-                while count > 0 {
-                    if self.group_pos < BLOCK_SIZE {
-                        let take = count.min(BLOCK_SIZE - self.group_pos);
-                        dst.append_deltas(&self.group_buf[self.group_pos..self.group_pos + take])?;
-                        self.group_pos += take;
-                        count -= take;
-                    } else if self.remaining_full_groups > 0 {
-                        self.load_next_group()?;
-                    } else {
-                        if count > self.remaining_tail {
-                            return Err(Error::index(format!(
-                                "position cursor copy ({count}) exceeds remaining tail ({})",
-                                self.remaining_tail
-                            )));
-                        }
-                        let mut tmp = [0u32; BLOCK_SIZE];
-                        while count > 0 {
-                            let batch = count.min(BLOCK_SIZE);
-                            for slot in &mut tmp[..batch] {
-                                *slot = decode_varint_u32(self.src, &mut self.offset)?;
-                            }
-                            dst.append_deltas(&tmp[..batch])?;
-                            self.remaining_tail -= batch;
-                            count -= batch;
-                        }
-                    }
-                }
-                Ok(())
-            }
+        win: &mut ByteWindow<'_>,
+        count: &mut usize,
+    ) -> Result<CursorStep> {
+        if *count > self.remaining_tail {
+            return Err(Error::index(format!(
+                "position cursor skip ({}) exceeds remaining tail ({})",
+                *count, self.remaining_tail
+            )));
         }
+        while *count > 0 {
+            if let Some(need) = win.next_varint_need::<COMPLETE>()? {
+                return Ok(CursorStep::NeedBytes(need));
+            }
+            let _ = decode_varint_u32(win.bytes, &mut win.off)?;
+            self.remaining_tail -= 1;
+            *count -= 1;
+        }
+        Ok(CursorStep::Done)
     }
 
-    pub(super) fn finish(self) -> Result<()> {
+    #[inline]
+    fn copy_varints<const COMPLETE: bool>(
+        &mut self,
+        win: &mut ByteWindow<'_>,
+        count: &mut usize,
+        dst: &mut PositionBlockBuilder,
+    ) -> Result<CursorStep> {
+        if *count > self.remaining_tail {
+            return Err(Error::index(format!(
+                "position cursor copy ({}) exceeds remaining tail ({})",
+                *count, self.remaining_tail
+            )));
+        }
+        let mut tmp = [0u32; BLOCK_SIZE];
+        while *count > 0 {
+            let batch = (*count).min(BLOCK_SIZE);
+            let mut decoded = 0usize;
+            while decoded < batch {
+                if let Some(need) = win.next_varint_need::<COMPLETE>()? {
+                    if decoded > 0 {
+                        dst.append_deltas(&tmp[..decoded])?;
+                        self.remaining_tail -= decoded;
+                        *count -= decoded;
+                    }
+                    return Ok(CursorStep::NeedBytes(need));
+                }
+                tmp[decoded] = decode_varint_u32(win.bytes, &mut win.off)?;
+                decoded += 1;
+            }
+            dst.append_deltas(&tmp[..batch])?;
+            self.remaining_tail -= batch;
+            *count -= batch;
+        }
+        Ok(CursorStep::Done)
+    }
+
+    #[inline]
+    fn skip_available<const COMPLETE: bool>(
+        &mut self,
+        win: &mut ByteWindow<'_>,
+        count: &mut usize,
+    ) -> Result<CursorStep> {
+        if *count == 0 {
+            return Ok(CursorStep::Done);
+        }
+        if self.codec == PositionStreamCodec::VarintDocDelta {
+            return self.skip_varints::<COMPLETE>(win, count);
+        }
+        if self.group_pos < BLOCK_SIZE {
+            let take = (*count).min(BLOCK_SIZE - self.group_pos);
+            self.group_pos += take;
+            *count -= take;
+        }
+        while *count >= BLOCK_SIZE && self.remaining_full_groups > 0 {
+            let (_, needed) = match win.read_packed_header::<COMPLETE>()? {
+                Ok(hdr) => hdr,
+                Err(step) => return Ok(step),
+            };
+            self.remaining_full_groups -= 1;
+            *count -= BLOCK_SIZE;
+            if COMPLETE || win.rem_in_slice() >= needed {
+                win.off += needed;
+            } else {
+                return Ok(CursorStep::SkipBytes(needed));
+            }
+        }
+        if *count > 0 && self.remaining_full_groups > 0 {
+            return match self.load_next_group::<COMPLETE>(win)? {
+                CursorStep::Done => {
+                    self.group_pos = *count;
+                    *count = 0;
+                    Ok(CursorStep::Done)
+                }
+                step => Ok(step),
+            };
+        }
+        if *count > 0 {
+            return self.skip_varints::<COMPLETE>(win, count);
+        }
+        Ok(CursorStep::Done)
+    }
+
+    #[inline]
+    fn copy_available<const COMPLETE: bool>(
+        &mut self,
+        win: &mut ByteWindow<'_>,
+        count: &mut usize,
+        dst: &mut PositionBlockBuilder,
+    ) -> Result<CursorStep> {
+        if *count == 0 {
+            return Ok(CursorStep::Done);
+        }
+        if self.codec == PositionStreamCodec::VarintDocDelta {
+            return self.copy_varints::<COMPLETE>(win, count, dst);
+        }
+        while *count > 0 {
+            if self.group_pos < BLOCK_SIZE {
+                let take = (*count).min(BLOCK_SIZE - self.group_pos);
+                dst.append_deltas(&self.group_buf[self.group_pos..self.group_pos + take])?;
+                self.group_pos += take;
+                *count -= take;
+            } else if self.remaining_full_groups > 0 {
+                match self.load_next_group::<COMPLETE>(win)? {
+                    CursorStep::Done => {}
+                    step => return Ok(step),
+                }
+            } else {
+                return self.copy_varints::<COMPLETE>(win, count, dst);
+            }
+        }
+        Ok(CursorStep::Done)
+    }
+
+    fn finish(self, trailing_bytes: u64) -> Result<()> {
         if self.group_pos != BLOCK_SIZE
             || self.remaining_full_groups != 0
             || self.remaining_tail != 0
@@ -363,13 +447,59 @@ impl<'a> SlicePositionDeltaCursor<'a> {
                 self.group_pos, self.remaining_full_groups, self.remaining_tail
             )));
         }
-        if self.offset != self.src.len() {
+        if trailing_bytes != 0 {
             return Err(Error::index(format!(
-                "position stream has {} trailing bytes after decoding block",
-                self.src.len() - self.offset
+                "position stream has {trailing_bytes} trailing bytes after decoding block"
             )));
         }
         Ok(())
+    }
+}
+
+/// Constant-memory (512 B stack buffer) streaming cursor over an in-memory
+/// encoded position block.
+pub(super) struct SlicePositionDeltaCursor<'a> {
+    win: ByteWindow<'a>,
+    core: PositionDeltaCore,
+}
+
+impl<'a> SlicePositionDeltaCursor<'a> {
+    pub(super) fn new(
+        src: &'a [u8],
+        total_positions: usize,
+        codec: PositionStreamCodec,
+    ) -> Result<Self> {
+        Ok(Self {
+            win: ByteWindow::from_slice(src),
+            core: PositionDeltaCore::new(src.len(), total_positions, codec)?,
+        })
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn skip(&mut self, mut count: usize) -> Result<()> {
+        let step = self
+            .core
+            .skip_available::<true>(&mut self.win, &mut count)?;
+        debug_assert_eq!(step, CursorStep::Done);
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn copy_to(
+        &mut self,
+        mut count: usize,
+        dst: &mut PositionBlockBuilder,
+    ) -> Result<()> {
+        let step = self
+            .core
+            .copy_available::<true>(&mut self.win, &mut count, dst)?;
+        debug_assert_eq!(step, CursorStep::Done);
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        self.core.finish(self.win.rem_in_block())
     }
 }
 
@@ -399,6 +529,41 @@ impl WindowedBinaryReader {
 
     fn window_end(&self) -> u64 {
         self.window_start + self.buf.len() as u64
+    }
+
+    #[inline]
+    fn available_slice(&self, limit: u64) -> &[u8] {
+        if self.pos < self.window_start || self.pos >= self.window_end() {
+            return &[];
+        }
+        let rel = (self.pos - self.window_start) as usize;
+        let avail_limit = (limit
+            .min(self.window_end())
+            .saturating_sub(self.window_start)) as usize;
+        if rel >= avail_limit {
+            &[]
+        } else {
+            &self.buf[rel..avail_limit]
+        }
+    }
+
+    async fn drive_step<F>(&mut self, block_end: u64, mut step_fn: F) -> Result<()>
+    where
+        F: FnMut(&mut ByteWindow<'_>) -> Result<CursorStep>,
+    {
+        loop {
+            let mut win = ByteWindow::from_reader(self, block_end);
+            let step = step_fn(&mut win)?;
+            let consumed = win.off as u64;
+            self.pos += consumed;
+            match step {
+                CursorStep::Done => return Ok(()),
+                CursorStep::NeedBytes(n) => {
+                    self.ensure_at_least(n, block_end).await?;
+                }
+                CursorStep::SkipBytes(n) => self.pos += n as u64,
+            }
+        }
     }
 
     async fn refill_at(&mut self, offset: u64) -> Result<()> {
@@ -435,21 +600,17 @@ impl WindowedBinaryReader {
         Ok(())
     }
 
-    async fn ensure_at_least(&mut self, min_bytes: usize, limit: u64) -> Result<&[u8]> {
+    async fn ensure_at_least(&mut self, min_bytes: usize, limit: u64) -> Result<()> {
         if self.pos < self.window_start || self.pos + (min_bytes as u64) > self.window_end() {
             self.refill_at(self.pos).await?;
         }
-        let rel = (self.pos - self.window_start) as usize;
-        let avail_limit = (limit
-            .min(self.window_end())
-            .saturating_sub(self.window_start)) as usize;
-        if rel + min_bytes > avail_limit {
+        if self.available_slice(limit).len() < min_bytes {
             return Err(Error::index(format!(
                 "unexpected EOF in windowed position stream at offset {}: need {min_bytes} bytes, limit {limit}",
                 self.pos
             )));
         }
-        Ok(&self.buf[rel..avail_limit])
+        Ok(())
     }
 
     /// Stream `range` verbatim into `out` in `<= window_bytes` slices without
@@ -477,222 +638,6 @@ impl WindowedBinaryReader {
             cursor += take as u64;
         }
         self.pos = range.end;
-        Ok(())
-    }
-}
-
-/// Async sliding-window variant of `SlicePositionDeltaCursor` for oversized
-/// position blocks streamed from `WindowedBinaryReader`.
-struct WindowedPositionDeltaCursor<'a> {
-    reader: &'a mut WindowedBinaryReader,
-    block_end: u64,
-    codec: PositionStreamCodec,
-    remaining_full_groups: usize,
-    remaining_tail: usize,
-    group_buf: [u32; BLOCK_SIZE],
-    group_pos: usize,
-}
-
-impl<'a> WindowedPositionDeltaCursor<'a> {
-    fn new(
-        reader: &'a mut WindowedBinaryReader,
-        block_range: Range<u64>,
-        total_positions: usize,
-        codec: PositionStreamCodec,
-    ) -> Result<Self> {
-        let block_len = (block_range.end - block_range.start) as usize;
-        let (remaining_full_groups, remaining_tail) = match codec {
-            PositionStreamCodec::VarintDocDelta => (0, total_positions),
-            PositionStreamCodec::PackedDelta => {
-                let full = total_positions / BLOCK_SIZE;
-                let tail = total_positions % BLOCK_SIZE;
-                if full + tail > block_len {
-                    return Err(Error::index(format!(
-                        "windowed position stream truncated: need at least {} bytes for {total_positions} positions, got {block_len}",
-                        full + tail
-                    )));
-                }
-                (full, tail)
-            }
-        };
-        reader.pos = block_range.start;
-        Ok(Self {
-            reader,
-            block_end: block_range.end,
-            codec,
-            remaining_full_groups,
-            remaining_tail,
-            group_buf: [0u32; BLOCK_SIZE],
-            group_pos: BLOCK_SIZE,
-        })
-    }
-
-    async fn read_varint(&mut self) -> Result<u32> {
-        let remain = (self.block_end - self.reader.pos).min(5) as usize;
-        if remain == 0 {
-            return Err(Error::index(
-                "unexpected EOF while decoding windowed varint in position stream".to_owned(),
-            ));
-        }
-        let slice = self.reader.ensure_at_least(remain, self.block_end).await?;
-        let mut local_off = 0usize;
-        let val = decode_varint_u32(slice, &mut local_off)?;
-        self.reader.pos += local_off as u64;
-        Ok(val)
-    }
-
-    async fn read_group_header(&mut self) -> Result<(u8, usize)> {
-        let slice = self.reader.ensure_at_least(1, self.block_end).await?;
-        let num_bits = slice[0];
-        if num_bits > u32::BITS as u8 {
-            return Err(Error::index(format!(
-                "invalid packed position group bit width {num_bits} at offset {}",
-                self.reader.pos
-            )));
-        }
-        let payload_len = usize::from(num_bits) * BLOCK_SIZE / 8;
-        let needed = 1 + payload_len;
-        if self.reader.pos + (needed as u64) > self.block_end {
-            return Err(Error::index(format!(
-                "unexpected EOF reading windowed packed group at offset {}; need {needed} bytes, block_end {}",
-                self.reader.pos, self.block_end
-            )));
-        }
-        Ok((num_bits, payload_len))
-    }
-
-    async fn load_next_group(&mut self) -> Result<()> {
-        let (num_bits, payload_len) = self.read_group_header().await?;
-        let needed = 1 + payload_len;
-        let slice = self.reader.ensure_at_least(needed, self.block_end).await?;
-        let payload = &slice[1..needed];
-        let consumed = BitPacker4x::new().decompress(payload, &mut self.group_buf, num_bits);
-        debug_assert_eq!(consumed, payload.len());
-        self.reader.pos += needed as u64;
-        self.remaining_full_groups -= 1;
-        self.group_pos = 0;
-        Ok(())
-    }
-
-    async fn skip(&mut self, mut count: usize) -> Result<()> {
-        match self.codec {
-            PositionStreamCodec::VarintDocDelta => {
-                if count > self.remaining_tail {
-                    return Err(Error::index(format!(
-                        "windowed position cursor skip ({count}) exceeds remaining tail ({})",
-                        self.remaining_tail
-                    )));
-                }
-                for _ in 0..count {
-                    let _ = self.read_varint().await?;
-                }
-                self.remaining_tail -= count;
-                Ok(())
-            }
-            PositionStreamCodec::PackedDelta => {
-                if self.group_pos < BLOCK_SIZE {
-                    let take = count.min(BLOCK_SIZE - self.group_pos);
-                    self.group_pos += take;
-                    count -= take;
-                }
-                while count >= BLOCK_SIZE && self.remaining_full_groups > 0 {
-                    let (_, payload_len) = self.read_group_header().await?;
-                    self.reader.pos += (1 + payload_len) as u64;
-                    self.remaining_full_groups -= 1;
-                    count -= BLOCK_SIZE;
-                }
-                if count > 0 && self.remaining_full_groups > 0 {
-                    self.load_next_group().await?;
-                    self.group_pos = count;
-                    return Ok(());
-                }
-                if count > 0 {
-                    if count > self.remaining_tail {
-                        return Err(Error::index(format!(
-                            "windowed position cursor skip ({count}) exceeds remaining tail ({})",
-                            self.remaining_tail
-                        )));
-                    }
-                    for _ in 0..count {
-                        let _ = self.read_varint().await?;
-                    }
-                    self.remaining_tail -= count;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    async fn copy_to(&mut self, mut count: usize, dst: &mut PositionBlockBuilder) -> Result<()> {
-        match self.codec {
-            PositionStreamCodec::VarintDocDelta => {
-                if count > self.remaining_tail {
-                    return Err(Error::index(format!(
-                        "windowed position cursor copy ({count}) exceeds remaining tail ({})",
-                        self.remaining_tail
-                    )));
-                }
-                let mut tmp = [0u32; BLOCK_SIZE];
-                while count > 0 {
-                    let batch = count.min(BLOCK_SIZE);
-                    for slot in &mut tmp[..batch] {
-                        *slot = self.read_varint().await?;
-                    }
-                    dst.append_deltas(&tmp[..batch])?;
-                    self.remaining_tail -= batch;
-                    count -= batch;
-                }
-                Ok(())
-            }
-            PositionStreamCodec::PackedDelta => {
-                while count > 0 {
-                    if self.group_pos < BLOCK_SIZE {
-                        let take = count.min(BLOCK_SIZE - self.group_pos);
-                        dst.append_deltas(&self.group_buf[self.group_pos..self.group_pos + take])?;
-                        self.group_pos += take;
-                        count -= take;
-                    } else if self.remaining_full_groups > 0 {
-                        self.load_next_group().await?;
-                    } else {
-                        if count > self.remaining_tail {
-                            return Err(Error::index(format!(
-                                "windowed position cursor copy ({count}) exceeds remaining tail ({})",
-                                self.remaining_tail
-                            )));
-                        }
-                        let mut tmp = [0u32; BLOCK_SIZE];
-                        while count > 0 {
-                            let batch = count.min(BLOCK_SIZE);
-                            for slot in &mut tmp[..batch] {
-                                *slot = self.read_varint().await?;
-                            }
-                            dst.append_deltas(&tmp[..batch])?;
-                            self.remaining_tail -= batch;
-                            count -= batch;
-                        }
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn finish(self) -> Result<()> {
-        if self.group_pos != BLOCK_SIZE
-            || self.remaining_full_groups != 0
-            || self.remaining_tail != 0
-        {
-            return Err(Error::index(format!(
-                "windowed position cursor finished with unconsumed deltas (group_pos={}, full={}, tail={})",
-                self.group_pos, self.remaining_full_groups, self.remaining_tail
-            )));
-        }
-        if self.reader.pos != self.block_end {
-            return Err(Error::index(format!(
-                "windowed position stream has {} trailing bytes after decoding block",
-                self.block_end.saturating_sub(self.reader.pos)
-            )));
-        }
         Ok(())
     }
 }
@@ -841,6 +786,546 @@ fn validate_block_offsets(offsets: &[u32], num_blocks: usize, payload_len: u64) 
     Ok(())
 }
 
+/// Output sink for encoded compressed position blocks during token remap.
+trait PosBlockSink {
+    fn push_encoded_block(&mut self, block: Vec<u8>) -> Result<()>;
+    fn push_raw_slice(&mut self, slice: &[u8]) -> Result<()>;
+}
+
+impl PosBlockSink for EncodedPositionBlocks {
+    #[inline]
+    fn push_encoded_block(&mut self, block: Vec<u8>) -> Result<()> {
+        Self::push_encoded_block(self, block).map(|_| ())
+    }
+
+    #[inline]
+    fn push_raw_slice(&mut self, slice: &[u8]) -> Result<()> {
+        Self::push_encoded_block_slice(self, slice).map(|_| ())
+    }
+}
+
+/// Direct singleton position sink writing into a pre-sized `Vec<u8>` +
+/// `ListBuilder<UInt32Builder>` (1 offset per logical block, zero intermediate
+/// `EncodedPositionBlocks` copy).
+struct SingletonPosSink {
+    pos_buf: Vec<u8>,
+    offsets_builder: arrow::array::ListBuilder<arrow::array::UInt32Builder>,
+}
+
+impl SingletonPosSink {
+    fn new(pre_size_pos_bytes: usize, num_src_blocks: usize) -> Self {
+        Self {
+            pos_buf: Vec::with_capacity(pre_size_pos_bytes),
+            offsets_builder: arrow::array::ListBuilder::with_capacity(
+                arrow::array::UInt32Builder::with_capacity(num_src_blocks),
+                1,
+            ),
+        }
+    }
+
+    #[inline]
+    fn begin_block_offset(&mut self) -> Result<&mut Vec<u8>> {
+        let pos_start = u32::try_from(self.pos_buf.len()).map_err(|_| {
+            Error::index(format!(
+                "position block offset {} exceeds u32 format limit",
+                self.pos_buf.len()
+            ))
+        })?;
+        self.offsets_builder.values().append_value(pos_start);
+        Ok(&mut self.pos_buf)
+    }
+
+    fn finish(mut self) -> Result<(LargeBinaryArray, ListArray)> {
+        // Compact geometric Vec growth slack (e.g., 5 MiB -> 8 MiB when
+        // `pre_size_pos_bytes == 0` under partial deletes) before zero-copy
+        // transfer into `LargeBinaryArray`.
+        if self.pos_buf.capacity() > self.pos_buf.len().saturating_add(self.pos_buf.len() / 4) {
+            self.pos_buf.shrink_to_fit();
+        }
+        let offsets = arrow::buffer::OffsetBuffer::<i64>::from_lengths([self.pos_buf.len()]);
+        let values = arrow::buffer::Buffer::from_vec(self.pos_buf);
+        let pos_arr = LargeBinaryArray::try_new(offsets, values, None)?;
+        self.offsets_builder.append(true);
+        Ok((pos_arr, self.offsets_builder.finish()))
+    }
+}
+
+impl PosBlockSink for SingletonPosSink {
+    #[inline]
+    fn push_encoded_block(&mut self, block: Vec<u8>) -> Result<()> {
+        self.push_raw_slice(&block)
+    }
+
+    #[inline]
+    fn push_raw_slice(&mut self, slice: &[u8]) -> Result<()> {
+        self.begin_block_offset()?.write_all(slice)?;
+        Ok(())
+    }
+}
+
+/// Shared immutable inputs for remapping one token's posting list.
+struct TokenRemapParams<'a> {
+    posting_blocks: &'a LargeBinaryArray,
+    orig_len: usize,
+    pos_offsets: Option<&'a [u32]>,
+    source_pos_codec: Option<PositionStreamCodec>,
+    target_pos_codec: Option<PositionStreamCodec>,
+    tail_codec: PostingTailCodec,
+    block_size: usize,
+    has_impacts: bool,
+    docs: &'a DocSet,
+    orig_num_docs: u32,
+    removed: &'a [u32],
+}
+
+/// Resume state across a windowed refill boundary (`is_removed, remapped_doc_id, freq, remaining`).
+type PendingDocState = Option<(bool, u32, u32, usize)>;
+
+/// Per-token remap summary produced by [`TokenRemapDriver::finish`].
+struct RemappedTokenSummary {
+    max_score: f32,
+    surviving_len: usize,
+    impacts: Option<ImpactSkipData>,
+}
+
+/// Output of [`remap_token_sync`] / [`remap_token_windowed`].
+struct TokenRemapResult {
+    summary: Option<RemappedTokenSummary>,
+    aligned_reused: usize,
+    total_blocks: usize,
+}
+
+/// Unified per-token block-remap state machine shared by `remap_token_into_builder`
+/// (batched sync) and `remap_oversized_token_singleton` (in-memory sync & windowed async).
+struct TokenRemapDriver<'a> {
+    params: &'a TokenRemapParams<'a>,
+    scratch: &'a mut PostingRemapScratch,
+    avgdl: f32,
+    has_score_prefix: bool,
+    impact_builder: Option<ImpactSkipDataBuilder>,
+    pending_pos_builder: Option<PositionBlockBuilder>,
+    surviving_len: usize,
+    cursor: usize,
+    aligned_reused: usize,
+}
+
+impl<'a> TokenRemapDriver<'a> {
+    fn new(
+        params: &'a TokenRemapParams<'a>,
+        scratch: &'a mut PostingRemapScratch,
+        num_src_blocks: usize,
+    ) -> Self {
+        Self {
+            params,
+            scratch,
+            avgdl: params.docs.average_length(),
+            has_score_prefix: posting_block_score_prefix_len(params.block_size) > 0,
+            impact_builder: params
+                .has_impacts
+                .then(|| ImpactSkipDataBuilder::with_capacity(num_src_blocks, params.block_size)),
+            pending_pos_builder: params.target_pos_codec.map(PositionBlockBuilder::new),
+            surviving_len: 0,
+            cursor: 0,
+            aligned_reused: 0,
+        }
+    }
+
+    #[inline]
+    fn prepare_block(
+        &mut self,
+        block_idx: usize,
+        num_src_blocks: usize,
+    ) -> Result<(&'a [u8], usize, bool)> {
+        let p = self.params;
+        let block_len = if block_idx + 1 < num_src_blocks {
+            p.block_size
+        } else {
+            let rem = p.orig_len % p.block_size;
+            if rem == 0 { p.block_size } else { rem }
+        };
+        let raw_block = p.posting_blocks.value(block_idx);
+        decode_source_block(
+            raw_block,
+            block_len,
+            p.block_size,
+            p.tail_codec,
+            p.orig_num_docs,
+            &mut self.scratch.block_doc_ids,
+            &mut self.scratch.block_freqs,
+        )?;
+        let first_doc = self.scratch.block_doc_ids[0];
+        let last_doc = *self.scratch.block_doc_ids.last().unwrap();
+        self.cursor += removed_before(&p.removed[self.cursor..], first_doc);
+        let no_deletes = self.cursor == p.removed.len() || p.removed[self.cursor] > last_doc;
+        Ok((
+            raw_block,
+            block_len,
+            self.scratch.pending_doc_ids.is_empty() && no_deletes,
+        ))
+    }
+
+    #[inline]
+    fn finish_aligned_posting_block(&mut self, raw_block: &[u8], block_len: usize) -> Result<()> {
+        let p = self.params;
+        self.aligned_reused += 1;
+        let shift = self.cursor as u32;
+        if shift > 0 {
+            for id in &mut self.scratch.block_doc_ids {
+                *id -= shift;
+            }
+        }
+        if block_len == p.block_size {
+            self.scratch.encoded_blocks.push_shifted_full_block_sub(
+                raw_block,
+                shift,
+                p.block_size,
+            )?;
+        } else if shift == 0 {
+            self.scratch.encoded_blocks.push_raw_block(raw_block);
+        } else {
+            self.scratch
+                .encoded_blocks
+                .append_remainder_block_with_codec(
+                    &self.scratch.block_doc_ids,
+                    &self.scratch.block_freqs,
+                    p.tail_codec,
+                    p.block_size,
+                )?;
+        }
+        let raw_score = compute_raw_block_score_and_impacts(
+            p.docs,
+            self.avgdl,
+            &self.scratch.block_doc_ids,
+            &self.scratch.block_freqs,
+            self.impact_builder.as_mut(),
+            &mut self.scratch.impact_block,
+        )?;
+        self.scratch.raw_block_scores.push(raw_score);
+        self.surviving_len += block_len;
+        Ok(())
+    }
+
+    #[inline]
+    fn flush_pending_block<S: PosBlockSink>(
+        &mut self,
+        full: bool,
+        sink: Option<&mut S>,
+    ) -> Result<()> {
+        let p = self.params;
+        if full {
+            self.scratch
+                .encoded_blocks
+                .push_full_block(&self.scratch.pending_doc_ids, &self.scratch.pending_freqs)?;
+            if let (Some(dst_codec), Some(pb), Some(pos_sink)) =
+                (p.target_pos_codec, self.pending_pos_builder.as_mut(), sink)
+            {
+                let finished = std::mem::replace(pb, PositionBlockBuilder::new(dst_codec)).finish();
+                pos_sink.push_encoded_block(finished)?;
+            }
+        } else {
+            self.scratch
+                .encoded_blocks
+                .append_remainder_block_with_codec(
+                    &self.scratch.pending_doc_ids,
+                    &self.scratch.pending_freqs,
+                    p.tail_codec,
+                    p.block_size,
+                )?;
+            if let (Some(pb), Some(pos_sink)) = (self.pending_pos_builder.take(), sink) {
+                pos_sink.push_encoded_block(pb.finish())?;
+            }
+        }
+        let raw_score = compute_raw_block_score_and_impacts(
+            p.docs,
+            self.avgdl,
+            &self.scratch.pending_doc_ids,
+            &self.scratch.pending_freqs,
+            self.impact_builder.as_mut(),
+            &mut self.scratch.impact_block,
+        )?;
+        self.scratch.raw_block_scores.push(raw_score);
+        self.scratch.pending_doc_ids.clear();
+        self.scratch.pending_freqs.clear();
+        Ok(())
+    }
+
+    #[inline]
+    fn process_general_block_step<const COMPLETE: bool, S: PosBlockSink>(
+        &mut self,
+        block_len: usize,
+        doc_idx: &mut usize,
+        active_doc: &mut PendingDocState,
+        mut pos_core: Option<&mut PositionDeltaCore>,
+        win: &mut ByteWindow<'_>,
+        mut sink: Option<&mut S>,
+    ) -> Result<CursorStep> {
+        let removed = self.params.removed;
+        while *doc_idx < block_len {
+            let (is_removed, remapped_doc_id, freq, mut rem) = if !COMPLETE && active_doc.is_some()
+            {
+                active_doc.take().unwrap()
+            } else {
+                let doc_id = self.scratch.block_doc_ids[*doc_idx];
+                let freq = self.scratch.block_freqs[*doc_idx];
+                self.cursor = advance_removed_cursor(removed, self.cursor, doc_id);
+                if self.cursor < removed.len() && removed[self.cursor] == doc_id {
+                    self.cursor += 1;
+                    (true, 0, freq, freq as usize)
+                } else {
+                    (false, doc_id - self.cursor as u32, freq, freq as usize)
+                }
+            };
+
+            if is_removed {
+                if let Some(core) = pos_core.as_deref_mut() {
+                    match core.skip_available::<COMPLETE>(win, &mut rem)? {
+                        CursorStep::Done => {}
+                        step => {
+                            if !COMPLETE {
+                                *active_doc = Some((true, 0, freq, rem));
+                            }
+                            return Ok(step);
+                        }
+                    }
+                }
+            } else {
+                if let (Some(core), Some(pb)) =
+                    (pos_core.as_deref_mut(), self.pending_pos_builder.as_mut())
+                {
+                    match core.copy_available::<COMPLETE>(win, &mut rem, pb)? {
+                        CursorStep::Done => {}
+                        step => {
+                            if !COMPLETE {
+                                *active_doc = Some((false, remapped_doc_id, freq, rem));
+                            }
+                            return Ok(step);
+                        }
+                    }
+                }
+                self.scratch.pending_doc_ids.push(remapped_doc_id);
+                self.scratch.pending_freqs.push(freq);
+                self.surviving_len += 1;
+                if self.scratch.pending_doc_ids.len() == self.params.block_size {
+                    self.flush_pending_block(true, sink.as_deref_mut())?;
+                }
+            }
+            *doc_idx += 1;
+        }
+        Ok(CursorStep::Done)
+    }
+
+    fn finish<S: PosBlockSink>(
+        mut self,
+        sink: Option<&mut S>,
+    ) -> Result<(Option<RemappedTokenSummary>, usize)> {
+        // UNCONDITIONAL post-loop remainder flush.
+        if !self.scratch.pending_doc_ids.is_empty() {
+            self.flush_pending_block(false, sink)?;
+        }
+        if self.surviving_len == 0 {
+            return Ok((None, self.aligned_reused));
+        }
+        debug_assert_eq!(
+            self.scratch.encoded_blocks.len(),
+            self.scratch.raw_block_scores.len()
+        );
+        let idf_scale = idf(self.surviving_len, self.params.docs.len()) * (K1 + 1.0);
+        let mut max_score = f32::MIN;
+        for (idx, &raw_score) in self.scratch.raw_block_scores.iter().enumerate() {
+            let block_score = raw_score * idf_scale;
+            max_score = max_score.max(block_score);
+            if self.has_score_prefix {
+                self.scratch
+                    .encoded_blocks
+                    .set_block_score(idx, block_score);
+            }
+        }
+        let impacts = self.impact_builder.map(|b| b.finish()).transpose()?;
+        Ok((
+            Some(RemappedTokenSummary {
+                max_score,
+                surviving_len: self.surviving_len,
+                impacts,
+            }),
+            self.aligned_reused,
+        ))
+    }
+}
+
+/// Synchronous in-memory token remap driver shared by batched normal tokens
+/// and non-windowed oversized tokens.
+fn remap_token_sync<S: PosBlockSink>(
+    params: &TokenRemapParams<'_>,
+    pos_bytes: Option<&[u8]>,
+    scratch: &mut PostingRemapScratch,
+    mut pos_sink: Option<&mut S>,
+) -> Result<TokenRemapResult> {
+    if params.orig_len == 0 {
+        return Ok(TokenRemapResult {
+            summary: None,
+            aligned_reused: 0,
+            total_blocks: 0,
+        });
+    }
+    let num_src_blocks = params.orig_len.div_ceil(params.block_size);
+    if params.posting_blocks.len() != num_src_blocks {
+        return Err(Error::index(format!(
+            "posting list has {} blocks for length {} (block_size={})",
+            params.posting_blocks.len(),
+            params.orig_len,
+            params.block_size
+        )));
+    }
+    let pos_inputs = if let Some(dst_codec) = params.target_pos_codec {
+        let src_codec = params.source_pos_codec.ok_or_else(|| {
+            Error::index("positional posting remap missing source position codec".to_owned())
+        })?;
+        let offsets = params.pos_offsets.ok_or_else(|| {
+            Error::index("positional posting remap missing block offsets".to_owned())
+        })?;
+        let bytes = pos_bytes.ok_or_else(|| {
+            Error::index("positional posting remap missing position bytes".to_owned())
+        })?;
+        validate_block_offsets(offsets, num_src_blocks, bytes.len() as u64)?;
+        Some((bytes, offsets, src_codec, dst_codec))
+    } else {
+        None
+    };
+
+    let mut driver = TokenRemapDriver::new(params, scratch, num_src_blocks);
+    for block_idx in 0..num_src_blocks {
+        let (raw_block, block_len, is_aligned) = driver.prepare_block(block_idx, num_src_blocks)?;
+        if is_aligned {
+            if let (Some((bytes, offsets, src_codec, dst_codec)), Some(sink)) =
+                (pos_inputs, pos_sink.as_deref_mut())
+            {
+                let start = offsets[block_idx] as usize;
+                let end = offsets
+                    .get(block_idx + 1)
+                    .map_or(bytes.len(), |&n| n as usize);
+                let slice = &bytes[start..end];
+                if src_codec == dst_codec {
+                    sink.push_raw_slice(slice)?;
+                } else {
+                    let total_pos = sum_block_positions(&driver.scratch.block_freqs)?;
+                    let mut pc = SlicePositionDeltaCursor::new(slice, total_pos, src_codec)?;
+                    let mut conv = PositionBlockBuilder::new(dst_codec);
+                    pc.copy_to(total_pos, &mut conv)?;
+                    pc.finish()?;
+                    sink.push_encoded_block(conv.finish())?;
+                }
+            }
+            driver.finish_aligned_posting_block(raw_block, block_len)?;
+        } else {
+            let (mut win, mut pos_core) = if let Some((bytes, offsets, src_codec, _)) = pos_inputs {
+                let start = offsets[block_idx] as usize;
+                let end = offsets
+                    .get(block_idx + 1)
+                    .map_or(bytes.len(), |&n| n as usize);
+                let slice = &bytes[start..end];
+                let total_pos = sum_block_positions(&driver.scratch.block_freqs)?;
+                (
+                    ByteWindow::from_slice(slice),
+                    Some(PositionDeltaCore::new(slice.len(), total_pos, src_codec)?),
+                )
+            } else {
+                (ByteWindow::from_slice(&[]), None)
+            };
+            let (mut doc_idx, mut active_doc) = (0usize, None);
+            let step = driver.process_general_block_step::<true, S>(
+                block_len,
+                &mut doc_idx,
+                &mut active_doc,
+                pos_core.as_mut(),
+                &mut win,
+                pos_sink.as_deref_mut(),
+            )?;
+            debug_assert_eq!(step, CursorStep::Done);
+            if let Some(core) = pos_core {
+                core.finish(win.rem_in_block())?;
+            }
+        }
+    }
+    let (summary, aligned_reused) = driver.finish(pos_sink)?;
+    Ok(TokenRemapResult {
+        summary,
+        aligned_reused,
+        total_blocks: num_src_blocks,
+    })
+}
+
+/// Async windowed token remap driver for oversized positional tokens streamed
+/// via [`WindowedBinaryReader`] into [`SingletonPosSink`].
+async fn remap_token_windowed(
+    params: &TokenRemapParams<'_>,
+    window: &mut WindowedBinaryReader,
+    pos_offsets: &[u32],
+    src_codec: PositionStreamCodec,
+    dst_codec: PositionStreamCodec,
+    scratch: &mut PostingRemapScratch,
+    pos_sink: &mut SingletonPosSink,
+) -> Result<TokenRemapResult> {
+    let num_src_blocks = params.orig_len.div_ceil(params.block_size);
+    let mut driver = TokenRemapDriver::new(params, scratch, num_src_blocks);
+
+    for block_idx in 0..num_src_blocks {
+        let (raw_block, block_len, is_aligned) = driver.prepare_block(block_idx, num_src_blocks)?;
+        let start = u64::from(pos_offsets[block_idx]);
+        let end = pos_offsets
+            .get(block_idx + 1)
+            .map_or(window.total_len, |&n| u64::from(n));
+
+        if is_aligned {
+            if src_codec == dst_codec {
+                let pos_buf = pos_sink.begin_block_offset()?;
+                window.copy_range_to(start..end, pos_buf).await?;
+            } else {
+                let total_pos = sum_block_positions(&driver.scratch.block_freqs)?;
+                let block_len_bytes = usize::try_from(end.saturating_sub(start))
+                    .map_err(|_| Error::index("windowed position block length overflows usize"))?;
+                let mut core = PositionDeltaCore::new(block_len_bytes, total_pos, src_codec)?;
+                let mut conv = PositionBlockBuilder::new(dst_codec);
+                let mut remaining = total_pos;
+                window.pos = start;
+                window
+                    .drive_step(end, |win| {
+                        core.copy_available::<false>(win, &mut remaining, &mut conv)
+                    })
+                    .await?;
+                core.finish(end.saturating_sub(window.pos))?;
+                pos_sink.push_encoded_block(conv.finish())?;
+            }
+            driver.finish_aligned_posting_block(raw_block, block_len)?;
+        } else {
+            let total_pos = sum_block_positions(&driver.scratch.block_freqs)?;
+            let block_len_bytes = usize::try_from(end.saturating_sub(start))
+                .map_err(|_| Error::index("windowed position block length overflows usize"))?;
+            let mut pos_core = PositionDeltaCore::new(block_len_bytes, total_pos, src_codec)?;
+            let (mut doc_idx, mut active_doc) = (0usize, None);
+            window.pos = start;
+            window
+                .drive_step(end, |win| {
+                    driver.process_general_block_step::<false, SingletonPosSink>(
+                        block_len,
+                        &mut doc_idx,
+                        &mut active_doc,
+                        Some(&mut pos_core),
+                        win,
+                        Some(pos_sink),
+                    )
+                })
+                .await?;
+            pos_core.finish(end.saturating_sub(window.pos))?;
+        }
+    }
+    let (summary, aligned_reused) = driver.finish(Some(pos_sink))?;
+    Ok(TokenRemapResult {
+        summary,
+        aligned_reused,
+        total_blocks: num_src_blocks,
+    })
+}
+
 /// Remap one normal token from in-memory slices directly into
 /// `PostingListBatchBuilder`. Returns `(survived, aligned_blocks_reused, total_blocks)`.
 #[allow(clippy::too_many_arguments)]
@@ -860,229 +1345,41 @@ pub(super) fn remap_token_into_builder(
     scratch: &mut PostingRemapScratch,
 ) -> Result<(bool, usize, usize)> {
     scratch.reset_token();
-    if orig_len == 0 {
-        return Ok((false, 0, 0));
-    }
-    let num_src_blocks = orig_len.div_ceil(block_size);
-    if posting_blocks.len() != num_src_blocks {
-        return Err(Error::index(format!(
-            "posting list has {} blocks for length {orig_len} (block_size={block_size})",
-            posting_blocks.len()
-        )));
-    }
     let with_positions = target_pos_codec.is_some();
-    if with_positions {
-        let offsets = pos_offsets.ok_or_else(|| {
-            Error::index("positional posting remap missing block offsets".to_owned())
-        })?;
-        let bytes = pos_bytes.ok_or_else(|| {
-            Error::index("positional posting remap missing position bytes".to_owned())
-        })?;
-        validate_block_offsets(offsets, num_src_blocks, bytes.len() as u64)?;
-    }
-
-    let avgdl = docs.average_length();
-    let has_impacts = batch_builder.has_impacts();
-    let has_score_prefix = posting_block_score_prefix_len(block_size) > 0;
-    let mut impact_builder =
-        has_impacts.then(|| ImpactSkipDataBuilder::with_capacity(num_src_blocks, block_size));
-
-    let mut pending_pos_builder = target_pos_codec.map(PositionBlockBuilder::new);
-    let mut surviving_len = 0usize;
-    let mut cursor = 0usize;
-    let mut aligned_reused = 0usize;
-
-    for block_idx in 0..num_src_blocks {
-        let block_len = if block_idx + 1 < num_src_blocks {
-            block_size
-        } else {
-            let rem = orig_len % block_size;
-            if rem == 0 { block_size } else { rem }
-        };
-        let raw_block = posting_blocks.value(block_idx);
-        decode_source_block(
-            raw_block,
-            block_len,
-            block_size,
-            tail_codec,
-            orig_num_docs,
-            &mut scratch.block_doc_ids,
-            &mut scratch.block_freqs,
-        )?;
-
-        let first_doc = scratch.block_doc_ids[0];
-        let last_doc = *scratch.block_doc_ids.last().unwrap();
-        cursor += removed_before(&removed[cursor..], first_doc);
-        let block_has_no_deletes = cursor == removed.len() || removed[cursor] > last_doc;
-
-        if scratch.pending_doc_ids.is_empty() && block_has_no_deletes {
-            aligned_reused += 1;
-            // Positions: copy verbatim when codecs match, else stream-convert.
-            if let (Some(bytes), Some(offsets), Some(src_codec), Some(dst_codec)) =
-                (pos_bytes, pos_offsets, source_pos_codec, target_pos_codec)
-            {
-                let start = offsets[block_idx] as usize;
-                let end = offsets
-                    .get(block_idx + 1)
-                    .map_or(bytes.len(), |&next| next as usize);
-                let block_pos_slice = &bytes[start..end];
-                if src_codec == dst_codec {
-                    scratch
-                        .encoded_positions
-                        .push_encoded_block_slice(block_pos_slice)?;
-                } else {
-                    let total_pos = sum_block_positions(&scratch.block_freqs)?;
-                    let mut pos_cursor =
-                        SlicePositionDeltaCursor::new(block_pos_slice, total_pos, src_codec)?;
-                    let mut conv = PositionBlockBuilder::new(dst_codec);
-                    pos_cursor.copy_to(total_pos, &mut conv)?;
-                    pos_cursor.finish()?;
-                    scratch
-                        .encoded_positions
-                        .push_encoded_block(conv.finish())?;
-                }
-            }
-
-            // Remap block_doc_ids ONCE before scoring & impacts.
-            let shift = cursor as u32;
-            if shift > 0 {
-                for id in &mut scratch.block_doc_ids {
-                    *id -= shift;
-                }
-            }
-
-            if block_len == block_size {
-                scratch
-                    .encoded_blocks
-                    .push_shifted_full_block_sub(raw_block, shift, block_size)?;
-            } else if shift == 0 {
-                scratch.encoded_blocks.push_raw_block(raw_block);
-            } else {
-                scratch.encoded_blocks.append_remainder_block_with_codec(
-                    &scratch.block_doc_ids,
-                    &scratch.block_freqs,
-                    tail_codec,
-                    block_size,
-                )?;
-            }
-
-            let raw_score = compute_raw_block_score_and_impacts(
-                docs,
-                avgdl,
-                &scratch.block_doc_ids,
-                &scratch.block_freqs,
-                impact_builder.as_mut(),
-                &mut scratch.impact_block,
-            )?;
-            scratch.raw_block_scores.push(raw_score);
-            surviving_len += block_len;
-        } else {
-            // General path: block has >=1 deletion or pending docs from an earlier block.
-            let mut pos_cursor = if let (Some(bytes), Some(offsets), Some(src_codec)) =
-                (pos_bytes, pos_offsets, source_pos_codec)
-            {
-                let start = offsets[block_idx] as usize;
-                let end = offsets
-                    .get(block_idx + 1)
-                    .map_or(bytes.len(), |&next| next as usize);
-                let total_pos = sum_block_positions(&scratch.block_freqs)?;
-                Some(SlicePositionDeltaCursor::new(
-                    &bytes[start..end],
-                    total_pos,
-                    src_codec,
-                )?)
-            } else {
-                None
-            };
-
-            for (&doc_id, &freq) in scratch.block_doc_ids.iter().zip(scratch.block_freqs.iter()) {
-                cursor = advance_removed_cursor(removed, cursor, doc_id);
-                if cursor < removed.len() && removed[cursor] == doc_id {
-                    cursor += 1;
-                    if let Some(pc) = pos_cursor.as_mut() {
-                        pc.skip(freq as usize)?;
-                    }
-                    continue;
-                }
-                let remapped_doc_id = doc_id - cursor as u32;
-                scratch.pending_doc_ids.push(remapped_doc_id);
-                scratch.pending_freqs.push(freq);
-                surviving_len += 1;
-                if let (Some(pc), Some(pb)) = (pos_cursor.as_mut(), pending_pos_builder.as_mut()) {
-                    pc.copy_to(freq as usize, pb)?;
-                }
-
-                if scratch.pending_doc_ids.len() == block_size {
-                    scratch
-                        .encoded_blocks
-                        .push_full_block(&scratch.pending_doc_ids, &scratch.pending_freqs)?;
-                    if let (Some(dst_codec), Some(pb)) =
-                        (target_pos_codec, pending_pos_builder.as_mut())
-                    {
-                        let finished =
-                            std::mem::replace(pb, PositionBlockBuilder::new(dst_codec)).finish();
-                        scratch.encoded_positions.push_encoded_block(finished)?;
-                    }
-                    let raw_score = compute_raw_block_score_and_impacts(
-                        docs,
-                        avgdl,
-                        &scratch.pending_doc_ids,
-                        &scratch.pending_freqs,
-                        impact_builder.as_mut(),
-                        &mut scratch.impact_block,
-                    )?;
-                    scratch.raw_block_scores.push(raw_score);
-                    scratch.pending_doc_ids.clear();
-                    scratch.pending_freqs.clear();
-                }
-            }
-
-            if let Some(pc) = pos_cursor {
-                pc.finish()?;
-            }
-        }
-    }
-
-    // UNCONDITIONAL post-loop remainder flush.
-    if !scratch.pending_doc_ids.is_empty() {
-        scratch.encoded_blocks.append_remainder_block_with_codec(
-            &scratch.pending_doc_ids,
-            &scratch.pending_freqs,
-            tail_codec,
-            block_size,
-        )?;
-        if let Some(pb) = pending_pos_builder.take() {
-            scratch.encoded_positions.push_encoded_block(pb.finish())?;
-        }
-        let raw_score = compute_raw_block_score_and_impacts(
-            docs,
-            avgdl,
-            &scratch.pending_doc_ids,
-            &scratch.pending_freqs,
-            impact_builder.as_mut(),
-            &mut scratch.impact_block,
-        )?;
-        scratch.raw_block_scores.push(raw_score);
-        scratch.pending_doc_ids.clear();
-        scratch.pending_freqs.clear();
-    }
-
-    if surviving_len == 0 {
-        return Ok((false, aligned_reused, num_src_blocks));
-    }
-
-    debug_assert_eq!(scratch.encoded_blocks.len(), scratch.raw_block_scores.len());
-    let idf_scale = idf(surviving_len, docs.len()) * (K1 + 1.0);
-    let mut max_score = f32::MIN;
-    for (idx, &raw_score) in scratch.raw_block_scores.iter().enumerate() {
-        let block_score = raw_score * idf_scale;
-        max_score = max_score.max(block_score);
-        if has_score_prefix {
-            scratch.encoded_blocks.set_block_score(idx, block_score);
-        }
-    }
-
-    let impacts = impact_builder.map(|b| b.finish()).transpose()?;
+    let params = TokenRemapParams {
+        posting_blocks,
+        orig_len,
+        pos_offsets,
+        source_pos_codec,
+        target_pos_codec,
+        tail_codec,
+        block_size,
+        has_impacts: batch_builder.has_impacts(),
+        docs,
+        orig_num_docs,
+        removed,
+    };
+    let mut encoded_positions = std::mem::take(&mut scratch.encoded_positions);
+    let res = remap_token_sync(
+        &params,
+        pos_bytes,
+        scratch,
+        with_positions.then_some(&mut encoded_positions),
+    );
+    scratch.encoded_positions = encoded_positions;
+    let TokenRemapResult {
+        summary,
+        aligned_reused,
+        total_blocks,
+    } = res?;
+    let Some(RemappedTokenSummary {
+        max_score,
+        surviving_len,
+        impacts,
+    }) = summary
+    else {
+        return Ok((false, aligned_reused, total_blocks));
+    };
     batch_builder.append_encoded_shared(
         &scratch.encoded_blocks,
         impacts.as_ref(),
@@ -1090,8 +1387,7 @@ pub(super) fn remap_token_into_builder(
         surviving_len as u32,
         with_positions.then_some(&mut scratch.encoded_positions),
     )?;
-
-    Ok((true, aligned_reused, num_src_blocks))
+    Ok((true, aligned_reused, total_blocks))
 }
 
 /// Build a 1-row `RecordBatch` from direct singleton outputs (zero intermediate
@@ -1165,14 +1461,14 @@ fn assemble_singleton_batch(
 /// Source of position bytes for an oversized singleton token.
 enum OversizedPosSource {
     None,
-    Windowed(Arc<dyn IndexBinaryReader>),
+    Windowed(Arc<dyn IndexBinaryReader>, usize),
     InMemory(bytes::Bytes),
 }
 
 /// Stream a single oversized token directly into a singleton `RecordBatch`,
 /// writing compressed position blocks directly into a singleton
-/// `LargeBinaryBuilder` + `ListBuilder<UInt32Builder>` (emitting exactly 1
-/// offset per logical position block even across multi-2 MiB windowed slices).
+/// `Vec<u8>` + `ListBuilder<UInt32Builder>` (emitting exactly 1 offset per
+/// logical position block even across multi-2 MiB windowed slices).
 #[allow(clippy::too_many_arguments)]
 async fn remap_oversized_token_singleton(
     schema: SchemaRef,
@@ -1199,345 +1495,78 @@ async fn remap_oversized_token_singleton(
             posting_blocks.len()
         )));
     }
-
     let with_positions = target_pos_codec.is_some();
-    let has_impacts = schema.field_with_name(IMPACT_COL).is_ok();
-    let has_score_prefix = posting_block_score_prefix_len(block_size) > 0;
-    let avgdl = docs.average_length();
+    let params = TokenRemapParams {
+        posting_blocks,
+        orig_len,
+        pos_offsets,
+        source_pos_codec,
+        target_pos_codec,
+        tail_codec,
+        block_size,
+        has_impacts: schema.field_with_name(IMPACT_COL).is_ok(),
+        docs,
+        orig_num_docs,
+        removed,
+    };
+    let mut scratch = PostingRemapScratch::new(block_size);
+    scratch.raw_block_scores.reserve(num_src_blocks);
+    let mut pos_sink =
+        with_positions.then(|| SingletonPosSink::new(pre_size_pos_bytes, num_src_blocks));
 
-    let mut encoded_blocks = EncodedBlocks::default();
-    let mut impact_builder =
-        has_impacts.then(|| ImpactSkipDataBuilder::with_capacity(num_src_blocks, block_size));
-    let mut impact_block = Vec::with_capacity(block_size);
-    let mut raw_block_scores = Vec::with_capacity(num_src_blocks);
-
-    let mut block_doc_ids = Vec::with_capacity(block_size);
-    let mut block_freqs = Vec::with_capacity(block_size);
-    let mut pending_doc_ids = Vec::with_capacity(block_size);
-    let mut pending_freqs = Vec::with_capacity(block_size);
-    let mut pending_pos_builder = target_pos_codec.map(PositionBlockBuilder::new);
-
-    let mut pos_bytes = with_positions.then(|| Vec::<u8>::with_capacity(pre_size_pos_bytes));
-    let mut pos_offsets_builder = with_positions.then(|| {
-        arrow::array::ListBuilder::with_capacity(
-            arrow::array::UInt32Builder::with_capacity(num_src_blocks),
-            1,
-        )
-    });
-
-    let mut windowed_reader = match &pos_source {
-        OversizedPosSource::Windowed(reader) => {
+    let TokenRemapResult {
+        summary,
+        aligned_reused,
+        total_blocks,
+    } = match &pos_source {
+        OversizedPosSource::Windowed(reader, window_bytes) if with_positions => {
             let offsets = pos_offsets.ok_or_else(|| {
                 Error::index("windowed oversized remap missing position offsets".to_owned())
             })?;
-            validate_block_offsets(offsets, num_src_blocks, reader.len())?;
-            Some(WindowedBinaryReader::new(reader.clone(), WINDOW_READ_BYTES))
-        }
-        OversizedPosSource::InMemory(bytes) => {
-            let offsets = pos_offsets.ok_or_else(|| {
-                Error::index("in-memory oversized remap missing position offsets".to_owned())
+            let src_codec = source_pos_codec.ok_or_else(|| {
+                Error::index("windowed oversized remap missing source position codec".to_owned())
             })?;
-            validate_block_offsets(offsets, num_src_blocks, bytes.len() as u64)?;
-            None
+            let dst_codec = target_pos_codec.expect("with_positions is true");
+            validate_block_offsets(offsets, num_src_blocks, reader.len())?;
+            let mut window = WindowedBinaryReader::new(reader.clone(), *window_bytes);
+            remap_token_windowed(
+                &params,
+                &mut window,
+                offsets,
+                src_codec,
+                dst_codec,
+                &mut scratch,
+                pos_sink.as_mut().expect("with_positions is true"),
+            )
+            .await?
         }
-        OversizedPosSource::None => None,
+        _ => {
+            let slice = match &pos_source {
+                OversizedPosSource::InMemory(bytes) if with_positions => Some(bytes.as_ref()),
+                _ => None,
+            };
+            remap_token_sync(&params, slice, &mut scratch, pos_sink.as_mut())?
+        }
     };
 
-    let mut surviving_len = 0usize;
-    let mut cursor = 0usize;
-    let mut aligned_reused = 0usize;
-
-    let emit_offset_once =
-        |pos_buf: &Vec<u8>,
-         offsets_builder: &mut arrow::array::ListBuilder<arrow::array::UInt32Builder>|
-         -> Result<()> {
-            let pos_start = u32::try_from(pos_buf.len()).map_err(|_| {
-                Error::index(format!(
-                    "position block offset {} exceeds u32 format limit",
-                    pos_buf.len()
-                ))
-            })?;
-            offsets_builder.values().append_value(pos_start);
-            Ok(())
-        };
-
-    for block_idx in 0..num_src_blocks {
-        let block_len = if block_idx + 1 < num_src_blocks {
-            block_size
-        } else {
-            let rem = orig_len % block_size;
-            if rem == 0 { block_size } else { rem }
-        };
-        let raw_block = posting_blocks.value(block_idx);
-        decode_source_block(
-            raw_block,
-            block_len,
-            block_size,
-            tail_codec,
-            orig_num_docs,
-            &mut block_doc_ids,
-            &mut block_freqs,
-        )?;
-
-        let first_doc = block_doc_ids[0];
-        let last_doc = *block_doc_ids.last().unwrap();
-        cursor += removed_before(&removed[cursor..], first_doc);
-        let block_has_no_deletes = cursor == removed.len() || removed[cursor] > last_doc;
-
-        if pending_doc_ids.is_empty() && block_has_no_deletes {
-            aligned_reused += 1;
-            if let (Some(pos_buf), Some(offsets_builder), Some(src_codec), Some(dst_codec)) = (
-                pos_bytes.as_mut(),
-                pos_offsets_builder.as_mut(),
-                source_pos_codec,
-                target_pos_codec,
-            ) {
-                let offsets = pos_offsets.unwrap();
-                emit_offset_once(pos_buf, offsets_builder)?;
-                match (&mut windowed_reader, &pos_source) {
-                    (Some(window), _) => {
-                        let start = u64::from(offsets[block_idx]);
-                        let end = offsets
-                            .get(block_idx + 1)
-                            .map_or(window.total_len, |&next| u64::from(next));
-                        if src_codec == dst_codec {
-                            window.copy_range_to(start..end, pos_buf).await?;
-                        } else {
-                            let total_pos = sum_block_positions(&block_freqs)?;
-                            let mut pc = WindowedPositionDeltaCursor::new(
-                                window,
-                                start..end,
-                                total_pos,
-                                src_codec,
-                            )?;
-                            let mut conv = PositionBlockBuilder::new(dst_codec);
-                            pc.copy_to(total_pos, &mut conv).await?;
-                            pc.finish()?;
-                            let encoded = conv.finish();
-                            pos_buf.write_all(&encoded)?;
-                        }
-                    }
-                    (None, OversizedPosSource::InMemory(bytes)) => {
-                        let start = offsets[block_idx] as usize;
-                        let end = offsets
-                            .get(block_idx + 1)
-                            .map_or(bytes.len(), |&next| next as usize);
-                        let slice = &bytes[start..end];
-                        if src_codec == dst_codec {
-                            pos_buf.write_all(slice)?;
-                        } else {
-                            let total_pos = sum_block_positions(&block_freqs)?;
-                            let mut pc =
-                                SlicePositionDeltaCursor::new(slice, total_pos, src_codec)?;
-                            let mut conv = PositionBlockBuilder::new(dst_codec);
-                            pc.copy_to(total_pos, &mut conv)?;
-                            pc.finish()?;
-                            let encoded = conv.finish();
-                            pos_buf.write_all(&encoded)?;
-                        }
-                    }
-                    _ => unreachable!("positional oversized remap requires position source"),
-                }
-            }
-
-            let shift = cursor as u32;
-            if shift > 0 {
-                for id in &mut block_doc_ids {
-                    *id -= shift;
-                }
-            }
-            if block_len == block_size {
-                encoded_blocks.push_shifted_full_block_sub(raw_block, shift, block_size)?;
-            } else if shift == 0 {
-                encoded_blocks.push_raw_block(raw_block);
-            } else {
-                encoded_blocks.append_remainder_block_with_codec(
-                    &block_doc_ids,
-                    &block_freqs,
-                    tail_codec,
-                    block_size,
-                )?;
-            }
-            let raw_score = compute_raw_block_score_and_impacts(
-                docs,
-                avgdl,
-                &block_doc_ids,
-                &block_freqs,
-                impact_builder.as_mut(),
-                &mut impact_block,
-            )?;
-            raw_block_scores.push(raw_score);
-            surviving_len += block_len;
-        } else {
-            // General path for oversized token (windowed or in-memory).
-            enum AnyPosCursor<'a> {
-                None,
-                Windowed(WindowedPositionDeltaCursor<'a>),
-                Slice(SlicePositionDeltaCursor<'a>),
-            }
-
-            let mut pos_cursor = if let Some(src_codec) = source_pos_codec {
-                let offsets = pos_offsets.unwrap();
-                let total_pos = sum_block_positions(&block_freqs)?;
-                match (&mut windowed_reader, &pos_source) {
-                    (Some(window), _) => {
-                        let start = u64::from(offsets[block_idx]);
-                        let end = offsets
-                            .get(block_idx + 1)
-                            .map_or(window.total_len, |&next| u64::from(next));
-                        AnyPosCursor::Windowed(WindowedPositionDeltaCursor::new(
-                            window,
-                            start..end,
-                            total_pos,
-                            src_codec,
-                        )?)
-                    }
-                    (None, OversizedPosSource::InMemory(bytes)) => {
-                        let start = offsets[block_idx] as usize;
-                        let end = offsets
-                            .get(block_idx + 1)
-                            .map_or(bytes.len(), |&next| next as usize);
-                        AnyPosCursor::Slice(SlicePositionDeltaCursor::new(
-                            &bytes[start..end],
-                            total_pos,
-                            src_codec,
-                        )?)
-                    }
-                    _ => unreachable!(),
-                }
-            } else {
-                AnyPosCursor::None
-            };
-
-            for (&doc_id, &freq) in block_doc_ids.iter().zip(block_freqs.iter()) {
-                cursor = advance_removed_cursor(removed, cursor, doc_id);
-                if cursor < removed.len() && removed[cursor] == doc_id {
-                    cursor += 1;
-                    match &mut pos_cursor {
-                        AnyPosCursor::None => {}
-                        AnyPosCursor::Windowed(pc) => pc.skip(freq as usize).await?,
-                        AnyPosCursor::Slice(pc) => pc.skip(freq as usize)?,
-                    }
-                    continue;
-                }
-                let remapped_doc_id = doc_id - cursor as u32;
-                pending_doc_ids.push(remapped_doc_id);
-                pending_freqs.push(freq);
-                surviving_len += 1;
-                if let Some(pb) = pending_pos_builder.as_mut() {
-                    match &mut pos_cursor {
-                        AnyPosCursor::None => {}
-                        AnyPosCursor::Windowed(pc) => pc.copy_to(freq as usize, pb).await?,
-                        AnyPosCursor::Slice(pc) => pc.copy_to(freq as usize, pb)?,
-                    }
-                }
-
-                if pending_doc_ids.len() == block_size {
-                    encoded_blocks.push_full_block(&pending_doc_ids, &pending_freqs)?;
-                    if let (Some(pos_buf), Some(offsets_builder), Some(dst_codec), Some(pb)) = (
-                        pos_bytes.as_mut(),
-                        pos_offsets_builder.as_mut(),
-                        target_pos_codec,
-                        pending_pos_builder.as_mut(),
-                    ) {
-                        emit_offset_once(pos_buf, offsets_builder)?;
-                        let encoded =
-                            std::mem::replace(pb, PositionBlockBuilder::new(dst_codec)).finish();
-                        pos_buf.write_all(&encoded)?;
-                    }
-                    let raw_score = compute_raw_block_score_and_impacts(
-                        docs,
-                        avgdl,
-                        &pending_doc_ids,
-                        &pending_freqs,
-                        impact_builder.as_mut(),
-                        &mut impact_block,
-                    )?;
-                    raw_block_scores.push(raw_score);
-                    pending_doc_ids.clear();
-                    pending_freqs.clear();
-                }
-            }
-
-            match pos_cursor {
-                AnyPosCursor::None => {}
-                AnyPosCursor::Windowed(pc) => pc.finish()?,
-                AnyPosCursor::Slice(pc) => pc.finish()?,
-            }
-        }
-    }
-
-    // Unconditional post-loop remainder flush.
-    if !pending_doc_ids.is_empty() {
-        encoded_blocks.append_remainder_block_with_codec(
-            &pending_doc_ids,
-            &pending_freqs,
-            tail_codec,
-            block_size,
-        )?;
-        if let (Some(pos_buf), Some(offsets_builder), Some(pb)) = (
-            pos_bytes.as_mut(),
-            pos_offsets_builder.as_mut(),
-            pending_pos_builder.take(),
-        ) {
-            emit_offset_once(pos_buf, offsets_builder)?;
-            let encoded = pb.finish();
-            pos_buf.write_all(&encoded)?;
-        }
-        let raw_score = compute_raw_block_score_and_impacts(
-            docs,
-            avgdl,
-            &pending_doc_ids,
-            &pending_freqs,
-            impact_builder.as_mut(),
-            &mut impact_block,
-        )?;
-        raw_block_scores.push(raw_score);
-        pending_doc_ids.clear();
-        pending_freqs.clear();
-    }
-
-    if surviving_len == 0 {
-        return Ok((None, aligned_reused, num_src_blocks));
-    }
-
-    let idf_scale = idf(surviving_len, docs.len()) * (K1 + 1.0);
-    let mut max_score = f32::MIN;
-    for (idx, &raw_score) in raw_block_scores.iter().enumerate() {
-        let block_score = raw_score * idf_scale;
-        max_score = max_score.max(block_score);
-        if has_score_prefix {
-            encoded_blocks.set_block_score(idx, block_score);
-        }
-    }
-
-    let impacts = impact_builder.map(|b| b.finish()).transpose()?;
-    let positions =
-        if let (Some(mut pos_buf), Some(mut offsets_builder)) = (pos_bytes, pos_offsets_builder) {
-            // Compact geometric Vec growth slack (e.g., 5 MiB -> 8 MiB when
-            // `pre_size_pos_bytes == 0` under partial deletes) before transferring
-            // ownership zero-copy into the Arrow `LargeBinaryArray`.
-            if pos_buf.capacity() > pos_buf.len().saturating_add(pos_buf.len() / 4) {
-                pos_buf.shrink_to_fit();
-            }
-            let offsets = arrow::buffer::OffsetBuffer::<i64>::from_lengths([pos_buf.len()]);
-            let values = arrow::buffer::Buffer::from_vec(pos_buf);
-            let pos_arr = LargeBinaryArray::try_new(offsets, values, None)?;
-            offsets_builder.append(true);
-            Some((pos_arr, offsets_builder.finish()))
-        } else {
-            None
-        };
-
+    let Some(RemappedTokenSummary {
+        max_score,
+        surviving_len,
+        impacts,
+    }) = summary
+    else {
+        return Ok((None, aligned_reused, total_blocks));
+    };
+    let positions = pos_sink.map(SingletonPosSink::finish).transpose()?;
     let batch = assemble_singleton_batch(
         schema,
-        encoded_blocks,
+        scratch.encoded_blocks,
         impacts,
         max_score,
         surviving_len as u32,
         positions,
     )?;
-    Ok((Some(batch), aligned_reused, num_src_blocks))
+    Ok((Some(batch), aligned_reused, total_blocks))
 }
 
 /// Classification of one row inside a Stage 1 chunk.
@@ -2682,7 +2711,10 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                                 } else {
                                     0
                                 };
-                                (OversizedPosSource::Windowed(reader.clone()), pre_size)
+                                (
+                                    OversizedPosSource::Windowed(reader.clone(), WINDOW_READ_BYTES),
+                                    pre_size,
+                                )
                             }
                             OversizedPlanSource::ArrowFallback => {
                                 let row = token_id as usize;
@@ -4734,5 +4766,708 @@ mod tests {
             1,
             "oversized Stage 1 reads must be serialized behind oversized_gate"
         );
+    }
+
+    #[derive(Debug)]
+    struct TestSliceBinaryReader(bytes::Bytes);
+
+    #[lance_derive::async_trait]
+    impl IndexBinaryReader for TestSliceBinaryReader {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        async fn read_slices(&self, slices: &[Range<u64>]) -> Result<Vec<bytes::Bytes>> {
+            Ok(slices
+                .iter()
+                .map(|r| self.0.slice(r.start as usize..r.end as usize))
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_position_delta_core_slice_and_windowed_parity_across_1024b_boundary() {
+        // Subcase A (PackedDelta): keep 1 delta, skip 1,023 deltas across a
+        // 1,024-byte window boundary (8 x 8-bit packed groups = 1,032 bytes,
+        // forcing `CursorStep::SkipBytes(129)` on group 7 at offset 903..1032),
+        // then resume copying across a refill + tail varints to exact EOF.
+        let mut deltas = Vec::with_capacity(1200);
+        for i in 0..1024u32 {
+            deltas.push(128 + (i % 128));
+        }
+        for i in 0..128u32 {
+            deltas.push(512 + (i % 512));
+        }
+        for i in 0..48u32 {
+            deltas.push(16_384 + i * 37);
+        }
+        let mut enc = PositionBlockBuilder::new(PositionStreamCodec::PackedDelta);
+        enc.append_deltas(&deltas).unwrap();
+        let packed_bytes = enc.finish();
+        assert!(
+            packed_bytes.len() > 1032,
+            "expected packed block > 1032 bytes, got {}",
+            packed_bytes.len()
+        );
+
+        let ops = [
+            (true, 1usize),     // keep 1 delta (loads group 0)
+            (false, 1023usize), // skip 1,023 deltas (skips group 7 across byte 1,024 -> 1,032)
+            (true, 0usize),     // 0-length copy no-op
+            (false, 0usize),    // 0-length skip no-op
+            (true, 128usize),   // copy group 8 after refill at byte 1,032
+            (false, 17usize),   // skip 17 tail varints
+            (true, 31usize),    // copy final 31 tail varints to exact EOF
+        ];
+
+        let mut expected_deltas = Vec::new();
+        let mut off = 0usize;
+        for &(is_copy, count) in &ops {
+            if is_copy {
+                expected_deltas.extend_from_slice(&deltas[off..off + count]);
+            }
+            off += count;
+        }
+        assert_eq!(off, deltas.len());
+
+        // Sync slice path (`COMPLETE = true`).
+        let mut slice_cursor = SlicePositionDeltaCursor::new(
+            &packed_bytes,
+            deltas.len(),
+            PositionStreamCodec::PackedDelta,
+        )
+        .unwrap();
+        let mut slice_out = PositionBlockBuilder::new(PositionStreamCodec::PackedDelta);
+        for &(is_copy, count) in &ops {
+            if is_copy {
+                slice_cursor.copy_to(count, &mut slice_out).unwrap();
+            } else {
+                slice_cursor.skip(count).unwrap();
+            }
+        }
+        slice_cursor.finish().unwrap();
+        let slice_encoded = slice_out.finish();
+
+        // Windowed path (`COMPLETE = false`, forced 1,024-byte window).
+        let reader: Arc<dyn IndexBinaryReader> = Arc::new(TestSliceBinaryReader(
+            bytes::Bytes::from(packed_bytes.clone()),
+        ));
+        let mut window = WindowedBinaryReader::new(reader, 1024);
+        let block_end = packed_bytes.len() as u64;
+        let mut win_core = PositionDeltaCore::new(
+            packed_bytes.len(),
+            deltas.len(),
+            PositionStreamCodec::PackedDelta,
+        )
+        .unwrap();
+        let mut win_out = PositionBlockBuilder::new(PositionStreamCodec::PackedDelta);
+        for &(is_copy, count) in &ops {
+            let mut rem = count;
+            if is_copy {
+                window
+                    .drive_step(block_end, |w| {
+                        win_core.copy_available::<false>(w, &mut rem, &mut win_out)
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                window
+                    .drive_step(block_end, |w| win_core.skip_available::<false>(w, &mut rem))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(rem, 0);
+        }
+        win_core
+            .finish(block_end.saturating_sub(window.pos))
+            .unwrap();
+        let win_encoded = win_out.finish();
+        assert_eq!(win_encoded, slice_encoded);
+
+        // Decode and verify exact deltas against independent ground truth.
+        let mut decoded_pos = Vec::new();
+        decode_position_stream_block(
+            &win_encoded,
+            &[expected_deltas.len() as u32],
+            PositionStreamCodec::PackedDelta,
+            &mut decoded_pos,
+        )
+        .unwrap();
+        let mut decoded_deltas = Vec::with_capacity(decoded_pos.len());
+        let mut prev = 0u32;
+        for (idx, &p) in decoded_pos.iter().enumerate() {
+            decoded_deltas.push(if idx == 0 { p } else { p - prev });
+            prev = p;
+        }
+        assert_eq!(decoded_deltas, expected_deltas);
+
+        // Subcase B (VarintDocDelta across multiple 1,024-byte windows).
+        let varint_deltas: Vec<u32> = (0..900u32)
+            .map(|i| if i % 3 == 0 { 20_000 + i } else { 300 + i })
+            .collect();
+        let mut venc = PositionBlockBuilder::new(PositionStreamCodec::VarintDocDelta);
+        venc.append_deltas(&varint_deltas).unwrap();
+        let varint_bytes = venc.finish();
+        assert!(varint_bytes.len() > 2048);
+
+        let vops = [
+            (true, 150usize),
+            (false, 320usize),
+            (true, 280usize),
+            (false, 50usize),
+            (true, 100usize),
+        ];
+        let mut v_slice = SlicePositionDeltaCursor::new(
+            &varint_bytes,
+            varint_deltas.len(),
+            PositionStreamCodec::VarintDocDelta,
+        )
+        .unwrap();
+        let mut v_slice_out = PositionBlockBuilder::new(PositionStreamCodec::VarintDocDelta);
+        for &(is_copy, count) in &vops {
+            if is_copy {
+                v_slice.copy_to(count, &mut v_slice_out).unwrap();
+            } else {
+                v_slice.skip(count).unwrap();
+            }
+        }
+        v_slice.finish().unwrap();
+
+        let v_reader: Arc<dyn IndexBinaryReader> = Arc::new(TestSliceBinaryReader(
+            bytes::Bytes::from(varint_bytes.clone()),
+        ));
+        let mut v_window = WindowedBinaryReader::new(v_reader, 1024);
+        let v_end = varint_bytes.len() as u64;
+        let mut v_core = PositionDeltaCore::new(
+            varint_bytes.len(),
+            varint_deltas.len(),
+            PositionStreamCodec::VarintDocDelta,
+        )
+        .unwrap();
+        let mut v_win_out = PositionBlockBuilder::new(PositionStreamCodec::VarintDocDelta);
+        for &(is_copy, count) in &vops {
+            let mut rem = count;
+            if is_copy {
+                v_window
+                    .drive_step(v_end, |w| {
+                        v_core.copy_available::<false>(w, &mut rem, &mut v_win_out)
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                v_window
+                    .drive_step(v_end, |w| v_core.skip_available::<false>(w, &mut rem))
+                    .await
+                    .unwrap();
+            }
+        }
+        v_core.finish(v_end.saturating_sub(v_window.pos)).unwrap();
+        assert_eq!(v_win_out.finish(), v_slice_out.finish());
+
+        // Subcase C: Corrupt / truncated / trailing-byte error parity.
+        // 1) Invalid packed bit width (> 32).
+        let mut bad_width = packed_bytes.clone();
+        bad_width[0] = 33;
+        let mut c_sync = SlicePositionDeltaCursor::new(
+            &bad_width,
+            deltas.len(),
+            PositionStreamCodec::PackedDelta,
+        )
+        .unwrap();
+        assert!(c_sync.skip(1).is_err());
+
+        let bw_reader: Arc<dyn IndexBinaryReader> =
+            Arc::new(TestSliceBinaryReader(bytes::Bytes::from(bad_width.clone())));
+        let mut bw_win = WindowedBinaryReader::new(bw_reader, 1024);
+        let mut bw_core = PositionDeltaCore::new(
+            bad_width.len(),
+            deltas.len(),
+            PositionStreamCodec::PackedDelta,
+        )
+        .unwrap();
+        let mut rem = 1usize;
+        assert!(
+            bw_win
+                .drive_step(bad_width.len() as u64, |w| {
+                    bw_core.skip_available::<false>(w, &mut rem)
+                })
+                .await
+                .is_err()
+        );
+
+        // 2) Trailing byte after decoding full block.
+        let mut trailing = packed_bytes.clone();
+        trailing.push(0xAB);
+        let mut t_sync = SlicePositionDeltaCursor::new(
+            &trailing,
+            deltas.len(),
+            PositionStreamCodec::PackedDelta,
+        )
+        .unwrap();
+        t_sync.skip(deltas.len()).unwrap();
+        assert!(t_sync.finish().is_err());
+
+        let tr_reader: Arc<dyn IndexBinaryReader> =
+            Arc::new(TestSliceBinaryReader(bytes::Bytes::from(trailing.clone())));
+        let mut tr_win = WindowedBinaryReader::new(tr_reader, 1024);
+        let mut tr_core = PositionDeltaCore::new(
+            trailing.len(),
+            deltas.len(),
+            PositionStreamCodec::PackedDelta,
+        )
+        .unwrap();
+        let mut rem = deltas.len();
+        tr_win
+            .drive_step(trailing.len() as u64, |w| {
+                tr_core.skip_available::<false>(w, &mut rem)
+            })
+            .await
+            .unwrap();
+        assert!(
+            tr_core
+                .finish((trailing.len() as u64).saturating_sub(tr_win.pos))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remap_oversized_token_singleton_windowed_parity_with_batched_and_reference() {
+        // Exercise production `remap_oversized_token_singleton` + `SingletonPosSink`
+        // with a forced 1,024-byte `WindowedBinaryReader` across both V2 (block_size=128)
+        // and V3 (block_size=256 + IMPACT_COL), plus codec conversion.
+        fn make_positions_from_deltas(deltas: &[u32]) -> Vec<u32> {
+            let mut out = Vec::with_capacity(deltas.len());
+            let mut acc = 0u32;
+            for &d in deltas {
+                acc += d;
+                out.push(acc);
+            }
+            out
+        }
+
+        struct DecodedParityBatch {
+            len: u32,
+            max_score: f32,
+            doc_ids: Vec<u32>,
+            freqs: Vec<u32>,
+            pos_offs: Vec<u32>,
+            positions: Vec<u32>,
+            impacts: Option<Vec<Vec<u8>>>,
+        }
+
+        fn decode_batch_for_parity(
+            batch: &RecordBatch,
+            block_size: usize,
+            tail_codec: PostingTailCodec,
+            pos_codec: PositionStreamCodec,
+        ) -> DecodedParityBatch {
+            let len = batch[LENGTH_COL].as_primitive::<UInt32Type>().value(0);
+            let max_score = batch[MAX_SCORE_COL]
+                .as_primitive::<arrow_array::types::Float32Type>()
+                .value(0);
+            let blocks_val = batch[POSTING_COL].as_list::<i32>().value(0);
+            let blocks = blocks_val.as_binary::<i64>();
+            let (doc_ids, freqs) = decompress_posting_list_with_tail_codec_and_block_size(
+                len, blocks, tail_codec, block_size,
+            )
+            .unwrap();
+            let pos_bytes = batch[COMPRESSED_POSITION_COL].as_binary::<i64>().value(0);
+            let pos_offs_val = batch[POSITION_BLOCK_OFFSET_COL].as_list::<i32>().value(0);
+            let pos_offs = pos_offs_val.as_primitive::<UInt32Type>().values().to_vec();
+            let expected_blocks = (len as usize).div_ceil(block_size);
+            assert_eq!(
+                pos_offs.len(),
+                expected_blocks,
+                "must emit exactly 1 offset per logical output block"
+            );
+            let mut positions = Vec::new();
+            for b in 0..pos_offs.len() {
+                let b_start = b * block_size;
+                let b_end = (b_start + block_size).min(freqs.len());
+                let lo = pos_offs[b] as usize;
+                let hi = pos_offs.get(b + 1).map_or(pos_bytes.len(), |&x| x as usize);
+                decode_position_stream_block(
+                    &pos_bytes[lo..hi],
+                    &freqs[b_start..b_end],
+                    pos_codec,
+                    &mut positions,
+                )
+                .unwrap();
+            }
+            let impacts = batch.column_by_name(IMPACT_COL).map(|col| {
+                let list = col.as_list::<i32>().value(0);
+                let bin = list.as_binary::<i64>();
+                (0..bin.len()).map(|i| bin.value(i).to_vec()).collect()
+            });
+            DecodedParityBatch {
+                len,
+                max_score,
+                doc_ids,
+                freqs,
+                pos_offs,
+                positions,
+                impacts,
+            }
+        }
+
+        // Subcase A: V2 (block_size=128) and V3 (block_size=256 + impacts) with
+        // Reviewer's exact adversarial case in block 0: keep 1 delta on doc 0,
+        // delete 1,023 deltas across docs 1..=16 (8 x 8-bit packed groups ending
+        // at byte 1,032 across the 1,024-byte window), then resume copying
+        // surviving docs across output-block flushes + final remainder.
+        for (format_version, block_size) in [
+            (InvertedListFormatVersion::V2, 128usize),
+            (InvertedListFormatVersion::V3, 256usize),
+        ] {
+            let num_docs = block_size * 3 + 29;
+            let mut docs = DocSet::default();
+            for i in 0..num_docs {
+                docs.append(i as u64, 1500 + (i as u32 % 97));
+            }
+            let make_src_builder = || {
+                let mut b = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+                    true,
+                    format_version.posting_tail_codec(),
+                    block_size,
+                );
+                for doc_id in 0..num_docs as u32 {
+                    let positions = if doc_id == 0 {
+                        // 1 delta in 128..=255
+                        vec![200u32]
+                    } else if doc_id <= 16 {
+                        // 15 docs * 64 + 1 doc * 63 = 1,023 deltas, all in 128..=255
+                        // so groups 0..7 are 8 x 8-bit packed groups (1,032 bytes total).
+                        let n = if doc_id < 16 { 64 } else { 63 };
+                        let deltas: Vec<u32> =
+                            (0..n).map(|k| 128 + ((doc_id * 7 + k) % 128)).collect();
+                        make_positions_from_deltas(&deltas)
+                    } else {
+                        // Surviving docs in block 0, block 1 (aligned), block 2 (partial),
+                        // and remainder block, with enough positions to cross multiple
+                        // 1,024-byte windows.
+                        let n = 12 + (doc_id % 7);
+                        let deltas: Vec<u32> = (0..n)
+                            .map(|k| 150 + ((doc_id * 13 + k * 29) % 400))
+                            .collect();
+                        make_positions_from_deltas(&deltas)
+                    };
+                    b.add(doc_id, PositionRecorder::Position(positions.into()));
+                }
+                b
+            };
+
+            let schema =
+                inverted_list_schema_for_version_with_block_size(true, format_version, block_size);
+            let mut src_batch_builder =
+                PostingListBatchBuilder::new(schema.clone(), true, format_version, 1);
+            make_src_builder()
+                .append_to_batch_with_docs(&docs, &mut src_batch_builder, format_version)
+                .unwrap();
+            let src_batch = src_batch_builder.finish().unwrap();
+
+            // Delete docs 1..=16 (1,023 deltas in block 0) AND several docs in block 2,
+            // while leaving block 1 completely intact to also exercise non-aligned
+            // cross-block carry + output-block flush + final remainder flush.
+            let mut removed: Vec<u32> = (1..=16u32).collect();
+            let b2 = (block_size * 2) as u32;
+            removed.extend_from_slice(&[b2 + 3, b2 + 19, b2 + 77]);
+            let mut surviving_docs = docs.clone();
+            let actual_removed =
+                surviving_docs.retain_in_place(|row_id| !removed.contains(&(row_id as u32)));
+            assert_eq!(actual_removed, removed);
+
+            // Reference output via PostingListBuilder::remap.
+            let mut ref_builder = make_src_builder();
+            ref_builder.remap(&removed);
+            let ref_batch = ref_builder
+                .to_batch_with_docs(&surviving_docs, schema.clone())
+                .unwrap();
+
+            let posting_blocks_val = src_batch[POSTING_COL].as_list::<i32>().value(0);
+            let posting_blocks = posting_blocks_val.as_binary::<i64>();
+            let pos_bytes = src_batch[COMPRESSED_POSITION_COL]
+                .as_binary::<i64>()
+                .value(0);
+            let pos_offs_val = src_batch[POSITION_BLOCK_OFFSET_COL]
+                .as_list::<i32>()
+                .value(0);
+            let pos_offs = pos_offs_val.as_primitive::<UInt32Type>().values();
+            let pos_codec = format_version.position_codec().unwrap();
+            assert!(
+                pos_offs[1] as usize > 1032,
+                "block 0 must exceed 1,032 bytes to cross the 1,024-byte window"
+            );
+
+            // Path 1: Production `remap_oversized_token_singleton` with forced 1,024-byte window.
+            let reader: Arc<dyn IndexBinaryReader> = Arc::new(TestSliceBinaryReader(
+                bytes::Bytes::copy_from_slice(pos_bytes),
+            ));
+            let (win_batch, win_reused, win_blocks) = remap_oversized_token_singleton(
+                schema.clone(),
+                posting_blocks,
+                num_docs,
+                OversizedPosSource::Windowed(reader, 1024),
+                Some(pos_offs),
+                Some(pos_codec),
+                Some(pos_codec),
+                format_version.posting_tail_codec(),
+                block_size,
+                &surviving_docs,
+                num_docs as u32,
+                &removed,
+                0,
+            )
+            .await
+            .unwrap();
+            let win_batch = win_batch.unwrap();
+
+            // Path 2: Production `remap_oversized_token_singleton` with `InMemory`.
+            let (mem_batch, mem_reused, mem_blocks) = remap_oversized_token_singleton(
+                schema.clone(),
+                posting_blocks,
+                num_docs,
+                OversizedPosSource::InMemory(bytes::Bytes::copy_from_slice(pos_bytes)),
+                Some(pos_offs),
+                Some(pos_codec),
+                Some(pos_codec),
+                format_version.posting_tail_codec(),
+                block_size,
+                &surviving_docs,
+                num_docs as u32,
+                &removed,
+                0,
+            )
+            .await
+            .unwrap();
+            let mem_batch = mem_batch.unwrap();
+
+            // Path 3: Production `remap_token_into_builder` (batched sync).
+            let mut batched_builder =
+                PostingListBatchBuilder::new(schema.clone(), true, format_version, 1);
+            let mut scratch = PostingRemapScratch::new(block_size);
+            let (survived, batch_reused, batch_blocks) = remap_token_into_builder(
+                posting_blocks,
+                num_docs,
+                Some(pos_bytes),
+                Some(pos_offs),
+                Some(pos_codec),
+                Some(pos_codec),
+                format_version.posting_tail_codec(),
+                block_size,
+                &surviving_docs,
+                num_docs as u32,
+                &removed,
+                &mut batched_builder,
+                &mut scratch,
+            )
+            .unwrap();
+            assert!(survived);
+            let batched_batch = batched_builder.finish().unwrap();
+
+            assert_eq!(win_reused, mem_reused);
+            assert_eq!(win_reused, batch_reused);
+            assert_eq!(win_blocks, mem_blocks);
+            assert_eq!(win_blocks, batch_blocks);
+
+            let ref_dec = decode_batch_for_parity(
+                &ref_batch,
+                block_size,
+                format_version.posting_tail_codec(),
+                pos_codec,
+            );
+            for (label, batch) in [
+                ("windowed_singleton", &win_batch),
+                ("in_memory_singleton", &mem_batch),
+                ("batched_sync", &batched_batch),
+            ] {
+                let got = decode_batch_for_parity(
+                    batch,
+                    block_size,
+                    format_version.posting_tail_codec(),
+                    pos_codec,
+                );
+                assert_eq!(
+                    got.len, ref_dec.len,
+                    "{label}: length mismatch ({format_version:?})"
+                );
+                assert!(
+                    (got.max_score - ref_dec.max_score).abs() < 1e-6,
+                    "{label}: max_score mismatch ({format_version:?}): {} vs {}",
+                    got.max_score,
+                    ref_dec.max_score
+                );
+                assert_eq!(
+                    got.doc_ids, ref_dec.doc_ids,
+                    "{label}: doc_ids mismatch ({format_version:?})"
+                );
+                assert_eq!(
+                    got.freqs, ref_dec.freqs,
+                    "{label}: freqs mismatch ({format_version:?})"
+                );
+                assert_eq!(
+                    got.pos_offs, ref_dec.pos_offs,
+                    "{label}: pos offsets mismatch ({format_version:?})"
+                );
+                assert_eq!(
+                    got.positions, ref_dec.positions,
+                    "{label}: positions mismatch ({format_version:?})"
+                );
+                assert_eq!(
+                    got.impacts, ref_dec.impacts,
+                    "{label}: impacts mismatch ({format_version:?})"
+                );
+            }
+        }
+
+        // Subcase B: Codec conversion (VarintDocDelta <-> PackedDelta) across
+        // both aligned (0-delete) and partial-delete blocks under a 1,024-byte window.
+        let block_size = BLOCK_SIZE;
+        let num_docs = block_size * 2 + 23;
+        let mut docs = DocSet::default();
+        for i in 0..num_docs {
+            docs.append(i as u64, 500);
+        }
+        let mut src_builder = PostingListBuilder::new(true);
+        for doc_id in 0..num_docs as u32 {
+            let deltas: Vec<u32> = (0..18u32)
+                .map(|k| 130 + ((doc_id * 11 + k * 23) % 300))
+                .collect();
+            src_builder.add(
+                doc_id,
+                PositionRecorder::Position(make_positions_from_deltas(&deltas).into()),
+            );
+        }
+        let format_version = InvertedListFormatVersion::V2;
+        let schema =
+            inverted_list_schema_for_version_with_block_size(true, format_version, block_size);
+        let mut src_bb = PostingListBatchBuilder::new(schema.clone(), true, format_version, 1);
+        src_builder
+            .append_to_batch_with_docs(&docs, &mut src_bb, format_version)
+            .unwrap();
+        let src_batch = src_bb.finish().unwrap();
+        let posting_blocks_val = src_batch[POSTING_COL].as_list::<i32>().value(0);
+        let posting_blocks = posting_blocks_val.as_binary::<i64>();
+        let packed_pos_bytes = src_batch[COMPRESSED_POSITION_COL]
+            .as_binary::<i64>()
+            .value(0);
+        let packed_pos_offs_val = src_batch[POSITION_BLOCK_OFFSET_COL]
+            .as_list::<i32>()
+            .value(0);
+        let packed_pos_offs = packed_pos_offs_val.as_primitive::<UInt32Type>().values();
+
+        // Keep block 0 aligned (0 deletes), delete inside block 1 so both
+        // aligned and general codec-conversion branches execute.
+        let removed = vec![block_size as u32 + 5, block_size as u32 + 40];
+        let mut surviving_docs = docs.clone();
+        let _ = surviving_docs.retain_in_place(|row_id| !removed.contains(&(row_id as u32)));
+
+        // Step 1: PackedDelta -> VarintDocDelta (windowed 1024B vs batched sync).
+        let packed_reader: Arc<dyn IndexBinaryReader> = Arc::new(TestSliceBinaryReader(
+            bytes::Bytes::copy_from_slice(packed_pos_bytes),
+        ));
+        let (win_to_varint, win_reused, _) = remap_oversized_token_singleton(
+            schema.clone(),
+            posting_blocks,
+            num_docs,
+            OversizedPosSource::Windowed(packed_reader, 1024),
+            Some(packed_pos_offs),
+            Some(PositionStreamCodec::PackedDelta),
+            Some(PositionStreamCodec::VarintDocDelta),
+            format_version.posting_tail_codec(),
+            block_size,
+            &surviving_docs,
+            num_docs as u32,
+            &removed,
+            0,
+        )
+        .await
+        .unwrap();
+        let win_to_varint = win_to_varint.unwrap();
+        assert_eq!(
+            win_reused, 1,
+            "block 0 must take aligned codec-conversion path"
+        );
+
+        let mut sync_varint_bb =
+            PostingListBatchBuilder::new(schema.clone(), true, format_version, 1);
+        let mut scratch = PostingRemapScratch::new(block_size);
+        let (_, sync_reused, _) = remap_token_into_builder(
+            posting_blocks,
+            num_docs,
+            Some(packed_pos_bytes),
+            Some(packed_pos_offs),
+            Some(PositionStreamCodec::PackedDelta),
+            Some(PositionStreamCodec::VarintDocDelta),
+            format_version.posting_tail_codec(),
+            block_size,
+            &surviving_docs,
+            num_docs as u32,
+            &removed,
+            &mut sync_varint_bb,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(sync_reused, 1);
+        let sync_to_varint = sync_varint_bb.finish().unwrap();
+
+        let dec_win_v = decode_batch_for_parity(
+            &win_to_varint,
+            block_size,
+            format_version.posting_tail_codec(),
+            PositionStreamCodec::VarintDocDelta,
+        );
+        let dec_sync_v = decode_batch_for_parity(
+            &sync_to_varint,
+            block_size,
+            format_version.posting_tail_codec(),
+            PositionStreamCodec::VarintDocDelta,
+        );
+        assert_eq!(dec_win_v.doc_ids, dec_sync_v.doc_ids);
+        assert_eq!(dec_win_v.freqs, dec_sync_v.freqs);
+        assert_eq!(dec_win_v.pos_offs, dec_sync_v.pos_offs);
+        assert_eq!(dec_win_v.positions, dec_sync_v.positions);
+
+        // Step 2: VarintDocDelta -> PackedDelta (round-trip back via 1024B window).
+        let v_blocks_val = win_to_varint[POSTING_COL].as_list::<i32>().value(0);
+        let v_blocks = v_blocks_val.as_binary::<i64>();
+        let v_pos_bytes = win_to_varint[COMPRESSED_POSITION_COL]
+            .as_binary::<i64>()
+            .value(0);
+        let v_pos_offs_val = win_to_varint[POSITION_BLOCK_OFFSET_COL]
+            .as_list::<i32>()
+            .value(0);
+        let v_pos_offs = v_pos_offs_val.as_primitive::<UInt32Type>().values();
+        let v_len = dec_win_v.len as usize;
+        let varint_reader: Arc<dyn IndexBinaryReader> = Arc::new(TestSliceBinaryReader(
+            bytes::Bytes::copy_from_slice(v_pos_bytes),
+        ));
+        let (win_to_packed, rt_reused, _) = remap_oversized_token_singleton(
+            schema,
+            v_blocks,
+            v_len,
+            OversizedPosSource::Windowed(varint_reader, 1024),
+            Some(v_pos_offs),
+            Some(PositionStreamCodec::VarintDocDelta),
+            Some(PositionStreamCodec::PackedDelta),
+            format_version.posting_tail_codec(),
+            block_size,
+            &surviving_docs,
+            surviving_docs.len() as u32,
+            &[],
+            0,
+        )
+        .await
+        .unwrap();
+        let win_to_packed = win_to_packed.unwrap();
+        assert_eq!(rt_reused, v_blocks.len());
+        let dec_rt = decode_batch_for_parity(
+            &win_to_packed,
+            block_size,
+            format_version.posting_tail_codec(),
+            PositionStreamCodec::PackedDelta,
+        );
+        assert_eq!(dec_rt.doc_ids, dec_win_v.doc_ids);
+        assert_eq!(dec_rt.freqs, dec_win_v.freqs);
+        assert_eq!(dec_rt.positions, dec_win_v.positions);
     }
 }
