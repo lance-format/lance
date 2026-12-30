@@ -2444,6 +2444,13 @@ impl VersionAddressProjection {
 }
 
 impl ResidentAddressProjection {
+    fn shared_row_ids(&self) -> Option<Arc<CompactRowAddresses>> {
+        match &self.addresses {
+            ResidentAddressValues::Shared { values, .. } => Some(Arc::clone(values)),
+            ResidentAddressValues::Owned(_) => None,
+        }
+    }
+
     /// True when this projection already has query-level memory accounting
     /// (either permanently `Owned` in `OnceCell` or carrying an active
     /// `MemoryReservation`). Cache-backed `Shared` projections without a live
@@ -5861,6 +5868,32 @@ impl PartitionDocuments {
         Ok(docs)
     }
 
+    /// Ensure `DocRowIdsKey` holds an entry matching `self` in `warm_cache`,
+    /// republishing `row_ids` when the key is absent or holds an entry from
+    /// another store/directory sharing this unprefixed cache key.
+    async fn ensure_matching_warm_row_ids_cached(
+        &self,
+        warm_cache: &WeakLanceCache,
+        row_ids_key: &DocRowIdsKey,
+        row_ids: Arc<CompactRowAddresses>,
+    ) {
+        if self.is_remapped() || !warm_cache.is_enabled() {
+            return;
+        }
+        let has_matching = fetch_active_warm_ram_entry(warm_cache, row_ids_key)
+            .await
+            .is_some_and(|cached| self.matches_cached_row_ids(&cached));
+        if !has_matching {
+            warm_cache
+                .insert_with_key(
+                    row_ids_key,
+                    Arc::new(self.new_cached_row_ids(row_ids.clone())),
+                )
+                .await;
+            self.shared_addresses.store(Arc::downgrade(&row_ids));
+        }
+    }
+
     pub(crate) async fn prewarm(&self) -> Result<()> {
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
         let cache_backed = self.use_physical_cache && warm_cache.is_enabled();
@@ -6070,14 +6103,24 @@ impl PartitionDocuments {
                             // In physically-prefixed caches, never replace the array behind
                             // another reader's weak projection when a demand read or another
                             // prewarm won the race.
-                            let cached_entry = self.new_cached_row_ids(row_ids_owned);
+                            let cached_entry = self.new_cached_row_ids(row_ids_owned.clone());
                             let cached_row_ids = warm_cache
                                 .get_or_insert_with_key(row_ids_key.clone(), || async move {
                                     Ok(cached_entry)
                                 })
                                 .await?;
-                            self.shared_addresses
-                                .store(Arc::downgrade(&cached_row_ids.row_ids));
+                            if self.matches_cached_row_ids(&cached_row_ids) {
+                                self.shared_addresses
+                                    .store(Arc::downgrade(&cached_row_ids.row_ids));
+                            } else {
+                                warm_cache
+                                    .insert_with_key(
+                                        &row_ids_key,
+                                        Arc::new(self.new_cached_row_ids(row_ids_owned.clone())),
+                                    )
+                                    .await;
+                                self.shared_addresses.store(Arc::downgrade(&row_ids_owned));
+                            }
                         }
                         let cached_lengths = warm_cache
                             .get_or_insert_with_key(
@@ -6123,6 +6166,10 @@ impl PartitionDocuments {
                 let projection = self
                     .address_projection_with_cache_and_pinned_raw(&warm_cache, pinned_raw)
                     .await?;
+                if let Some(row_ids) = projection.shared_row_ids() {
+                    self.ensure_matching_warm_row_ids_cached(&warm_cache, &row_ids_key, row_ids)
+                        .await;
+                }
                 projection
                     .doc_ids_by_address_with_cache(
                         Some(&warm_cache),
@@ -6199,17 +6246,16 @@ impl PartitionDocuments {
                 self.shared_projection.store(Arc::downgrade(&pinned));
             }
             if !self.is_remapped()
-                && warm_cache.is_enabled()
                 && let Some(pinned_arr) = self.shared_addresses.load().upgrade()
-                && fetch_active_warm_ram_entry(&warm_cache, &row_ids_key)
-                    .await
-                    .is_none()
             {
-                warm_cache
-                    .insert_with_key(&row_ids_key, Arc::new(self.new_cached_row_ids(pinned_arr)))
+                self.ensure_matching_warm_row_ids_cached(&warm_cache, &row_ids_key, pinned_arr)
                     .await;
             }
             let projection = self.address_projection_with_cache(&warm_cache).await?;
+            if let Some(reloaded_arr) = projection.shared_row_ids() {
+                self.ensure_matching_warm_row_ids_cached(&warm_cache, &row_ids_key, reloaded_arr)
+                    .await;
+            }
             self.strictly_ascending_addresses(&projection).await?;
         }
 

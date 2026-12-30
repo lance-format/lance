@@ -1319,6 +1319,179 @@ async fn same_filename_distinct_directory_and_verified_cross_open_isolation() {
 }
 
 #[tokio::test]
+async fn unremapped_prewarm_recovers_after_shared_prefix_overwrite_live_and_expired_pin() {
+    let dir_a = TempObjDir::default();
+    let dir_b = TempObjDir::default();
+    let shared_cache = Arc::new(LanceCache::with_capacity(16 * 1024 * 1024));
+    // Mirror `InvertedIndex::load`'s direct loader (`with_key_prefix("part-0")`),
+    // where two distinct index directories share one cache prefix.
+    let part_cache = shared_cache.with_key_prefix("part-0");
+
+    let store_a = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        dir_a.clone(),
+        shared_cache.clone(),
+    ));
+    let store_b = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        dir_b.clone(),
+        shared_cache.clone(),
+    ));
+
+    let path = "part_0_docs.lance";
+    let n = 8_192usize;
+    let lens = UInt32Array::from(vec![10u32; n]);
+    let total_tokens = (10 * n as u64).to_string();
+    let addrs_a: Vec<u64> = (0..n as u64).map(|i| (4u64 << 32) | i).collect();
+    let addrs_b: Vec<u64> = (0..n as u64).map(|i| (9u64 << 32) | i).collect();
+    write_documents(
+        store_a.as_ref(),
+        path,
+        UInt64Array::from(addrs_a),
+        lens.clone(),
+        Some(&total_tokens),
+    )
+    .await;
+    write_documents(
+        store_b.as_ref(),
+        path,
+        UInt64Array::from(addrs_b),
+        lens,
+        Some(&total_tokens),
+    )
+    .await;
+
+    let docs_a = open_documents(store_a.clone(), path, &part_cache, None)
+        .await
+        .unwrap();
+    let docs_b = open_documents(store_b.clone(), path, &part_cache, None)
+        .await
+        .unwrap();
+
+    // --- Case 1: A -> B -> A with a LIVE pin on A ---
+    docs_a.prewarm().await.unwrap();
+    let status_a = docs_a.prewarm_status_async(false).await;
+    assert!(status_a.prewarm_complete);
+    assert!(status_a.scoring_ready);
+    assert!(status_a.reverse_lookup_ready);
+    assert!(status_a.ascending_addresses_ready);
+    assert!(status_a.projection_resident);
+
+    // Pin A's addresses before B overwrites the shared `part-0` DocRowIdsKey.
+    let live_pin_a = docs_a.address_projection().await.unwrap();
+    docs_b.prewarm().await.unwrap();
+    assert!(
+        !docs_a.prewarm_status_async(false).await.projection_resident,
+        "active status on A must reject B's mismatched DocRowIdsKey"
+    );
+
+    // Re-prewarming A must treat B's mismatched entry as a miss and republish A's
+    // live pinned addresses with 0 I/O.
+    let bytes_before_live_recover = store_a.scheduler_stats().bytes_read;
+    docs_a.prewarm().await.unwrap();
+    assert_eq!(
+        store_a.scheduler_stats().bytes_read,
+        bytes_before_live_recover,
+        "live-pin A recovery should republish pinned addresses without re-reading docs.lance"
+    );
+    drop(live_pin_a);
+
+    let status_a_after_live = docs_a.prewarm_status_async(false).await;
+    assert!(status_a_after_live.prewarm_complete);
+    assert!(status_a_after_live.scoring_ready);
+    assert!(status_a_after_live.reverse_lookup_ready);
+    assert!(status_a_after_live.ascending_addresses_ready);
+    assert!(
+        status_a_after_live.projection_resident,
+        "A must remain actively resident after dropping the pin once recovered"
+    );
+
+    let bytes_before_query_live = store_a.scheduler_stats().bytes_read;
+    let proj_a_live = docs_a.address_projection().await.unwrap();
+    assert_eq!(
+        store_a.scheduler_stats().bytes_read,
+        bytes_before_query_live,
+        "subsequent address resolution on A must perform 0 I/O after live-pin recovery"
+    );
+    assert_eq!(proj_a_live.address(DocId::new(0)), Some(4u64 << 32));
+    assert_eq!(
+        proj_a_live.address(DocId::new((n - 1) as u32)),
+        Some((4u64 << 32) | (n as u64 - 1))
+    );
+    drop(proj_a_live);
+
+    // --- Case 2: A -> B -> A with an EXPIRED pin on A ---
+    docs_b.prewarm().await.unwrap();
+    // Flush moka's pending write-log drops so A's overwritten Arc is released immediately.
+    let _ = shared_cache.size_bytes().await;
+    assert!(
+        docs_a.address_buffer_handle().upgrade().is_none(),
+        "B overwriting DocRowIdsKey with no live pin on A must expire A's Weak handle"
+    );
+    assert!(
+        !docs_a.prewarm_status_async(false).await.projection_resident,
+        "active status on A must reject B's entry when A's pin has expired"
+    );
+
+    let bytes_before_expired_recover = store_a.scheduler_stats().bytes_read;
+    docs_a.prewarm().await.unwrap();
+    assert!(
+        store_a.scheduler_stats().bytes_read > bytes_before_expired_recover,
+        "expired-pin A recovery must reload A's addresses from docs.lance"
+    );
+    let status_a_after_expired = docs_a.prewarm_status_async(false).await;
+    assert!(status_a_after_expired.prewarm_complete);
+    assert!(status_a_after_expired.scoring_ready);
+    assert!(status_a_after_expired.reverse_lookup_ready);
+    assert!(status_a_after_expired.ascending_addresses_ready);
+    assert!(
+        status_a_after_expired.projection_resident,
+        "expired-pin A recovery must reload and republish A's addresses into part_cache"
+    );
+    assert!(docs_a.address_buffer_handle().upgrade().is_some());
+
+    let bytes_before_query_expired = store_a.scheduler_stats().bytes_read;
+    let proj_a_expired = docs_a.address_projection().await.unwrap();
+    assert_eq!(
+        store_a.scheduler_stats().bytes_read,
+        bytes_before_query_expired,
+        "subsequent address resolution on A must perform 0 I/O after expired-pin recovery"
+    );
+    assert_eq!(proj_a_expired.address(DocId::new(0)), Some(4u64 << 32));
+    assert_eq!(
+        proj_a_expired.address(DocId::new((n - 1) as u32)),
+        Some((4u64 << 32) | (n as u64 - 1))
+    );
+    drop(proj_a_expired);
+
+    // --- Case 3: First prewarm on A after demand lengths() while B occupies `part-0` ---
+    docs_b.prewarm().await.unwrap();
+    let docs_a_lengths_first = open_documents(store_a.clone(), path, &part_cache, None)
+        .await
+        .unwrap();
+    let _ = docs_a_lengths_first.lengths().await.unwrap();
+    docs_a_lengths_first.prewarm().await.unwrap();
+    let status_a_first = docs_a_lengths_first.prewarm_status_async(false).await;
+    assert!(status_a_first.prewarm_complete);
+    assert!(status_a_first.scoring_ready);
+    assert!(status_a_first.reverse_lookup_ready);
+    assert!(status_a_first.ascending_addresses_ready);
+    assert!(status_a_first.projection_resident);
+    let bytes_before_query_first = store_a.scheduler_stats().bytes_read;
+    let proj_a_first = docs_a_lengths_first.address_projection().await.unwrap();
+    assert_eq!(
+        store_a.scheduler_stats().bytes_read,
+        bytes_before_query_first,
+        "subsequent address resolution must perform 0 I/O after lengths-first prewarm"
+    );
+    assert_eq!(proj_a_first.address(DocId::new(0)), Some(4u64 << 32));
+    assert_eq!(
+        proj_a_first.address(DocId::new((n - 1) as u32)),
+        Some((4u64 << 32) | (n as u64 - 1))
+    );
+}
+
+#[tokio::test]
 async fn multi_window_prewarm_falls_back_in_memory_without_rereading() {
     let (_dir, store, _small_cache) = eviction_test_store();
     let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
