@@ -17,14 +17,25 @@ mod avx2 {
     use std::arch::x86_64::_mm256_lddqu_si256 as load_unaligned;
     use std::arch::x86_64::_mm256_or_si256 as op_or;
     use std::arch::x86_64::_mm256_set1_epi32 as set1;
-    use std::arch::x86_64::_mm256_slli_epi32 as left_shift_32;
-    use std::arch::x86_64::_mm256_srli_epi32 as right_shift_32;
     use std::arch::x86_64::_mm256_storeu_si256 as store_unaligned;
 
     use std::arch::x86_64::{
-        _mm256_add_epi32, _mm256_extract_epi32, _mm256_permute2f128_si256, _mm256_shuffle_epi32,
-        _mm256_slli_si256, _mm256_srli_si256, _mm256_sub_epi32,
+        _mm_cvtsi64_si128, _mm256_add_epi32, _mm256_extract_epi32, _mm256_permute2f128_si256,
+        _mm256_shuffle_epi32, _mm256_sll_epi32, _mm256_slli_si256, _mm256_srl_epi32,
+        _mm256_srli_si256, _mm256_sub_epi32,
     };
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn left_shift_32(el: DataType, count: usize) -> DataType {
+        _mm256_sll_epi32(el, _mm_cvtsi64_si128(count as i64))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn right_shift_32(el: DataType, count: usize) -> DataType {
+        _mm256_srl_epi32(el, _mm_cvtsi64_si128(count as i64))
+    }
 
     #[allow(non_snake_case)]
     #[target_feature(enable = "avx2")]
@@ -110,13 +121,8 @@ mod neon {
     }
 
     #[inline]
-    unsafe fn right_shift_32<const N: i32>(el: DataType) -> DataType {
-        const {
-            assert!(N >= 0);
-            assert!(N <= 32);
-        }
-
-        match N {
+    unsafe fn right_shift_32(el: DataType, count: usize) -> DataType {
+        match count {
             0 => el,
             1 => [vshrq_n_u32::<1>(el[0]), vshrq_n_u32::<1>(el[1])],
             2 => [vshrq_n_u32::<2>(el[0]), vshrq_n_u32::<2>(el[1])],
@@ -155,13 +161,8 @@ mod neon {
     }
 
     #[inline]
-    unsafe fn left_shift_32<const N: i32>(el: DataType) -> DataType {
-        const {
-            assert!(N >= 0);
-            assert!(N <= 32);
-        }
-
-        match N {
+    unsafe fn left_shift_32(el: DataType, count: usize) -> DataType {
+        match count {
             0 => el,
             1 => [vshlq_n_u32::<1>(el[0]), vshlq_n_u32::<1>(el[1])],
             2 => [vshlq_n_u32::<2>(el[0]), vshlq_n_u32::<2>(el[1])],
@@ -292,29 +293,29 @@ mod scalar {
         [el as u32; 8]
     }
 
-    pub(crate) fn right_shift_32<const N: i32>(el: DataType) -> DataType {
+    pub(crate) fn right_shift_32(el: DataType, count: usize) -> DataType {
         [
-            el[0] >> N,
-            el[1] >> N,
-            el[2] >> N,
-            el[3] >> N,
-            el[4] >> N,
-            el[5] >> N,
-            el[6] >> N,
-            el[7] >> N,
+            el[0] >> count,
+            el[1] >> count,
+            el[2] >> count,
+            el[3] >> count,
+            el[4] >> count,
+            el[5] >> count,
+            el[6] >> count,
+            el[7] >> count,
         ]
     }
 
-    pub(crate) fn left_shift_32<const N: i32>(el: DataType) -> DataType {
+    pub(crate) fn left_shift_32(el: DataType, count: usize) -> DataType {
         [
-            el[0] << N,
-            el[1] << N,
-            el[2] << N,
-            el[3] << N,
-            el[4] << N,
-            el[5] << N,
-            el[6] << N,
-            el[7] << N,
+            el[0] << count,
+            el[1] << count,
+            el[2] << count,
+            el[3] << count,
+            el[4] << count,
+            el[5] << count,
+            el[6] << count,
+            el[7] << count,
         ]
     }
 
@@ -718,6 +719,9 @@ mod tests {
     use crate::bitpacker_internal::BitPacker;
     use bitpacking::{BitPacker as ExternalBitPacker, BitPacker8x as ExternalBitPacker8x};
 
+    /// `BLOCK_LEN` deltas of this width still sum to less than `u32::MAX`.
+    const MAX_DELTA_WIDTH: u8 = 23;
+
     fn mask_for_width(width: u8) -> u32 {
         match width {
             0 => 0,
@@ -752,7 +756,7 @@ mod tests {
             return (0, vec![u32::MAX; BitPacker8x::BLOCK_LEN]);
         }
 
-        let mask = mask_for_width(width).min(127);
+        let mask = mask_for_width(width.min(MAX_DELTA_WIDTH));
         let mut state = seed;
         let mut current = 17u32;
         let values = (0..BitPacker8x::BLOCK_LEN)
@@ -768,7 +772,7 @@ mod tests {
     }
 
     fn strictly_sorted_values(width: u8, seed: u64) -> (Option<u32>, Vec<u32>) {
-        let mask = mask_for_width(width).min(127);
+        let mask = mask_for_width(width.min(MAX_DELTA_WIDTH));
         let mut state = seed;
         let mut current = 0u32;
         let values = (0..BitPacker8x::BLOCK_LEN)
@@ -789,7 +793,7 @@ mod tests {
 
     fn assert_raw_compatible(ours: BitPacker8x, external: ExternalBitPacker8x) {
         for width in 0..=32 {
-            for seed in [0, 1, 2, 123456789] {
+            for seed in [0, 1, 2, 3] {
                 let values = raw_values(width, seed);
                 assert_eq!(ours.num_bits(&values), external.num_bits(&values));
 
@@ -811,7 +815,7 @@ mod tests {
 
     fn assert_sorted_compatible(ours: BitPacker8x, external: ExternalBitPacker8x) {
         for width in 0..=32 {
-            for seed in [0, 1, 2, 123456789] {
+            for seed in [0, 1, 2, 3] {
                 let (initial, values) = sorted_values(width, seed);
                 assert_eq!(
                     ours.num_bits_sorted(initial, &values),
@@ -838,8 +842,8 @@ mod tests {
     }
 
     fn assert_strictly_sorted_compatible(ours: BitPacker8x, external: ExternalBitPacker8x) {
-        for width in 0..=16 {
-            for seed in [0, 1, 2, 123456789] {
+        for width in 0..=MAX_DELTA_WIDTH {
+            for seed in [0, 1, 2, 3] {
                 let (initial, values) = strictly_sorted_values(width, seed);
                 let num_bits = external.num_bits_strictly_sorted(initial, &values);
                 assert_eq!(ours.num_bits_strictly_sorted(initial, &values), num_bits);
@@ -873,6 +877,11 @@ mod tests {
     #[test]
     fn bitpacker8x_sorted_compatible_with_external_bitpacking() {
         assert_sorted_compatible(BitPacker8x::new(), ExternalBitPacker8x::new());
+    }
+
+    #[test]
+    fn bitpacker8x_strictly_sorted_compatible_with_external_bitpacking() {
+        assert_strictly_sorted_compatible(BitPacker8x::new(), ExternalBitPacker8x::new());
     }
 
     #[test]
