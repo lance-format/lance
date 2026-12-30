@@ -705,8 +705,9 @@ impl Scanner {
     /// Set the target batch size in bytes.
     ///
     /// Without an explicit batching setting, V2.1+ scans target 16 MiB for
-    /// projections estimated to exceed that size at the default row count.
-    /// Unfiltered scans also use this target to probe unmeasured variable-width values.
+    /// projections estimated to exceed that size at the default row count,
+    /// including filtered scans that late-materialize wide columns. Unmeasured
+    /// variable-width projections also use this target to probe their width.
     ///
     /// When set, the scanner will produce batches whose total size in bytes
     /// is approximately this value. When a row-based `batch_size` is also set,
@@ -1770,6 +1771,9 @@ impl Scanner {
 
     // Keep narrow scans on their row batching path. For wide projections, the
     // byte target flows through decoding, split-column reads and late takes.
+    // Filtered scans follow the same policy: a filtered read's decoded batches
+    // and a late take's gathered batches are both bounded by the target, so a
+    // filter must not opt a wide projection out of it.
     fn automatic_batch_size_bytes(&self) -> Option<u64> {
         const TARGET_BYTES: u64 = 16 * 1024 * 1024;
         if self.strict_batch_size
@@ -1795,10 +1799,6 @@ impl Scanner {
             .filter(|field| !schema_fixes_width(field.data_type()))
             .peekable();
         let measured = if variable_fields.peek().is_some() {
-            // Filtered scans can gather their variable-width values after reading the keys.
-            if !self.filter.is_none() {
-                return None;
-            }
             // Shared dictionary buffers are charged per batch by decoder feedback and
             // output rechunking, so projections carrying a dictionary stay on the
             // schema/key-width estimate rather than enabling data-driven byte targets.
@@ -1995,6 +1995,7 @@ mod tests {
     use crate::index::DatasetIndexExt;
     use crate::index::vector::VectorIndexParams;
     use crate::index::vector::details::vector_index_details;
+    use crate::io::exec::filtered_read::FilteredReadExec;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     #[tokio::test]
@@ -2120,6 +2121,203 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await?;
         assert_eq!(sizes, [200, ROWS - 200, 200, ROWS - 200]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filtered_wide_projection_selects_automatic_byte_target() -> Result<()> {
+        const TARGET: u64 = 16 << 20;
+        const ROWS: i32 = 64;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("tag", DataType::Utf8, false),
+            ArrowField::new("payload", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..ROWS)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|i| format!("20{i:03}")),
+                )),
+                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                    "x".repeat(4096),
+                    ROWS as usize,
+                ))),
+            ],
+        )?;
+        let dir = TempStrDir::default();
+        let written = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                max_rows_per_file: ROWS as usize,
+                max_rows_per_group: ROWS as usize,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let ds = DatasetBuilder::from_uri(written.uri())
+            .with_session(written.session())
+            .load()
+            .await?;
+
+        // A filtered scan that late-materializes a wide variable-width column
+        // gets the same automatic 16 MiB target as an unfiltered scan.
+        let mut scan = ds.scan();
+        scan.project(&["payload"])?;
+        scan.filter("id >= 0")?;
+        assert_eq!(scan.automatic_batch_size_bytes(), Some(TARGET));
+        let resolved = scan.resolved_file_reader_options().unwrap();
+        assert_eq!(resolved.batch_size_bytes, Some(TARGET));
+        assert_eq!(
+            resolved.decoder_config.batch_size_bytes_mode,
+            BatchSizeBytesMode::Feedback
+        );
+        assert!(has_row_stream_read(scan.create_plan().await?.as_ref()));
+        assert_eq!(scan.try_into_batch().await?.num_rows(), ROWS as usize);
+        assert_eq!(scan.automatic_batch_size_bytes(), Some(TARGET));
+
+        // Explicit row batching keeps precedence for filtered scans too.
+        let mut explicit = ds.scan();
+        explicit.project(&["payload"])?;
+        explicit.filter("id >= 0")?;
+        explicit.batch_size(200);
+        assert_eq!(explicit.automatic_batch_size_bytes(), None);
+        Ok(())
+    }
+
+    fn has_row_stream_read(plan: &dyn ExecutionPlan) -> bool {
+        plan.downcast_ref::<FilteredReadExec>()
+            .is_some_and(|read| read.row_stream_input().is_some())
+            || plan
+                .children()
+                .iter()
+                .any(|child| has_row_stream_read(child.as_ref()))
+    }
+
+    #[tokio::test]
+    async fn filtered_narrow_projection_keeps_row_batching_when_width_measured() -> Result<()> {
+        const TARGET: u64 = 16 << 20;
+        const ROWS: i32 = 512;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("tag", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..ROWS)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|i| format!("20{i:03}")),
+                )),
+            ],
+        )?;
+        let dir = TempStrDir::default();
+        let written = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                max_rows_per_file: ROWS as usize,
+                max_rows_per_group: ROWS as usize,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let ds = DatasetBuilder::from_uri(written.uri())
+            .with_session(written.session())
+            .load()
+            .await?;
+
+        // Cold widths are unknown, so a filtered variable-width projection probes
+        // toward the 16 MiB target just like an unfiltered scan.
+        let mut cold_filtered = ds.scan();
+        cold_filtered.project(&["tag"])?;
+        cold_filtered.filter("id >= 0")?;
+        assert_eq!(cold_filtered.automatic_batch_size_bytes(), Some(TARGET));
+
+        // A representative (unfiltered) scan records the narrow width; the
+        // filtered scan then sees it and stays on row batching.
+        let mut warm = ds.scan();
+        warm.project(&["tag"])?;
+        let warm_batches: Vec<RecordBatch> = warm.try_into_stream().await?.try_collect().await?;
+        assert_eq!(
+            warm_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            ROWS as usize
+        );
+        let mut filtered = ds.scan();
+        filtered.project(&["tag"])?;
+        filtered.filter("id >= 0")?;
+        assert_eq!(filtered.automatic_batch_size_bytes(), None);
+        assert_eq!(filtered.try_into_batch().await?.num_rows(), ROWS as usize);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filtered_late_take_batches_follow_automatic_byte_target() -> Result<()> {
+        const TARGET: u64 = 16 << 20;
+        const PAYLOAD_BYTES: usize = 4096;
+        const ROWS: usize = 8192 + 8;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("payload", DataType::Utf8, false),
+        ]));
+        let payload = "x".repeat(PAYLOAD_BYTES);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..ROWS as i32)),
+                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                    payload.as_str(),
+                    ROWS,
+                ))),
+            ],
+        )?;
+        let dir = TempStrDir::default();
+        let written = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                max_rows_per_file: ROWS,
+                max_rows_per_group: ROWS,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let ds = DatasetBuilder::from_uri(written.uri())
+            .with_session(written.session())
+            .load()
+            .await?;
+
+        let mut scan = ds.scan();
+        scan.project(&["payload"])?;
+        scan.filter("id >= 0")?;
+        assert_eq!(scan.automatic_batch_size_bytes(), Some(TARGET));
+        let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            ROWS
+        );
+        assert!(
+            batches.len() > 1,
+            "expected the automatic byte target to split the 8192-row late gather, got {} batches",
+            batches.len()
+        );
+        for batch in &batches {
+            assert!(
+                batch.get_array_memory_size() <= 2 * TARGET as usize,
+                "gathered batch memory {} exceeds {} (rows={})",
+                batch.get_array_memory_size(),
+                2 * TARGET,
+                batch.num_rows()
+            );
+        }
         Ok(())
     }
 
