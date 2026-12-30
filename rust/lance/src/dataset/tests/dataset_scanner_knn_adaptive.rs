@@ -1811,6 +1811,8 @@ async fn test_batch_knn_adaptive_metrics(
 #[tokio::test]
 async fn test_batch_knn_adaptive_skips_delta_whose_prefilter_selects_nothing() {
     let dataset = adaptive_batch_dataset("IVF_FLAT", true, MetricType::L2).await;
+    // With the partitions in memory no query reads the few allowed rows instead.
+    dataset.prewarm_index("idx").await.unwrap();
     let query_values = adaptive_batch_queries(&dataset).await;
     let queries = FixedSizeListArray::try_new_from_values(
         Float32Array::from(query_values.clone()),

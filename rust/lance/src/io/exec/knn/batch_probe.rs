@@ -34,6 +34,7 @@ use std::sync::Arc;
 use arrow::datatypes::{Float32Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, UInt32Array, cast::AsArray};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use lance_core::ROW_ID;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_index::metrics::MetricsCollector;
@@ -41,15 +42,24 @@ use lance_index::prefilter::PreFilter;
 use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
 use lance_index::vector::graph::OrderedFloat;
 use lance_index::vector::{DIST_COL, Query, VectorIndex};
+use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
+use uuid::Uuid;
 
 use super::adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
-use super::{
-    AnnIndexMetrics, LateSearchBudget, SegmentFilter, UnseenRowSource, restrict_to_segment,
-    retain_rows_with_vectors, segment_owns_rows,
+use super::direct_take::{
+    DirectTakeCandidate, IvfGuaranteedWork, execute_direct_take, try_reserve_direct_take_memory,
 };
+use super::{
+    AnnIndexMetrics, LateSearchBudget, ResultRestriction, SegmentFilter, UnseenRowSource,
+    normalize_batch_query_for_index, restrict_to_segment, retain_rows_with_vectors,
+    segment_owns_rows,
+};
+use crate::Dataset;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::vector::ivf::search_memory::{SegmentSearchMemory, with_search_memory};
+use crate::index::vector::ivf::search_memory::{
+    PartitionSearchMemory, SegmentSearchMemory, with_search_memory,
+};
 
 /// One query's probe plan against one index delta.
 pub(super) struct QueryProbePlan {
@@ -97,6 +107,43 @@ pub(super) struct BatchDelta {
 }
 
 impl BatchDelta {
+    /// Load the filter of one opened segment and rank its partitions for every vector of
+    /// the batch `query`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn plan(
+        dataset: &Arc<Dataset>,
+        segment: &IndexMetadata,
+        index: Arc<dyn VectorIndex>,
+        query: &Query,
+        query_count: usize,
+        prefilter: &Arc<DatasetPreFilter>,
+        restriction: ResultRestriction,
+        memory: Option<Arc<PartitionSearchMemory>>,
+    ) -> DataFusionResult<Self> {
+        let filter = SegmentFilter::load(dataset, segment, prefilter.clone(), restriction).await?;
+        let dim = query.key.len() / query_count;
+        // Normalize each query vector independently (cosine only) before ranking;
+        // see normalize_batch_query_for_index.
+        let query =
+            normalize_batch_query_for_index(index.as_ref(), query.clone(), query_count, dim)?;
+        let plans = plan_batch_probes(
+            index.clone(),
+            query.clone(),
+            query_count,
+            dim,
+            prefilter.as_ref(),
+            filter.prefilter.as_ref(),
+        )
+        .await?;
+        Ok(Self {
+            memory: memory.map(|pool| SegmentSearchMemory::new(pool, &index)),
+            index,
+            query,
+            plans,
+            filter,
+        })
+    }
+
     /// Release the rankings late search will not read and return whether any
     /// query still joins this delta's late search.
     ///
@@ -120,6 +167,11 @@ impl BatchDelta {
         (0..self.plans.len()).any(|query_index| self.joins_late_search(query_index))
     }
 
+    /// Whether any query probes this delta in its early search.
+    pub(super) fn has_early_work(&self) -> bool {
+        self.plans.iter().any(|plan| plan.early_end > 0)
+    }
+
     /// Whether this delta joins query `query_index`'s late search. Like the
     /// single-query path, a segment that can produce no row is skipped rather than
     /// probed to `maximum_nprobes`: either its fragments all moved to newer deltas,
@@ -129,6 +181,164 @@ impl BatchDelta {
         self.plans[query_index].has_late_range()
             && !self.filter.prefilter.selects_nothing()
             && segment_owns_rows(self.filter.result_mask.as_deref())
+    }
+}
+
+/// The queries of a batch that score the rows a filter leaves instead of searching the
+/// index, see [`super::direct_take`].
+///
+/// Each query decides as it would alone, so its rows do not depend on the rest of the
+/// batch. The queries share one read of the rows.
+pub(super) struct BatchDirectTake {
+    candidate: DirectTakeCandidate,
+    /// Any one segment, for the metric and the distance scale that all of them share.
+    segment: (Uuid, Arc<dyn VectorIndex>),
+    /// Per query, the guaranteed probes of the segments planned so far.
+    work: Vec<IvfGuaranteedWork>,
+    is_chosen: Vec<bool>,
+    memory_pool: Arc<dyn MemoryPool>,
+    /// Memory for the rows, held from the first choice on.
+    reservation: Option<MemoryReservation>,
+}
+
+impl BatchDirectTake {
+    pub(super) fn new(
+        candidate: DirectTakeCandidate,
+        segment: (Uuid, Arc<dyn VectorIndex>),
+        query_count: usize,
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Self {
+        Self {
+            candidate,
+            segment,
+            work: vec![IvfGuaranteedWork::default(); query_count],
+            is_chosen: vec![false; query_count],
+            memory_pool,
+            reservation: None,
+        }
+    }
+
+    /// Choose the queries whose early search of `deltas`, and of the deltas before them,
+    /// costs clearly more than the rows. They no longer probe any of `deltas`.
+    pub(super) async fn choose_before_early_search(
+        &mut self,
+        deltas: &mut [BatchDelta],
+    ) -> DataFusionResult<()> {
+        for delta in deltas.iter() {
+            delta.filter.prefilter.wait_for_ready().await?;
+            if delta.filter.prefilter.selects_nothing() {
+                continue;
+            }
+            for (plan, work) in delta.plans.iter().zip(&mut self.work) {
+                let partitions = &plan.partitions.values()[..plan.early_end];
+                work.add_probes(delta.index.as_ref(), partitions).await;
+            }
+        }
+        for query_index in 0..self.work.len() {
+            if self.candidate.beats_initial_search(&self.work[query_index]) {
+                self.choose(query_index);
+            }
+        }
+        self.release_chosen(deltas);
+        Ok(())
+    }
+
+    /// Choose the queries that are short of rows and whose late search is expected to
+    /// cost clearly more than all rows.
+    pub(super) async fn choose_before_late_search(
+        &mut self,
+        deltas: &mut Vec<BatchDelta>,
+        candidates: &[TopHits],
+        k: usize,
+    ) {
+        let stop_at = self.candidate.rows.min(k);
+        for (query_index, hits) in candidates.iter().enumerate() {
+            let found = k - hits.missing();
+            if self.is_chosen[query_index] || found >= stop_at {
+                continue;
+            }
+            let mut expected_work = IvfGuaranteedWork::default();
+            for delta in deltas.iter() {
+                if !delta.joins_late_search(query_index) {
+                    continue;
+                }
+                let plan = &delta.plans[query_index];
+                let horizon = self
+                    .candidate
+                    .late_search_horizon(stop_at - found, found, plan.partitions.len())
+                    .min(plan.late_end - plan.early_end);
+                let partitions = &plan.partitions.values()[plan.early_end..][..horizon];
+                expected_work
+                    .add_probes(delta.index.as_ref(), partitions)
+                    .await;
+            }
+            if self.candidate.beats_late_search(&expected_work) {
+                self.choose(query_index);
+            }
+        }
+        self.release_chosen(deltas);
+        deltas.retain(|delta| {
+            (0..delta.plans.len()).any(|query_index| delta.joins_late_search(query_index))
+        });
+    }
+
+    /// Without memory for the rows, the query searches the index.
+    fn choose(&mut self, query_index: usize) {
+        if self.reservation.is_none() {
+            self.reservation =
+                try_reserve_direct_take_memory(&self.memory_pool, self.candidate.io.take_bytes);
+        }
+        self.is_chosen[query_index] = self.reservation.is_some();
+    }
+
+    fn release_chosen(&self, deltas: &mut [BatchDelta]) {
+        for delta in deltas {
+            for (plan, is_chosen) in delta.plans.iter_mut().zip(&self.is_chosen) {
+                if *is_chosen {
+                    plan.release();
+                }
+            }
+        }
+    }
+
+    /// Replace the candidates of the chosen queries by the best of all allowed rows.
+    pub(super) async fn execute(
+        self,
+        dataset: Arc<Dataset>,
+        indices: &[IndexMetadata],
+        query: &Query,
+        metrics: &AnnIndexMetrics,
+        address_domain: bool,
+        candidates: &mut [TopHits],
+    ) -> DataFusionResult<()> {
+        let Some(reservation) = self.reservation else {
+            return Ok(());
+        };
+        let dim = query.key.len() / candidates.len();
+        let chosen = (0..candidates.len())
+            .filter(|&query_index| self.is_chosen[query_index])
+            .collect::<Vec<_>>();
+        let keys = chosen
+            .iter()
+            .map(|&query_index| query.key.slice(query_index * dim, dim))
+            .collect();
+        let batches = execute_direct_take(
+            dataset,
+            indices,
+            &[self.segment],
+            query,
+            keys,
+            &self.candidate.mask,
+            metrics,
+            reservation,
+            address_domain,
+        )
+        .await?;
+        for (query_index, batch) in chosen.into_iter().zip(batches) {
+            candidates[query_index] = TopHits::new(query.k);
+            append_candidates(&batch, &mut candidates[query_index])?;
+        }
+        Ok(())
     }
 }
 

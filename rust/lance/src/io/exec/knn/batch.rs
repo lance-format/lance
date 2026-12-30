@@ -20,7 +20,7 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use datafusion_physical_expr::{Distribution, EquivalenceProperties};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_datafusion::utils::ExecutionPlanMetricsSetExt;
 use lance_index::prefilter::PreFilter;
@@ -29,18 +29,20 @@ use lance_index::vector::Query;
 use lance_table::format::IndexMetadata;
 
 use super::super::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
+use super::batch_probe::{BatchDelta, BatchDirectTake};
 use super::batch_quantized::{
     QuantizedBatchOptions, QuantizedBatchSearch, open_vector_segments_for_batch_with_concurrency,
     vector_open_concurrency,
 };
+use super::direct_take::{self, DirectTakeCandidate};
 use super::{
-    AnnIndexMetrics, LateSearchBudget, ResultRestriction, SegmentFilter, UnseenRowSource,
-    batch_probe, check_segment_contract, explicit_target_partitions, knn_empty_result_schema,
-    normalize_batch_query_for_index, translate_top_k_to_row_ids,
+    AnnIndexMetrics, LateSearchBudget, ResultRestriction, UnseenRowSource, batch_probe,
+    check_segment_contract, explicit_target_partitions, knn_empty_result_schema,
+    translate_top_k_to_row_ids,
 };
 use crate::dataset::Dataset;
 use crate::index::vector::ivf::VectorQueryContract;
-use crate::index::vector::ivf::search_memory::{PartitionSearchMemory, SegmentSearchMemory};
+use crate::index::vector::ivf::search_memory::PartitionSearchMemory;
 use crate::index::vector::vector_segments_are_address_domain;
 use crate::{Error, Result};
 
@@ -413,6 +415,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
 
         // All segments and late probe rounds share one admission budget.
         let memory = PartitionSearchMemory::for_pool(context.memory_pool());
+        let memory_pool = context.memory_pool().clone();
         let address_domain = vector_segments_are_address_domain(indices.iter())?;
         let pre_filter = build_prefilter(
             context,
@@ -430,6 +433,14 @@ impl ExecutionPlan for ANNIvfBatchExec {
         )?;
 
         let restriction = ResultRestriction::for_indices(&indices);
+        let direct_take_vec_bytes = direct_take::plan_eligible_vector_byte_width(
+            ds.as_ref(),
+            &indices,
+            &query,
+            None,
+            None,
+            pre_filter.as_ref(),
+        );
 
         let result_schema = schema.clone();
         let fut = async move {
@@ -446,7 +457,8 @@ impl ExecutionPlan for ANNIvfBatchExec {
             // so completed segments without late work drop before later windows
             // open, keeping decoded centroid/codebook memory bounded by
             // `open_concurrency` instead of total segment count.
-            for window in indices.chunks(window_size) {
+            let mut direct_take = None;
+            for (window_index, window) in indices.chunks(window_size).enumerate() {
                 let opened_indices = open_vector_segments_for_batch_with_concurrency(
                     &ds,
                     &column,
@@ -455,12 +467,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     &metrics.index_metrics,
                 )
                 .await?;
-                // Early search: every delta probes each query's initial budget in one
-                // shared scan, mirroring the single-query initial search.
-                for (index_meta, index) in window.iter().zip(opened_indices) {
-                    let filter =
-                        SegmentFilter::load(&ds, index_meta, pre_filter.clone(), restriction)
-                            .await?;
+                for (index_meta, index) in window.iter().zip(&opened_indices) {
                     check_segment_contract(
                         &mut first_contract,
                         index_meta.uuid,
@@ -477,34 +484,62 @@ impl ExecutionPlan for ANNIvfBatchExec {
                             index_meta.uuid
                         )));
                     }
-                    // Normalize each query vector independently (cosine only)
-                    // before ranking; see normalize_batch_query_for_index.
-                    let normalized = normalize_batch_query_for_index(
-                        index.as_ref(),
-                        query.clone(),
-                        query_count,
-                        dim,
-                    )?;
-                    let plans = batch_probe::plan_batch_probes(
-                        index.clone(),
-                        normalized.clone(),
-                        query_count,
-                        dim,
+                }
+                // The first segments were opened while the prefilter ran.
+                if window_index == 0
+                    && let Some(vector_byte_width) = direct_take_vec_bytes
+                {
+                    pre_filter.wait_for_ready().await?;
+                    direct_take = DirectTakeCandidate::try_new(
+                        ds.as_ref(),
                         pre_filter.as_ref(),
-                        filter.prefilter.as_ref(),
+                        &query,
+                        vector_byte_width,
                     )
-                    .await?;
-                    let (early_partitions, early_dists): (Vec<_>, Vec<_>) =
-                        plans.iter().map(|plan| plan.early_partitions()).unzip();
-                    let mut delta = batch_probe::BatchDelta {
-                        memory: memory
-                            .clone()
-                            .map(|pool| SegmentSearchMemory::new(pool, &index)),
-                        index,
-                        query: normalized,
-                        plans,
-                        filter,
-                    };
+                    .await
+                    .map(|candidate| {
+                        let first = (window[0].uuid, opened_indices[0].clone());
+                        BatchDirectTake::new(candidate, first, query_count, memory_pool.clone())
+                    });
+                }
+
+                // Planned one at a time, so that only one full ranking of the partitions
+                // is held, unless the queries first compare the work of all segments.
+                let planning = window
+                    .iter()
+                    .zip(opened_indices)
+                    .map(|(index_meta, index)| {
+                        BatchDelta::plan(
+                            &ds,
+                            index_meta,
+                            index,
+                            &query,
+                            query_count,
+                            &pre_filter,
+                            restriction,
+                            memory.clone(),
+                        )
+                        .boxed()
+                    })
+                    .collect::<Vec<_>>();
+                let mut deltas_to_search = stream::iter(planning).buffered(1).boxed();
+                if let Some(direct_take) = &mut direct_take {
+                    let mut planned = deltas_to_search.try_collect::<Vec<_>>().await?;
+                    direct_take.choose_before_early_search(&mut planned).await?;
+                    deltas_to_search = stream::iter(planned.into_iter().map(Ok)).boxed();
+                }
+
+                // Early search: every delta probes each query's initial budget in one
+                // shared scan, mirroring the single-query initial search.
+                while let Some(mut delta) = deltas_to_search.try_next().await? {
+                    if !delta.has_early_work() {
+                        continue;
+                    }
+                    let (early_partitions, early_dists): (Vec<_>, Vec<_>) = delta
+                        .plans
+                        .iter()
+                        .map(|plan| plan.early_partitions())
+                        .unzip();
                     let per_query = batch_probe::search_batch(
                         &delta,
                         delta.query.clone(),
@@ -534,6 +569,11 @@ impl ExecutionPlan for ANNIvfBatchExec {
             pre_filter.wait_for_ready().await?;
             let budget = LateSearchBudget::new(&pre_filter.mask(), query.k).stop_at();
             deltas.retain_mut(|delta| delta.retain_late_work(&candidates, query.k, budget));
+            if let Some(direct_take) = &mut direct_take {
+                direct_take
+                    .choose_before_late_search(&mut deltas, &candidates, query.k)
+                    .await;
+            }
             batch_probe::late_search(
                 &deltas,
                 dim,
@@ -548,6 +588,18 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 )),
             )
             .await?;
+            if let Some(direct_take) = direct_take {
+                direct_take
+                    .execute(
+                        ds.clone(),
+                        &indices,
+                        &query,
+                        &metrics,
+                        address_domain,
+                        &mut candidates,
+                    )
+                    .await?;
+            }
             // Per-query top-k merge across deltas, tagged with query_index.
             let capacity = candidates.iter().map(|hits| query.k - hits.missing()).sum();
             let mut query_index_builder = Int32Builder::with_capacity(capacity);
