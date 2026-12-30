@@ -290,6 +290,38 @@ impl CacheKey for PooledPageSchedulerCacheKey {
     }
 }
 
+/// Locates a column's [`SharedColumnPages::deferred_rows`] in the pool's cache.
+#[derive(Debug)]
+struct DeferredRowsCacheKey {
+    column_index: u32,
+    target_data_type_tag: Arc<str>,
+}
+
+impl CacheKey for DeferredRowsCacheKey {
+    type ValueType = Box<[AtomicU64]>;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        format!(
+            "deferred_rows/{}/{}",
+            self.column_index, self.target_data_type_tag
+        )
+        .into()
+    }
+
+    fn type_name() -> &'static str {
+        "DeferredRows"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.encoding.logical.primitive.deferred-rows", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u32(self.column_index);
+        builder.write_str(&self.target_data_type_tag);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PageSchedulerPoolKey {
     column_index: u32,
@@ -322,8 +354,9 @@ struct SharedColumnPages {
     target_data_type_tag: Arc<str>,
     target_data_type_hash: u64,
     /// Rows that earlier requests read from each page without initializing
-    /// it. See [`SparseInitialization`].
-    deferred_rows: Box<[AtomicU64]>,
+    /// it. See [`SparseInitialization`]. Shared through `cache` because dataset
+    /// reads open a new reader, and so a new pool, for every request.
+    deferred_rows: tokio::sync::OnceCell<Arc<Box<[AtomicU64]>>>,
     #[cfg(test)]
     page_inits: Arc<AtomicU64>,
 }
@@ -367,7 +400,7 @@ impl SharedColumnPages {
             column_index,
             target_data_type_tag: target_data_type_tag.into(),
             target_data_type_hash,
-            deferred_rows: (0..num_pages).map(|_| AtomicU64::new(0)).collect(),
+            deferred_rows: tokio::sync::OnceCell::new(),
             #[cfg(test)]
             page_inits,
         })
@@ -492,12 +525,31 @@ impl SharedColumnPages {
 
         let num_built = built_pages.len();
         let mut page_cached_sizes = vec![0usize; num_built];
+        let deferred_rows = match requested_ranges {
+            Some(_) => Some(
+                self.deferred_rows
+                    .get_or_try_init(|| {
+                        let num_pages = self.page_row_ends.len();
+                        self.cache.get_or_insert_with_key(
+                            DeferredRowsCacheKey {
+                                column_index: self.column_index,
+                                target_data_type_tag: self.target_data_type_tag.clone(),
+                            },
+                            move || async move {
+                                Ok((0..num_pages).map(|_| AtomicU64::new(0)).collect())
+                            },
+                        )
+                    })
+                    .await?,
+            ),
+            None => None,
+        };
         let sparse = requested_ranges.map(|ranges| {
             SparseInitialization::new(
                 &self.page_row_ends,
                 ranges,
                 context.io().as_ref(),
-                Some(&self.deferred_rows[..]),
+                deferred_rows.map(|rows| &rows[..]),
             )
         });
         let (mut misses, deferred) = find_cache_misses_in_slice(
@@ -5979,6 +6031,43 @@ mod tests {
         }
         let reads = take(io.clone(), scheduler.clone(), vec![7000..7001]).await;
         assert_eq!(reads[0], (0, 0));
+
+        // Dataset takes open a new reader and pool per request over the same
+        // file-scoped cache, so the rows a page deferred carry over to the next
+        // reader and the page still loads once they would have cost its index.
+        let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
+        let open_reopened = || {
+            let pool = PageSchedulerPool::new_with_file_scoped_cache(cache.clone());
+            let scheduler = ReusableStructuralScheduler::try_new(
+                &lance_schema,
+                &[0],
+                &column_infos,
+                &config,
+                &pool,
+            )
+            .unwrap();
+            (
+                Arc::new(GapRecordingIo::new(file_bytes.clone(), 4096)),
+                scheduler,
+            )
+        };
+        for requested_rows in 1..=load_rows {
+            let (io, scheduler) = open_reopened();
+            let row = 100 + requested_rows;
+            let reads = take(io, scheduler, vec![row..row + 1]).await;
+            if requested_rows < load_rows {
+                assert_eq!(reads[0].0, 0, "reader {requested_rows} of {load_rows}");
+            } else {
+                assert_eq!(reads[0], (1, 0), "reader {requested_rows} of {load_rows}");
+            }
+        }
+        let (io, scheduler) = open_reopened();
+        let reads = take(io, scheduler, vec![7000..7001]).await;
+        assert_eq!(
+            reads[0],
+            (0, 0),
+            "a reopened reader must reuse the cached index"
+        );
 
         // A deferred page starts its value read once its index entries arrive,
         // before the decoder reaches the page, so a sparse take over many pages
