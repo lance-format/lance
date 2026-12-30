@@ -3302,6 +3302,19 @@ mod tests {
                 .await
                 .unwrap();
         let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
+        // Genuine legacy v0 segments predate staged coverage receipts; drop the
+        // v2 build receipt written by `execute_uncommitted`.
+        dataset
+            .table_state
+            .storage
+            .delete(
+                &dataset
+                    .indices_dir()
+                    .join(legacy_segment.uuid.to_string())
+                    .join(crate::index::provenance::STAGED_COVERAGE_FILE),
+            )
+            .await
+            .unwrap();
         dataset
             .commit_existing_index_segments("str_idx", "str", vec![legacy_segment])
             .await

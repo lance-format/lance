@@ -626,18 +626,29 @@ impl RowAddrSelection {
     fn is_subset_of(&self, other: Option<&Self>) -> bool {
         match (self, other) {
             (_, Some(Self::Full)) => true,
+            // roaring 0.11's `is_subset` checks a bitmap container against a run
+            // container one value at a time. That is the pairing a vector
+            // partition's stored rows (collected into bitmap containers) meet in
+            // a restricted deletion mask, whose fragments are inserted as ranges
+            // (run containers), so every probe walked the whole partition.
+            // Counting the intersection compares each pairing run- or word-wise.
             (Self::Partial(lhs), Some(Self::Partial(rhs))) => {
-                // Keep the early exit for a missing first row before probing the far end.
-                if lhs.min().is_some_and(|first| !rhs.contains(first)) {
+                let len = lhs.len();
+                if len > rhs.len() {
                     return false;
                 }
-                let Some(last) = lhs.max() else {
-                    return true;
-                };
-                // Restricted fragment masks start as 0..physical_rows. Proving that
-                // prefix covers the partition avoids roaring's per-row bitmap/run
-                // subset check. A gap still needs the exact check for sparse rows.
-                rhs.contains(last) && (rhs.contains_range(..=last) || lhs.is_subset(rhs))
+                // A live range covering both extremes and everything between
+                // them covers even a sparse partition. A hole may be outside
+                // the partition, so fall back to the exact count in that case.
+                if let (Some(first), Some(last)) = (lhs.min(), lhs.max()) {
+                    if !rhs.contains(first) || !rhs.contains(last) {
+                        return false;
+                    }
+                    if rhs.contains_range(first..=last) {
+                        return true;
+                    }
+                }
+                lhs.intersection_len(rhs) == len
             }
             (Self::Partial(lhs), None) => lhs.is_empty(),
             (Self::Full, Some(Self::Partial(rhs))) => rhs.is_full(),
@@ -2230,22 +2241,48 @@ mod tests {
         let allow = RowAddrMask::from_allowed(sparse_allow);
         assert!(allow.selects_all(&rows(&[10_u64 << 32 | 19])));
         assert!(!allow.selects_all(&rows(&[10_u64 << 32 | 20])));
+
+        // A large partition's stored rows collect into bitmap containers, while
+        // a restricted deletion mask inserts each fragment as a range (run
+        // containers), with deleted rows removed from it.
+        const PARTITION_ROWS: u64 = 3 << 16;
+        let stored = (0..PARTITION_ROWS)
+            .map(|offset| 40_u64 << 32 | offset)
+            .collect::<RowAddrTreeMap>();
+        let mut live = RoaringBitmap::new();
+        live.insert_range(0..PARTITION_ROWS as u32);
+        let mut ranged = RowAddrTreeMap::new();
+        ranged.insert_bitmap(40, live.clone());
+        let allow = RowAddrMask::from_allowed(ranged);
+        assert!(allow.selects_all(&stored));
+        let mut past_fragment_end = stored.clone();
+        past_fragment_end.insert(40_u64 << 32 | PARTITION_ROWS);
+        assert!(!allow.selects_all(&past_fragment_end));
+        let mut retired_entry = stored.clone();
+        retired_entry.insert(39_u64 << 32);
+        assert!(!allow.selects_all(&retired_entry));
+        live.remove(70_000);
+        let mut with_deletion = RowAddrTreeMap::new();
+        with_deletion.insert_bitmap(40, live);
+        let allow = RowAddrMask::from_allowed(with_deletion);
+        assert!(!allow.selects_all(&stored));
+        let mut stored_live = stored;
+        stored_live.remove(40_u64 << 32 | 70_000);
+        assert!(allow.selects_all(&stored_live));
     }
 
     #[test]
-    fn test_compacted_fragment_partition_coverage() {
-        // Cross a roaring container boundary with a partition that skips odd offsets.
+    fn test_sparse_partition_coverage_with_gaps() {
+        // Span two containers without covering the start of the fragment.
         let row = |offset| u64::from(RowAddress::new_from_parts(40, offset));
-        let mut live = RowAddrTreeMap::from(row(0)..=row(65_536));
-        let mut partition = RowAddrTreeMap::new();
-        partition.insert_bitmap(40, (0..=65_536).step_by(2).collect());
+        let partition: RowAddrTreeMap = (2..=65_536).step_by(2).map(row).collect();
+        let mut live = RowAddrTreeMap::from(row(2)..=row(65_536));
         assert!(partition.is_subset(&live));
+        assert!(!partition.is_subset(&RowAddrTreeMap::from(row(3)..=row(65_536))));
+        assert!(!partition.is_subset(&RowAddrTreeMap::from(row(2)..row(65_536))));
 
-        partition.insert(row(65_537));
-        assert!(!partition.is_subset(&live));
-        partition.remove(row(65_537));
-
-        live.remove(row(1));
+        // Both endpoints are present. Only a gap on a partition row matters.
+        live.remove(row(3));
         assert!(partition.is_subset(&live));
         live.remove(row(32_768));
         assert!(!partition.is_subset(&live));

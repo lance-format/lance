@@ -2139,6 +2139,19 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
         }
     };
     segment.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
+    // Rewriting `METADATA_FILE` invalidates the pre-mutation build receipt;
+    // remove it to model a segment written by a foreign process.
+    dataset
+        .table_state
+        .storage
+        .delete(
+            &dataset
+                .indices_dir()
+                .join(segment.uuid.to_string())
+                .join(crate::index::provenance::STAGED_COVERAGE_FILE),
+        )
+        .await
+        .unwrap();
     dataset
         .apply_commit(
             Transaction::new(

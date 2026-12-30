@@ -134,21 +134,27 @@ fn bench_iter_runs_partial(c: &mut Criterion) {
     group.finish();
 }
 
-/// IVF partitions accumulate individual addresses, while a restricted deletion
-/// mask inserts each compacted fragment's live offsets as a range.
+/// A restricted mask inserts each compacted fragment as a range. A partition
+/// collects individual addresses and may cover only a fraction of the fragment.
 fn bench_selects_all_compacted_fragment(c: &mut Criterion) {
     let mut group = c.benchmark_group("selects_all_compacted_fragment");
     let start = u64::from(RowAddress::first_row(40));
     let end = start + 1_000_000;
-    let rows: RowAddrTreeMap = (start..end).collect();
-    for (name, live) in [
-        ("covered", start..end),
-        ("missing_first", start + 1..end),
-        ("missing_last", start..end - 1),
+    let dense: RowAddrTreeMap = (start..end).collect();
+    let sparse: RowAddrTreeMap = (start..end).step_by(256).collect();
+    let live = RowAddrTreeMap::from(start..end);
+    let mut gap = RowAddrTreeMap::from(start..start + 500_000);
+    gap.insert_range(start + 500_001..end);
+    for (name, rows, allowed) in [
+        ("covered", &dense, live.clone()),
+        ("sparse_covered", &sparse, live),
+        ("sparse_gap", &sparse, gap),
+        ("shorter", &dense, RowAddrTreeMap::from(start..end - 1)),
+        ("shifted_bitmap", &dense, (start + 1..=end).collect()),
     ] {
-        let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from(live));
+        let mask = RowAddrMask::from_allowed(allowed);
         group.bench_function(name, |b| {
-            b.iter(|| mask.selects_all(std::hint::black_box(&rows)))
+            b.iter(|| mask.selects_all(std::hint::black_box(rows)))
         });
     }
     group.finish();

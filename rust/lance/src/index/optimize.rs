@@ -1785,6 +1785,42 @@ impl OptimizeIndexTask {
         Ok(result)
     }
 
+    fn fts_task_declaration_is_valid(
+        &self,
+        segment: &IndexMetadata,
+        sources: &[IndexMetadata],
+        is_row_rebuild: bool,
+    ) -> bool {
+        if self.reference.keyed_fields().len() != 1
+            || self.reference.validate_covering_fields().is_err()
+            || !self.reference.local_fragment_aliases.is_empty()
+            || !segment.local_fragment_aliases.is_empty()
+        {
+            return false;
+        }
+        if is_row_rebuild {
+            self.reference.covering_fields.is_empty()
+        } else {
+            sources.iter().all(|source| {
+                source.name == self.reference.name
+                    && source.fields == self.reference.fields
+                    && source.covering_fields == self.reference.covering_fields
+            })
+        }
+    }
+
+    async fn record_task_coverage(
+        dataset: &Dataset,
+        segment: &IndexMetadata,
+        can_record_fts_build: bool,
+    ) -> Result<()> {
+        if can_record_fts_build {
+            super::provenance::record_built_coverage(dataset, segment).await
+        } else {
+            super::provenance::record_written_coverage(dataset, segment).await
+        }
+    }
+
     /// [`Self::execute`], reporting the build's stages to `progress`.
     pub(crate) async fn execute_with_progress(
         &self,
@@ -1809,8 +1845,9 @@ impl OptimizeIndexTask {
         if self.rebuild && !self.old_segments.is_empty() {
             options.max_rows_to_upgrade = Some(u64::MAX);
         }
-        let mut source_segments;
-        let results = if self.rebuild && self.old_segments.is_empty() {
+        let is_row_rebuild = self.rebuild && self.old_segments.is_empty();
+        let mut source_segments = Vec::new();
+        let results = if is_row_rebuild {
             Some(
                 rebuild_scalar_segment_from_rows(
                     &dataset,
@@ -1904,6 +1941,11 @@ impl OptimizeIndexTask {
                     options.progress.clone(),
                 )
                 .await?;
+                let can_record_fts_build = segment_has_inverted_details(&segment)
+                    && segment.dataset_version == dataset.manifest.version
+                    && !super::provenance::in_local_optimize_scope()
+                    && self.fts_task_declaration_is_valid(&segment, &source_segments, false);
+                Self::record_task_coverage(&dataset, &segment, can_record_fts_build).await?;
                 return Ok(Some(IndexSegmentResult {
                     plan_id: self.plan_id,
                     read_version: self.read_version,
@@ -1918,14 +1960,21 @@ impl OptimizeIndexTask {
         let Some(results) = results else {
             return Ok(None);
         };
-        let replaces = results
-            .removed_indices
-            .iter()
-            .map(|segment| segment.uuid)
-            .collect();
+        let removed_indices = results.removed_indices.clone();
+        let replaces = removed_indices.iter().map(|segment| segment.uuid).collect();
         let mut segment = results.into_metadata(&self.reference);
         super::fts_covering::record_population(&mut segment, &dataset);
-        super::provenance::record_written_coverage(&dataset, &segment).await?;
+        let can_record_fts_build = segment_has_inverted_details(&segment)
+            && segment.dataset_version == dataset.manifest.version
+            && !super::provenance::in_local_optimize_scope()
+            && self.fts_task_declaration_is_valid(&segment, &source_segments, is_row_rebuild)
+            && (removed_indices.is_empty()
+                || super::provenance::optimize_task_sources_have_build_proof(
+                    &dataset,
+                    &removed_indices,
+                )
+                .await?);
+        Self::record_task_coverage(&dataset, &segment, can_record_fts_build).await?;
         Ok(Some(IndexSegmentResult {
             plan_id: self.plan_id,
             read_version: self.read_version,
