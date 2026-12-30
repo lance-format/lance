@@ -83,7 +83,7 @@ pub use point_lookup::LsmPointLookupPlanner;
 pub use projection::DISTANCE_COLUMN;
 pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer, sstable_dataset_builder};
 pub use vector_search::LsmVectorSearchPlanner;
-pub(crate) use vector_search::{
+pub(in crate::dataset::mem_wal) use vector_search::{
     collect_eligible_multivector_indices, eligible_fsl_mask, resolve_field_in_schema,
     resolve_vector_with_parent_nulls,
 };
@@ -401,15 +401,15 @@ pub(super) fn coerce_f16_query(query: ArrayRef) -> Result<ArrayRef> {
 /// Resolved shape of a MemWAL vector column (`FixedSizeList<T, D>` for single
 /// vectors, or `List<FixedSizeList<T, D>>` for multivectors).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VectorColumnShape {
-    pub(crate) element: DataType,
-    pub(crate) dim: i32,
-    pub(crate) is_multivector: bool,
+pub(in crate::dataset::mem_wal) struct VectorColumnShape {
+    pub(in crate::dataset::mem_wal) element: DataType,
+    pub(in crate::dataset::mem_wal) dim: i32,
+    pub(in crate::dataset::mem_wal) is_multivector: bool,
 }
 
 /// Resolve a top-level or nested struct vector column's element type,
 /// dimension, and single- vs multivector shape in `schema`.
-pub(crate) fn resolve_vector_column_shape(
+pub(in crate::dataset::mem_wal) fn resolve_vector_column_shape(
     schema: &ArrowSchema,
     column: &str,
 ) -> Result<VectorColumnShape> {
@@ -449,7 +449,7 @@ pub(crate) fn resolve_vector_column_shape(
 /// Validate that `distance_type` is supported for `shape` and `query_element`,
 /// matching `DistanceType::batch` / `DistanceType::multivec` before any
 /// eligibility or empty-source shortcuts can mask an unsupported metric.
-pub(crate) fn validate_vector_distance_type(
+pub(in crate::dataset::mem_wal) fn validate_vector_distance_type(
     distance_type: DistanceType,
     shape: &VectorColumnShape,
     query_element: &DataType,
@@ -516,7 +516,7 @@ fn flatten_list_query<O: OffsetSizeTrait>(
 ///   `FixedSizeListArray`, or a `List`/`LargeList` of primitive tokens of
 ///   length `dim`, with strict element validation (`Float16|Float32|Float64|UInt8`
 ///   and `Float32 -> Float16|Float64` coercion).
-pub(crate) fn normalize_vector_query_to_fsl(
+pub(in crate::dataset::mem_wal) fn normalize_vector_query_to_fsl(
     query: &dyn Array,
     shape: &VectorColumnShape,
     column: &str,
@@ -656,7 +656,10 @@ pub(crate) fn normalize_vector_query_to_fsl(
 /// Reject multi-row `FixedSizeList` and `List`/`LargeList` queries when `column`
 /// cannot be resolved in the target schema (e.g., schema evolution) so callers
 /// fail closed instead of silently treating an unresolved column as empty.
-pub(crate) fn reject_unresolved_multivector_query(query: &dyn Array, column: &str) -> Result<()> {
+pub(in crate::dataset::mem_wal) fn reject_unresolved_multivector_query(
+    query: &dyn Array,
+    column: &str,
+) -> Result<()> {
     match query.data_type() {
         DataType::FixedSizeList(_, _) if query.len() != 1 => Err(Error::invalid_input(format!(
             "vector column '{}' not found in schema; multi-row FixedSizeList query ({} rows) cannot be dispatched",

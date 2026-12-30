@@ -212,7 +212,10 @@ impl MemTableBruteForceVectorExec {
     /// Supply the vector column shape resolved against the full memtable schema
     /// so projected scans over an empty memtable do not misclassify the vector
     /// column as missing.
-    pub(crate) fn with_column_shape(mut self, column_shape: Option<VectorColumnShape>) -> Self {
+    pub(in crate::dataset::mem_wal) fn with_column_shape(
+        mut self,
+        column_shape: Option<VectorColumnShape>,
+    ) -> Self {
         self.column_shape = column_shape;
         self
     }

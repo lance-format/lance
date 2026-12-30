@@ -1142,7 +1142,7 @@ fn single_query_array(query_vector: &FixedSizeListArray) -> arrow_array::ArrayRe
 mod eligibility;
 pub use eligibility::eligible_fsl_mask;
 use eligibility::wrap_knn_vector_distance_exec;
-pub(crate) use eligibility::{
+pub(in crate::dataset::mem_wal) use eligibility::{
     collect_eligible_multivector_indices, resolve_field_in_schema, resolve_vector_with_parent_nulls,
 };
 

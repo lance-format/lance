@@ -136,7 +136,7 @@ pub fn eligible_fsl_mask(
 
 /// Resolve `column` (top-level or nested struct path) in `schema` and return its
 /// `FieldRef`, or `None` if absent.
-pub(crate) fn resolve_field_in_schema(
+pub(in crate::dataset::mem_wal) fn resolve_field_in_schema(
     schema: &arrow_schema::Schema,
     column: &str,
 ) -> Option<arrow_schema::FieldRef> {
@@ -524,7 +524,7 @@ fn push_new_offset(new_offsets: &mut Vec<i32>, len: usize) -> datafusion::error:
 
 /// Resolve a top-level or nested struct vector column in `batch`, unioning any
 /// `_rowid` and ancestor struct nulls into the returned parent null bitmap.
-pub(crate) fn resolve_vector_with_parent_nulls(
+pub(in crate::dataset::mem_wal) fn resolve_vector_with_parent_nulls(
     batch: &arrow_array::RecordBatch,
     column: &str,
 ) -> datafusion::error::Result<(arrow_array::ArrayRef, Option<arrow_buffer::NullBuffer>)> {
@@ -575,7 +575,7 @@ pub(crate) fn resolve_vector_with_parent_nulls(
     Ok((current, acc_nulls))
 }
 
-pub(crate) fn collect_eligible_multivector_indices(
+pub(in crate::dataset::mem_wal) fn collect_eligible_multivector_indices(
     offsets: &[i32],
     start_tok: usize,
     end_tok: usize,
