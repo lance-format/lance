@@ -3772,6 +3772,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 address_domain,
                             )
                             .await?;
+                            for batch in &batches {
+                                metrics.baseline_metrics.record_output(batch.num_rows());
+                            }
                             return DataFusionResult::Ok(
                                 stream::iter(batches.into_iter().map(Ok)).boxed(),
                             );
@@ -3909,6 +3912,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     address_domain,
                                 )
                                 .await?;
+                                for batch in &batches {
+                                    metrics.baseline_metrics.record_output(batch.num_rows());
+                                }
                                 return DataFusionResult::Ok(
                                     stream::iter(batches.into_iter().map(Ok)).boxed(),
                                 );

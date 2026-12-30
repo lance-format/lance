@@ -711,7 +711,6 @@ pub(super) async fn execute_direct_take(
                 query,
                 identity,
                 filtered.clone(),
-                metrics,
             )
             .boxed()
         })
@@ -735,7 +734,6 @@ async fn score_taken_rows(
     query: &Query,
     identity: &str,
     taken: RecordBatch,
-    metrics: &AnnIndexMetrics,
 ) -> DataFusionResult<RecordBatch> {
     let scored = compute_distance(key, metric_type, &query.column, taken)
         .await
@@ -807,7 +805,6 @@ async fn score_taken_rows(
         ],
     )
     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-    metrics.baseline_metrics.record_output(batch.num_rows());
     Ok(batch)
 }
 

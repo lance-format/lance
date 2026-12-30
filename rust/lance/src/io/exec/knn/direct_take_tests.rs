@@ -49,6 +49,15 @@ fn sum_metric_by_name(plan: &Arc<dyn ExecutionPlan>, metric_name: &str) -> usize
     total
 }
 
+fn output_rows_of_node(plan: &Arc<dyn ExecutionPlan>, name_prefix: &str) -> Option<usize> {
+    if plan.name().starts_with(name_prefix) {
+        return plan.metrics()?.output_rows();
+    }
+    plan.children()
+        .into_iter()
+        .find_map(|child| output_rows_of_node(child, name_prefix))
+}
+
 fn make_f32_batch(
     start_id: i32,
     num_rows: usize,
@@ -1143,6 +1152,9 @@ async fn search_far_tenant(
             let query = query_indices.as_ref().map_or(0, |column| column.value(i));
             rows.push((query, row_ids.value(i), distances.value(i).to_bits()));
         }
+    }
+    if is_batch {
+        assert_eq!(output_rows_of_node(&plan, "ANNIvfBatch"), Some(rows.len()));
     }
     (
         rows,
