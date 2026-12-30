@@ -463,6 +463,12 @@ impl Scanner {
                 read_options.with_materialization_readahead_bytes(materialization_readahead_bytes);
         }
 
+        read_options.use_scalar_index = self.use_scalar_index;
+        if !self.ignored_scalar_index_names.is_empty() {
+            read_options.ignored_scalar_index_names =
+                Arc::new(self.ignored_scalar_index_names.clone());
+        }
+
         Ok(read_options)
     }
 

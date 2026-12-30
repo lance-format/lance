@@ -52,6 +52,7 @@ impl FilteredReadExec {
             metrics: self.metrics.clone(),
             input: self.input.clone(),
             plan: self.plan.clone(),
+            has_precomputed_plan: self.has_precomputed_plan,
             running_stream: self.running_stream.clone(),
             multipart_consumers: self.multipart_consumers.clone(),
         }
