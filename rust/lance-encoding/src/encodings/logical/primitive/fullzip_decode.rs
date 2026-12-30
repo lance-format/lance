@@ -965,8 +965,22 @@ impl FullZipScheduler {
             Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
         }
         .boxed();
+        // A page whose index load was deferred for a sparse request (see
+        // `can_defer_initialization`) starts its value read as soon as the index
+        // entries arrive. The decoder awaits pages in order, so waiting for it to
+        // reach each page would read a sparse take's values one page at a time.
+        // Under a memory limit the value read still waits for the decoder.
+        let decoder_fut = if self.can_defer_initialization()
+            && !bypass_dependent_value_backpressure
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let load = lance_core::utils::tokio::spawn(load_task);
+            async move { load.await.map_err(|err| Error::wrapped(err.into()))? }.boxed()
+        } else {
+            load_task
+        };
         Ok(PageLoadTask {
-            decoder_fut: load_task,
+            decoder_fut,
             num_rows,
         })
     }
@@ -1485,6 +1499,16 @@ impl StructuralPageScheduler for FullZipScheduler {
     }
     fn needs_initialization(&self) -> bool {
         self.cache_policy.caches_rep_index() && self.rep_index.is_some()
+    }
+
+    fn can_defer_initialization(&self) -> bool {
+        // Without a cached repetition index, `schedule_load_rep` reads only the
+        // two index entries that bound each requested range. Value tiles and
+        // list structure projections keep their own cached state, so they are
+        // left out.
+        self.cache_policy == ZippedCachePolicy::RepIndexOnly
+            && self.rep_index.is_some()
+            && self.structural_projection.is_none()
     }
 
     fn init_layout(&self) -> Result<PageInitialization> {
