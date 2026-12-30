@@ -58,14 +58,16 @@ mod sse3 {
     #[target_feature(enable = "sse3")]
     #[allow(non_snake_case)]
     #[inline]
-    unsafe fn integrate_delta(prev: DataType, delta: DataType) -> DataType {
-        let offset = _mm_shuffle_epi32(prev, 0xff);
+    unsafe fn integrate_delta(carry: &mut DataType, delta: DataType) -> DataType {
+        let offset = _mm_shuffle_epi32(*carry, 0xff);
         let a__b__c__d_ = delta;
         let ______a__b_ = _mm_slli_si128(delta, 8);
         let a__b__ca_db = _mm_add_epi32(______a__b_, a__b__c__d_);
         let ___a__b__ca = _mm_slli_si128(a__b__ca_db, 4);
         let a_ab_abc_abcd: DataType = _mm_add_epi32(___a__b__ca, a__b__ca_db);
-        _mm_add_epi32(offset, a_ab_abc_abcd)
+        let output = _mm_add_epi32(offset, a_ab_abc_abcd);
+        *carry = output;
+        output
     }
 
     #[target_feature(enable = "sse3")]
@@ -221,15 +223,17 @@ mod neon {
 
     #[allow(non_snake_case)]
     #[inline]
-    unsafe fn integrate_delta(prev: DataType, delta: DataType) -> DataType {
-        let base = vdupq_n_u32(vgetq_lane_u32(prev, 3));
+    unsafe fn integrate_delta(carry: &mut DataType, delta: DataType) -> DataType {
+        let base = vdupq_n_u32(vgetq_lane_u32(*carry, 3));
         let zero = vdupq_n_u32(0);
         let a__b__c__d_ = delta;
         let ______a__b_ = vextq_u32(zero, a__b__c__d_, 2);
         let a__b__ca_db = vaddq_u32(______a__b_, a__b__c__d_);
         let ___a__b__ca = vextq_u32(zero, a__b__ca_db, 3);
         let a_ab_abc_abcd = vaddq_u32(___a__b__ca, a__b__ca_db);
-        vaddq_u32(base, a_ab_abc_abcd)
+        let output = vaddq_u32(base, a_ab_abc_abcd);
+        *carry = output;
+        output
     }
 
     #[inline]
@@ -320,11 +324,12 @@ mod scalar {
         ]
     }
 
-    fn integrate_delta(offset: DataType, delta: DataType) -> DataType {
-        let el0 = offset[3].wrapping_add(delta[0]);
+    fn integrate_delta(carry: &mut DataType, delta: DataType) -> DataType {
+        let el0 = carry[3].wrapping_add(delta[0]);
         let el1 = el0.wrapping_add(delta[1]);
         let el2 = el1.wrapping_add(delta[2]);
         let el3 = el2.wrapping_add(delta[3]);
+        *carry = [el3; 4];
         [el0, el1, el2, el3]
     }
 
@@ -790,6 +795,66 @@ mod tests {
                 actual_len
             );
             assert_eq!(decoded, values);
+        }
+    }
+
+    #[test]
+    fn bitpacker4x_delta_decompress_matches_scalar_all_widths_and_wrapping() {
+        let scalar = BitPacker4x::new_scalar();
+        let simd_backends: Vec<BitPacker4x> = [BitPacker4x::new_sse(), BitPacker4x::new_neon()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next_byte = || -> u8 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        };
+
+        for width in 0..=32 {
+            let len = BitPacker4x::compressed_block_size(width);
+            let random_block: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+            let zero_block = vec![0x00u8; len];
+            let max_block = vec![0xffu8; len];
+            for (kind, compressed) in [
+                ("random", &random_block),
+                ("zero", &zero_block),
+                ("max", &max_block),
+            ] {
+                for simd in &simd_backends {
+                    for initial in [0u32, 17, 0x7fff_fff0, u32::MAX - 5, u32::MAX] {
+                        let mut got = vec![0u32; BitPacker4x::BLOCK_LEN];
+                        let mut expected = vec![0u32; BitPacker4x::BLOCK_LEN];
+                        assert_eq!(
+                            simd.decompress_sorted(initial, compressed, &mut got, width),
+                            scalar.decompress_sorted(initial, compressed, &mut expected, width)
+                        );
+                        assert_eq!(
+                            got, expected,
+                            "sorted {kind} width {width} initial {initial}"
+                        );
+                    }
+                    for initial in [None, Some(0), Some(17), Some(u32::MAX - 5), Some(u32::MAX)] {
+                        let mut got = vec![0u32; BitPacker4x::BLOCK_LEN];
+                        let mut expected = vec![0u32; BitPacker4x::BLOCK_LEN];
+                        assert_eq!(
+                            simd.decompress_strictly_sorted(initial, compressed, &mut got, width),
+                            scalar.decompress_strictly_sorted(
+                                initial,
+                                compressed,
+                                &mut expected,
+                                width
+                            )
+                        );
+                        assert_eq!(
+                            got, expected,
+                            "strict {kind} width {width} initial {initial:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

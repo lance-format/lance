@@ -20,9 +20,9 @@ mod avx2 {
     use std::arch::x86_64::_mm256_storeu_si256 as store_unaligned;
 
     use std::arch::x86_64::{
-        _mm_cvtsi64_si128, _mm256_add_epi32, _mm256_extract_epi32, _mm256_permute2f128_si256,
-        _mm256_shuffle_epi32, _mm256_sll_epi32, _mm256_slli_si256, _mm256_srl_epi32,
-        _mm256_srli_si256, _mm256_sub_epi32,
+        _mm_cvtsi64_si128, _mm256_add_epi32, _mm256_blend_epi32, _mm256_extract_epi32,
+        _mm256_permute2f128_si256, _mm256_permute4x64_epi64, _mm256_shuffle_epi32,
+        _mm256_sll_epi32, _mm256_slli_si256, _mm256_srl_epi32, _mm256_srli_si256, _mm256_sub_epi32,
     };
 
     #[target_feature(enable = "avx2")]
@@ -63,23 +63,27 @@ mod avx2 {
         _mm256_sub_epi32(curr, diff)
     }
 
-    #[allow(non_snake_case)]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn integrate_delta(prev: DataType, delta: DataType) -> DataType {
-        let offset_repeat = _mm256_shuffle_epi32(prev, 0xff);
-        let offset = _mm256_permute2f128_si256(offset_repeat, offset_repeat, 3 | (8 << 4));
-        let a__b__c__d__e__f__g__h__ = delta;
-        let ______a__b________e__f__ = _mm256_slli_si256(delta, 8);
-        let a__b__ca_db_e__f__ge_fh_ =
-            _mm256_add_epi32(a__b__c__d__e__f__g__h__, ______a__b________e__f__);
-        let ___a__b__ca____e__f__ge_ = _mm256_slli_si256(a__b__ca_db_e__f__ge_fh_, 4);
-        let halved_prefix_sum =
-            _mm256_add_epi32(___a__b__ca____e__f__ge_, a__b__ca_db_e__f__ge_fh_);
-        let offsetted_halved_prefix_sum = _mm256_add_epi32(halved_prefix_sum, offset);
-        let select_last_low = _mm256_shuffle_epi32(offsetted_halved_prefix_sum, 0xff);
-        let high_offset = _mm256_permute2f128_si256(select_last_low, select_last_low, 8);
-        _mm256_add_epi32(high_offset, offsetted_halved_prefix_sum)
+    unsafe fn integrate_delta(carry: &mut DataType, delta: DataType) -> DataType {
+        // Precondition & postcondition: `*carry` holds `[C; 8]` broadcast across
+        // all 8 lanes (established by `set1(initial)` in `DeltaIntegrate::new`).
+        //
+        // Compute each 128-bit lane's local prefix sum independently of `carry`,
+        // then swap the broadcast lane sums `[L | H] -> [H | L]` with a single
+        // integer-domain cross-lane `vpermq` (`0x4e`). This cuts the loop-carried
+        // dependency from two cross-lane permutes + shuffles (10 cycles) to two
+        // `vpaddd`s (2 cycles) with zero extra constant registers.
+        let s1 = _mm256_add_epi32(delta, _mm256_slli_si256(delta, 4));
+        let halved = _mm256_add_epi32(s1, _mm256_slli_si256(s1, 8));
+        let lane_sums = _mm256_shuffle_epi32(halved, 0xff);
+        let swapped = _mm256_permute4x64_epi64(lane_sums, 0x4e);
+        let prev = *carry;
+        let carry_plus_swapped = _mm256_add_epi32(prev, swapped);
+        let lane_base = _mm256_blend_epi32(prev, carry_plus_swapped, 0xf0);
+        let output = _mm256_add_epi32(halved, lane_base);
+        *carry = _mm256_add_epi32(carry_plus_swapped, lane_sums);
+        output
     }
 
     #[target_feature(enable = "avx2")]
@@ -257,10 +261,12 @@ mod neon {
     }
 
     #[inline]
-    unsafe fn integrate_delta(prev: DataType, delta: DataType) -> DataType {
-        let low = integrate_half(vgetq_lane_u32(prev[1], 3), delta[0]);
+    unsafe fn integrate_delta(carry: &mut DataType, delta: DataType) -> DataType {
+        let low = integrate_half(vgetq_lane_u32(carry[1], 3), delta[0]);
         let high = integrate_half(vgetq_lane_u32(low, 3), delta[1]);
-        [low, high]
+        let output = [low, high];
+        *carry = output;
+        output
     }
 
     #[inline]
@@ -371,8 +377,8 @@ mod scalar {
         ]
     }
 
-    fn integrate_delta(offset: DataType, delta: DataType) -> DataType {
-        let el0 = offset[7].wrapping_add(delta[0]);
+    fn integrate_delta(carry: &mut DataType, delta: DataType) -> DataType {
+        let el0 = carry[7].wrapping_add(delta[0]);
         let el1 = el0.wrapping_add(delta[1]);
         let el2 = el1.wrapping_add(delta[2]);
         let el3 = el2.wrapping_add(delta[3]);
@@ -380,6 +386,7 @@ mod scalar {
         let el5 = el4.wrapping_add(delta[5]);
         let el6 = el5.wrapping_add(delta[6]);
         let el7 = el6.wrapping_add(delta[7]);
+        *carry = [el7; 8];
         [el0, el1, el2, el3, el4, el5, el6, el7]
     }
 
@@ -882,6 +889,69 @@ mod tests {
     #[test]
     fn bitpacker8x_strictly_sorted_compatible_with_external_bitpacking() {
         assert_strictly_sorted_compatible(BitPacker8x::new(), ExternalBitPacker8x::new());
+    }
+
+    #[test]
+    fn bitpacker8x_delta_decompress_matches_scalar_all_widths_and_wrapping() {
+        let scalar = BitPacker8x::new_scalar();
+        let simd_backends: Vec<BitPacker8x> = [BitPacker8x::new_avx2(), BitPacker8x::new_neon()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_byte = || -> u8 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        };
+
+        for width in 0..=32 {
+            let len = BitPacker8x::compressed_block_size(width);
+            let random_block: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+            let zero_block = vec![0x00u8; len];
+            // All-0xff guarantees `delta = u32::MAX` at `width = 32`, exercising
+            // `delta + 1 -> 0` wrap-around in `StrictDeltaIntegrate` and frequent
+            // carry wrap-around across lanes.
+            let max_block = vec![0xffu8; len];
+            for (kind, compressed) in [
+                ("random", &random_block),
+                ("zero", &zero_block),
+                ("max", &max_block),
+            ] {
+                for simd in &simd_backends {
+                    for initial in [0u32, 17, 0x7fff_fff0, u32::MAX - 5, u32::MAX] {
+                        let mut got = vec![0u32; BitPacker8x::BLOCK_LEN];
+                        let mut expected = vec![0u32; BitPacker8x::BLOCK_LEN];
+                        assert_eq!(
+                            simd.decompress_sorted(initial, compressed, &mut got, width),
+                            scalar.decompress_sorted(initial, compressed, &mut expected, width)
+                        );
+                        assert_eq!(
+                            got, expected,
+                            "sorted {kind} width {width} initial {initial}"
+                        );
+                    }
+                    for initial in [None, Some(0), Some(17), Some(u32::MAX - 5), Some(u32::MAX)] {
+                        let mut got = vec![0u32; BitPacker8x::BLOCK_LEN];
+                        let mut expected = vec![0u32; BitPacker8x::BLOCK_LEN];
+                        assert_eq!(
+                            simd.decompress_strictly_sorted(initial, compressed, &mut got, width),
+                            scalar.decompress_strictly_sorted(
+                                initial,
+                                compressed,
+                                &mut expected,
+                                width
+                            )
+                        );
+                        assert_eq!(
+                            got, expected,
+                            "strict {kind} width {width} initial {initial:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
