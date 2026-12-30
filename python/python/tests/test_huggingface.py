@@ -143,6 +143,18 @@ def test_iterable_dataset_without_features(tmp_path: Path):
     assert ds.to_table()["double"].to_pylist() == [0, 2, 4]
 
 
+def test_iterable_dataset_integer_lists(tmp_path: Path):
+    def gen():
+        for i in range(1000):
+            yield {"ids": [i, None, -100]}
+        for ids in ([], None, [-(2**63), 2**63 - 1]):
+            yield {"ids": ids}
+
+    source = datasets.IterableDataset.from_generator(gen)
+    ds = lance.write_dataset(source, tmp_path, max_rows_per_file=500)
+    assert ds.to_table().to_pylist() == list(gen())
+
+
 def test_iterable_dataset_repeated_local_hour(tmp_path: Path):
     from zoneinfo import ZoneInfo
 
@@ -211,6 +223,8 @@ UNFIT = r"column 'meta' has values that do not fit its "
             r"gained fields \['meta\[\].payload'\]",
         ),
         (0, 1.5, UNFIT + r"type int64,"),
+        ([0], [1, 1.5], UNFIT + r"type list<"),
+        ([0], [1, True], UNFIT + r"type list<"),
         ({"a": 0}, (1.5,), UNFIT + r"type struct<a: int64>,"),
         ([{"a": 0}], [(1.5,)], UNFIT + r"type list<item: struct<a: int64>>,"),
         (
@@ -229,6 +243,8 @@ UNFIT = r"column 'meta' has values that do not fit its "
         "struct_field",
         "list_struct_field",
         "fraction_in_int_column",
+        "fraction_in_int_list",
+        "bool_in_int_list",
         "fraction_in_tuple_struct",
         "fraction_in_list_of_tuple_structs",
         "time_of_day_in_date_column",

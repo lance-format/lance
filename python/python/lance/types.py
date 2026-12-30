@@ -494,8 +494,8 @@ def _conform_to_inferred_schema(rows: list[dict[str, Any]], schema: pa.Schema):
     Converting a value to a column type can change it without an error: Arrow
     drops struct fields the type lacks, ``1.5`` becomes ``1`` in an integer
     column, a timestamp loses its time of day in a date column, and ``1e40``
-    becomes ``inf`` in a float32 column. Compare every converted value with the
-    row's own value, and fail if a field was dropped or a value changed.
+    becomes ``inf`` in a float32 column. Where conversion can lose data, compare
+    the result with the row's own value and fail on dropped fields or changes.
     """
     field_names = set(schema.names)
     new = list(dict.fromkeys(k for row in rows for k in row if k not in field_names))
@@ -503,6 +503,20 @@ def _conform_to_inferred_schema(rows: list[dict[str, Any]], schema: pa.Schema):
     unfit = None
     for field in schema:
         values = [row.get(field.name) for row in rows]
+        # Arrow checks the range of Python ints when building an int64 array.
+        # Avoid boxing token IDs again. Booleans and fractions still need checking.
+        plain_int_lists = (
+            pa.types.is_list(field.type)
+            and pa.types.is_int64(field.type.value_type)
+            and all(
+                value is None
+                or (
+                    type(value) is list
+                    and all(type(item) is int or item is None for item in value)
+                )
+                for value in values
+            )
+        )
         try:
             column = pa.array(values, type=field.type)
         except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
@@ -516,6 +530,10 @@ def _conform_to_inferred_schema(rows: list[dict[str, Any]], schema: pa.Schema):
                 pa.ArrowNotImplementedError,
             ) as e:
                 raise _unfit_column_error(field) from e
+        else:
+            if plain_int_lists:
+                columns.append(column)
+                continue
         changed = []
         for value, converted in zip(values, column.to_pylist()):
             _find_changes(value, converted, field.name, new, changed)
