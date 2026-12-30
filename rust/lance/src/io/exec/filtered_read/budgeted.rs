@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::opened_fragment::SharedPayloadReader;
 use super::*;
 
-pub(super) type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);
+pub(super) type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit, Option<Arc<ProbeGuard>>);
 pub(super) type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
 pub(super) type ReadyBatch = (MaterializedBlobBatch, Arc<UnitCredit>);
 type ReadyTask = (Arc<UnitCredit>, MaterializedReadBatchesFut);
@@ -759,6 +759,7 @@ impl FilteredReadStream {
         plan_metrics: Option<&ExecutionPlanMetricsSet>,
         storage: &Storage,
         #[cfg(test)] decode_probe: Option<Arc<row_stream::DecodeProbe>>,
+        adaptive: Option<Arc<AdaptiveReadaheadState>>,
     ) -> (
         BoxStream<'static, Result<MaterializedReadBatchesFut>>,
         Option<SharedAdmittedTasks>,
@@ -793,6 +794,7 @@ impl FilteredReadStream {
             open_readahead,
             scan_budget.clone(),
             unordered,
+            adaptive,
         );
         match threading_mode {
             FilteredReadThreadingMode::OnePartitionMultipleThreads(_) => (
@@ -827,7 +829,37 @@ impl FilteredReadStream {
         readahead: usize,
         scan: ScanBudget,
         unordered: bool,
+        adaptive: Option<Arc<AdaptiveReadaheadState>>,
     ) -> FragmentUnitStream {
+        if let Some(state) = adaptive {
+            return AdaptiveFlattenBuffered::new(
+                futures::stream::iter(scoped_fragments.into_iter().enumerate()),
+                move |(idx, scoped_fragment)| {
+                    let scan = scan.clone();
+                    let opener = opener.clone();
+                    SpawnedTask::spawn(capture_compute_concurrency(
+                        async move {
+                            let Some((fragment, probe_guard)) =
+                                opener.open_adaptive(scoped_fragment, idx == 0).await?
+                            else {
+                                return Ok::<_, Error>(futures::stream::empty().boxed());
+                            };
+                            fragment
+                                .adaptive_probe_and_tail_units(scan, probe_guard)
+                                .await
+                        }
+                        .in_current_span(),
+                    ))
+                    .map(|thread_result| {
+                        thread_result.unwrap_or_else(|e| {
+                            Err(Error::internal(format!("opening fragment panicked: {e}")))
+                        })
+                    })
+                },
+                state,
+            )
+            .boxed();
+        }
         let open_tasks = futures::stream::iter(scoped_fragments).map(move |scoped_fragment| {
             let scan = scan.clone();
             let opener = opener.clone();
@@ -836,18 +868,7 @@ impl FilteredReadStream {
                     let Some(fragment) = opener.open(scoped_fragment).await? else {
                         return Ok::<_, Error>(futures::stream::empty().boxed());
                     };
-                    if let Some(units) = fragment.window_units(scan.clone()).await? {
-                        return Ok::<_, Error>(units);
-                    }
-                    let units = fragment.plan_units(&scan).await?;
-                    Ok::<_, Error>(
-                        futures::stream::iter(
-                            units
-                                .into_iter()
-                                .map(move |unit| Ok((fragment.clone(), unit))),
-                        )
-                        .boxed(),
-                    )
+                    fragment.all_units(scan).await
                 }
                 .in_current_span(),
             ))
@@ -874,7 +895,7 @@ impl FilteredReadStream {
         unit: Result<FragmentUnit>,
     ) -> impl Future<Output = Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>>> {
         let read = async move {
-            let (fragment, mut unit) = unit?;
+            let (fragment, mut unit, probe_guard) = unit?;
             if fragment.reached_soft_limit() {
                 return Ok::<_, Error>(futures::stream::empty().boxed());
             }
@@ -883,9 +904,18 @@ impl FilteredReadStream {
             if fragment.reached_soft_limit() {
                 return Ok(futures::stream::empty().boxed());
             }
-            fragment
-                .read_ranges(unit.ranges, Some(unit_reservation))
+            match fragment
+                .read_ranges_with_probe(unit.ranges, Some(unit_reservation), probe_guard.clone())
                 .await
+            {
+                Ok(stream) => Ok(stream),
+                Err(err) => {
+                    if let Some(guard) = &probe_guard {
+                        guard.mark_error();
+                    }
+                    Err(err)
+                }
+            }
         };
         SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
             .map(|thread_result| thread_result.unwrap())
@@ -895,7 +925,7 @@ impl FilteredReadStream {
     /// and a scan-wide Blob v2 payload reader.
     fn read_budgeted_unit_with_credit(
         admission: UnitAdmission,
-        unit: FragmentUnit,
+        unit: (Arc<OpenedFragmentRead>, ReadUnit),
         unit_seq: u64,
         credit: Arc<UnitCredit>,
         payload_reader: SharedPayloadReader,
@@ -948,17 +978,34 @@ impl FilteredReadStream {
     /// A reader's units split again in its order; see [`UnitSplitter`].
     fn split_units(units: FragmentUnitStream, scan: ScanBudget) -> FragmentUnitStream {
         units
-            .map_ok(move |(fragment, unit)| {
+            .map_ok(move |(fragment, unit, probe_guard)| {
                 let scan = scan.clone();
                 let splitter = fragment.unit_splitter(unit);
-                futures::stream::try_unfold(splitter, move |mut splitter| {
-                    let fragment = fragment.clone();
-                    let scan = scan.clone();
-                    async move {
-                        let unit = fragment.next_unit(&mut splitter, &scan).await?;
-                        Ok(unit.map(|unit| ((fragment, unit), splitter)))
-                    }
-                })
+                futures::stream::try_unfold(
+                    (splitter, probe_guard),
+                    move |(mut splitter, probe_guard)| {
+                        let fragment = fragment.clone();
+                        let scan = scan.clone();
+                        async move {
+                            match fragment.next_unit(&mut splitter, &scan).await {
+                                Ok(Some(unit)) => {
+                                    let unit_guard = probe_guard.clone();
+                                    Ok(Some((
+                                        (fragment, unit, unit_guard),
+                                        (splitter, probe_guard),
+                                    )))
+                                }
+                                Ok(None) => Ok(None),
+                                Err(err) => {
+                                    if let Some(guard) = &probe_guard {
+                                        guard.mark_error();
+                                    }
+                                    Err(err)
+                                }
+                            }
+                        }
+                    },
+                )
             })
             .try_flatten()
             .boxed()
@@ -980,7 +1027,7 @@ impl FilteredReadStream {
         let mut unmeasured_headroom = 0u64;
         let mut used_primary_probe = false;
         units
-            .map_ok(move |(fragment, unit)| {
+            .map_ok(move |(fragment, unit, _probe_guard)| {
                 let unit_scan = if unit.estimate.unknown_bytes > 0
                     && !scan.is_measured()
                     && !scan.should_cut_probe(unit.estimate, unit.rows())
@@ -1384,6 +1431,7 @@ impl RowStreamRead {
             materialization_context: self.materialization_context.clone(),
             dynamic_pruner: None,
             pushed_dynamic_filter: None,
+            adaptive: None,
         };
         let fragments: Vec<Arc<OpenedFragmentRead>> = futures::stream::iter(scoped_fragments)
             .map(|scoped_fragment| opener.open(scoped_fragment))
