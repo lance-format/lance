@@ -13,6 +13,12 @@ pub(super) struct FragmentOpener {
     /// Stop reading each fragment after this many rows.
     pub(super) soft_limit: Option<u64>,
     pub(super) materialization_context: Arc<BlobMaterializationContext>,
+    /// Optional per-fragment dynamic filter pruner (present only for `Watching`
+    /// dynamic filters; `None` for static or already-completed dynamic filters).
+    pub(super) dynamic_pruner: Option<Arc<dynamic_filter::DynamicFragmentPruner>>,
+    /// Combined pushed dynamic filter conjunction evaluated post-projection on
+    /// `FilteredReadExec::schema()`.
+    pub(super) pushed_dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
 }
 
 impl FragmentOpener {
@@ -20,7 +26,14 @@ impl FragmentOpener {
     pub(super) async fn open(
         &self,
         mut fragment_read_task: ScopedFragmentRead,
-    ) -> Result<Arc<OpenedFragmentRead>> {
+    ) -> Result<Option<Arc<OpenedFragmentRead>>> {
+        if let Some(pruner) = &self.dynamic_pruner
+            && !pruner
+                .fragment_may_match(fragment_read_task.fragment.id() as u32)
+                .await?
+        {
+            return Ok(None);
+        }
         let batch_size_bytes = fragment_read_task
             .file_reader_options
             .as_ref()
@@ -90,7 +103,7 @@ impl FragmentOpener {
             reader.observe_widths_for_full_read(&fragment_read_task.ranges);
         }
 
-        Ok(Arc::new(OpenedFragmentRead {
+        Ok(Some(Arc::new(OpenedFragmentRead {
             dataset: self.dataset.clone(),
             reader,
             range_tracker: physical_windows.is_none().then(|| {
@@ -103,6 +116,7 @@ impl FragmentOpener {
             batch_size: fragment_read_task.batch_size,
             batch_size_bytes,
             physical_filter: fragment_read_task.physical_filter,
+            pushed_dynamic_filter: self.pushed_dynamic_filter.clone(),
             schemas,
             selected_offsets,
             drop_row_addr,
@@ -116,7 +130,7 @@ impl FragmentOpener {
             fragment_counted: Arc::new(AtomicBool::new(false)),
             soft_limit: self.soft_limit,
             rows_read: Arc::new(AtomicUsize::new(0)),
-        }))
+        })))
     }
 
     /// Reads all of a fragment's planned ranges into a stream of batch tasks.
@@ -125,7 +139,10 @@ impl FragmentOpener {
         self,
         fragment_read_task: ScopedFragmentRead,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
-        self.open(fragment_read_task).await?.read_all(None).await
+        let Some(opened) = self.open(fragment_read_task).await? else {
+            return Ok(futures::stream::empty().boxed());
+        };
+        opened.read_all(None).await
     }
 }
 
@@ -140,6 +157,7 @@ pub(super) struct OpenedFragmentRead {
     batch_size: u32,
     batch_size_bytes: Option<u64>,
     physical_filter: Option<Arc<dyn PhysicalExpr>>,
+    pushed_dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
     schemas: Arc<FragmentReadSchemas>,
     /// Physical offsets selected before coalescing reads across small holes;
     /// other rows in the ranges are dropped from each batch.
@@ -282,6 +300,7 @@ impl OpenedFragmentRead {
         let output_read_schema = self.schemas.output_read_schema.clone();
         let materialization_context = self.materialization_context.clone();
         let physical_filter = self.physical_filter.clone();
+        let pushed_dynamic_filter = self.pushed_dynamic_filter.clone();
         let output_schema = self.schemas.output_schema.clone();
         let batch_size_bytes = self.batch_size_bytes;
         let selected_offsets = self.selected_offsets.clone();
@@ -386,11 +405,29 @@ impl OpenedFragmentRead {
                 let batch_fut = batch_fut_result?;
                 let unit_reservation = unit_reservation_for_output.clone();
                 let fragment_id_column = fragment_id_column.clone();
+                let pushed_dynamic_filter = pushed_dynamic_filter.clone();
                 Ok(batch_fut
                     .and_then(move |mut batch| async move {
                         if let Some(column) = fragment_id_column {
                             let tagged = column.add_to_batch(batch.batch(), fragment_id)?;
                             batch = batch.with_batch(tagged);
+                        }
+                        if let Some(dynamic_filter) = pushed_dynamic_filter
+                            && batch.batch().num_rows() > 0
+                        {
+                            let inner = batch.batch().clone();
+                            let filtered = if inner.num_rows() <= INLINE_FILTER_MAX_ROWS {
+                                dynamic_filter::apply_dynamic_batch_filter(inner, &dynamic_filter)?
+                            } else {
+                                lance_core::utils::tokio::spawn_cpu(move || {
+                                    dynamic_filter::apply_dynamic_batch_filter(
+                                        inner,
+                                        &dynamic_filter,
+                                    )
+                                })
+                                .await?
+                            };
+                            batch = batch.with_batch(filtered);
                         }
                         // Blob batches were charged before materialization.
                         let batch = match unit_reservation.filter(|_| !materialize_blob_v2_binary) {

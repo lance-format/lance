@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 
 use crate::metrics::MetricsCollector;
 
-use super::PostingList;
+use super::QueryPosting;
 use super::builder::{BLOCK_SIZE, ScoredDoc};
 use super::encoding::MAX_POSTING_BLOCK_SIZE;
 use super::index::dequantize_doc_length;
@@ -59,6 +59,7 @@ pub(super) use posting::MemberSplit;
 pub use posting::PostingIterator;
 pub(super) use posting::{
     GroupedTermScorer, ModernPostingValidator, PostingSeed, validate_modern_posting_doc_ids,
+    validate_modern_query_posting_doc_ids,
 };
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
@@ -597,12 +598,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     && !posting.use_scorer_upper_bound
                     && posting.query_weight.is_finite()
                     && posting.query_weight >= 0.0
-                    && matches!(
-                        &posting.list,
-                        PostingList::Compressed(list)
-                            if list.block_size == MAX_POSTING_BLOCK_SIZE
-                                && list.impacts.is_some()
-                    )
+                    && match &posting.list {
+                        QueryPosting::Compressed(list) => {
+                            list.block_size == MAX_POSTING_BLOCK_SIZE && list.impacts.is_some()
+                        }
+                        QueryPosting::Singleton(singleton) => {
+                            singleton.block_size == MAX_POSTING_BLOCK_SIZE
+                                && singleton.impact_norm.is_some()
+                        }
+                        QueryPosting::Plain(_) => false,
+                    }
             })
             && scorer
                 .doc_norm(1)
@@ -1336,11 +1341,19 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let is_compressed = self
             .head
             .peek()
-            .map(|posting| matches!(posting.posting.list, PostingList::Compressed(_)))
+            .map(|posting| {
+                matches!(
+                    posting.posting.list,
+                    QueryPosting::Compressed(_) | QueryPosting::Singleton(_)
+                )
+            })
             .or_else(|| {
-                self.lead
-                    .first()
-                    .map(|posting| matches!(posting.list, PostingList::Compressed(_)))
+                self.lead.first().map(|posting| {
+                    matches!(
+                        posting.list,
+                        QueryPosting::Compressed(_) | QueryPosting::Singleton(_)
+                    )
+                })
             })
             .unwrap_or(false);
 
