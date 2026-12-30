@@ -149,6 +149,7 @@ pub(crate) fn build_full_text_search_query<'a>(
             let max_expansions = env.get_int_as_usize_from_method(&java_obj, "getMaxExpansions")?;
             let operator = env.get_fts_operator_from_method(&java_obj)?;
             let prefix_length = env.get_u32_from_method(&java_obj, "getPrefixLength")?;
+            let last_as_prefix = env.get_boolean_from_method(&java_obj, "getLastAsPrefix")?;
             let document_granularity = get_document_granularity(env, &java_obj)?;
 
             let mut query = FtsMatchQuery::new(query_text);
@@ -158,7 +159,8 @@ pub(crate) fn build_full_text_search_query<'a>(
                 .with_fuzziness(fuzziness)
                 .with_max_expansions(max_expansions)
                 .with_operator(operator)
-                .with_prefix_length(prefix_length);
+                .with_prefix_length(prefix_length)
+                .with_last_as_prefix(last_as_prefix);
             if let Some(document_granularity) = document_granularity {
                 query = query.with_document_granularity(document_granularity);
             }

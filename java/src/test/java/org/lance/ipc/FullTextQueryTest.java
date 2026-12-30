@@ -44,6 +44,8 @@ public class FullTextQueryTest {
     assertEquals(50, q.getMaxExpansions());
     assertEquals(FullTextQuery.Operator.OR, q.getOperator());
     assertEquals(0, q.getPrefixLength());
+    assertFalse(q.getLastAsPrefix());
+    assertEquals(q, FullTextQuery.MatchQuery.builder("hello world", "body").build());
     assertEquals(Optional.empty(), q.getDocumentGranularity());
   }
 
@@ -70,6 +72,33 @@ public class FullTextQueryTest {
     assertEquals(FullTextQuery.Operator.AND, q.getOperator());
     assertEquals(3, q.getPrefixLength());
     assertEquals(Optional.of(DocumentGranularity.LIST_ELEMENT), q.getDocumentGranularity());
+  }
+
+  @Test
+  void testMatchPrefixBuilder() {
+    FullTextQuery.MatchQuery.Builder builder =
+        FullTextQuery.MatchQuery.builder("hello wor", "doc")
+            .operator(FullTextQuery.Operator.AND)
+            .fuzziness(Optional.empty())
+            .boost(1.5f)
+            .maxExpansions(10)
+            .prefixLength(2)
+            .documentGranularity(DocumentGranularity.ROW);
+    FullTextQuery.MatchQuery prefix = builder.lastAsPrefix(true).build();
+    FullTextQuery.MatchQuery plain = builder.lastAsPrefix(false).build();
+    assertTrue(prefix.getLastAsPrefix());
+    assertNotEquals(plain, prefix);
+    assertEquals(
+        FullTextQuery.match(
+            "hello wor",
+            "doc",
+            1.5f,
+            Optional.empty(),
+            10,
+            FullTextQuery.Operator.AND,
+            2,
+            DocumentGranularity.ROW),
+        plain);
   }
 
   @Test
