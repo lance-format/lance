@@ -37,7 +37,7 @@ use lance_core::{
     utils::address::RowAddress,
 };
 use lance_derive::async_trait;
-use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::inverted::builder::doc_file_path;
@@ -51,7 +51,7 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
 use lance_index::scalar::{
     BatchRowIdRemapper, IndexFile, IndexReader, IndexStore, IndexWriter, OldIndexDataFilter,
-    RowIdRemapper, ScalarIndex, TrainingCriteria, TrainingOrdering, index_files_to_table,
+    RowIdRemapper, TrainingCriteria, TrainingOrdering, index_files_to_table,
 };
 use lance_table::format::IndexMetadata;
 use lance_table_runtime::TakeSelection;
@@ -66,9 +66,7 @@ use crate::{
     dataset::index::LanceIndexStoreExt,
     index::{
         DatasetIndexExt,
-        frag_reuse::{
-            OpenPurpose, ResolvedRemapping, StagedRemappingPlans, open_row_id_remapping_with_plan,
-        },
+        frag_reuse::{OpenPurpose, StagedRemappingPlans, open_row_id_remapping_with_plan},
         scalar::fetch_index_details,
     },
     session::index_caches::InvertedIndexParamsKey,
@@ -1624,20 +1622,6 @@ pub(crate) async fn read_fts_partition_ids(store: &dyn IndexStore) -> Result<Opt
         .map(|meta| meta.partition_ids))
 }
 
-type SplitRemapping = (
-    Option<Arc<dyn RowIdRemapper>>,
-    Option<Arc<dyn BatchRowIdRemapper>>,
-);
-
-fn split_resolved_remapping(resolved: Option<(Uuid, ResolvedRemapping)>) -> SplitRemapping {
-    match resolved.as_ref().map(|(_, remapping)| remapping) {
-        Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
-        Some(ResolvedRemapping::V1Identity) => (None, None),
-        Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
-        None => (None, None),
-    }
-}
-
 async fn load_whole_fts_segment_uncached(
     index_store: Arc<dyn IndexStore>,
     index_details: &prost_types::Any,
@@ -1687,82 +1671,6 @@ pub(super) async fn uncached_fts_store(
     shared: Option<&crate::dataset::index::IndexReadSchedulers>,
 ) -> Result<LanceIndexStore> {
     crate::dataset::index::open_uncached_index_store(dataset, segment, shared).await
-}
-
-/// Open an FTS segment solely to read reference training parameters and update
-/// criteria without populating `dataset.index_cache` or loading every partition.
-///
-/// Modern non-empty segments load at most one partition (the lowest partition ID
-/// in `metadata.lance`) with `LanceCache::no_cache()`. Empty modern segments and
-/// legacy unpartitioned segments load uncached as a whole segment. Non-inverted
-/// wrapper indices fall back to the standard maintenance opener.
-pub(crate) async fn open_fts_segment_for_reference(
-    dataset: &Dataset,
-    field_path: &str,
-    segment: &IndexMetadata,
-    metrics: &dyn MetricsCollector,
-) -> Result<Arc<dyn ScalarIndex>> {
-    let index_details = fetch_index_details(dataset, field_path, segment).await?;
-    if !is_inverted_details_type(&index_details.type_url) {
-        return super::open_scalar_index_with_plan(
-            dataset,
-            field_path,
-            segment,
-            None,
-            OpenPurpose::Maintenance,
-            metrics,
-        )
-        .await;
-    }
-
-    let resolved =
-        open_row_id_remapping_with_plan(dataset, segment, None, OpenPurpose::Maintenance, metrics)
-            .await?;
-    let index_store = uncached_index_store_for_existing(dataset, segment).await?;
-    let (frag_reuse_index, batch_remapping) = split_resolved_remapping(resolved);
-    let index_version = u32::try_from(segment.index_version).unwrap_or(0);
-
-    let loaded = match read_fts_segment_metadata(index_store.as_ref()).await? {
-        Some(meta) if !meta.partition_ids.is_empty() => {
-            let no_cache = LanceCache::no_cache();
-            let first_id = meta.partition_ids[0];
-            let scoped_store = meta.store_for_partition(index_store, first_id, true);
-            InvertedIndexPlugin
-                .load_index_partitions(
-                    scoped_store,
-                    &index_details,
-                    index_version,
-                    frag_reuse_index,
-                    batch_remapping,
-                    Arc::from([first_id]),
-                    &no_cache,
-                )
-                .await?
-        }
-        Some(meta) => {
-            let scoped_store = meta.store_for_empty(index_store);
-            load_whole_fts_segment_uncached(
-                scoped_store,
-                &index_details,
-                index_version,
-                frag_reuse_index,
-                batch_remapping,
-            )
-            .await?
-        }
-        None => {
-            load_whole_fts_segment_uncached(
-                index_store,
-                &index_details,
-                index_version,
-                frag_reuse_index,
-                batch_remapping,
-            )
-            .await?
-        }
-    };
-    metrics.record_index_load();
-    Ok(loaded as Arc<dyn ScalarIndex>)
 }
 
 struct ActiveSegmentPartitions<'a> {
@@ -1972,6 +1880,38 @@ pub(crate) async fn load_segment_training_params(
         .map_err(open_error)
 }
 
+/// Old row IDs cannot coexist with newly written row addresses. Partitioned
+/// indices can otherwise ingest rows directly. Probe only ambiguous layouts.
+pub(in crate::index) async fn requires_full_rebuild(
+    dataset: &Dataset,
+    column: &str,
+    reference: &IndexMetadata,
+    segments: &[&IndexMetadata],
+) -> Result<bool> {
+    if dataset.manifest.uses_stable_row_ids()
+        && segments
+            .iter()
+            .any(|segment| !segment.results_are_row_addrs())
+    {
+        return Ok(true);
+    }
+    if reference
+        .files
+        .as_ref()
+        .is_some_and(|files| files.iter().any(|file| file.path == METADATA_FILE))
+    {
+        return Ok(false);
+    }
+    // The unpartitioned layout is the only one that needs the old rows.
+    // Use the reader's layout probe without opening postings or constructing
+    // a tokenizer on the driver, even when the manifest lacks a file list.
+    let store = uncached_index_store_for_existing(dataset, reference).await?;
+    read_fts_segment_metadata(store.as_ref())
+        .await
+        .map(|metadata| metadata.is_none())
+        .map_err(|err| segment_open_error(reference, column, err))
+}
+
 /// Train an FTS delta or rebuild directly from rows without loading any postings.
 pub(in crate::index) async fn build_from_rows(
     dataset: &Dataset,
@@ -2010,23 +1950,49 @@ pub(in crate::index) async fn build_from_rows(
     .await
 }
 
-pub(in crate::index) async fn covering_rebuild_params(
+pub(in crate::index) struct CoveringRebuild<'a> {
+    pub reference: &'a IndexMetadata,
+    pub column: String,
+    pub params: lance_index::scalar::ScalarIndexParams,
+}
+
+/// Only the owners being replaced participate in tokenizer validation and
+/// supply the template, even when the planner can see newer siblings.
+pub(in crate::index) async fn plan_covering_rebuild<'a>(
     dataset: &Dataset,
-    column: &str,
-    reference: &IndexMetadata,
-    sources: &[&IndexMetadata],
-) -> Result<lance_index::scalar::ScalarIndexParams> {
-    let others = sources.iter().copied().filter(|s| s.uuid != reference.uuid);
-    let inputs = std::iter::once(reference).chain(others.clone());
-    let details = common_segment_details(dataset, column, inputs).await?;
-    let granularity = details.document_granularity.try_into()?;
-    let params = load_segment_training_params(dataset, column, reference, granularity).await?;
-    for source in others {
-        let other = load_segment_training_params(dataset, column, source, granularity).await?;
-        validate_tokenization(&reference.name, &params, &other)?;
-    }
+    sources: &[&'a IndexMetadata],
+) -> Result<CoveringRebuild<'a>> {
+    let (reference, column, params) = training_definition(dataset, sources).await?;
     let params = crate::index::create::scalar_params_from_inverted(&params)?;
-    covering_training_params(dataset, params, &reference.covering_fields)
+    Ok(CoveringRebuild {
+        reference,
+        column,
+        params: covering_training_params(dataset, params, &reference.covering_fields)?,
+    })
+}
+
+/// Manifest details omit custom filters. Check the training metadata of
+/// every owner that can supply postings before dividing them among workers.
+pub(in crate::index) async fn training_definition<'a>(
+    dataset: &Dataset,
+    sources: &[&'a IndexMetadata],
+) -> Result<(&'a IndexMetadata, String, InvertedIndexParams)> {
+    let Some((&reference, others)) = sources.split_first() else {
+        return Err(Error::index("FTS maintenance requires a source segment"));
+    };
+    let (column, _) = crate::index::append::index_field_path(dataset, reference).await?;
+    let details = common_segment_details(dataset, &column, sources.iter().copied()).await?;
+    let granularity = details.document_granularity.try_into()?;
+    let params = load_segment_training_params(dataset, &column, reference, granularity).await?;
+    {
+        let mut definitions = futures::stream::iter(0..others.len())
+            .map(|i| load_segment_training_params(dataset, &column, others[i], granularity))
+            .buffered(dataset.table_state.storage.io_parallelism());
+        while let Some(other) = definitions.next().await {
+            validate_tokenization(&reference.name, &params, &other?)?;
+        }
+    }
+    Ok((reference, column, params))
 }
 
 fn validate_tokenization(
@@ -3199,30 +3165,20 @@ mod tests {
         dataset.index_cache.clear().await;
         // Warm only the metadata index-listing key before measuring index_cache growth.
         let _ = dataset.load_indices().await.unwrap();
-        let ref_index = open_fts_segment_for_reference(
-            &dataset,
-            "text",
-            &pre_opt_segments[0],
-            &NoOpMetricsCollector,
-        )
-        .await
-        .unwrap();
-        let ref_inverted = ref_index
-            .as_any()
-            .downcast_ref::<InvertedIndex>()
-            .expect("reference index must be InvertedIndex");
-        assert_eq!(
-            ref_inverted.partition_count(),
-            1,
-            "open_fts_segment_for_reference must load at most 1 partition from a multi-partition segment"
+        // Exercise layout discovery even without a manifest file listing.
+        let mut reference = pre_opt_segments[0].clone();
+        reference.files = None;
+        assert!(
+            !requires_full_rebuild(&dataset, "text", &reference, &[&reference])
+                .await
+                .unwrap()
         );
-        drop(ref_index);
         for seg in pre_opt_segments.iter() {
             assert!(
                 crate::index::scalar::cached_scalar_index_container(&dataset, &seg.uuid)
                     .await
                     .is_none(),
-                "open_fts_segment_for_reference must not cache segment {}",
+                "FTS layout discovery must not cache segment {}",
                 seg.uuid
             );
         }

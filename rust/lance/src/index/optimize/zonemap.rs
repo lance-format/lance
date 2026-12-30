@@ -433,16 +433,24 @@ impl ZoneMapMaintenance {
             if inputs.is_empty() {
                 inputs.extend(segments.last());
             }
-            plan_unsplit_index(
-                &mut plan,
-                dataset,
-                &name,
-                &inputs,
-                fragments,
-                &OptimizeOptions::merge(count),
-                false,
-            )
-            .await?;
+            if tagged.is_some() || inputs.iter().any(|s| s.fragment_bitmap.is_none()) {
+                plan_unsplit_index(
+                    &mut plan,
+                    dataset,
+                    &name,
+                    &inputs,
+                    fragments,
+                    &OptimizeOptions::merge(count),
+                    false,
+                )
+                .await?;
+                continue;
+            }
+            if !fragments.is_empty() || count > 1 {
+                let selected = inputs[..count].to_vec();
+                rebuild::plan_single_scalar(&mut plan, dataset, &inputs, selected, &fragments)
+                    .await?;
+            }
         }
         Ok(plan.tasks)
     }

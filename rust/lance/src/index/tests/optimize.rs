@@ -2051,73 +2051,32 @@ async fn test_optimize_trains_vector_definition_under_tagged_history() {
     assert_eq!(recall, 1.0);
 }
 
-#[rstest]
-#[case::jieba("jieba")]
-#[case::lindera("lindera")]
-#[case::unknown("unknown-tokenizer")]
-#[tokio::test]
-async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
-    #[case] tokenizer: &str,
-    #[values(false, true)] is_bounded: bool,
-    #[values(false, true)] has_manifest_tokenizer: bool,
-    #[values(false, true)] has_stable_row_ids: bool,
-) {
-    let test_dir = TempStrDir::default();
-    let mut dataset = gen_batch()
-        .col("i", array::step::<Int32Type>())
-        .col(
-            "text",
-            array::cycle_utf8_literals(&["hello world", "lance"]),
-        )
-        .into_dataset_with_params(
-            &test_dir,
-            FragmentCount(3),
-            FragmentRowCount(2),
-            Some(WriteParams {
-                max_rows_per_file: 2,
-                enable_stable_row_ids: has_stable_row_ids,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-    let mut segments = Vec::with_capacity(2);
-    for fragment in [0, 1] {
-        let segment = dataset
-            .create_index_builder(
-                &["text"],
-                IndexType::Inverted,
-                &InvertedIndexParams::default(),
-            )
-            .name("text_idx".into())
-            .fragments(vec![fragment])
-            .execute_uncommitted()
-            .await
-            .unwrap();
-        segments.push(segment);
-    }
+async fn commit_with_unavailable_tokenizer(
+    dataset: &mut Dataset,
+    segments: &mut [IndexMetadata],
+    missing: usize,
+    params: &InvertedIndexParams,
+    has_manifest_tokenizer: bool,
+) -> crate::Result<()> {
+    let segment = &mut segments[missing];
     // Model an index written by a process with a tokenizer model installed.
     // Rewrite both persisted copies of its configuration, leaving its data
     // files intact. This process cannot load the uniquely named model.
-    let tokenizer = format!("{tokenizer}/missing-{}", Uuid::new_v4());
-    let params = InvertedIndexParams::default().base_tokenizer(tokenizer.clone());
     assert!(params.build().is_err());
-    let segment = &mut segments[1];
-    let store = LanceIndexStore::from_dataset_for_new(&dataset, &segment.uuid).unwrap();
-    let reader = store.open_index_file(METADATA_FILE).await.unwrap();
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
+    let reader = store.open_index_file(METADATA_FILE).await?;
     let schema = reader.schema();
-    let batch = reader.read_range(0..1, None).await.unwrap();
+    let batch = reader.read_range(0..1, None).await?;
     let mut metadata = schema.metadata.clone();
-    metadata.insert("params".into(), serde_json::to_string(&params).unwrap());
+    metadata.insert("params".into(), serde_json::to_string(params).unwrap());
     let mut writer = store
         .new_index_file(
             METADATA_FILE,
             Arc::new(Schema::new(batch.schema().fields().clone())),
         )
-        .await
-        .unwrap();
-    writer.write_record_batch(batch).await.unwrap();
-    let file = writer.finish_with_metadata(metadata).await.unwrap();
+        .await?;
+    writer.write_record_batch(batch).await?;
+    let file = writer.finish_with_metadata(metadata).await?;
     let recorded_file = segment
         .files
         .as_mut()
@@ -2128,7 +2087,7 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
     recorded_file.size_bytes = file.size_bytes;
     recorded_file.file_metadata_size_bytes = None;
     let details = if has_manifest_tokenizer {
-        InvertedIndexDetails::try_from(&params).unwrap()
+        InvertedIndexDetails::try_from(params).unwrap()
     } else {
         // Model details that carry no tokenizer configuration -- the case
         // under test -- while still recording the posting format, which every
@@ -2144,7 +2103,7 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
             Transaction::new(
                 dataset.manifest.version,
                 Operation::CreateIndex {
-                    new_indices: segments.clone(),
+                    new_indices: segments.to_vec(),
                     removed_indices: vec![],
                 },
                 None,
@@ -2152,8 +2111,111 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
             &Default::default(),
             &Default::default(),
         )
+        .await?;
+    Ok(())
+}
+
+async fn tokenizer_test_dataset(path: &str, has_stable_row_ids: bool, fragments: u32) -> Dataset {
+    gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["hello world", "lance"]),
+        )
+        .into_dataset_with_params(
+            path,
+            FragmentCount(fragments),
+            FragmentRowCount(2),
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: has_stable_row_ids,
+                ..Default::default()
+            }),
+        )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_covering_fts_rebuild_uses_worker_tokenizer(
+    #[values(false, true)] has_manifest_tokenizer: bool,
+) -> crate::Result<()> {
+    let test_dir = TempStrDir::default();
+    let mut dataset = tokenizer_test_dataset(&test_dir, false, 3).await;
+    let params = InvertedIndexParams::default().with_covering_columns(vec!["i".into()]);
+    let segment = dataset
+        .create_index_builder(&["text"], IndexType::Inverted, &params)
+        .name("text_idx".into())
+        .execute_uncommitted()
+        .await?;
+    let params = params.base_tokenizer(format!("jieba/missing-{}", Uuid::new_v4()));
+    commit_with_unavailable_tokenizer(
+        &mut dataset,
+        &mut [segment],
+        0,
+        &params,
+        has_manifest_tokenizer,
+    )
+    .await?;
+    // The writer cached the original file metadata before the fixture replaced it.
+    let mut dataset = Dataset::open(&test_dir).await?;
+    // Retiring a whole fragment invalidates the original covering population.
+    dataset.delete("i < 2").await?;
+    let options = OptimizeOptions::default().max_rows_per_task(Some(2));
+    let named = options.clone().index_names(vec!["text_idx".into()]);
+    for opts in [&options, &named] {
+        let plan = crate::index::optimize::plan_optimize_indices(&dataset, opts).await?;
+        assert_eq!(plan.tasks.len(), 2);
+        assert!(plan.tasks.iter().all(|task| task.rebuild));
+    }
+    let error = dataset.optimize_indices(&named).await.unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(error.to_string().contains("jieba/missing-"), "{error}");
+    Ok(())
+}
+
+#[rstest]
+#[case::jieba("jieba", 1)]
+#[case::lindera("lindera", 1)]
+#[case::unknown("unknown-tokenizer", 1)]
+#[case::outside_window("jieba", 0)]
+#[tokio::test]
+async fn test_optimize_checks_tokenizer_on_the_executor(
+    #[case] tokenizer: &str,
+    #[case] missing: usize,
+    #[values(false, true)] is_bounded: bool,
+    #[values(false, true)] has_manifest_tokenizer: bool,
+    #[values(false, true)] has_stable_row_ids: bool,
+) {
+    let test_dir = TempStrDir::default();
+    let mut dataset = tokenizer_test_dataset(&test_dir, has_stable_row_ids, 4).await;
+    let mut segments = Vec::with_capacity(2);
+    for fragment in [0, 1] {
+        let segment = dataset
+            .create_index_builder(
+                &["text"],
+                IndexType::Inverted,
+                &InvertedIndexParams::default(),
+            )
+            .name("text_idx".into())
+            .fragments(vec![fragment])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        segments.push(segment);
+    }
+    let tokenizer = format!("{tokenizer}/missing-{}", Uuid::new_v4());
+    let params = InvertedIndexParams::default().base_tokenizer(tokenizer.clone());
+    commit_with_unavailable_tokenizer(
+        &mut dataset,
+        &mut segments,
+        missing,
+        &params,
+        has_manifest_tokenizer,
+    )
+    .await
+    .unwrap();
     dataset
         .create_index_builder(&["i"], IndexType::BTree, &ScalarIndexParams::default())
         .name("i_idx".into())
@@ -2165,7 +2227,7 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
         .await
         .unwrap();
     let error = dataset
-        .open_scalar_index_for_maintenance("text", &segments[1].uuid, &NoOpMetricsCollector)
+        .open_scalar_index_for_maintenance("text", &segments[missing].uuid, &NoOpMetricsCollector)
         .await
         .unwrap_err();
     assert!(
@@ -2183,32 +2245,51 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
             .iter()
             .filter(|task| task.reference.name == "i_idx")
             .count(),
-        if is_bounded { 2 } else { 1 }
+        if is_bounded { 3 } else { 1 }
     );
     let named = options.clone().index_names(vec!["text_idx".into()]);
-    if !is_bounded || has_stable_row_ids {
-        // Unsplit tasks can use tokenizer resources installed only on workers.
-        // FTS remains unsplit with stable row IDs, even in bounded plans.
-        assert_eq!(
-            plan.tasks
-                .iter()
-                .filter(|task| task.reference.name == "text_idx")
-                .count(),
-            1
-        );
-        let plan = crate::index::optimize::plan_optimize_indices(&dataset, &named)
+    // A driver can plan both a fold and a real split without the workers' model.
+    let expected = if is_bounded { 2 } else { 1 };
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .filter(|t| t.reference.name == "text_idx")
+            .count(),
+        expected
+    );
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &named)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), expected);
+    assert!(
+        plan.tasks
+            .iter()
+            .all(|task| task.reference.uuid == segments[1].uuid)
+    );
+    let sources = if is_bounded {
+        &plan.merges[0].old_segments
+    } else {
+        &plan.tasks[0].old_segments
+    };
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].uuid, segments[1].uuid);
+    if missing == 0 {
+        // A different, unselected sibling must not veto this local update.
+        dataset.optimize_indices(&named).await.unwrap();
+        let after = load_all_indices_by_name(&dataset, "text_idx")
             .await
             .unwrap();
-        assert_eq!(plan.tasks.len(), 1);
-        assert_eq!(plan.tasks[0].reference.name, "text_idx");
-    } else {
-        assert!(plan.tasks.iter().all(|task| task.reference.name == "i_idx"));
-        let error = crate::index::optimize::plan_optimize_indices(&dataset, &named)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-        assert!(error.to_string().contains("text_idx"), "{error}");
-        assert!(error.to_string().contains(&tokenizer), "{error}");
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().any(|s| s.uuid == segments[0].uuid));
+        assert!(after.iter().all(|s| s.uuid != segments[1].uuid));
+        assert!(
+            dataset
+                .unindexed_fragments("text_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        return;
     }
     dataset.optimize_indices(&options).await.unwrap();
     assert_eq!(
@@ -2239,8 +2320,11 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
     );
 }
 
+#[rstest]
 #[tokio::test]
-async fn test_optimize_fts_with_legacy_tokenizer_details() {
+async fn test_optimize_fts_with_legacy_tokenizer_details(
+    #[values(None, Some(2))] task_limit: Option<u64>,
+) {
     let test_dir = copy_test_data_to_tmp("0.27.0/legacy_fts_index").unwrap();
     let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
     let original = dataset.load_indices().await.unwrap();
@@ -2259,7 +2343,7 @@ async fn test_optimize_fts_with_legacy_tokenizer_details() {
         .col("text", array::cycle_utf8_literals(&["happy puppy"]))
         .into_reader_rows(RowCount::from(2), BatchCount::from(1));
     dataset.append(reader, None).await.unwrap();
-    let options = OptimizeOptions::default();
+    let options = OptimizeOptions::default().max_rows_per_task(task_limit);
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
         .await
         .unwrap();

@@ -63,6 +63,7 @@ use crate::dataset::{
     UpdateBuilder, WhenMatched, WhenNotMatched, WriteDestination, WriteParams,
 };
 use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
+use crate::index::optimize::tests::execute_plan;
 use crate::index::optimize::{OptimizeIndexTask, commit_optimize_indices, plan_optimize_indices};
 use crate::index::vector::{VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, VectorIndexParams};
 use crate::index::{CreateIndexBuilder, DatasetIndexExt, loading::DatasetIndexInternalExt};
@@ -3896,6 +3897,21 @@ async fn test_overlay_only_refresh_partial_commit(#[values(false, true)] stable:
     assert!(pair.tasks.is_empty());
     assert_eq!(pair.merges.len(), 1);
     assert_eq!(pair.merges[0].old_segments.len(), 2);
+    // Packing the explicit window into singletons still refreshes the
+    // affected owner, without forcing a rewrite of the clean sibling.
+    let split = plan_optimize_indices(
+        &dataset,
+        &OptimizeOptions::merge(2).max_rows_per_segment(Some(6)),
+    )
+    .await
+    .unwrap();
+    assert!(split.tasks.is_empty());
+    assert_eq!(split.merges.len(), 1);
+    assert_eq!(split.merges[0].old_segments.len(), 1);
+    assert_eq!(
+        split.merges[0].old_segments[0].fragment_bitmap,
+        Some([0].into_iter().collect())
+    );
     let mut dataset = overlay_age(dataset, "second", 1, &[(1, Some(888))]).await;
     for explicit in [OptimizeOptions::append(), OptimizeOptions::merge(1)] {
         let idle = plan_optimize_indices(&dataset, &explicit).await.unwrap();
@@ -4178,6 +4194,66 @@ async fn test_scalar_physical_merge_refreshes_overlay(
         assert_eq!(age_hits(&dataset, 10).await, 0);
         assert_eq!(age_hits(&dataset, 70).await, 0);
     }
+}
+
+#[rstest]
+#[case::unbounded(None, 1)]
+#[case::single(Some(18), 1)]
+#[case::split(Some(6), 3)]
+#[tokio::test]
+async fn test_summary_optimize_plans_fully_overlaid_sources(
+    #[case] limit: Option<u64>,
+    #[case] tasks: usize,
+    #[values(IndexType::ZoneMap, IndexType::BloomFilter)] kind: IndexType,
+) -> crate::Result<()> {
+    let mut dataset = create_base_dataset_with(false).await;
+    dataset
+        .create_index(
+            &["age"],
+            kind,
+            Some("age_idx".into()),
+            &scalar_params(kind),
+            true,
+        )
+        .await?;
+    let old = dataset.load_indices_by_name("age_idx").await?[0].uuid;
+    // A single new fragment could absorb this owner, but neither of its
+    // fragments can contribute any zones. Budget all three before dispatch.
+    dataset = overlay_age(dataset, "first", 0, &[(1, Some(999))]).await;
+    dataset = overlay_age(dataset, "second", 1, &[(1, None)]).await;
+    append_age_fragment(&mut dataset, 12..18).await;
+    let options = OptimizeOptions::merge(1).max_rows_per_task(limit);
+    let plan = plan_optimize_indices(&dataset, &options).await?;
+    assert_eq!(plan.tasks.len(), tasks);
+    assert_eq!(plan.merges.len(), 1);
+    if let Some(limit) = limit {
+        assert_eq!(plan.merges[0].replaces, [old]);
+        let mut built = Vec::new();
+        for task in &plan.tasks {
+            assert!(task.rebuild && task.old_segments.is_empty());
+            assert!(task.fragments.len() as u64 * 6 <= limit);
+            let result = task.execute(&dataset).await?.unwrap();
+            assert_eq!(
+                result.segment.fragment_bitmap,
+                Some(task.fragments.iter().copied().collect())
+            );
+            built.push(result);
+        }
+        let result = plan.merges[0].execute(&dataset, &built).await?.unwrap();
+        commit_optimize_indices(&mut dataset, vec![result], &options).await?;
+    } else {
+        dataset.optimize_indices(&options).await?;
+    }
+    let segments = dataset.load_indices_by_name("age_idx").await?;
+    assert_eq!(segments.len(), 1);
+    assert_ne!(segments[0].uuid, old);
+    assert_eq!(
+        segments[0].fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
+    );
+    assert_ids_match_oracle(&dataset, "age = 999 OR age = 120", &[1, 12]).await;
+    assert_ids_match_oracle(&dataset, "age IS NULL", &[7]).await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -7035,6 +7111,164 @@ async fn test_fts_merge_rebuild_keeps_tokenizer(#[values(false, true)] covering:
     );
 }
 
+#[rstest]
+#[tokio::test]
+async fn test_fts_bounded_replaces_retired_coverage(
+    #[values(false, true)] stable: bool,
+) -> crate::Result<()> {
+    let mut dataset = create_text_dataset(stable).await;
+    let params = InvertedIndexParams::default().with_covering_columns(vec!["id".into()]);
+    dataset
+        .create_index_builder(&["text"], IndexType::Inverted, &params)
+        .name("text_idx".into())
+        .await?;
+    let old = dataset.load_indices_by_name("text_idx").await?[0].uuid;
+    dataset.delete("id < 12").await?;
+    assert!(dataset.fragments().is_empty());
+
+    let options = OptimizeOptions::append().max_rows_per_task(Some(1));
+    dataset.optimize_indices(&options).await?;
+    let segments = dataset.load_indices_by_name("text_idx").await?;
+    assert_eq!(segments.len(), 1);
+    assert_ne!(segments[0].uuid, old);
+    assert!(segments[0].fragment_bitmap.as_ref().unwrap().is_empty());
+    let next = plan_optimize_indices(&dataset, &options).await?;
+    assert!(next.tasks.is_empty() && next.merges.is_empty());
+    Ok(())
+}
+
+#[rstest]
+#[case::deleted_row(true, None, false, 6)]
+#[case::posting(false, Some(1), false, 6)]
+#[case::carried_value(true, Some(0), false, 6)]
+#[case::overlay_and_append(false, Some(1), true, 6)]
+#[case::one_task(true, Some(0), false, 12)]
+#[case::one_task_with_append(false, Some(1), true, 13)]
+#[tokio::test]
+async fn test_fts_bounded_optimize_refreshes_carried_values(
+    #[case] stable: bool,
+    #[case] overlay_field: Option<i32>,
+    #[case] append: bool,
+    #[case] limit: u64,
+) -> crate::Result<()> {
+    let mut dataset = create_text_dataset(stable).await;
+    let params = InvertedIndexParams::default().with_covering_columns(vec!["id".into()]);
+    // Leave a fresh sibling outside the overlay-only selection, or append
+    // an unindexed fragment to exercise the ordinary merge window.
+    if overlay_field.is_some() {
+        let batch = record_batch!(("id", Int32, [12]), ("text", Utf8, ["kiwi"]))?;
+        let schema = batch.schema();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await?;
+    }
+    let mut segments = vec![
+        dataset
+            .create_index_builder(&["text"], IndexType::Inverted, &params)
+            .name("text_idx".into())
+            .fragments(vec![0, 1])
+            .execute_uncommitted()
+            .await?,
+    ];
+    if overlay_field.is_some() && !append {
+        // A different custom filter on an unselected sibling must not
+        // supply or veto the refreshed owner's tokenizer.
+        segments.push(
+            dataset
+                .create_index_builder(
+                    &["text"],
+                    IndexType::Inverted,
+                    &params.custom_stop_words(Some(vec!["unrelated".into()])),
+                )
+                .name("text_idx".into())
+                .fragments(vec![2])
+                .execute_uncommitted()
+                .await?,
+        );
+    }
+    dataset
+        .commit_existing_index_segments("text_idx", "text", segments)
+        .await?;
+    let old = dataset.load_indices_by_name("text_idx").await?[0].uuid;
+    let options = if let Some(field) = overlay_field {
+        let values: ArrayRef = if field == 0 {
+            i32_array([Some(42)])
+        } else {
+            Arc::new(StringArray::from(vec!["ripe guava"]))
+        };
+        dataset = commit_overlay(
+            dataset,
+            "refresh",
+            0,
+            &[field],
+            OverlayCoverage::dense([1].into_iter().collect()),
+            vec![values],
+        )
+        .await;
+        OptimizeOptions::default().max_rows_per_segment(Some(limit))
+    } else {
+        dataset.delete("id = 1").await?;
+        OptimizeOptions::append()
+    }
+    .max_rows_per_task(Some(limit));
+    let plan = plan_optimize_indices(&dataset, &options).await?;
+    if limit >= 12 {
+        // The selected owner and any new rows fit. Refresh rows from the
+        // existing postings rather than tokenizing the whole owner again.
+        assert_eq!(plan.tasks.len(), 1);
+        let task = &plan.tasks[0];
+        assert!(!task.rebuild);
+        assert!(task.old_segments.iter().any(|segment| segment.uuid == old));
+        assert_eq!(task.fragments.len(), usize::from(append));
+        assert_eq!(plan.merges.len(), 1);
+        assert!(plan.merges[0].old_segments.is_empty());
+    } else {
+        assert_eq!(plan.tasks.len(), if append { 3 } else { 2 });
+        for (task, fragment) in plan.tasks.iter().zip(dataset.fragments().iter()) {
+            assert!(task.rebuild && task.old_segments.is_empty());
+            assert_eq!(task.reference.uuid, old);
+            assert_eq!(task.fragments, [fragment.id as u32]);
+        }
+        assert_eq!(
+            plan.merges.len(),
+            if overlay_field.is_some() {
+                plan.tasks.len()
+            } else {
+                1
+            }
+        );
+        for merge in &plan.merges {
+            assert!(merge.old_segments.is_empty());
+            assert_eq!(merge.replaces, [old]);
+        }
+    }
+    dataset.optimize_indices(&options).await?;
+    let query = FullTextSearchQuery::new("banana".into())
+        .with_column("text".into())
+        .unwrap();
+    let expected = if overlay_field == Some(0) {
+        vec![3, 42]
+    } else {
+        vec![3]
+    };
+    assert_eq!(fast_fts_ids(&dataset, query).await, expected);
+    if overlay_field == Some(1) {
+        assert_eq!(
+            fast_fts_ids(&dataset, FullTextSearchQuery::new("ripe".into())).await,
+            [1]
+        );
+    }
+    if overlay_field.is_some() {
+        assert_eq!(
+            fast_fts_ids(&dataset, FullTextSearchQuery::new("kiwi".into())).await,
+            [12]
+        );
+    }
+    let next = plan_optimize_indices(&dataset, &options).await?;
+    assert!(next.tasks.is_empty() && next.merges.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_fts_merge_refreshes_carried_values() {
     let mut dataset = create_text_dataset(false).await;
@@ -7490,12 +7724,134 @@ async fn test_fts_overlay_merge_reads_only_live_rows_of_unindexed_fragment() {
     );
 }
 
+#[rstest]
+#[case::append(0, None)]
+#[case::merge(1, None)]
+#[case::fold_first_fragment(1, Some(13))]
+#[tokio::test]
+async fn test_stable_fts_splits_incremental_builds(
+    #[case] merge_count: usize,
+    #[case] segment_limit: Option<u64>,
+) -> crate::Result<()> {
+    let mut dataset = create_text_dataset(true).await;
+    build_text_fts_index(&mut dataset).await;
+    let owner = dataset.load_indices_by_name("text_idx").await?[0].uuid;
+    for id in [12, 13] {
+        let batch = record_batch!(("id", Int32, [id]), ("text", Utf8, ["banana"]))?;
+        let schema = batch.schema();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await?;
+    }
+    let options = OptimizeOptions::merge(merge_count)
+        .max_rows_per_task(Some(1))
+        .max_rows_per_segment(segment_limit);
+    let plan = plan_optimize_indices(&dataset, &options).await?;
+    let plan: crate::index::optimize::OptimizeIndicesPlan =
+        serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    assert_eq!(plan.tasks.len(), 2);
+    assert_eq!(
+        plan.merges.len(),
+        if segment_limit.is_some() { 2 } else { 1 }
+    );
+    for (task, fragment) in plan.tasks.iter().zip([2, 3]) {
+        assert!(!task.rebuild);
+        assert_eq!(task.fragments, [fragment]);
+    }
+    // When the first task folds the old segment it must leave fragment 3
+    // for the second task, even though both are missing from the same index.
+    let results = execute_plan(&dataset, &plan).await;
+    commit_optimize_indices(&mut dataset, results, &options).await?;
+    dataset.validate().await?;
+    let segments = dataset.load_indices_by_name("text_idx").await?;
+    assert_eq!(segments.iter().any(|s| s.uuid == owner), merge_count == 0);
+    assert_eq!(
+        fast_fts_ids(&dataset, FullTextSearchQuery::new("banana".into())).await,
+        [1, 3, 12, 13]
+    );
+    Ok(())
+}
+
+/// At a fixed output limit, packing the appended fragments together
+/// isolates the old owner. Its overlay must be refreshed in either layout.
+#[rstest]
+#[case::isolated(None, true)]
+#[case::folded(Some(1), true)]
+#[case::local_isolated(None, false)]
+#[tokio::test]
+async fn test_fts_overlay_refresh_survives_task_packing(
+    #[case] task_limit: Option<u64>,
+    #[case] distributed: bool,
+) -> crate::Result<()> {
+    let mut dataset = create_text_dataset(false).await;
+    build_text_fts_index(&mut dataset).await;
+    let owner = dataset.load_indices_by_name("text_idx").await?[0].uuid;
+    let mut dataset = commit_overlay(
+        dataset,
+        "fruit",
+        0,
+        &[1],
+        OverlayCoverage::dense([1].into_iter().collect()),
+        vec![Arc::new(StringArray::from(vec!["apricot"]))],
+    )
+    .await;
+    let batch = record_batch!(("id", Int32, [12, 13]), ("text", Utf8, ["kiwi", "melon"]))?;
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let options = OptimizeOptions::merge(1)
+        .max_rows_per_segment(Some(13))
+        .max_rows_per_task(task_limit);
+    if distributed {
+        let plan = plan_optimize_indices(&dataset, &options).await?;
+        let plan: crate::index::optimize::OptimizeIndicesPlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        assert_eq!(plan.merges.len(), 2);
+        assert_eq!(plan.tasks.len(), if task_limit.is_some() { 2 } else { 1 });
+        let results = execute_plan(&dataset, &plan).await;
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| r.replaces.contains(&owner))
+                .count(),
+            1
+        );
+        commit_optimize_indices(&mut dataset, results, &options).await?;
+    } else {
+        dataset.optimize_indices(&options).await?;
+    }
+    assert!(
+        dataset
+            .load_indices_by_name("text_idx")
+            .await?
+            .iter()
+            .all(|s| s.uuid != owner)
+    );
+    assert_eq!(fts_ids_matching(&dataset, "apricot").await, [1]);
+    assert_eq!(
+        fast_fts_ids(&dataset, FullTextSearchQuery::new("apricot".into())).await,
+        [1]
+    );
+    assert_eq!(
+        fast_fts_ids(&dataset, FullTextSearchQuery::new("banana".into())).await,
+        [3]
+    );
+    Ok(())
+}
+
 /// FTS: after an overlay replaces a row's text and the index is optimized, searching for the old
 /// terms must not return the stale row, and the new terms must find it.
 #[rstest]
 #[case::merge_without_stable_ids(false, Some(10), false)]
 #[case::bounded_merge(false, Some(10), true)]
 #[case::merge_with_stable_ids(true, Some(10), false)]
+#[case::bounded_stable_repair(true, Some(10), true)]
 #[case::append_with_stable_ids(true, Some(0), false)]
 #[case::default_overlay_only(false, None, false)]
 #[case::bounded_overlay_only(false, None, true)]
@@ -7541,6 +7897,12 @@ async fn test_optimize_preserves_fts_overlay_masking(
             .append(RecordBatchIterator::new([Ok(batch)], schema), None)
             .await
             .unwrap();
+    }
+    if bounded && stable_row_ids {
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].old_segments.len(), 1);
+        assert_eq!(plan.tasks[0].fragments, [0, 2]);
     }
     let read_snapshot = dataset.clone();
     dataset.optimize_indices(&options).await.unwrap();
@@ -7634,10 +7996,25 @@ async fn test_fts_overlay_append_round_trips_optimize_task() {
         &InvertedIndexParams::default(),
     )
     .name("text_idx".to_string())
+    .fragments(vec![0])
     .execute_uncommitted()
     .await
     .unwrap();
     let source_uuid = source.uuid;
+    // Snapshot verification must not cause a worker to reselect the
+    // unaffected sibling when only the first owner needs an overlay repair.
+    let sibling = CreateIndexBuilder::new(
+        &mut dataset,
+        &["text"],
+        IndexType::Inverted,
+        &InvertedIndexParams::default(),
+    )
+    .name("text_idx".to_string())
+    .fragments(vec![1])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    let sibling_uuid = sibling.uuid;
     // The writer caches this exact timestamp. The task's protobuf rounds it
     // to milliseconds even when a worker uses the same session.
     let created_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
@@ -7645,7 +8022,7 @@ async fn test_fts_overlay_append_round_trips_optimize_task() {
     let transaction = Transaction::new(
         dataset.version_id(),
         Operation::CreateIndex {
-            new_indices: vec![source],
+            new_indices: vec![source, sibling],
             removed_indices: vec![],
         },
         None,
@@ -7690,12 +8067,13 @@ async fn test_fts_overlay_append_round_trips_optimize_task() {
     };
     assert_eq!(task.fragments, vec![0]);
     assert_eq!(task.old_segments.len(), 1);
+    assert_eq!(task.num_indices_to_merge, Some(1));
     let cached_source = &task.old_segments[0];
     assert_eq!(cached_source.uuid, source_uuid);
     assert_eq!(cached_source.created_at, Some(created_at));
     assert_eq!(
         cached_source.fragment_bitmap.as_ref(),
-        Some(dataset.fragment_bitmap().as_ref())
+        Some(&RoaringBitmap::from_iter([0]))
     );
     let task: OptimizeIndexTask =
         serde_json::from_str(&serde_json::to_string(task).unwrap()).unwrap();
@@ -7711,7 +8089,7 @@ async fn test_fts_overlay_append_round_trips_optimize_task() {
     assert_eq!(built.segment.dataset_version, plan.read_version);
     assert_eq!(
         built.segment.fragment_bitmap.as_ref(),
-        Some(dataset.fragment_bitmap().as_ref())
+        Some(&RoaringBitmap::from_iter([0]))
     );
     let output_uuid = built.segment.uuid;
     let [merge] = plan.merges.as_slice() else {
@@ -7724,8 +8102,9 @@ async fn test_fts_overlay_append_round_trips_optimize_task() {
 
     let reopened = Dataset::open(URI).await.unwrap();
     let indices = reopened.load_indices_by_name("text_idx").await.unwrap();
-    assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].uuid, output_uuid);
+    assert_eq!(indices.len(), 2);
+    assert!(indices.iter().any(|index| index.uuid == output_uuid));
+    assert!(indices.iter().any(|index| index.uuid == sibling_uuid));
     assert_eq!(fts_ids_matching(&reopened, "banana").await, vec![1]);
     let mut scan = reopened.scan();
     scan.full_text_search(FullTextSearchQuery::new("mango".to_owned()))

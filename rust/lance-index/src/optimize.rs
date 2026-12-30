@@ -117,13 +117,11 @@ pub struct OptimizeOptions {
     /// and of at most `max_rows_per_segment`, since a task's output is never
     /// split (nor is a fragment); with neither set each index is one task.
     ///
-    /// Setting either bound splits the build of every index that can merge
-    /// segments, in `optimize_indices` as in the distributed plan, except an
-    /// index whose committed segments still store row ids from before their
-    /// type moved to the row-address domain: that cohort migrates in one task,
-    /// because a split would rebuild only the segments it absorbs and the
-    /// commit refuses a result that mixes both domains. The
-    /// `lance::index::optimize` module documents how that differs.
+    /// Local and distributed optimization use the same bounds. Scalar indices
+    /// that can merge partial builds can also rebuild incompatible segments
+    /// from their live fragments in parallel. A migration to row addresses
+    /// includes all legacy row-id segments, even outside the merge window.
+    /// See `lance::index::optimize` for cases that still use one task.
     pub max_rows_per_task: Option<u64>,
 
     /// Upper bound on the rows one committed segment holds. Default: unbounded.

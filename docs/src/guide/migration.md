@@ -153,6 +153,13 @@ To recover, upgrade the writers, then rebuild the index with its original option
   Code that catches `OSError`/`ValueError` around these calls to handle UDF
   failures needs to catch the UDF's exception type instead.
 
+* Distributed index optimization now records the exact inputs for each scalar
+  build task. The serialized `OptimizeIndexTask` field `old_segments` has been
+  renamed to `sources_v2` for all index types. Upgrade the driver and workers
+  together and regenerate any saved plans, including vector plans. Renaming
+  the field in a saved task is unsafe because earlier plans listed candidates.
+  Existing tables and indices require no migration.
+
 ## Unreleased: Rust Storage API
 
 This is a source-level breaking change with no deprecated aliases. Update

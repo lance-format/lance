@@ -651,14 +651,7 @@ impl Dataset {
                 .fold(refresh.affected_fragments(), |acc, b| acc | b)
                 & self.fragment_bitmap().as_ref();
             // Rebuilt from rows: the output records its own minor version.
-            return super::fts_covering::rebuild_segment(
-                self,
-                &source_segments[0],
-                &sources,
-                fragments,
-                progress,
-            )
-            .await;
+            return super::fts_covering::rebuild_segment(self, &sources, fragments, progress).await;
         }
 
         let v0_remapped = staged.is_none() && has_remapped_source_coverage;

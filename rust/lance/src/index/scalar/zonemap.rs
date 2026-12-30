@@ -175,23 +175,25 @@ pub(in crate::index) async fn verify_staged_coverage(
     Ok(verified)
 }
 
+/// Older zone files lack statistics required by the current writer.
+pub(in crate::index) fn requires_version_rebuild(segment: &IndexMetadata) -> bool {
+    segment.index_version != ZoneMapIndexVersion::CURRENT as i32
+}
+
 /// Whether the sources need rebuilding to match the current format and reference settings.
 pub(in crate::index) async fn requires_rebuild_from_metadata(
     dataset: &Dataset,
     reference: &IndexMetadata,
     segments: &[&IndexMetadata],
 ) -> Result<bool> {
-    if segments
-        .iter()
-        .any(|segment| segment.index_version != ZoneMapIndexVersion::CURRENT as i32)
-    {
+    // A single-task merge can also have retired sources whose addresses
+    // are translated through tagged history. Never copy their legacy zones.
+    if segments.iter().any(|s| requires_version_rebuild(s)) {
         return Ok(true);
     }
-    // A legacy reference outside the sources only supplies append settings.
-    if reference.index_version != ZoneMapIndexVersion::CURRENT as i32
-        || segments
-            .iter()
-            .all(|segment| segment.uuid == reference.uuid)
+    if segments
+        .iter()
+        .all(|segment| segment.uuid == reference.uuid)
     {
         return Ok(false);
     }

@@ -873,17 +873,17 @@ mod tests {
                 .max_rows_per_task(Some(4))
                 .max_rows_per_segment(Some(4));
             let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-            assert_eq!(plan.tasks.len(), 2);
-            assert!(
-                plan.tasks
-                    .iter()
-                    .all(|task| { task.fragments.len() == 1 && task.old_segments.is_empty() })
-            );
-            assert_eq!(plan.merges.len(), 2);
+            // The compacted fragment is indivisible. The two appended
+            // fragments and the old owner must all participate.
+            assert_eq!(plan.tasks.len(), 3);
+            assert!(plan.tasks.iter().all(|task| task.rebuild
+                && task.fragments.len() == 1
+                && task.old_segments.is_empty()));
+            assert_eq!(plan.merges.len(), 3);
             assert!(
                 plan.merges
                     .iter()
-                    .all(|merge| { merge.old_segments.is_empty() && merge.replaces.is_empty() })
+                    .all(|merge| merge.old_segments.is_empty() && merge.replaces == [old_uuid])
             );
             options
         } else {
@@ -894,7 +894,7 @@ mod tests {
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(segments.len(), if bounded { 3 } else { 1 });
         if bounded {
-            assert!(segments.iter().any(|segment| segment.uuid == old_uuid));
+            assert!(segments.iter().all(|segment| segment.uuid != old_uuid));
         }
         assert_eq!(
             segments
@@ -1223,9 +1223,13 @@ mod tests {
                 .unwrap();
             let options = OptimizeOptions::merge(1).max_rows_per_task(Some(1));
             let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-            assert_eq!(plan.tasks.len(), 1);
-            assert_eq!(plan.tasks[0].fragments.len(), 2);
-            assert_eq!(plan.tasks[0].old_segments[0].uuid, legacy_uuid);
+            assert_eq!(plan.tasks.len(), 5);
+            assert!(
+                plan.tasks
+                    .iter()
+                    .all(|t| t.rebuild && t.fragments.len() == 1)
+            );
+            assert_eq!(plan.merges[0].replaces, [legacy_uuid]);
 
             dataset.optimize_indices(&options).await.unwrap();
             let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
