@@ -5594,7 +5594,8 @@ fn required_u32_column<'a>(
 
 /// Open a strictly memory-bounded document batch stream over `0..num_docs`.
 ///
-/// Only verified native Lance V2 readers opened from [`LanceIndexStore`] where
+/// Only verified native Lance V2 readers opened from
+/// [`crate::scalar::lance_format::LanceIndexStore`] where
 /// `reader.with_batch_size_bytes(max_window_bytes)` returns `Some(bounded)`
 /// stream via `bounded.read_range_stream(..., stream_window_rows, 1)` under
 /// active V2.0 byte-based admission. Window sizes are aligned to the default
@@ -5617,7 +5618,9 @@ async fn open_bounded_doc_stream(
 ) -> Result<std::pin::Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
     use futures::StreamExt;
 
-    if store.as_any().is::<LanceIndexStore>()
+    if store
+        .as_any()
+        .is::<crate::scalar::lance_format::LanceIndexStore>()
         && let Some(bounded) = reader.with_batch_size_bytes(max_window_bytes)
     {
         return bounded
