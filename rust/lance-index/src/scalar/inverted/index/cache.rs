@@ -1534,47 +1534,41 @@ pub(super) fn classify_canonical_singleton_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn decode_canonical_singleton_row(
-    postings: &ListArray,
-    posting_blocks: &LargeBinaryArray,
-    impact_list: Option<&ListArray>,
-    slot: usize,
-    length: u32,
-    max_score: f32,
-    posting_tail_codec: PostingTailCodec,
-    block_size: usize,
-) -> Option<(u32, u32, f32, Option<u8>)> {
-    let block_start = postings.value_offsets()[slot] as usize;
-    let block_end = postings.value_offsets()[slot + 1] as usize;
-    let posting = RawBinaryListSlot {
-        start: block_start,
-        end: block_end,
-        values: posting_blocks,
-        offsets: posting_blocks.value_offsets(),
-        bytes: posting_blocks.values().as_slice(),
-        has_nulls: posting_blocks.null_count() > 0,
-    };
-    let impact = impact_list.map(|impacts| {
-        let impact_offsets = impacts.value_offsets();
-        let impact_values = impacts.values().as_binary::<i64>();
-        RawBinaryListSlot {
-            start: impact_offsets[slot] as usize,
-            end: impact_offsets[slot + 1] as usize,
-            values: impact_values,
-            offsets: impact_values.value_offsets(),
-            bytes: impact_values.values().as_slice(),
-            has_nulls: impact_values.null_count() > 0,
+/// Hoisted slice view over a `List<LargeBinary>` column so hot row loops avoid
+/// per-row Arrow downcasts (`as_binary::<i64>()`) and null-count checks.
+#[derive(Clone, Copy)]
+struct RawBinaryListColumn<'a> {
+    list_offsets: &'a [i32],
+    values: &'a LargeBinaryArray,
+    value_offsets: &'a [i64],
+    bytes: &'a [u8],
+    has_nulls: bool,
+}
+
+impl<'a> RawBinaryListColumn<'a> {
+    #[inline]
+    fn new(list: &'a ListArray) -> Self {
+        let values = list.values().as_binary::<i64>();
+        Self {
+            list_offsets: list.value_offsets(),
+            values,
+            value_offsets: values.value_offsets(),
+            bytes: values.values().as_slice(),
+            has_nulls: values.null_count() > 0,
         }
-    });
-    classify_canonical_singleton_row(
-        length,
-        max_score,
-        posting,
-        impact,
-        posting_tail_codec,
-        block_size,
-    )
+    }
+
+    #[inline]
+    fn slot(&self, slot: usize) -> RawBinaryListSlot<'a> {
+        RawBinaryListSlot {
+            start: self.list_offsets[slot] as usize,
+            end: self.list_offsets[slot + 1] as usize,
+            values: self.values,
+            offsets: self.value_offsets,
+            bytes: self.bytes,
+            has_nulls: self.has_nulls,
+        }
+    }
 }
 
 /// Overhead charged by `LanceCache` for `Arc<T>` reference counters
@@ -2154,6 +2148,8 @@ impl PostingListGroup {
         let mut singleton_max_scores = Vec::<f32>::new();
         let mut fallback_indices = Vec::<u32>::new();
         let mut validator = validate_num_docs.map(|_| ModernPostingValidator::new(block_size));
+        let posting_col_view = RawBinaryListColumn::new(postings);
+        let impact_col_view = impact_list.map(RawBinaryListColumn::new);
 
         for slot in 0..num_rows {
             let (inline_score, inline_len) = match batch_metadata {
@@ -2192,13 +2188,11 @@ impl PostingListGroup {
             }
 
             let singleton_decoded = max_score_opt.and_then(|max_score| {
-                decode_canonical_singleton_row(
-                    postings,
-                    posting_blocks,
-                    impact_list,
-                    slot,
+                classify_canonical_singleton_row(
                     length,
                     max_score,
+                    posting_col_view.slot(slot),
+                    impact_col_view.map(|col| col.slot(slot)),
                     posting_tail_codec,
                     block_size,
                 )
