@@ -2338,9 +2338,11 @@ async fn test_a_plan_s_base_goes_when_merge_insert_compaction_covers_it() {
 async fn run_one_task(
     fixture: &Fixture,
     sstables: Vec<SsTable>,
+    join_strategy: ByReferenceJoinStrategy,
 ) -> (ByReferenceCompactionPlan, ByReferenceTaskResult) {
     let plan = plan_for(fixture, fixture.base().await, sstables)
         .split_rows(1 << 20)
+        .join_strategy(join_strategy)
         .plan()
         .await
         .unwrap()
@@ -2366,7 +2368,7 @@ async fn index_ids(fixture: &Fixture) {
 
 #[tokio::test]
 async fn test_a_sparse_batch_is_joined_through_the_key_index() {
-    let fixture = Fixture::new(&(1..=200).collect::<Vec<_>>()).await;
+    let fixture = Fixture::new(&(1..=400).collect::<Vec<_>>()).await;
     index_ids(&fixture).await;
     let mut base = (*fixture.base().await).clone();
     // The index still lists the deleted row, and no segment covers the
@@ -2374,7 +2376,7 @@ async fn test_a_sparse_batch_is_joined_through_the_key_index() {
     base.delete("id = 5").await.unwrap();
     base.append(
         RecordBatchIterator::new(
-            vec![Ok(base_batch(&(201..=260).collect::<Vec<_>>(), "base"))],
+            vec![Ok(base_batch(&(401..=460).collect::<Vec<_>>(), "base"))],
             base_schema(),
         ),
         None,
@@ -2387,16 +2389,16 @@ async fn test_a_sparse_batch_is_joined_through_the_key_index() {
             &[
                 (3, Some("gen1_3")),
                 (5, Some("gen1_5")),
-                (250, Some("gen1_250")),
+                (450, Some("gen1_450")),
                 (999, Some("gen1_999")),
             ],
         )
         .await;
-    let (plan, result) = run_one_task(&fixture, vec![gen1]).await;
+    let (plan, result) = run_one_task(&fixture, vec![gen1], ByReferenceJoinStrategy::Auto).await;
     let stats = result.stats();
     assert_eq!(stats.index_fragments, 1);
     assert_eq!(stats.index_segments, 1);
-    assert_eq!(stats.index_covered_rows, 200);
+    assert_eq!(stats.index_covered_rows, 400);
     assert_eq!(stats.index_hits, 2);
     assert_eq!(stats.scanned_rows, 60);
     assert_eq!(stats.deleted_rows, 2);
@@ -2405,11 +2407,11 @@ async fn test_a_sparse_batch_is_joined_through_the_key_index() {
         .await
         .unwrap();
     assert!(matches!(outcome, CompactByReferenceOutcome::Committed(_)));
-    let expected: Vec<(i32, Option<String>)> = (1..=260)
+    let expected: Vec<(i32, Option<String>)> = (1..=460)
         .filter(|id| *id != 5)
         .chain([5, 999])
         .map(|id| {
-            let prefix = if [3, 5, 250, 999].contains(&id) {
+            let prefix = if [3, 5, 450, 999].contains(&id) {
                 "gen1"
             } else {
                 "base"
@@ -2427,12 +2429,12 @@ async fn test_a_dense_batch_scans_the_key_column() {
     let fixture = Fixture::new(&(1..=20).collect::<Vec<_>>()).await;
     index_ids(&fixture).await;
     fixture
-        .append_unindexed(&(21..=40).collect::<Vec<_>>())
+        .append_unindexed(&(21..=2_020).collect::<Vec<_>>())
         .await;
-    // 14 keys cost more to look up than the 20 rows the index covers cost to
-    // scan.
+    // 14 keys cost less to look up than the whole split costs to scan, so the
+    // task loads the index, but more than the 20 rows the index covers.
     let values: Vec<(i32, String)> = (2..=14)
-        .chain([50])
+        .chain([5_000])
         .map(|id| (id, format!("gen1_{id}")))
         .collect();
     let rows: Vec<(i32, Option<&str>)> = values
@@ -2440,17 +2442,22 @@ async fn test_a_dense_batch_scans_the_key_column() {
         .map(|(id, value)| (*id, Some(value.as_str())))
         .collect();
     let gen1 = fixture.sstable(1, &rows).await;
-    let (_, result) = run_one_task(&fixture, vec![gen1]).await;
+    let (_, result) = run_one_task(&fixture, vec![gen1], ByReferenceJoinStrategy::Auto).await;
     let stats = result.stats();
     assert_eq!(stats.index_fragments, 0);
     assert_eq!(stats.index_covered_rows, 20);
-    assert_eq!(stats.scanned_rows, 40);
+    assert_eq!(stats.scanned_rows, 2_020);
     assert_eq!(stats.deleted_rows, 13);
 }
 
 /// The sparse batch's task and the rows after its commit, joined through the
 /// key index when `indexed`, by a scan otherwise.
 async fn sparse_batch(indexed: bool) -> (ByReferenceTaskResult, Vec<(i32, Option<String>)>) {
+    let join_strategy = if indexed {
+        ByReferenceJoinStrategy::Probe
+    } else {
+        ByReferenceJoinStrategy::Scan
+    };
     let fixture = Fixture::new(&(1..=200).collect::<Vec<_>>()).await;
     if indexed {
         index_ids(&fixture).await;
@@ -2480,7 +2487,7 @@ async fn sparse_batch(indexed: bool) -> (ByReferenceTaskResult, Vec<(i32, Option
             ],
         )
         .await;
-    let (plan, result) = run_one_task(&fixture, vec![gen1]).await;
+    let (plan, result) = run_one_task(&fixture, vec![gen1], join_strategy).await;
     let outcome = commit_compaction_by_reference(fixture.base().await, plan, vec![result.clone()])
         .await
         .unwrap();
@@ -2499,20 +2506,35 @@ async fn test_the_index_and_the_scan_replace_the_same_rows() {
     assert_eq!(probed_rows, scanned_rows);
 }
 
+/// The last two cases scale measured joins over 16 segments down, keeping
+/// keys x segments against covered rows x (16 + key bytes): with 100K keys
+/// over 195M rows the lookup was faster, and with 9.06M keys over 159M rows
+/// it took 5.8-8.2 times the scan.
+#[rstest::rstest]
+#[case::one_segment_sparse(100, 4, 1, 10_000, true)]
+#[case::one_segment_dense(100, 4, 1, 4_000, false)]
+#[case::four_segments_sparse(100, 4, 4, 50_000, true)]
+#[case::many_segments(100, 4, 64, 50_000, false)]
+#[case::round_at_100k_keys(100, 19, 16, 195_000, true)]
+#[case::round_at_9m_keys(1_000, 19, 16, 17_500, false)]
 #[tokio::test]
-async fn test_the_index_probe_pays_by_keys_segments_and_covered_rows() {
+async fn test_the_index_probe_pays_by_keys_segments_and_covered_rows(
+    #[case] key_count: u32,
+    #[case] key_bytes: usize,
+    #[case] segments: u64,
+    #[case] covered_rows: u64,
+    #[case] pays: bool,
+) {
     let fixture = Fixture::new(&[1]).await;
     let base = fixture.base().await;
     let id = base.schema().field("id").unwrap().id;
     let mut keys = BatchKeys::new(&base, &[id]).unwrap();
-    for key in 0..100u32 {
-        keys.keys.insert(key.to_be_bytes().into(), 0);
+    for key in 0..key_count {
+        let mut bytes = vec![0u8; key_bytes];
+        bytes[..4].copy_from_slice(&key.to_be_bytes());
+        keys.keys.insert(bytes.into(), 0);
     }
-    // 100 four-byte keys: a lookup per segment costs 3,300, a scan 20 per row.
-    assert!(index_probe_pays(&keys, 1, 1_000));
-    assert!(!index_probe_pays(&keys, 1, 165));
-    assert!(index_probe_pays(&keys, 4, 10_000));
-    assert!(!index_probe_pays(&keys, 64, 10_000));
+    assert_eq!(index_probe_pays(&keys, segments, covered_rows), pays);
 }
 
 /// A table at `{dir}/table` whose MemWAL root is the base registered at

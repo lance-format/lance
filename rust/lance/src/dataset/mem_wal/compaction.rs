@@ -3104,10 +3104,10 @@ fn split_fragments(fragments: &[Fragment], split_rows: u64) -> Vec<Vec<u64>> {
 }
 
 /// Cost of looking one key up in one index segment, in units of one key byte
-/// scanned. Calibrated on sustained ingest of three corpora with 8 to 49 byte
-/// string keys and warm index caches: a lookup costs 0.15-0.21 us per key and
-/// segment, a scan about 6 ns per row-format key byte plus 0.1 us per row.
-const INDEX_PROBE_KEY_COST: u64 = 33;
+/// scanned. Set from lookups with warm index caches on tables of 140-390M rows.
+/// It underprices a cold lookup in one or a few large segments, which reads
+/// most index pages whatever the number of keys.
+const INDEX_PROBE_KEY_COST: u64 = 1_000;
 /// Cost of scanning one row of the key column beyond its key bytes, in the
 /// same units.
 const SCAN_ROW_COST: u64 = 16;
