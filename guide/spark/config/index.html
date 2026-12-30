@@ -475,6 +475,12 @@ and namespace-specific options:</p>
 <td>✗</td>
 <td>Reconstruct namespace clients on executors for scans and <a href="../operations/ddl/optimize/#execution-and-storage-credentials">OPTIMIZE</a>, subject to the namespace implementation's worker policy. Default: <code>true</code>.</td>
 </tr>
+<tr>
+<td><code>spark.sql.catalog.{name}.enable_stable_row_ids</code></td>
+<td>Boolean</td>
+<td>✗</td>
+<td>Enable stable row IDs by default for newly created tables in this catalog. Overridable per table with <code>TBLPROPERTIES</code> or <code>.tableProperty(...)</code>; existing tables always inherit from the Lance manifest. Default: <code>false</code>.</td>
+</tr>
 </tbody>
 </table>
 <h2 id="distributed-search">Distributed Search<a class="headerlink" href="#distributed-search" title="Permanent link">&para;</a></h2>

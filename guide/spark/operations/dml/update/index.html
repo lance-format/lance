@@ -321,6 +321,13 @@
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">SET</span><span class="w"> </span><span class="n">tags</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">ARRAY</span><span class="p">(</span><span class="s1">'ios'</span><span class="p">,</span><span class="w"> </span><span class="s1">'mobile'</span><span class="p">)</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">event_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1001</span><span class="p">;</span>
 </span></code></pre></div>
+<div class="admonition note">
+<p class="admonition-title">Stable Row IDs</p>
+<p>On tables with <code>enable_stable_row_ids = true</code>, <code>UPDATE</code> and <code>MERGE INTO</code> preserve <code>_rowid</code>
+and <code>_row_created_at_version</code> for updated rows while advancing <code>_row_last_updated_at_version</code>
+to the commit version. See <a href="../../ddl/create-table/#stable-row-ids">CREATE TABLE</a> and
+<a href="../../ddl/alter-table/#enable-stable-row-ids">ALTER TABLE</a>.</p>
+</div>
       </article>
 
       <div class="ld-pagenav">
