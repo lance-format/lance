@@ -33,7 +33,7 @@ To recover, upgrade the writers, then rebuild the index with its original option
   an `Index` arm. Python callers that validate the `strategy` field in
   `analyze_plan_report()` should accept `"index"` with `partition_mode` set to `None`.
 
-    **Known limitation for partially indexed tables.** IndexJoin builds an in-memory
+  **Known limitation for partially indexed tables.** IndexJoin builds an in-memory
   map of unindexed rows and rows whose indexed keys are stale. The 50 MiB
   planning threshold applies to the estimated size. When the key width is
   unknown, Lance assumes 256 bytes per variable-width key. Long keys can push
@@ -41,17 +41,17 @@ To recover, upgrade the writers, then rebuild the index with its original option
   previously succeeded can exhaust a bounded pool or consume excessive memory
   with an unbounded pool.
 
-    Run `optimize_indices` to improve index coverage, or retry the merge with
+  Run `optimize_indices` to improve index coverage, or retry the merge with
   `.use_index_join(false)` in Rust or `.use_index_join(False)` in Python to keep
   the legacy index probe available.
 
-    **More files from small upserts on tables with stable row IDs.** An IndexJoin
+  **More files from small upserts on tables with stable row IDs.** An IndexJoin
   merge that can both update and insert writes updated and inserted rows to
   separate data files, which bounds how much it buffers. A small upsert that
   previously wrote one file can now write two. Compact the table as usual, or use
   the same `use_index_join` option to keep a single file.
 
-    **Staged merges that spill row lineage no longer rebase.** On tables with
+  **Staged merges that spill row lineage no longer rebase.** On tables with
   `lance.row_lineage.spill` enabled, an indexed merge in a staged transaction can
   now spill the lineage of updated rows, as an unindexed merge already could. The
   transaction then conflicts with a concurrent commit. Commit retries cannot
