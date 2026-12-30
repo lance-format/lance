@@ -1538,6 +1538,14 @@ impl DecodeProbe {
         }
         .boxed()
     }
+
+    pub(super) fn polls(&self) -> usize {
+        self.polls.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn peak(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
+    }
 }
 
 /// Records each `take_record_batch` invocation in budgeted chunked gather so

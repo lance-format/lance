@@ -4360,7 +4360,6 @@ dependencies = [
  "lance-arrow",
  "lance-bitpacking",
  "lance-core",
- "lance-datafusion",
  "lance-datafusion-exec",
  "lance-derive",
  "lance-encoding",

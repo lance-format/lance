@@ -1078,7 +1078,7 @@ def _coerce_query_vector(
             ), dim
         if (
             _check_for_numpy(query)
-            and type(query) is np.ndarray
+            and (type(query) is np.ndarray or type(query) is np.memmap)
             and query.ndim == 2
             and (
                 query.dtype == np.int8

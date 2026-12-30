@@ -23,7 +23,9 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, future};
 use lance_io_ffi::abi::{FfiHeader, FfiProvider, FfiStr};
-use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
+use lance_io_ffi::export::{
+    ExportProvider, ExportStore, ExportedProvider, InvalidArgumentError, OpenStoreRequest,
+};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{
@@ -235,6 +237,11 @@ impl ExportProvider for FixtureProvider {
                 path: request.url,
                 source: format!("denied by the fixture: {reason}").into(),
             });
+        }
+        if let Some(reason) = request.storage_options.get("fixture.invalid") {
+            return Err(
+                InvalidArgumentError::new(format!("rejected by the fixture: {reason}")).into(),
+            );
         }
         let store = FixtureStore {
             inner: LocalFileSystem::new_with_prefix(&self.root)?,
