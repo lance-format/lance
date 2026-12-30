@@ -246,17 +246,20 @@ impl ExecutionPlanMetricsSetExt for ExecutionPlanMetricsSet {
 pub const IOPS_METRIC: &str = "iops";
 pub const REQUESTS_METRIC: &str = "requests";
 pub const BYTES_READ_METRIC: &str = "bytes_read";
-/// Summed time index-file reads waited for a cloud store to start responding.
+/// Summed time an operator's reads waited for a cloud store to start responding.
 /// Reads overlap, so this can exceed the time the operator took.
-pub const INDEX_READ_RESPONSE_TIME_METRIC: &str = "index_read_response_time";
-/// Summed time index-file reads spent downloading after the response started.
-pub const INDEX_READ_BODY_TIME_METRIC: &str = "index_read_body_time";
-/// Longest single index-file download, from request to last byte.
-pub const INDEX_READ_MAX_TIME_NS_METRIC: &str = "index_read_max_time_ns";
-/// Longest time one index-file download went without receiving anything. Close
-/// to [`INDEX_READ_MAX_TIME_NS_METRIC`] if a download froze, and far below it if
+///
+/// Like [`IOPS_METRIC`], the read timings cover data files as well as index
+/// files: an index search can take rows directly instead of searching partitions.
+pub const READ_RESPONSE_TIME_METRIC: &str = "read_response_time";
+/// Summed time those reads spent downloading after the response started.
+pub const READ_BODY_TIME_METRIC: &str = "read_body_time";
+/// Longest single download, from request to last byte.
+pub const READ_MAX_TIME_NS_METRIC: &str = "read_max_time_ns";
+/// Longest time one download went without receiving anything. Close
+/// to [`READ_MAX_TIME_NS_METRIC`] if a download froze, and far below it if
 /// the longest download was slow throughout.
-pub const INDEX_READ_MAX_GAP_TIME_NS_METRIC: &str = "index_read_max_gap_time_ns";
+pub const READ_MAX_GAP_TIME_NS_METRIC: &str = "read_max_gap_time_ns";
 pub const INDICES_LOADED_METRIC: &str = "indices_loaded";
 pub const PARTS_LOADED_METRIC: &str = "parts_loaded";
 pub const PARTITIONS_RANKED_METRIC: &str = "partitions_ranked";

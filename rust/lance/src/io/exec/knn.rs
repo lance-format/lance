@@ -4602,9 +4602,8 @@ mod tests {
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts};
     use lance_datafusion::utils::{
-        FIND_PARTITIONS_ELAPSED_METRIC, INDEX_READ_BODY_TIME_METRIC,
-        INDEX_READ_MAX_GAP_TIME_NS_METRIC, INDEX_READ_MAX_TIME_NS_METRIC,
-        INDEX_READ_RESPONSE_TIME_METRIC,
+        FIND_PARTITIONS_ELAPSED_METRIC, READ_BODY_TIME_METRIC, READ_MAX_GAP_TIME_NS_METRIC,
+        READ_MAX_TIME_NS_METRIC, READ_RESPONSE_TIME_METRIC,
     };
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_derive::async_trait;
@@ -7537,14 +7536,14 @@ mod tests {
         );
 
         let longest = |stats: &ExecutionSummaryCounts, name: &str| stats.all_counts[name];
-        let cold_max = longest(&cold, INDEX_READ_MAX_TIME_NS_METRIC);
-        let cold_gap = longest(&cold, INDEX_READ_MAX_GAP_TIME_NS_METRIC);
+        let cold_max = longest(&cold, READ_MAX_TIME_NS_METRIC);
+        let cold_gap = longest(&cold, READ_MAX_GAP_TIME_NS_METRIC);
         assert!(
             0 < cold_gap && cold_gap <= cold_max,
             "{cold_gap} of {cold_max}"
         );
-        let cold_total = cold.all_times[INDEX_READ_RESPONSE_TIME_METRIC]
-            + cold.all_times[INDEX_READ_BODY_TIME_METRIC];
+        let cold_total =
+            cold.all_times[READ_RESPONSE_TIME_METRIC] + cold.all_times[READ_BODY_TIME_METRIC];
         assert!(cold_total >= cold_max, "{cold_total} < {cold_max}");
 
         // Warm: the same query on the same dataset finds every partition it
@@ -7562,7 +7561,7 @@ mod tests {
             "warm search should report no index-file I/O, got bytes_read={}",
             warm.bytes_read
         );
-        assert_eq!(longest(&warm, INDEX_READ_MAX_TIME_NS_METRIC), 0);
+        assert_eq!(longest(&warm, READ_MAX_TIME_NS_METRIC), 0);
         // Cache hits eliminate I/O, not query preparation or distance/TopK work.
         for stats in [&cold, &warm] {
             for name in [
@@ -7676,10 +7675,15 @@ mod tests {
 
         let fixture = NprobesTestFixture::new(100, 1).await;
         let q = fixture.get_centroid(0);
+        // Reads files through the cloud reader, which times its downloads.
+        let uri = format!(
+            "file-object-store://{}",
+            fixture._tmp_dir.as_str().replace('\\', "/")
+        );
+        let dataset = Dataset::open(&uri).await.unwrap();
 
         // Cold: a freshly opened dataset must show real index-file I/O.
-        let cold = fixture
-            .dataset
+        let cold = dataset
             .scan()
             .nearest("vector", q.as_ref(), 10)
             .unwrap()
@@ -7694,10 +7698,13 @@ mod tests {
         // operator -- the value this part of the change adds.
         assert_ne!(node_metric(&cold, "ANNIvfPartition", "bytes_read"), "0");
         assert_ne!(node_metric(&cold, "ANNIvfPartition", "iops"), "0");
+        // This operator only opens the index, so its timings are the open's.
+        for metric in [READ_MAX_TIME_NS_METRIC, READ_MAX_GAP_TIME_NS_METRIC] {
+            assert_ne!(node_metric(&cold, "ANNIvfPartition", metric), "0");
+        }
 
         // Warm: same query, everything cache-resident -> zero index-file I/O.
-        let warm = fixture
-            .dataset
+        let warm = dataset
             .scan()
             .nearest("vector", q.as_ref(), 10)
             .unwrap()
@@ -7707,6 +7714,10 @@ mod tests {
             .unwrap();
         assert_eq!(node_metric(&warm, "ANNSubIndex", "bytes_read"), "0");
         assert_eq!(node_metric(&warm, "ANNIvfPartition", "bytes_read"), "0");
+        assert_eq!(
+            node_metric(&warm, "ANNIvfPartition", READ_MAX_TIME_NS_METRIC),
+            "0"
+        );
     }
 
     #[rstest]

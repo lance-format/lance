@@ -795,6 +795,7 @@ pub async fn probe_vector_segment_compatibility(
         file_owner: None,
         resident_columns_handle: None,
         io_stats: None,
+        open_timings: None,
         disable_resident_columns: true,
         validate_quantizer_at_open: true,
     };
