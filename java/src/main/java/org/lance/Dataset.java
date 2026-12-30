@@ -39,11 +39,13 @@ import org.lance.index.scalar.ZoneStats;
 import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.RefinedVectorCandidate;
 import org.lance.index.vector.VectorIndexCandidates;
+import org.lance.ipc.CheckedIndexedBm25;
 import org.lance.ipc.DataStatistics;
 import org.lance.ipc.FragmentSlice;
 import org.lance.ipc.FtsGlobalStatistics;
 import org.lance.ipc.FtsQueryOptions;
 import org.lance.ipc.FullTextQuery;
+import org.lance.ipc.IndexedBm25Options;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 import org.lance.memwal.InitializeMemWalParams;
@@ -2848,6 +2850,46 @@ public class Dataset implements Closeable {
 
   private native byte[] nativeGetFtsGlobalStatistics(
       FullTextQuery query, Optional<String> indexName);
+
+  /**
+   * Imports trusted global BM25 statistics for repeated searches of assigned index segments.
+   *
+   * <p>Use the original exact, unboosted AND/OR Match on a single top-level UTF-8 column, at row
+   * granularity. The native importer checks the pinned dataset version, column, named index, and
+   * its complete committed segment set. V1 statistics do not identify the source query, analyzer,
+   * or immutable revision. Keep the original query, statistics, and producer's snapshot identity
+   * together in trusted transport.
+   *
+   * <pre>{@code
+   * FullTextQuery query = FullTextQuery.match("apple", "text");
+   * FtsQueryOptions index = FtsQueryOptions.builder().indexName("text_idx").build();
+   * IndexedBm25Options options = IndexedBm25Options.builder()
+   *     .indexName("text_idx")
+   *     .statistics(dataset.getFtsGlobalStatistics(query, index))
+   *     .expectedSnapshotIdentity(dataset.getSnapshotIdentity().orElseThrow())
+   *     .build();
+   * try (CheckedIndexedBm25 context = worker.prepareIndexedBm25(query, options);
+   *      ArrowReader reader = context.searchIndexedSegments(context.getSegmentOrder(), 10)) {
+   *   while (reader.loadNextBatch()) {
+   *     VectorSchemaRoot batch = reader.getVectorSchemaRoot();
+   *     // Merge the candidates across workers.
+   *   }
+   * }
+   * }</pre>
+   *
+   * @return a process-local context bound to the checked snapshot. Close readers and the context
+   *     before closing this dataset.
+   */
+  public CheckedIndexedBm25 prepareIndexedBm25(FullTextQuery query, IndexedBm25Options options) {
+    Preconditions.checkNotNull(query, "query must not be null");
+    Preconditions.checkNotNull(options, "options must not be null");
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      return nativePrepareIndexedBm25(query, options);
+    }
+  }
+
+  private native CheckedIndexedBm25 nativePrepareIndexedBm25(
+      FullTextQuery query, IndexedBm25Options options);
 
   /**
    * Describe indices on this dataset filtered by criteria.
