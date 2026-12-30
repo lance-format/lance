@@ -512,7 +512,7 @@ impl PyRewriteResult {
             .collect::<PyResult<Vec<String>>>()?
             .join(", ");
         let new_fragment_reprs: String = self
-            .original_fragments(py)?
+            .new_fragments(py)?
             .iter()
             .map(|f| f.call_method0("__repr__")?.extract())
             .collect::<PyResult<Vec<String>>>()?

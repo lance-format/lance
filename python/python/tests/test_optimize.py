@@ -4,7 +4,6 @@ import json
 import multiprocessing
 import pickle
 import random
-import re
 import shutil
 import uuid
 from contextlib import contextmanager
@@ -1765,9 +1764,9 @@ def test_dataset_distributed_optimize(tmp_path: Path, version):
         for fragment in result.new_fragments
         for file in fragment.files
     } == {exact}
-    assert re.match(
-        r"RewriteResult\(read_version=1, new_fragments=\[.+\], old_fragments=\[.+\]\)",
-        repr(result),
+    assert repr(result) == (
+        f"RewriteResult(read_version=1, new_fragments={result.new_fragments!r}, "
+        f"old_fragments={task.fragments!r})"
     )
 
     metrics = Compaction.commit(dataset, [result])
