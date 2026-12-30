@@ -371,6 +371,87 @@ class LanceScannerFullTextSearchTest {
   }
 
   @Test
+  void testTotalHitsBelongToEachPageExecution() throws Exception {
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .fullTextQuery(FullTextQuery.match("hello world", "doc"))
+            .offset(1)
+            .limit(1)
+            .build();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full");
+        LanceScanner scanner = dataset.newScan(options);
+        ScanResult exact = scanner.scanBatchesWithTotalHits();
+        ArrowReader ordinary = scanner.scanBatches()) {
+      List<Integer> page = readIds(ordinary);
+      assertEquals(1, page.size());
+      assertThrows(IllegalStateException.class, exact::getTotalHits);
+      // Three rows match, including two that contain both terms.
+      for (long cap : List.of(2L, 3L, 4L)) {
+        try (ScanResult capped = scanner.scanBatchesWithTotalHits(cap)) {
+          assertEquals(page, readIds(capped.getReader()));
+          TotalHits hits = capped.getTotalHits();
+          assertEquals(Math.min(cap, 3), hits.getValue());
+          assertEquals(cap <= 3 ? "gte" : "eq", hits.getRelation().toRustString());
+        }
+      }
+      assertEquals(page, readIds(exact.getReader()));
+      assertEquals(3, exact.getTotalHits().getValue());
+      assertEquals(HitRelation.EXACT, exact.getTotalHits().getRelation());
+    }
+  }
+
+  @Test
+  void testTotalHitsOnEmptyPages() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "partial")) {
+      // The only exact raw token "hello" is in the unindexed second fragment.
+      ScanOptions scan =
+          new ScanOptions.Builder()
+              .fullTextQuery(
+                  FullTextQuery.match("hello", "doc"),
+                  FtsQueryOptions.builder().indexName("raw_idx").build())
+              .limit(0)
+              .build();
+      try (LanceScanner scanner = dataset.newScan(scan);
+          ScanResult result = scanner.scanBatchesWithTotalHits()) {
+        assertTrue(readIds(result.getReader()).isEmpty());
+        assertEquals(1, result.getTotalHits().getValue());
+      }
+      ScanOptions scalar = new ScanOptions.Builder().filter("id >= 2").offset(2).limit(1).build();
+      try (LanceScanner scanner = dataset.newScan(scalar);
+          ScanResult result = scanner.scanBatchesWithTotalHits(2)) {
+        assertTrue(readIds(result.getReader()).isEmpty());
+        assertEquals(2, result.getTotalHits().getValue());
+        assertEquals(HitRelation.GREATER_THAN_OR_EQUAL, result.getTotalHits().getRelation());
+      }
+    }
+  }
+
+  @Test
+  void testTotalHitsCancellationAndInvalidRequests() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full");
+        LanceScanner scanner = dataset.newScan()) {
+      assertThrows(IllegalArgumentException.class, () -> scanner.scanBatchesWithTotalHits(0));
+      assertThrows(IllegalArgumentException.class, () -> scanner.scanBatchesWithTotalHits(-1));
+      ScanResult cancelled = scanner.scanBatchesWithTotalHits();
+      cancelled.close();
+      cancelled.close();
+      assertThrows(IllegalStateException.class, cancelled::getTotalHits);
+      assertThrows(IllegalStateException.class, cancelled::getReader);
+
+      ScanOptions phrase =
+          new ScanOptions.Builder()
+              .fullTextQuery(FullTextQuery.phrase("hello world", "doc"))
+              .build();
+      try (LanceScanner unsupported = dataset.newScan(phrase)) {
+        assertThrows(UnsupportedOperationException.class, unsupported::scanBatchesWithTotalHits);
+      }
+    }
+  }
+
+  @Test
   void testPhraseQuery() throws Exception {
     runFtsQuery("memory://fts_java_phrase", FullTextQuery.phrase("hello world", "doc", 0), 1L);
   }

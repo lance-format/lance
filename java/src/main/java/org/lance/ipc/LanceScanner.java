@@ -185,6 +185,54 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
   }
 
   /**
+   * Opens a page and counts all visible matches on the same snapshot before offset and limit.
+   * Supports deterministic scalar scans and single-column, row-level exact term or positive OR text
+   * queries with an optional scalar prefilter. Exact counting may read additional data. Use {@link
+   * #scanBatches()} to skip counting.
+   *
+   * <p>Read through the end of the stream, even for a zero limit, before calling {@link
+   * ScanResult#getTotalHits()}. For example, to request only a count:
+   *
+   * <pre>{@code
+   * ScanOptions scan = new ScanOptions.Builder().filter("id > 0").limit(0).build();
+   * try (LanceScanner scanner = dataset.newScan(scan);
+   *      ScanResult result = scanner.scanBatchesWithTotalHits()) {
+   *   while (result.getReader().loadNextBatch()) {
+   *     // Advance to the end of the empty page.
+   *   }
+   *   long count = result.getTotalHits().getValue();
+   * }
+   * }</pre>
+   *
+   * @throws UnsupportedOperationException if the scan cannot provide a total, e.g. vector search
+   */
+  public ScanResult scanBatchesWithTotalHits() {
+    return openWithTotalHits(0);
+  }
+
+  /**
+   * Like {@link #scanBatchesWithTotalHits()}, but counts only up to a positive threshold. This does
+   * not change the page. For example, {@code scanner.scanBatchesWithTotalHits(100)} reports the
+   * exact count below 100 and {@code (100, GREATER_THAN_OR_EQUAL)} for 100 or more matches.
+   *
+   * @throws IllegalArgumentException if upTo is not positive
+   * @throws UnsupportedOperationException if the scan cannot provide a total
+   */
+  public ScanResult scanBatchesWithTotalHits(long upTo) {
+    Preconditions.checkArgument(upTo > 0, "upTo must be positive, got %s", upTo);
+    return openWithTotalHits(upTo);
+  }
+
+  private ScanResult openWithTotalHits(long upTo) {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
+      return new ScanResult(this, upTo);
+    } catch (IOException e) {
+      throw new LanceException("Failed to open scan with total hits", e);
+    }
+  }
+
+  /**
    * Export this scan's results into a caller-owned Arrow C stream identified by its memory address,
    * using the Arrow C Data Interface release callback to transfer ownership.
    *

@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use crate::arrow_compat::{aggregate_input, widen_stream_for_java, widened_schema};
-use crate::error::{Error, Result};
+use crate::error::{Error, JavaExceptionClass, Result, catch_panic};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{FromJObjectWithEnv, import_vec_from_method, import_vec_to_rust};
 use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
@@ -19,8 +20,9 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::scanner::{
     AggregateExpr, AggregateSplitPlan, ColumnOrdering, DatasetRecordBatchStream,
     ExecutionStatsCallback, ExecutionSummaryCounts, FragmentSlice, IndexSplitPolicy,
-    LateMaterialization, MaterializationStyle, OrderedIndexMode, PartialScanOptions, Scanner,
-    SplitOptions, scan_partial_state_with_options,
+    LateMaterialization, MaterializationStyle, MetadataExecutionError, MetadataHandle,
+    MetadataRequest, OrderedIndexMode, PartialScanOptions, Scanner, SplitOptions, TrackTotalHits,
+    scan_partial_state_with_options,
 };
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
@@ -32,7 +34,7 @@ use lance_index::scalar::inverted::{
     },
 };
 use lance_io::ffi::to_ffi_arrow_array_stream;
-use lance_io::stream::reader_to_stream;
+use lance_io::stream::{RecordBatchStream, reader_to_stream};
 use lance_linalg::distance::DistanceType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use uuid::Uuid;
@@ -959,6 +961,82 @@ fn inner_open_stream(env: &mut JNIEnv, j_scanner: JObject, stream_addr: jlong) -
     export_stream(scanner.open_stream()?, stream_addr)
 }
 
+const NATIVE_METADATA: &str = "nativeMetadataHandle";
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_ScanResult_nativeOpen(
+    mut env: JNIEnv,
+    obj: JObject,
+    j_scanner: JObject,
+    stream_addr: jlong,
+    up_to: jlong,
+) {
+    let result = catch_panic("opening scan with total hits", || {
+        check_output_stream(stream_addr)?;
+        let scanner = scanner_ref(&mut env, j_scanner)?;
+        // The no-argument overload requests an exact count with zero. Explicit caps are positive.
+        let cap = u64::try_from(up_to)
+            .map_err(|_| Error::input_error(format!("upTo must be positive, got {up_to}")))?;
+        let mode = NonZeroU64::new(cap).map_or(TrackTotalHits::Exact, TrackTotalHits::UpTo);
+        scanner.reset_stats();
+        let request = MetadataRequest::new().track_total_hits(mode);
+        let stream =
+            block_on(scanner.inner.try_into_stream_with_metadata(request)).map_err(|error| {
+                match error {
+                    MetadataExecutionError::UnsupportedMetadata(reason) => {
+                        Error::unsupported_error(reason)
+                    }
+                    MetadataExecutionError::Execution(source) => Error::from(source),
+                    other => Error::runtime_error(other.to_string()),
+                }
+            })?;
+        // SAFETY: ScanResult owns this handle and releases it on close or failed initialization.
+        unsafe { env.set_rust_field(obj, NATIVE_METADATA, stream.metadata_handle()) }?;
+        export_stream(stream, stream_addr)
+    });
+    ok_or_throw_without_return!(env, result);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_ScanResult_nativeGetTotalHits<'local>(
+    mut env: JNIEnv<'local>,
+    obj: JObject<'local>,
+) -> JObject<'local> {
+    let result = catch_panic("reading total hits", || {
+        let hits = {
+            // SAFETY: ScanResult synchronizes access and close on the same monitor.
+            let handle =
+                unsafe { env.get_rust_field::<_, _, MetadataHandle>(obj, NATIVE_METADATA) }?;
+            handle
+                .metadata()
+                .map_err(|e| Error::new(e.to_string(), JavaExceptionClass::IllegalStateException))?
+                .total_hits
+                .ok_or_else(|| Error::runtime_error("Missing requested total hits".into()))?
+        };
+        let value = jlong::try_from(hits.value).map_err(|_| {
+            Error::runtime_error(format!(
+                "Total hits {} exceeds Java's long range",
+                hits.value
+            ))
+        })?;
+        let relation = env.new_string(hits.relation.as_str())?;
+        Ok(env.new_object(
+            "org/lance/ipc/TotalHits",
+            "(JLjava/lang/String;)V",
+            &[value.into(), (&relation).into()],
+        )?)
+    });
+    ok_or_throw_with_return!(env, result, JObject::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_ScanResult_nativeClose(mut env: JNIEnv, obj: JObject) {
+    // SAFETY: the Java monitor serializes close with access. Taking the field clears it.
+    let result: Result<MetadataHandle> =
+        unsafe { env.take_rust_field(obj, NATIVE_METADATA) }.map_err(Into::into);
+    ok_or_throw_without_return!(env, result);
+}
+
 fn check_output_stream(stream_addr: jlong) -> Result<()> {
     if stream_addr == 0 {
         return Err(Error::input_error(
@@ -995,7 +1073,10 @@ fn check_output_stream(stream_addr: jlong) -> Result<()> {
     Ok(())
 }
 
-fn export_stream(record_batch_stream: DatasetRecordBatchStream, stream_addr: jlong) -> Result<()> {
+fn export_stream(
+    record_batch_stream: impl RecordBatchStream + Unpin + 'static,
+    stream_addr: jlong,
+) -> Result<()> {
     let ffi_stream = to_ffi_arrow_array_stream(
         widen_stream_for_java(record_batch_stream),
         RT.handle().clone(),
