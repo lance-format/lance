@@ -990,23 +990,26 @@ impl Schema {
         self.fields.iter_mut().for_each(|f| f.reset_id());
     }
 
-    /// Create a new schema by adding fields to the end of this schema
+    /// Append fields in the supplied order, leaving the schema unchanged on error.
     pub fn extend(&mut self, fields: &[ArrowField]) -> Result<()> {
         let new_fields = fields
             .iter()
             .map(Field::try_from)
             .collect::<Result<Vec<_>>>()?;
-        self.fields.extend(new_fields);
-        // Validate this addition does not create any duplicate field names
-        let field_names = self.fields.iter().map(|f| &f.name).collect::<HashSet<_>>();
-        if field_names.len() != self.fields.len() {
-            Err(Error::internal(format!(
+        let mut names = HashSet::with_capacity(self.fields.len() + new_fields.len());
+        if self
+            .fields
+            .iter()
+            .chain(&new_fields)
+            .any(|field| !names.insert(&field.name))
+        {
+            return Err(Error::internal(format!(
                 "Attempt to add fields [{:?}] would lead to duplicate field names",
                 fields.iter().map(|f| f.name()).collect::<Vec<_>>()
-            )))
-        } else {
-            Ok(())
+            )));
         }
+        self.fields.extend(new_fields);
+        Ok(())
     }
 
     /// Merge this schema from the other schema.
@@ -3580,6 +3583,20 @@ mod tests {
         assert!(schema.try_assign_new_table_field_ids().is_err());
     }
 
+    #[rstest]
+    #[case::existing_field("a")]
+    #[case::incoming_field("b")]
+    fn test_extend_preserves_schema_on_duplicate_name(#[case] duplicate: &str) {
+        let field = |name: &str| ArrowField::new(name, DataType::Int32, false);
+        let mut schema = Schema::try_from(&ArrowSchema::new(vec![field("a")])).unwrap();
+        let before = schema.clone();
+
+        let err = schema.extend(&[field("b"), field(duplicate)]).unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("duplicate field names"));
+        assert_eq!(schema, before);
+    }
+
     #[test]
     fn test_merge_arrow_schema() {
         let arrow_schema = ArrowSchema::new(vec![
@@ -3906,10 +3923,11 @@ mod tests {
         let out_of_order = Schema::try_from(&out_of_order).unwrap();
         assert!(!out_of_order.compare_with_options(&expected, &options));
         assert_eq!(
-            subschema.explain_difference(&expected, &options),
+            out_of_order.explain_difference(&expected, &options),
             Some(
-                "fields did not match, missing=[a], unexpected=[], `b` had mismatched \
-                 children: fields did not match, missing=[b.f3], unexpected=[]"
+                "fields in different order, expected: [a, b, c], actual: [c, b, a], \
+                 `b` had mismatched children: fields in different order, \
+                 expected: [f1, f2, f3], actual: [f3, f2, f1]"
                     .to_string()
             )
         );
