@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::TryStreamExt;
 use lance_derive::async_trait;
 use lance_file::{
@@ -11,28 +11,31 @@ use lance_file::{
         encoding::write_schema_dictionaries, writer::ManifestProvider as V1ManifestProvider,
     },
 };
-use lance_io::storage::Path;
-use prost::Message;
+use prost::{Message, encoding::WireType};
 use rayon::prelude::*;
-use std::collections::HashMap;
-use std::{ops::Range, sync::Arc};
+use std::{collections::HashMap, error::Error as _, ops::Range, sync::Arc};
 use tokio::io::AsyncWriteExt;
 use tracing::instrument;
 
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_io::{
-    storage::Storage,
-    traits::{WriteExt, Writer},
+    storage::{Error as StorageError, GetOptions, Path, Storage, strong_etag},
+    traits::{Reader, WriteExt, Writer},
     utils::{ChunkedBuf, METADATA_READ_CHUNK_SIZE, read_message, read_range_in_chunks_u64},
 };
 
-use crate::feature_flags::CoveringContract;
-use crate::format::{
-    DataStorageFormat, Fragment, IndexMetadata, MAGIC, Manifest, Transaction, pb,
-    pb_manifest_without_fragments,
+use crate::feature_flags::{
+    CoveringContract, ensure_supported_reader_flags, validate_paired_feature_flag_words,
 };
+use crate::format::{
+    DataStorageFormat, Fragment, IndexMetadata, MAGIC, Manifest, Transaction as InlineTransaction,
+    pb, pb_manifest_without_fragments,
+};
+use crate::transaction::Transaction;
 
 use super::commit::ManifestLocation;
+
+const MANIFEST_TAIL_SIZE: u64 = 64 * 1024;
 
 /// Read the raw Manifest protobuf from a URI.
 ///
@@ -71,7 +74,6 @@ async fn read_manifest_tail(
     path: &Path,
     known_size: Option<u64>,
 ) -> Result<(Bytes, u64, u64)> {
-    const PREFETCH_SIZE: u64 = 64 * 1024;
     let size_hint = known_size.filter(|&size| size >= 16);
     let mut can_refresh_size = size_hint.is_some();
     let mut file_size = match size_hint {
@@ -86,7 +88,7 @@ async fn read_manifest_tail(
                 format!("Invalid format: manifest is only {file_size} bytes (minimum 16)"),
             ));
         }
-        let tail_start = file_size.saturating_sub(PREFETCH_SIZE);
+        let tail_start = file_size.saturating_sub(MANIFEST_TAIL_SIZE);
         file_size = match storage.read_range_raw(path, tail_start..file_size).await {
             Ok(buf) => {
                 // A bounded read can be clipped at EOF while still ending in a valid footer.
@@ -120,6 +122,137 @@ async fn read_manifest_tail(
             }
             Err(error) => return Err(error.into()),
         };
+        can_refresh_size = false;
+    }
+}
+
+/// Read the footer and capture its generation from the same GET as the bytes.
+async fn read_manifest_tail_with_generation(
+    storage: &Storage,
+    path: &Path,
+    known_size: Option<u64>,
+    expected_etag: Option<&str>,
+) -> Result<(Bytes, u64, u64, Option<String>, bool)> {
+    let size_hint = known_size.filter(|&size| size >= 16);
+    let mut can_refresh_size = size_hint.is_some();
+    let mut file_size = match size_hint {
+        Some(size) => size,
+        None => storage.stat(path).await?.size,
+    };
+    let mut if_match_supported = true;
+
+    loop {
+        if file_size < 16 {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                format!("Invalid format: manifest is only {file_size} bytes (minimum 16)"),
+            ));
+        }
+        let tail_start = file_size.saturating_sub(MANIFEST_TAIL_SIZE);
+        let range = tail_start..file_size;
+        let if_match = expected_etag.filter(|_| if_match_supported);
+        let options = GetOptions {
+            range: Some(range.clone()),
+            if_match: if_match.map(str::to_owned),
+            ..Default::default()
+        };
+        let (meta, observed_range, mut body) =
+            match storage.read_snapshot_stream(path, options).await {
+                Err(StorageError::NotSupported { .. }) if if_match.is_some() => {
+                    if_match_supported = false;
+                    continue;
+                }
+                Err(StorageError::Precondition { source, .. })
+                    if if_match.is_none()
+                        && source.to_string()
+                            == "cannot verify a snapshot download with a weak ETag" =>
+                {
+                    // This backend cannot supply a strong validator for a
+                    // snapshot. Read the tail in one unconditional request.
+                    let (tail, start, size) =
+                        read_manifest_tail(storage, path, Some(file_size)).await?;
+                    return Ok((tail, start, size, None, false));
+                }
+                Err(error @ (StorageError::Generic { .. } | StorageError::InvalidInput { .. }))
+                    if can_refresh_size && tail_start > 0 =>
+                {
+                    // Some stores reject ranges starting past EOF instead of
+                    // returning a short range. Verify that the size hint was stale.
+                    match storage.stat(path).await {
+                        Ok(meta) if meta.size <= tail_start => {
+                            file_size = meta.size;
+                            can_refresh_size = false;
+                            continue;
+                        }
+                        _ => return Err(error.into()),
+                    }
+                }
+                result => result?,
+            };
+        if let Some(expected) = if_match
+            && meta.e_tag.as_deref().map(|etag| etag.trim_matches('"'))
+                != Some(expected.trim_matches('"'))
+        {
+            return Err(StorageError::Precondition {
+                path: path.to_string(),
+                source: "manifest generation changed before reading its tail".into(),
+            }
+            .into());
+        }
+        if meta.size != file_size || observed_range != range {
+            if can_refresh_size {
+                file_size = if meta.size != file_size {
+                    meta.size
+                } else {
+                    storage.stat(path).await?.size
+                };
+                can_refresh_size = false;
+                continue;
+            }
+            return Err(StorageError::Precondition {
+                path: path.to_string(),
+                source: format!(
+                    "manifest tail requested {range:?} at size {file_size}, received {observed_range:?} at size {}",
+                    meta.size
+                )
+                .into(),
+            }
+            .into());
+        }
+
+        let expected_len = (file_size - tail_start) as usize;
+        let mut tail = BytesMut::with_capacity(expected_len);
+        while let Some(chunk) = body.try_next().await? {
+            if chunk.len() > expected_len - tail.len() {
+                return Err(Error::corrupt_file(
+                    path.clone(),
+                    format!("manifest tail exceeds the requested {expected_len} bytes"),
+                ));
+            }
+            tail.extend_from_slice(&chunk);
+        }
+        if tail.len() == expected_len && tail.ends_with(MAGIC) {
+            let observed_etag = meta.e_tag.filter(|etag| strong_etag(etag));
+            return Ok((
+                tail.freeze(),
+                tail_start,
+                file_size,
+                observed_etag,
+                if_match_supported,
+            ));
+        }
+        if !can_refresh_size {
+            let message = if tail.len() != expected_len {
+                format!(
+                    "Invalid format: manifest tail read returned {} bytes, expected {expected_len}",
+                    tail.len()
+                )
+            } else {
+                "Invalid format: magic number does not match".to_string()
+            };
+            return Err(Error::corrupt_file(path.clone(), message));
+        }
+        file_size = storage.stat(path).await?.size;
         can_refresh_size = false;
     }
 }
@@ -324,6 +457,663 @@ pub async fn read_manifest_with_size(
     Ok((encoded.decode()?, file_size))
 }
 
+/// Bound each scan range to the same size as the footer prefetch.
+const MANIFEST_SCAN_CHUNK_SIZE: u64 = MANIFEST_TAIL_SIZE;
+
+/// Maximum byte length of an external transaction filename we materialize.
+const MAX_TRANSACTION_FILE_NAME_BYTES: u64 = 4096;
+
+#[derive(Clone, Copy)]
+enum ManifestReadGeneration<'a> {
+    Latest,
+    Pinned(&'a str),
+    // Some backends reject conditional GETs.
+    Unconditional,
+}
+
+#[derive(Clone, Copy)]
+enum ScanTarget {
+    IndexSection,
+    Transaction,
+}
+
+impl ScanTarget {
+    fn wants_transaction(self) -> bool {
+        matches!(self, Self::Transaction)
+    }
+}
+
+#[derive(Default)]
+struct ManifestSectionHeader {
+    index_section: Option<u64>,
+    reader_feature_flags: u64,
+    seen_reader_feature_flags: bool,
+    writer_feature_flags: u64,
+    seen_writer_feature_flags: bool,
+    transaction_file_range: Option<Range<u64>>,
+    transaction_section_deprecated: Option<u64>,
+    transaction_section: Option<u64>,
+}
+
+struct ScannedManifest {
+    header: ManifestSectionHeader,
+    manifest_pos: u64,
+    file_size: u64,
+    tail_buf: Bytes,
+    tail_start: u64,
+    prefix: Option<Bytes>,
+    scan_chunk: Bytes,
+    scan_chunk_start: u64,
+    reader: Option<Box<dyn Reader>>,
+    bound_etag: Option<String>,
+}
+
+async fn open_section_range_reader(
+    storage: &Storage,
+    path: &Path,
+    file_size: u64,
+    bound_etag: Option<&str>,
+) -> Result<Box<dyn Reader>> {
+    Ok(match bound_etag {
+        Some(etag) => {
+            storage
+                .open_with_expected_generation(path, file_size, etag)
+                .await?
+        }
+        None => storage.open_range_reader(path, Some(file_size)).await?,
+    })
+}
+
+impl ScannedManifest {
+    async fn range_reader<'a>(
+        &'a self,
+        storage: &Storage,
+        path: &Path,
+        opened: &'a mut Option<Box<dyn Reader>>,
+    ) -> Result<&'a dyn Reader> {
+        if let Some(reader) = &self.reader {
+            return Ok(reader.as_ref());
+        }
+        Ok(&**opened.insert(
+            open_section_range_reader(storage, path, self.file_size, self.bound_etag.as_deref())
+                .await?,
+        ))
+    }
+
+    async fn read_section<M: Message + Default>(
+        &self,
+        storage: &Storage,
+        path: &Path,
+        section_pos: u64,
+    ) -> Result<M> {
+        let body_start = section_pos
+            .checked_add(4)
+            .filter(|&end| end <= self.manifest_pos)
+            .ok_or_else(|| {
+                Error::corrupt_file(
+                    path.clone(),
+                    format!(
+                        "section length prefix at offset {section_pos} overlaps the manifest at {}",
+                        self.manifest_pos
+                    ),
+                )
+            })?;
+        let overlap = |len| {
+            Error::corrupt_file(
+                path.clone(),
+                format!("section at offset {section_pos} with length {len} overlaps the manifest"),
+            )
+        };
+        let invalid_protobuf = |err| {
+            Error::corrupt_file(
+                path.clone(),
+                format!("invalid protobuf in manifest section at offset {section_pos}: {err}"),
+            )
+        };
+
+        let buffered = if section_pos >= self.tail_start {
+            let start = (section_pos - self.tail_start) as usize;
+            let end = (self.manifest_pos - self.tail_start) as usize;
+            Some(&self.tail_buf[start..end])
+        } else {
+            self.prefix.as_ref().and_then(|prefix| {
+                let start = usize::try_from(section_pos).ok()?;
+                prefix.get(start..)
+            })
+        };
+        if let Some(frame) = buffered {
+            let len = LittleEndian::read_u32(frame) as usize;
+            if len > frame.len() - 4 {
+                return Err(overlap(len as u64));
+            }
+            return M::decode(&frame[4..4 + len]).map_err(invalid_protobuf);
+        }
+
+        let mut opened = None;
+        let reader = self.range_reader(storage, path, &mut opened).await?;
+        let initial_end = section_pos
+            .saturating_add(MANIFEST_SCAN_CHUNK_SIZE)
+            .min(self.manifest_pos);
+        // The bound on body_start guarantees a four-byte prefix in this range.
+        let initial = read_manifest_scan_range(reader, section_pos..initial_end).await?;
+        let msg_len = u64::from(LittleEndian::read_u32(&initial[..4]));
+        let body_end = body_start
+            .checked_add(msg_len)
+            .filter(|&end| end <= self.manifest_pos)
+            .ok_or_else(|| overlap(msg_len))?;
+        if body_end <= initial_end {
+            return M::decode(initial.slice(4..4 + msg_len as usize)).map_err(invalid_protobuf);
+        }
+
+        let mut full = ChunkedBuf::default();
+        full.push(initial.slice(4..));
+        let mut chunks =
+            read_range_in_chunks_u64(reader, initial_end..body_end, METADATA_READ_CHUNK_SIZE);
+        while let Some(chunk) = chunks.try_next().await? {
+            if chunk.len() > msg_len as usize - full.remaining() {
+                return Err(Error::corrupt_file(
+                    path.clone(),
+                    format!(
+                        "section at offset {section_pos} exceeds its declared length {msg_len}"
+                    ),
+                ));
+            }
+            full.push(chunk);
+        }
+        if full.remaining() as u64 != msg_len {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                format!(
+                    "section at offset {section_pos} returned {} bytes, expected {msg_len}",
+                    full.remaining()
+                ),
+            ));
+        }
+        M::decode(full).map_err(invalid_protobuf)
+    }
+
+    async fn read_transaction_file(
+        &self,
+        storage: &Storage,
+        path: &Path,
+        range: Range<u64>,
+    ) -> Result<String> {
+        if range.end - range.start > MAX_TRANSACTION_FILE_NAME_BYTES {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                format!(
+                    "manifest transaction filename exceeds {MAX_TRANSACTION_FILE_NAME_BYTES} bytes"
+                ),
+            ));
+        }
+        let start = range.start;
+        let bytes = if start >= self.tail_start {
+            let tail_range =
+                (start - self.tail_start) as usize..(range.end - self.tail_start) as usize;
+            self.tail_buf[tail_range].to_vec()
+        } else if start >= self.scan_chunk_start
+            && range.end <= self.scan_chunk_start + self.scan_chunk.len() as u64
+        {
+            let chunk_range = (start - self.scan_chunk_start) as usize
+                ..(range.end - self.scan_chunk_start) as usize;
+            self.scan_chunk[chunk_range].to_vec()
+        } else {
+            let mut opened = None;
+            let reader = self.range_reader(storage, path, &mut opened).await?;
+            read_manifest_scan_range(reader, range).await?.to_vec()
+        };
+        String::from_utf8(bytes).map_err(|err| {
+            Error::corrupt_file(
+                path.clone(),
+                format!("invalid UTF-8 in manifest transaction filename at offset {start}: {err}"),
+            )
+        })
+    }
+}
+
+/// A cursor over the length prefix and protobuf body, with a separately
+/// prefetched tail. Only the current range is held while scanning the body.
+struct ChunkedWireReader<'a> {
+    path: &'a Path,
+    reader: Option<&'a dyn Reader>,
+    tail: &'a [u8],
+    tail_start: u64,
+    chunk_size: u64,
+    chunk: Bytes,
+    chunk_start: u64,
+    file_pos: u64,
+    end: u64,
+}
+
+impl ChunkedWireReader<'_> {
+    fn corrupt(&self, message: impl std::fmt::Display) -> Error {
+        Error::corrupt_file(
+            self.path.clone(),
+            format!("{message} at byte {}", self.file_pos),
+        )
+    }
+
+    fn remaining(&self) -> u64 {
+        self.end - self.file_pos
+    }
+
+    fn ensure_remaining(&self, len: u64) -> Result<()> {
+        if len > self.remaining() {
+            return Err(self.corrupt(format_args!(
+                "protobuf field needs {len} bytes with {} remaining",
+                self.remaining()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn available(&mut self) -> Result<&[u8]> {
+        self.ensure_remaining(1)?;
+        if self.file_pos >= self.tail_start {
+            self.chunk = Bytes::new();
+            return Ok(&self.tail[(self.file_pos - self.tail_start) as usize..]);
+        }
+
+        if self.file_pos - self.chunk_start >= self.chunk.len() as u64 {
+            // Release the old range before requesting the next one.
+            self.chunk = Bytes::new();
+            let end = self
+                .file_pos
+                .saturating_add(self.chunk_size)
+                .min(self.tail_start);
+            let reader = self
+                .reader
+                .ok_or_else(|| self.corrupt("missing manifest reader"))?;
+            self.chunk = read_manifest_scan_range(reader, self.file_pos..end).await?;
+            self.chunk_start = self.file_pos;
+        }
+        Ok(&self.chunk[(self.file_pos - self.chunk_start) as usize..])
+    }
+
+    async fn read_byte(&mut self) -> Result<u8> {
+        let byte = self.available().await?[0];
+        self.file_pos += 1;
+        Ok(byte)
+    }
+
+    async fn read_varint(&mut self) -> Result<u64> {
+        let mut value = 0;
+        for shift in (0..63).step_by(7) {
+            let byte = self.read_byte().await?;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+        }
+        let last = self.read_byte().await?;
+        if last > 1 {
+            return Err(self.corrupt("protobuf varint overflows u64"));
+        }
+        Ok(value | (u64::from(last) << 63))
+    }
+
+    async fn read_key(&mut self) -> Result<(u32, WireType)> {
+        let key = self.read_varint().await?;
+        let tag = u32::try_from(key).map_err(|_| self.corrupt("protobuf key overflows u32"))? >> 3;
+        if tag == 0 {
+            return Err(self.corrupt("invalid protobuf tag 0"));
+        }
+        let wire_type = WireType::try_from(key & 7).map_err(|err| self.corrupt(err))?;
+        Ok((tag, wire_type))
+    }
+
+    fn skip_bytes(&mut self, len: u64) -> Result<()> {
+        self.ensure_remaining(len)?;
+        // Move straight past length-delimited payloads without fetching their chunks.
+        self.file_pos += len;
+        Ok(())
+    }
+
+    async fn skip_field(&mut self, mut tag: u32, mut kind: WireType) -> Result<()> {
+        // Groups can occur in unknown fields. Match their tags and bound nesting
+        // without recursing or allocating based on the incoming data.
+        let mut groups = [0; 64];
+        let mut depth = 0;
+        loop {
+            match kind {
+                WireType::Varint => {
+                    self.read_varint().await?;
+                }
+                WireType::SixtyFourBit => self.skip_bytes(8)?,
+                WireType::LengthDelimited => {
+                    let len = self.read_varint().await?;
+                    self.skip_bytes(len)?;
+                }
+                WireType::StartGroup => {
+                    let group = groups.get_mut(depth).ok_or_else(|| {
+                        self.corrupt("protobuf groups are nested more than 64 levels")
+                    })?;
+                    *group = tag;
+                    depth += 1;
+                }
+                WireType::EndGroup => {
+                    if depth == 0 || groups[depth - 1] != tag {
+                        return Err(self
+                            .corrupt(format_args!("unexpected end group for protobuf tag {tag}")));
+                    }
+                    depth -= 1;
+                }
+                WireType::ThirtyTwoBit => self.skip_bytes(4)?,
+            }
+            if depth == 0 {
+                return Ok(());
+            }
+            (tag, kind) = self.read_key().await?;
+        }
+    }
+}
+
+async fn read_manifest_scan_range(reader: &dyn Reader, range: Range<u64>) -> Result<Bytes> {
+    let len = range.end - range.start;
+    let buf = reader.get_range_u64(range.clone()).await?;
+    if buf.len() as u64 != len {
+        return Err(Error::corrupt_file(
+            reader.path().clone(),
+            format!(
+                "manifest range {range:?} returned {} bytes, expected {len}",
+                buf.len()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+async fn scan_manifest_sections_with_chunk_size(
+    storage: &Storage,
+    path: &Path,
+    known_size: Option<u64>,
+    generation: ManifestReadGeneration<'_>,
+    target: ScanTarget,
+    chunk_size: u64,
+) -> Result<ScannedManifest> {
+    if chunk_size == 0 {
+        return Err(Error::invalid_input(
+            "manifest scan chunk size must be positive",
+        ));
+    }
+    let expected_etag = match generation {
+        ManifestReadGeneration::Pinned(etag) => Some(etag),
+        ManifestReadGeneration::Latest | ManifestReadGeneration::Unconditional => None,
+    };
+    let (tail_buf, tail_start, file_size, observed_etag, if_match_supported) =
+        read_manifest_tail_with_generation(storage, path, known_size, expected_etag).await?;
+    let bound_etag =
+        if if_match_supported && !matches!(generation, ManifestReadGeneration::Unconditional) {
+            expected_etag.map(str::to_owned).or(observed_etag)
+        } else {
+            None
+        };
+    let tail = &tail_buf[..tail_buf.len() - 16];
+    let manifest_pos = LittleEndian::read_u64(&tail_buf[tail.len()..]);
+    let expected_msg_len = file_size
+        .checked_sub(manifest_pos)
+        .and_then(|len| len.checked_sub(20))
+        .ok_or_else(|| {
+            Error::corrupt_file(
+                path.clone(),
+                format!("invalid manifest offset {manifest_pos} for file size {file_size}"),
+            )
+        })?;
+
+    // A manifest entirely in the tail can be scanned without opening a reader.
+    let reader = if manifest_pos >= tail_start {
+        None
+    } else {
+        Some(open_section_range_reader(storage, path, file_size, bound_etag.as_deref()).await?)
+    };
+    let mut prefix = None;
+    let mut wire = ChunkedWireReader {
+        path,
+        reader: reader.as_deref(),
+        tail,
+        tail_start,
+        chunk_size,
+        chunk: Bytes::new(),
+        chunk_start: manifest_pos,
+        file_pos: manifest_pos,
+        end: file_size - 16,
+    };
+    if let Some(reader) = wire.reader
+        && manifest_pos > 0
+        && manifest_pos <= chunk_size
+    {
+        // Retain the tail, a prefix of at most chunk_size, and the active
+        // scan chunk. Copy the prefix so advancing releases the first GET's
+        // coalesced allocation (at most two chunks).
+        let end = manifest_pos.saturating_add(chunk_size).min(tail_start);
+        let first = read_manifest_scan_range(reader, 0..end).await?;
+        prefix = Some(Bytes::copy_from_slice(&first[..manifest_pos as usize]));
+        wire.chunk = first.slice(manifest_pos as usize..);
+    }
+
+    let mut length = [0; 4];
+    for byte in &mut length {
+        *byte = wire.read_byte().await?;
+    }
+    let recorded_length = u64::from(u32::from_le_bytes(length));
+    if recorded_length != expected_msg_len {
+        return Err(wire.corrupt(format_args!(
+            "invalid manifest length {recorded_length}, expected {expected_msg_len}"
+        )));
+    }
+
+    let mut header = ManifestSectionHeader::default();
+    let mut seen_body_field = false;
+    while wire.remaining() != 0 {
+        let (tag, kind) = wire.read_key().await?;
+        if (matches!(tag, 6 | 9 | 10 | 21 | 23) && kind != WireType::Varint)
+            || (tag == 12 && kind != WireType::LengthDelimited)
+        {
+            return Err(wire.corrupt(format_args!(
+                "unexpected protobuf wire type {kind:?} for manifest field {tag}"
+            )));
+        }
+        match tag {
+            1 | 2 => {
+                // The current writer puts both flag words and all section
+                // fields before the first schema or fragment field. Older
+                // writers can place them later, requiring a full wire scan.
+                if reader.is_some()
+                    && header.seen_reader_feature_flags
+                    && header.seen_writer_feature_flags
+                    && !seen_body_field
+                {
+                    break;
+                }
+                seen_body_field = true;
+                wire.skip_field(tag, kind).await?;
+            }
+            6 => header.index_section = Some(wire.read_varint().await?),
+            9 => {
+                header.reader_feature_flags = wire.read_varint().await?;
+                header.seen_reader_feature_flags = true;
+            }
+            10 => {
+                header.writer_feature_flags = wire.read_varint().await?;
+                header.seen_writer_feature_flags = true;
+            }
+            12 => {
+                let len = wire.read_varint().await?;
+                let start = wire.file_pos;
+                wire.skip_bytes(len)?;
+                if target.wants_transaction() {
+                    header.transaction_file_range = (len > 0).then_some(start..wire.file_pos);
+                }
+            }
+            21 => {
+                header.transaction_section_deprecated = Some(wire.read_varint().await?);
+            }
+            23 => {
+                header.transaction_section = Some(wire.read_varint().await?);
+            }
+            _ => wire.skip_field(tag, kind).await?,
+        }
+    }
+
+    let scan_chunk = wire.chunk;
+    let scan_chunk_start = wire.chunk_start;
+
+    Ok(ScannedManifest {
+        header,
+        manifest_pos,
+        file_size,
+        tail_buf,
+        tail_start,
+        prefix,
+        scan_chunk,
+        scan_chunk_start,
+        reader,
+        bound_etag,
+    })
+}
+
+fn is_generation_mismatch(error: &Error) -> bool {
+    if !matches!(error, Error::IO { .. } | Error::Wrapped { .. }) {
+        return false;
+    }
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if matches!(
+            cause.downcast_ref::<StorageError>(),
+            Some(StorageError::Precondition { .. })
+        ) {
+            return true;
+        }
+        source = cause.source();
+    }
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("precondition") || message.contains("generation changed")
+}
+
+enum ScannedSectionOutput {
+    IndexSection(Option<pb::IndexSection>, CoveringContract),
+    Transaction(Box<Result<ManifestTransaction>>),
+}
+
+async fn read_manifest_sections(
+    storage: &Storage,
+    location: &ManifestLocation,
+    target: ScanTarget,
+) -> Result<ScannedSectionOutput> {
+    let mut generation = location
+        .e_tag
+        .as_deref()
+        .filter(|etag| strong_etag(etag))
+        .map_or(
+            ManifestReadGeneration::Latest,
+            ManifestReadGeneration::Pinned,
+        );
+    let mut known_size = location.size;
+    let mut retries = 2;
+    loop {
+        let scanned = match scan_manifest_sections_with_chunk_size(
+            storage,
+            &location.path,
+            known_size,
+            generation,
+            target,
+            MANIFEST_SCAN_CHUNK_SIZE,
+        )
+        .await
+        {
+            Ok(scanned) => scanned,
+            Err(Error::NotSupported { .. })
+                if !matches!(generation, ManifestReadGeneration::Unconditional) =>
+            {
+                // The tail GET may have observed an ETag even on a backend
+                // that rejects If-Match on subsequent range requests.
+                generation = ManifestReadGeneration::Unconditional;
+                known_size = None;
+                continue;
+            }
+            Err(ref error)
+                if matches!(generation, ManifestReadGeneration::Latest)
+                    && retries > 0
+                    && is_generation_mismatch(error) =>
+            {
+                retries -= 1;
+                known_size = None;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let header = &scanned.header;
+        validate_paired_feature_flag_words(
+            header.reader_feature_flags,
+            header.writer_feature_flags,
+        )?;
+        ensure_supported_reader_flags(header.reader_feature_flags)?;
+        let result = match target {
+            ScanTarget::IndexSection => match header.index_section {
+                Some(pos) => scanned
+                    .read_section(storage, &location.path, pos)
+                    .await
+                    .map(|section| {
+                        ScannedSectionOutput::IndexSection(
+                            Some(section),
+                            CoveringContract::from_reader_flags(header.reader_feature_flags),
+                        )
+                    }),
+                None => Ok(ScannedSectionOutput::IndexSection(
+                    None,
+                    CoveringContract::from_reader_flags(header.reader_feature_flags),
+                )),
+            },
+            ScanTarget::Transaction => {
+                if let Some(pos) = header
+                    .transaction_section
+                    .or(header.transaction_section_deprecated)
+                {
+                    scanned
+                        .read_section::<pb::Transaction>(storage, &location.path, pos)
+                        .await
+                        .map(|proto| {
+                            // Semantic decoding errors are independent of storage retries.
+                            ScannedSectionOutput::Transaction(Box::new(
+                                Transaction::try_from(proto).map(ManifestTransaction::Inline),
+                            ))
+                        })
+                } else if let Some(range) = header.transaction_file_range.clone() {
+                    scanned
+                        .read_transaction_file(storage, &location.path, range)
+                        .await
+                        .map(|file| {
+                            ScannedSectionOutput::Transaction(Box::new(Ok(
+                                ManifestTransaction::ExternalFile(file),
+                            )))
+                        })
+                } else {
+                    Ok(ScannedSectionOutput::Transaction(Box::new(Ok(
+                        ManifestTransaction::None,
+                    ))))
+                }
+            }
+        };
+        match result {
+            Err(Error::NotSupported { .. })
+                if !matches!(generation, ManifestReadGeneration::Unconditional) =>
+            {
+                generation = ManifestReadGeneration::Unconditional;
+            }
+            Err(ref error)
+                if matches!(generation, ManifestReadGeneration::Latest)
+                    && retries > 0
+                    && is_generation_mismatch(error) =>
+            {
+                retries -= 1;
+            }
+            result => return result,
+        }
+        // Restart at the footer and discard all buffers and offsets.
+        known_size = None;
+    }
+}
+
 /// The identity of one index entry in a manifest, without its metadata.
 ///
 /// Cleanup needs every index UUID (and, for branch lineage, whether the entry
@@ -345,16 +1135,155 @@ pub struct ManifestIndex {
     pub metadata: Option<IndexMetadata>,
 }
 
+/// Read all index metadata from a manifest without decoding its fragments.
+/// A manifest without an index section returns an empty list.
+///
+/// Large manifests with an early header stop at the first schema or fragment
+/// field. Legacy manifests scan all top-level fields. Although the scan skips
+/// schema and fragment payloads, it can read much of a legacy manifest when
+/// the field headers are close together.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example() -> lance_core::Result<()> {
+/// use lance_io::storage::Storage;
+/// use lance_table::io::{commit::ManifestLocation, manifest::read_manifest_index_metadata};
+///
+/// let storage = Storage::local();
+/// let location = ManifestLocation::from_external_path(1, "table/_versions/1.manifest")?;
+/// let indices = read_manifest_index_metadata(&storage, &location).await?;
+/// println!("{} indices", indices.len());
+/// # Ok(())
+/// # }
+/// ```
+#[instrument(level = "debug", skip(storage))]
+pub async fn read_manifest_index_metadata(
+    storage: &Storage,
+    location: &ManifestLocation,
+) -> Result<Vec<IndexMetadata>> {
+    let (section, contract) = scan_manifest_index_section(storage, location).await?;
+    decode_index_section(section, contract)
+}
+
+/// Read index summaries without decoding the manifest's fragments, and convert
+/// only entries selected by `full` into full [`IndexMetadata`]. Unselected
+/// entries skip covering-contract validation.
+///
+/// As with [`read_manifest_index_metadata`], legacy manifests can require
+/// multiple range reads to scan top-level fields.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example() -> lance_core::Result<()> {
+/// use lance_io::storage::Storage;
+/// use lance_table::io::{
+///     commit::ManifestLocation, manifest::read_manifest_index_metadata_selective,
+/// };
+///
+/// let storage = Storage::local();
+/// let location = ManifestLocation::from_external_path(1, "table/_versions/1.manifest")?;
+/// let entries = read_manifest_index_metadata_selective(&storage, &location, |summary| {
+///     summary.name == "category_idx"
+/// }).await?;
+/// println!("{} index summaries", entries.len());
+/// # Ok(())
+/// # }
+/// ```
+#[instrument(level = "debug", skip(storage, full))]
+pub async fn read_manifest_index_metadata_selective(
+    storage: &Storage,
+    location: &ManifestLocation,
+    full: impl Fn(&IndexSummary) -> bool,
+) -> Result<Vec<ManifestIndex>> {
+    let (section, contract) = scan_manifest_index_section(storage, location).await?;
+    decode_index_section_selective(section, contract, full)
+}
+
+async fn scan_manifest_index_section(
+    storage: &Storage,
+    location: &ManifestLocation,
+) -> Result<(Option<pb::IndexSection>, CoveringContract)> {
+    match read_manifest_sections(storage, location, ScanTarget::IndexSection).await? {
+        ScannedSectionOutput::IndexSection(section, contract) => Ok((section, contract)),
+        ScannedSectionOutput::Transaction(_) => Err(Error::internal(
+            "IndexSection scan returned unexpected Transaction output",
+        )),
+    }
+}
+
+/// The transaction associated with a manifest version. See [`read_manifest_transaction`].
+#[derive(Clone, Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Return the decoded transaction by value without another heap allocation"
+)]
+pub enum ManifestTransaction {
+    /// The transaction was stored inside the manifest and has been decoded.
+    Inline(Transaction),
+    /// The transaction file name relative to the table's `_transactions` directory.
+    ExternalFile(String),
+    /// The manifest records no transaction.
+    None,
+}
+
+/// Read a version's transaction without decoding the manifest's fragments.
+/// An inline transaction takes precedence over a transaction file reference.
+/// For a reference, this returns the filename for the caller to resolve.
+///
+/// As with [`read_manifest_index_metadata`], legacy manifests can require
+/// multiple range reads to scan top-level fields for the transaction offset.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example() -> lance_core::Result<()> {
+/// use lance_io::storage::Storage;
+/// use lance_table::io::{
+///     commit::ManifestLocation,
+///     manifest::{ManifestTransaction, read_manifest_transaction},
+/// };
+///
+/// let storage = Storage::local();
+/// let location = ManifestLocation::from_external_path(1, "table/_versions/1.manifest")?;
+/// let transaction = read_manifest_transaction(&storage, &location).await?;
+/// if let ManifestTransaction::ExternalFile(file) = transaction {
+///     println!("transaction file: {file}");
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[instrument(level = "debug", skip(storage))]
+pub async fn read_manifest_transaction(
+    storage: &Storage,
+    location: &ManifestLocation,
+) -> Result<ManifestTransaction> {
+    match read_manifest_sections(storage, location, ScanTarget::Transaction).await? {
+        ScannedSectionOutput::Transaction(transaction) => *transaction,
+        ScannedSectionOutput::IndexSection(..) => Err(Error::internal(
+            "Transaction scan returned unexpected IndexSection output",
+        )),
+    }
+}
+
 #[instrument(level = "debug", skip(storage, manifest))]
 pub async fn read_manifest_indexes(
     storage: &Storage,
     location: &ManifestLocation,
     manifest: &Manifest,
 ) -> Result<Vec<IndexMetadata>> {
-    let Some(section) = read_manifest_index_section(storage, location, manifest).await? else {
+    let section = read_manifest_index_section(storage, location, manifest).await?;
+    decode_index_section(section, CoveringContract::of(manifest))
+}
+
+fn decode_index_section(
+    section: Option<pb::IndexSection>,
+    contract: CoveringContract,
+) -> Result<Vec<IndexMetadata>> {
+    let Some(section) = section else {
         return Ok(vec![]);
     };
-    let contract = CoveringContract::of(manifest);
     section
         .indices
         .into_iter()
@@ -375,10 +1304,18 @@ pub async fn read_manifest_indexes_selective(
     manifest: &Manifest,
     full: impl Fn(&IndexSummary) -> bool,
 ) -> Result<Vec<ManifestIndex>> {
-    let Some(section) = read_manifest_index_section(storage, location, manifest).await? else {
+    let section = read_manifest_index_section(storage, location, manifest).await?;
+    decode_index_section_selective(section, CoveringContract::of(manifest), full)
+}
+
+fn decode_index_section_selective(
+    section: Option<pb::IndexSection>,
+    contract: CoveringContract,
+    full: impl Fn(&IndexSummary) -> bool,
+) -> Result<Vec<ManifestIndex>> {
+    let Some(section) = section else {
         return Ok(vec![]);
     };
-    let contract = CoveringContract::of(manifest);
     let mut entries = Vec::with_capacity(section.indices.len());
     for proto in section.indices {
         let uuid = proto
@@ -448,7 +1385,7 @@ async fn do_write_manifest(
     writer: &mut dyn Writer,
     manifest: &mut Manifest,
     indices: Option<Vec<IndexMetadata>>,
-    mut transaction: Option<Transaction>,
+    mut transaction: Option<InlineTransaction>,
 ) -> Result<usize> {
     for fragment in manifest.fragments.iter() {
         if let Some(deletion_file) = &fragment.deletion_file {
@@ -561,12 +1498,13 @@ fn has_unknown_file_size(fragment: &Fragment) -> bool {
 /// Append `manifest`'s protobuf message to `buf`, preceded by its u32
 /// little-endian length, the layout [`WriteExt::write_protobuf`] produces.
 ///
-/// Fragments are appended one `fragments` field at a time: bytes cached in
-/// [`Manifest::encoded_fragments`] are copied as they are, and only the other
-/// fragments are encoded. prost encodes fields in tag order (`fields` = 1,
-/// `fragments` = 2, then the rest), so the message decodes to the same
-/// `pb::Manifest` as `pb::Manifest::from(manifest)` and its bytes differ at
-/// most in the order of map entries.
+/// The version, timestamp, feature flags, branch, index section, and
+/// transaction fields are encoded first in a fixed order so readers can fetch
+/// the manifest header without reading the schema or fragments. The schema
+/// fields come next, followed by the `fragments` fields and then the remaining
+/// metadata. Fragments cached in [`Manifest::encoded_fragments`] are copied
+/// directly. The message decodes to the same `pb::Manifest` as
+/// `pb::Manifest::from(manifest)`.
 ///
 /// Returns, for each fragment, the range of `buf` holding its encoded bytes,
 /// or `None` when those bytes must not be reused.
@@ -593,6 +1531,19 @@ fn encode_manifest_message(
     let msg_start = buf.len();
 
     let mut rest = pb_manifest_without_fragments(manifest);
+    encode_early_manifest_header(&mut rest, buf);
+    debug_assert!(
+        rest.version == 0
+            && rest.index_section.is_none()
+            && rest.timestamp.is_none()
+            && rest.reader_feature_flags == 0
+            && rest.writer_feature_flags == 0
+            && rest.transaction_file.is_empty()
+            && rest.branch.is_none()
+            && rest.transaction_section_deprecated.is_none()
+            && rest.transaction_section.is_none(),
+        "early manifest header fields must be cleared before encoding the body"
+    );
     let head = pb::Manifest {
         fields: std::mem::take(&mut rest.fields),
         ..Default::default()
@@ -635,6 +1586,45 @@ fn encode_manifest_message(
     let msg_len = manifest_message_len_prefix(buf.len() - msg_start)?;
     buf[len_pos..msg_start].copy_from_slice(&msg_len.to_le_bytes());
     Ok(ranges)
+}
+
+/// Encode the manifest fields needed to locate its auxiliary sections before
+/// the schema and fragment fields, clearing them from `rest` to avoid a second
+/// copy when the remaining protobuf message is encoded.
+fn encode_early_manifest_header(rest: &mut pb::Manifest, buf: &mut Vec<u8>) {
+    if rest.version != 0 {
+        prost::encoding::uint64::encode(3, &rest.version, buf);
+        rest.version = 0;
+    }
+    if let Some(timestamp) = rest.timestamp.take() {
+        prost::encoding::message::encode(7, &timestamp, buf);
+    }
+
+    // Emit both words even when zero so a streaming scan can recognize this
+    // header before it visits any schema or fragment fields.
+    prost::encoding::encode_key(9, WireType::Varint, buf);
+    prost::encoding::encode_varint(rest.reader_feature_flags, buf);
+    rest.reader_feature_flags = 0;
+
+    prost::encoding::encode_key(10, WireType::Varint, buf);
+    prost::encoding::encode_varint(rest.writer_feature_flags, buf);
+    rest.writer_feature_flags = 0;
+    if let Some(branch) = rest.branch.take() {
+        prost::encoding::string::encode(20, &branch, buf);
+    }
+    if let Some(index_section) = rest.index_section.take() {
+        prost::encoding::uint64::encode(6, &index_section, buf);
+    }
+    if !rest.transaction_file.is_empty() {
+        let transaction_file = std::mem::take(&mut rest.transaction_file);
+        prost::encoding::string::encode(12, &transaction_file, buf);
+    }
+    if let Some(transaction_section) = rest.transaction_section_deprecated.take() {
+        prost::encoding::uint64::encode(21, &transaction_section, buf);
+    }
+    if let Some(transaction_section) = rest.transaction_section.take() {
+        prost::encoding::uint64::encode(23, &transaction_section, buf);
+    }
 }
 
 /// Append each fragment to `buf` as a `Manifest.fragments` field, copying
@@ -708,7 +1698,7 @@ pub async fn write_manifest(
     writer: &mut dyn Writer,
     manifest: &mut Manifest,
     indices: Option<Vec<IndexMetadata>>,
-    transaction: Option<Transaction>,
+    transaction: Option<InlineTransaction>,
 ) -> Result<usize> {
     match manifest.data_storage_format.version {
         ConcreteFileVersion::V1 => {
@@ -766,11 +1756,173 @@ mod test {
     use lance_file::versions::v1::{
         reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
     };
+    use prost::encoding::{DecodeContext, decode_key, decode_varint, encode_varint, skip_field};
     use rand::{Rng, distr::Alphanumeric};
     use rstest::rstest;
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+
+    #[rstest]
+    #[case::nested_groups(&[0x2b, 0x3b, 0x48, 1, 0x3c, 0x2c], None)]
+    #[case::zero_tag(&[0], Some("invalid protobuf tag 0"))]
+    #[case::invalid_wire_type(&[0x16], Some("invalid wire type"))]
+    #[case::index_section_wrong_wire(&[0x32, 0], Some("unexpected protobuf wire type"))]
+    #[case::reader_flags_wrong_wire(&[0x4a, 0], Some("unexpected protobuf wire type"))]
+    #[case::writer_flags_wrong_wire(&[0x52, 0], Some("unexpected protobuf wire type"))]
+    #[case::transaction_file_wrong_wire(&[0x60, 0], Some("unexpected protobuf wire type"))]
+    #[case::deprecated_transaction_wrong_wire(&[0xaa, 0x01, 0], Some("unexpected protobuf wire type"))]
+    #[case::transaction_section_wrong_wire(&[0xba, 0x01, 0], Some("unexpected protobuf wire type"))]
+    #[case::truncated_varint(&[0x08, 0x80], Some("1 bytes with 0 remaining"))]
+    #[case::oversized_varint(&[0xff; 11], Some("varint overflows u64"))]
+    #[case::truncated_payload(&[0x12, 2, 0xff], Some("2 bytes with 1 remaining"))]
+    #[case::invalid_filename(&[0x62, 1, 0xff], Some("invalid UTF-8"))]
+    #[case::unmatched_end_group(&[0x2c], Some("unexpected end group"))]
+    #[case::mismatched_end_group(&[0x2b, 0x34], Some("unexpected end group"))]
+    #[case::deep_groups(&[0x2b; 65], Some("nested more than 64 levels"))]
+    #[tokio::test]
+    async fn test_scan_manifest_wire_validation(
+        #[case] message: &[u8],
+        #[case] error_message: Option<&str>,
+    ) {
+        let store = Storage::memory();
+        let path = Path::from("table/_versions/1.manifest");
+        let mut writer = store.create(&path).await.unwrap();
+        let length = u32::try_from(message.len()).unwrap().to_le_bytes();
+        writer.write_all(&length).await.unwrap();
+        writer.write_all(message).await.unwrap();
+        writer
+            .write_magics(0, MAJOR_VERSION, MINOR_VERSION, MAGIC)
+            .await
+            .unwrap();
+        Writer::shutdown(writer.as_mut()).await.unwrap();
+
+        if error_message == Some("invalid UTF-8") {
+            let location = ManifestLocation {
+                version: 1,
+                path: path.clone(),
+                size: Some(store.stat(&path).await.unwrap().size),
+                naming_scheme: crate::io::commit::ManifestNamingScheme::V1,
+                e_tag: None,
+                identity: None,
+                last_modified: None,
+            };
+            let error = read_manifest_transaction(&store, &location)
+                .await
+                .expect_err("invalid transaction file name should fail the public API");
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+            assert!(error.to_string().contains(path.as_ref()), "{error}");
+            assert!(error.to_string().contains("invalid UTF-8"), "{error}");
+            return;
+        }
+
+        let scanned = scan_manifest_sections_with_chunk_size(
+            &store,
+            &path,
+            None,
+            ManifestReadGeneration::Latest,
+            ScanTarget::Transaction,
+            MANIFEST_SCAN_CHUNK_SIZE,
+        )
+        .await;
+        if let Some(error_message) = error_message {
+            let error = scanned
+                .err()
+                .expect("invalid protobuf should fail the scan");
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+            assert!(error.to_string().contains(error_message), "{error}");
+        } else {
+            // The scan ignores reader flags nested inside unknown groups.
+            assert!(!scanned.unwrap().header.seen_reader_feature_flags);
+        }
+    }
+
+    #[rstest]
+    #[case::detached_version(1 | crate::format::DETACHED_VERSION_MASK)]
+    #[case::maximum(u64::MAX)]
+    #[tokio::test]
+    async fn test_scan_manifest_accepts_valid_ten_byte_u64(#[case] value: u64) {
+        let store = Storage::memory();
+        let path = Path::from(format!("table/_versions/valid-{value}.manifest"));
+        let mut message = vec![0x18]; // Manifest.version, including the detached bit.
+        encode_varint(value, &mut message);
+        message.extend_from_slice(&[0x48]); // Manifest.reader_feature_flags.
+        encode_varint(value, &mut message);
+        // Force range-backed scanning so chunk sizes 1 and 3 cross the ten-byte
+        // value rather than being hidden entirely in the prefetched tail.
+        prost::encoding::encode_key(50, WireType::LengthDelimited, &mut message);
+        encode_varint((70 * 1024) as u64, &mut message);
+        message.extend(std::iter::repeat_n(0, 70 * 1024));
+        let mut writer = store.create(&path).await.unwrap();
+        writer
+            .write_all(&(message.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        writer.write_all(&message).await.unwrap();
+        writer
+            .write_magics(0, MAJOR_VERSION, MINOR_VERSION, MAGIC)
+            .await
+            .unwrap();
+        Writer::shutdown(writer.as_mut()).await.unwrap();
+
+        for chunk_size in [1, 3] {
+            let scanned = scan_manifest_sections_with_chunk_size(
+                &store,
+                &path,
+                None,
+                ManifestReadGeneration::Latest,
+                ScanTarget::Transaction,
+                chunk_size,
+            )
+            .await
+            .unwrap();
+            assert!(scanned.reader.is_some());
+            assert_eq!(scanned.header.reader_feature_flags, value);
+        }
+    }
+
+    #[rstest]
+    #[case::chunk_one(1)]
+    #[case::chunk_three(3)]
+    #[tokio::test]
+    async fn test_scan_manifest_rejects_tenth_varint_byte_overflow(#[case] chunk_size: u64) {
+        let store = Storage::memory();
+        let path = Path::from(format!("table/_versions/overflow-{chunk_size}.manifest"));
+        let mut message = vec![
+            0x48, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+        ];
+        prost::encoding::encode_key(50, WireType::LengthDelimited, &mut message);
+        encode_varint((70 * 1024) as u64, &mut message);
+        message.extend(std::iter::repeat_n(0, 70 * 1024));
+        let mut writer = store.create(&path).await.unwrap();
+        writer
+            .write_all(&(message.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        writer.write_all(&message).await.unwrap();
+        writer
+            .write_magics(0, MAJOR_VERSION, MINOR_VERSION, MAGIC)
+            .await
+            .unwrap();
+        Writer::shutdown(writer.as_mut()).await.unwrap();
+
+        let error = scan_manifest_sections_with_chunk_size(
+            &store,
+            &path,
+            None,
+            ManifestReadGeneration::Latest,
+            ScanTarget::Transaction,
+            chunk_size,
+        )
+        .await
+        .err()
+        .expect("the tenth varint byte must overflow u64");
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("varint overflows u64"),
+            "{error}"
+        );
+    }
 
     #[rstest]
     #[case::listed_size(Some(0))]
@@ -854,7 +2006,8 @@ mod test {
         let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
         let offset = 1u64 << 32;
         let footer = bytes.len() - 16;
-        bytes[footer..footer + 8].copy_from_slice(&offset.to_le_bytes());
+        let manifest_pos = LittleEndian::read_u64(&bytes[footer..footer + 8]);
+        bytes[footer..footer + 8].copy_from_slice(&(manifest_pos + offset).to_le_bytes());
 
         let temp = lance_core::utils::tempfile::TempDir::default();
         let path = temp.std_path().join("large.manifest");
@@ -897,6 +2050,21 @@ mod test {
 
         assert_eq!(roundtripped_manifest, manifest);
         assert_eq!(observed_size, actual_size);
+        let location = ManifestLocation {
+            version: manifest.version,
+            path,
+            size: Some(stale_known_size),
+            naming_scheme: crate::io::commit::ManifestNamingScheme::V1,
+            e_tag: None,
+            identity: None,
+            last_modified: None,
+        };
+        assert!(
+            read_manifest_index_metadata(&store, &location)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -980,8 +2148,30 @@ mod test {
         Writer::shutdown(writer.as_mut()).await.unwrap();
 
         assert!(manifest.index_section.is_none());
-        let roundtripped_manifest = read_manifest(&store, &path, None).await.unwrap();
+        let (roundtripped_manifest, file_size) =
+            read_manifest_with_size(&store, &path, None).await.unwrap();
         assert!(roundtripped_manifest.index_section.is_none());
+        let location = ManifestLocation {
+            version: 0,
+            path,
+            size: Some(file_size),
+            naming_scheme: crate::io::commit::ManifestNamingScheme::V1,
+            e_tag: None,
+            identity: None,
+            last_modified: None,
+        };
+        assert!(
+            read_manifest_indexes(&store, &location, &roundtripped_manifest)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_manifest_index_metadata(&store, &location)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     async fn write_index_section(
@@ -1054,6 +2244,12 @@ mod test {
         let read = read_manifest_indexes(&store, &location, &manifest)
             .await
             .unwrap();
+        assert_eq!(
+            read_manifest_index_metadata(&store, &location)
+                .await
+                .unwrap(),
+            read
+        );
         for (read, written) in read.iter().zip(&entries) {
             assert_eq!(read.keyed_fields(), written.keyed_fields(), "{}", read.name);
             assert_eq!(read.covering_fields, written.covering_fields);
@@ -1064,6 +2260,15 @@ mod test {
             write_index_section(&store, FLAG_COVERED_INDEX_METADATA, suffix_entries.clone())
                 .await
                 .unwrap();
+        let read = read_manifest_indexes(&store, &location, &manifest)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_manifest_index_metadata(&store, &location)
+                .await
+                .unwrap(),
+            read
+        );
         let declarations = |indices: &[IndexMetadata]| {
             indices
                 .iter()
@@ -1071,11 +2276,7 @@ mod test {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            declarations(
-                &read_manifest_indexes(&store, &location, &manifest)
-                    .await
-                    .unwrap()
-            ),
+            declarations(&read),
             declarations(&suffix_entries),
             "without the flag, suffix entries are stored and read unchanged"
         );
@@ -1310,12 +2511,10 @@ mod test {
         manifest
     }
 
-    /// The length-prefixed message `write_protobuf` writes for `manifest`.
-    fn prost_manifest_message(manifest: &Manifest) -> Vec<u8> {
-        let message = pb::Manifest::from(manifest).encode_to_vec();
-        let mut buf = (message.len() as u32).to_le_bytes().to_vec();
-        buf.extend_from_slice(&message);
-        buf
+    fn decode_manifest_message(buf: &[u8]) -> pb::Manifest {
+        let message_len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+        assert_eq!(message_len, buf.len() - 4);
+        pb::Manifest::decode(&buf[4..]).unwrap()
     }
 
     fn encode_message(manifest: &mut Manifest) -> Vec<u8> {
@@ -1328,6 +2527,57 @@ mod test {
         let message = buf.clone();
         cache_encoded_fragments(manifest, buf, ranges);
         message
+    }
+
+    fn manifest_with_section_offsets(num_fragments: u64) -> Manifest {
+        let mut manifest = manifest_with_fragments(num_fragments);
+        manifest.index_section = Some(0);
+        manifest.transaction_file = Some("1-example.txn".to_string());
+        manifest.transaction_section = Some(16);
+        manifest.timestamp_nanos = 1_000_000_001;
+        manifest.branch = Some("example".to_string());
+        manifest
+    }
+
+    fn assert_early_manifest_header(encoded: &[u8], reader_flags: u64, writer_flags: u64) {
+        let mut wire = &encoded[4..];
+        let mut tags = Vec::new();
+        while !wire.is_empty() {
+            let (tag, kind) = decode_key(&mut wire).unwrap();
+            tags.push(tag);
+            if matches!(tag, 9 | 10) {
+                assert_eq!(kind, WireType::Varint);
+                let flags = if tag == 9 { reader_flags } else { writer_flags };
+                assert_eq!(decode_varint(&mut wire).unwrap(), flags);
+            } else {
+                skip_field(kind, tag, &mut wire, DecodeContext::default()).unwrap();
+            }
+        }
+        let early_tags = [3, 7, 9, 10, 20, 6, 12, 23];
+        assert_eq!(tags[..early_tags.len()], early_tags);
+        assert!(tags.iter().position(|&tag| tag == 1).unwrap() >= early_tags.len());
+        assert!(tags.iter().position(|&tag| tag == 2).unwrap() >= early_tags.len());
+        for tag in early_tags {
+            assert_eq!(tags.iter().filter(|&&actual| actual == tag).count(), 1);
+        }
+    }
+
+    #[test]
+    fn test_early_manifest_header_emits_deprecated_transaction_offset() {
+        let mut rest = pb::Manifest {
+            transaction_section_deprecated: Some(0),
+            ..Default::default()
+        };
+        let mut header = Vec::new();
+        encode_early_manifest_header(&mut rest, &mut header);
+
+        let mut wire = header.as_slice();
+        for tag in [9, 10, 21] {
+            assert_eq!(decode_key(&mut wire).unwrap(), (tag, WireType::Varint));
+            assert_eq!(decode_varint(&mut wire).unwrap(), 0);
+        }
+        assert!(wire.is_empty());
+        assert!(rest.transaction_section_deprecated.is_none());
     }
 
     #[test]
@@ -1347,19 +2597,28 @@ mod test {
         );
     }
 
-    #[test]
-    fn test_encode_manifest_message_matches_prost() {
-        let mut manifest = manifest_with_fragments(20);
-        let expected = prost_manifest_message(&manifest);
+    #[rstest]
+    #[case::zero_flags(0, 0)]
+    #[case::nonzero_flags(FLAG_STABLE_ROW_IDS, FLAG_STABLE_ROW_IDS | FLAG_OBJECT_METADATA)]
+    fn test_encode_manifest_message_matches_prost(
+        #[case] reader_flags: u64,
+        #[case] writer_flags: u64,
+    ) {
+        let mut manifest = manifest_with_section_offsets(20);
+        manifest.reader_feature_flags = reader_flags;
+        manifest.writer_feature_flags = writer_flags;
+        let expected = pb::Manifest::from(&manifest);
 
         // Cold: every fragment is encoded.
         assert!(manifest.encoded_fragments().is_none());
-        assert_eq!(encode_message(&mut manifest), expected);
+        let cold = encode_message(&mut manifest);
+        assert_eq!(decode_manifest_message(&cold), expected);
+        assert_early_manifest_header(&cold, reader_flags, writer_flags);
         let cached = manifest.encoded_fragments().unwrap();
         assert!(cached.iter().all(Option::is_some));
 
         // Warm: every fragment is copied from the cache.
-        assert_eq!(encode_message(&mut manifest), expected);
+        assert_eq!(encode_message(&mut manifest), cold);
 
         // Partly warm: fragments without cached bytes are encoded.
         let partial = manifest
@@ -1369,12 +2628,16 @@ mod test {
             .enumerate()
             .map(|(i, bytes)| bytes.clone().filter(|_| i % 4 != 0))
             .collect();
-        manifest.set_encoded_fragments(partial, expected.len());
-        assert_eq!(encode_message(&mut manifest), expected);
+        manifest.set_encoded_fragments(partial, cold.len());
+        assert_eq!(encode_message(&mut manifest), cold);
 
         // No fragments.
         let mut empty = manifest_with_fragments(0);
-        assert_eq!(encode_message(&mut empty), prost_manifest_message(&empty));
+        let empty_encoded = encode_message(&mut empty);
+        assert_eq!(
+            decode_manifest_message(&empty_encoded),
+            pb::Manifest::from(&empty)
+        );
     }
 
     /// Parallel encoding, in chunks that do not divide the fragment count,
@@ -1387,10 +2650,19 @@ mod test {
             min_uncached: 8,
             chunk_fragments: 7,
         };
-        let mut manifest = manifest_with_fragments(50);
-        let expected = prost_manifest_message(&manifest);
+        let mut manifest = manifest_with_section_offsets(50);
+        let expected = pb::Manifest::from(&manifest);
+
+        let mut sequential = manifest.clone();
+        let cold = encode_message_with(&mut manifest, parallel);
+        assert_eq!(cold, encode_message(&mut sequential));
+        assert_eq!(decode_manifest_message(&cold), expected);
+        assert_early_manifest_header(
+            &cold,
+            manifest.reader_feature_flags,
+            manifest.writer_feature_flags,
+        );
         if keep_every > 0 {
-            encode_message(&mut manifest);
             let partial = manifest
                 .encoded_fragments()
                 .unwrap()
@@ -1398,16 +2670,16 @@ mod test {
                 .enumerate()
                 .map(|(i, bytes)| bytes.clone().filter(|_| i % keep_every == 0))
                 .collect();
-            manifest.set_encoded_fragments(partial, expected.len());
+            manifest.set_encoded_fragments(partial, cold.len());
         }
 
-        assert_eq!(encode_message_with(&mut manifest, parallel), expected);
+        assert_eq!(encode_message_with(&mut manifest, parallel), cold);
         let cached = manifest.encoded_fragments().unwrap();
         assert_eq!(cached.len(), 50);
         assert!(cached.iter().all(Option::is_some));
 
         // Warm: every fragment is copied from the cache.
-        assert_eq!(encode_message_with(&mut manifest, parallel), expected);
+        assert_eq!(encode_message_with(&mut manifest, parallel), cold);
     }
 
     #[test]
@@ -1421,16 +2693,18 @@ mod test {
         fragments[3].physical_rows = Some(1);
         manifest.fragments = Arc::new(fragments);
         assert!(manifest.encoded_fragments().is_none());
+        let encoded = encode_message(&mut manifest);
         assert_eq!(
-            encode_message(&mut manifest),
-            prost_manifest_message(&manifest)
+            decode_manifest_message(&encoded),
+            pb::Manifest::from(&manifest)
         );
 
         Arc::make_mut(&mut manifest.fragments)[4].physical_rows = Some(2);
         assert!(manifest.encoded_fragments().is_none());
+        let encoded = encode_message(&mut manifest);
         assert_eq!(
-            encode_message(&mut manifest),
-            prost_manifest_message(&manifest)
+            decode_manifest_message(&encoded),
+            pb::Manifest::from(&manifest)
         );
     }
 
@@ -1447,9 +2721,10 @@ mod test {
         );
         manifest.fragments = Arc::new(fragments);
 
+        let encoded = encode_message(&mut manifest);
         assert_eq!(
-            encode_message(&mut manifest),
-            prost_manifest_message(&manifest)
+            decode_manifest_message(&encoded),
+            pb::Manifest::from(&manifest)
         );
         let cached = manifest.encoded_fragments().unwrap();
         assert_eq!(
@@ -1507,5 +2782,1360 @@ mod test {
         let read_back = read_manifest(&store, &warm, None).await.unwrap();
         assert!(read_back.encoded_fragments().is_none());
         assert_eq!(read_back, manifest);
+    }
+
+    mod manifest_section_tests {
+        use super::*;
+        use crate::feature_flags::{FLAG_FRAGMENT_REUSE_INDEX, FLAG_STABLE_ROW_IDS, FLAG_UNKNOWN};
+        use crate::format::Transaction;
+        use crate::io::commit::{ManifestLocation, ManifestNamingScheme};
+        use crate::transaction::Transaction as SemanticTransaction;
+        use byteorder::{ByteOrder, LittleEndian};
+        use bytes::Bytes;
+        use lance_derive::async_trait;
+        use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
+        use lance_io::storage::{
+            BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+            ObjectMeta, PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions,
+            PutPayload, PutResult, RenameOptions, StorageBackend,
+        };
+        use prost::Message;
+        use std::collections::HashMap;
+        use std::ops::Range;
+        use std::sync::Arc;
+
+        fn large_manifest(num_fragments: u64, payload_size: usize) -> Manifest {
+            let mut manifest = super::manifest_with_fragments(num_fragments);
+            for (id, fragment) in Arc::make_mut(&mut manifest.fragments)
+                .iter_mut()
+                .enumerate()
+            {
+                fragment.metadata.insert(
+                    "payload".to_string(),
+                    format!("{id}:{}", "x".repeat(payload_size)),
+                );
+            }
+            manifest.reader_feature_flags = 0;
+            manifest.writer_feature_flags = 0;
+            manifest.index_section = None;
+            manifest.transaction_file = None;
+            manifest.transaction_section = None;
+            manifest
+        }
+
+        fn transaction(tag: &str) -> pb::Transaction {
+            pb::Transaction {
+                read_version: 7,
+                uuid: "00000000-0000-0000-0000-000000000001".to_string(),
+                tag: tag.to_string(),
+                transaction_properties: HashMap::from([(
+                    "fixture".to_string(),
+                    "manifest-sections".to_string(),
+                )]),
+                operation: Some(pb::transaction::Operation::Append(
+                    pb::transaction::Append::default(),
+                )),
+            }
+        }
+
+        fn sample_index(name: &str) -> IndexMetadata {
+            let mut index = crate::transaction::test_support::sample_index_metadata(name);
+            index.created_at = None;
+            index
+        }
+
+        fn location(path: &Path, size: u64) -> ManifestLocation {
+            ManifestLocation {
+                version: 1,
+                path: path.clone(),
+                size: Some(size),
+                naming_scheme: ManifestNamingScheme::V1,
+                e_tag: None,
+                identity: None,
+                last_modified: None,
+            }
+        }
+
+        async fn write_early_manifest(
+            store: &Storage,
+            path: &Path,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            transaction: Option<Transaction>,
+        ) -> ManifestLocation {
+            let written = crate::io::commit::write_manifest_file_to_path(
+                store,
+                manifest,
+                indices,
+                path,
+                transaction,
+            )
+            .await
+            .unwrap();
+            location(path, written.size as u64)
+        }
+
+        fn with_footer(mut body: Vec<u8>, manifest_pos: usize) -> Vec<u8> {
+            body.extend_from_slice(&(manifest_pos as i64).to_le_bytes());
+            body.extend_from_slice(&MAJOR_VERSION.to_le_bytes());
+            body.extend_from_slice(&MINOR_VERSION.to_le_bytes());
+            body.extend_from_slice(MAGIC);
+            body
+        }
+
+        async fn write_raw_manifest(
+            store: &Storage,
+            path: &Path,
+            body: Vec<u8>,
+            manifest_pos: usize,
+        ) -> ManifestLocation {
+            let bytes = with_footer(body, manifest_pos);
+            let size = bytes.len() as u64;
+            store
+                .put_payload(path, Bytes::from(bytes).into())
+                .await
+                .unwrap();
+            location(path, size)
+        }
+
+        fn encode_varint_field(tag: u32, value: u64) -> Vec<u8> {
+            let mut field = Vec::new();
+            prost::encoding::encode_key(tag, WireType::Varint, &mut field);
+            encode_varint(value, &mut field);
+            field
+        }
+
+        fn encode_bytes_field(tag: u32, value: &[u8]) -> Vec<u8> {
+            let mut field = Vec::new();
+            prost::encoding::encode_key(tag, WireType::LengthDelimited, &mut field);
+            encode_varint(value.len() as u64, &mut field);
+            field.extend_from_slice(value);
+            field
+        }
+
+        fn append_section_frame(body: &mut Vec<u8>, message: &[u8]) -> u64 {
+            let pos = body.len() as u64;
+            body.extend_from_slice(&(message.len() as u32).to_le_bytes());
+            body.extend_from_slice(message);
+            pos
+        }
+
+        async fn write_custom_manifest(
+            store: &Storage,
+            path: &Path,
+            section_body: &[u8],
+            fields: &[Vec<u8>],
+        ) -> ManifestLocation {
+            let mut body = section_body.to_vec();
+            let manifest_pos = body.len();
+            let message = fields.iter().flatten().copied().collect::<Vec<_>>();
+            body.extend_from_slice(&(message.len() as u32).to_le_bytes());
+            body.extend_from_slice(&message);
+            write_raw_manifest(store, path, body, manifest_pos).await
+        }
+
+        #[derive(Debug)]
+        struct ReplaceAfterTailBackend {
+            target: Arc<dyn StorageBackend>,
+            path: Path,
+            replacement: Bytes,
+            replaced: Arc<AtomicBool>,
+            reject_if_match: bool,
+        }
+
+        impl std::fmt::Display for ReplaceAfterTailBackend {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "ReplaceAfterTailBackend({})", self.target)
+            }
+        }
+
+        #[async_trait]
+        impl StorageBackend for ReplaceAfterTailBackend {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                options: PutOptions,
+            ) -> lance_io::storage::Result<PutResult> {
+                self.target.put_opts(location, payload, options).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                options: PutMultipartOptions,
+            ) -> lance_io::storage::Result<Box<dyn MultipartUpload>> {
+                self.target.put_multipart_opts(location, options).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> lance_io::storage::Result<GetResult> {
+                if self.reject_if_match && options.if_match.is_some() {
+                    return Err(lance_io::storage::Error::NotSupported {
+                        source: "conditional GET unsupported in test backend".into(),
+                    });
+                }
+                let result = self.target.get_opts(location, options.clone()).await?;
+                if location == &self.path
+                    && options.range.is_some()
+                    && !self.replaced.swap(true, Ordering::SeqCst)
+                {
+                    self.target
+                        .put_opts(
+                            &self.path,
+                            self.replacement.clone().into(),
+                            PutOptions::default(),
+                        )
+                        .await?;
+                }
+                Ok(result)
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &Path,
+                ranges: &[Range<u64>],
+            ) -> lance_io::storage::Result<Vec<Bytes>> {
+                self.target.get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<'static, lance_io::storage::Result<Path>>,
+            ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<Path>> {
+                self.target.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<ObjectMeta>>
+            {
+                self.target.list(prefix)
+            }
+
+            fn list_with_offset(
+                &self,
+                prefix: Option<&Path>,
+                offset: &Path,
+            ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<ObjectMeta>>
+            {
+                self.target.list_with_offset(prefix, offset)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> lance_io::storage::Result<ListResult> {
+                self.target.list_with_delimiter(prefix).await
+            }
+
+            async fn list_paginated(
+                &self,
+                prefix: Option<&str>,
+                options: PaginatedListOptions,
+            ) -> lance_io::storage::Result<PaginatedListResult> {
+                self.target.list_paginated(prefix, options).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> lance_io::storage::Result<()> {
+                self.target.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: RenameOptions,
+            ) -> lance_io::storage::Result<()> {
+                self.target.rename_opts(from, to, options).await
+            }
+        }
+
+        #[derive(Debug)]
+        struct ReplaceAfterTailWrapper {
+            path: Path,
+            replacement: Bytes,
+            replaced: Arc<AtomicBool>,
+            reject_if_match: bool,
+        }
+
+        impl BackendWrapper for ReplaceAfterTailWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                target: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                Arc::new(ReplaceAfterTailBackend {
+                    target,
+                    path: self.path.clone(),
+                    replacement: self.replacement.clone(),
+                    replaced: self.replaced.clone(),
+                    reject_if_match: self.reject_if_match,
+                })
+            }
+        }
+
+        #[rstest]
+        #[case::latest(None)]
+        #[case::pinned(Some(()))]
+        #[tokio::test]
+        async fn test_read_manifest_same_size_replacement_after_tail_snapshot(
+            #[case] pinned: Option<()>,
+        ) {
+            let mut store = Storage::memory();
+            let path = Path::from("sections-same-size-replacement.manifest");
+            let old_path = Path::from("sections-same-size-replacement-old.manifest");
+            let new_path = Path::from("sections-same-size-replacement-new.manifest");
+            let old = transaction("A");
+            let new = transaction("B");
+            let mut old_sections = Vec::new();
+            let old_offset = append_section_frame(&mut old_sections, &old.encode_to_vec());
+            old_sections.extend(std::iter::repeat_n(0, 70 * 1024));
+            write_custom_manifest(
+                &store,
+                &old_path,
+                &old_sections,
+                &[
+                    encode_varint_field(9, 0),
+                    encode_varint_field(23, old_offset),
+                ],
+            )
+            .await;
+            let mut new_sections = vec![0; 16];
+            let new_offset = append_section_frame(&mut new_sections, &new.encode_to_vec());
+            new_sections.extend(std::iter::repeat_n(
+                0,
+                old_sections.len() - new_sections.len(),
+            ));
+            assert_ne!(old_offset, new_offset);
+            let _new_location = write_custom_manifest(
+                &store,
+                &new_path,
+                &new_sections,
+                &[
+                    encode_varint_field(9, 0),
+                    encode_varint_field(23, new_offset),
+                ],
+            )
+            .await;
+            let old_bytes = store.read_one_all(&old_path).await.unwrap();
+            let new_bytes = store.read_one_all(&new_path).await.unwrap();
+            assert_eq!(
+                old_bytes.len(),
+                new_bytes.len(),
+                "replacement must keep its size"
+            );
+            store
+                .put_payload(&path, old_bytes.clone().into())
+                .await
+                .unwrap();
+            let old_etag = store.stat(&path).await.unwrap().e_tag;
+            let mut location = location(&path, old_bytes.len() as u64);
+            location.e_tag = if pinned.is_some() { old_etag } else { None };
+
+            let replaced = Arc::new(AtomicBool::new(false));
+            let wrapper = ReplaceAfterTailWrapper {
+                path: path.clone(),
+                replacement: new_bytes,
+                replaced: replaced.clone(),
+                reject_if_match: false,
+            };
+            store.apply_wrapper(&wrapper);
+
+            let result = read_manifest_transaction(&store, &location).await;
+            if pinned.is_some() {
+                let error = result.expect_err("pinned reads must reject replacement");
+                assert!(
+                    error
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("precondition")
+                        || error
+                            .to_string()
+                            .to_ascii_lowercase()
+                            .contains("generation"),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    ManifestTransaction::Inline(SemanticTransaction::try_from(new).unwrap())
+                );
+            }
+            assert!(
+                replaced.load(Ordering::SeqCst),
+                "tail snapshot must trigger replacement"
+            );
+        }
+
+        #[rstest]
+        #[case::latest(None)]
+        #[case::pinned(Some(()))]
+        #[tokio::test]
+        async fn test_read_manifest_falls_back_when_if_match_is_unsupported(
+            #[case] pinned: Option<()>,
+        ) {
+            let mut store = Storage::memory();
+            let path = Path::from("sections-if-match-unsupported.manifest");
+            let expected = transaction("if-match-fallback");
+            let mut sections = Vec::new();
+            let offset = append_section_frame(&mut sections, &expected.encode_to_vec());
+            sections.extend(std::iter::repeat_n(0, 70 * 1024));
+            let location_without_etag = write_custom_manifest(
+                &store,
+                &path,
+                &sections,
+                &[encode_varint_field(9, 0), encode_varint_field(23, offset)],
+            )
+            .await;
+            let bytes = store.read_one_all(&path).await.unwrap();
+            let etag = store.stat(&path).await.unwrap().e_tag;
+            let mut location = location_without_etag;
+            location.e_tag = if pinned.is_some() { etag } else { None };
+            let wrapper = ReplaceAfterTailWrapper {
+                path: path.clone(),
+                replacement: bytes,
+                replaced: Arc::new(AtomicBool::new(false)),
+                reject_if_match: true,
+            };
+            store.apply_wrapper(&wrapper);
+
+            assert_eq!(
+                read_manifest_transaction(&store, &location).await.unwrap(),
+                ManifestTransaction::Inline(SemanticTransaction::try_from(expected).unwrap())
+            );
+        }
+
+        #[rstest]
+        #[case::buffered(true)]
+        #[case::unbuffered(false)]
+        #[tokio::test]
+        async fn test_read_manifest_sections_rejects_overlapping_frames(
+            #[case] fits_in_tail: bool,
+        ) {
+            let store = Storage::memory();
+            let path = Path::from(format!(
+                "sections-overlap-{}.manifest",
+                if fits_in_tail {
+                    "buffered"
+                } else {
+                    "unbuffered"
+                }
+            ));
+            let mut section_body = u32::MAX.to_le_bytes().to_vec();
+            if !fits_in_tail {
+                section_body.extend(std::iter::repeat_n(0xaa, 70 * 1024));
+            }
+            let location = write_custom_manifest(
+                &store,
+                &path,
+                &section_body,
+                &[encode_varint_field(6, 0), encode_varint_field(9, 0)],
+            )
+            .await;
+
+            let error = read_manifest_index_metadata(&store, &location)
+                .await
+                .expect_err("the section frame overlaps the manifest");
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+            assert!(error.to_string().contains(path.as_ref()), "{error}");
+            assert!(error.to_string().contains("offset 0"), "{error}");
+            assert!(
+                error.to_string().contains("overlaps the manifest"),
+                "{error}"
+            );
+        }
+
+        #[rstest]
+        #[case::buffered(true)]
+        #[case::unbuffered(false)]
+        #[tokio::test]
+        async fn test_read_manifest_section_decode_error_reports_path_and_offset(
+            #[case] fits_in_tail: bool,
+        ) {
+            let store = Storage::memory();
+            let path = Path::from(format!(
+                "sections-malformed-{}.manifest",
+                if fits_in_tail {
+                    "buffered"
+                } else {
+                    "unbuffered"
+                }
+            ));
+            let mut section_body = 1u32.to_le_bytes().to_vec();
+            section_body.push(0);
+            if !fits_in_tail {
+                section_body.extend(std::iter::repeat_n(0xaa, 70 * 1024));
+            }
+            let location = write_custom_manifest(
+                &store,
+                &path,
+                &section_body,
+                &[encode_varint_field(6, 0), encode_varint_field(9, 0)],
+            )
+            .await;
+
+            let error = read_manifest_index_metadata(&store, &location)
+                .await
+                .expect_err("the section payload is not a protobuf message");
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+            assert!(error.to_string().contains(path.as_ref()), "{error}");
+            assert!(error.to_string().contains("offset 0"), "{error}");
+            assert!(error.to_string().contains("invalid protobuf"), "{error}");
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_read_manifest_index_section_above_u32_max() {
+            let temp = lance_core::utils::tempfile::TempDir::default();
+            let local_path = temp.std_path().join("sparse-index.manifest");
+            let section_offset = u32::MAX as u64 + 4096;
+            let expected_index = sample_index("sparse");
+            let section_bytes = pb::IndexSection {
+                indices: vec![pb::IndexMetadata::from(&expected_index)],
+            }
+            .encode_to_vec();
+            let mut section_frame = (section_bytes.len() as u32).to_le_bytes().to_vec();
+            section_frame.extend_from_slice(&section_bytes);
+            let mut message = encode_varint_field(9, 0);
+            message.extend(encode_varint_field(6, section_offset));
+            let mut manifest_frame = (message.len() as u32).to_le_bytes().to_vec();
+            manifest_frame.extend_from_slice(&message);
+            let manifest_pos = section_offset + section_frame.len() as u64;
+            let footer_pos = manifest_pos + manifest_frame.len() as u64;
+            let mut footer = (manifest_pos as i64).to_le_bytes().to_vec();
+            footer.extend_from_slice(&MAJOR_VERSION.to_le_bytes());
+            footer.extend_from_slice(&MINOR_VERSION.to_le_bytes());
+            footer.extend_from_slice(MAGIC);
+            let file = std::fs::File::create(&local_path).unwrap();
+            file.write_all_at(&section_frame, section_offset).unwrap();
+            file.write_all_at(&manifest_frame, manifest_pos).unwrap();
+            file.write_all_at(&footer, footer_pos).unwrap();
+
+            let (store, path) = Storage::from_uri(local_path.to_str().unwrap())
+                .await
+                .unwrap();
+            let location = location(&path, footer_pos + footer.len() as u64);
+            let indices = read_manifest_index_metadata(&store, &location)
+                .await
+                .unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices[0].uuid, expected_index.uuid);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_read_manifest_transaction_section_above_u32_max() {
+            let temp = lance_core::utils::tempfile::TempDir::default();
+            let local_path = temp.std_path().join("sparse-transaction.manifest");
+            let section_offset = u32::MAX as u64 + 8192;
+            let transaction = transaction("sparse");
+            let transaction_bytes = transaction.encode_to_vec();
+            let mut section_frame = (transaction_bytes.len() as u32).to_le_bytes().to_vec();
+            section_frame.extend_from_slice(&transaction_bytes);
+            let mut message = encode_varint_field(9, 0);
+            message.extend(encode_varint_field(23, section_offset));
+            let mut manifest_frame = (message.len() as u32).to_le_bytes().to_vec();
+            manifest_frame.extend_from_slice(&message);
+            let manifest_pos = section_offset + section_frame.len() as u64;
+            let footer_pos = manifest_pos + manifest_frame.len() as u64;
+            let mut footer = (manifest_pos as i64).to_le_bytes().to_vec();
+            footer.extend_from_slice(&MAJOR_VERSION.to_le_bytes());
+            footer.extend_from_slice(&MINOR_VERSION.to_le_bytes());
+            footer.extend_from_slice(MAGIC);
+            let file = std::fs::File::create(&local_path).unwrap();
+            file.write_all_at(&section_frame, section_offset).unwrap();
+            file.write_all_at(&manifest_frame, manifest_pos).unwrap();
+            file.write_all_at(&footer, footer_pos).unwrap();
+
+            let (store, path) = Storage::from_uri(local_path.to_str().unwrap())
+                .await
+                .unwrap();
+            let location = location(&path, footer_pos + footer.len() as u64);
+            assert_eq!(
+                read_manifest_transaction(&store, &location).await.unwrap(),
+                ManifestTransaction::Inline(SemanticTransaction::try_from(transaction).unwrap())
+            );
+        }
+
+        #[rstest]
+        #[case::tail_buffered(true)]
+        #[case::legacy_streamed(false)]
+        #[tokio::test]
+        async fn test_scan_manifest_duplicate_auxiliary_fields_match_prost_last_wins(
+            #[case] fits_in_tail: bool,
+        ) {
+            let store = Storage::memory();
+            let path = Path::from("sections-duplicate-fields.manifest");
+            let mut fragment = pb::DataFragment::default();
+            if !fits_in_tail {
+                fragment
+                    .metadata
+                    .insert("payload".to_string(), "x".repeat(70 * 1024));
+            }
+            let mut fields = vec![
+                // Keep this exact wire sequence covered: zero flags, offset zero,
+                // then a four-byte varint whose final byte carries bit 27.
+                vec![0x48, 0x00, 0x30, 0x00, 0x48, 0x80, 0x80, 0x80, 0x40],
+                encode_varint_field(10, 0),
+                encode_varint_field(6, 7),
+                encode_varint_field(9, FLAG_STABLE_ROW_IDS),
+                encode_varint_field(10, FLAG_OBJECT_METADATA),
+                encode_varint_field(9, FLAG_UNKNOWN),
+                encode_bytes_field(12, b"old.txn"),
+                encode_bytes_field(12, b"new.txn"),
+                encode_varint_field(21, 11),
+                encode_varint_field(21, 13),
+                encode_varint_field(23, 17),
+                encode_varint_field(23, 19),
+            ];
+            // A small manifest scans to EOF even when both flag words precede
+            // the first fragment. The legacy stream sees its fragment first.
+            let fragment_field = if fits_in_tail { 2 } else { 0 };
+            fields.insert(
+                fragment_field,
+                encode_bytes_field(2, &fragment.encode_to_vec()),
+            );
+            let location = write_custom_manifest(&store, &path, &[], &fields).await;
+
+            let bytes = store.read_one_all(&path).await.unwrap();
+            let footer = bytes.len() - 16;
+            let manifest_pos = LittleEndian::read_u64(&bytes[footer..footer + 8]) as usize;
+            let message_start = manifest_pos + 4;
+            let message_len = LittleEndian::read_u32(&bytes[manifest_pos..message_start]) as usize;
+            let prost_manifest =
+                pb::Manifest::decode(&bytes[message_start..message_start + message_len]).unwrap();
+            assert_eq!(prost_manifest.reader_feature_flags, FLAG_UNKNOWN);
+
+            let scanned = scan_manifest_sections_with_chunk_size(
+                &store,
+                &path,
+                location.size,
+                ManifestReadGeneration::Latest,
+                ScanTarget::Transaction,
+                MANIFEST_SCAN_CHUNK_SIZE,
+            )
+            .await
+            .unwrap();
+            assert_eq!(scanned.reader.is_none(), fits_in_tail);
+            assert_eq!(scanned.header.index_section, prost_manifest.index_section);
+            assert_eq!(
+                scanned.header.reader_feature_flags,
+                prost_manifest.reader_feature_flags
+            );
+            assert_eq!(
+                scanned.header.writer_feature_flags,
+                prost_manifest.writer_feature_flags
+            );
+            assert_eq!(
+                scanned.header.transaction_section_deprecated,
+                prost_manifest.transaction_section_deprecated
+            );
+            assert_eq!(
+                scanned.header.transaction_section,
+                prost_manifest.transaction_section
+            );
+            let transaction_range = scanned
+                .header
+                .transaction_file_range
+                .clone()
+                .expect("duplicate transaction file should be retained");
+            assert_eq!(
+                scanned
+                    .read_transaction_file(&store, &path, transaction_range)
+                    .await
+                    .unwrap(),
+                prost_manifest.transaction_file
+            );
+            let error = read_manifest_index_metadata(&store, &location)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            let error = read_manifest_transaction(&store, &location)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_rejects_oversized_external_transaction_file() {
+            let store = Storage::memory();
+            let path = Path::from("sections-oversized-transaction-file.manifest");
+            let filename = vec![b'x'; MAX_TRANSACTION_FILE_NAME_BYTES as usize + 1];
+            let location = write_custom_manifest(
+                &store,
+                &path,
+                &[],
+                &[encode_varint_field(9, 0), encode_bytes_field(12, &filename)],
+            )
+            .await;
+
+            let error = read_manifest_transaction(&store, &location)
+                .await
+                .expect_err("an oversized transaction filename must be rejected");
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+            assert!(error.to_string().contains(path.as_ref()), "{error}");
+            assert!(error.to_string().contains("filename exceeds"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_ignores_oversized_external_file_for_inline_transaction() {
+            let store = Storage::memory();
+            let path = Path::from("sections-inline-oversized-transaction-file.manifest");
+            let inline_proto = transaction("inline-wins");
+            let mut section_body = Vec::new();
+            let inline_offset =
+                append_section_frame(&mut section_body, &inline_proto.encode_to_vec());
+            assert_eq!(inline_offset, 0);
+            let filename = vec![b'x'; MAX_TRANSACTION_FILE_NAME_BYTES as usize + 1];
+            let location = write_custom_manifest(
+                &store,
+                &path,
+                &section_body,
+                &[
+                    encode_varint_field(9, 0),
+                    encode_bytes_field(12, &filename),
+                    encode_varint_field(23, inline_offset),
+                ],
+            )
+            .await;
+
+            assert_eq!(
+                read_manifest_transaction(&store, &location).await.unwrap(),
+                ManifestTransaction::Inline(SemanticTransaction::try_from(inline_proto).unwrap())
+            );
+        }
+
+        #[rstest]
+        #[case::deprecated_then_current(vec![21, 23, 12])]
+        #[case::current_then_deprecated(vec![23, 21, 12])]
+        #[tokio::test]
+        async fn test_read_manifest_current_transaction_section_wins_in_either_order(
+            #[case] field_order: Vec<u32>,
+        ) {
+            let store = Storage::memory();
+            let path = Path::from(format!(
+                "sections-transaction-order-{}.manifest",
+                field_order[0]
+            ));
+            let current = transaction("current");
+            let deprecated = transaction("deprecated");
+            let mut section_body = Vec::new();
+            let current_offset = append_section_frame(&mut section_body, &current.encode_to_vec());
+            let deprecated_offset =
+                append_section_frame(&mut section_body, &deprecated.encode_to_vec());
+            assert_eq!(current_offset, 0);
+            let mut fields = vec![encode_varint_field(9, 0)];
+            for tag in field_order {
+                fields.push(match tag {
+                    12 => encode_bytes_field(12, b"external.txn"),
+                    21 => encode_varint_field(21, deprecated_offset),
+                    23 => encode_varint_field(23, current_offset),
+                    _ => unreachable!("test field order only contains transaction fields"),
+                });
+            }
+            let location = write_custom_manifest(&store, &path, &section_body, &fields).await;
+
+            assert_eq!(
+                read_manifest_transaction(&store, &location).await.unwrap(),
+                ManifestTransaction::Inline(SemanticTransaction::try_from(current).unwrap())
+            );
+        }
+
+        async fn write_legacy_manifest(
+            store: &Storage,
+            path: &Path,
+            manifest: &Manifest,
+            inline_transaction: Option<&pb::Transaction>,
+            indices: Option<&[IndexMetadata]>,
+        ) -> ManifestLocation {
+            let mut proto = pb::Manifest::from(manifest);
+            let mut body = Vec::new();
+            if let Some(indices) = indices {
+                let pos = body.len();
+                let section = pb::IndexSection {
+                    indices: indices.iter().map(pb::IndexMetadata::from).collect(),
+                };
+                let encoded = section.encode_to_vec();
+                body.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                body.extend_from_slice(&encoded);
+                proto.index_section = Some(pos as u64);
+            }
+            if let Some(transaction) = inline_transaction {
+                let pos = body.len();
+                let encoded = transaction.encode_to_vec();
+                body.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                body.extend_from_slice(&encoded);
+                proto.transaction_section_deprecated = Some(pos as u64);
+            }
+            let manifest_pos = body.len();
+            let encoded = proto.encode_to_vec();
+            body.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+            body.extend_from_slice(&encoded);
+            write_raw_manifest(store, path, body, manifest_pos).await
+        }
+
+        fn read_varint(bytes: &[u8], cursor: &mut usize) -> u64 {
+            let mut input = &bytes[*cursor..];
+            let before = input.len();
+            let value = decode_varint(&mut input).expect("valid protobuf varint");
+            *cursor += before - input.len();
+            value
+        }
+
+        fn corrupt_fragment_payloads(bytes: &mut [u8]) -> usize {
+            let footer = bytes.len() - 16;
+            let manifest_pos = LittleEndian::read_u64(&bytes[footer..footer + 8]) as usize;
+            let message_start = manifest_pos + 4;
+            let message_len = LittleEndian::read_u32(&bytes[manifest_pos..message_start]) as usize;
+            let message_end = message_start + message_len;
+            let mut cursor = message_start;
+            let mut fragments = 0;
+
+            while cursor < message_end {
+                let key = read_varint(bytes, &mut cursor);
+                let tag = key >> 3;
+                match key & 7 {
+                    0 => {
+                        read_varint(bytes, &mut cursor);
+                    }
+                    1 => cursor += 8,
+                    2 => {
+                        let len = read_varint(bytes, &mut cursor) as usize;
+                        let payload_start = cursor;
+                        cursor += len;
+                        assert!(
+                            cursor <= message_end,
+                            "length-delimited field crosses message"
+                        );
+                        if tag == 2 {
+                            bytes[payload_start..cursor].fill(0xff);
+                            fragments += 1;
+                        }
+                    }
+                    5 => cursor += 4,
+                    wire_type => panic!("unexpected protobuf wire type {wire_type}"),
+                }
+                assert!(cursor <= message_end, "protobuf field crosses message");
+            }
+            assert_eq!(cursor, message_end);
+            fragments
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_sections_skips_corrupt_fragments() {
+            let store = Storage::memory();
+            let path = Path::from("sections-corrupt.manifest");
+            let mut manifest = large_manifest(900, 512);
+            let indices = vec![sample_index("primary"), sample_index("selected")];
+            let inline_proto = transaction("inline");
+            let inline_transaction = Transaction::from(inline_proto.clone());
+            let location = write_early_manifest(
+                &store,
+                &path,
+                &mut manifest,
+                Some(indices.clone()),
+                Some(inline_transaction.clone()),
+            )
+            .await;
+
+            let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
+            assert!(
+                bytes.len() > 256 * 1024,
+                "fixture must exceed one scan chunk"
+            );
+            assert_eq!(corrupt_fragment_payloads(&mut bytes), 900);
+            store
+                .put_payload(&path, Bytes::from(bytes).into())
+                .await
+                .unwrap();
+
+            let error = read_manifest(&store, &path, Some(location.size.unwrap()))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::IO { .. }), "{error:?}");
+            assert!(
+                error
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("invalid varint"),
+                "{error}"
+            );
+
+            let read_indices = read_manifest_index_metadata(&store, &location)
+                .await
+                .unwrap();
+            assert_eq!(read_indices, indices);
+
+            let selective = read_manifest_index_metadata_selective(&store, &location, |summary| {
+                summary.name == "selected"
+            })
+            .await
+            .unwrap();
+            assert_eq!(selective.len(), 2);
+            assert_eq!(selective[0].summary.name, "primary");
+            assert!(selective[0].metadata.is_none());
+            assert_eq!(selective[1].summary.name, "selected");
+            assert_eq!(selective[1].metadata.as_ref(), Some(&indices[1]));
+
+            assert_eq!(
+                read_manifest_transaction(&store, &location).await.unwrap(),
+                ManifestTransaction::Inline(SemanticTransaction::try_from(inline_proto).unwrap(),)
+            );
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_sections_legacy_prost_order_fallback() {
+            let cases = [
+                (
+                    "inline-zero",
+                    0,
+                    Some(transaction("legacy-zero")),
+                    None,
+                    Some(vec![sample_index("legacy-zero")]),
+                ),
+                (
+                    "inline-flags",
+                    FLAG_STABLE_ROW_IDS,
+                    Some(transaction("legacy-flags")),
+                    None,
+                    Some(vec![sample_index("legacy-flags")]),
+                ),
+                ("external", 0, None, Some("7-legacy.txn"), None),
+                ("none", 0, None, None, None),
+            ];
+
+            for (name, reader_flags, inline, external_file, indices) in cases {
+                let store = Storage::memory();
+                let path = Path::from(format!("legacy-{name}.manifest"));
+                let mut manifest = large_manifest(900, 512);
+                manifest.reader_feature_flags = reader_flags;
+                manifest.transaction_file = external_file.map(str::to_string);
+                let location = write_legacy_manifest(
+                    &store,
+                    &path,
+                    &manifest,
+                    inline.as_ref(),
+                    indices.as_deref(),
+                )
+                .await;
+                assert!(location.size.unwrap() > 256 * 1024);
+
+                let read_indices = read_manifest_index_metadata(&store, &location)
+                    .await
+                    .unwrap();
+                assert_eq!(read_indices, indices.unwrap_or_default());
+                let expected = if let Some(transaction) = inline {
+                    ManifestTransaction::Inline(SemanticTransaction::try_from(transaction).unwrap())
+                } else if let Some(file) = external_file {
+                    ManifestTransaction::ExternalFile(file.to_string())
+                } else {
+                    ManifestTransaction::None
+                };
+                assert_eq!(
+                    read_manifest_transaction(&store, &location).await.unwrap(),
+                    expected,
+                    "legacy transaction disposition for {name}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn test_scan_manifest_sections_tiny_chunk_boundaries() {
+            let store = Storage::memory();
+            let transaction_file = "t".repeat(256);
+            let mut early = large_manifest(64, 256);
+            early
+                .table_metadata
+                .insert("multi_chunk".to_string(), "m".repeat(80 * 1024));
+            early.transaction_file = Some(transaction_file.clone());
+            let early_body = super::encode_message(&mut early);
+            let early_path = Path::from("sections-early-chunks.manifest");
+            let early_location = write_raw_manifest(&store, &early_path, early_body, 0).await;
+            assert!(early_location.size.unwrap() > 64 * 1024);
+
+            let mut legacy = large_manifest(64, 256);
+            legacy
+                .table_metadata
+                .insert("multi_chunk".to_string(), "l".repeat(80 * 1024));
+            legacy.transaction_file = Some(transaction_file.clone());
+            let legacy_path = Path::from("sections-legacy-chunks.manifest");
+            let legacy_location =
+                write_legacy_manifest(&store, &legacy_path, &legacy, None, None).await;
+            assert!(legacy_location.size.unwrap() > 64 * 1024);
+
+            for chunk_size in [1, 3, 7, 17, 64, 65_536] {
+                let early_scan = super::scan_manifest_sections_with_chunk_size(
+                    &store,
+                    &early_path,
+                    early_location.size,
+                    super::ManifestReadGeneration::Latest,
+                    super::ScanTarget::Transaction,
+                    chunk_size,
+                )
+                .await
+                .unwrap();
+                assert!(early_scan.header.index_section.is_none());
+                assert_eq!(early_scan.header.reader_feature_flags, 0);
+                let range = early_scan
+                    .header
+                    .transaction_file_range
+                    .clone()
+                    .expect("transaction filename range");
+                assert_eq!(
+                    early_scan
+                        .read_transaction_file(&store, &early_path, range)
+                        .await
+                        .unwrap(),
+                    transaction_file
+                );
+
+                let legacy_scan = super::scan_manifest_sections_with_chunk_size(
+                    &store,
+                    &legacy_path,
+                    legacy_location.size,
+                    super::ManifestReadGeneration::Latest,
+                    super::ScanTarget::Transaction,
+                    chunk_size,
+                )
+                .await
+                .unwrap();
+                assert!(legacy_scan.header.index_section.is_none());
+                assert_eq!(legacy_scan.header.reader_feature_flags, 0);
+                let range = legacy_scan
+                    .header
+                    .transaction_file_range
+                    .clone()
+                    .expect("transaction filename range");
+                assert_eq!(
+                    legacy_scan
+                        .read_transaction_file(&store, &legacy_path, range)
+                        .await
+                        .unwrap(),
+                    transaction_file
+                );
+            }
+        }
+
+        fn assert_bounded_io(stats: &lance_io::utils::tracking_store::IoStats) {
+            assert!(
+                stats.read_iops > 0,
+                "the reader must issue at least one read"
+            );
+            assert!(
+                stats.read_bytes < 256 * 1024,
+                "read {} bytes in {} requests",
+                stats.read_bytes,
+                stats.read_iops
+            );
+            assert!(
+                stats.read_iops <= 2,
+                "read in too many requests: {}",
+                stats.read_iops
+            );
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_sections_bounds_eight_mib_block_for_large_peer_section() {
+            let (store, _) = Storage::from_uri("memory://sections-peer-bound")
+                .await
+                .unwrap();
+            let store = store.with_block_size(8 * 1024 * 1024);
+
+            let small_index_path = Path::from("sections-small-index-large-tx.manifest");
+            let mut large_transaction = transaction("large");
+            large_transaction
+                .transaction_properties
+                .insert("payload".to_string(), "x".repeat(320 * 1024));
+            let mut sections = Vec::new();
+            let small_index = sample_index("small");
+            let index_offset = append_section_frame(
+                &mut sections,
+                &pb::IndexSection {
+                    indices: vec![pb::IndexMetadata::from(&small_index)],
+                }
+                .encode_to_vec(),
+            );
+            let transaction_offset =
+                append_section_frame(&mut sections, &large_transaction.encode_to_vec());
+            let small_index_location = write_custom_manifest(
+                &store,
+                &small_index_path,
+                &sections,
+                &[
+                    encode_varint_field(9, 0),
+                    encode_varint_field(6, index_offset),
+                    encode_varint_field(23, transaction_offset),
+                ],
+            )
+            .await;
+            assert!(small_index_location.size.unwrap() > 100 * 1024);
+            store.io_stats_incremental();
+            assert_eq!(
+                read_manifest_index_metadata(&store, &small_index_location)
+                    .await
+                    .unwrap(),
+                vec![small_index]
+            );
+            assert_bounded_io(&store.io_stats_incremental());
+
+            assert_eq!(
+                read_manifest_transaction(&store, &small_index_location)
+                    .await
+                    .unwrap(),
+                ManifestTransaction::Inline(
+                    SemanticTransaction::try_from(large_transaction.clone()).unwrap()
+                )
+            );
+
+            let large_index_path = Path::from("sections-large-index-small-tx.manifest");
+            let large_index_metadata = sample_index("large");
+            let mut large_index = pb::IndexMetadata::from(&large_index_metadata);
+            large_index.name = "x".repeat(320 * 1024);
+            let large_index_body = pb::IndexSection {
+                indices: vec![large_index],
+            }
+            .encode_to_vec();
+            let mut sections = Vec::new();
+            let index_offset = append_section_frame(&mut sections, &large_index_body);
+            let small_transaction = transaction("small");
+            let transaction_offset =
+                append_section_frame(&mut sections, &small_transaction.encode_to_vec());
+            // Force a range read for the transaction on this direction too.
+            sections.resize(sections.len() + MANIFEST_TAIL_SIZE as usize, 0);
+            let large_index_location = write_custom_manifest(
+                &store,
+                &large_index_path,
+                &sections,
+                &[
+                    encode_varint_field(9, 0),
+                    encode_varint_field(6, index_offset),
+                    encode_varint_field(23, transaction_offset),
+                ],
+            )
+            .await;
+            assert!(large_index_location.size.unwrap() > 100 * 1024);
+            store.io_stats_incremental();
+            assert_eq!(
+                read_manifest_transaction(&store, &large_index_location)
+                    .await
+                    .unwrap(),
+                ManifestTransaction::Inline(
+                    SemanticTransaction::try_from(small_transaction).unwrap()
+                )
+            );
+            assert_bounded_io(&store.io_stats_incremental());
+            let indices = read_manifest_index_metadata(&store, &large_index_location)
+                .await
+                .unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices[0].name, "x".repeat(320 * 1024));
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_sections_bounds_large_unindexed_external_transaction() {
+            let (store, _) = Storage::from_uri("memory://sections-external-bound")
+                .await
+                .unwrap();
+            let store = store.with_block_size(8 * 1024 * 1024);
+            let path = Path::from("sections-large-unindexed-external.manifest");
+            let mut manifest = large_manifest(3000, 768);
+            manifest.transaction_file = Some("7-external.txn".to_string());
+            let location = write_early_manifest(&store, &path, &mut manifest, None, None).await;
+            assert!(location.size.unwrap() > 2 * 1024 * 1024);
+            assert!(location.size.unwrap() < 8 * 1024 * 1024);
+
+            store.io_stats_incremental();
+            assert_eq!(
+                read_manifest_transaction(&store, &location).await.unwrap(),
+                ManifestTransaction::ExternalFile("7-external.txn".to_string())
+            );
+            assert_bounded_io(&store.io_stats_incremental());
+
+            store.io_stats_incremental();
+            assert!(
+                read_manifest_index_metadata(&store, &location)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_bounded_io(&store.io_stats_incremental());
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_sections_bounded_io_on_large_manifest() {
+            let (store, _) = Storage::from_uri("memory://sections-bounded")
+                .await
+                .unwrap();
+            let store = store.with_block_size(8 * 1024 * 1024);
+            let with_path = Path::from("sections-bounded-with.manifest");
+            let without_path = Path::from("sections-bounded-without.manifest");
+            let mut with_sections = large_manifest(3000, 768);
+            let index = sample_index("bounded");
+            let inline_proto = transaction("bounded");
+            let inline_transaction = Transaction::from(inline_proto.clone());
+            let with_location = write_early_manifest(
+                &store,
+                &with_path,
+                &mut with_sections,
+                Some(vec![index.clone()]),
+                Some(inline_transaction.clone()),
+            )
+            .await;
+            assert!(with_location.size.unwrap() > 2 * 1024 * 1024);
+            assert!(with_location.size.unwrap() < 8 * 1024 * 1024);
+
+            let empty_index_path = Path::from("sections-bounded-empty-index.manifest");
+            let mut empty_index_manifest = large_manifest(3000, 768);
+            let empty_index_location = write_early_manifest(
+                &store,
+                &empty_index_path,
+                &mut empty_index_manifest,
+                Some(vec![]),
+                Some(inline_transaction.clone()),
+            )
+            .await;
+            assert!(empty_index_location.size.unwrap() > 2 * 1024 * 1024);
+            assert!(empty_index_location.size.unwrap() < 8 * 1024 * 1024);
+
+            let mut without_sections = large_manifest(3000, 768);
+            let without_proto = transaction("bounded-without-index");
+            let without_transaction = Transaction::from(without_proto.clone());
+            let without_location = write_early_manifest(
+                &store,
+                &without_path,
+                &mut without_sections,
+                None,
+                Some(without_transaction.clone()),
+            )
+            .await;
+            assert!(without_location.size.unwrap() > 2 * 1024 * 1024);
+            assert!(without_location.size.unwrap() < 8 * 1024 * 1024);
+            store.io_stats_incremental();
+
+            let read_indices = read_manifest_index_metadata(&store, &with_location)
+                .await
+                .unwrap();
+            assert_eq!(read_indices, vec![index]);
+            assert_bounded_io(&store.io_stats_incremental());
+
+            assert_eq!(
+                read_manifest_transaction(&store, &with_location)
+                    .await
+                    .unwrap(),
+                ManifestTransaction::Inline(SemanticTransaction::try_from(inline_proto).unwrap())
+            );
+            assert_bounded_io(&store.io_stats_incremental());
+
+            // An explicit empty index section also stops early in <= 2 reads.
+            assert!(
+                read_manifest_index_metadata(&store, &empty_index_location)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_bounded_io(&store.io_stats_incremental());
+
+            // Without an index section, both transaction and index-metadata
+            // reads stop at the first schema/fragment field in <= 2 reads.
+            assert_eq!(
+                read_manifest_transaction(&store, &without_location)
+                    .await
+                    .unwrap(),
+                ManifestTransaction::Inline(SemanticTransaction::try_from(without_proto).unwrap())
+            );
+            assert_bounded_io(&store.io_stats_incremental());
+
+            assert!(
+                read_manifest_index_metadata(&store, &without_location)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_bounded_io(&store.io_stats_incremental());
+        }
+
+        #[test]
+        fn test_manifest_section_readers_are_send() {
+            fn assert_send<F: std::future::Future + Send>(_: &F) {}
+
+            let store = Storage::memory();
+            let loc = location(&Path::from("sections-send.manifest"), 0);
+            assert_send(&read_manifest_index_metadata(&store, &loc));
+            assert_send(&read_manifest_index_metadata_selective(
+                &store,
+                &loc,
+                |_| false,
+            ));
+            assert_send(&read_manifest_transaction(&store, &loc));
+            assert_send(&crate::system_index::mem_wal::read_mem_wal_index_details(
+                &store, &loc,
+            ));
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_sections_refuses_unsupported_reader_flags() {
+            let store = Storage::memory();
+            let path = Path::from("sections-unsupported-flags.manifest");
+            let mut manifest = large_manifest(2, 64);
+            manifest.reader_feature_flags = FLAG_UNKNOWN;
+            let location = write_early_manifest(
+                &store,
+                &path,
+                &mut manifest,
+                Some(vec![sample_index("idx")]),
+                Some(Transaction::from(transaction("unsupported"))),
+            )
+            .await;
+
+            let error = read_manifest_index_metadata(&store, &location)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert!(error.to_string().contains("cannot be read"), "{error}");
+
+            let error = read_manifest_index_metadata_selective(&store, &location, |_| true)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+
+            let error = read_manifest_transaction(&store, &location)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        }
+
+        #[tokio::test]
+        async fn test_read_manifest_sections_rejects_mismatched_paired_flags() {
+            let store = Storage::memory();
+            let path = Path::from("sections-mismatched-paired-flags.manifest");
+            let mut manifest = large_manifest(2, 64);
+            manifest.reader_feature_flags = FLAG_FRAGMENT_REUSE_INDEX;
+            manifest.writer_feature_flags = 0;
+            let location =
+                write_early_manifest(&store, &path, &mut manifest, Some(vec![]), None).await;
+
+            for result in [
+                read_manifest_index_metadata(&store, &location)
+                    .await
+                    .map(|_| ()),
+                read_manifest_transaction(&store, &location)
+                    .await
+                    .map(|_| ()),
+            ] {
+                let error = result.expect_err("mismatched feature words must be corrupt");
+                assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+                assert!(error.to_string().contains("FRI"), "{error}");
+            }
+        }
     }
 }

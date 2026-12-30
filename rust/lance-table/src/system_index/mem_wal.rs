@@ -20,10 +20,12 @@ use std::sync::Arc;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use lance_io::storage::Storage;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::format::{IndexMetadata, pb};
+use crate::io::commit::ManifestLocation;
 
 pub const MEM_WAL_INDEX_NAME: &str = "__lance_mem_wal";
 
@@ -675,6 +677,41 @@ pub fn load_mem_wal_index_details(index: IndexMetadata) -> Result<MemWalIndexDet
     }
 }
 
+/// Read MemWAL index details from a manifest without decoding its fragments.
+///
+/// Returns `None` when the manifest does not contain the MemWAL system index.
+///
+/// # Example
+///
+/// ```no_run
+/// # use lance_core::Result;
+/// # use lance_io::storage::Storage;
+/// # use lance_table::io::commit::ManifestLocation;
+/// # use lance_table::system_index::mem_wal::read_mem_wal_index_details;
+/// # async fn example(storage: &Storage, location: &ManifestLocation) -> Result<()> {
+/// let details = read_mem_wal_index_details(storage, location).await?;
+/// # let _ = details;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn read_mem_wal_index_details(
+    storage: &Storage,
+    location: &ManifestLocation,
+) -> Result<Option<MemWalIndexDetails>> {
+    let indices =
+        crate::io::manifest::read_manifest_index_metadata_selective(storage, location, |summary| {
+            summary.name == MEM_WAL_INDEX_NAME
+        })
+        .await?;
+    let Some(index) = indices
+        .into_iter()
+        .find(|index| index.summary.name == MEM_WAL_INDEX_NAME)
+    else {
+        return Ok(None);
+    };
+    index.metadata.map(load_mem_wal_index_details).transpose()
+}
+
 /// Open the MemWAL index from its metadata.
 pub fn open_mem_wal_index(index: IndexMetadata) -> Result<Arc<MemWalIndex>> {
     Ok(Arc::new(MemWalIndex::new(load_mem_wal_index_details(
@@ -1077,6 +1114,60 @@ mod tests {
                 writer_config_defaults: defaults,
                 dir_id: "bbbbbbbb".to_string(),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_mem_wal_index_details_without_decoding_fragments() {
+        use crate::io::commit::write_manifest_file_to_path;
+        use crate::transaction::test_support::{sample_index_metadata, sample_manifest};
+
+        let storage = Storage::memory();
+        let location =
+            ManifestLocation::from_external_path(1, "table/_versions/1.manifest").unwrap();
+        let details = MemWalIndexDetails {
+            snapshot_ts_millis: 42,
+            num_shards: 3,
+            dir_id: "a1b2c3d4".to_string(),
+            ..Default::default()
+        };
+        let regular_index = sample_index_metadata("regular");
+        let mem_wal_index = new_mem_wal_index_meta(1, details.clone()).unwrap();
+        let mut manifest = sample_manifest();
+        write_manifest_file_to_path(
+            &storage,
+            &mut manifest,
+            Some(vec![mem_wal_index, regular_index.clone()]),
+            &location.path,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            read_mem_wal_index_details(&storage, &location)
+                .await
+                .unwrap(),
+            Some(details)
+        );
+
+        let missing_location =
+            ManifestLocation::from_external_path(2, "table/_versions/2.manifest").unwrap();
+        let mut manifest_without_mem_wal = sample_manifest();
+        write_manifest_file_to_path(
+            &storage,
+            &mut manifest_without_mem_wal,
+            Some(vec![regular_index]),
+            &missing_location.path,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_mem_wal_index_details(&storage, &missing_location)
+                .await
+                .unwrap(),
+            None
         );
     }
 }
