@@ -685,7 +685,14 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         ``matched_rows`` counts all matching pairs, including ``index_matches``
         from the index. When a map is built, ``uncovered_rows``,
         ``uncovered_map_bytes`` and ``uncovered_map_build_time`` report its rows,
-        reserved bytes and build time in nanoseconds.
+        reserved bytes and build time in nanoseconds. ``index_candidates`` counts
+        the postings the index returned; those missing from ``index_matches`` were
+        deleted, moved or stale. On tables with stable row IDs,
+        ``lineage_take_time`` is the nanoseconds spent reading row IDs and
+        creation versions for matches, and ``row_id_resolution_time`` is the
+        nanoseconds spent resolving IDs from an index that reports row IDs. The
+        write operator reports ``captured_row_id_segments``, the number of
+        segments in the updated rows' ID sequence.
 
         Failed snapshots may precede background I/O reclamation and
         cancelling the analysis can interrupt temporary-file cleanup.
