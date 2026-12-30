@@ -403,6 +403,13 @@ def test_bf16_array_cast_with_nulls():
         assert casted.type == dt
         assert casted.to_pylist() == [3.0, 4.0, None]
 
+        # The validity bitmap starts mid-byte and spans multiple bytes.
+        values = [1.0, None, -2.0, None, 3.0] * 4
+        sliced = bfloat16_array(values).slice(3, 13)
+        casted = lance.arrow.cast(sliced, dt)
+        casted.validate(full=True)
+        assert casted.to_pylist() == values[3:16]
+
     # Element nulls inside a fixed size list survive the cast as well.
     fsl = pa.FixedSizeListArray.from_arrays(pa.array([1.0, None, 3.0, 4.0]), 2)
     bf16_fsl = lance.arrow.cast(fsl, pa.list_(lance.arrow.BFloat16Type(), 2))
