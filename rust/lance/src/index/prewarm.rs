@@ -21,7 +21,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse::OpenPurpose;
 use crate::index::loading::{DatasetIndexInternalExt, VectorOpenSchedulers, load_all_indices};
 use crate::index::scalar;
-use crate::index::segment::segment_has_vector_details;
+use crate::index::segment::{segment_has_inverted_details, segment_has_vector_details};
 use crate::{Dataset, Error, Result};
 
 impl Dataset {
@@ -187,7 +187,7 @@ struct SegmentPrewarmResult {
 
 struct OpenedSegmentPrewarmResult {
     index_uuid: Uuid,
-    index: Arc<dyn Index>,
+    index: Option<Arc<dyn Index>>,
     partition_count: usize,
 }
 
@@ -232,7 +232,10 @@ async fn aggregate_fts_prewarm_results(
 
     for segment in segment_results {
         let segment_id = segment.index_uuid.to_string();
-        let prewarmed_inverted = segment.index.as_any().downcast_ref::<InvertedIndex>();
+        let prewarmed_inverted = segment
+            .index
+            .as_ref()
+            .and_then(|index| index.as_any().downcast_ref::<InvertedIndex>());
         let Some(fts_options) = (match options {
             Some(PrewarmOptions::Fts(fts_options)) => Some(fts_options.clone()),
             None if prewarmed_inverted.is_some() => Some(FtsPrewarmOptions::default()),
@@ -241,6 +244,15 @@ async fn aggregate_fts_prewarm_results(
             continue;
         };
         best_effort |= fts_options.mode.is_best_effort();
+
+        if prewarmed_inverted.is_none() {
+            failing_segments.push(FtsPrewarmSegmentStatus {
+                segment_id,
+                scalar_index_container_resident: false,
+                scalar_index_container_matches_prewarmed: false,
+            });
+            continue;
+        }
 
         let cached_index =
             scalar::cached_scalar_index_container(dataset, &segment.index_uuid).await;
@@ -337,6 +349,41 @@ async fn prewarm_single_index_segment(
         "prewarm index segment started"
     );
 
+    let unverified_storage = dataset
+        .storage_for_index(&index_meta)
+        .await?
+        .physical_store_id()
+        .is_none();
+    if unverified_storage && segment_has_inverted_details(&index_meta) {
+        match options {
+            Some(PrewarmOptions::Fts(fts_options)) if fts_options.mode.is_best_effort() => {
+                info!(
+                    index_name = name,
+                    %index_uuid,
+                    elapsed_ms = segment_started.elapsed().as_millis() as u64,
+                    "skipping FTS prewarm on storage without verified physical store identity (best-effort)"
+                );
+                return Ok(OpenedSegmentPrewarmResult {
+                    index_uuid,
+                    index: None,
+                    partition_count: 0,
+                });
+            }
+            None | Some(PrewarmOptions::Fts(_)) => {
+                return Err(Error::not_supported(format!(
+                    "cannot strictly prewarm FTS index segment {index_uuid} on storage without \
+                     a verified physical store identity; use FtsPrewarmMode::BestEffort or a \
+                     verified storage backend"
+                )));
+            }
+            Some(_) => {
+                return Err(Error::not_supported(
+                    "unsupported prewarm options for this lance version".to_owned(),
+                ));
+            }
+        }
+    }
+
     let index = match dataset
         .open_generic_index(name, &index_uuid, &NoOpMetricsCollector)
         .await
@@ -362,6 +409,30 @@ async fn prewarm_single_index_segment(
             return Err(err);
         }
     };
+
+    if unverified_storage && index.as_any().downcast_ref::<InvertedIndex>().is_some() {
+        match options {
+            Some(PrewarmOptions::Fts(fts_options)) if fts_options.mode.is_best_effort() => {
+                return Ok(OpenedSegmentPrewarmResult {
+                    index_uuid,
+                    index: None,
+                    partition_count: 0,
+                });
+            }
+            None | Some(PrewarmOptions::Fts(_)) => {
+                return Err(Error::not_supported(format!(
+                    "cannot strictly prewarm FTS index segment {index_uuid} on storage without \
+                     a verified physical store identity; use FtsPrewarmMode::BestEffort or a \
+                     verified storage backend"
+                )));
+            }
+            Some(_) => {
+                return Err(Error::not_supported(
+                    "unsupported prewarm options for this lance version".to_owned(),
+                ));
+            }
+        }
+    }
 
     let segment_result = match options {
         Some(options) => match prewarm_opened_index_result(index.clone(), options).await {
@@ -400,7 +471,7 @@ async fn prewarm_single_index_segment(
     );
     Ok(OpenedSegmentPrewarmResult {
         index_uuid,
-        index,
+        index: Some(index),
         partition_count: segment_result.partition_count,
     })
 }

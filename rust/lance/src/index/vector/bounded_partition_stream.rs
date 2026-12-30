@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
+use futures::Stream;
 use futures::future::BoxFuture;
-use futures::stream::FuturesUnordered;
 use futures::task::AtomicWaker;
-use futures::{Stream, StreamExt};
+use lance_core::utils::tokio::capture_compute_concurrency;
 use lance_core::{Error, Result};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 
 /// Aggregate writer cache pool reserved across all concurrent non-colocated
 /// segment remap builders on uncapped (>= 2 GiB) hosts.
@@ -489,19 +490,25 @@ type PendingSharedAcquire<T> = (
 /// The input is polled in partition order. A job is admitted only when both its
 /// byte charge and the total number of active/completed entries fit. Oversized
 /// jobs are charged at the byte cap and admitted only when the budget is empty.
+///
+/// Each admitted job runs as its own task, so it keeps making progress while the
+/// consumer is busy with an earlier result. Otherwise a job paused mid-read can
+/// hold a reader lock that the consumer needs (for example, to stream an earlier
+/// oversized partition from the same file), and neither side ever proceeds.
+/// Dropping the stream, or the first error, aborts every job still running.
 pub(super) struct BoundedPartitionStream<S, T> {
     input: S,
     pending: Option<WeightedJob<T>>,
     pending_shared_acquire: Option<PendingSharedAcquire<T>>,
     shared_budget: Option<Arc<SharedDecodedBudget>>,
-    in_flight: FuturesUnordered<BoxFuture<'static, Result<Budgeted<T>>>>,
+    in_flight: JoinSet<Result<Budgeted<T>>>,
     budget: Arc<Budget>,
     max_concurrency: usize,
     is_input_done: bool,
     is_failed: bool,
 }
 
-impl<S, T> BoundedPartitionStream<S, T>
+impl<S, T: Send + 'static> BoundedPartitionStream<S, T>
 where
     S: Stream<Item = Result<WeightedJob<T>>> + Unpin,
 {
@@ -532,7 +539,7 @@ where
             pending: None,
             pending_shared_acquire: None,
             shared_budget,
-            in_flight: FuturesUnordered::new(),
+            in_flight: JoinSet::new(),
             budget: Arc::new(Budget {
                 max_bytes,
                 max_entries,
@@ -550,11 +557,24 @@ where
         })
     }
 
+    fn start(&mut self, job: WeightedJob<T>, shared_permit: Option<SharedBudgetPermit>) {
+        let permit = self.budget.admit(job.weight_bytes, shared_permit);
+        let future = (job.start)(permit);
+        self.in_flight
+            .spawn(capture_compute_concurrency(async move {
+                future.await.map(|(value, permit)| Budgeted {
+                    value,
+                    permit: Some(Arc::new(permit)),
+                    entry_permit: None,
+                })
+            }));
+    }
+
     fn fail(&mut self) {
         self.is_failed = true;
         self.pending = None;
         self.pending_shared_acquire = None;
-        self.in_flight = FuturesUnordered::new();
+        self.in_flight = JoinSet::new();
     }
 
     #[cfg(test)]
@@ -568,7 +588,7 @@ where
     }
 }
 
-impl<S, T: 'static> Stream for BoundedPartitionStream<S, T>
+impl<S, T: Send + 'static> Stream for BoundedPartitionStream<S, T>
 where
     S: Stream<Item = Result<WeightedJob<T>>> + Unpin,
 {
@@ -588,15 +608,7 @@ where
             if let Some((job, mut acquire_fut)) = self.pending_shared_acquire.take() {
                 match acquire_fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(shared_permit)) => {
-                        let permit = self.budget.admit(job.weight_bytes, Some(shared_permit));
-                        let future = (job.start)(permit);
-                        self.in_flight.push(Box::pin(async move {
-                            future.await.map(|(value, permit)| Budgeted {
-                                value,
-                                permit: Some(Arc::new(permit)),
-                                entry_permit: None,
-                            })
-                        }));
+                        self.start(job, Some(shared_permit));
                         continue;
                     }
                     Poll::Ready(Err(error)) => {
@@ -624,15 +636,7 @@ where
                     self.pending_shared_acquire = Some((job, acquire_fut));
                     continue;
                 }
-                let permit = self.budget.admit(job.weight_bytes, None);
-                let future = (job.start)(permit);
-                self.in_flight.push(Box::pin(async move {
-                    future.await.map(|(value, permit)| Budgeted {
-                        value,
-                        permit: Some(Arc::new(permit)),
-                        entry_permit: None,
-                    })
-                }));
+                self.start(job, None);
                 continue;
             }
 
@@ -650,12 +654,19 @@ where
             }
         }
 
-        match self.in_flight.poll_next_unpin(cx) {
-            Poll::Ready(Some(Ok(output))) => Poll::Ready(Some(Ok(output))),
-            Poll::Ready(Some(Err(error))) => {
+        match self.in_flight.poll_join_next(cx) {
+            Poll::Ready(Some(Ok(Ok(output)))) => Poll::Ready(Some(Ok(output))),
+            Poll::Ready(Some(Ok(Err(error)))) => {
                 self.fail();
                 Poll::Ready(Some(Err(error)))
             }
+            Poll::Ready(Some(Err(join_error))) => match join_error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(join_error) => {
+                    self.fail();
+                    Poll::Ready(Some(Err(join_error.into())))
+                }
+            },
             Poll::Ready(None)
                 if self.is_input_done
                     && self.pending.is_none()
@@ -677,6 +688,17 @@ mod tests {
     use futures::{StreamExt, TryStreamExt};
 
     use super::*;
+
+    /// The runtime drops an aborted job shortly after the abort, not inside it.
+    async fn wait_until(condition: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !condition() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted job was never dropped");
+    }
 
     #[tokio::test]
     async fn slow_head_does_not_block_later_jobs() {
@@ -703,6 +725,36 @@ mod tests {
         );
         completed.sort_unstable();
         assert_eq!(completed, vec![0, 1, 2, 3]);
+    }
+
+    /// Job 1 holds a lock across an await, as a partition read holds a page
+    /// reader lock across its I/O. The consumer needs that lock to finish job
+    /// 0's result and does not poll the stream meanwhile.
+    #[tokio::test]
+    async fn admitted_jobs_progress_while_the_consumer_is_not_polling() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (io_done, io_wait) = tokio::sync::oneshot::channel::<()>();
+        let job_lock = lock.clone();
+        let jobs = vec![
+            Ok(WeightedJob::new(1, async { Ok(0) })),
+            Ok(WeightedJob::new(1, async move {
+                let _guard = job_lock.lock().await;
+                io_wait.await.unwrap();
+                Ok(1)
+            })),
+        ];
+        let mut output = BoundedPartitionStream::try_new(stream::iter(jobs), 2, 2, 2).unwrap();
+        let first = output.next().await.unwrap().unwrap();
+        assert_eq!(first.value, 0);
+        // A consumer waiting on an earlier partition polls once more, so job 1
+        // has started.
+        assert!(futures::poll!(output.next()).is_pending());
+        io_done.send(()).unwrap();
+
+        let _guard = tokio::time::timeout(Duration::from_secs(10), lock.lock())
+            .await
+            .expect("job 1 stopped while holding the lock");
+        assert_eq!(output.next().await.unwrap().unwrap().value, 1);
     }
 
     #[tokio::test]
@@ -795,16 +847,13 @@ mod tests {
 
         let first = output.next().await.unwrap().unwrap();
         assert_eq!(first.value, 0);
-        let (current_bytes, peak_bytes, current_entries, peak_entries) = output.stats();
-        assert_eq!(current_bytes, 2);
-        assert_eq!(peak_bytes, 8);
-        assert_eq!(current_entries, 1);
-        assert_eq!(peak_entries, 1);
-
+        // Job 1 fits only after job 0 reconciles down to 2 bytes, so it runs
+        // while job 0's result is still held, without exceeding the byte cap.
         let second = output.next().await.unwrap().unwrap();
         assert_eq!(second.value, 1);
-        let (current_bytes, _, current_entries, peak_entries) = output.stats();
+        let (current_bytes, peak_bytes, current_entries, peak_entries) = output.stats();
         assert_eq!(current_bytes, 8);
+        assert_eq!(peak_bytes, 8);
         assert_eq!(current_entries, 2);
         assert_eq!(peak_entries, 2);
         drop((first, second));
@@ -954,7 +1003,7 @@ mod tests {
             panic!("expected build failure");
         };
         assert!(error.to_string().contains("build failed"));
-        assert!(was_dropped.load(Ordering::Acquire));
+        wait_until(|| was_dropped.load(Ordering::Acquire)).await;
         assert!(output.next().await.is_none());
     }
 
@@ -981,7 +1030,7 @@ mod tests {
                 .is_err()
         );
         drop(output);
-        assert!(was_dropped.load(Ordering::Acquire));
+        wait_until(|| was_dropped.load(Ordering::Acquire)).await;
     }
 
     #[test]
@@ -1166,9 +1215,9 @@ mod tests {
             panic!("expected failing job to return error");
         };
         assert!(err.to_string().contains("injected partition failure"));
-        // Even BEFORE dropping `failing_stream`, `fail()` cleared both
-        // `in_flight` and `pending_shared_acquire`, releasing every permit!
-        assert_eq!(shared.available_kib(), shared.max_kib());
+        // Even BEFORE dropping `failing_stream`, `fail()` aborted `in_flight`
+        // and cleared `pending_shared_acquire`, releasing every permit.
+        wait_until(|| shared.available_kib() == shared.max_kib()).await;
         assert_eq!(shared.unbacked_kib(), 0);
         assert!(failing_stream.next().await.is_none());
         drop(failing_stream);

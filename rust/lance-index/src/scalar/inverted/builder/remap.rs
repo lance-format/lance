@@ -1,12 +1,107 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::atomic::AtomicBool;
+
 use super::*;
+use crate::scalar::inverted::remap_budget;
+use crate::scalar::lance_format::{
+    admitted_index_file_copy_memory_bound_bytes, copy_index_file_for_remap,
+};
 
 // Default read chunk target for streaming FTS remap (16 MiB vs 128 MiB prewarm):
 // saturates S3 Standard GET throughput in a single coalesced request for normal
 // partitions without over-reserving 256 MiB of read-window permits per partition.
 pub(super) const REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES: usize = 16 << 20;
+const REMAP_PREOPEN_BYTES_PER_PARTITION: usize = 64 << 10;
+const REMAP_PERMIT_BYTES: usize = 1 << 20;
+
+struct UnchangedCopyPlan {
+    sizes: [u64; 3],
+    permits: u32,
+    previous_permits: usize,
+    peak_bytes: usize,
+}
+
+impl UnchangedCopyPlan {
+    fn try_new(
+        sizes: [Option<u64>; 3],
+        peak_bytes: usize,
+        pool_bytes: usize,
+        pool_permits: usize,
+        previous_permits: usize,
+    ) -> Option<Self> {
+        let [Some(posting), Some(token), Some(doc)] = sizes else {
+            return None;
+        };
+        let permits = peak_bytes.div_ceil(REMAP_PERMIT_BYTES);
+        if peak_bytes > pool_bytes || permits > pool_permits {
+            return None;
+        }
+        Some(Self {
+            sizes: [posting, token, doc],
+            permits: u32::try_from(permits).ok()?,
+            previous_permits,
+            peak_bytes,
+        })
+    }
+
+    async fn copy(
+        self,
+        part_id: u64,
+        source: &dyn IndexStore,
+        destination: &dyn IndexStore,
+        budget: &tokio::sync::Semaphore,
+        cancel_siblings: &AtomicBool,
+        pool_bytes: usize,
+    ) -> Result<Vec<IndexFile>> {
+        tracing::debug!(
+            partition_id = part_id,
+            copy_permits = self.permits,
+            "reacquiring unchanged FTS partition copy budget"
+        );
+        let start = std::time::Instant::now();
+        let _permit = budget
+            .acquire_many(self.permits)
+            .await
+            .map_err(|_| Error::internal("FTS remap budget semaphore closed".to_owned()))?;
+        if cancel_siblings.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::internal(
+                "FTS remap cancelled after sibling partition error".to_owned(),
+            ));
+        }
+
+        tracing::debug!(
+            partition_id = part_id,
+            parallel_copy_peak = self.peak_bytes,
+            copy_phase = true,
+            previous_permits = self.previous_permits,
+            copy_permits = self.permits,
+            pool_bytes,
+            wait_us = start.elapsed().as_micros() as u64,
+            exclusive_mode = false,
+            "admitted parallel unchanged FTS partition copy"
+        );
+        let [posting_size, token_size, doc_size] = self.sizes;
+        let posting_path = posting_file_path(part_id);
+        let token_path = token_file_path(part_id);
+        let doc_path = doc_file_path(part_id);
+        let (posting_file, token_file, doc_file) = tokio::try_join!(
+            copy_index_file_for_remap(source, &posting_path, destination, true, Some(posting_size)),
+            copy_index_file_for_remap(source, &token_path, destination, true, Some(token_size)),
+            copy_index_file_for_remap(source, &doc_path, destination, true, Some(doc_size)),
+        )?;
+        tracing::debug!(
+            partition_id = part_id,
+            row_ids_changed = false,
+            "completed fast-path-1 unchanged FTS partition remap"
+        );
+        Ok(vec![posting_file, token_file, doc_file])
+    }
+}
+
+#[cfg(test)]
+mod copy_phase_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RemapConcurrencyPlan {
@@ -62,7 +157,7 @@ pub(super) fn plan_remap_concurrency_and_admission(
         }
     };
 
-    let pre_open_overhead_bytes = max_concurrency.saturating_mul(64 * 1024);
+    let pre_open_overhead_bytes = max_concurrency.saturating_mul(REMAP_PREOPEN_BYTES_PER_PARTITION);
     let parallel_available_budget_bytes =
         concurrent_budget_after_tokens.saturating_sub(pre_open_overhead_bytes);
     let initial_exclusive = max_concurrency <= 1 || !can_copy;
@@ -470,6 +565,29 @@ impl InvertedIndexBuilder {
         existing_partition_overhead_bytes: usize,
     ) -> Result<Vec<IndexFile>> {
         crate::resources::admission::check_unscoped_index_build("FTS remap")?;
+        // Keep the partition remap state out of every caller's future.
+        let remap = Box::pin(self.remap_admitted(
+            mapping,
+            src_store,
+            dest_store,
+            covered,
+            existing_tokens,
+            existing_partition_overhead_bytes,
+        ));
+        remap_budget::with_dictionary_work(remap_budget::ACTIVE.scope(false, remap))
+            .await
+            .map_err(remap_budget::terminal)
+    }
+
+    async fn remap_admitted(
+        &mut self,
+        mapping: RowAddrTranslatorRef<'_>,
+        src_store: Arc<dyn IndexStore>,
+        dest_store: &dyn IndexStore,
+        covered: &[i32],
+        existing_tokens: &HashMap<u64, Arc<TokenSet>>,
+        existing_partition_overhead_bytes: usize,
+    ) -> Result<Vec<IndexFile>> {
         self.validate_build()?;
         let can_copy = !src_store.is_same_storage_binding(dest_store);
         let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
@@ -579,6 +697,7 @@ impl InvertedIndexBuilder {
         enum PartitionRemapResult {
             Done(Vec<IndexFile>),
             NeedsExclusiveRetry,
+            CopyAfterAdmission(UnchangedCopyPlan),
         }
 
         let run_partition = |part_id: u64, exclusive_mode: bool| {
@@ -616,7 +735,9 @@ impl InvertedIndexBuilder {
                     .sum::<u64>()
             });
 
-            async move {
+            // Keep partition state behind one pointer in both the buffered
+            // first pass and the exclusive retry.
+            Box::pin(async move {
                 if cancel_siblings.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(Error::internal(
                         "FTS remap cancelled after sibling partition error".to_owned(),
@@ -625,6 +746,15 @@ impl InvertedIndexBuilder {
                 let doc_src = doc_file_path(part_id);
                 let posting_src = posting_file_path(part_id);
                 let token_src = token_file_path(part_id);
+                let copy_file = |path, size| {
+                    copy_index_file_for_remap(
+                        src_store.as_ref(),
+                        path,
+                        dest_store,
+                        strict_memory_limit,
+                        size,
+                    )
+                };
 
                 let (doc_reader, posting_reader_raw, mut preopened_token_reader) =
                     if existing_token_set.is_none() {
@@ -803,7 +933,7 @@ impl InvertedIndexBuilder {
                                     if let Some(err) = list_err {
                                         return Err(err);
                                     }
-                                    return Err(Error::backpressure(format!(
+                                    return Err(remap_budget::terminal_refusal(format!(
                                         "FTS remap legacy partition {part_id} file sizes \
                                          unavailable under strict memory budget of \
                                          {available_budget_bytes} bytes"
@@ -1029,7 +1159,7 @@ impl InvertedIndexBuilder {
                 let reserve_bytes = if needed_bytes > available_budget_bytes {
                     if strict_memory_limit {
                         if doc_check_bytes > exclusive_available_budget_bytes {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} requires {needed_bytes} bytes \
                                  (doc_check={doc_check_bytes}, docs={doc_resident_bytes}, \
                                  writer_retained={writer_retained_bytes}), \
@@ -1058,8 +1188,8 @@ impl InvertedIndexBuilder {
                     needed_bytes
                 };
 
-                // Tier 1: Acquire budget_semaphore ONCE before DocSet load;
-                // never acquire additional permits while holding permits.
+                // Reserve before loading the DocSet. Unchanged copies can
+                // release this reservation before requesting a copy permit.
                 let _budget_permit = if exclusive_mode {
                     None
                 } else {
@@ -1121,6 +1251,8 @@ impl InvertedIndexBuilder {
                                 // drop it before checking/running file copies so
                                 // doc memory does not overlap streaming buffers.
                                 drop(docs);
+                                let (mut p_sz, mut t_sz, mut d_sz) =
+                                    (posting_size_known, token_size_known, doc_size_known);
                                 if strict_memory_limit {
                                     let copy_bounds = if index_file_copy_uses_native_local_copy(
                                         src_store.as_ref(),
@@ -1128,7 +1260,7 @@ impl InvertedIndexBuilder {
                                     ) {
                                         [0usize; 3]
                                     } else {
-                                        let (p_sz, t_sz, d_sz) = match (
+                                        (p_sz, t_sz, d_sz) = match (
                                             posting_size_known,
                                             token_size_known,
                                             doc_size_known,
@@ -1155,17 +1287,17 @@ impl InvertedIndexBuilder {
                                             }
                                         };
                                         [
-                                            index_file_copy_memory_bound_bytes(
+                                            admitted_index_file_copy_memory_bound_bytes(
                                                 src_store.as_ref(),
                                                 dest_store,
                                                 p_sz,
                                             ),
-                                            index_file_copy_memory_bound_bytes(
+                                            admitted_index_file_copy_memory_bound_bytes(
                                                 src_store.as_ref(),
                                                 dest_store,
                                                 t_sz,
                                             ),
-                                            index_file_copy_memory_bound_bytes(
+                                            admitted_index_file_copy_memory_bound_bytes(
                                                 src_store.as_ref(),
                                                 dest_store,
                                                 d_sz,
@@ -1182,13 +1314,33 @@ impl InvertedIndexBuilder {
                                         reserve_bytes
                                     };
                                     if parallel_copy_peak > allowed_parallel_bytes {
+                                        if !exclusive_mode
+                                            && copy_bounds.iter().any(|&bound| bound != 0)
+                                            && src_store.as_any().is::<LanceIndexStore>()
+                                            && dest_store.as_any().is::<LanceIndexStore>()
+                                            && let Some(copy) = UnchangedCopyPlan::try_new(
+                                                [p_sz, t_sz, d_sz],
+                                                parallel_copy_peak,
+                                                partition_pool_bytes,
+                                                total_permits,
+                                                reserve_bytes
+                                                    .div_ceil(REMAP_PERMIT_BYTES)
+                                                    .clamp(1, total_permits),
+                                            )
+                                        {
+                                            // Returning releases the old guard, readers and
+                                            // metadata before the worker requests a new permit.
+                                            return Ok(PartitionRemapResult::CopyAfterAdmission(
+                                                copy,
+                                            ));
+                                        }
                                         let sequential_copy_peak = copy_bounds
                                             .into_iter()
                                             .max()
                                             .unwrap_or(0)
                                             .saturating_add(scratch_overhead_bytes);
                                         if sequential_copy_peak > exclusive_available_budget_bytes {
-                                            return Err(Error::backpressure(format!(
+                                            return Err(remap_budget::terminal_refusal(format!(
                                                 "FTS remap partition {part_id} streaming file copy \
                                                  requires ~{sequential_copy_peak} bytes, exceeding \
                                                  strict memory budget of {exclusive_available_budget_bytes} \
@@ -1196,24 +1348,28 @@ impl InvertedIndexBuilder {
                                             )));
                                         }
                                         if !exclusive_mode && sequential_copy_peak > reserve_bytes {
+                                            tracing::debug!(
+                                                partition_id = part_id,
+                                                sequential_copy_peak,
+                                                reserve_bytes,
+                                                "deferred unchanged FTS partition copy for exclusive admission"
+                                            );
                                             drop(_budget_permit);
                                             return Result::Ok(
                                                 PartitionRemapResult::NeedsExclusiveRetry,
                                             );
                                         }
-                                        let posting_file = src_store
-                                            .copy_index_file_to(
-                                                &posting_src,
-                                                &posting_src,
-                                                dest_store,
-                                            )
-                                            .await?;
-                                        let token_file = src_store
-                                            .copy_index_file_to(&token_src, &token_src, dest_store)
-                                            .await?;
-                                        let doc_file = src_store
-                                            .copy_index_file_to(&doc_src, &doc_src, dest_store)
-                                            .await?;
+                                        tracing::debug!(
+                                            partition_id = part_id,
+                                            parallel_copy_peak,
+                                            sequential_copy_peak,
+                                            allowed_parallel_bytes,
+                                            exclusive_mode,
+                                            "admitted sequential unchanged FTS partition copy"
+                                        );
+                                        let posting_file = copy_file(&posting_src, p_sz).await?;
+                                        let token_file = copy_file(&token_src, t_sz).await?;
+                                        let doc_file = copy_file(&doc_src, d_sz).await?;
                                         tracing::debug!(
                                             partition_id = part_id,
                                             row_ids_changed = false,
@@ -1225,16 +1381,18 @@ impl InvertedIndexBuilder {
                                             doc_file,
                                         ]));
                                     }
+                                    tracing::debug!(
+                                        partition_id = part_id,
+                                        parallel_copy_peak,
+                                        allowed_parallel_bytes,
+                                        exclusive_mode,
+                                        "admitted parallel unchanged FTS partition copy"
+                                    );
                                 }
                                 let (posting_file, token_file, doc_file) = tokio::try_join!(
-                                    src_store.copy_index_file_to(
-                                        &posting_src,
-                                        &posting_src,
-                                        dest_store
-                                    ),
-                                    src_store
-                                        .copy_index_file_to(&token_src, &token_src, dest_store),
-                                    src_store.copy_index_file_to(&doc_src, &doc_src, dest_store),
+                                    copy_file(&posting_src, p_sz),
+                                    copy_file(&token_src, t_sz),
+                                    copy_file(&doc_src, d_sz),
                                 )?;
                                 tracing::debug!(
                                     partition_id = part_id,
@@ -1251,6 +1409,7 @@ impl InvertedIndexBuilder {
                                 let mut doc_only_write_store = write_store.clone_arc();
                                 let mut fp1_doc_write_non_upload_bytes = 0usize;
                                 let mut fp1_doc_upload_bound = 0usize;
+                                let (mut p_sz, mut t_sz) = (posting_size_known, token_size_known);
                                 if strict_memory_limit {
                                     let need_copy_sizes = !index_file_copy_uses_native_local_copy(
                                         src_store.as_ref(),
@@ -1258,39 +1417,49 @@ impl InvertedIndexBuilder {
                                     );
                                     let need_doc_size =
                                         !index_file_write_uses_local_writer(write_store);
-                                    let (p_sz, t_sz, d_sz) = if !need_copy_sizes && !need_doc_size {
-                                        (None, None, None)
-                                    } else {
-                                        let missing_copy = need_copy_sizes
-                                            && (posting_size_known.is_none()
-                                                || token_size_known.is_none());
-                                        let missing_doc = need_doc_size && doc_size_known.is_none();
-                                        if missing_copy || missing_doc {
-                                            let files = src_store.list_files_with_sizes().await?;
-                                            let sizes: HashMap<String, u64> = files
-                                                .into_iter()
-                                                .map(|f| (f.path, f.size_bytes))
-                                                .collect();
-                                            (
-                                                posting_size_known
-                                                    .or_else(|| sizes.get(&posting_src).copied()),
-                                                token_size_known
-                                                    .or_else(|| sizes.get(&token_src).copied()),
-                                                doc_size_known
-                                                    .or_else(|| sizes.get(&doc_src).copied()),
-                                            )
+                                    let (resolved_posting_size, resolved_token_size, d_sz) =
+                                        if !need_copy_sizes && !need_doc_size {
+                                            (None, None, None)
                                         } else {
-                                            (posting_size_known, token_size_known, doc_size_known)
-                                        }
-                                    };
+                                            let missing_copy = need_copy_sizes
+                                                && (posting_size_known.is_none()
+                                                    || token_size_known.is_none());
+                                            let missing_doc =
+                                                need_doc_size && doc_size_known.is_none();
+                                            if missing_copy || missing_doc {
+                                                let files =
+                                                    src_store.list_files_with_sizes().await?;
+                                                let sizes: HashMap<String, u64> = files
+                                                    .into_iter()
+                                                    .map(|f| (f.path, f.size_bytes))
+                                                    .collect();
+                                                (
+                                                    posting_size_known.or_else(|| {
+                                                        sizes.get(&posting_src).copied()
+                                                    }),
+                                                    token_size_known
+                                                        .or_else(|| sizes.get(&token_src).copied()),
+                                                    doc_size_known
+                                                        .or_else(|| sizes.get(&doc_src).copied()),
+                                                )
+                                            } else {
+                                                (
+                                                    posting_size_known,
+                                                    token_size_known,
+                                                    doc_size_known,
+                                                )
+                                            }
+                                        };
                                     let copy_bounds = if need_copy_sizes {
+                                        p_sz = resolved_posting_size;
+                                        t_sz = resolved_token_size;
                                         [
-                                            index_file_copy_memory_bound_bytes(
+                                            admitted_index_file_copy_memory_bound_bytes(
                                                 src_store.as_ref(),
                                                 dest_store,
                                                 p_sz,
                                             ),
-                                            index_file_copy_memory_bound_bytes(
+                                            admitted_index_file_copy_memory_bound_bytes(
                                                 src_store.as_ref(),
                                                 dest_store,
                                                 t_sz,
@@ -1368,7 +1537,7 @@ impl InvertedIndexBuilder {
                                         .await
                                         {
                                             Ok(plan) => parallel_plan = Some(plan),
-                                            Err(Error::Backpressure { .. }) => {
+                                            Err(err) if remap_budget::is_refusal(&err) => {
                                                 run_sequential = true;
                                             }
                                             Err(err) => return Err(err),
@@ -1393,7 +1562,7 @@ impl InvertedIndexBuilder {
                                             )
                                             .is_none()
                                         {
-                                            return Err(Error::backpressure(format!(
+                                            return Err(remap_budget::terminal_refusal(format!(
                                                 "FTS remap partition {part_id} copy+doc-rewrite \
                                                  requires {combined_phase_peak} bytes \
                                                  (doc_rewrite={doc_rewrite_with_upload_bytes}, \
@@ -1445,8 +1614,9 @@ impl InvertedIndexBuilder {
                                             .await
                                             {
                                                 Ok(plan) => plan,
-                                                Err(Error::Backpressure { .. })
-                                                    if !exclusive_mode =>
+                                                Err(err)
+                                                    if remap_budget::is_refusal(&err)
+                                                        && !exclusive_mode =>
                                                 {
                                                     drop(docs);
                                                     drop(_budget_permit);
@@ -1487,8 +1657,9 @@ impl InvertedIndexBuilder {
                                         .await
                                         {
                                             Ok(file) => file,
-                                            Err(Error::Backpressure { .. })
-                                                if !exclusive_mode
+                                            Err(err)
+                                                if remap_budget::is_refusal(&err)
+                                                    && !exclusive_mode
                                                     && reserve_bytes
                                                         < exclusive_available_budget_bytes =>
                                             {
@@ -1499,16 +1670,8 @@ impl InvertedIndexBuilder {
                                             Err(err) => return Err(err),
                                         };
                                         drop(docs);
-                                        let posting_file = src_store
-                                            .copy_index_file_to(
-                                                &posting_src,
-                                                &posting_src,
-                                                dest_store,
-                                            )
-                                            .await?;
-                                        let token_file = src_store
-                                            .copy_index_file_to(&token_src, &token_src, dest_store)
-                                            .await?;
+                                        let posting_file = copy_file(&posting_src, p_sz).await?;
+                                        let token_file = copy_file(&token_src, t_sz).await?;
                                         tracing::debug!(
                                             partition_id = part_id,
                                             row_ids_changed,
@@ -1544,13 +1707,8 @@ impl InvertedIndexBuilder {
                                     strict_read_budget_bytes: parallel_strict_covering_read_budget,
                                 });
                                 let (posting_file, token_file, doc_file) = match tokio::try_join!(
-                                    src_store.copy_index_file_to(
-                                        &posting_src,
-                                        &posting_src,
-                                        dest_store
-                                    ),
-                                    src_store
-                                        .copy_index_file_to(&token_src, &token_src, dest_store),
+                                    copy_file(&posting_src, p_sz),
+                                    copy_file(&token_src, t_sz),
                                     InnerBuilder::write_docs_inner(
                                         part_id,
                                         docs.identity_column(),
@@ -1562,8 +1720,9 @@ impl InvertedIndexBuilder {
                                     ),
                                 ) {
                                     Ok(files) => files,
-                                    Err(Error::Backpressure { .. })
-                                        if !exclusive_mode
+                                    Err(err)
+                                        if remap_budget::is_refusal(&err)
+                                            && !exclusive_mode
                                             && reserve_bytes < exclusive_available_budget_bytes =>
                                     {
                                         return Result::Ok(
@@ -1573,7 +1732,7 @@ impl InvertedIndexBuilder {
                                     Err(err)
                                         if exclusive_mode
                                             && strict_memory_limit
-                                            && is_upload_cap_backpressure(&err) =>
+                                            && remap_budget::is_upload_refusal(&err) =>
                                     {
                                         let seq_non_covering_fixed = docs
                                             .deep_size_of()
@@ -1630,16 +1789,8 @@ impl InvertedIndexBuilder {
                                         )
                                         .await?;
                                         drop(docs);
-                                        let posting_file = src_store
-                                            .copy_index_file_to(
-                                                &posting_src,
-                                                &posting_src,
-                                                dest_store,
-                                            )
-                                            .await?;
-                                        let token_file = src_store
-                                            .copy_index_file_to(&token_src, &token_src, dest_store)
-                                            .await?;
+                                        let posting_file = copy_file(&posting_src, p_sz).await?;
+                                        let token_file = copy_file(&token_src, t_sz).await?;
                                         (posting_file, token_file, doc_file)
                                     }
                                     Err(err) => return Err(err),
@@ -1677,7 +1828,7 @@ impl InvertedIndexBuilder {
                             .max(empty_writer_peak)
                             .saturating_add(scratch_overhead_bytes);
                         if empty_doc_rewrite_bytes > exclusive_available_budget_bytes {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} empty-partition write requires \
                                  {empty_doc_rewrite_bytes} bytes, exceeding strict memory budget \
                                  of {exclusive_available_budget_bytes} bytes"
@@ -2047,7 +2198,7 @@ impl InvertedIndexBuilder {
                         if !exclusive_mode && needed_bytes <= exclusive_available_budget_bytes {
                             return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                         }
-                        return Err(Error::backpressure(format!(
+                        return Err(remap_budget::terminal_refusal(format!(
                             "FTS remap partition {part_id} requires {needed_bytes} bytes \
                              (docs={doc_resident_bytes}, writer_retained={writer_retained_bytes}), \
                              exceeding strict memory budget of {exclusive_available_budget_bytes} bytes"
@@ -2310,7 +2461,7 @@ impl InvertedIndexBuilder {
                         if final_upload_needed_bytes > exclusive_available_budget_bytes {
                             drop(docs);
                             drop(_budget_permit);
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} rewrite requires {final_upload_needed_bytes} bytes \
                                  (posting_upload={posting_upload_bound}, \
                                  token_upload={token_upload_bound}, \
@@ -2371,7 +2522,7 @@ impl InvertedIndexBuilder {
                     .await
                     {
                         Ok(_) => {}
-                        Err(Error::Backpressure { .. }) if !exclusive_mode => {
+                        Err(err) if remap_budget::is_refusal(&err) && !exclusive_mode => {
                             drop(docs);
                             drop(_budget_permit);
                             return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
@@ -2495,15 +2646,17 @@ impl InvertedIndexBuilder {
                         .await
                         {
                             Ok(outcome) => outcome,
-                            Err(Error::Backpressure { .. })
-                                if !exclusive_mode
+                            Err(err)
+                                if remap_budget::is_refusal(&err)
+                                    && !exclusive_mode
                                     && reserve_bytes < exclusive_available_budget_bytes =>
                             {
                                 drop(posting_list_reader);
                                 return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                             }
                             Err(err)
-                                if stage1_growing_cloud && is_upload_cap_backpressure(&err) =>
+                                if stage1_growing_cloud
+                                    && remap_budget::is_upload_refusal(&err) =>
                             {
                                 if let Some(next_cap) = next_growing_cloud_upload_cap(
                                     write_store,
@@ -2609,7 +2762,7 @@ impl InvertedIndexBuilder {
                                 if next_chunk_bytes == cur_target_chunk_bytes
                                     && next_chunk_tokens == cur_max_chunk_tokens
                                 {
-                                    return Err(Error::backpressure(format!(
+                                    return Err(remap_budget::refusal(format!(
                                         "FTS remap partition {part_id} oversized token exceeds strict memory budget even at minimum read chunk"
                                     )));
                                 }
@@ -2687,8 +2840,10 @@ impl InvertedIndexBuilder {
                                 .await
                                 {
                                     Ok(tokens) => Arc::new(tokens),
-                                    Err(Error::Backpressure { .. })
-                                        if !exclusive_mode && has_reliable_size =>
+                                    Err(err)
+                                        if remap_budget::is_refusal(&err)
+                                            && !exclusive_mode
+                                            && has_reliable_size =>
                                     {
                                         return Result::Ok(
                                             PartitionRemapResult::NeedsExclusiveRetry,
@@ -2746,7 +2901,7 @@ impl InvertedIndexBuilder {
                         )
                         .is_none()
                         {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} token rewrite requires \
                                  {token_stage_peak} bytes (additional_tokens={additional_tokens_bytes}, \
                                  remapped_batch={}, upload={token_upload_bound}), exceeding \
@@ -2779,7 +2934,7 @@ impl InvertedIndexBuilder {
                             if !exclusive_mode {
                                 return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                             }
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::refusal(format!(
                                 "FTS remap partition {part_id} token rebuild fixed working set \
                                  requires {build_fixed} bytes (additional_tokens={additional_tokens_bytes}, \
                                  rank_scratch={rank_scratch_bytes}), exceeding strict memory \
@@ -2791,16 +2946,18 @@ impl InvertedIndexBuilder {
                         None
                     };
                     let token_batch = match spawn_cpu(move || {
-                        tokens_arc.to_remapped_batch_with_budget(
-                            &removed_token_ids,
-                            token_set_format,
-                            max_token_batch_bytes,
-                        )
+                        remap_budget::ACTIVE.sync_scope(false, || {
+                            tokens_arc.to_remapped_batch_with_budget(
+                                &removed_token_ids,
+                                token_set_format,
+                                max_token_batch_bytes,
+                            )
+                        })
                     })
                     .await
                     {
                         Ok(batch) => batch,
-                        Err(Error::Backpressure { .. }) if !exclusive_mode => {
+                        Err(err) if remap_budget::is_refusal(&err) && !exclusive_mode => {
                             return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                         }
                         Err(err) => return Err(err),
@@ -2836,7 +2993,7 @@ impl InvertedIndexBuilder {
                             actual_token_upload_bound,
                             exclusive_available_budget_bytes.saturating_sub(token_non_upload_peak),
                         ) else {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} rebuilt token write requires \
                                  {actual_write_peak} bytes (batch={actual_batch_bytes}, \
                                  upload={actual_token_upload_bound}), exceeding strict memory \
@@ -2901,7 +3058,7 @@ impl InvertedIndexBuilder {
                             .await
                             {
                                 Ok(plan) => planned_stream_doc = Some(plan),
-                                Err(Error::Backpressure { .. }) => {
+                                Err(err) if remap_budget::is_refusal(&err) => {
                                     serialize_token_and_doc_writes = true;
                                 }
                                 Err(err) => return Err(err),
@@ -2944,7 +3101,9 @@ impl InvertedIndexBuilder {
                                 .await
                                 {
                                     Ok(plan) => plan,
-                                    Err(Error::Backpressure { .. }) if !exclusive_mode => {
+                                    Err(err)
+                                        if remap_budget::is_refusal(&err) && !exclusive_mode =>
+                                    {
                                         return Result::Ok(
                                             PartitionRemapResult::NeedsExclusiveRetry,
                                         );
@@ -2991,8 +3150,9 @@ impl InvertedIndexBuilder {
                     let (token_file, doc_file) = if serialize_token_and_doc_writes {
                         let token_file = match write_tokens.await {
                             Ok(file) => file,
-                            Err(Error::Backpressure { .. })
-                                if !exclusive_mode
+                            Err(err)
+                                if remap_budget::is_refusal(&err)
+                                    && !exclusive_mode
                                     && reserve_bytes < exclusive_available_budget_bytes =>
                             {
                                 return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
@@ -3011,8 +3171,9 @@ impl InvertedIndexBuilder {
                         .await
                         {
                             Ok(file) => file,
-                            Err(Error::Backpressure { .. })
-                                if !exclusive_mode
+                            Err(err)
+                                if remap_budget::is_refusal(&err)
+                                    && !exclusive_mode
                                     && reserve_bytes < exclusive_available_budget_bytes =>
                             {
                                 return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
@@ -3034,8 +3195,9 @@ impl InvertedIndexBuilder {
                             ),
                         ) {
                             Ok(pair) => pair,
-                            Err(Error::Backpressure { .. })
-                                if !exclusive_mode
+                            Err(err)
+                                if remap_budget::is_refusal(&err)
+                                    && !exclusive_mode
                                     && reserve_bytes < exclusive_available_budget_bytes =>
                             {
                                 return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
@@ -3043,7 +3205,7 @@ impl InvertedIndexBuilder {
                             Err(err)
                                 if exclusive_mode
                                     && strict_memory_limit
-                                    && is_upload_cap_backpressure(&err) =>
+                                    && remap_budget::is_upload_refusal(&err) =>
                             {
                                 let retry_batch = token_batch_retry.expect(
                                     "exclusive strict parallel Stage 2 preserves token_batch for retry",
@@ -3149,8 +3311,10 @@ impl InvertedIndexBuilder {
                 .await
                 {
                     Ok(part) => part,
-                    Err(Error::Backpressure { .. })
-                        if !exclusive_mode && reserve_bytes < exclusive_available_budget_bytes =>
+                    Err(err)
+                        if remap_budget::is_refusal(&err)
+                            && !exclusive_mode
+                            && reserve_bytes < exclusive_available_budget_bytes =>
                     {
                         return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                     }
@@ -3165,8 +3329,10 @@ impl InvertedIndexBuilder {
                     .await
                 {
                     Ok(builder) => builder,
-                    Err(Error::Backpressure { .. })
-                        if !exclusive_mode && reserve_bytes < exclusive_available_budget_bytes =>
+                    Err(err)
+                        if remap_budget::is_refusal(&err)
+                            && !exclusive_mode
+                            && reserve_bytes < exclusive_available_budget_bytes =>
                     {
                         return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                     }
@@ -3209,7 +3375,7 @@ impl InvertedIndexBuilder {
                         if !exclusive_mode && reserve_bytes < exclusive_available_budget_bytes {
                             return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                         }
-                        return Err(Error::backpressure(format!(
+                        return Err(remap_budget::terminal_refusal(format!(
                             "FTS legacy partition {part_id} posting remap requires \
                              {max_remap_peak} bytes (live={builder_live_bytes}), exceeding \
                              strict budget {fallback_active_budget} bytes"
@@ -3312,7 +3478,7 @@ impl InvertedIndexBuilder {
                             posting_upload_bound,
                             fallback_active_budget.saturating_sub(phase1_non_upload),
                         ) else {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS legacy partition {part_id} write requires {write_peak} bytes \
                                  (postings={phase1_postings}, tokens={phase2_tokens}, \
                                  docs={phase3_docs}), exceeding strict budget \
@@ -3324,7 +3490,7 @@ impl InvertedIndexBuilder {
                             token_upload_bound,
                             fallback_active_budget.saturating_sub(phase2_non_upload),
                         ) else {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS legacy partition {part_id} write requires {write_peak} bytes \
                                  (postings={phase1_postings}, tokens={phase2_tokens}, \
                                  docs={phase3_docs}), exceeding strict budget \
@@ -3365,7 +3531,7 @@ impl InvertedIndexBuilder {
                         .await
                         {
                             Ok(plan) => plan,
-                            Err(Error::Backpressure { .. }) if !exclusive_mode => {
+                            Err(err) if remap_budget::is_refusal(&err) && !exclusive_mode => {
                                 return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                             }
                             Err(err) => return Err(err),
@@ -3411,15 +3577,17 @@ impl InvertedIndexBuilder {
                     .await
                 {
                     Ok(files) => files,
-                    Err(Error::Backpressure { .. })
-                        if !exclusive_mode && reserve_bytes < exclusive_available_budget_bytes =>
+                    Err(err)
+                        if remap_budget::is_refusal(&err)
+                            && !exclusive_mode
+                            && reserve_bytes < exclusive_available_budget_bytes =>
                     {
                         return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                     }
                     Err(err) => return Err(err),
                 };
                 Result::Ok(PartitionRemapResult::Done(files))
-            }
+            })
         };
 
         let mut completed: Vec<Option<Vec<IndexFile>>> = vec![None; self.partitions.len()];
@@ -3430,23 +3598,63 @@ impl InvertedIndexBuilder {
                 futures::stream::iter(self.partitions.iter().copied().enumerate().map(
                     |(idx, part_id)| {
                         let fut = run_partition(part_id, initial_exclusive);
-                        async move { Result::Ok((idx, part_id, fut.await?)) }
+                        let copy_source = src_store.as_ref();
+                        let copy_budget = budget_semaphore.as_ref();
+                        let copy_cancelled = cancel_siblings.as_ref();
+                        let worker = async move {
+                            // Await by value so the boxed partition future is
+                            // freed before a queued copy begins waiting.
+                            let planned = fut.await;
+                            let files = match planned {
+                                Ok(PartitionRemapResult::Done(files)) => Ok(Some(files)),
+                                Ok(PartitionRemapResult::NeedsExclusiveRetry) => Ok(None),
+                                Ok(PartitionRemapResult::CopyAfterAdmission(copy)) => copy
+                                    .copy(
+                                        part_id,
+                                        copy_source,
+                                        dest_store,
+                                        copy_budget,
+                                        copy_cancelled,
+                                        partition_pool_bytes,
+                                    )
+                                    .await
+                                    .map(Some),
+                                Err(err) => Err(err),
+                            };
+                            let files = match files {
+                                Err(err)
+                                    if !initial_exclusive && remap_budget::is_refusal(&err) =>
+                                {
+                                    None
+                                }
+                                other => other?,
+                            };
+                            Result::Ok((idx, part_id, files))
+                        };
+                        // Leave room in the allowance for the buffered
+                        // stream's task node as well as its inline future.
+                        debug_assert!(
+                            std::mem::size_of_val(&worker) <= REMAP_PREOPEN_BYTES_PER_PARTITION / 2,
+                            "copy admission worker must fit the pre-open allowance"
+                        );
+                        worker
                     },
                 ))
                 .buffer_unordered(max_concurrency);
 
             while let Some(res) = stream.next().await {
                 match res {
-                    Ok((idx, _, PartitionRemapResult::Done(part_files))) => {
+                    Ok((idx, _, Some(part_files))) => {
                         completed[idx] = Some(part_files);
                     }
-                    Ok((idx, part_id, PartitionRemapResult::NeedsExclusiveRetry)) => {
+                    Ok((idx, part_id, None)) => {
                         deferred_exclusive.push((idx, part_id));
                     }
                     Err(err) => {
                         cancel_siblings.store(true, std::sync::atomic::Ordering::Release);
                         budget_semaphore.close();
                         drop(stream);
+                        remap_budget::drain_dictionary_work().await;
                         return Err(err);
                     }
                 }
@@ -3456,12 +3664,20 @@ impl InvertedIndexBuilder {
         // Second pass: run any deferred oversized partitions sequentially with
         // 0 concurrent peers so 100% of available_budget_bytes is available
         // without nested semaphore acquisition or deadlock.
+        if !deferred_exclusive.is_empty() {
+            remap_budget::drain_dictionary_work().await;
+        }
         for (idx, part_id) in deferred_exclusive {
-            match run_partition(part_id, true).await? {
+            let result = run_partition(part_id, true).await;
+            if result.is_err() {
+                remap_budget::drain_dictionary_work().await;
+            }
+            match result? {
                 PartitionRemapResult::Done(part_files) => {
                     completed[idx] = Some(part_files);
                 }
-                PartitionRemapResult::NeedsExclusiveRetry => {
+                PartitionRemapResult::NeedsExclusiveRetry
+                | PartitionRemapResult::CopyAfterAdmission(_) => {
                     return Err(Error::internal(format!(
                         "exclusive FTS remap retry for partition {part_id} requested another retry"
                     )));
@@ -3948,7 +4164,7 @@ pub(super) async fn plan_strict_doc_upload_and_covering_budget(
                 doc_upload_bound,
                 doc_phase_budget.saturating_sub(doc_stage_non_covering_base),
             ) else {
-                return Err(Error::backpressure(format!(
+                return Err(remap_budget::refusal(format!(
                     "FTS document write requires {min_required} bytes \
                      (base={doc_stage_non_covering_base}, upload={doc_upload_bound}), \
                      exceeding strict memory budget {doc_phase_budget} bytes"
@@ -3957,7 +4173,7 @@ pub(super) async fn plan_strict_doc_upload_and_covering_budget(
             return Ok((effective_doc_upload_cap, None));
         }
         if min_required > doc_phase_budget {
-            return Err(Error::backpressure(format!(
+            return Err(remap_budget::refusal(format!(
                 "FTS document write requires {min_required} bytes \
                  (base={doc_stage_non_covering_base}, upload={doc_upload_bound}), \
                  exceeding strict memory budget {doc_phase_budget} bytes"
@@ -3973,7 +4189,7 @@ pub(super) async fn plan_strict_doc_upload_and_covering_budget(
             doc_upload_bound.min(lance_io::object_writer::initial_upload_size().max(1));
         let remaining = doc_phase_budget.saturating_sub(non_covering_fixed_bytes);
         if remaining < min_upload {
-            return Err(Error::backpressure(format!(
+            return Err(remap_budget::refusal(format!(
                 "FTS covering document write requires at least {} bytes \
                  (fixed={non_covering_fixed_bytes}, upload={doc_upload_bound}), \
                  exceeding strict memory budget {doc_phase_budget} bytes",
@@ -3988,7 +4204,7 @@ pub(super) async fn plan_strict_doc_upload_and_covering_budget(
         let Some(effective_doc_upload_cap) =
             exclusive_runtime_upload_cap(write_store, doc_upload_bound, available_for_upload)
         else {
-            return Err(Error::backpressure(format!(
+            return Err(remap_budget::refusal(format!(
                 "FTS covering document write requires at least {} bytes \
                  (fixed={non_covering_fixed_bytes}, covering={peak_covering_read_bytes}, \
                  upload={doc_upload_bound}), exceeding strict memory budget \
@@ -4004,7 +4220,7 @@ pub(super) async fn plan_strict_doc_upload_and_covering_budget(
     }
     let min_fixed_with_upload = non_covering_fixed_bytes.saturating_add(doc_upload_bound);
     if min_fixed_with_upload > doc_phase_budget {
-        return Err(Error::backpressure(format!(
+        return Err(remap_budget::refusal(format!(
             "FTS covering document write requires at least {min_fixed_with_upload} bytes \
              (fixed={non_covering_fixed_bytes}, upload={doc_upload_bound}), \
              exceeding strict memory budget {doc_phase_budget} bytes"
@@ -4089,7 +4305,7 @@ pub(super) async fn validate_remapped_docs_read_budget(
             .saturating_add(fixed_read_bytes)
             .saturating_add(fixed_filter_bytes);
         if min_known_bytes > strict_budget {
-            return Err(Error::backpressure(format!(
+            return Err(remap_budget::refusal(format!(
                 "FTS carried covering batch rows {start}..{end} requires at least \
                  {min_known_bytes} bytes (fixed_read={fixed_read_bytes}, \
                  fixed_filter={fixed_filter_bytes}), exceeding strict memory budget \
@@ -4112,7 +4328,7 @@ pub(super) async fn validate_remapped_docs_read_budget(
             .saturating_add(fixed_read_bytes)
             .saturating_add(fixed_filter_bytes);
         if known_batch_bytes > strict_budget {
-            return Err(Error::backpressure(format!(
+            return Err(remap_budget::refusal(format!(
                 "FTS carried covering batch rows {start}..{end} requires \
                  {known_batch_bytes} bytes (base={base_batch_bytes}, \
                  fixed_read={fixed_read_bytes}, fixed_filter={fixed_filter_bytes}), \
@@ -4243,7 +4459,7 @@ pub(super) async fn write_remapped_docs(
                     .saturating_add(fixed_read_bytes)
                     .saturating_add(fixed_filter_bytes);
                 if known_batch_bytes > strict_budget {
-                    return Err(Error::backpressure(format!(
+                    return Err(remap_budget::refusal(format!(
                         "FTS carried covering batch rows {start}..{end} requires \
                          {known_batch_bytes} bytes (base={base_batch_bytes}, \
                          fixed_read={fixed_read_bytes}, fixed_filter={fixed_filter_bytes}), \

@@ -12,11 +12,11 @@ use datafusion::prelude::Expr;
 use datafusion_common::ScalarValue;
 use lance_core::datatypes::{Projectable, Schema, format_field_path_minimal};
 
-use super::{ANY_ELEMENT, AnyElement, CountElements, element_schema, predicate_str};
+use super::{ANY_ELEMENT, AnyElementUdf, CountElements, element_schema, predicate_str};
 use crate::planner::Planner;
 
 fn is_scalar_element_predicate(call: &ScalarFunction) -> bool {
-    call.func.inner().is::<AnyElement>() || call.func.inner().is::<CountElements>()
+    call.func.inner().is::<AnyElementUdf>() || call.func.inner().is::<CountElements>()
 }
 
 /// Find the element fields needed by a count or existential predicate. These

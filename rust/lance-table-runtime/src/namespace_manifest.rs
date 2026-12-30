@@ -409,7 +409,7 @@ fn is_client_tuning(key: &str, store: &Storage) -> bool {
     let key = key.to_ascii_lowercase();
     if matches!(
         key.as_str(),
-        "local_fsync" | "local_tag_external_coordination"
+        "local_fsync" | "local_writer_thread" | "local_tag_external_coordination"
     ) {
         return store.is_local();
     }
