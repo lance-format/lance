@@ -2,32 +2,95 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::index::vector::vector_rebuild_address_domain;
 
-/// Training, extending and rebuilding an index all inherit its stored domain,
-/// including a definition that deferred compaction has already admitted.
 #[rstest]
-#[case::trained_append(true, true, false, OptimizeOptions::append())]
-#[case::definition(true, false, false, OptimizeOptions::default())]
-#[case::definition_deferred(true, false, true, OptimizeOptions::default())]
-#[case::definition_split(true, false, false, OptimizeOptions::default().max_rows_per_task(Some(32)))]
-#[case::definition_deferred_split(true, false, true, OptimizeOptions::default().max_rows_per_task(Some(32)))]
-#[case::retrain_deferred(true, true, true, OptimizeOptions::retrain())]
-#[case::row_id_definition(false, false, false, OptimizeOptions::default())]
-#[case::row_id_retrain(false, true, false, OptimizeOptions::retrain())]
-#[tokio::test]
-async fn test_vector_index_keeps_identity_domain_after_config_change(
-    #[case] address_domain: bool,
-    #[case] train: bool,
-    #[case] defer_index_remap: bool,
+#[case::definition(OptimizeOptions::default(), false)]
+#[case::append(OptimizeOptions::append(), false)]
+#[case::upgrade(OptimizeOptions::upgrade(64), false)]
+#[case::consolidate(OptimizeOptions::consolidate(64), false)]
+#[case::selected(OptimizeOptions::consolidate_selected("vec_idx", vec![Uuid::nil()]), false)]
+#[case::retrain(OptimizeOptions::retrain(), true)]
+fn test_vector_rebuild_selects_identity_domain(
     #[case] options: OptimizeOptions,
+    #[case] follows_config: bool,
+    #[values(false, true)] stored_domain: bool,
+    #[values(false, true)] configured_domain: bool,
+    #[values(None, Some(32))] max_rows_per_task: Option<u64>,
 ) {
-    const ROWS: usize = 64;
-    let dir = TempStrDir::default();
-    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    let options = options.max_rows_per_task(max_rows_per_task);
+    assert_eq!(
+        vector_rebuild_address_domain(&options, stored_domain, configured_domain),
+        if follows_config {
+            configured_domain
+        } else {
+            stored_domain
+        }
+    );
+}
+
+async fn assert_segment_identity_domain(dataset: &Dataset, address_domain: bool) {
+    let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+    assert!(!segments.is_empty());
+    for segment in segments {
+        assert_eq!(
+            segment.index_version,
+            if address_domain {
+                lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32
+            } else {
+                IndexType::IvfFlat.row_id_domain_version()
+            }
+        );
+        assert_eq!(segment.results_are_row_addrs(), address_domain);
+        let columns = aux_file_columns(dataset, &segment.uuid.to_string()).await;
+        assert_eq!(
+            columns.iter().any(|name| name == lance_core::ROW_ADDR),
+            address_domain
+        );
+        assert_eq!(columns.iter().any(|name| name == ROW_ID), !address_domain);
+    }
+}
+
+async fn assert_exact_index_search(dataset: &Dataset, query: &dyn Array) {
+    let mut distances = Vec::new();
+    for use_index in [false, true] {
+        let mut scanner = dataset.scan();
+        scanner
+            .nearest("vector", query, 10)
+            .unwrap()
+            .minimum_nprobes(2)
+            .use_index(use_index);
+        if use_index {
+            scanner.fast_search();
+        }
+        let results = scanner.try_into_batch().await.unwrap();
+        let mut values = results[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .values()
+            .to_vec();
+        assert_eq!(values.len(), 10);
+        values.sort_by(f32::total_cmp);
+        distances.push(values);
+    }
+    // The flat scan and IVF kernel can accumulate L2 distances in different orders.
+    approx::assert_abs_diff_eq!(
+        distances[0].as_slice(),
+        distances[1].as_slice(),
+        epsilon = 1e-6
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_vector_retrain_uses_configured_identity_domain(
+    #[values(false, true)] address_domain: bool,
+    #[values(None, Some(32))] max_rows_per_task: Option<u64>,
+) {
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset("memory://", 64).await;
     dataset
         .update_config([(
             crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
-            if address_domain { "true" } else { "false" },
+            if address_domain { "false" } else { "true" },
         )])
         .await
         .unwrap();
@@ -38,69 +101,68 @@ async fn test_vector_index_keeps_identity_domain_after_config_change(
             &VectorIndexParams::ivf_flat(2, DistanceType::L2),
         )
         .name("vec_idx".to_owned())
-        .train(train)
         .await
         .unwrap();
-    let initial = dataset.load_indices_by_name("vec_idx").await.unwrap();
-    assert_eq!(initial[0].results_are_row_addrs(), address_domain);
-    if defer_index_remap {
-        dataset.delete("id % 3 = 0").await.unwrap();
-        compact_files(
-            &mut dataset,
-            CompactionOptions {
-                defer_index_remap: true,
-                target_rows_per_fragment: 32,
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(
-            dataset
-                .open_frag_reuse_index(&NoOpMetricsCollector)
-                .await
-                .unwrap()
-                .is_some()
-        );
-    }
+    assert_segment_identity_domain(&dataset, !address_domain).await;
     dataset
         .update_config([(
             crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
-            if address_domain { "false" } else { "true" },
+            if address_domain { "true" } else { "false" },
         )])
         .await
         .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::retrain().max_rows_per_task(max_rows_per_task))
+        .await
+        .unwrap();
+    assert_segment_identity_domain(&dataset, address_domain).await;
+    let query = batch["vector"].as_fixed_size_list().value(63);
+    assert_exact_index_search(&dataset, query.as_ref()).await;
+}
 
-    async fn assert_segment_domains(dataset: &Dataset, address_domain: bool, stage: &str) {
-        let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
-        assert!(!segments.is_empty());
-        for segment in &segments {
-            assert_eq!(
-                segment.index_version,
-                if address_domain {
-                    lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32
-                } else {
-                    IndexType::IvfFlat.row_id_domain_version()
-                },
-                "{stage}: segment {}",
-                segment.uuid
-            );
-            assert_eq!(segment.results_are_row_addrs(), address_domain, "{stage}");
-            let columns = aux_file_columns(dataset, &segment.uuid.to_string()).await;
-            let identity = if address_domain {
-                lance_core::ROW_ADDR
-            } else {
-                ROW_ID
-            };
-            assert!(
-                columns.contains(&identity.to_string()),
-                "{stage}: segment {} names its identity {columns:?}",
-                segment.uuid
-            );
-        }
-    }
-
+/// First training preserves the domain that admitted deferred compaction,
+/// even after the opt-in is withdrawn (https://github.com/lance-format/lance/issues/13322).
+#[tokio::test]
+async fn test_vector_definition_deferred_training_preserves_identity_domain() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index_builder(
+            &["vector"],
+            IndexType::Vector,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+        )
+        .name("vec_idx".to_owned())
+        .train(false)
+        .await
+        .unwrap();
+    dataset.delete("id % 3 = 0").await.unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            defer_index_remap: true,
+            target_rows_per_fragment: 32,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "false",
+        )])
+        .await
+        .unwrap();
     dataset
         .append(
             RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
@@ -108,15 +170,11 @@ async fn test_vector_index_keeps_identity_domain_after_config_change(
         )
         .await
         .unwrap();
-    dataset.optimize_indices(&options).await.unwrap();
-    if train && options.num_indices_to_merge == Some(0) {
-        assert_eq!(
-            dataset.load_indices_by_name("vec_idx").await.unwrap().len(),
-            2,
-            "the append should add a delta segment"
-        );
-    }
-    assert_segment_domains(&dataset, address_domain, "after optimize").await;
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert_segment_identity_domain(&dataset, true).await;
     assert!(
         dataset
             .unindexed_fragments("vec_idx")
@@ -124,38 +182,18 @@ async fn test_vector_index_keeps_identity_domain_after_config_change(
             .unwrap()
             .is_empty()
     );
-
     compact_files(
         &mut dataset,
         CompactionOptions {
-            defer_index_remap,
+            defer_index_remap: true,
             ..Default::default()
         },
         None,
     )
     .await
     .unwrap();
-    assert_segment_domains(&dataset, address_domain, "after compact").await;
-
     let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert_segment_identity_domain(&dataset, true).await;
     let query = batch["vector"].as_fixed_size_list().value(ROWS - 1);
-    let expected = ground_truth(&dataset, "vector", query.as_ref(), 10, DistanceType::L2).await;
-    let results = dataset
-        .scan()
-        .nearest("vector", query.as_ref(), 10)
-        .unwrap()
-        .minimum_nprobes(2)
-        .fast_search()
-        .with_row_id()
-        .try_into_batch()
-        .await
-        .unwrap();
-    let recall = results[ROW_ID]
-        .as_primitive::<UInt64Type>()
-        .values()
-        .iter()
-        .filter(|id| expected.contains(id))
-        .count() as f32
-        / 10.0;
-    assert_ge!(recall, 0.5);
+    assert_exact_index_search(&dataset, query.as_ref()).await;
 }

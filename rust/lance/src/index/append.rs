@@ -40,7 +40,10 @@ use super::vector::ivf::{
     IVFIndex, VectorIndexInput, VectorIndexOptimizeResult, inspect_vector_segment_query_summary,
     optimize_vector_indices,
 };
-use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params};
+use super::vector::{
+    LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params,
+    vector_build_stores_row_addrs, vector_rebuild_address_domain,
+};
 use super::{IndexSegmentBuilder, loading::DatasetIndexInternalExt};
 use crate::dataset::Dataset;
 use crate::dataset::index::LanceIndexStoreExt;
@@ -1452,13 +1455,17 @@ async fn rebuild_vector_segment(
     params: &VectorIndexParams,
     field_path: &str,
     fragment_bitmap: &RoaringBitmap,
-    progress: Arc<dyn IndexBuildProgress>,
+    options: &OptimizeOptions,
 ) -> Result<IndexMetadata> {
     let segment = IndexSegmentBuilder::new(dataset, &[field_path], IndexType::Vector, params)
         .name_hint(reference.name.clone())
-        .with_vector_address_domain(reference.results_are_row_addrs())
+        .with_vector_address_domain(vector_rebuild_address_domain(
+            options,
+            reference.results_are_row_addrs(),
+            vector_build_stores_row_addrs(dataset, params),
+        ))
         .fragments(fragment_bitmap.iter().collect())
-        .progress(progress)
+        .progress(options.progress.clone())
         .without_memory_observation()
         .execute()
         .await?;
@@ -1552,7 +1559,7 @@ async fn train_from_definition<'a>(
         &params,
         field_path,
         &fragment_bitmap,
-        options.progress.clone(),
+        options,
     )
     .await?;
     fresh_vector_segment_result(segment, &fragment_bitmap, old_indices.to_vec(), false).map(Some)
@@ -2090,7 +2097,7 @@ async fn merge_indices_impl<'a>(
                     &params,
                     &field_path,
                     &fragment_bitmap,
-                    options.progress.clone(),
+                    options,
                 )
                 .await?;
                 // Only a result that looks degraded is worth confirming; a
@@ -4277,9 +4284,8 @@ mod tests {
         assert_eq!(stats["num_unindexed_fragments"], 0);
         let appended_segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
         let expected_version = crate::index::vector::vector_index_version_for(
-            &dataset,
             index_params.index_type(),
-            &index_params,
+            crate::index::vector::vector_build_stores_row_addrs(&dataset, &index_params),
         ) as i32;
         assert!(
             appended_segments

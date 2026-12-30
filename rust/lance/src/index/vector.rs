@@ -44,6 +44,7 @@ use futures::stream;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::optimize::OptimizeOptions;
 use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType, validate_supported_rq_num_bits};
@@ -349,8 +350,11 @@ pub(crate) fn vector_build_stores_row_addrs(dataset: &Dataset, params: &VectorIn
 /// domain becomes the default. Until searching and compacting address-domain
 /// vector segments is as fast as the row-id domain, a vector build on a dataset
 /// with stable row ids keeps storing row ids unless this key is set to
-/// `"true"`. Segments already in the row-address domain keep it whatever the
-/// key says: training, extending, rebuilding and remapping them does not consult it.
+/// `"true"`. Training a definition, extending, remapping, and maintenance
+/// rebuilds preserve the stored domain regardless of this key. Explicit
+/// [`OptimizeOptions::retrain`] rebuilds the whole index using the current
+/// setting, including when row bounds split the work. With pending fragment
+/// reuse, retraining into the row-id domain is rejected before training starts.
 pub(crate) const VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY: &str =
     "lance.vector_index.row_addr_domain";
 
@@ -373,6 +377,20 @@ pub(crate) fn fresh_vector_build_address_domain(
     opted_in && !ivf_params.is_some_and(ivf_params_name_rows_by_row_id)
 }
 
+/// Only explicit whole-index retraining may change an existing index's domain.
+/// Definition training and partial maintenance keep the domain already recorded.
+pub(crate) fn vector_rebuild_address_domain(
+    options: &OptimizeOptions,
+    stored_domain: bool,
+    configured_domain: bool,
+) -> bool {
+    if options.retrain {
+        configured_domain
+    } else {
+        stored_domain
+    }
+}
+
 /// Whether `ivf` feeds the build identities a separate producer chose, which
 /// are row ids. See [`vector_build_stores_row_addrs`].
 pub(crate) fn ivf_params_name_rows_by_row_id(ivf: &IvfBuildParams) -> bool {
@@ -381,19 +399,14 @@ pub(crate) fn ivf_params_name_rows_by_row_id(ivf: &IvfBuildParams) -> bool {
         || ivf.precomputed_partition_artifact_uri.is_some()
 }
 
-/// The `index_version` a vector segment built now with `params` is stamped
-/// with.
+/// The `index_version` for a vector segment's subtype and selected domain.
 ///
 /// A segment that stores row addresses announces the version shared by every
 /// migrated subtype; one that stores row ids keeps the version its subtype
 /// carried before the migration and stays readable by releases that predate
-/// it. [`vector_build_stores_row_addrs`] decides which this build is.
-pub(crate) fn vector_index_version_for(
-    dataset: &Dataset,
-    index_type: IndexType,
-    params: &VectorIndexParams,
-) -> u32 {
-    if vector_build_stores_row_addrs(dataset, params) {
+/// it. The caller supplies the same domain used to build the segment.
+pub(crate) fn vector_index_version_for(index_type: IndexType, address_domain: bool) -> u32 {
+    if address_domain {
         index_type.version() as u32
     } else {
         index_type.row_id_domain_version() as u32
@@ -1304,6 +1317,7 @@ pub(crate) async fn build_distributed_vector_index(
         Some(fragment_ids),
     )
     .await?;
+    let address_domain = vector_build_stores_row_addrs(dataset, params);
     let stages = &params.stages;
 
     let ivf_centroids = ivf_params
@@ -1382,6 +1396,7 @@ pub(crate) async fn build_distributed_vector_index(
                             Some(()),
                             (),
                             frag_reuse_index,
+                            address_domain,
                         )
                     },
                     &mut BuildInput {
@@ -1412,6 +1427,7 @@ pub(crate) async fn build_distributed_vector_index(
                             Some(()),
                             (),
                             frag_reuse_index,
+                            address_domain,
                         )
                     },
                     &mut BuildInput {
@@ -1469,6 +1485,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 Some(pq_params.clone()),
                                 (),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -1506,6 +1523,7 @@ pub(crate) async fn build_distributed_vector_index(
                         Some(sq_params.clone()),
                         (),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -1546,6 +1564,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -1576,6 +1595,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -1624,6 +1644,7 @@ pub(crate) async fn build_distributed_vector_index(
                         Some(pq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -1665,6 +1686,7 @@ pub(crate) async fn build_distributed_vector_index(
                         Some(sq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -1706,6 +1728,7 @@ pub(crate) async fn build_distributed_vector_index(
                         Some(rq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -1745,6 +1768,7 @@ pub(crate) async fn build_distributed_vector_index(
                         Some(rq_params.clone()),
                         (),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -1908,7 +1932,6 @@ async fn build_vector_index_impl(
                         fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                         progress: progress.clone(),
                         merge_write_pipeline_depth,
-                        address_domain,
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
@@ -1919,6 +1942,7 @@ async fn build_vector_index_impl(
                             Some(()),
                             (),
                             frag_reuse_index,
+                            address_domain,
                         )
                     },
                     &mut BuildInput {
@@ -1944,7 +1968,6 @@ async fn build_vector_index_impl(
                         fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                         progress: progress.clone(),
                         merge_write_pipeline_depth,
-                        address_domain,
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
@@ -1955,6 +1978,7 @@ async fn build_vector_index_impl(
                             Some(()),
                             (),
                             frag_reuse_index,
+                            address_domain,
                         )
                     },
                     &mut BuildInput {
@@ -2028,7 +2052,6 @@ async fn build_vector_index_impl(
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
                             merge_write_pipeline_depth,
-                            address_domain,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -2039,6 +2062,7 @@ async fn build_vector_index_impl(
                                 Some(pq_params.clone()),
                                 (),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -2073,7 +2097,6 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
-                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2084,6 +2107,7 @@ async fn build_vector_index_impl(
                         Some(sq_params.clone()),
                         (),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2117,7 +2141,6 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
-                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2128,6 +2151,7 @@ async fn build_vector_index_impl(
                         Some(rq_params.clone()),
                         (),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2161,7 +2185,6 @@ async fn build_vector_index_impl(
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
                             merge_write_pipeline_depth,
-                            address_domain,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -2172,6 +2195,7 @@ async fn build_vector_index_impl(
                                 Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -2197,7 +2221,6 @@ async fn build_vector_index_impl(
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
                             merge_write_pipeline_depth,
-                            address_domain,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -2208,6 +2231,7 @@ async fn build_vector_index_impl(
                                 Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -2247,7 +2271,6 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
-                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2258,6 +2281,7 @@ async fn build_vector_index_impl(
                         Some(pq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2295,7 +2319,6 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
-                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2306,6 +2329,7 @@ async fn build_vector_index_impl(
                         Some(sq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2341,7 +2365,6 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
-                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2352,6 +2375,7 @@ async fn build_vector_index_impl(
                         Some(rq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2419,6 +2443,7 @@ pub(crate) async fn build_vector_index_incremental(
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<VectorIndexBuildSummary> {
+    let address_domain = vector_build_stores_row_addrs(dataset, params);
     let stages = &params.stages;
 
     if stages.is_empty() {
@@ -2486,6 +2511,7 @@ pub(crate) async fn build_vector_index_incremental(
                         None,
                         (),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2513,6 +2539,7 @@ pub(crate) async fn build_vector_index_incremental(
                         None,
                         (),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2542,6 +2569,7 @@ pub(crate) async fn build_vector_index_incremental(
                         None,
                         (),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2570,6 +2598,7 @@ pub(crate) async fn build_vector_index_incremental(
                         None,
                         (),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2599,6 +2628,7 @@ pub(crate) async fn build_vector_index_incremental(
                         None,
                         (),
                         frag_reuse_index,
+                        address_domain,
                     )
                 },
                 &mut BuildInput {
@@ -2636,6 +2666,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 None,
                                 hnsw_params.clone(),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -2663,6 +2694,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 None,
                                 hnsw_params.clone(),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -2690,6 +2722,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 None,
                                 hnsw_params.clone(),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -2717,6 +2750,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 None,
                                 hnsw_params.clone(),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -2744,6 +2778,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 None,
                                 hnsw_params.clone(),
                                 frag_reuse_index,
+                                address_domain,
                             )
                         },
                         &mut BuildInput {
@@ -3245,8 +3280,10 @@ pub async fn initialize_vector_index(
         // version instead would label them by a dataset they never came from
         // -- a source without stable row ids initializing a target with them
         // would announce row ids over stored addresses.
-        index_version: vector_index_version_for(target_dataset, params.index_type(), &params)
-            as i32,
+        index_version: vector_index_version_for(
+            params.index_type(),
+            vector_build_stores_row_addrs(target_dataset, &params),
+        ) as i32,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: Some(summary.files),

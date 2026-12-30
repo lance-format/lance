@@ -25,6 +25,7 @@ use crate::{
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
             build_empty_vector_index, build_vector_index_in_domain, vector_build_stores_row_addrs,
+            vector_index_version_for,
         },
     },
 };
@@ -701,11 +702,8 @@ fn execute_segment<'a>(
                         Error::index("Vector index type must take a VectorIndexParams".to_string())
                     })?;
                 let address_domain = vector_address_domain;
-                let index_version = if address_domain {
-                    vec_params.index_type().version()
-                } else {
-                    vec_params.index_type().row_id_domain_version()
-                } as u32;
+                let index_version =
+                    vector_index_version_for(vec_params.index_type(), address_domain);
                 let vector_label = name_hint.unwrap_or(column);
 
                 let effective_fragments =

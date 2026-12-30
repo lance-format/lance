@@ -174,6 +174,7 @@ use super::vector::ivf::vector_segment_compatibility;
 use super::vector::ivf::{VectorSegmentCompatibility, optimize_vector_indices};
 use super::vector::{
     LogicalVectorIndex, VectorIndexParams, build_vector_model_segment,
+    vector_build_stores_row_addrs, vector_index_version_for, vector_rebuild_address_domain,
     vector_segments_are_address_domain,
 };
 use crate::dataset::Dataset;
@@ -1517,6 +1518,11 @@ async fn plan_split_rebuild(
         last,
         &params,
         None,
+        vector_rebuild_address_domain(
+            options,
+            last.results_are_row_addrs(),
+            vector_build_stores_row_addrs(dataset, &params),
+        ),
         options.progress.clone(),
     )
     .await?;
@@ -1537,9 +1543,9 @@ async fn train_model_segment(
     segment: &IndexMetadata,
     params: &VectorIndexParams,
     fragment_ids: Option<&[u32]>,
+    address_domain: bool,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
-    let address_domain = segment.results_are_row_addrs();
     ensure_vector_build_allowed_with_frag_reuse_for_dataset(dataset, address_domain, field_path)
         .await?;
     let uuid = Uuid::new_v4();
@@ -1567,11 +1573,7 @@ async fn train_model_segment(
             params,
             built.target_partition_size,
         ))),
-        index_version: if address_domain {
-            params.index_type().version()
-        } else {
-            params.index_type().row_id_domain_version()
-        },
+        index_version: vector_index_version_for(params.index_type(), address_domain) as i32,
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(built.files),

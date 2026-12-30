@@ -198,16 +198,19 @@ pub fn ensure_index_allowed_with_frag_reuse(
 }
 
 /// Refuses, before training, a vector build that would store stable row IDs.
-/// The built index's metadata is checked again by
-/// [`ensure_index_allowed_with_frag_reuse`] once the build finishes.
-pub fn ensure_vector_build_allowed_with_frag_reuse(
+/// The caller supplies the effective domain, including any inherited from a segment.
+/// Metadata is loaded only for a row-ID build on a dataset with stable row IDs.
+/// The built index is checked again by [`ensure_index_allowed_with_frag_reuse`].
+pub async fn ensure_vector_build_allowed_with_frag_reuse_for_dataset(
     dataset: &Dataset,
-    existing_indices: &[IndexMetadata],
     stores_row_addrs: bool,
     column: &str,
 ) -> Result<()> {
-    if stores_row_addrs || !has_frag_reuse_with_stable_row_ids(&dataset.manifest, existing_indices)
-    {
+    if !dataset.manifest.uses_stable_row_ids() || stores_row_addrs {
+        return Ok(());
+    }
+    let existing_indices = super::loading::load_all_indices(dataset).await?;
+    if !has_frag_reuse_with_stable_row_ids(&dataset.manifest, &existing_indices) {
         return Ok(());
     }
     Err(Error::invalid_input(format!(
@@ -220,27 +223,6 @@ pub fn ensure_vector_build_allowed_with_frag_reuse(
          only indices that store row addresses and apply the fragment reuse index can be \
          created"
     )))
-}
-
-/// Refuses, before training, a vector build that would store stable row IDs,
-/// loading the dataset's index metadata only when the dataset uses stable row
-/// IDs and the build would store row IDs.
-/// The caller supplies the effective domain, including any inherited from a segment.
-pub async fn ensure_vector_build_allowed_with_frag_reuse_for_dataset(
-    dataset: &Dataset,
-    stores_row_addrs: bool,
-    column: &str,
-) -> Result<()> {
-    if !dataset.manifest.uses_stable_row_ids() || stores_row_addrs {
-        return Ok(());
-    }
-    let existing_indices = super::loading::load_all_indices(dataset).await?;
-    ensure_vector_build_allowed_with_frag_reuse(
-        dataset,
-        &existing_indices,
-        stores_row_addrs,
-        column,
-    )
 }
 
 /// Only meaningful where [`has_frag_reuse_with_stable_row_ids`] holds.
@@ -1593,14 +1575,23 @@ pub mod tests {
             .max_rows_per_task(max_rows_per_task)
             .max_rows_per_segment(max_rows_per_segment)
             .progress(progress.clone());
-        dataset.optimize_indices(&options).await.unwrap();
-        assert!(!progress.recorded_events().is_empty());
+        let result = dataset.optimize_indices(&options).await;
+        assert!(
+            progress.recorded_events().is_empty(),
+            "an incompatible retrain must be rejected before training starts"
+        );
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(
+            message.contains(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY),
+            "{message}"
+        );
+        assert_rejected(result, "Cannot create a vector index on column `vec`");
         dataset.checkout_latest().await.unwrap();
-        assert!(dataset.version().version > version);
-        let rebuilt = dataset.load_indices_by_name("vec_idx").await.unwrap();
-        assert!(!rebuilt.is_empty());
-        assert_ne!(segment_uuids(&rebuilt), segment_uuids(&indices));
-        assert!(rebuilt.iter().all(|index| index.results_are_row_addrs()));
+        assert_eq!(dataset.version().version, version);
+        assert_eq!(
+            segment_uuids(&dataset.load_indices().await.unwrap()),
+            segment_uuids(&indices)
+        );
 
         dataset.delete("i = 41").await.unwrap();
 
@@ -1639,6 +1630,7 @@ pub mod tests {
         assert!(flat.iter().all(|(i, _)| *i != 41), "{flat:?}");
         assert_eq!(nearest(dataset.clone(), true).await, flat);
 
+        opt_into_row_addr_domain(&mut dataset).await;
         dataset.optimize_indices(&options).await.unwrap();
         assert!(
             dataset
