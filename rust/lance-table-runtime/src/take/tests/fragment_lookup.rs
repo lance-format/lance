@@ -369,6 +369,88 @@ async fn test_take_row_addresses_out_of_bounds_offset_errors(#[case] pairs: &[(u
 }
 
 #[tokio::test]
+async fn test_fragment_lookup_sorted_walk_and_unsorted_fallback_shapes() {
+    // 1. Sorted with gaps: dense sorted, sparse sorted, duplicates, missing, single-ID, unsorted.
+    let (_dir, gapped) =
+        custom_fragment_table(&[(2, &[20]), (5, &[50]), (11, &[110]), (25, &[250])]).await;
+    let view = gapped.view();
+    assert_lookup_parity(
+        view,
+        &[2, 2, 5, 7, 11, 11, 25, 99],
+        &[
+            Some(0),
+            Some(0),
+            Some(1),
+            None,
+            Some(2),
+            Some(2),
+            Some(3),
+            None,
+        ],
+    )
+    .await;
+    assert_lookup_parity(
+        view,
+        &[25, 2, 99, 11, 2, 5],
+        &[Some(3), Some(0), None, Some(2), Some(0), Some(1)],
+    )
+    .await;
+    assert_lookup_parity(view, &[11], &[Some(2)]).await;
+    assert_lookup_parity(view, &[12], &[None]).await;
+
+    // 2. Unsorted + duplicate legacy manifest: preserve Manifest::find_present_fragment
+    //    selection semantics consistently across single and batch lookups (attached and detached).
+    let (_legacy_dir, legacy) =
+        custom_fragment_table(&[(10, &[100]), (5, &[50]), (10, &[999]), (20, &[200])]).await;
+    let detached_manifest = Arc::new((*legacy.manifest).clone());
+    for legacy_view in [
+        legacy.view(),
+        TableView::new(&legacy.state, &detached_manifest, &legacy.refs),
+    ] {
+        assert_lookup_parity(
+            legacy_view,
+            &[5, 10, 10, 15, 20],
+            &[Some(1), Some(2), Some(2), None, Some(3)],
+        )
+        .await;
+        assert_lookup_parity(
+            legacy_view,
+            &[20, 10, 5, 10, 99],
+            &[Some(3), Some(2), Some(1), Some(2), None],
+        )
+        .await;
+        assert_lookup_parity(legacy_view, &[10], &[Some(2)]).await;
+        assert_lookup_parity(legacy_view, &[99], &[None]).await;
+    }
+}
+
+#[tokio::test]
+async fn gate_review_detached_legacy_take_consistency() {
+    let (_dir, table) =
+        custom_fragment_table(&[(10, &[100]), (5, &[50]), (10, &[999]), (20, &[200])]).await;
+    let manifest = Arc::new((*table.manifest).clone());
+    let view = TableView::new(&table.state, &manifest, &table.refs);
+    let projection = TakeProjection::try_new(Arc::new(table.clone()), table.schema()).unwrap();
+    let single = take_addrs(view, &projection, &[(10, 0)], TakeOptions::default())
+        .await
+        .unwrap();
+    let batch = take_addrs(
+        view,
+        &projection,
+        &[(10, 0), (20, 0)],
+        TakeOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(values(&single), vec![999]);
+    assert_eq!(
+        values(&batch),
+        vec![999, 200],
+        "adding another fragment must not change fragment 10's row"
+    );
+}
+
+#[tokio::test]
 async fn test_take_snapshot_isolation_manifest_view_detached_and_concurrent_advance() {
     let (_dir, v1) = number_table(None, &[&[], &[]]).await;
     let store = &v1.state.storage;

@@ -349,13 +349,15 @@ pub fn struct_target_nested_fields(condition: &Expr) -> Result<Vec<Vec<String>>>
 /// Transforms merge insert parameters into a logical expression. The output
 /// is a single "action" column, that describes what to do with each row.
 ///
-/// `update_condition` and `delete_condition` are the `UpdateIf` and `DeleteIf`
-/// conditions to fold into the action. `None` for a configured condition
-/// leaves every matched row an update, or every target-only row a delete,
-/// for `MergeConditionExec` to gate after the join.
+/// `UpdateIf` / `UpdateIfExpr` conditions are never folded here: every matched
+/// row is marked `Action::UpdateAll` so `MergeConditionExec` can enforce
+/// matched-target duplicate detection before evaluating the guard.
+///
+/// `delete_condition` is the `DeleteIf` condition to fold into the action when
+/// it does not need `MergeConditionExec`; `None` leaves every target-only row
+/// a delete for `MergeConditionExec` to gate after the join.
 pub fn merge_insert_action(
     params: &MergeInsertParams,
-    update_condition: Option<Expr>,
     delete_condition: Option<Expr>,
 ) -> Result<Expr> {
     // Use a sentinel column to detect whether the source side contributed a row to the
@@ -381,15 +383,8 @@ pub fn merge_insert_action(
     }
 
     match &params.when_matched {
-        WhenMatched::UpdateAll => {
+        WhenMatched::UpdateAll | WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_) => {
             cases.push((matched, Action::UpdateAll.as_literal_expr()));
-        }
-        WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_) => {
-            let when = match update_condition {
-                Some(condition) => matched.and(condition),
-                None => matched,
-            };
-            cases.push((when, Action::UpdateAll.as_literal_expr()));
         }
         WhenMatched::DoNothing => {}
         WhenMatched::Fail => {

@@ -1726,14 +1726,23 @@ impl BitPackingUninit for u64 {
     }
 }
 
+// In these generic kernels `PACKED_LEN` is `1024 * W / T`, which stable Rust cannot compute from `W`
+// in a signature. The per-width wrappers below tie the two together.
+fn unpack_8<const W: usize, const PACKED_LEN: usize>(
+    input: &[u8; PACKED_LEN],
+    output: &mut [MaybeUninit<u8>; 1024],
+) {
+    for lane in 0..u8::LANES {
+        unpack!(u8, W, input, lane, |$idx, $elem| {
+            output[$idx].write($elem);
+        });
+    }
+}
+
 macro_rules! unpack_8 {
     ($name:ident, $bits:expr) => {
         fn $name(input: &[u8; 1024 * $bits / u8::T], output: &mut [MaybeUninit<u8>; 1024]) {
-            for lane in 0..u8::LANES {
-                unpack!(u8, $bits, input, lane, |$idx, $elem| {
-                    output[$idx].write($elem);
-                });
-            }
+            unpack_8::<$bits, _>(input, output)
         }
     };
 }
@@ -1747,12 +1756,19 @@ unpack_8!(unpack_8_6, 6);
 unpack_8!(unpack_8_7, 7);
 unpack_8!(unpack_8_8, 8);
 
+fn pack_8<const W: usize, const PACKED_LEN: usize>(
+    input: &[u8; 1024],
+    output: &mut [MaybeUninit<u8>; PACKED_LEN],
+) {
+    for lane in 0..u8::LANES {
+        pack!(u8, W, output, lane, |$idx| { input[$idx] });
+    }
+}
+
 macro_rules! pack_8 {
     ($name:ident, $bits:expr) => {
         fn $name(input: &[u8; 1024], output: &mut [MaybeUninit<u8>; 1024 * $bits / u8::T]) {
-            for lane in 0..u8::LANES {
-                pack!(u8, $bits, output, lane, |$idx| { input[$idx] });
-            }
+            pack_8::<$bits, _>(input, output)
         }
     };
 }
@@ -1765,14 +1781,21 @@ pack_8!(pack_8_6, 6);
 pack_8!(pack_8_7, 7);
 pack_8!(pack_8_8, 8);
 
+fn unpack_16<const W: usize, const PACKED_LEN: usize>(
+    input: &[u16; PACKED_LEN],
+    output: &mut [MaybeUninit<u16>; 1024],
+) {
+    for lane in 0..u16::LANES {
+        unpack!(u16, W, input, lane, |$idx, $elem| {
+            output[$idx].write($elem);
+        });
+    }
+}
+
 macro_rules! unpack_16 {
     ($name:ident, $bits:expr) => {
         fn $name(input: &[u16; 1024 * $bits / u16::T], output: &mut [MaybeUninit<u16>; 1024]) {
-            for lane in 0..u16::LANES {
-                unpack!(u16, $bits, input, lane, |$idx, $elem| {
-                    output[$idx].write($elem);
-                });
-            }
+            unpack_16::<$bits, _>(input, output)
         }
     };
 }
@@ -1794,12 +1817,19 @@ unpack_16!(unpack_16_14, 14);
 unpack_16!(unpack_16_15, 15);
 unpack_16!(unpack_16_16, 16);
 
+fn pack_16<const W: usize, const PACKED_LEN: usize>(
+    input: &[u16; 1024],
+    output: &mut [MaybeUninit<u16>; PACKED_LEN],
+) {
+    for lane in 0..u16::LANES {
+        pack!(u16, W, output, lane, |$idx| { input[$idx] });
+    }
+}
+
 macro_rules! pack_16 {
     ($name:ident, $bits:expr) => {
         fn $name(input: &[u16; 1024], output: &mut [MaybeUninit<u16>; 1024 * $bits / u16::T]) {
-            for lane in 0..u16::LANES {
-                pack!(u16, $bits, output, lane, |$idx| { input[$idx] });
-            }
+            pack_16::<$bits, _>(input, output)
         }
     };
 }
@@ -1821,14 +1851,21 @@ pack_16!(pack_16_14, 14);
 pack_16!(pack_16_15, 15);
 pack_16!(pack_16_16, 16);
 
+fn unpack_32<const W: usize, const PACKED_LEN: usize>(
+    input: &[u32; PACKED_LEN],
+    output: &mut [MaybeUninit<u32>; 1024],
+) {
+    for lane in 0..u32::LANES {
+        unpack!(u32, W, input, lane, |$idx, $elem| {
+            output[$idx].write($elem);
+        });
+    }
+}
+
 macro_rules! unpack_32 {
     ($name:ident, $bit_width:expr) => {
         fn $name(input: &[u32; 1024 * $bit_width / u32::T], output: &mut [MaybeUninit<u32>; 1024]) {
-            for lane in 0..u32::LANES {
-                unpack!(u32, $bit_width, input, lane, |$idx, $elem| {
-                    output[$idx].write($elem);
-                });
-            }
+            unpack_32::<$bit_width, _>(input, output)
         }
     };
 }
@@ -1866,15 +1903,22 @@ unpack_32!(unpack_32_30, 30);
 unpack_32!(unpack_32_31, 31);
 unpack_32!(unpack_32_32, 32);
 
+fn pack_32<const W: usize, const PACKED_LEN: usize>(
+    input: &[u32; 1024],
+    output: &mut [MaybeUninit<u32>; PACKED_LEN],
+) {
+    for lane in 0..u32::LANES {
+        pack!(u32, W, output, lane, |$idx| { input[$idx] });
+    }
+}
+
 macro_rules! pack_32 {
     ($name:ident, $bits:expr) => {
         fn $name(
             input: &[u32; 1024],
             output: &mut [MaybeUninit<u32>; 1024 * $bits / u32::BITS as usize],
         ) {
-            for lane in 0..u32::LANES {
-                pack!(u32, $bits, output, lane, |$idx| { input[$idx] });
-            }
+            pack_32::<$bits, _>(input, output)
         }
     };
 }
@@ -1912,14 +1956,21 @@ pack_32!(pack_32_30, 30);
 pack_32!(pack_32_31, 31);
 pack_32!(pack_32_32, 32);
 
+fn unpack_64<const W: usize, const PACKED_LEN: usize>(
+    input: &[u64; PACKED_LEN],
+    output: &mut [MaybeUninit<u64>; 1024],
+) {
+    for lane in 0..u64::LANES {
+        unpack!(u64, W, input, lane, |$idx, $elem| {
+            output[$idx].write($elem);
+        });
+    }
+}
+
 macro_rules! unpack_64 {
     ($name:ident, $bit_width:expr) => {
         fn $name(input: &[u64; 1024 * $bit_width / u64::T], output: &mut [MaybeUninit<u64>; 1024]) {
-            for lane in 0..u64::LANES {
-                unpack!(u64, $bit_width, input, lane, |$idx, $elem| {
-                    output[$idx].write($elem);
-                });
-            }
+            unpack_64::<$bit_width, _>(input, output)
         }
     };
 }
@@ -1990,15 +2041,22 @@ unpack_64!(unpack_64_62, 62);
 unpack_64!(unpack_64_63, 63);
 unpack_64!(unpack_64_64, 64);
 
+fn pack_64<const W: usize, const PACKED_LEN: usize>(
+    input: &[u64; 1024],
+    output: &mut [MaybeUninit<u64>; PACKED_LEN],
+) {
+    for lane in 0..u64::LANES {
+        pack!(u64, W, output, lane, |$idx| { input[$idx] });
+    }
+}
+
 macro_rules! pack_64 {
     ($name:ident, $bits:expr) => {
         fn $name(
             input: &[u64; 1024],
             output: &mut [MaybeUninit<u64>; 1024 * $bits / u64::BITS as usize],
         ) {
-            for lane in 0..u64::LANES {
-                pack!(u64, $bits, output, lane, |$idx| { input[$idx] });
-            }
+            pack_64::<$bits, _>(input, output)
         }
     };
 }
@@ -2123,7 +2181,8 @@ mod test {
             return (0, vec![u32::MAX; BitPacker4x::BLOCK_LEN]);
         }
 
-        let mask = mask_for_width(width).min(127);
+        // 128 deltas of at most 24 bits still sum to less than u32::MAX.
+        let mask = mask_for_width(width.min(24));
         let mut rng = XorShift::new(seed);
         let mut current = 17u32;
         let values = (0..BitPacker4x::BLOCK_LEN)
@@ -2141,7 +2200,7 @@ mod test {
         let external = ExternalBitPacker4x::new();
 
         for width in 0..=32 {
-            for seed in [0, 1, 2, 123456789] {
+            for seed in [0, 1, 2, 3] {
                 let values = raw_bitpacker4x_case(width, seed);
                 assert_eq!(ours.num_bits(&values), external.num_bits(&values));
 
@@ -2168,7 +2227,7 @@ mod test {
         let external = ExternalBitPacker4x::new();
 
         for width in 0..=32 {
-            for seed in [0, 1, 2, 123456789] {
+            for seed in [0, 1, 2, 3] {
                 let (initial, values) = sorted_bitpacker4x_case(width, seed);
                 assert_eq!(
                     ours.num_bits_sorted(initial, &values),

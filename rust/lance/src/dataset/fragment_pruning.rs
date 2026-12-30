@@ -8,7 +8,7 @@ use arrow_schema::DataType;
 use async_recursion::async_recursion;
 use datafusion::common::DFSchema;
 use datafusion_expr::{Expr, ExprSchemable, Operator};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::planner::Planner;
@@ -26,12 +26,14 @@ use super::Dataset;
 use super::index::IndexReadSchedulers;
 use super::scanner::{ExprFilter, TakeOperation};
 use crate::index::frag_reuse::{
-    ScopedPruningIndices, resolve_query_segment_coverages_from_metadata, tagged_segment_coverages,
+    ScopedPruningIndices, SegmentRemappingPlan, resolve_query_segment_coverages_from_metadata,
+    tagged_segment_coverages,
 };
 use crate::index::loading::{ScalarIndexInfo, load_all_indices};
 use crate::index::scalar::{
     IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
 };
+use crate::index::scalar_logical::OpenedScalarIndexCache;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
 
 struct PruningIndices {
@@ -39,6 +41,18 @@ struct PruningIndices {
     pruning: Vec<IndexMetadata>,
     info: ScalarIndexInfo,
     scoped: Option<ScopedPruningIndices>,
+    opened_segments: Option<OpenedScalarIndexCache>,
+}
+
+pub struct CachedPruningIndices {
+    all_columns_loaded: bool,
+    columns: HashSet<String>,
+    indices: PruningIndices,
+}
+
+enum PruningIndexSource<'a> {
+    Lazy(&'a LazyPruningIndices<'a>),
+    Loaded(&'a PruningIndices),
 }
 
 struct LazyPruningIndices<'a> {
@@ -117,17 +131,88 @@ impl Dataset {
         let candidates = self
             .evaluate_fragment_filter(
                 &expr,
-                use_scalar_index.then_some(&indices),
+                use_scalar_index.then_some(PruningIndexSource::Lazy(&indices)),
                 all_fragments.as_ref(),
             )
             .await?;
         Ok((candidates, indices.loaded.into_inner().map(|i| i.listing)))
     }
 
+    pub(crate) async fn candidate_fragment_ids_for_expr_cached(
+        &self,
+        expr: &Expr,
+        use_scalar_index: bool,
+        ignored_names: &HashSet<String>,
+        cache: &mut Option<CachedPruningIndices>,
+        opened_segments: Option<&OpenedScalarIndexCache>,
+    ) -> Result<RoaringBitmap> {
+        let all_fragments = self.table_view().current_fragment_bitmap();
+        if all_fragments.is_empty()
+            || self.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
+        {
+            return Ok(all_fragments.into_owned());
+        }
+
+        let schema = self.scan().filterable_schema()?;
+        let df_schema = DFSchema::try_from(schema.clone())?;
+        if expr.get_type(&df_schema)? != DataType::Boolean {
+            return Err(Error::invalid_input(format!(
+                "The filter {expr} does not return a boolean"
+            )));
+        }
+        let expr = Planner::new(schema).optimize_expr(expr.clone())?;
+
+        let needs_scalar_indices = use_scalar_index
+            && expr
+                .column_refs()
+                .iter()
+                .any(|column| column.name != ROW_ADDR);
+        if !needs_scalar_indices {
+            return self
+                .evaluate_fragment_filter(&expr, None, all_fragments.as_ref())
+                .await;
+        }
+
+        let needed_columns: HashSet<String> = expr
+            .column_refs()
+            .into_iter()
+            .map(|column| column.name.clone())
+            .collect();
+        let reuse_cache = cache.as_ref().is_some_and(|cached| {
+            cached.all_columns_loaded || needed_columns.is_subset(&cached.columns)
+        });
+        if !reuse_cache {
+            let shared_opened = opened_segments.cloned().or_else(|| {
+                cache
+                    .as_ref()
+                    .and_then(|c| c.indices.opened_segments.clone())
+            });
+            let indices = self
+                .fragment_pruning_index_info(&expr, ignored_names, shared_opened)
+                .await?;
+            *cache = Some(CachedPruningIndices {
+                all_columns_loaded: ignored_names.is_empty(),
+                columns: needed_columns,
+                indices,
+            });
+        }
+        let loaded = &cache
+            .as_ref()
+            .expect("pruning index cache populated above")
+            .indices;
+        self.evaluate_fragment_filter(
+            &expr,
+            Some(PruningIndexSource::Loaded(loaded)),
+            all_fragments.as_ref(),
+        )
+        .await
+    }
+
     async fn fragment_pruning_index_info(
         &self,
         filter: &Expr,
         ignored_names: &HashSet<String>,
+        opened_segments: Option<OpenedScalarIndexCache>,
     ) -> Result<PruningIndices> {
         let scoped = ScopedPruningIndices::load(self, filter, ignored_names).await?;
         let indices = match &scoped {
@@ -154,14 +239,25 @@ impl Dataset {
             pruning: pruning_indices,
             info: index_info,
             scoped,
+            opened_segments,
         })
     }
 
-    #[async_recursion]
-    async fn evaluate_fragment_filter(
+    // Boxed by hand: the lifetime bounds `#[async_recursion]` adds stop rustc from caching
+    // the `Send` proof, which made this slow to compile. See `lance_derive::async_trait`.
+    fn evaluate_fragment_filter<'a>(
+        &'a self,
+        expr: &'a Expr,
+        indices: Option<PruningIndexSource<'a>>,
+        all_fragments: &'a RoaringBitmap,
+    ) -> BoxFuture<'a, Result<RoaringBitmap>> {
+        Box::pin(self.evaluate_fragment_filter_impl(expr, indices, all_fragments))
+    }
+
+    async fn evaluate_fragment_filter_impl(
         &self,
         expr: &Expr,
-        indices: Option<&LazyPruningIndices<'_>>,
+        indices: Option<PruningIndexSource<'_>>,
         all_fragments: &RoaringBitmap,
     ) -> Result<RoaringBitmap> {
         let columns = expr.column_refs();
@@ -172,7 +268,14 @@ impl Dataset {
                 match binary.op {
                     Operator::And => {
                         let left = self
-                            .evaluate_fragment_filter(&binary.left, indices, all_fragments)
+                            .evaluate_fragment_filter(
+                                &binary.left,
+                                indices.as_ref().map(|src| match src {
+                                    PruningIndexSource::Lazy(l) => PruningIndexSource::Lazy(l),
+                                    PruningIndexSource::Loaded(l) => PruningIndexSource::Loaded(l),
+                                }),
+                                all_fragments,
+                            )
                             .await?;
                         if left.is_empty() {
                             return Ok(left);
@@ -184,7 +287,14 @@ impl Dataset {
                     }
                     Operator::Or => {
                         let left = self
-                            .evaluate_fragment_filter(&binary.left, indices, all_fragments)
+                            .evaluate_fragment_filter(
+                                &binary.left,
+                                indices.as_ref().map(|src| match src {
+                                    PruningIndexSource::Lazy(l) => PruningIndexSource::Lazy(l),
+                                    PruningIndexSource::Loaded(l) => PruningIndexSource::Loaded(l),
+                                }),
+                                all_fragments,
+                            )
                             .await?;
                         if &left == all_fragments {
                             return Ok(left);
@@ -212,12 +322,16 @@ impl Dataset {
         let Some(indices) = indices else {
             return Ok(all_fragments.clone());
         };
-        let indices = indices
-            .loaded
-            .get_or_try_init(|| {
-                self.fragment_pruning_index_info(indices.filter, indices.ignored_names)
-            })
-            .await?;
+        let indices = match indices {
+            PruningIndexSource::Lazy(lazy) => {
+                lazy.loaded
+                    .get_or_try_init(|| {
+                        self.fragment_pruning_index_info(lazy.filter, lazy.ignored_names, None)
+                    })
+                    .await?
+            }
+            PruningIndexSource::Loaded(loaded) => loaded,
+        };
         let Some(query) = create_filter_plan(expr.clone(), &indices.info, true)?.index_query else {
             return Ok(all_fragments.clone());
         };
@@ -326,10 +440,11 @@ impl Dataset {
         let schedulers = IndexReadSchedulers::default();
         let scheduler_override = SchedulerConfig::new(0).use_lite_scheduler;
         let table = self.table_view();
+        let has_frag_reuse = stored
+            .iter()
+            .any(|index| index.name == FRAG_REUSE_INDEX_NAME);
         let shared = (fresh_segments.len() > 1
-            && !stored
-                .iter()
-                .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+            && !has_frag_reuse
             && fresh_segments.iter().all(|(segment_idx, _)| {
                 let segment = segments[*segment_idx];
                 fragment_pruning_has_file_size(segment)
@@ -340,6 +455,7 @@ impl Dataset {
             }))
         .then_some(&schedulers);
         let segments = segments.as_slice();
+        let opened_segments = &indices.opened_segments;
         let probe = |(segment_idx, coverage)| async move {
             let segment: &IndexMetadata = segments[segment_idx];
             let segment_plan = match plan {
@@ -351,19 +467,45 @@ impl Dataset {
                 })?),
                 None => None,
             };
-            let index = open_scalar_index_for_pruning(
-                self,
-                &search.column,
-                segment,
-                stored,
-                segment_plan,
-                shared,
-            )
-            .await?;
-            index
+            // Never retain handles that may pin fragment-reuse or local-fragment remappers
+            // whose decoded history is not accounted for in the plugin's DeepSizeOf budget.
+            let can_cache = opened_segments.is_some()
+                && segment.local_fragment_aliases.is_empty()
+                && (!has_frag_reuse
+                    || matches!(segment_plan, Some(SegmentRemappingPlan::Identity)));
+            let cached = if can_cache {
+                opened_segments
+                    .as_ref()
+                    .and_then(|cache| cache.get(&search.column, &segment.uuid))
+            } else {
+                None
+            };
+            let (index, was_cached) = match cached {
+                Some(index) => (index, true),
+                None => (
+                    open_scalar_index_for_pruning(
+                        self,
+                        &search.column,
+                        segment,
+                        stored,
+                        segment_plan,
+                        shared,
+                    )
+                    .await?,
+                    false,
+                ),
+            };
+            let matches = index
                 .candidate_fragment_ids(search.query.as_ref(), &NoOpMetricsCollector)
-                .await
-                .map(|matches| (coverage, matches))
+                .await?;
+            if !was_cached
+                && can_cache
+                && matches.is_some()
+                && let Some(cache) = opened_segments
+            {
+                cache.insert(search.column.clone(), segment.uuid, index);
+            }
+            Ok::<_, Error>((coverage, matches))
         };
         let mut covered = RoaringBitmap::new();
         let mut hits = RoaringBitmap::new();

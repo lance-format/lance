@@ -354,68 +354,77 @@ impl CountFromMaskExec {
         prefilter: Option<RowAddrMask>,
         restrict_to_fragments: Option<RoaringBitmap>,
     ) -> Result<i64> {
-        // ScalarIndexExec serializes physical addresses in both row-id modes.
-        // A block list also selects fragments absent from the map.
-        let (metadata_count, fragments_covered) = if let Some(RowAddrMask::AllowList(rows)) =
-            &prefilter
-        {
-            // Historic manifests may contain duplicate physical IDs. Their count
-            // intersection chooses the last descriptor while find_fragment can
-            // choose the first. Keep the existing reader for these manifests.
-            let safe_metadata = dataset.manifest.writer_version.is_some()
-                && dataset.fragment_bitmap().len() == dataset.fragments().len() as u64;
-            let mut metadata_count = 0;
-            let mut remaining = RoaringBitmap::new();
-            for (&id, selection) in rows.iter() {
-                if restrict_to_fragments
-                    .as_ref()
-                    .is_some_and(|scope| !scope.contains(id))
-                    || matches!(selection, RowAddrSelection::Partial(offsets) if offsets.is_empty())
-                {
-                    continue;
-                }
-                let Some(fragment) = dataset.find_fragment(u64::from(id)) else {
-                    continue;
-                };
-                // Old manifests can have untrusted physical lengths. Retain the existing
-                // intersection when either the physical length or live count is unknown.
-                if safe_metadata
-                    && let Some(n) = fragment.physical_rows
-                    && (matches!(selection, RowAddrSelection::Full)
-                        || matches!(selection, RowAddrSelection::Partial(offsets)
-                            if n == 0 || u32::try_from(n - 1).is_ok_and(|last| offsets.contains_range(0..=last))))
-                {
-                    let deleted = fragment
-                        .deletion_file
+        let (metadata_count, fragments_covered, has_unique_fragment_ids) = {
+            let dataset_fragments = dataset.table_view().current_fragment_bitmap();
+            let has_unique_fragment_ids =
+                dataset_fragments.len() == dataset.fragments().len() as u64;
+            // ScalarIndexExec serializes physical addresses in both row-id modes.
+            // A block list also selects fragments absent from the map.
+            if let Some(RowAddrMask::AllowList(rows)) = &prefilter {
+                // Historic manifests may contain duplicate physical IDs. Their count
+                // intersection chooses the last descriptor while find_fragment can
+                // choose the first. Keep the existing reader for these manifests.
+                let safe_metadata =
+                    dataset.manifest.writer_version.is_some() && has_unique_fragment_ids;
+                let mut metadata_count = 0;
+                let mut remaining = RoaringBitmap::new();
+                for (&id, selection) in rows.iter() {
+                    if restrict_to_fragments
                         .as_ref()
-                        .map_or(Some(0), |d| d.num_deleted_rows);
-                    if let Some(deleted) = deleted {
-                        let live = n.checked_sub(deleted).ok_or_else(|| {
-                            Error::internal(format!(
-                                "fragment {id} has more deleted rows than physical rows"
-                            ))
-                        })?;
-                        metadata_count += live as i64;
+                        .is_some_and(|scope| !scope.contains(id))
+                        || matches!(selection, RowAddrSelection::Partial(offsets) if offsets.is_empty())
+                    {
                         continue;
                     }
+                    let Some(fragment) = dataset.find_fragment(u64::from(id)) else {
+                        continue;
+                    };
+                    // Old manifests can have untrusted physical lengths. Retain the existing
+                    // intersection when either the physical length or live count is unknown.
+                    if safe_metadata
+                        && let Some(n) = fragment.physical_rows
+                        && (matches!(selection, RowAddrSelection::Full)
+                            || matches!(selection, RowAddrSelection::Partial(offsets)
+                                if n == 0 || u32::try_from(n - 1).is_ok_and(|last| offsets.contains_range(0..=last))))
+                    {
+                        let deleted = fragment
+                            .deletion_file
+                            .as_ref()
+                            .map_or(Some(0), |d| d.num_deleted_rows);
+                        if let Some(deleted) = deleted {
+                            let live = n.checked_sub(deleted).ok_or_else(|| {
+                                Error::internal(format!(
+                                    "fragment {id} has more deleted rows than physical rows"
+                                ))
+                            })?;
+                            metadata_count += live as i64;
+                            continue;
+                        }
+                    }
+                    remaining.insert(id);
                 }
-                remaining.insert(id);
+                if remaining.is_empty() {
+                    return Ok(metadata_count);
+                }
+                (metadata_count, remaining, has_unique_fragment_ids)
+            } else {
+                (
+                    0,
+                    match restrict_to_fragments {
+                        Some(restrict) => dataset_fragments.as_ref() & &restrict,
+                        None => dataset_fragments.into_owned(),
+                    },
+                    has_unique_fragment_ids,
+                )
             }
-            if remaining.is_empty() {
-                return Ok(metadata_count);
-            }
-            (metadata_count, remaining)
-        } else {
-            let dataset_fragments = dataset.fragment_bitmap().as_ref();
-            (
-                0,
-                match restrict_to_fragments {
-                    Some(restrict) => dataset_fragments & &restrict,
-                    None => dataset_fragments.clone(),
-                },
-            )
         };
-        let remaining = Self::count_in_fragments(dataset, prefilter, fragments_covered).await?;
+        let remaining = Self::count_in_fragments(
+            dataset,
+            prefilter,
+            fragments_covered,
+            has_unique_fragment_ids,
+        )
+        .await?;
         Ok(metadata_count + remaining)
     }
 
@@ -423,6 +432,7 @@ impl CountFromMaskExec {
         dataset: Arc<Dataset>,
         prefilter: Option<RowAddrMask>,
         fragments_covered: RoaringBitmap,
+        has_unique_fragment_ids: bool,
     ) -> Result<i64> {
         // Unfiltered stable-row-id counts keep the existing metadata path;
         // non-SRID unfiltered counts deduplicate historic duplicate fragment
@@ -441,8 +451,7 @@ impl CountFromMaskExec {
             .iter()
             .map(|f| (f.id as u32, f))
             .collect();
-        let safe_metadata = dataset.manifest.writer_version.is_some()
-            && dataset.fragment_bitmap().len() == dataset.fragments().len() as u64;
+        let safe_metadata = dataset.manifest.writer_version.is_some() && has_unique_fragment_ids;
         let io_parallelism = dataset.table_state.storage.as_ref().io_parallelism();
 
         let mut work = Vec::with_capacity(fragments_covered.len() as usize);

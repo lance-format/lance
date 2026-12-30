@@ -175,14 +175,16 @@ def test_iterable_dataset_without_features_keeps_later_columns(tmp_path: Path):
     def gen(prefix_rows):
         for i in range(prefix_rows):
             yield {"id": i}
-        yield {"id": prefix_rows, "payload": "keep"}
+        yield {"id": prefix_rows, "payload": "keep", "weight": 1}
+        yield {"id": prefix_rows + 1, "weight": 2, "label": "train"}
 
     # A column first seen within the batch that sets the schema is kept.
     source = datasets.IterableDataset.from_generator(gen, gen_kwargs={"prefix_rows": 1})
     ds = lance.write_dataset(source, tmp_path / "first.lance")
     assert ds.to_table().to_pylist() == [
-        {"id": 0, "payload": None},
-        {"id": 1, "payload": "keep"},
+        {"id": 0, "payload": None, "weight": None, "label": None},
+        {"id": 1, "payload": "keep", "weight": 1, "label": None},
+        {"id": 2, "payload": None, "weight": 2, "label": "train"},
     ]
 
     # One first seen after it can't join the schema, so the write fails. The
@@ -190,7 +192,9 @@ def test_iterable_dataset_without_features_keeps_later_columns(tmp_path: Path):
     source = datasets.IterableDataset.from_generator(
         gen, gen_kwargs={"prefix_rows": 1000}
     )
-    with pytest.raises(OSError, match=r"gained fields \['payload'\]"):
+    with pytest.raises(
+        OSError, match=r"gained fields \['payload', 'weight', 'label'\]"
+    ):
         lance.write_dataset(source, tmp_path / "later.lance")
 
 

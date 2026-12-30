@@ -51,6 +51,18 @@ pub(in crate::scalar::inverted) trait WandDocuments {
     fn document_key_for_doc_id(&self, doc_id: u32) -> Option<u64>;
     fn candidate_from_key(&self, key: u64) -> Self::Candidate;
     fn flat_documents(&self) -> Option<FlatDocuments<'_>>;
+    /// Optional pre-sorted range iterator over `(doc_id, document_key)` pairs
+    /// in `[min_doc_id, max_doc_id_exclusive)`. Implementations that return
+    /// `Some` guarantee strictly ascending `doc_id` order so `flat_search` can
+    /// stream directly without scanning outside the window, allocating a `Vec`,
+    /// or sorting.
+    fn sorted_flat_documents_in_range(
+        &self,
+        _min_doc_id: u64,
+        _max_doc_id_exclusive: Option<u64>,
+    ) -> Option<FlatDocuments<'_>> {
+        None
+    }
     fn flat_doc_length(&self, doc_id: u64, document_key: u64, compressed: bool) -> u32;
 }
 
@@ -65,6 +77,13 @@ pub(in crate::scalar::inverted) trait ModernVisibility {
         true
     }
     fn iter(&self) -> Option<Box<dyn Iterator<Item = DocId> + '_>>;
+    fn iter_range(
+        &self,
+        _start: u64,
+        _end_exclusive: Option<u64>,
+    ) -> Option<Box<dyn Iterator<Item = DocId> + '_>> {
+        None
+    }
 }
 
 pub(in crate::scalar::inverted) struct AllModernDocuments;
@@ -105,6 +124,14 @@ impl ModernVisibility for &DocVisibility {
     fn iter(&self) -> Option<Box<dyn Iterator<Item = DocId> + '_>> {
         DocVisibility::iter(self)
             .map(|doc_ids| Box::new(doc_ids) as Box<dyn Iterator<Item = DocId>>)
+    }
+
+    fn iter_range(
+        &self,
+        start: u64,
+        end_exclusive: Option<u64>,
+    ) -> Option<Box<dyn Iterator<Item = DocId> + '_>> {
+        DocVisibility::iter_range(self, start, end_exclusive)
     }
 }
 
@@ -190,6 +217,23 @@ impl<V: ModernVisibility> WandDocuments for ModernWandDocuments<'_, V> {
             });
             (len, Box::new(docs) as Box<dyn Iterator<Item = (u64, u64)>>)
         })
+    }
+
+    fn sorted_flat_documents_in_range(
+        &self,
+        min_doc_id: u64,
+        max_doc_id_exclusive: Option<u64>,
+    ) -> Option<FlatDocuments<'_>> {
+        self.visibility
+            .iter_range(min_doc_id, max_doc_id_exclusive)
+            .map(|doc_ids| {
+                let len = self.visibility.len(self.lengths.len());
+                let docs = doc_ids.map(|doc_id| {
+                    let value = u64::from(doc_id.get());
+                    (value, value)
+                });
+                (len, Box::new(docs) as Box<dyn Iterator<Item = (u64, u64)>>)
+            })
     }
 
     fn flat_doc_length(&self, doc_id: u64, _document_key: u64, _compressed: bool) -> u32 {

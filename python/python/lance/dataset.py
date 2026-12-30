@@ -86,7 +86,6 @@ from .dependencies import (
     _check_for_torch,
     _is_pydantic_base_model_class,
     _validate_pydantic_list,
-    model_to_dict,
     torch,
 )
 from .dependencies import numpy as np
@@ -493,7 +492,8 @@ class LanceDataset(pa.dataset.Dataset):
         The table name is inferred from the model class name converted to snake_case.
         Unless you pass an Arrow schema, Lance infers the schema from the model's
         field annotations, so optional fields keep their type even when all values
-        in a batch are None.
+        in a batch are None. Fractional values cannot be written to integer
+        fields. Pass a floating-point schema to preserve serialized fractions.
 
         Parameters
         ----------
@@ -522,14 +522,10 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if uri is None:
             uri = re.sub(r"(?<!^)(?=[A-Z])", "_", model_class.__name__).lower()
-        from .pydantic import _pydantic_table_with_schema, pydantic_to_schema
+        from .pydantic import _pydantic_table
 
         schema = kwargs.pop("schema", None)
-        if schema is None:
-            dicts = [model_to_dict(item, use_field_names=True) for item in data]
-            table = pa.Table.from_pylist(dicts, schema=pydantic_to_schema(model_class))
-        else:
-            table = _pydantic_table_with_schema(model_class, data, schema)
+        table = _pydantic_table(model_class, data, schema, match_model_fields=True)
         return write_dataset(table, uri, mode=mode, **kwargs)
 
     def __reduce__(self):
@@ -6157,6 +6153,17 @@ class LanceDataset(pa.dataset.Dataset):
                         "cuvs_direct_io must be a bool, "
                         f"got {type(cuvs_direct_io).__name__}"
                     )
+                cuvs_bucket_buffer_rows = kwargs.pop("cuvs_bucket_buffer_rows", None)
+                if cuvs_bucket_buffer_rows is not None:
+                    if isinstance(cuvs_bucket_buffer_rows, bool):
+                        raise TypeError(
+                            "cuvs_bucket_buffer_rows must be an integer, not bool"
+                        )
+                    cuvs_bucket_buffer_rows = operator.index(cuvs_bucket_buffer_rows)
+                    if cuvs_bucket_buffer_rows <= 0:
+                        raise ValueError(
+                            "cuvs_bucket_buffer_rows must be greater than zero"
+                        )
                 dataset_uri = native_dataset.uri
                 dataset_version = native_dataset.version()
                 if storage_options is None:
@@ -6178,6 +6185,7 @@ class LanceDataset(pa.dataset.Dataset):
                     filter_nan=filter_nan,
                     storage_options=storage_options,
                     direct_io=cuvs_direct_io,
+                    bucket_buffer_rows=cuvs_bucket_buffer_rows,
                 )
                 LOGGER.info("cuVS ivf+pq build time: %ss", time.time() - start)
                 kwargs["precomputed_partition_artifact_uri"] = artifact_uri
@@ -6436,6 +6444,16 @@ class LanceDataset(pa.dataset.Dataset):
                 local datasets only and is ignored, with a warning, for other
                 datasets. Lance passes the backend a ``file+direct://`` dataset URI,
                 so the ``pylance-cuvs`` backend must register that scheme.
+            - cuvs_bucket_buffer_rows
+                Rows staged per bucket before the partition artifact writer
+                flushes them, with ``accelerator="cuvs"``. The default, ``None``,
+                keeps the backend's default. A larger value writes larger
+                contiguous ranges per partition, so the merge step reads fewer,
+                larger ranges, at the cost of staging memory and a longer final
+                flush. Staging memory grows by about
+                ``rows * min(num_partitions, 256) * (12 + pq_code_width)`` bytes,
+                and total usage runs a few GiB higher. The ``pylance-cuvs`` backend
+                must accept the argument; Lance passes it only when it is set.
             - precomputed_partition_artifact_uri
                 URI of a partition artifact for a whole-dataset V3 IVF_PQ build.
                 Supply the IVF centroids and PQ codebook used to produce that
@@ -8531,7 +8549,9 @@ def write_dataset(
           PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)
         - A dict of columns, or a non-empty list of row dicts
-        - A non-empty list of instances of the same Pydantic model class
+        - A non-empty list of instances of the same Pydantic model class.
+          Field annotations determine the default schema. To write fractional
+          values serialized from integer fields, pass a floating-point schema.
         - Huggingface dataset
     uri: str, Path, LanceDataset, or None
         Where to write the dataset to (directory). If a LanceDataset is passed,

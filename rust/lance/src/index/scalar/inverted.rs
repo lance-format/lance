@@ -2797,12 +2797,20 @@ mod tests {
             std::fs::rename(dir.std_path().join("data"), dir.std_path().join("offline")).unwrap();
         }
         let coordinator = Dataset::open(&uri).await.unwrap();
+        let first_uuid = sources[0].uuid;
         let progress = Arc::new(RecordingProgress::default());
         let merged = coordinator
-            .merge_existing_index_segments_with_fts_progress(sources, progress.clone())
+            .merge_existing_index_segments_with_options(
+                sources,
+                &crate::index::MergeIndexSegmentsOptions::default().with_progress(progress.clone()),
+            )
             .await
             .unwrap();
         let events = progress.recorded_events();
+        if input_count == 1 && !delete_after_build && !missing_population {
+            assert_eq!(merged.uuid, first_uuid);
+            assert!(events.is_empty());
+        }
         let completed = |expected: &str| {
             events
                 .iter()

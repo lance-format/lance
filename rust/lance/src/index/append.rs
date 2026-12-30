@@ -1790,7 +1790,10 @@ pub fn partition_dormant_vector_segments<'a>(
 
 /// Merge a list of provided unindexed data, with a specific number of previous indices
 /// into a new index, to improve the query performance.
-pub fn merge_indices_with_unindexed_frags<'call, 'index: 'call>(
+//
+// `old_indices` already implies `'index: 'call`. Writing the bound out would stop rustc from
+// caching the future's `Send` proof, which is slow to redo; see `lance_derive::async_trait`.
+pub fn merge_indices_with_unindexed_frags<'call, 'index>(
     dataset: Arc<Dataset>,
     old_indices: &'call [&'index IndexMetadata],
     unindexed: &'call [Fragment],
