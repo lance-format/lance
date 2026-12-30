@@ -16,7 +16,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use datafusion::execution::SendableRecordBatchStream;
-use futures::{FutureExt, StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture};
 use itertools::Itertools;
 use lance_core::cache::LanceCache;
 use lance_core::memory::{ObservedOperation, OperationScope};
@@ -2202,6 +2202,107 @@ async fn decide_segment_commit_with_contracts(
     Ok((transaction, requires_unchanged_snapshot))
 }
 
+impl Dataset {
+    /// The non-generic part of
+    /// [`DatasetIndexExt::commit_existing_index_segments_with_transaction_properties`].
+    //
+    // Split out and boxed with a single lifetime so rustc can cache the future's `Send`
+    // proof. In the trait method, whose `impl IntoIndexSegment` argument
+    // `lance_derive::async_trait` does not rewrite, it is slow to redo.
+    fn commit_index_segments<'a>(
+        &'a mut self,
+        index_name: &'a str,
+        column: &'a str,
+        segments: Vec<IndexSegment>,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.commit_index_segments_impl(
+            index_name,
+            column,
+            segments,
+            transaction_properties,
+        ))
+    }
+
+    async fn commit_index_segments_impl(
+        &mut self,
+        index_name: &str,
+        column: &str,
+        segments: Vec<IndexSegment>,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        let transaction_properties = transaction_properties.map(Arc::new);
+        let commit_config = CommitConfig::default();
+        let budget = commit_attempt_budget(&commit_config);
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let last_read_version = std::sync::atomic::AtomicU64::new(self.manifest.version);
+        let prevalidated_contracts = vector::ivf::PrevalidatedVectorContracts::default();
+        // Each decision continues the coverage walks of the commits before it.
+        let coverage_walks = CoverageWalks::default();
+        let committed = Box::pin(
+            CommitBuilder::new(Arc::new(self.clone()))
+                .with_max_retries(commit_config.num_retries)
+                .with_experimental_composite_operations(true)
+                .with_prevalidated_vector_contracts(prevalidated_contracts.clone())
+                .with_coverage_walks(coverage_walks.clone())
+                .execute_with_decision(|dataset| {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    last_read_version.store(
+                        dataset.manifest.version,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    let segments = segments.clone();
+                    let transaction_properties = transaction_properties.clone();
+                    let prevalidated_contracts = prevalidated_contracts.clone();
+                    let coverage_walks = coverage_walks.clone();
+                    async move {
+                        let (mut transaction, requires_unchanged_version) =
+                            decide_segment_commit_with_contracts(
+                                &dataset,
+                                index_name,
+                                column,
+                                segments,
+                                Some(&prevalidated_contracts),
+                                Some(&coverage_walks),
+                            )
+                            .await?;
+                        transaction.transaction_properties = transaction_properties;
+                        let prepared = PreparedCommit::new(transaction);
+                        if requires_unchanged_version {
+                            Ok(CommitDecision::PinnedToReadVersion(prepared))
+                        } else {
+                            Ok(CommitDecision::Rebaseable(prepared))
+                        }
+                    }
+                }),
+        )
+        .await
+        .map_err(|error| {
+            let last_read_version = last_read_version.load(std::sync::atomic::Ordering::Relaxed);
+            let attempts = attempts.load(std::sync::atomic::Ordering::Relaxed);
+            if ConcurrentVersion::caused(&error) {
+                let version = match error.find_root() {
+                    Error::RetryableCommitConflict { version, .. } => *version,
+                    _ => last_read_version,
+                };
+                Error::retryable_commit_conflict_source(
+                    version,
+                    Box::new(NotAppliedAtReadVersion {
+                        index_name: index_name.to_owned(),
+                        read_version: last_read_version,
+                        attempts: attempts.min(budget),
+                        source: error,
+                    }),
+                )
+            } else {
+                error
+            }
+        })?;
+        *self = committed;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl DatasetIndexExt for Dataset {
     type IndexBuilder<'a> = CreateIndexBuilder<'a>;
@@ -2591,75 +2692,8 @@ impl DatasetIndexExt for Dataset {
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)
             .collect::<Result<Vec<_>>>()?;
-        let transaction_properties = transaction_properties.map(Arc::new);
-        let commit_config = CommitConfig::default();
-        let budget = commit_attempt_budget(&commit_config);
-        let attempts = std::sync::atomic::AtomicU32::new(0);
-        let last_read_version = std::sync::atomic::AtomicU64::new(self.manifest.version);
-        let prevalidated_contracts = vector::ivf::PrevalidatedVectorContracts::default();
-        // Each decision continues the coverage walks of the commits before it.
-        let coverage_walks = CoverageWalks::default();
-        let committed = Box::pin(
-            CommitBuilder::new(Arc::new(self.clone()))
-                .with_max_retries(commit_config.num_retries)
-                .with_experimental_composite_operations(true)
-                .with_prevalidated_vector_contracts(prevalidated_contracts.clone())
-                .with_coverage_walks(coverage_walks.clone())
-                .execute_with_decision(|dataset| {
-                    attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    last_read_version.store(
-                        dataset.manifest.version,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    let segments = segments.clone();
-                    let transaction_properties = transaction_properties.clone();
-                    let prevalidated_contracts = prevalidated_contracts.clone();
-                    let coverage_walks = coverage_walks.clone();
-                    async move {
-                        let (mut transaction, requires_unchanged_version) =
-                            decide_segment_commit_with_contracts(
-                                &dataset,
-                                index_name,
-                                column,
-                                segments,
-                                Some(&prevalidated_contracts),
-                                Some(&coverage_walks),
-                            )
-                            .await?;
-                        transaction.transaction_properties = transaction_properties;
-                        let prepared = PreparedCommit::new(transaction);
-                        if requires_unchanged_version {
-                            Ok(CommitDecision::PinnedToReadVersion(prepared))
-                        } else {
-                            Ok(CommitDecision::Rebaseable(prepared))
-                        }
-                    }
-                }),
-        )
-        .await
-        .map_err(|error| {
-            let last_read_version = last_read_version.load(std::sync::atomic::Ordering::Relaxed);
-            let attempts = attempts.load(std::sync::atomic::Ordering::Relaxed);
-            if ConcurrentVersion::caused(&error) {
-                let version = match error.find_root() {
-                    Error::RetryableCommitConflict { version, .. } => *version,
-                    _ => last_read_version,
-                };
-                Error::retryable_commit_conflict_source(
-                    version,
-                    Box::new(NotAppliedAtReadVersion {
-                        index_name: index_name.to_owned(),
-                        read_version: last_read_version,
-                        attempts: attempts.min(budget),
-                        source: error,
-                    }),
-                )
-            } else {
-                error
-            }
-        })?;
-        *self = committed;
-        Ok(())
+        self.commit_index_segments(index_name, column, segments, transaction_properties)
+            .await
     }
 
     async fn load_scalar_index<'a, 'b>(

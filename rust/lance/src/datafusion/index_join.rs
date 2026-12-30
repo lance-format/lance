@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Replaces a hash join against a Lance table with index lookups when the join
-//! reads nothing from the table but its keys and row locators.
+//! reads nothing from the table but its keys, row locators and created-at
+//! versions.
 
 use std::any::Any;
 use std::cmp::Ordering;
@@ -24,7 +25,7 @@ use datafusion_expr::{
     Expr, Extension, Join, LogicalPlan, TableScan, UserDefinedLogicalNode,
     UserDefinedLogicalNodeCore,
 };
-use lance_core::{ROW_ADDR, ROW_ID};
+use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use roaring::RoaringBitmap;
 
 use super::lookup_index::LookupIndex;
@@ -65,21 +66,19 @@ pub fn serves_key(key: &LookupIndex, max_uncovered_map_bytes: u64) -> bool {
 }
 
 /// Reject unsupported keys before opening index segments.
-pub fn supports_key(dataset: &Dataset, key_type: &DataType) -> bool {
+pub fn supports_key(key_type: &DataType) -> bool {
     // The index treats -0.0 and 0.0 as one key, but the map of uncovered rows
     // compares encoded bits, so the two would match differently.
     // A valid dictionary index may point to a null. Row encoding also
     // expands each reference, so the dictionary width cannot bound the map.
-    !dataset.manifest.uses_stable_row_ids()
-        && !key_type.is_floating()
-        && !matches!(key_type, DataType::Dictionary(..))
+    !key_type.is_floating() && !matches!(key_type, DataType::Dictionary(..))
 }
 
 /// Borrow fragment metadata until the optimizer actually rewrites the join.
 fn uncovered_within(key: &LookupIndex, max_uncovered_map_bytes: u64) -> Option<Uncovered<'_>> {
     let dataset = key.dataset();
     let key_type = &dataset.schema().field(&key.column_path)?.data_type();
-    if !supports_key(dataset, key_type) {
+    if !supports_key(key_type) {
         return None;
     }
     let fragments = uncovered_fragments(key);
@@ -151,7 +150,8 @@ fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
 /// It must join one plain column per side with
 /// [`NullEquality::NullEqualsNothing`] and no extra filter, against this
 /// rule's table and key column, and the table scan must read only the key,
-/// `_rowid` and `_rowaddr`. Run it after projection pushdown has pruned the scan.
+/// `_rowid`, `_rowaddr` and `_row_created_at_version`. Run it after projection
+/// pushdown has pruned the scan.
 #[derive(Debug)]
 pub struct IndexJoinRule {
     key: Arc<LookupIndex>,
@@ -223,6 +223,7 @@ impl IndexJoinRule {
             .map(|field| match field.name().as_str() {
                 ROW_ID => Some(TargetColumn::RowId),
                 ROW_ADDR => Some(TargetColumn::RowAddr),
+                ROW_CREATED_AT_VERSION => Some(TargetColumn::RowCreatedAtVersion),
                 name if name == target_key.name => Some(TargetColumn::Key),
                 _ => None,
             })

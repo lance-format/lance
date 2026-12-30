@@ -6,9 +6,9 @@
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index::scalar::RowAddrTranslator;
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use futures::stream::{self, BoxStream};
@@ -525,6 +525,170 @@ pub(super) fn segment_intersects_scope(index: &IndexMetadata, fragments: &Roarin
         .is_none_or(|coverage| !coverage.is_disjoint(fragments))
 }
 
+/// Default per-execution decoded-byte cap for [`OpenedScalarIndexCache`] (8 MiB).
+///
+/// Keeps execution-local reuse strictly bounded under tight worker memory limits
+/// while accommodating typical ZoneMap/BloomFilter segments reused within a scan.
+pub const DEFAULT_OPENED_SCALAR_INDEX_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+type OpenedSegmentKey = (String, uuid::Uuid);
+
+struct CachedOpenedSegment {
+    index: Arc<dyn ScalarIndex>,
+    bytes: usize,
+}
+
+struct OpenedScalarIndexCacheInner {
+    max_bytes: usize,
+    retained_bytes: usize,
+    peak_retained_bytes: usize,
+    order: VecDeque<OpenedSegmentKey>,
+    entries: HashMap<OpenedSegmentKey, CachedOpenedSegment>,
+}
+
+/// Execution-scoped, byte-bounded cache of already-opened scalar index segments
+/// keyed by `(column, segment_uuid)` for a single pinned [`Dataset`] snapshot.
+///
+/// Reuses opened fragment-pruning segment handles across compound predicates
+/// (e.g. `Between` + `IsIn`), watched dynamic-filter generations, and read-only
+/// lookups from child `ScalarIndexExec` nodes within the same scan execution so
+/// cold queries (`index_cache_size == 0`) do not issue redundant storage GETs
+/// while strictly bounding retained decoded memory.
+#[derive(Clone)]
+pub struct OpenedScalarIndexCache {
+    inner: Arc<StdMutex<OpenedScalarIndexCacheInner>>,
+}
+
+impl std::fmt::Debug for OpenedScalarIndexCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        f.debug_struct("OpenedScalarIndexCache")
+            .field("max_bytes", &guard.max_bytes)
+            .field("retained_bytes", &guard.retained_bytes)
+            .field("entries", &guard.entries.len())
+            .finish()
+    }
+}
+
+impl Default for OpenedScalarIndexCache {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_OPENED_SCALAR_INDEX_CACHE_MAX_BYTES)
+    }
+}
+
+impl OpenedScalarIndexCache {
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(OpenedScalarIndexCacheInner {
+                max_bytes,
+                retained_bytes: 0,
+                peak_retained_bytes: 0,
+                order: VecDeque::new(),
+                entries: HashMap::new(),
+            })),
+        }
+    }
+
+    pub fn get(&self, column: &str, uuid: &uuid::Uuid) -> Option<Arc<dyn ScalarIndex>> {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .entries
+            .get(&(column.to_string(), *uuid))
+            .map(|entry| entry.index.clone())
+    }
+
+    /// Insert an opened segment if its decoded footprint fits within `max_bytes`,
+    /// evicting oldest entries as needed so `retained_bytes <= max_bytes` always holds.
+    /// Oversized entries (`bytes > max_bytes`) are skipped immediately to preserve
+    /// streaming release.
+    pub fn insert(&self, column: String, uuid: uuid::Uuid, index: Arc<dyn ScalarIndex>) {
+        let bytes = std::mem::size_of_val(index.as_ref())
+            .saturating_add(index.deep_size_of_children(&mut Context::default()))
+            .max(1);
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if bytes > guard.max_bytes {
+            return;
+        }
+        let key = (column, uuid);
+        if let Some(prev) = guard.entries.remove(&key) {
+            guard.retained_bytes = guard.retained_bytes.saturating_sub(prev.bytes);
+            if let Some(pos) = guard.order.iter().position(|k| k == &key) {
+                guard.order.remove(pos);
+            }
+        }
+        while guard.retained_bytes.saturating_add(bytes) > guard.max_bytes {
+            let Some(evict_key) = guard.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = guard.entries.remove(&evict_key) {
+                guard.retained_bytes = guard.retained_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        if guard.retained_bytes.saturating_add(bytes) <= guard.max_bytes {
+            guard.retained_bytes = guard.retained_bytes.saturating_add(bytes);
+            guard.peak_retained_bytes = guard.peak_retained_bytes.max(guard.retained_bytes);
+            guard.order.push_back(key.clone());
+            guard
+                .entries
+                .insert(key, CachedOpenedSegment { index, bytes });
+        }
+    }
+
+    #[cfg(test)]
+    pub fn max_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .max_bytes
+    }
+
+    #[cfg(test)]
+    pub fn retained_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retained_bytes
+    }
+
+    #[cfg(test)]
+    pub fn peak_retained_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .peak_retained_bytes
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Reuse an already-opened segment from `opened_cache` (read-only lookup) or open it
+/// from `dataset`. Never inserts into `opened_cache` so child `ScalarIndexExec` nodes
+/// cannot retain unrelated scalar indices (e.g. BTree/Bitmap/FTS) during watched scans.
+async fn open_or_reuse_scalar_segment(
+    dataset: &Dataset,
+    column: &str,
+    uuid: &uuid::Uuid,
+    metrics: &dyn MetricsCollector,
+    opened_cache: Option<&OpenedScalarIndexCache>,
+) -> Result<Arc<dyn ScalarIndex>> {
+    if let Some(index) = opened_cache.and_then(|cache| cache.get(column, uuid)) {
+        return Ok(index);
+    }
+    dataset.open_scalar_index(column, uuid, metrics).await
+}
+
 /// Open selected scalar index segments whose coverage intersects `fragments`.
 ///
 /// A `None` scope preserves the unscoped behavior for that dimension. UUID selection happens
@@ -536,6 +700,27 @@ pub async fn open_scalar_index_segments(
     fragments: Option<&RoaringBitmap>,
     segment_uuids: Option<&HashSet<uuid::Uuid>>,
     metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    open_scalar_index_segments_with_cache(
+        dataset,
+        column,
+        index_name,
+        fragments,
+        segment_uuids,
+        metrics,
+        None,
+    )
+    .await
+}
+
+pub async fn open_scalar_index_segments_with_cache(
+    dataset: &Dataset,
+    column: &str,
+    index_name: &str,
+    fragments: Option<&RoaringBitmap>,
+    segment_uuids: Option<&HashSet<uuid::Uuid>>,
+    metrics: &dyn MetricsCollector,
+    opened_cache: Option<&OpenedScalarIndexCache>,
 ) -> Result<Arc<dyn ScalarIndex>> {
     let mut indices = load_named_scalar_segments(dataset, column, index_name).await?;
     if let Some(segment_uuids) = segment_uuids {
@@ -558,8 +743,7 @@ pub async fn open_scalar_index_segments(
             index_name, column
         ))),
         1 => {
-            dataset
-                .open_scalar_index(column, &indices[0].uuid, metrics)
+            open_or_reuse_scalar_segment(dataset, column, &indices[0].uuid, metrics, opened_cache)
                 .await
         }
         _ => {
@@ -570,9 +754,14 @@ pub async fn open_scalar_index_segments(
                     async move {
                         Ok::<_, Error>((
                             i,
-                            dataset
-                                .open_scalar_index(column, &index.uuid, metrics)
-                                .await?,
+                            open_or_reuse_scalar_segment(
+                                dataset,
+                                column,
+                                &index.uuid,
+                                metrics,
+                                opened_cache,
+                            )
+                            .await?,
                         ))
                     }
                 })

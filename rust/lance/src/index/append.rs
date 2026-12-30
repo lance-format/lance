@@ -2667,7 +2667,7 @@ pub(super) async fn merge_index_task<'a>(
 }
 
 #[cfg(test)]
-fn merge_indices_with_unindexed_frags<'call, 'index: 'call>(
+fn merge_indices_with_unindexed_frags<'call, 'index>(
     dataset: Arc<Dataset>,
     old_indices: &'call [&'index IndexMetadata],
     unindexed: &'call [Fragment],

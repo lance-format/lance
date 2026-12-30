@@ -32,7 +32,7 @@ use crate::scalar::inverted::wand::conjunction::member_split_rule;
 use crate::scalar::inverted::wand::doc_source::{DocCandidate, WandDocuments};
 use crate::scalar::inverted::wand::posting::PostingIterator;
 use crate::scalar::inverted::wand::{TERMINATED_DOC_ID, Wand};
-use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
+use crate::scalar::inverted::{DocInfo, FtsSearchMemory, QueryPosting, RawDocInfo};
 
 use super::clause_score;
 
@@ -152,7 +152,31 @@ impl GroupAccumulator {
         base: u32,
         end: u64,
     ) {
-        let PostingList::Compressed(ref list) = member.list else {
+        if let QueryPosting::Singleton(ref singleton) = member.list {
+            if member.current_doc_id().is_some_and(|doc| doc < end) {
+                member.block_idx = 0;
+                let bound = member.block_max_score(scorer);
+                debug_assert!(
+                    singleton.doc_id >= base,
+                    "a member is moved to the window first"
+                );
+                let slot = (singleton.doc_id - base) as u16;
+                self.slots.push(slot);
+                self.freqs.push(singleton.frequency);
+                if self.non_essential != 0 {
+                    self.bounds.push(bound);
+                }
+                let slot = usize::from(slot);
+                self.members_on[slot] |= bit;
+                self.bound_sums[slot] += f64::from(bound);
+                self.occupied[slot / 64] |= 1 << (slot % 64);
+                member.index = 1;
+                member.block_idx = 0;
+                member.current_doc = None;
+            }
+            return;
+        }
+        let QueryPosting::Compressed(ref list) = member.list else {
             unreachable!("a window group's members are compressed");
         };
         let shift = list.block_shift();

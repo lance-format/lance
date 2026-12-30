@@ -16,7 +16,8 @@ use crate::{
     index::{
         prefilter::DatasetPreFilter,
         scalar_logical::{
-            open_named_scalar_index, open_scalar_index_segments, scalar_index_fragment_bitmap,
+            OpenedScalarIndexCache, open_named_scalar_index, open_scalar_index_segments_with_cache,
+            scalar_index_fragment_bitmap,
         },
     },
 };
@@ -232,6 +233,7 @@ pub(crate) struct ScopedScalarIndexLoader<'a> {
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
     leaf_fragments: Option<&'a RoaringBitmap>,
+    opened_cache: Option<&'a OpenedScalarIndexCache>,
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
@@ -241,6 +243,16 @@ impl<'a> ScopedScalarIndexLoader<'a> {
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
     ) -> Self {
+        Self::for_expr_with_cache(expr, dataset, fragments, segment_uuids, None)
+    }
+
+    pub(crate) fn for_expr_with_cache(
+        expr: &ScalarIndexExpr,
+        dataset: &'a Dataset,
+        fragments: Option<&'a RoaringBitmap>,
+        segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
+        opened_cache: Option<&'a OpenedScalarIndexCache>,
+    ) -> Self {
         let leaf_fragments = fragments.filter(|scope| {
             *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
         });
@@ -249,6 +261,7 @@ impl<'a> ScopedScalarIndexLoader<'a> {
             fragments,
             segment_uuids,
             leaf_fragments,
+            opened_cache,
         }
     }
 
@@ -278,13 +291,14 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         index_name: &str,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index = open_scalar_index_segments(
+        let index = open_scalar_index_segments_with_cache(
             self.dataset,
             column,
             index_name,
             self.fragments,
             self.segment_uuids,
             metrics,
+            self.opened_cache,
         )
         .await?;
         // Without stable row IDs, native row IDs can be scoped as addresses.
@@ -367,6 +381,44 @@ pub(crate) fn prefilter_upper_in_coverage(
     upper
 }
 
+/// Recursively attach an execution-scoped [`OpenedScalarIndexCache`] to any
+/// [`ScalarIndexExec`] descendant bound to the same pinned `dataset` snapshot.
+pub(crate) fn attach_shared_opened_indices(
+    plan: &Arc<dyn ExecutionPlan>,
+    dataset: &Arc<Dataset>,
+    cache: &OpenedScalarIndexCache,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if let Some(scalar_exec) = plan.downcast_ref::<ScalarIndexExec>() {
+        if Arc::ptr_eq(scalar_exec.dataset(), dataset) {
+            return Ok(Arc::new(
+                scalar_exec.with_shared_opened_indices(cache.clone()),
+            ));
+        }
+        return Ok(plan.clone());
+    }
+    let children = plan.children();
+    if children.is_empty() {
+        return Ok(plan.clone());
+    }
+    let mut changed = false;
+    let mut new_children = Vec::with_capacity(children.len());
+    for child in children {
+        let updated = attach_shared_opened_indices(child, dataset, cache)?;
+        if !Arc::ptr_eq(&updated, child) {
+            changed = true;
+        }
+        new_children.push(updated);
+    }
+    if changed {
+        Ok(datafusion::physical_plan::replace_children_if_necessary(
+            plan.clone(),
+            new_children,
+        )?)
+    } else {
+        Ok(plan.clone())
+    }
+}
+
 /// An execution node that performs a scalar index search
 ///
 /// This does not actually scan any data.  We only look through the index to determine
@@ -388,6 +440,9 @@ pub struct ScalarIndexExec {
     /// `(indexed_rows, scan_rows)`. `None` when the planner did not supply
     /// coverage (e.g. an exec constructed directly in a test).
     row_coverage: Option<(u64, u64)>,
+    /// Execution-scoped cache of already-opened scalar index segments shared
+    /// with parent fragment pruning so cold scans avoid redundant segment reads.
+    shared_opened_indices: Option<OpenedScalarIndexCache>,
 }
 
 impl DisplayAs for ScalarIndexExec {
@@ -432,6 +487,21 @@ impl ScalarIndexExec {
             fragment_scope: None,
             segment_uuids: None,
             row_coverage: None,
+            shared_opened_indices: None,
+        }
+    }
+
+    pub(crate) fn with_shared_opened_indices(&self, cache: OpenedScalarIndexCache) -> Self {
+        Self {
+            dataset: self.dataset.clone(),
+            expr: self.expr.clone(),
+            properties: self.properties.clone(),
+            metrics: self.metrics.clone(),
+            result_format: self.result_format,
+            fragment_scope: self.fragment_scope.clone(),
+            segment_uuids: self.segment_uuids.clone(),
+            row_coverage: self.row_coverage,
+            shared_opened_indices: Some(cache),
         }
     }
 
@@ -575,26 +645,32 @@ impl ScalarIndexExec {
         let plan_metrics = self.metrics.clone();
         let fragment_scope = self.fragment_scope.clone();
         let segment_uuids = self.segment_uuids.clone();
+        let shared_opened_indices = self.shared_opened_indices.clone();
         let metrics =
             IndexMetrics::new(&plan_metrics, 0).with_read_budget(&dataset.session, context);
         async move {
             let (mask, domain, is_exact) = {
                 let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
                 let _timer = search_time.timer();
-                match (fragment_scope.as_deref(), segment_uuids.as_deref()) {
-                    (Some(fragments), _) if fragments.is_empty() => {
+                match (
+                    fragment_scope.as_deref(),
+                    segment_uuids.as_deref(),
+                    shared_opened_indices.as_ref(),
+                ) {
+                    (Some(fragments), _, _) if fragments.is_empty() => {
                         (RowAddrMask::allow_nothing(), MaskDomain::RowAddress, true)
                     }
-                    (None, None) => {
+                    (None, None, None) => {
                         expr.evaluate_prefilter_with_exactness(dataset.as_ref(), &metrics)
                             .await?
                     }
-                    (fragments, segment_uuids) => {
-                        let loader = ScopedScalarIndexLoader::for_expr(
+                    (fragments, segment_uuids, opened_cache) => {
+                        let loader = ScopedScalarIndexLoader::for_expr_with_cache(
                             &expr,
                             dataset.as_ref(),
                             fragments,
                             segment_uuids,
+                            opened_cache,
                         );
                         expr.evaluate_prefilter_with_exactness(&loader, &metrics)
                             .await?
@@ -660,6 +736,7 @@ impl ScalarIndexExec {
         Ok(covered)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_execute(
         expr: ScalarIndexExpr,
         dataset: Arc<Dataset>,
@@ -668,21 +745,27 @@ impl ScalarIndexExec {
         result_format: IndexExprResultWireFormat,
         fragment_scope: Option<Arc<RoaringBitmap>>,
         segment_uuids: Option<Arc<HashSet<uuid::Uuid>>>,
+        shared_opened_indices: Option<OpenedScalarIndexCache>,
     ) -> Result<RecordBatch> {
         let query_result = {
             let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
             let _timer = search_time.timer();
-            match (fragment_scope.as_deref(), segment_uuids.as_deref()) {
-                (Some(fragments), _) if fragments.is_empty() => {
+            match (
+                fragment_scope.as_deref(),
+                segment_uuids.as_deref(),
+                shared_opened_indices.as_ref(),
+            ) {
+                (Some(fragments), _, _) if fragments.is_empty() => {
                     IndexExprResult::exact(RowAddrMask::allow_nothing())
                 }
-                (None, None) => expr.evaluate(dataset.as_ref(), &metrics).await?,
-                (fragments, segment_uuids) => {
-                    let loader = ScopedScalarIndexLoader::for_expr(
+                (None, None, None) => expr.evaluate(dataset.as_ref(), &metrics).await?,
+                (fragments, segment_uuids, opened_cache) => {
+                    let loader = ScopedScalarIndexLoader::for_expr_with_cache(
                         &expr,
                         dataset.as_ref(),
                         fragments,
                         segment_uuids,
+                        opened_cache,
                     );
                     expr.evaluate(&loader, &metrics).await?
                 }
@@ -776,6 +859,7 @@ impl ExecutionPlan for ScalarIndexExec {
             self.result_format,
             self.fragment_scope.clone(),
             self.segment_uuids.clone(),
+            self.shared_opened_indices.clone(),
         );
         let stream = futures::stream::iter(vec![batch_fut])
             .then(|batch_fut| batch_fut.map_err(|err| err.into()))
@@ -2484,6 +2568,7 @@ mod tests {
             fragments: Some(&scope),
             segment_uuids: None,
             leaf_fragments: Some(&scope),
+            opened_cache: None,
         };
         let id_mask = NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
             RowAddrTreeMap::from_iter([6]),

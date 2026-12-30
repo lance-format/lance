@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use arrow_select;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{
@@ -31,7 +31,7 @@ use lance_table::feature_flags::managed_blobs_enabled;
 use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
-use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions, write_deletions};
+use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
 
 use super::WriteInputLayout;
 use super::add_source_skipped_duplicates;
@@ -40,10 +40,13 @@ use super::ledger::{
 };
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::rowids::place_carried_row_lineage;
+use crate::dataset::utils::CapturedRowIds;
+use crate::dataset::write::merge_insert::analysis::AnalysisScope;
 use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilter;
 use crate::dataset::write::merge_insert::{
-    MERGE_SOURCE_SENTINEL, canonical_source_schema, resolve_target_bases,
+    MERGE_SOURCE_SENTINEL, WhenMatched, canonical_source_schema, resolve_target_bases,
 };
+use crate::io::exec::index_join::IndexJoinExec;
 use crate::{
     Dataset,
     dataset::write::{
@@ -236,7 +239,7 @@ impl FullSchemaMergeInsertExec {
         }
     }
 
-    /// High-performance streaming implementation for non-stable row ID scenarios
+    /// Stream writes when updates and inserts need no reordering.
     ///
     /// It processes batches one at a time as they arrive from the input stream,
     /// immediately filtering and transforming each batch without buffering.
@@ -546,8 +549,8 @@ impl FullSchemaMergeInsertExec {
     async fn place_updated_lineage(
         dataset: &Dataset,
         fragments: &mut [Fragment],
-        row_ids: &RowIdSequence,
-        created_at: Option<&RowDatasetVersionSequence>,
+        row_ids: RowIdSequence,
+        created_at: Option<RowDatasetVersionSequence>,
         spill_budget: Option<usize>,
         allow_partial: bool,
     ) -> lance_core::Result<()> {
@@ -564,12 +567,13 @@ impl FullSchemaMergeInsertExec {
                     })
             })
             .collect::<lance_core::Result<Vec<_>>>()?;
-        let row_ids = rechunk_sequences([row_ids.clone()], sizes.iter().copied(), allow_partial)
-            .map_err(|error| {
+        let row_ids = rechunk_sequences([row_ids], sizes.iter().copied(), allow_partial).map_err(
+            |error| {
                 Error::internal(format!(
                     "Captured row ids do not match merge insert output: {error}"
                 ))
-            })?;
+            },
+        )?;
         let Some(limit) = spill_budget else {
             for (fragment, sequence) in fragments.iter_mut().zip(row_ids) {
                 fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
@@ -580,7 +584,7 @@ impl FullSchemaMergeInsertExec {
             Error::internal("Missing captured created-at versions for merge insert spill")
         })?;
         let created_at =
-            rechunk_version_sequences([created_at.clone()], sizes, false).map_err(|error| {
+            rechunk_version_sequences([created_at], sizes, false).map_err(|error| {
                 Error::internal(format!(
                     "Captured created-at versions do not match merge insert output: {error}"
                 ))
@@ -898,6 +902,13 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
 
         // Validate the budget before executing the input or writing any files.
         let spill_budget = self.params.carried_lineage_spill_budget(&self.dataset)?;
+        let has_stable_row_ids = self.dataset.manifest.uses_stable_row_ids();
+        let captured_segments = (has_stable_row_ids
+            && context
+                .session_config()
+                .get_extension::<AnalysisScope>()
+                .is_some())
+        .then(|| MetricBuilder::new(&self.metrics).gauge("captured_row_id_segments", partition));
 
         // Execute the input plan to get the merge data stream
         let input_stream = self.input.execute(partition, context)?;
@@ -946,12 +957,17 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let mut ledger = MergeLedger::rewrite_rows(
             self.params.on.clone(),
             self.params.source_dedupe_behavior,
-            self.dataset.manifest.uses_stable_row_ids(),
+            has_stable_row_ids,
             metrics.clone(),
         );
-        // Inserted keys only reach the transaction when the ON columns are the
-        // primary key, so other merges skip collecting them.
-        if let Some(field_ids) = self.params.primary_key_field_ids(self.dataset.schema()) {
+        let is_stable_index_join =
+            has_stable_row_ids && self.input.exists(|node| Ok(node.is::<IndexJoinExec>()))?;
+        // Match the legacy probe for stable-ID updates: even an empty filter
+        // blocks rebasing over an append. Other plans retain their filters so
+        // disjoint primary-key merges can compare keys during rebase.
+        if (!is_stable_index_join || self.params.insert_not_matched)
+            && let Some(field_ids) = self.params.primary_key_field_ids(self.dataset.schema())
+        {
             ledger = ledger.with_inserted_rows_filter(field_ids);
         }
         ledger.preserve_row_lineage_below = self
@@ -959,8 +975,14 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             .as_ref()
             .and_then(|context| context.preserve_row_lineage_below);
         let ledger: SharedLedger = Arc::new(Mutex::new(ledger));
+        // Index joins can interleave inserts and updates across batches. Drain
+        // both concurrently so inserts do not queue behind all the updates. The
+        // cost is at least one file each, however small the merge.
+        let may_update_and_insert = self.params.insert_not_matched
+            && matches!(self.params.when_matched, WhenMatched::UpdateAll);
         let separate_streams = spill_budget.is_some()
-            || (self.staged_context.is_some() && self.dataset.manifest.uses_stable_row_ids());
+            || (self.staged_context.is_some() && has_stable_row_ids)
+            || (is_stable_index_join && may_update_and_insert);
         let (write_data_streams, splitter) = if separate_streams {
             // A spilled sequence must cover every row in its fragment. Inserts
             // need commit-assigned ids and creation versions that can change on
@@ -969,6 +991,11 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let (updates, inserts, splitter) =
                 self.split_updates_and_inserts(input_stream, ledger.clone(), true)?;
             (vec![updates, inserts], Some(splitter))
+        } else if is_stable_index_join {
+            (
+                vec![self.create_streaming_write_stream(input_stream, ledger.clone())?],
+                None,
+            )
         } else {
             (
                 vec![self.create_filtered_write_stream(input_stream, ledger.clone())?],
@@ -1035,7 +1062,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             } else {
                 (Vec::new(), groups.into_iter().next().unwrap_or_default())
             };
-            let finish_result: lance_core::Result<(LedgerOutcome, DeletionArtifacts)> = async {
+            let finish_result: lance_core::Result<_> = async {
                 // The writers have dropped their streams, and the splitter drops
                 // its ledger before its last senders, so no stream can end
                 // while the ledger is still shared.
@@ -1045,9 +1072,21 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     })?
                     .into_inner()
                     .map_err(|e| Error::internal(format!("Failed to take merge ledger: {e}")))?;
-                let outcome = ledger.finish();
-                let captured = &outcome.captured_row_ids;
-                if let Some(row_ids) = captured.row_id_sequence() {
+                let LedgerOutcome {
+                    removed_row_addrs,
+                    inserted_rows_filter,
+                    captured_row_ids,
+                } = ledger.finish();
+                if let CapturedRowIds::SequenceStyle {
+                    row_ids,
+                    created_at,
+                } = captured_row_ids
+                {
+                    // Rechunking can split segments at file boundaries. Measure the
+                    // sequence the ledger actually built before handing it off.
+                    if let Some(segments) = captured_segments {
+                        segments.set(row_ids.segments().len());
+                    }
                     let target = if separate_streams {
                         &mut updated_fragments[..]
                     } else {
@@ -1057,7 +1096,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         &dataset,
                         target,
                         row_ids,
-                        captured.created_at_sequence(),
+                        created_at,
                         spill_budget,
                         allow_partial_lineage,
                     )
@@ -1067,16 +1106,16 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 // Step 3: Apply deletions to existing fragments
                 let deletions = write_deletions(
                     dataset.table_view(),
-                    &outcome.removed_row_addrs,
+                    &removed_row_addrs,
                     deletion_write_options
                         .as_ref()
                         .unwrap_or(&DeletionWriteOptions::default()),
                 )
                 .await?;
-                Ok((outcome, deletions))
+                Ok((removed_row_addrs, inserted_rows_filter, deletions))
             }
             .await;
-            let (outcome, deletions) = match finish_result {
+            let (removed_row_addrs, inserted_rows_filter, deletions) = match finish_result {
                 Ok(finished) => finished,
                 Err(error) => {
                     // The new data files are not committed; remove them (including
@@ -1104,8 +1143,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let total_bytes_written = updated_bytes + inserted_bytes;
             let total_files_written = updated_files + inserted_files;
 
-            let inserted_rows_filter = outcome
-                .inserted_rows_filter
+            let inserted_rows_filter = inserted_rows_filter
                 .as_ref()
                 .map(KeyExistenceFilter::from_bloom_filter);
 
@@ -1130,7 +1168,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         fields_for_preserving_frag_bitmap: all_preserving_field_ids(
                             dataset.schema(),
                         ),
-                        affected_rows: Some(RowAddrTreeMap::from(outcome.removed_row_addrs)),
+                        affected_rows: Some(RowAddrTreeMap::from(removed_row_addrs)),
                     },
                     inserted_rows_filter,
                     condition_target_columns: Vec::new(),
@@ -1397,7 +1435,7 @@ mod tests {
             ])
             .await
             .unwrap();
-        let row_ids = RowIdSequence::from(&[10, 3, 99][..]);
+        let row_ids = &[10, 3, 99][..];
         let created_at = RowDatasetVersionSequence::from_versions(&[1, 2, 4]);
         let max_size = write_row_ids(&RowIdSequence::from(&[10, 3][..]))
             .len()
@@ -1413,8 +1451,8 @@ mod tests {
         FullSchemaMergeInsertExec::place_updated_lineage(
             &dataset,
             &mut fragments,
-            &row_ids,
-            Some(&created_at),
+            row_ids.into(),
+            Some(created_at),
             Some(limit),
             false,
         )
@@ -1459,8 +1497,8 @@ mod tests {
         let error = FullSchemaMergeInsertExec::place_updated_lineage(
             &dataset,
             &mut fragments,
-            &row_ids,
-            Some(&too_few),
+            row_ids.into(),
+            Some(too_few),
             Some(0),
             false,
         )

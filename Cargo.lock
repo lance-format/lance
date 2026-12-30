@@ -4960,6 +4960,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+ "tracing",
 ]
 
 [[package]]
@@ -5565,6 +5566,7 @@ dependencies = [
  "prost",
  "prost-types",
  "rand 0.9.5",
+ "rayon",
  "roaring",
  "rstest",
  "semver",

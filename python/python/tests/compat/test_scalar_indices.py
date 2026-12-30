@@ -1684,9 +1684,10 @@ def test_v15_update_with_row_address_fts_covering(
     original_version = ds.version
     old = venv_factory.get_venv("15.0.0")
     old.execute_method(case, "read_v4_with_older_reader")
-    old.execute_method(
-        case, "update_identifier" if update_payload else "update_unindexed_field"
-    )
+    with pytest.raises(RuntimeError, match="cannot be written by this version"):
+        old.execute_method(
+            case, "update_identifier" if update_payload else "update_unindexed_field"
+        )
 
     def verify(version, value):
         latest = lance.dataset(case.path, version=version, session=lance.Session())
@@ -1702,18 +1703,17 @@ def test_v15_update_with_row_address_fts_covering(
         assert expected["_rowid"].to_pylist() == [1]
         assert result.select(expected.column_names).equals(expected)
 
-    value = "after" if update_payload else "before"
+    value = "before"
     verify(None, value)
     updated_version = lance.dataset(case.path).version
-    old.execute_method(case, "compact")
+    with pytest.raises(RuntimeError, match="cannot be written by this version"):
+        old.execute_method(case, "compact")
+    assert lance.dataset(case.path).version == original_version
     verify(None, value)
-    # A current writer copying the v15 index metadata into another manifest
-    # must not certify coverage of fragments the index never searched.
+    # Current writers can still maintain the index after an older writer refuses.
     latest = lance.dataset(case.path, session=lance.Session())
-    latest.update_metadata({"checkpoint": "after_v15_compact"})
+    latest.update_metadata({"checkpoint": "after_v15_refusal"})
     verify(None, value)
-    # Restore the old writer's post-update version, where the moved fragment
-    # can still be listed as covered by the original postings.
     restored = lance.dataset(
         case.path, version=updated_version, session=lance.Session()
     )
@@ -1750,11 +1750,9 @@ class InvertedRowAddressDomainIndex(UpgradeDowngradeTest):
       answer correctly via a full scan. Because this is the last type to
       migrate and it moves in 16.0.0, that is every released build so far --
       including the 15.x ones that already read every other row-address
-      index. Stable writers without the row-address capability
-      (`FLAG_ROW_ADDR_INDICES`, 15.0.0) must reject inserts and unsafe
-      updates without changing the dataset; a 15.x writer has that capability
-      and so maintains the index's coverage safely while still answering its
-      own queries by scan.
+      index. Writers must understand every required writer flag before
+      modifying the table; bit 18 alone does not prove they can safely
+      maintain inverted index coverage.
 
     Without stable row ids the current build keeps writing the legacy
     posting-format version, which FtsIndex above checks every build keeps
@@ -1830,7 +1828,16 @@ class InvertedRowAddressDomainIndex(UpgradeDowngradeTest):
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
-        ds.insert(data)
+        try:
+            ds.insert(data)
+        except OSError as error:
+            if (
+                not self._running_in_old_venv
+                or "cannot be written by this version" not in str(error)
+            ):
+                raise
+            _assert_row_address_writes_fenced(ds, data, self.compat_version)
+            return
         # For the current build updating a legacy row-id-domain segment,
         # this must rebuild (not merge) the index -- see the class docstring.
         ds.optimize.optimize_indices()
@@ -1838,10 +1845,7 @@ class InvertedRowAddressDomainIndex(UpgradeDowngradeTest):
 
         # A row-count match alone would still pass if the rebuild silently
         # left the column unindexed (a full scan gives the same counts), so
-        # also check the index is used wherever the writer can read it. A 15.x
-        # writer reaches here -- it understands `FLAG_ROW_ADDR_INDICES` and so
-        # maintains coverage safely -- but still cannot read index_version 4,
-        # so it keeps answering by scan.
+        # also check the index is used wherever the writer can read it.
         self._assert_queryable(expect_index_used=self._supports_row_address_index())
         ds = lance.dataset(self.path)
         match_table = ds.to_table(
