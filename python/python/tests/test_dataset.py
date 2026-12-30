@@ -5853,6 +5853,22 @@ def test_create_from_commit(tmp_path: Path, as_transaction: bool):
     assert reopened.to_table().equals(table, check_metadata=True)
 
 
+def test_overwrite_rejects_invalid_initial_bases(tmp_path: Path):
+    table = pa.table({"id": [1, 2]})
+    dataset = lance.write_dataset(table, tmp_path)
+    base = lance.DatasetBasePath(str(tmp_path / "base"), id=1)
+    operation = lance.LanceOperation.Overwrite(
+        table.schema, [], initial_bases=[base, "invalid"]
+    )
+
+    with pytest.raises(TypeError, match="DatasetBasePath"):
+        lance.LanceDataset.commit(tmp_path, operation, read_version=dataset.version)
+
+    reopened = lance.dataset(tmp_path, session=lance.Session())
+    assert reopened.version == dataset.version
+    assert reopened.to_table() == table
+
+
 def test_strict_overwrite(tmp_path: Path):
     table = pa.Table.from_pydict({"a": range(100), "b": range(100)})
     base_dir = tmp_path / "test"
