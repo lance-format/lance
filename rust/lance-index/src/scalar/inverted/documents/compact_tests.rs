@@ -2669,3 +2669,188 @@ async fn prewarm_lengths_recovery_preserves_prewarm_u32_window() {
         7
     );
 }
+
+#[test]
+fn doc_lengths_builder_quantize_and_residual_and_hoisted_transitions() {
+    use super::super::index::{dequantize_doc_length, quantize_doc_length};
+
+    // Exhaustive verification for 0..=65_536 plus high-bit / power-of-2 boundaries.
+    for v in 0..=65_536u32 {
+        let (norm, residual) = DocLengthsBuilder::quantize_and_residual(v);
+        let expected_norm = quantize_doc_length(v);
+        let expected_base = dequantize_doc_length(expected_norm);
+        assert_eq!(norm, expected_norm, "norm mismatch for {v}");
+        assert_eq!(residual, v - expected_base, "residual mismatch for {v}");
+    }
+    for shift in 16..32u32 {
+        let base = 1u32 << shift;
+        for &v in &[base.saturating_sub(1), base, base.saturating_add(1)] {
+            let (norm, residual) = DocLengthsBuilder::quantize_and_residual(v);
+            let expected_norm = quantize_doc_length(v);
+            assert_eq!(norm, expected_norm, "norm mismatch for {v}");
+            assert_eq!(
+                residual,
+                v - dequantize_doc_length(expected_norm),
+                "residual mismatch for {v}"
+            );
+        }
+    }
+    let (norm, residual) = DocLengthsBuilder::quantize_and_residual(u32::MAX);
+    assert_eq!(norm, quantize_doc_length(u32::MAX));
+    assert_eq!(
+        residual,
+        u32::MAX - dequantize_doc_length(quantize_doc_length(u32::MAX))
+    );
+
+    // Multi-slice V3 transitions: AllZero -> ResidualU8 -> ResidualU16 -> RawU32.
+    let v3_values = [
+        0u32,
+        7,
+        15,
+        16,         // AllZero prefix
+        17,         // triggers ResidualU8 (residual = 1)
+        5_000,      // exception >= 255, promotes at 8*exc >= expected_num_docs (expected=10)
+        60_000,     // still fits ResidualU16
+        10_000_000, // residual > u16::MAX -> promotes to RawU32
+        u32::MAX,   // exercises RawU32 slice append
+        42,
+    ];
+    let mut b_v3 = DocLengthsBuilder::new(v3_values.len(), true);
+    for chunk in v3_values.chunks(3) {
+        b_v3.push_slice(chunk, "v3_transitions").unwrap();
+    }
+    let expected_sum: u64 = v3_values.iter().map(|&v| u64::from(v)).sum();
+    let lengths_v3 = b_v3.finish(Some(expected_sum), "v3_transitions").unwrap();
+    for (i, &expected) in v3_values.iter().enumerate() {
+        assert_eq!(lengths_v3.exact(DocId::new(i as u32)), expected);
+    }
+
+    // Multi-slice V2 transitions: U8 -> U16 -> U32.
+    let v2_values = [0u32, 255, 256, 65_535, 65_536, 1_000_000, 12];
+    let mut b_v2 = DocLengthsBuilder::new(v2_values.len(), false);
+    for chunk in v2_values.chunks(2) {
+        b_v2.push_slice(chunk, "v2_transitions").unwrap();
+    }
+    let expected_sum_v2: u64 = v2_values.iter().map(|&v| u64::from(v)).sum();
+    let lengths_v2 = b_v2
+        .finish(Some(expected_sum_v2), "v2_transitions")
+        .unwrap();
+    for (i, &expected) in v2_values.iter().enumerate() {
+        assert_eq!(lengths_v2.exact(DocId::new(i as u32)), expected);
+    }
+}
+
+#[test]
+fn compact_row_addresses_builder_push_slice_matches_elementwise_across_transitions() {
+    // 100_000 docs -> max_runs = 4_096. Start with contiguous runs, transition to
+    // FragmentOffsets (same fragment with gaps), then exceed 4_096 fragment spans
+    // to transition into Raw and exercise extend_from_slice over the tail.
+    let n = 100_000usize;
+    let mut addrs = Vec::with_capacity(n);
+    // 1) Contiguous run of 1_000 docs in frag 0
+    for i in 0..1_000u64 {
+        addrs.push(i);
+    }
+    // 2) 5_000 gapped docs in frag 1 -> forces Runs -> FragmentOffsets
+    for i in 0..5_000u64 {
+        addrs.push((1u64 << 32) | (i * 3));
+    }
+    // 3) 4_200 alternating fragments -> forces FragmentOffsets -> Raw
+    for i in 0..4_200u64 {
+        addrs.push((((i % 2) + 2) << 32) | i);
+    }
+    // 4) Remaining tail exercises direct Raw::extend_from_slice
+    for i in addrs.len() as u64..n as u64 {
+        addrs.push((9u64 << 32) | i);
+    }
+
+    let mut by_slice = CompactRowAddressesBuilder::new(n);
+    for chunk in addrs.chunks(1_024) {
+        by_slice.push_slice(chunk);
+    }
+    let got_slice = by_slice.finish();
+
+    let mut by_elem = CompactRowAddressesBuilder::new(n);
+    for &a in &addrs {
+        by_elem.push(a);
+    }
+    let got_elem = by_elem.finish();
+
+    assert!(matches!(got_slice, CompactRowAddresses::Raw(_)));
+    assert!(matches!(got_elem, CompactRowAddresses::Raw(_)));
+    assert_eq!(got_slice.len(), n);
+    for (i, &expected) in addrs.iter().enumerate() {
+        assert_eq!(got_slice.value(i), expected);
+        assert_eq!(got_elem.value(i), expected);
+    }
+}
+
+#[tokio::test]
+async fn live_address_hull_uses_resident_reverse_lookup_fast_path_for_remapped_fragment_offsets() {
+    let n = 8_192usize;
+    let mut addrs = Vec::with_capacity(n);
+    let mut live = RoaringBitmap::new();
+    for i in 0..n as u32 {
+        // FragmentOffsets (gapped offsets across 4 fragments) with 25% dead slots
+        let frag = (i / 2_048) + 10;
+        let off = i * 5;
+        let addr = (u64::from(frag) << 32) | u64::from(off);
+        addrs.push(addr);
+        if i % 4 != 0 {
+            live.insert(i);
+        }
+    }
+    let compact = Arc::new(CompactRowAddresses::from_array_compact(Arc::new(
+        UInt64Array::from(addrs.clone()),
+    )));
+    assert!(matches!(
+        compact.as_ref(),
+        CompactRowAddresses::FragmentOffsets { .. }
+    ));
+
+    let expected_min = live.iter().map(|d| addrs[d as usize]).min().unwrap();
+    let expected_max = live.iter().map(|d| addrs[d as usize]).max().unwrap();
+
+    let projection = Arc::new(VersionAddressProjection {
+        addresses: AddressValues::Owned(compact),
+        live_docs: Some(Arc::new(live)),
+        doc_ids_by_address: OnceCell::new(),
+        live_address_hull: OnceCell::new(),
+        monotonic_runs: std::sync::OnceLock::new(),
+        ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
+        materialized_candidate_cost: AtomicUsize::new(0),
+        ordered_validation_visited_docs: AtomicUsize::new(0),
+    });
+    let resident = projection.resident(None).unwrap();
+    // Cold path (no reverse lookup yet) matches exact live min/max.
+    assert_eq!(
+        resident.live_address_hull(),
+        Some((expected_min, expected_max))
+    );
+
+    // Populate reverse lookup on the projection and confirm fast path returns
+    // the exact same live hull.
+    let lookup = resident.doc_ids_by_address().await.unwrap();
+    assert!(!matches!(lookup.as_ref(), AddressDocIdLookup::Identity));
+    assert_eq!(
+        resident.live_address_hull(),
+        Some((expected_min, expected_max))
+    );
+
+    // Empty live set with resident reverse lookup returns None.
+    let empty_proj = Arc::new(VersionAddressProjection {
+        addresses: AddressValues::Owned(Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+            UInt64Array::from(vec![100u64, 200u64]),
+        )))),
+        live_docs: Some(Arc::new(RoaringBitmap::new())),
+        doc_ids_by_address: OnceCell::new(),
+        live_address_hull: OnceCell::new(),
+        monotonic_runs: std::sync::OnceLock::new(),
+        ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
+        materialized_candidate_cost: AtomicUsize::new(0),
+        ordered_validation_visited_docs: AtomicUsize::new(0),
+    });
+    let empty_res = empty_proj.resident(None).unwrap();
+    let _ = empty_res.doc_ids_by_address().await.unwrap();
+    assert_eq!(empty_res.live_address_hull(), None);
+}

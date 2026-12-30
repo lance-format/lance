@@ -647,51 +647,29 @@ impl CompactRowAddressesBuilder {
         }
     }
 
+    #[inline]
     pub(super) fn push(&mut self, addr: u64) {
-        let state = std::mem::replace(&mut self.state, CompactRowAddressesBuilderState::Empty);
-        self.state = match state {
-            CompactRowAddressesBuilderState::Empty => CompactRowAddressesBuilderState::Runs {
-                len: 1,
-                runs: vec![ContiguousRun {
-                    doc_start: 0,
-                    doc_len: 1,
-                    addr_start: addr,
-                }],
-            },
-            CompactRowAddressesBuilderState::Runs { mut len, mut runs } => {
+        match &mut self.state {
+            CompactRowAddressesBuilderState::Runs { len, runs } => {
                 let last = runs.last_mut().expect("Runs state is non-empty");
                 if last.doc_len < u32::MAX
                     && last.addr_start.checked_add(u64::from(last.doc_len)) == Some(addr)
                 {
                     last.doc_len += 1;
-                    len += 1;
-                    CompactRowAddressesBuilderState::Runs { len, runs }
-                } else if runs.len() < self.max_runs {
+                    *len += 1;
+                    return;
+                }
+                if runs.len() < self.max_runs {
                     runs.push(ContiguousRun {
-                        doc_start: len as u32,
+                        doc_start: *len as u32,
                         doc_len: 1,
                         addr_start: addr,
                     });
-                    len += 1;
-                    CompactRowAddressesBuilderState::Runs { len, runs }
-                } else {
-                    match Self::expand_runs_to_fragment_offsets(
-                        self.expected_len,
-                        self.max_runs,
-                        runs,
-                        addr,
-                    ) {
-                        Ok((spans, offsets)) => {
-                            CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets }
-                        }
-                        Err(raw) => CompactRowAddressesBuilderState::Raw(raw),
-                    }
+                    *len += 1;
+                    return;
                 }
             }
-            CompactRowAddressesBuilderState::FragmentOffsets {
-                mut spans,
-                mut offsets,
-            } => {
+            CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets } => {
                 let frag_id = (addr >> 32) as u32;
                 let lo = addr as u32;
                 let doc_id = offsets.len() as u32;
@@ -701,40 +679,169 @@ impl CompactRowAddressesBuilder {
                 {
                     last.doc_len += 1;
                     offsets.push(lo);
-                    CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets }
-                } else if spans.len() < self.max_runs {
+                    return;
+                }
+                if spans.len() < self.max_runs {
                     spans.push(FragmentSpan {
                         doc_start: doc_id,
                         doc_len: 1,
                         fragment_id: frag_id,
                     });
                     offsets.push(lo);
-                    CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets }
-                } else {
-                    // Expand accumulated `(spans, offsets)` in memory with zero S3 reread.
-                    let mut raw = Vec::with_capacity(self.expected_len);
-                    for span in &spans {
-                        let high = u64::from(span.fragment_id) << 32;
-                        let start = span.doc_start as usize;
-                        let end = start + span.doc_len as usize;
-                        raw.extend(offsets[start..end].iter().map(|&v| high | u64::from(v)));
-                    }
-                    drop(spans);
-                    drop(offsets);
-                    raw.push(addr);
-                    CompactRowAddressesBuilderState::Raw(raw)
+                    return;
                 }
             }
-            CompactRowAddressesBuilderState::Raw(mut raw) => {
+            CompactRowAddressesBuilderState::Raw(raw) => {
+                raw.push(addr);
+                return;
+            }
+            CompactRowAddressesBuilderState::Empty => {
+                self.state = CompactRowAddressesBuilderState::Runs {
+                    len: 1,
+                    runs: vec![ContiguousRun {
+                        doc_start: 0,
+                        doc_len: 1,
+                        addr_start: addr,
+                    }],
+                };
+                return;
+            }
+        }
+        self.push_transition(addr);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_transition(&mut self, addr: u64) {
+        let state = std::mem::replace(&mut self.state, CompactRowAddressesBuilderState::Empty);
+        self.state = match state {
+            CompactRowAddressesBuilderState::Runs { runs, .. } => {
+                match Self::expand_runs_to_fragment_offsets(
+                    self.expected_len,
+                    self.max_runs,
+                    runs,
+                    addr,
+                ) {
+                    Ok((spans, offsets)) => {
+                        CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets }
+                    }
+                    Err(raw) => CompactRowAddressesBuilderState::Raw(raw),
+                }
+            }
+            CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets } => {
+                // Expand accumulated `(spans, offsets)` in memory with zero S3 reread.
+                let mut raw = Vec::with_capacity(self.expected_len);
+                for span in &spans {
+                    let high = u64::from(span.fragment_id) << 32;
+                    let start = span.doc_start as usize;
+                    let end = start + span.doc_len as usize;
+                    raw.extend(offsets[start..end].iter().map(|&v| high | u64::from(v)));
+                }
+                drop(spans);
+                drop(offsets);
                 raw.push(addr);
                 CompactRowAddressesBuilderState::Raw(raw)
             }
+            other => other,
         };
     }
 
     pub(super) fn push_slice(&mut self, values: &[u64]) {
-        for &addr in values {
-            self.push(addr);
+        let mut offset = 0usize;
+        let total = values.len();
+        while offset < total {
+            match &mut self.state {
+                CompactRowAddressesBuilderState::Empty => {
+                    self.state = CompactRowAddressesBuilderState::Runs {
+                        len: 1,
+                        runs: vec![ContiguousRun {
+                            doc_start: 0,
+                            doc_len: 1,
+                            addr_start: values[offset],
+                        }],
+                    };
+                    offset += 1;
+                }
+                CompactRowAddressesBuilderState::Runs { len, runs } => {
+                    let max_runs = self.max_runs;
+                    let mut transitioned = false;
+                    let mut last = *runs.last().expect("Runs state is non-empty");
+                    let mut cur_len = *len;
+                    while offset < total {
+                        let addr = values[offset];
+                        if last.doc_len < u32::MAX
+                            && last.addr_start.checked_add(u64::from(last.doc_len)) == Some(addr)
+                        {
+                            last.doc_len += 1;
+                            cur_len += 1;
+                            offset += 1;
+                        } else if runs.len() < max_runs {
+                            *runs.last_mut().unwrap() = last;
+                            last = ContiguousRun {
+                                doc_start: cur_len as u32,
+                                doc_len: 1,
+                                addr_start: addr,
+                            };
+                            runs.push(last);
+                            cur_len += 1;
+                            offset += 1;
+                        } else {
+                            *runs.last_mut().unwrap() = last;
+                            *len = cur_len;
+                            transitioned = true;
+                            break;
+                        }
+                    }
+                    if !transitioned {
+                        *runs.last_mut().unwrap() = last;
+                        *len = cur_len;
+                    } else {
+                        let addr = values[offset];
+                        offset += 1;
+                        self.push_transition(addr);
+                    }
+                }
+                CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets } => {
+                    let max_runs = self.max_runs;
+                    let mut transitioned = false;
+                    let mut last = *spans.last().expect("FragmentOffsets state is non-empty");
+                    while offset < total {
+                        let addr = values[offset];
+                        let frag_id = (addr >> 32) as u32;
+                        let lo = addr as u32;
+                        if last.fragment_id == frag_id && last.doc_len < u32::MAX {
+                            last.doc_len += 1;
+                            offsets.push(lo);
+                            offset += 1;
+                        } else if spans.len() < max_runs {
+                            *spans.last_mut().unwrap() = last;
+                            last = FragmentSpan {
+                                doc_start: offsets.len() as u32,
+                                doc_len: 1,
+                                fragment_id: frag_id,
+                            };
+                            spans.push(last);
+                            offsets.push(lo);
+                            offset += 1;
+                        } else {
+                            *spans.last_mut().unwrap() = last;
+                            transitioned = true;
+                            break;
+                        }
+                    }
+                    if !transitioned {
+                        *spans.last_mut().unwrap() = last;
+                    } else {
+                        let addr = values[offset];
+                        offset += 1;
+                        self.push_transition(addr);
+                    }
+                }
+                CompactRowAddressesBuilderState::Raw(raw) => {
+                    raw.extend_from_slice(&values[offset..]);
+                    offset = total;
+                }
+            }
         }
     }
 
@@ -859,27 +966,131 @@ impl DocLengthsBuilder {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn quantize_and_residual(length: u32) -> (u8, u32) {
+        if length < 16 {
+            (length as u8, 0)
+        } else {
+            let shift = 28 - length.leading_zeros();
+            let norm = (((length >> shift) as u8) & 0x07) | (((shift + 1) as u8) << 3);
+            let residual = length & ((1u32 << shift) - 1);
+            (norm, residual)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_v3_residual_u8(
+        expected_num_docs: usize,
+        norms: &[u8],
+        exact: &mut DocLengthsBuilderV3,
+    ) {
+        let current = std::mem::replace(exact, DocLengthsBuilderV3::AllZero);
+        *exact = match current {
+            DocLengthsBuilderV3::ResidualU8 {
+                residuals,
+                exceptions,
+                max_residual,
+            } => {
+                if max_residual <= u32::from(u16::MAX) {
+                    let mut promoted = Vec::with_capacity(expected_num_docs);
+                    let mut exc_idx = 0usize;
+                    for (i, &r) in residuals.iter().enumerate() {
+                        if r < u8::MAX {
+                            promoted.push(u16::from(r));
+                        } else {
+                            let (_, exact_len) = exceptions[exc_idx];
+                            exc_idx += 1;
+                            let res = exact_len - dequantize_doc_length(norms[i]);
+                            promoted.push(res as u16);
+                        }
+                    }
+                    drop(residuals);
+                    drop(exceptions);
+                    DocLengthsBuilderV3::ResidualU16(promoted)
+                } else {
+                    let mut promoted = Vec::with_capacity(expected_num_docs);
+                    let mut exc_idx = 0usize;
+                    for (i, &r) in residuals.iter().enumerate() {
+                        if r < u8::MAX {
+                            promoted.push(dequantize_doc_length(norms[i]) + u32::from(r));
+                        } else {
+                            let (_, exact_len) = exceptions[exc_idx];
+                            exc_idx += 1;
+                            promoted.push(exact_len);
+                        }
+                    }
+                    drop(residuals);
+                    drop(exceptions);
+                    DocLengthsBuilderV3::RawU32(promoted)
+                }
+            }
+            other => other,
+        };
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_v3_residual_u16(
+        expected_num_docs: usize,
+        norms: &[u8],
+        exact: &mut DocLengthsBuilderV3,
+        next_length: u32,
+    ) {
+        let current = std::mem::replace(exact, DocLengthsBuilderV3::AllZero);
+        *exact = match current {
+            DocLengthsBuilderV3::ResidualU16(residuals) => {
+                let mut promoted = Vec::with_capacity(expected_num_docs);
+                for (i, &r) in residuals.iter().enumerate() {
+                    promoted.push(dequantize_doc_length(norms[i]) + u32::from(r));
+                }
+                drop(residuals);
+                promoted.push(next_length);
+                DocLengthsBuilderV3::RawU32(promoted)
+            }
+            other => other,
+        };
+    }
+
     pub(super) fn push_slice(&mut self, values: &[u32], path: &str) -> Result<()> {
-        for &length in values {
-            self.total_tokens = self
-                .total_tokens
-                .checked_add(u64::from(length))
+        if values.is_empty() {
+            return Ok(());
+        }
+        // Sum in <= 2^30-element chunks: u32::MAX * 2^30 < 2^62 < u64::MAX,
+        // enabling SIMD auto-vectorization with one overflow check per chunk.
+        let mut next_total = self.total_tokens;
+        for chunk in values.chunks(1 << 30) {
+            let chunk_sum: u64 = chunk.iter().map(|&v| u64::from(v)).sum();
+            next_total = next_total
+                .checked_add(chunk_sum)
                 .ok_or_else(|| corrupt_docs(path, format!("{NUM_TOKEN_COL} sum overflows u64")))?;
-            let doc_id = self.doc_count as u32;
-            self.doc_count += 1;
-            match &mut self.mode {
-                DocLengthsBuilderMode::V3 { norms, exact } => {
-                    let norm = quantize_doc_length(length);
-                    let base = dequantize_doc_length(norm);
-                    let residual = length - base;
-                    norms.push(norm);
-                    let current = std::mem::replace(exact, DocLengthsBuilderV3::AllZero);
-                    *exact = match current {
+        }
+        self.total_tokens = next_total;
+
+        let base_doc_id = self.doc_count;
+        let len = values.len();
+        self.doc_count += len;
+        let expected_num_docs = self.expected_num_docs;
+        let mut offset = 0usize;
+
+        match &mut self.mode {
+            DocLengthsBuilderMode::V3 { norms, exact } => {
+                norms.reserve(len);
+                while offset < len {
+                    match exact {
                         DocLengthsBuilderV3::AllZero => {
-                            if residual == 0 {
-                                DocLengthsBuilderV3::AllZero
-                            } else {
-                                let mut residuals = Vec::with_capacity(self.expected_num_docs);
+                            let mut transition: Option<(usize, u8, u32, u32)> = None;
+                            for (i, &length) in values[offset..].iter().enumerate() {
+                                let (norm, residual) = Self::quantize_and_residual(length);
+                                norms.push(norm);
+                                if residual != 0 {
+                                    transition = Some((offset + i, norm, residual, length));
+                                    break;
+                                }
+                            }
+                            if let Some((idx, _norm, residual, length)) = transition {
+                                let doc_id = (base_doc_id + idx) as u32;
+                                let mut residuals = Vec::with_capacity(expected_num_docs);
                                 residuals.resize(doc_id as usize, 0u8);
                                 let mut exceptions = Vec::new();
                                 if residual < u32::from(u8::MAX) {
@@ -888,123 +1099,155 @@ impl DocLengthsBuilder {
                                     residuals.push(u8::MAX);
                                     exceptions.push((doc_id, length));
                                 }
-                                DocLengthsBuilderV3::ResidualU8 {
+                                let should_promote =
+                                    exceptions.len().saturating_mul(8) >= expected_num_docs;
+                                *exact = DocLengthsBuilderV3::ResidualU8 {
                                     residuals,
                                     exceptions,
                                     max_residual: residual,
+                                };
+                                if should_promote {
+                                    Self::promote_v3_residual_u8(expected_num_docs, norms, exact);
                                 }
+                                offset = idx + 1;
+                            } else {
+                                offset = len;
                             }
                         }
                         DocLengthsBuilderV3::ResidualU8 {
-                            mut residuals,
-                            mut exceptions,
-                            mut max_residual,
+                            residuals,
+                            exceptions,
+                            max_residual,
                         } => {
-                            max_residual = max_residual.max(residual);
-                            if residual < u32::from(u8::MAX) {
-                                residuals.push(residual as u8);
-                            } else {
-                                residuals.push(u8::MAX);
-                                exceptions.push((doc_id, length));
-                            }
-                            if exceptions.len().saturating_mul(8) >= self.expected_num_docs {
-                                if max_residual <= u32::from(u16::MAX) {
-                                    let mut promoted = Vec::with_capacity(self.expected_num_docs);
-                                    let mut exc_idx = 0usize;
-                                    for (i, &r) in residuals.iter().enumerate() {
-                                        if r < u8::MAX {
-                                            promoted.push(u16::from(r));
-                                        } else {
-                                            let (_, exact_len) = exceptions[exc_idx];
-                                            exc_idx += 1;
-                                            let res = exact_len - dequantize_doc_length(norms[i]);
-                                            promoted.push(res as u16);
-                                        }
-                                    }
-                                    drop(residuals);
-                                    drop(exceptions);
-                                    DocLengthsBuilderV3::ResidualU16(promoted)
+                            residuals.reserve(len - offset);
+                            let mut promoted_at: Option<usize> = None;
+                            for (i, &length) in values[offset..].iter().enumerate() {
+                                let (norm, residual) = Self::quantize_and_residual(length);
+                                norms.push(norm);
+                                if residual < u32::from(u8::MAX) {
+                                    residuals.push(residual as u8);
                                 } else {
-                                    let mut promoted = Vec::with_capacity(self.expected_num_docs);
-                                    let mut exc_idx = 0usize;
-                                    for (i, &r) in residuals.iter().enumerate() {
-                                        if r < u8::MAX {
-                                            promoted.push(
-                                                dequantize_doc_length(norms[i]) + u32::from(r),
-                                            );
-                                        } else {
-                                            let (_, exact_len) = exceptions[exc_idx];
-                                            exc_idx += 1;
-                                            promoted.push(exact_len);
-                                        }
+                                    let doc_id = (base_doc_id + offset + i) as u32;
+                                    residuals.push(u8::MAX);
+                                    exceptions.push((doc_id, length));
+                                    if residual > *max_residual {
+                                        *max_residual = residual;
                                     }
-                                    drop(residuals);
-                                    drop(exceptions);
-                                    DocLengthsBuilderV3::RawU32(promoted)
-                                }
-                            } else {
-                                DocLengthsBuilderV3::ResidualU8 {
-                                    residuals,
-                                    exceptions,
-                                    max_residual,
+                                    if exceptions.len().saturating_mul(8) >= expected_num_docs {
+                                        promoted_at = Some(offset + i + 1);
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        DocLengthsBuilderV3::ResidualU16(mut residuals) => {
-                            if residual <= u32::from(u16::MAX) {
-                                residuals.push(residual as u16);
-                                DocLengthsBuilderV3::ResidualU16(residuals)
+                            if let Some(next_offset) = promoted_at {
+                                Self::promote_v3_residual_u8(expected_num_docs, norms, exact);
+                                offset = next_offset;
                             } else {
-                                let mut promoted = Vec::with_capacity(self.expected_num_docs);
-                                for (i, &r) in residuals.iter().enumerate() {
-                                    promoted.push(dequantize_doc_length(norms[i]) + u32::from(r));
-                                }
-                                drop(residuals);
-                                promoted.push(length);
-                                DocLengthsBuilderV3::RawU32(promoted)
+                                offset = len;
                             }
                         }
-                        DocLengthsBuilderV3::RawU32(mut raw) => {
-                            raw.push(length);
-                            DocLengthsBuilderV3::RawU32(raw)
+                        DocLengthsBuilderV3::ResidualU16(residuals) => {
+                            residuals.reserve(len - offset);
+                            let mut promoted_at: Option<(usize, u32)> = None;
+                            for (i, &length) in values[offset..].iter().enumerate() {
+                                let (norm, residual) = Self::quantize_and_residual(length);
+                                norms.push(norm);
+                                if residual <= u32::from(u16::MAX) {
+                                    residuals.push(residual as u16);
+                                } else {
+                                    promoted_at = Some((offset + i, length));
+                                    break;
+                                }
+                            }
+                            if let Some((idx, length)) = promoted_at {
+                                Self::promote_v3_residual_u16(
+                                    expected_num_docs,
+                                    norms,
+                                    exact,
+                                    length,
+                                );
+                                offset = idx + 1;
+                            } else {
+                                offset = len;
+                            }
                         }
-                    };
+                        DocLengthsBuilderV3::RawU32(raw) => {
+                            for &length in &values[offset..] {
+                                norms.push(quantize_doc_length(length));
+                            }
+                            raw.extend_from_slice(&values[offset..]);
+                            offset = len;
+                        }
+                    }
                 }
-                DocLengthsBuilderMode::V2(state) => {
-                    let current = std::mem::replace(state, DocLengthsBuilderV2::U8(Vec::new()));
-                    *state = match current {
-                        DocLengthsBuilderV2::U8(mut vec) => {
-                            if length <= u32::from(u8::MAX) {
-                                vec.push(length as u8);
-                                DocLengthsBuilderV2::U8(vec)
-                            } else if length <= u32::from(u16::MAX) {
-                                let mut promoted = Vec::with_capacity(self.expected_num_docs);
-                                promoted.extend(vec.into_iter().map(u16::from));
-                                promoted.push(length as u16);
-                                DocLengthsBuilderV2::U16(promoted)
+            }
+            DocLengthsBuilderMode::V2(state) => {
+                while offset < len {
+                    match state {
+                        DocLengthsBuilderV2::U8(vec) => {
+                            vec.reserve(len - offset);
+                            let mut promoted_at: Option<(usize, u32)> = None;
+                            for (i, &length) in values[offset..].iter().enumerate() {
+                                if length <= u32::from(u8::MAX) {
+                                    vec.push(length as u8);
+                                } else {
+                                    promoted_at = Some((offset + i, length));
+                                    break;
+                                }
+                            }
+                            if let Some((idx, length)) = promoted_at {
+                                let current =
+                                    std::mem::replace(state, DocLengthsBuilderV2::U8(Vec::new()));
+                                let DocLengthsBuilderV2::U8(old) = current else {
+                                    unreachable!()
+                                };
+                                *state = if length <= u32::from(u16::MAX) {
+                                    let mut promoted = Vec::with_capacity(expected_num_docs);
+                                    promoted.extend(old.into_iter().map(u16::from));
+                                    promoted.push(length as u16);
+                                    DocLengthsBuilderV2::U16(promoted)
+                                } else {
+                                    let mut promoted = Vec::with_capacity(expected_num_docs);
+                                    promoted.extend(old.into_iter().map(u32::from));
+                                    promoted.push(length);
+                                    DocLengthsBuilderV2::U32(promoted)
+                                };
+                                offset = idx + 1;
                             } else {
-                                let mut promoted = Vec::with_capacity(self.expected_num_docs);
-                                promoted.extend(vec.into_iter().map(u32::from));
-                                promoted.push(length);
-                                DocLengthsBuilderV2::U32(promoted)
+                                offset = len;
                             }
                         }
-                        DocLengthsBuilderV2::U16(mut vec) => {
-                            if length <= u32::from(u16::MAX) {
-                                vec.push(length as u16);
-                                DocLengthsBuilderV2::U16(vec)
-                            } else {
-                                let mut promoted = Vec::with_capacity(self.expected_num_docs);
-                                promoted.extend(vec.into_iter().map(u32::from));
+                        DocLengthsBuilderV2::U16(vec) => {
+                            vec.reserve(len - offset);
+                            let mut promoted_at: Option<(usize, u32)> = None;
+                            for (i, &length) in values[offset..].iter().enumerate() {
+                                if length <= u32::from(u16::MAX) {
+                                    vec.push(length as u16);
+                                } else {
+                                    promoted_at = Some((offset + i, length));
+                                    break;
+                                }
+                            }
+                            if let Some((idx, length)) = promoted_at {
+                                let current =
+                                    std::mem::replace(state, DocLengthsBuilderV2::U8(Vec::new()));
+                                let DocLengthsBuilderV2::U16(old) = current else {
+                                    unreachable!()
+                                };
+                                let mut promoted = Vec::with_capacity(expected_num_docs);
+                                promoted.extend(old.into_iter().map(u32::from));
                                 promoted.push(length);
-                                DocLengthsBuilderV2::U32(promoted)
+                                *state = DocLengthsBuilderV2::U32(promoted);
+                                offset = idx + 1;
+                            } else {
+                                offset = len;
                             }
                         }
-                        DocLengthsBuilderV2::U32(mut vec) => {
-                            vec.push(length);
-                            DocLengthsBuilderV2::U32(vec)
+                        DocLengthsBuilderV2::U32(vec) => {
+                            vec.extend_from_slice(&values[offset..]);
+                            offset = len;
                         }
-                    };
+                    }
                 }
             }
         }

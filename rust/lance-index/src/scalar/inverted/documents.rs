@@ -1549,9 +1549,21 @@ impl ResidentAddressProjection {
 
     /// Inclusive minimum and maximum row addresses among live documents.
     ///
-    /// This scans the live projection because remapping may reorder addresses. Deleted
-    /// DocId slots never contribute to the hull.
+    /// Uses an already-resident [`AddressDocIdLookup`] in O(runs) / O(1) when
+    /// available (e.g., after `prewarm()` or a materialized filter), avoiding a
+    /// full-column live scan on remapped `FragmentOffsets` or `Raw` projections.
+    /// Otherwise scans the live projection because remapping may reorder
+    /// addresses; deleted DocId slots never contribute to the hull.
     pub(super) fn live_address_hull(&self) -> Option<(u64, u64)> {
+        let cached_lookup = self
+            .reverse_lookup_cache
+            .as_ref()
+            .and_then(|binding| binding.shared_reverse_lookup.load().upgrade())
+            .or_else(|| self.projection.doc_ids_by_address.get().cloned());
+        if let Some(lookup) = cached_lookup {
+            let (lo, hi) = lookup.address_bounds(self);
+            return (lo <= hi).then_some((lo, hi));
+        }
         let sparse_live = self
             .projection
             .live_docs
