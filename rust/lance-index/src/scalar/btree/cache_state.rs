@@ -2350,6 +2350,9 @@ mod tests {
             inner: Arc<dyn StorageBackend>,
             read_iops: Arc<std::sync::atomic::AtomicU64>,
             read_bytes: Arc<std::sync::atomic::AtomicU64>,
+            page_data_gets: Arc<std::sync::atomic::AtomicU64>,
+            page_data_get_done: Arc<tokio::sync::Notify>,
+            delay_lookup: Arc<std::sync::atomic::AtomicBool>,
         }
 
         impl std::fmt::Display for IoCountingStorage {
@@ -2383,11 +2386,27 @@ mod tests {
                 options: GetOptions,
             ) -> StorageResult<GetResult> {
                 let is_head = options.head;
+                if !is_head
+                    && location.filename() == Some("page_lookup.lance")
+                    && self.delay_lookup.load(Ordering::SeqCst)
+                {
+                    let notified = self.page_data_get_done.notified();
+                    if self.page_data_gets.load(Ordering::SeqCst) == 0 {
+                        notified.await;
+                    }
+                    // Let the in-memory speculative `page_data.lance` metadata open finish
+                    // deterministically ahead of `page_lookup.lance` inside `BTreeIndex::load`.
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
                 let res = self.inner.get_opts(location, options).await?;
                 if !is_head {
                     self.read_iops.fetch_add(1, Ordering::SeqCst);
                     self.read_bytes
                         .fetch_add(res.range.end - res.range.start, Ordering::SeqCst);
+                    if location.filename() == Some(BTREE_PAGES_NAME) {
+                        self.page_data_gets.fetch_add(1, Ordering::SeqCst);
+                        self.page_data_get_done.notify_waiters();
+                    }
                 }
                 Ok(res)
             }
@@ -2465,6 +2484,9 @@ mod tests {
         struct IoCountingWrapper {
             read_iops: Arc<std::sync::atomic::AtomicU64>,
             read_bytes: Arc<std::sync::atomic::AtomicU64>,
+            page_data_gets: Arc<std::sync::atomic::AtomicU64>,
+            page_data_get_done: Arc<tokio::sync::Notify>,
+            delay_lookup: Arc<std::sync::atomic::AtomicBool>,
         }
 
         impl BackendWrapper for IoCountingWrapper {
@@ -2477,47 +2499,111 @@ mod tests {
                     inner: original,
                     read_iops: self.read_iops.clone(),
                     read_bytes: self.read_bytes.clone(),
+                    page_data_gets: self.page_data_gets.clone(),
+                    page_data_get_done: self.page_data_get_done.clone(),
+                    delay_lookup: self.delay_lookup.clone(),
                 })
             }
         }
 
+        // Keep `block_size` strictly smaller than both `page_lookup.lance` and
+        // `page_data.lance` so neither file uses `SmallReader`, making physical
+        // backend GETs match scheduler `IoStats` 1:1.
+        const BLOCK_SIZE: usize = 1024;
         let read_iops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let read_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut raw_os = Storage::memory().with_io_parallelism(4).unwrap();
+        let page_data_gets = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let page_data_get_done = Arc::new(tokio::sync::Notify::new());
+        let delay_lookup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut raw_os = Storage::memory()
+            .with_block_size(BLOCK_SIZE)
+            .with_io_parallelism(4)
+            .unwrap();
         raw_os.apply_wrapper(&IoCountingWrapper {
             read_iops: read_iops.clone(),
             read_bytes: read_bytes.clone(),
+            page_data_gets: page_data_gets.clone(),
+            page_data_get_done: page_data_get_done.clone(),
+            delay_lookup: delay_lookup.clone(),
         });
         let os = Arc::new(raw_os);
         let dir = Path::from("prefetch_io_stats_exact");
         let store = Arc::new(LanceIndexStore::new(
             os.clone(),
-            dir,
+            dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
 
-        // 512 rows with batch_size=64 produces 8 distinct pages so query 1 and
-        // query 2 can target disjoint pages while sharing the prefetched reader.
+        // 8192 rows with batch_size=64 produces 128 distinct pages so both
+        // `page_lookup.lance` and `page_data.lance` exceed `BLOCK_SIZE` and
+        // query 1 / query 2 target disjoint cold pages on the shared reader.
         let stream = gen_batch()
             .col("value", array::step::<Int32Type>())
             .col("_rowaddr", array::step::<UInt64Type>())
-            .into_df_stream(RowCount::from(512), BatchCount::from(1));
+            .into_df_stream(RowCount::from(8192), BatchCount::from(1));
         train_btree_index(stream, store.as_ref(), 64, None, None)
             .await
             .unwrap();
         assert!(store.can_prefetch_index_file(BTREE_PAGES_NAME));
+        let lookup_size = os
+            .size(&dir.clone().join("page_lookup.lance"))
+            .await
+            .unwrap();
+        let page_size = os.size(&dir.clone().join(BTREE_PAGES_NAME)).await.unwrap();
+        assert!(
+            lookup_size > BLOCK_SIZE as u64,
+            "page_lookup.lance ({lookup_size}) must exceed block_size ({BLOCK_SIZE}) to bypass SmallReader"
+        );
+        assert!(
+            page_size > BLOCK_SIZE as u64,
+            "page_data.lance ({page_size}) must exceed block_size ({BLOCK_SIZE}) to bypass SmallReader"
+        );
 
         let cache = LanceCache::with_capacity(64 << 20);
         // Drain training I/O before measuring query 1.
         read_iops.store(0, Ordering::SeqCst);
         read_bytes.store(0, Ordering::SeqCst);
+        page_data_gets.store(0, Ordering::SeqCst);
+        delay_lookup.store(true, Ordering::SeqCst);
 
         let q1_metrics = IoOnlyMetrics {
             io_stats: IoStats::new(),
         };
         let q1_recorder = Some(q1_metrics.io_stats.recorder());
         let index = crate::scalar::lance_format::scope_index_io_stats(q1_recorder.clone(), async {
-            let index = BTreeIndex::load(store.clone(), None, &cache, true).await?;
+            BTreeIndex::load(store.clone(), None, &cache, true).await
+        })
+        .await
+        .unwrap();
+        delay_lookup.store(false, Ordering::SeqCst);
+
+        // Verify speculative prefetch seeded `index_cache` and attributed its I/O
+        // strictly during `load()`, BEFORE `search()` ever runs.
+        assert!(
+            super::super::page_reader::get_cached_page_reader(&cache, BTREE_PAGES_NAME)
+                .await
+                .is_some(),
+            "speculative prefetch during BTreeIndex::load must seed BTreePageReaderKey before search"
+        );
+        assert!(
+            page_data_gets.load(Ordering::SeqCst) > 0,
+            "speculative prefetch must have issued physical GET(s) on page_data.lance during load"
+        );
+        let load_backend_iops = read_iops.swap(0, Ordering::SeqCst);
+        let load_backend_bytes = read_bytes.swap(0, Ordering::SeqCst);
+        let load_snap = q1_metrics.io_stats.snapshot();
+        assert!(load_snap.bytes_read > 0);
+        assert!(load_snap.iops > 0);
+        assert_eq!(
+            load_snap.bytes_read, load_backend_bytes,
+            "cold BTree load bytes_read must match actual storage bytes (including speculative prefetch)"
+        );
+        assert_eq!(
+            load_snap.iops, load_backend_iops,
+            "cold BTree load iops must match actual storage read_iops (including speculative prefetch)"
+        );
+
+        crate::scalar::lance_format::scope_index_io_stats(q1_recorder, async {
             let res = index
                 .search(
                     &SargableQuery::Equals(ScalarValue::Int32(Some(10))),
@@ -2525,29 +2611,25 @@ mod tests {
                 )
                 .await?;
             assert_eq!(res.row_addrs().len(), Some(1));
-            Ok::<_, lance_core::Error>(index)
+            Ok::<_, lance_core::Error>(())
         })
         .await
         .unwrap();
 
-        let q1_backend_iops = read_iops.swap(0, Ordering::SeqCst);
-        let q1_backend_bytes = read_bytes.swap(0, Ordering::SeqCst);
+        let q1_search_backend_iops = read_iops.swap(0, Ordering::SeqCst);
+        let q1_search_backend_bytes = read_bytes.swap(0, Ordering::SeqCst);
         let q1_snap = q1_metrics.io_stats.snapshot();
-        assert!(
-            super::super::page_reader::get_cached_page_reader(&cache, BTREE_PAGES_NAME)
-                .await
-                .is_some(),
-            "speculative prefetch must seed BTreePageReaderKey into index_cache"
-        );
-        assert!(q1_snap.bytes_read > 0);
-        assert!(q1_snap.iops > 0);
+        assert!(q1_snap.bytes_read > load_snap.bytes_read);
+        assert!(q1_snap.iops > load_snap.iops);
         assert_eq!(
-            q1_snap.bytes_read, q1_backend_bytes,
-            "cold BTree load+search bytes_read must match actual storage bytes (including speculative prefetch)"
+            q1_snap.bytes_read,
+            load_backend_bytes + q1_search_backend_bytes,
+            "cold BTree load+search bytes_read must match actual storage bytes"
         );
         assert_eq!(
-            q1_snap.iops, q1_backend_iops,
-            "cold BTree load+search iops must match actual storage read_iops (including speculative prefetch)"
+            q1_snap.iops,
+            load_backend_iops + q1_search_backend_iops,
+            "cold BTree load+search iops must match actual storage read_iops"
         );
 
         // Query 2 reuses the cached prefetched page reader for a disjoint cold page.
@@ -2559,7 +2641,7 @@ mod tests {
         crate::scalar::lance_format::scope_index_io_stats(q2_recorder, async {
             let res = index
                 .search(
-                    &SargableQuery::Equals(ScalarValue::Int32(Some(450))),
+                    &SargableQuery::Equals(ScalarValue::Int32(Some(4500))),
                     &q2_metrics,
                 )
                 .await?;

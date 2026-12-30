@@ -2315,10 +2315,6 @@ pub(crate) async fn scope_index_io_stats<F: std::future::Future>(
 pub(super) struct CurrentIndexReader(CurrentFileReader, usize, bool);
 
 impl CurrentIndexReader {
-    fn from_reader(reader: CurrentFileReader, storage: &Storage) -> Self {
-        Self::from_reader_with_io_stats(reader, storage, false)
-    }
-
     fn from_reader_with_io_stats(
         reader: CurrentFileReader,
         storage: &Storage,
