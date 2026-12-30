@@ -1182,7 +1182,7 @@ pub fn index_type_from_file_metadata(metadata: &IndexMetadata) -> Result<IndexTy
     Ok(VectorQueryContract::from_file_metadata(metadata)?.index_type)
 }
 
-pub(crate) fn index_type_from_ivf_state(sub: SubIndexType, quant: QuantizationType) -> IndexType {
+pub(super) fn index_type_from_ivf_state(sub: SubIndexType, quant: QuantizationType) -> IndexType {
     match (sub, quant) {
         (SubIndexType::Flat, QuantizationType::Flat | QuantizationType::FlatBin) => {
             IndexType::IvfFlat
