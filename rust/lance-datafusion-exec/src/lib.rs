@@ -14,5 +14,7 @@ pub mod chunker;
 pub mod datagen;
 pub mod exec;
 pub mod expr;
+mod orderable_scalar;
+pub use orderable_scalar::OrderableScalarValue;
 pub mod udf;
 pub mod utils;

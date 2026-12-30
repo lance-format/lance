@@ -353,7 +353,7 @@ async fn test_variable_width_target_builds_on_replayable_source() {
       ProjectionExec: expr=[key@0 as key, value@1 as value, true as __merge_source_sentinel]
         StreamingTableExec: partition_sizes=1, projection=[key, value]
       CooperativeExec
-        LanceRead: uri=data, projection=[key, other], num_fragments=2, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--",
+        LanceRead: uri=data, projection=[key, other], num_fragments=2, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]",
     )
     .await
     .unwrap();

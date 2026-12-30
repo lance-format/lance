@@ -24,8 +24,8 @@ use lance_table_runtime::blob::prepared_to_logical_blob_schema;
 use lance_table_runtime::write::blob_write_comparison_schemas;
 
 use super::{
-    MergeInsertParams, MergeInsertWriteMode, MergeInsertWriteStrategy, WhenMatched,
-    WhenNotMatchedBySource, check_source_schema,
+    MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertParams, MergeInsertWriteMode,
+    MergeInsertWriteStrategy, WhenMatched, WhenNotMatchedBySource, check_source_schema,
 };
 use crate::dataset::versions;
 
@@ -105,12 +105,22 @@ pub(super) enum EngineRoute {
     Legacy(LegacyRoute),
 }
 
+/// How the plan engine finds matching rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanJoinStrategy {
+    /// Let DataFusion choose the physical join algorithm.
+    Default,
+    /// Probe the loaded scalar index with the budget available at routing time.
+    Index { max_uncovered_map_bytes: u64 },
+}
+
 /// How the plan engine runs a merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PlanRoute {
     /// The type of `source JOIN target`. The physical planner may still swap
     /// the sides or pick another algorithm.
     pub join_type: JoinType,
+    pub join_strategy: PlanJoinStrategy,
     pub write: MergeInsertWriteStrategy,
 }
 
@@ -154,6 +164,28 @@ pub(super) fn may_probe_index(params: &MergeInsertParams) -> bool {
         )
 }
 
+/// Only an unconditional, full-schema merge can restrict the target scan
+/// to a single key and row locators. Other indexed merges keep the legacy probe.
+pub(super) fn may_join_index(
+    params: &MergeInsertParams,
+    shape: &SourceShape,
+    target: &TargetFacts,
+) -> bool {
+    params.use_index_join
+        && *shape == SourceShape::Full
+        && params.on.len() == 1
+        && may_probe_index(params)
+        && target.indexed_keys.contains(&params.on[0])
+        // The plan adds these columns with DataFrame::with_column, which replaces
+        // an existing key or payload of the same name. Keep the legacy probe.
+        && top_level(target.schema, MERGE_SOURCE_SENTINEL).is_none()
+        && top_level(target.schema, MERGE_ACTION_COLUMN).is_none()
+        && !matches!(
+            params.when_matched,
+            WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
+        )
+}
+
 /// Resolve the engine, join and write strategy of a merge.
 ///
 /// Errors for an insert from a partial-schema source that leaves a non-nullable
@@ -165,9 +197,9 @@ pub(super) fn resolve_route(
     params: &MergeInsertParams,
     source: &Schema,
     target: &TargetFacts,
+    shape: SourceShape,
+    join_strategy: PlanJoinStrategy,
 ) -> Result<MergeRoute> {
-    let shape = classify_source(params, source, target)?;
-
     // Inserted rows get NULL for every column the source omits, which a
     // non-nullable column cannot hold. Reject early with a descriptive error
     // instead of failing later in the writer.
@@ -221,11 +253,14 @@ pub(super) fn resolve_route(
             .iter()
             .all(|key| target.indexed_keys.contains(key));
 
-    if !probes_index && shape != SourceShape::Unplannable {
+    if (!probes_index || matches!(join_strategy, PlanJoinStrategy::Index { .. }))
+        && shape != SourceShape::Unplannable
+    {
         return Ok(MergeRoute {
             shape,
             engine: EngineRoute::Plan(PlanRoute {
                 join_type: plan_join_type(params),
+                join_strategy,
                 write: plan_write(params, source, target.schema)?,
             }),
         });
@@ -279,7 +314,7 @@ pub(super) fn resolve_route(
 }
 
 /// Classify the source for the plan engine. Columns are matched by name.
-fn classify_source(
+pub(super) fn classify_source(
     params: &MergeInsertParams,
     source: &Schema,
     target: &TargetFacts,
@@ -766,6 +801,7 @@ mod tests {
             mem_wal_dir_id: None,
             skip_auto_cleanup: false,
             use_index: true,
+            use_index_join: true,
             write_mode: MergeInsertWriteMode::Auto,
             source_dedupe_behavior: SourceDedupeBehavior::Fail,
             commit_retries: None,
@@ -795,11 +831,16 @@ mod tests {
             write_version: ConcreteFileVersion::V2_1,
             indexed_keys: indexed_keys.iter().map(|key| key.to_string()).collect(),
         };
-        resolve_route(params, source, &facts)
+        let shape = classify_source(params, source, &facts)?;
+        resolve_route(params, source, &facts, shape, PlanJoinStrategy::Default)
     }
 
     fn plan(join_type: JoinType, write: MergeInsertWriteStrategy) -> EngineRoute {
-        EngineRoute::Plan(PlanRoute { join_type, write })
+        EngineRoute::Plan(PlanRoute {
+            join_type,
+            write,
+            join_strategy: PlanJoinStrategy::Default,
+        })
     }
 
     fn legacy(join: LegacyJoin, write: MergeInsertWriteStrategy) -> EngineRoute {
@@ -1021,6 +1062,31 @@ mod tests {
         if let EngineRoute::Legacy(route) = route.engine {
             route.check_supported().unwrap();
         }
+    }
+
+    #[test]
+    fn test_index_join_route() {
+        let params = upsert();
+        let source = full_source();
+        let target = TargetFacts {
+            schema: &target_schema(),
+            write_version: ConcreteFileVersion::V2_1,
+            indexed_keys: vec!["key".into()],
+        };
+        let shape = classify_source(&params, &source, &target).unwrap();
+        assert!(may_join_index(&params, &shape, &target));
+        let join_strategy = PlanJoinStrategy::Index {
+            max_uncovered_map_bytes: 1024,
+        };
+        let route = resolve_route(&params, &source, &target, shape, join_strategy).unwrap();
+        assert_eq!(
+            route.engine,
+            EngineRoute::Plan(PlanRoute {
+                join_type: JoinType::Left,
+                write: MergeInsertWriteStrategy::RewriteRows,
+                join_strategy,
+            })
+        );
     }
 
     #[test]

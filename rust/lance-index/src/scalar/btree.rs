@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-pub use lance_datafusion::OrderableScalarValue;
+pub use lance_datafusion_exec::OrderableScalarValue;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_record_batch_async};
 use lance_index_core::scalar::OrderedScalarIndex;

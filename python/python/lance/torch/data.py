@@ -249,8 +249,10 @@ def _to_tensor(
 
 
 def _from_numpy(data: np.ndarray) -> torch.Tensor:
+    if not data.dtype.isnative:
+        data = data.astype(data.dtype.newbyteorder("="))
     # PyTorch cannot represent negative strides, even on a size-one axis.
-    if any(stride < 0 for stride in data.strides):
+    elif any(stride < 0 for stride in data.strides):
         data = data.copy()
     return torch.from_numpy(data)
 
@@ -525,7 +527,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
         if isinstance(self.columns, dict):
             return self.dataset.scanner(columns=self.columns).projected_schema
         schema = self.dataset.schema
-        if any(col not in schema.names for col in self.columns):
+        if any(not schema.get_all_field_indices(col) for col in self.columns):
             # Nested paths and metadata columns are not top-level fields.
             return self.dataset.scanner(columns=self.columns).projected_schema
         fields = [schema.field(col) for col in self.columns]
@@ -726,7 +728,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
             cols = {col: col for col in cols}
         blob_cols = {}
         if not isinstance(self.columns, dict) and any(
-            col not in schema.names for col in cols
+            not schema.get_all_field_indices(col) for col in cols
         ):
             # Let the scanner resolve nested paths and metadata columns such as
             # ``_rowid``, and reject columns that do not exist.
@@ -737,7 +739,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
         for col, source in cols.items():
             # Dict columns map output names to SQL expressions. Only an
             # expression that is a bare column name can select a blob column.
-            if source not in schema.names:
+            if not schema.get_all_field_indices(source):
                 continue
             if _is_blob_column(schema.field(source)):
                 logging.debug("Column %s is a Blob column", col)

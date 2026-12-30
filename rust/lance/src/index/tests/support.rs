@@ -927,6 +927,10 @@ impl lance_io::storage::BackendWrapper for RequestIndexStoreWrapper {
     ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
+
+    fn preserves_physical_store_identity(&self) -> bool {
+        true
+    }
 }
 
 pub async fn write_btree_table(
@@ -981,4 +985,70 @@ pub fn covering_bits(dataset: &Dataset) -> (u64, u64) {
         dataset.manifest.reader_feature_flags & covering,
         dataset.manifest.writer_feature_flags & covering,
     )
+}
+
+/// Lands `commits` versions from another writer before each of the first
+/// `attempts` commit attempts, so that each of them loses.
+#[derive(Debug)]
+pub struct ConcurrentWriter {
+    writer: tokio::sync::Mutex<Dataset>,
+    attempts: std::sync::atomic::AtomicUsize,
+    commits: usize,
+}
+
+impl ConcurrentWriter {
+    pub fn new(writer: Dataset, attempts: usize, commits: usize) -> Self {
+        Self {
+            writer: tokio::sync::Mutex::new(writer),
+            attempts: attempts.into(),
+            commits,
+        }
+    }
+}
+
+#[lance_derive::async_trait]
+impl lance_table::io::commit::CommitHandler for ConcurrentWriter {
+    async fn commit(
+        &self,
+        manifest: &mut lance_table::format::Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &lance_io::storage::Path,
+        storage: &lance_io::storage::Storage,
+        manifest_writer: lance_table::io::commit::ManifestWriter,
+        naming_scheme: lance_table::io::commit::ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<
+        lance_table::io::commit::ManifestLocation,
+        lance_table::io::commit::CommitError,
+    > {
+        use std::sync::atomic::Ordering;
+        if self
+            .attempts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            let mut writer = self.writer.lock().await;
+            writer.checkout_latest().await.unwrap();
+            for i in 0..self.commits {
+                writer
+                    .update_config([("concurrent", i.to_string().as_str())])
+                    .await
+                    .unwrap();
+            }
+            return Err(lance_table::io::commit::CommitError::CommitConflict);
+        }
+        lance_table::io::commit::RenameCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                storage,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
 }

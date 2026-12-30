@@ -347,7 +347,7 @@ impl Scanner {
     ) -> Result<Vec<Vec<FragmentSlice>>> {
         let dataset = &self.dataset;
         let mut candidates = match &self.fragments {
-            None => dataset.fragment_bitmap().as_ref().clone(),
+            None => dataset.table_view().current_fragment_bitmap().into_owned(),
             Some(fragments) => {
                 let mut scope = RoaringBitmap::new();
                 for fragment in fragments {

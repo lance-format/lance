@@ -7,6 +7,7 @@
 //! WAL files use bit-reversed naming to distribute files evenly across S3 keyspace.
 
 use std::io::Cursor;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::MutexGuard as StdMutexGuard;
@@ -38,7 +39,7 @@ use super::index::IndexStore;
 use super::memtable::batch_store::{BatchStore, StoredBatch};
 
 mod prefetch;
-pub(super) use prefetch::WalReplayReader;
+pub(super) use prefetch::{VerifiedReplayPrefetch, WalReplayReader};
 
 pub(super) mod pipeline;
 
@@ -1260,6 +1261,29 @@ pub(super) enum BoundaryEpochAnchor {
 const MAX_APPEND_CREATE_CONFLICTS: usize = 1024;
 const APPEND_CONFLICT_REFRESH_INTERVAL: usize = 16;
 const MAX_CURSOR_PROBE: u64 = 4096;
+// Apart from the hint itself, try at most three point probes on startup.
+const MAX_STARTUP_CURSOR_PROBE: u64 = 3;
+// Abandon startup directory listing once total listed keys exceed this cap
+// (roughly two S3 ListObjectsV2 pages), so routine takeover never scans a
+// shard's lifetime retained WAL history.
+const MAX_STARTUP_LIST_ENTRIES: usize = 2000;
+// Bounded concurrent HEAD batch width when resuming point probes past
+// `MAX_STARTUP_CURSOR_PROBE` after hitting `MAX_STARTUP_LIST_ENTRIES`.
+const STARTUP_RESUME_PROBE_CONCURRENCY: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscoveryMode {
+    Standard,
+    StartupCappedList { max_list_entries: usize },
+    StartupProbingOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    FoundGap(u64),
+    HintMissing,
+    Exhausted { last_existing: u64 },
+}
 
 /// Retry policy for transient WAL persistence failures before the writer
 /// self-fences. On a non-conflict object-store error the appender retries the
@@ -1767,6 +1791,25 @@ impl WalAppender {
         Ok(self.write_fence_sentinel_with_tail().await?.fence_position)
     }
 
+    pub(super) async fn write_startup_fence_sentinel(&self) -> Result<FenceSentinelResult> {
+        // Use the cheap hint for shallow tails. For a deep native S3 tail,
+        // try a capped directory listing before resuming bounded point probes
+        // so takeover stays fast on deep tails without scanning large retained
+        // pre-watermark WAL history.
+        let mode = if self
+            .storage
+            .try_list_with_first_page_limit(self.wal_dir.clone(), NonZeroUsize::MIN)
+            .is_some()
+        {
+            DiscoveryMode::StartupCappedList {
+                max_list_entries: MAX_STARTUP_LIST_ENTRIES,
+            }
+        } else {
+            DiscoveryMode::Standard
+        };
+        self.write_fence_sentinel_with_mode(mode).await
+    }
+
     /// Drop a data-less primary sentinel at the first empty WAL gap `p_fence`
     /// (verifying fencing via uncached manifest refresh before every PUT), and
     /// if any pre-existing post-gap orphans already sit in
@@ -1775,13 +1818,27 @@ impl WalAppender {
     /// past the highest existing entry. On the normal path with no post-gap
     /// orphans, performs zero extra PUTs (`tail_position == fence_position`).
     pub(super) async fn write_fence_sentinel_with_tail(&self) -> Result<FenceSentinelResult> {
+        self.write_fence_sentinel_with_mode(DiscoveryMode::Standard)
+            .await
+    }
+
+    async fn write_fence_sentinel_with_mode(
+        &self,
+        mut mode: DiscoveryMode,
+    ) -> Result<FenceSentinelResult> {
         let sentinel = Bytes::from(serialize_fence_sentinel(self.writer_epoch)?);
         let mut next_pos = self.next_entry_position.lock().await;
         let position_overflow =
             || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
 
         let (mut pos, mut existing_positions) = match *next_pos {
-            WalAppendPosition::Undiscovered => self.discover_fence_position().await?,
+            WalAppendPosition::Undiscovered => {
+                let (discovered, listed, list_capped) = self.discover_fence_position(mode).await?;
+                if list_capped && matches!(mode, DiscoveryMode::StartupCappedList { .. }) {
+                    mode = DiscoveryMode::StartupProbingOnly;
+                }
+                (discovered, listed)
+            }
             WalAppendPosition::Next(p) => (p, None),
             WalAppendPosition::Unconfirmed(p) => {
                 self.manifest_store
@@ -1812,7 +1869,11 @@ impl WalAppender {
                             self.shard_id, conflicts
                         )));
                     }
-                    let (discovered, listed) = self.discover_fence_position().await?;
+                    let (discovered, listed, list_capped) =
+                        self.discover_fence_position(mode).await?;
+                    if list_capped && matches!(mode, DiscoveryMode::StartupCappedList { .. }) {
+                        mode = DiscoveryMode::StartupProbingOnly;
+                    }
                     pos = discovered;
                     existing_positions = listed;
                 }
@@ -1929,9 +1990,10 @@ impl WalAppender {
     /// aborting immediately if a higher epoch already claimed the shard.
     async fn discover_fence_position(
         &self,
-    ) -> Result<(u64, Option<std::collections::HashSet<u64>>)> {
+        mode: DiscoveryMode,
+    ) -> Result<(u64, Option<std::collections::HashSet<u64>>, bool)> {
         let manifest = self.manifest_store.refresh_latest().await?;
-        let start_position = if let Some(m) = manifest.as_ref() {
+        let (hint, start_position) = if let Some(m) = manifest.as_ref() {
             if m.writer_epoch > self.writer_epoch {
                 return Err(Error::fenced_by_peer(format!(
                     "WAL fence discovery aborted: manifest writer_epoch {} > our epoch {} for shard {}",
@@ -1941,28 +2003,24 @@ impl WalAppender {
             let hint = m
                 .wal_entry_position_last_seen
                 .max(m.replay_after_wal_entry_position);
-            if hint > 0
-                && let Some(first_gap) =
-                    probe_forward_from(self.storage.as_ref(), &self.wal_dir, self.shard_id, hint)
-                        .await?
-            {
-                return Ok((first_gap, None));
-            }
-            m.replay_after_wal_entry_position
+            let start_position = m
+                .replay_after_wal_entry_position
                 .saturating_add(1)
-                .max(FIRST_WAL_ENTRY_POSITION)
+                .max(FIRST_WAL_ENTRY_POSITION);
+            (hint, start_position)
         } else {
-            FIRST_WAL_ENTRY_POSITION
+            (0, FIRST_WAL_ENTRY_POSITION)
         };
 
-        let (first_gap, existing) = scan_first_gap_from(
+        discover_gap_from_hint(
             self.storage.as_ref(),
             &self.wal_dir,
             self.shard_id,
+            hint,
             start_position,
+            mode,
         )
-        .await?;
-        Ok((first_gap, Some(existing)))
+        .await
     }
 
     /// Find the next free WAL position: refresh manifest from storage, verify
@@ -1975,7 +2033,9 @@ impl WalAppender {
     /// a subsequent `ShardWriter` takeover would otherwise truncate at the hole).
     /// On a normal gap-free WAL, performs zero extra PUTs.
     async fn discover_next_position(&self) -> Result<u64> {
-        let (first_gap, existing) = self.discover_fence_position().await?;
+        let (first_gap, existing, _) = self
+            .discover_fence_position(DiscoveryMode::Standard)
+            .await?;
         let Some(highest) = self
             .find_highest_post_gap_entry(first_gap, existing.as_ref())
             .await?
@@ -2075,7 +2135,7 @@ impl WalTailer {
     /// On success, records the position as this tailer's cursor.
     pub async fn read_entry(&self, entry_position: u64) -> Result<Option<WalReadEntry>> {
         Ok(self
-            .read_entry_with_size(entry_position)
+            .read_entry_with_size(entry_position, None)
             .await?
             .map(|(entry, _)| entry))
     }
@@ -2083,7 +2143,26 @@ impl WalTailer {
     async fn read_entry_with_size(
         &self,
         entry_position: u64,
+        frontier_bytes: Option<usize>,
     ) -> Result<Option<(WalReadEntry, u64)>> {
+        let Some(bytes) = self.read_entry_bytes(entry_position).await? else {
+            return Ok(None);
+        };
+        let len = bytes.len() as u64;
+        if let Some(frontier_bytes) = frontier_bytes {
+            prefetch::check_ipc(
+                self.shard_id,
+                entry_position,
+                Cursor::new(&bytes),
+                bytes.len(),
+                frontier_bytes,
+            )?;
+        }
+        self.decode_entry(entry_position, Cursor::new(bytes))
+            .map(|entry| Some((entry, len)))
+    }
+
+    async fn read_entry_bytes(&self, entry_position: u64) -> Result<Option<Bytes>> {
         let path = self
             .wal_dir
             .clone()
@@ -2104,9 +2183,7 @@ impl WalTailer {
                 path, self.shard_id, e
             ))
         })?;
-        let len = bytes.len() as u64;
-        self.decode_entry(entry_position, Cursor::new(bytes))
-            .map(|entry| Some((entry, len)))
+        Ok(Some(bytes))
     }
 
     fn decode_entry(
@@ -2173,6 +2250,7 @@ impl WalTailer {
         &self,
         replay_after: u64,
         fence_position: Option<u64>,
+        frontier_bytes: Option<usize>,
     ) -> Result<BoundaryEpochAnchor> {
         let mut at_or_below = Vec::new();
         let mut has_higher_excluding_fence = false;
@@ -2198,7 +2276,7 @@ impl WalTailer {
         at_or_below.sort_unstable_by(|a, b| b.cmp(a));
         let mut max_epoch: Option<u64> = None;
         for pos in at_or_below {
-            if let Some(entry) = self.read_entry(pos).await? {
+            if let Some((entry, _)) = self.read_entry_with_size(pos, frontier_bytes).await? {
                 max_epoch =
                     Some(max_epoch.map_or(entry.writer_epoch, |m| m.max(entry.writer_epoch)));
             }
@@ -2215,7 +2293,14 @@ impl WalTailer {
     }
 
     async fn probe_forward(&self, hint: u64) -> Result<Option<u64>> {
-        probe_forward_from(self.storage.as_ref(), &self.wal_dir, self.shard_id, hint).await
+        probe_forward_from(
+            self.storage.as_ref(),
+            &self.wal_dir,
+            self.shard_id,
+            hint,
+            MAX_CURSOR_PROBE,
+        )
+        .await
     }
 }
 
@@ -2611,17 +2696,31 @@ async fn atomic_put(
 }
 
 /// Probe forward from a hint position to find the next unwritten position.
-/// Returns `None` if the hint position itself doesn't exist (stale hint).
+/// Returns `None` if the hint is stale or no gap was found within the probe limit.
 async fn probe_forward_from(
     storage: &Storage,
     wal_dir: &Path,
     shard_id: Uuid,
     hint: u64,
+    max_probe_distance: u64,
 ) -> Result<Option<u64>> {
+    match probe_forward_from_outcome(storage, wal_dir, shard_id, hint, max_probe_distance).await? {
+        ProbeOutcome::FoundGap(pos) => Ok(Some(pos)),
+        ProbeOutcome::HintMissing | ProbeOutcome::Exhausted { .. } => Ok(None),
+    }
+}
+
+async fn probe_forward_from_outcome(
+    storage: &Storage,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    hint: u64,
+    max_probe_distance: u64,
+) -> Result<ProbeOutcome> {
     let path = wal_dir.clone().join(wal_entry_filename(hint));
     match storage.stat(&path).await {
         Ok(_) => {}
-        Err(lance_io::storage::Error::NotFound { .. }) => return Ok(None),
+        Err(lance_io::storage::Error::NotFound { .. }) => return Ok(ProbeOutcome::HintMissing),
         Err(e) => {
             return Err(Error::io(format!(
                 "failed to check WAL entry {} for shard {}: {}",
@@ -2629,12 +2728,17 @@ async fn probe_forward_from(
             )));
         }
     }
-    let mut pos = hint + 1;
-    while pos - hint <= MAX_CURSOR_PROBE {
+    let mut last_existing = hint;
+    for offset in 1..=max_probe_distance {
+        let pos = hint
+            .checked_add(offset)
+            .ok_or_else(|| Error::io(format!("WAL position overflow for shard {shard_id}")))?;
         let p = wal_dir.clone().join(wal_entry_filename(pos));
         match storage.stat(&p).await {
-            Ok(_) => pos += 1,
-            Err(lance_io::storage::Error::NotFound { .. }) => return Ok(Some(pos)),
+            Ok(_) => last_existing = pos,
+            Err(lance_io::storage::Error::NotFound { .. }) => {
+                return Ok(ProbeOutcome::FoundGap(pos));
+            }
             Err(e) => {
                 return Err(Error::io(format!(
                     "failed to check WAL entry {} for shard {}: {}",
@@ -2643,18 +2747,151 @@ async fn probe_forward_from(
             }
         }
     }
+    Ok(ProbeOutcome::Exhausted { last_existing })
+}
+
+/// Probe `after_pos + 1 ..= after_pos + max_probe_distance` in bounded concurrent
+/// batches while preserving exact lowest-missing-position and error ordering.
+async fn probe_forward_batched(
+    storage: &Storage,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    after_pos: u64,
+    max_probe_distance: u64,
+    concurrency: usize,
+) -> Result<Option<u64>> {
+    let width = concurrency.max(1) as u64;
+    let mut cursor = after_pos;
+    let mut remaining = max_probe_distance;
+    while remaining > 0 {
+        let first = cursor
+            .checked_add(1)
+            .ok_or_else(|| Error::io(format!("WAL position overflow for shard {shard_id}")))?;
+        let max_in_batch = remaining.min(width);
+        let mut positions = Vec::with_capacity(max_in_batch as usize);
+        positions.push(first);
+        for step in 1..max_in_batch {
+            let Some(pos) = first.checked_add(step) else {
+                break;
+            };
+            positions.push(pos);
+        }
+        let batch_len = positions.len() as u64;
+        let results = futures::future::join_all(positions.into_iter().map(|pos| async move {
+            let p = wal_dir.clone().join(wal_entry_filename(pos));
+            (pos, storage.stat(&p).await)
+        }))
+        .await;
+        for (pos, res) in results {
+            match res {
+                Ok(_) => cursor = pos,
+                Err(lance_io::storage::Error::NotFound { .. }) => return Ok(Some(pos)),
+                Err(e) => {
+                    return Err(Error::io(format!(
+                        "failed to check WAL entry {} for shard {}: {}",
+                        pos, shard_id, e
+                    )));
+                }
+            }
+        }
+        remaining -= batch_len;
+    }
     Ok(None)
 }
 
+/// Discover the first missing WAL position from a manifest hint and replay floor.
+///
+/// Only a completed directory listing is ever returned as `Some(existing)`.
+/// When `mode == DiscoveryMode::StartupCappedList` and total listed objects exceed
+/// `max_startup_list_entries`, listing is aborted immediately and forward probing
+/// resumes in bounded concurrent batches so takeover cost follows the live tail
+/// rather than lifetime retained WAL history.
+async fn discover_gap_from_hint(
+    storage: &Storage,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    hint: u64,
+    start_position: u64,
+    mode: DiscoveryMode,
+) -> Result<(u64, Option<std::collections::HashSet<u64>>, bool)> {
+    let mut list_capped = false;
+    if hint > 0 {
+        let initial_limit = match mode {
+            DiscoveryMode::Standard => MAX_CURSOR_PROBE,
+            DiscoveryMode::StartupCappedList { .. } | DiscoveryMode::StartupProbingOnly => {
+                MAX_STARTUP_CURSOR_PROBE
+            }
+        };
+        match probe_forward_from_outcome(storage, wal_dir, shard_id, hint, initial_limit).await? {
+            ProbeOutcome::FoundGap(first_gap) => return Ok((first_gap, None, false)),
+            ProbeOutcome::HintMissing => {}
+            ProbeOutcome::Exhausted { last_existing } => {
+                if let DiscoveryMode::StartupCappedList { max_list_entries } = mode {
+                    if let Some((first_gap, existing)) = scan_first_gap_from_capped(
+                        storage,
+                        wal_dir,
+                        shard_id,
+                        start_position,
+                        Some(max_list_entries),
+                    )
+                    .await?
+                    {
+                        return Ok((first_gap, Some(existing), false));
+                    }
+                    list_capped = true;
+                }
+                if mode != DiscoveryMode::Standard {
+                    let remaining = MAX_CURSOR_PROBE.saturating_sub(initial_limit);
+                    if remaining > 0
+                        && let Some(first_gap) = probe_forward_batched(
+                            storage,
+                            wal_dir,
+                            shard_id,
+                            last_existing,
+                            remaining,
+                            STARTUP_RESUME_PROBE_CONCURRENCY,
+                        )
+                        .await?
+                    {
+                        return Ok((first_gap, None, list_capped));
+                    }
+                }
+            }
+        }
+    }
+
+    let (first_gap, existing) =
+        scan_first_gap_from(storage, wal_dir, shard_id, start_position).await?;
+    Ok((first_gap, Some(existing), list_capped))
+}
+
 /// Scan `wal_dir` and return the smallest missing WAL position `>= start_position`
-/// together with the full set of existing WAL positions observed.
+/// together with the observed positions at or above the replay floor.
 async fn scan_first_gap_from(
     storage: &Storage,
     wal_dir: &Path,
     shard_id: Uuid,
     start_position: u64,
 ) -> Result<(u64, std::collections::HashSet<u64>)> {
+    scan_first_gap_from_capped(storage, wal_dir, shard_id, start_position, None)
+        .await?
+        .ok_or_else(|| {
+            Error::io(format!(
+                "unbounded WAL directory scan ended without result for shard {shard_id}"
+            ))
+        })
+}
+
+async fn scan_first_gap_from_capped(
+    storage: &Storage,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    start_position: u64,
+    max_entries: Option<usize>,
+) -> Result<Option<(u64, std::collections::HashSet<u64>)>> {
+    let floor = start_position.max(FIRST_WAL_ENTRY_POSITION);
     let mut existing = std::collections::HashSet::new();
+    let mut seen = 0usize;
     let mut stream = storage.list(Some(wal_dir));
     while let Some(item) = stream.next().await {
         let meta = item.map_err(|e| {
@@ -2663,20 +2900,27 @@ async fn scan_first_gap_from(
                 shard_id, e
             ))
         })?;
+        seen += 1;
+        if let Some(limit) = max_entries
+            && seen > limit
+        {
+            return Ok(None);
+        }
         if let Some(filename) = meta.location.filename()
             && let Some(position) = parse_bit_reversed_filename(filename)
+            && position >= floor
         {
             existing.insert(position);
         }
     }
 
-    let mut pos = start_position.max(FIRST_WAL_ENTRY_POSITION);
+    let mut pos = floor;
     while existing.contains(&pos) {
         pos = pos
             .checked_add(1)
             .ok_or_else(|| Error::io(format!("WAL position overflow for shard {}", shard_id)))?;
     }
-    Ok((pos, existing))
+    Ok(Some((pos, existing)))
 }
 
 async fn scan_next_position(storage: &Storage, wal_dir: &Path, shard_id: Uuid) -> Result<u64> {
@@ -2737,6 +2981,115 @@ mod tests {
         let uri = format!("file://{}", temp_dir.path().display());
         let (store, path) = Storage::from_uri(&uri).await.unwrap();
         (store, path, temp_dir)
+    }
+
+    #[tokio::test]
+    async fn startup_probe_limit_preserves_gap_and_post_gap_positions() {
+        let store = Storage::memory();
+        let dir = Path::from("wal");
+        for position in [1, 2, 8, 9, 10, 11, 13, 16] {
+            store
+                .put_payload(
+                    &dir.clone().join(wal_entry_filename(position)),
+                    Bytes::new().into(),
+                )
+                .await
+                .unwrap();
+        }
+        let shard = Uuid::nil();
+        assert_eq!(
+            probe_forward_from(&store, &dir, shard, 8, MAX_STARTUP_CURSOR_PROBE)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            probe_forward_from(&store, &dir, shard, 9, MAX_STARTUP_CURSOR_PROBE)
+                .await
+                .unwrap(),
+            Some(12)
+        );
+        let (gap, positions) = scan_first_gap_from(&store, &dir, shard, 8).await.unwrap();
+        assert_eq!(gap, 12);
+        assert_eq!(
+            positions,
+            std::collections::HashSet::from([8, 9, 10, 11, 13, 16])
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_capped_list_discards_partial_listing_and_preserves_first_gap() {
+        let store = Storage::memory();
+        let dir = Path::from("wal");
+        // Retained pre-watermark history 1..=50, live tail 51..=55, gap at 56, orphan at 57.
+        for position in (1..=55).chain(std::iter::once(57)) {
+            store
+                .put_payload(
+                    &dir.clone().join(wal_entry_filename(position)),
+                    Bytes::new().into(),
+                )
+                .await
+                .unwrap();
+        }
+        let shard = Uuid::nil();
+
+        // Cap below total entries (10 < 56): listing aborts, discards partial set,
+        // and resumed batched probing returns the exact first gap (56), not 58.
+        let (gap, listed, list_capped) = discover_gap_from_hint(
+            &store,
+            &dir,
+            shard,
+            50,
+            51,
+            DiscoveryMode::StartupCappedList {
+                max_list_entries: 10,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(gap, 56);
+        assert!(listed.is_none());
+        assert!(list_capped);
+
+        // Cap above total entries (100 >= 56): completed listing returns filtered positions.
+        let (gap, listed, list_capped) = discover_gap_from_hint(
+            &store,
+            &dir,
+            shard,
+            50,
+            51,
+            DiscoveryMode::StartupCappedList {
+                max_list_entries: 100,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(gap, 56);
+        assert_eq!(
+            listed.unwrap(),
+            std::collections::HashSet::from([51, 52, 53, 54, 55, 57])
+        );
+        assert!(!list_capped);
+
+        // Missing hint still falls back to a completed full listing from the replay floor.
+        let (gap, listed, list_capped) = discover_gap_from_hint(
+            &store,
+            &dir,
+            shard,
+            999,
+            51,
+            DiscoveryMode::StartupCappedList {
+                max_list_entries: 10,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(gap, 56);
+        assert_eq!(
+            listed.unwrap(),
+            std::collections::HashSet::from([51, 52, 53, 54, 55, 57])
+        );
+        assert!(!list_capped);
     }
 
     fn create_test_schema() -> Arc<Schema> {
