@@ -1986,7 +1986,7 @@ fn pass2_overlapping_runs_recovered_when_gap_split_exceeds_overlap_cap() {
 
 #[test]
 fn sorted_fallback_on_overlapping_contiguous_runs_and_fragment_offsets_matches_oracle() {
-    // Case A: 20 genuinely overlapping ContiguousRuns (duplicate row addresses) -> Sorted via k-way merge.
+    // Case A: 20 genuinely overlapping ContiguousRuns (duplicate row addresses) -> Sorted via in-place sort.
     let mut raw_dup = Vec::new();
     for run_i in 0..20u64 {
         for off in 0..256u64 {
@@ -1994,7 +1994,7 @@ fn sorted_fallback_on_overlapping_contiguous_runs_and_fragment_offsets_matches_o
         }
     }
     // Case B: 60 genuinely overlapping FragmentOffsets runs across 3 fragments
-    // (20 overlapping monotonic runs > MAX_OVERLAPPING_LOOKUP_RUNS) -> Sorted via per-fragment bucket sort.
+    // (20 overlapping monotonic runs > MAX_OVERLAPPING_LOOKUP_RUNS) -> Sorted via in-place sort.
     let mut raw_frag = Vec::new();
     for run_i in 0..60u64 {
         for off in 0..100u64 {

@@ -48,6 +48,20 @@ pub(in crate::scalar::inverted) struct AddressLookupRun {
 const _: () = assert!(std::mem::size_of::<AddressLookupRun>() <= 32);
 
 #[inline]
+fn collect_live_doc_ids(
+    sparse_live: Option<&RoaringBitmap>,
+    total_len: usize,
+    live_len: usize,
+) -> Vec<u32> {
+    let mut doc_ids = Vec::with_capacity(live_len);
+    match sparse_live {
+        Some(live_docs) => doc_ids.extend(live_docs.iter()),
+        None => doc_ids.extend(0..total_len as u32),
+    }
+    doc_ids
+}
+
+#[inline]
 fn push_bounded_run(
     runs: &mut Vec<AddressLookupRun>,
     run_cap: usize,
@@ -627,19 +641,13 @@ impl AddressDocIdLookup {
                     // Free run metadata before allocating the `4 * live_len` permutation
                     // so peak build memory stays strictly `<= 4 * live_len` bytes.
                     drop(lookup_runs);
-                    let mut doc_ids = match sparse_live {
-                        Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
-                        None => (0..projection.len() as u32).collect::<Vec<_>>(),
-                    };
+                    let mut doc_ids = collect_live_doc_ids(sparse_live, projection.len(), live_len);
                     doc_ids.sort_unstable_by_key(|&doc_id| {
                         (projection.stored_address(doc_id as usize), doc_id)
                     });
                     return Self::Sorted(doc_ids.into_boxed_slice());
                 } else {
-                    let mut doc_ids = match sparse_live {
-                        Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
-                        None => (0..projection.len() as u32).collect::<Vec<_>>(),
-                    };
+                    let mut doc_ids = collect_live_doc_ids(sparse_live, projection.len(), live_len);
                     doc_ids.sort_unstable_by_key(|&doc_id| {
                         (projection.stored_address(doc_id as usize), doc_id)
                     });
@@ -872,12 +880,9 @@ impl AddressDocIdLookup {
             drop(rev_runs);
         }
 
-        // `Sorted` fallback: strictly `<= 4 * live_len` bytes (in-place sort,
-        // zero concurrent scratch allocations alongside `doc_ids`).
-        let mut doc_ids = match sparse_live {
-            Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
-            None => (0..projection.len() as u32).collect::<Vec<_>>(),
-        };
+        // `Sorted` fallback: strictly `<= 4 * live_len` bytes (exact capacity,
+        // in-place sort, zero concurrent scratch allocations alongside `doc_ids`).
+        let mut doc_ids = collect_live_doc_ids(sparse_live, projection.len(), live_len);
         match addresses {
             CompactRowAddresses::FragmentOffsets { spans, offsets } if spans.len() == 1 => {
                 doc_ids.sort_unstable_by_key(|&doc_id| (offsets[doc_id as usize], doc_id));
@@ -1260,7 +1265,7 @@ impl AddressDocIdLookup {
         }
     }
 
-    pub(super) fn matching_doc_ids(
+    fn matching_doc_ids_raw(
         &self,
         projection: &ResidentAddressProjection,
         addresses: &RowAddrTreeMap,
@@ -1284,6 +1289,15 @@ impl AddressDocIdLookup {
                 }
             }
         }
+        selected
+    }
+
+    pub(super) fn matching_doc_ids(
+        &self,
+        projection: &ResidentAddressProjection,
+        addresses: &RowAddrTreeMap,
+    ) -> RoaringBitmap {
+        let mut selected = self.matching_doc_ids_raw(projection, addresses);
         if !selected.is_empty()
             && !matches!(self, Self::Identity | Self::Sorted(_))
             && let Some(live) = projection.projection.live_docs.as_deref()
@@ -1346,7 +1360,8 @@ impl AddressDocIdLookup {
                 DocVisibility::Selected(Arc::new(self.matching_doc_ids(projection, allowed)))
             }
             RowAddrMask::BlockList(blocked) => {
-                let blocked = self.matching_doc_ids(projection, blocked);
+                // `live - blocked` already excludes dead slots, so skip the redundant `blocked &= live`.
+                let blocked = self.matching_doc_ids_raw(projection, blocked);
                 let mut selected = (*projection.live_doc_ids()).clone();
                 selected -= &blocked;
                 DocVisibility::Selected(Arc::new(selected))

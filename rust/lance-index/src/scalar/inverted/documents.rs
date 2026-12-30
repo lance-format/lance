@@ -5580,11 +5580,14 @@ fn required_u32_column<'a>(
 
 /// Open a strictly memory-bounded document batch stream over `0..num_docs`.
 ///
-/// Readers that support byte-bounded streaming (`with_batch_size_bytes -> Some`,
-/// i.e. Lance V2 `CurrentIndexReader`) stream in a single pipelined sequential
-/// I/O pass with `DOC_READ_WINDOW_ROWS` (`524_288`) rows per batch and
-/// `DOC_READ_STREAM_READAHEAD` (`2`), bounding decoded Arrow payload to
-/// `<= 12 MiB` (2-col) / `<= 8 MiB` (`u64`) / `<= 4 MiB` (`u32`).
+/// Readers that support Lance V2 streaming (`with_batch_size_bytes -> Some`,
+/// i.e. `CurrentIndexReader`) stream `0..num_docs` directly via
+/// `reader.read_range_stream(..., DOC_READ_WINDOW_ROWS, DOC_READ_STREAM_READAHEAD)`
+/// in a single coalesced pipelined S3 I/O pass without activating V2.0
+/// `batch_size_bytes` page-splitting. Because `projection` contains only
+/// fixed-width primitive columns (`ROW_ID: u64`, `NUM_TOKEN_COL: u32`), each
+/// `524_288`-row batch is deterministically `<= 6 MiB` (`<= 12 MiB` with
+/// `readahead = 2`).
 ///
 /// All other readers (V1 and custom/default `IndexReader` implementations whose
 /// default `read_range_stream` materializes the full range) fall back to on-demand
@@ -5598,8 +5601,8 @@ async fn open_bounded_doc_stream(
 ) -> Result<std::pin::Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
     use futures::StreamExt;
 
-    if let Some(bounded) = reader.with_batch_size_bytes(max_window_bytes) {
-        return bounded
+    if reader.with_batch_size_bytes(max_window_bytes).is_some() {
+        return reader
             .read_range_stream(
                 0..num_docs,
                 Some(projection),
