@@ -2345,7 +2345,150 @@ mod tests {
             }
         }
 
-        let os = Arc::new(Storage::memory().with_io_parallelism(4).unwrap());
+        #[derive(Debug)]
+        struct IoCountingStorage {
+            inner: Arc<dyn StorageBackend>,
+            read_iops: Arc<std::sync::atomic::AtomicU64>,
+            read_bytes: Arc<std::sync::atomic::AtomicU64>,
+        }
+
+        impl std::fmt::Display for IoCountingStorage {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "IoCountingStorage")
+            }
+        }
+
+        #[lance_derive::async_trait]
+        impl StorageBackend for IoCountingStorage {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> StorageResult<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> StorageResult<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> StorageResult<GetResult> {
+                let is_head = options.head;
+                let res = self.inner.get_opts(location, options).await?;
+                if !is_head {
+                    self.read_iops.fetch_add(1, Ordering::SeqCst);
+                    self.read_bytes
+                        .fetch_add(res.range.end - res.range.start, Ordering::SeqCst);
+                }
+                Ok(res)
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> StorageResult<Vec<bytes::Bytes>> {
+                let res = self.inner.get_ranges(location, ranges).await?;
+                self.read_iops
+                    .fetch_add(ranges.len() as u64, Ordering::SeqCst);
+                let bytes: u64 = res.iter().map(|b| b.len() as u64).sum();
+                self.read_bytes.fetch_add(bytes, Ordering::SeqCst);
+                Ok(res)
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
+            ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            fn list_with_offset(
+                &self,
+                prefix: Option<&Path>,
+                offset: &Path,
+            ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+                self.inner.list_with_offset(prefix, offset)
+            }
+
+            async fn list_paginated(
+                &self,
+                prefix: Option<&str>,
+                opts: PaginatedListOptions,
+            ) -> StorageResult<PaginatedListResult> {
+                self.inner.list_paginated(prefix, opts).await
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> StorageResult<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                opts: CopyOptions,
+            ) -> StorageResult<()> {
+                self.inner.copy_opts(from, to, opts).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                opts: RenameOptions,
+            ) -> StorageResult<()> {
+                self.inner.rename_opts(from, to, opts).await
+            }
+        }
+
+        #[derive(Debug)]
+        struct IoCountingWrapper {
+            read_iops: Arc<std::sync::atomic::AtomicU64>,
+            read_bytes: Arc<std::sync::atomic::AtomicU64>,
+        }
+
+        impl BackendWrapper for IoCountingWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                Arc::new(IoCountingStorage {
+                    inner: original,
+                    read_iops: self.read_iops.clone(),
+                    read_bytes: self.read_bytes.clone(),
+                })
+            }
+        }
+
+        let read_iops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let read_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut raw_os = Storage::memory().with_io_parallelism(4).unwrap();
+        raw_os.apply_wrapper(&IoCountingWrapper {
+            read_iops: read_iops.clone(),
+            read_bytes: read_bytes.clone(),
+        });
+        let os = Arc::new(raw_os);
         let dir = Path::from("prefetch_io_stats_exact");
         let store = Arc::new(LanceIndexStore::new(
             os.clone(),
@@ -2366,7 +2509,8 @@ mod tests {
 
         let cache = LanceCache::with_capacity(64 << 20);
         // Drain training I/O before measuring query 1.
-        let _ = os.io_stats_incremental();
+        read_iops.store(0, Ordering::SeqCst);
+        read_bytes.store(0, Ordering::SeqCst);
 
         let q1_metrics = IoOnlyMetrics {
             io_stats: IoStats::new(),
@@ -2381,12 +2525,13 @@ mod tests {
                 )
                 .await?;
             assert_eq!(res.row_addrs().len(), Some(1));
-            Result::Ok(index)
+            Ok::<_, lance_core::Error>(index)
         })
         .await
         .unwrap();
 
-        let q1_storage = os.io_stats_incremental();
+        let q1_backend_iops = read_iops.swap(0, Ordering::SeqCst);
+        let q1_backend_bytes = read_bytes.swap(0, Ordering::SeqCst);
         let q1_snap = q1_metrics.io_stats.snapshot();
         assert!(
             super::super::page_reader::get_cached_page_reader(&cache, BTREE_PAGES_NAME)
@@ -2397,11 +2542,11 @@ mod tests {
         assert!(q1_snap.bytes_read > 0);
         assert!(q1_snap.iops > 0);
         assert_eq!(
-            q1_snap.bytes_read, q1_storage.read_bytes,
+            q1_snap.bytes_read, q1_backend_bytes,
             "cold BTree load+search bytes_read must match actual storage bytes (including speculative prefetch)"
         );
         assert_eq!(
-            q1_snap.iops, q1_storage.read_iops,
+            q1_snap.iops, q1_backend_iops,
             "cold BTree load+search iops must match actual storage read_iops (including speculative prefetch)"
         );
 
@@ -2419,20 +2564,22 @@ mod tests {
                 )
                 .await?;
             assert_eq!(res.row_addrs().len(), Some(1));
-            Result::Ok(())
+            Ok::<_, lance_core::Error>(())
         })
         .await
         .unwrap();
 
-        let q2_storage = os.io_stats_incremental();
+        let q2_backend_iops = read_iops.swap(0, Ordering::SeqCst);
+        let q2_backend_bytes = read_bytes.swap(0, Ordering::SeqCst);
         let q2_snap = q2_metrics.io_stats.snapshot();
         assert!(q2_snap.bytes_read > 0);
         assert!(q2_snap.iops > 0);
-        assert_eq!(q2_snap.bytes_read, q2_storage.read_bytes);
-        assert_eq!(q2_snap.iops, q2_storage.read_iops);
+        assert_eq!(q2_snap.bytes_read, q2_backend_bytes);
+        assert_eq!(q2_snap.iops, q2_backend_iops);
+        let q1_after = q1_metrics.io_stats.snapshot();
         assert_eq!(
-            q1_metrics.io_stats.snapshot(),
-            q1_snap,
+            (q1_after.iops, q1_after.requests, q1_after.bytes_read),
+            (q1_snap.iops, q1_snap.requests, q1_snap.bytes_read),
             "cached prefetched reader must remain unbound and never leak query 2 I/O into query 1"
         );
     }

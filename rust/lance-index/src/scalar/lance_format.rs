@@ -6620,7 +6620,7 @@ mod tests {
                 },
             )
             .await?;
-            let reader = CurrentIndexReader(reader, 0);
+            let reader = CurrentIndexReader(reader, 0, false);
             let split = reader.read_range_stream(0..4, None, 4, 1).await?;
             assert!(split.try_collect::<Vec<_>>().await?.len() > 1);
             Arc::new(reader)
