@@ -2930,16 +2930,13 @@ impl DatasetIndexExt for Dataset {
                         .await?,
                 );
             }
-            merge_stage.complete();
-
-            let remap_stage = stages.start("remap_frag_reuse");
             let (catchup_results, catchup_local_built, preserve_order_names) =
                 crate::dataset::optimize::remapping::plan_and_build_frag_reuse_catchup(
                     self, &options, &merged,
                 )
                 .await?;
             merged.extend(catchup_results);
-            remap_stage.complete();
+            merge_stage.complete();
 
             // Without results this still commits when MemWAL catch-up needs it.
             let commit_stage = stages.start("commit");
