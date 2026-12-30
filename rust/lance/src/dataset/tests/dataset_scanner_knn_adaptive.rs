@@ -3,7 +3,7 @@
 
 //! Batch KNN with adaptive nprobes: the shared-scan path must match single-query search.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::Int32Type;
@@ -13,6 +13,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
     RecordBatchIterator, UInt64Array,
 };
+use arrow_schema::{DataType, Field as ArrowField};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{displayable, projection::ProjectionExec};
@@ -1251,9 +1252,8 @@ async fn test_batch_knn_adaptive_distance_range_matches_single(
 }
 
 /// When the prefilter allows `k` rows or fewer, late search can return the
-/// allowed rows it has not reached at an infinite distance instead of probing
-/// further. Those rows are never scored, so a distance range cannot drop them,
-/// and a query with a range must probe for them instead.
+/// allowed rows it has not reached instead of probing further. It does not apply
+/// a distance range to them, so a query with a range must probe for them instead.
 #[tokio::test]
 async fn test_knn_adaptive_fewer_than_k_match_keeps_distance_range() {
     let dataset = adaptive_batch_dataset("IVF_FLAT", false, MetricType::L2).await;
@@ -1321,10 +1321,159 @@ async fn test_knn_adaptive_fewer_than_k_match_keeps_distance_range() {
     }
 }
 
+/// When the prefilter allows `k` rows or fewer, late search returns the allowed
+/// rows it has not reached without probing for them. It must give each the
+/// distance a flat search does, on the scale of the index's own distances.
+async fn check_unprobed_rows_are_scored(
+    dataset: &Dataset,
+    queries: &FixedSizeListArray,
+    metric: MetricType,
+) {
+    let k = 10;
+    // One row in 500: matches in every fragment, fewer than k in total.
+    let filter = Some("i % 500 = 3");
+    let scan = |query: &dyn Array, maximum_nprobes, use_index| {
+        let mut scan = dataset.scan();
+        configure_adaptive_scan(&mut scan, query, k, filter, maximum_nprobes, use_index);
+        scan.distance_metric(metric);
+        scan
+    };
+    // Late search starts after the nearest partition of each segment.
+    let late_search = async |query: &dyn Array| {
+        let mut scan = scan(query, None, true);
+        scan.search_effort(0.0).unwrap();
+        scan.try_into_batch().await.unwrap()
+    };
+    let distances_by_row = |batch: &RecordBatch| {
+        let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+        assert!(distances.is_sorted(), "rows out of order: {distances:?}");
+        let rows = batch["i"].as_primitive::<Int32Type>().values();
+        let by_row: HashMap<_, _> = rows
+            .iter()
+            .copied()
+            .zip(distances.iter().copied())
+            .collect();
+        assert_eq!(by_row.len(), rows.len(), "a row came back twice: {rows:?}");
+        by_row
+    };
+
+    let batch = late_search(queries).await;
+    let mut num_unprobed = 0;
+    for query_index in 0..queries.len() {
+        let query = queries.value(query_index);
+        let flat = scan(&query, None, false).try_into_batch().await.unwrap();
+        let mut expected = distances_by_row(&flat);
+        let probed = scan(&query, Some(1), true).try_into_batch().await.unwrap();
+        let probed = distances_by_row(&probed);
+        num_unprobed += expected.len() - probed.len();
+        // A probed row keeps the distance the index gives it.
+        expected.extend(probed);
+
+        let single = late_search(&query).await;
+        let batch_rows = rows_for_query(&batch, query_index);
+        for (search, found) in [("single", &single), ("batch", &batch_rows)] {
+            let found = distances_by_row(found);
+            assert_eq!(found.len(), expected.len(), "{search} query {query_index}");
+            for (row, expected) in &expected {
+                approx::assert_relative_eq!(found[row], *expected, max_relative = 1e-3);
+            }
+        }
+    }
+    assert!(
+        num_unprobed > 0,
+        "every matching row was in a probed partition"
+    );
+}
+
+#[rstest]
+#[case::flat_l2("IVF_FLAT", MetricType::L2, false)]
+#[case::flat_cosine("IVF_FLAT", MetricType::Cosine, true)]
+#[case::flat_dot("IVF_FLAT", MetricType::Dot, false)]
+#[case::pq_l2("IVF_PQ", MetricType::L2, true)]
+#[case::pq_cosine("IVF_PQ", MetricType::Cosine, false)]
+#[case::pq_dot("IVF_PQ", MetricType::Dot, false)]
+#[case::sq_cosine("IVF_SQ", MetricType::Cosine, true)]
+#[case::rq_cosine("IVF_RQ", MetricType::Cosine, false)]
+#[case::rq_dot("IVF_RQ", MetricType::Dot, true)]
+#[tokio::test]
+async fn test_knn_adaptive_fewer_than_k_match_scores_unprobed_rows(
+    #[case] index_type: &str,
+    #[case] metric: MetricType,
+    #[case] is_multi_delta: bool,
+) {
+    let dataset = adaptive_batch_dataset(index_type, is_multi_delta, metric).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(adaptive_batch_queries(&dataset).await),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    check_unprobed_rows_are_scored(&dataset, &queries, metric).await;
+}
+
+/// An index over `Int8` vectors is searched with a `Float32` query.
+#[rstest]
+#[case::int8_pq(
+    DataType::Int8,
+    VectorIndexParams::ivf_pq(16, 8, 4, MetricType::L2, 10)
+)]
+#[case::int8_rq(DataType::Int8, VectorIndexParams::ivf_rq(16, 8, MetricType::Dot))]
+#[case::float16_flat(DataType::Float16, VectorIndexParams::ivf_flat(16, MetricType::L2))]
+#[case::float64_flat(DataType::Float64, VectorIndexParams::ivf_flat(16, MetricType::L2))]
+#[tokio::test]
+async fn test_knn_adaptive_fewer_than_k_match_scores_unprobed_element_types(
+    #[case] element_type: DataType,
+    #[case] params: VectorIndexParams,
+) {
+    let vector_type = DataType::FixedSizeList(
+        Arc::new(ArrowField::new("item", element_type, true)),
+        ADAPTIVE_DIM as i32,
+    );
+    let vectors = |num_vectors: usize, shift: usize| {
+        let values = (0..num_vectors * ADAPTIVE_DIM)
+            .map(|i| ((i + shift) * 7919 % 251) as f32 - 125.0)
+            .collect::<Vec<_>>();
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(values),
+            ADAPTIVE_DIM as i32,
+        )
+        .unwrap();
+        arrow_cast::cast(&vectors, &vector_type).unwrap()
+    };
+    let rows = RecordBatch::try_from_iter([
+        (
+            "i",
+            Arc::new(Int32Array::from_iter_values(0..2000)) as ArrayRef,
+        ),
+        ("vec", vectors(2000, 0)),
+    ])
+    .unwrap();
+    let schema = rows.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(rows)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx".into()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    let queries = vectors(ADAPTIVE_QUERIES, 3);
+    check_unprobed_rows_are_scored(&dataset, queries.as_fixed_size_list(), params.metric_type)
+        .await;
+}
+
 /// A row with a null vector has no index entry, so probing never reaches it.
 /// When the prefilter allows `k` rows or fewer, late search returns the allowed
-/// rows it has not reached without scoring them; it must leave out those
-/// without a vector, as a flat search does.
+/// rows it has not reached without probing for them; it must leave out
+/// those without a vector, as a flat search does.
 #[rstest]
 #[tokio::test]
 async fn test_knn_adaptive_fewer_than_k_match_skips_null_vectors(

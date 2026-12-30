@@ -71,7 +71,7 @@ use lance_index::vector::quantizer::Quantizer;
 use lance_index::vector::segment_ef::{SegmentEfPolicy, SegmentRows, segment_efs};
 use lance_index::vector::{
     ApproxMode, DIST_COL, INDEX_UUID_COLUMN, PART_ID_COLUMN, PartitionSearchControl, Query,
-    VectorIndex, flat::compute_distance,
+    VectorIndex,
 };
 use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_arrow;
@@ -1151,6 +1151,64 @@ impl UnseenRowSource {
             })
             .await
     }
+
+    /// Score the allowed rows that the fewer-than-k shortcut found unprobed against
+    /// each query vector of `keys`.
+    ///
+    /// They are ranked by distance against the rows of the probed partitions,
+    /// against unindexed rows and, in a multivector search, summed with the
+    /// distances to the query's other vectors. So each gets its exact distance, on
+    /// the scale `index` reports its own distances in.
+    ///
+    /// A vector index has no entry for a row it could not index. No vector search
+    /// matches such a row, so it is left out here too. See [`indexable_vectors`].
+    async fn score(
+        &self,
+        column: &str,
+        identifiers: &[u64],
+        keys: Vec<ArrayRef>,
+        index: &dyn VectorIndex,
+    ) -> Result<Vec<Vec<(f32, u64)>>> {
+        if identifiers.is_empty() {
+            return Ok(vec![Vec::new(); keys.len()]);
+        }
+        // The take may omit or reorder rows, so go by the identity it returns.
+        let (identifiers, batch) =
+            take_unseen_vectors(&self.dataset, column, identifiers, self.address_domain).await?;
+        let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
+        let metric = index.metric_type();
+        let (native_scale, _) = vector_index_distance_scales(metric, [index.index_type()], []);
+        spawn_cpu(move || {
+            let indexable = indexable_vectors(&vectors, metric)?;
+            // An index over Int8 vectors is searched with Float32 keys.
+            let vectors = match keys.first() {
+                Some(key) => cast(
+                    &vectors,
+                    &with_element_type(vectors.data_type(), key.data_type()),
+                )?,
+                None => vectors,
+            };
+            keys.iter()
+                .map(|key| -> Result<Vec<(f32, u64)>> {
+                    let distances: Float32Array = match vectors.as_list_opt::<i32>() {
+                        Some(vectors) => metric.multivec(key, vectors)?.into(),
+                        None => metric.batch(key, vectors.as_fixed_size_list())?,
+                    };
+                    Ok(distances
+                        .iter()
+                        .zip(identifiers.values())
+                        .zip(&indexable)
+                        .filter_map(|((distance, identifier), is_indexable)| {
+                            let distance =
+                                distance.filter(|distance| *is_indexable && !distance.is_nan())?;
+                            Some((distance * native_scale, *identifier))
+                        })
+                        .collect())
+                })
+                .collect()
+        })
+        .await
+    }
 }
 
 /// When late search stops for one query, given how many rows the prefilter allows.
@@ -1174,8 +1232,8 @@ impl LateSearchBudget {
         }
     }
 
-    /// Record whether `query` has a distance range. The rows the shortcut
-    /// returns are never scored, so they cannot be checked against one.
+    /// Record whether `query` has a distance range. The shortcut does not apply
+    /// one to the rows it returns, so such a query probes for them.
     fn with_distance_range_of(mut self, query: &Query) -> Self {
         self.has_distance_range = query.lower_bound.is_some() || query.upper_bound.is_some();
         self
@@ -1210,48 +1268,18 @@ impl LateSearchBudget {
     }
 }
 
-/// Those of `identifiers` whose vector in `column` an index with `metric` can
-/// hold, in their original order.
-///
-/// A vector index has no entry for a row it could not index, so probing never
-/// reaches one. The fewer-than-k shortcut returns the prefilter rows that
-/// probing has not reached without scoring them, so it must drop these first:
-/// no vector search matches a row the index left out. See
-/// [`indexable_vectors`] for which rows those are.
-///
-/// `identifiers` are whatever the segment stores, and `address_domain` says
-/// which that is. They are read and joined in that same domain and returned
-/// in it, so the shortcut hands the rest of the pipeline the identifiers it
-/// already works in. Reading a stored address as if it were a row id resolves
-/// to a different row, or to none at all -- which here looks exactly like a
-/// row whose vector is null, so every allowed row past the first fragment
-/// would silently vanish.
-async fn retain_rows_with_vectors(
-    dataset: &Dataset,
-    column: &str,
-    identifiers: Vec<u64>,
-    address_domain: bool,
-    metric: DistanceType,
-) -> Result<Vec<u64>> {
-    if identifiers.is_empty() {
-        return Ok(identifiers);
+/// `vector_type`, a vector or a list of vectors, with elements of type `element`.
+fn with_element_type(vector_type: &DataType, element: &DataType) -> DataType {
+    let replace = |field: &Field, data_type| Arc::new(field.clone().with_data_type(data_type));
+    match vector_type {
+        DataType::List(item) => {
+            DataType::List(replace(item, with_element_type(item.data_type(), element)))
+        }
+        DataType::FixedSizeList(item, dim) => {
+            DataType::FixedSizeList(replace(item, element.clone()), *dim)
+        }
+        other => other.clone(),
     }
-    let (returned, batch) =
-        take_unseen_vectors(dataset, column, &identifiers, address_domain).await?;
-    let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
-    let indexable = indexable_vectors(&vectors, metric)?;
-    // Join on the returned identity: a take may omit or reorder rows.
-    let with_vectors = returned
-        .values()
-        .iter()
-        .enumerate()
-        .filter(|(row, _)| indexable[*row])
-        .map(|(_, identifier)| *identifier)
-        .collect::<HashSet<_>>();
-    Ok(identifiers
-        .into_iter()
-        .filter(|identifier| with_vectors.contains(identifier))
-        .collect())
 }
 
 /// For each row of `vectors`, whether an index with `metric` holds an entry
@@ -1317,7 +1345,12 @@ fn is_all_finite(values: &dyn Array) -> bool {
 /// Read `column` for `identifiers`, returning the identifier of each row read
 /// along with the batch holding its vectors.
 ///
-/// See [`retain_rows_with_vectors`] for the domain of the identifiers.
+/// `identifiers` are whatever the segment stores, and `address_domain` says which
+/// that is. They are read and joined in that same domain and returned in it, so the
+/// shortcut hands the rest of the pipeline the identifiers it already works in.
+/// Reading a stored address as if it were a row id resolves to a different row, or
+/// to none at all -- which here looks exactly like a row whose vector is null, so
+/// every allowed row past the first fragment would silently vanish.
 async fn take_unseen_vectors(
     dataset: &Dataset,
     column: &str,
@@ -1349,47 +1382,6 @@ async fn take_unseen_vectors(
         .as_primitive::<UInt64Type>()
         .clone();
     Ok((returned, batch))
-}
-
-/// Score the multivector rows that the fewer-than-k shortcut found unprobed.
-///
-/// This search is for one query vector, and its distances are summed with those
-/// of the query's other vectors into the distance of a row. An unscored row
-/// would turn that sum infinite whatever the other vectors found, so these rows
-/// get their real distance, on the scale `index` reports its own distances in.
-/// Rows without a vector are dropped.
-async fn score_unseen_multivectors(
-    dataset: &Dataset,
-    column: &str,
-    identifiers: Vec<u64>,
-    address_domain: bool,
-    index: &dyn VectorIndex,
-    query: &Query,
-) -> Result<RecordBatch> {
-    if identifiers.is_empty() {
-        return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));
-    }
-    let (returned, batch) =
-        take_unseen_vectors(dataset, column, &identifiers, address_domain).await?;
-    let metric = index.metric_type();
-    let (native_scale, _) = vector_index_distance_scales(metric, [index.index_type()], []);
-    let scored = compute_distance(query.key.clone(), metric, column, batch).await?;
-    let (distances, row_ids): (Vec<_>, Vec<_>) = scored[DIST_COL]
-        .as_primitive::<Float32Type>()
-        .iter()
-        .zip(returned.values())
-        .filter_map(|(distance, row_id)| {
-            let distance = distance.filter(|distance| !distance.is_nan())?;
-            Some((distance * native_scale, *row_id))
-        })
-        .unzip();
-    Ok(RecordBatch::try_new(
-        KNN_INDEX_SCHEMA.clone(),
-        vec![
-            Arc::new(Float32Array::from(distances)),
-            Arc::new(UInt64Array::from(row_ids)),
-        ],
-    )?)
 }
 
 /// Whether an index segment can still produce rows. A segment whose fragments all
@@ -2814,53 +2806,42 @@ impl ANNIvfSubIndexExec {
                             let initial_addrs = state.initial_ids.lock().unwrap();
                             HashSet::<_>::from_iter(initial_addrs.iter().copied())
                         };
-                        let mut not_found_addrs = prefilter_addrs
+                        let not_found_addrs = prefilter_addrs
                             .into_iter()
                             .filter(|addr| {
                                 !found_addrs.contains(addr)
                                     && seg_mask.as_ref().is_none_or(|m| m.selected(*addr))
                             })
                             .collect::<Vec<_>>();
-                        if state.distinct_rows.is_some()
-                            && let Some(source) = &state.unseen_rows
-                        {
-                            let scored = score_unseen_multivectors(
-                                &source.dataset,
-                                &query.column,
-                                not_found_addrs,
-                                source.address_domain,
-                                index.as_ref(),
-                                &query,
-                            )
-                            .await
-                            .map_err(DataFusionError::from);
-                            return stream::once(async move { scored }).boxed();
-                        }
-                        if let Some(source) = &state.unseen_rows {
-                            not_found_addrs = match retain_rows_with_vectors(
-                                &source.dataset,
-                                &query.column,
-                                not_found_addrs,
-                                source.address_domain,
-                                index.metric_type(),
-                            )
-                            .await
-                            {
-                                Ok(addrs) => addrs,
-                                Err(err) => {
-                                    return stream::once(
-                                        async move { Err(DataFusionError::from(err)) },
-                                    )
-                                    .boxed();
+                        let scored: Vec<(f32, u64)> = match &state.unseen_rows {
+                            Some(source) => {
+                                let keys = vec![query.key.clone()];
+                                let scored = source
+                                    .score(&query.column, &not_found_addrs, keys, index.as_ref())
+                                    .await;
+                                match scored {
+                                    Ok(scored) => scored.concat(),
+                                    Err(err) => {
+                                        return stream::once(async move {
+                                            Err(DataFusionError::from(err))
+                                        })
+                                        .boxed();
+                                    }
                                 }
-                            };
-                        }
-                        let not_found_addrs = UInt64Array::from(not_found_addrs);
-                        let not_found_distance =
-                            Float32Array::from_value(f32::INFINITY, not_found_addrs.len());
+                            }
+                            // Only synthetic test indices have no backing dataset.
+                            None => not_found_addrs
+                                .into_iter()
+                                .map(|addr| (f32::INFINITY, addr))
+                                .collect(),
+                        };
+                        let (distances, row_ids): (Vec<_>, Vec<_>) = scored.into_iter().unzip();
                         let not_found_batch = RecordBatch::try_new(
                             KNN_INDEX_SCHEMA.clone(),
-                            vec![Arc::new(not_found_distance), Arc::new(not_found_addrs)],
+                            vec![
+                                Arc::new(Float32Array::from(distances)),
+                                Arc::new(UInt64Array::from(row_ids)),
+                            ],
                         )
                         .unwrap();
                         return futures::stream::once(async move { Ok(not_found_batch) }).boxed();
@@ -4607,6 +4588,7 @@ mod tests {
     use lance_file::version::LanceFileVersion;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::optimize::OptimizeOptions;
+    use lance_index::vector::flat::compute_distance;
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::pq::PQBuildParams;
@@ -7757,30 +7739,47 @@ mod tests {
         assert_find_partitions_elapsed_recorded(&stats);
         assert_eq!(results.num_rows(), 20);
 
-        // Only the rows missing from the fixed-budget search should be emitted
-        // by the cheap prefilter shortcut with a placeholder distance.
-        let initial_ids = initial_results[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values();
-        for (row_id, distance) in results[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .iter()
-            .zip(results[DIST_COL].as_primitive::<Float32Type>().values())
-        {
-            if initial_ids.contains(row_id) {
-                assert!(distance.is_finite());
-            } else {
-                assert_eq!(*distance, f32::INFINITY);
-            }
-        }
-        let num_infinite_results = results[DIST_COL]
-            .as_primitive::<Float32Type>()
-            .values()
-            .iter()
-            .filter(|distance| distance.is_infinite())
-            .count();
-        assert_eq!(num_infinite_results, 20 - initial_results.num_rows());
+        // The rows missing from the fixed-budget search are emitted by the cheap
+        // prefilter shortcut, at the distance a flat search gives them.
+        let flat_results = fixture
+            .dataset
+            .scan()
+            .nearest("vector", q.as_ref(), 50)
+            .unwrap()
+            .use_index(false)
+            .prefilter(true)
+            .filter("userid < 20")
+            .unwrap()
+            .project(&Vec::<String>::new())
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let distances_by_row = |batch: &RecordBatch| {
+            batch[ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+                .zip(
+                    batch[DIST_COL]
+                        .as_primitive::<Float32Type>()
+                        .values()
+                        .iter()
+                        .copied(),
+                )
+                .collect::<HashMap<_, _>>()
+        };
+        let mut expected = distances_by_row(&flat_results);
+        expected.extend(distances_by_row(&initial_results));
+        assert_eq!(distances_by_row(&results), expected);
+        assert!(
+            results[DIST_COL]
+                .as_primitive::<Float32Type>()
+                .values()
+                .is_sorted()
+        );
 
         // If we set a refine factor then the distance should not be infinite.
         let results = fixture
@@ -8120,7 +8119,7 @@ mod tests {
     }
 
     /// Late search stops at `k` rows, or at the prefilter's row count when it
-    /// allows fewer, and returns the unseen allowed rows unscored only while
+    /// allows fewer, and returns the unseen allowed rows unprobed only while
     /// fewer than `k` rows match and some are still missing. Masks that cannot
     /// count their rows (block lists, whole fragments) leave the budget at `k`.
     #[test]

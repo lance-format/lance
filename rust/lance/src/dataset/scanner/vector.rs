@@ -1000,9 +1000,8 @@ impl Scanner {
     /// The lower bound of the ANN node, whose scores are exact distances times
     /// `scale`.
     ///
-    /// A bound that [`rq_ignores_lower_bound`] becomes `f32::MIN`, not `None`:
-    /// a search without a range can return rows it did not score, at an
-    /// infinite distance.
+    /// A bound that [`rq_ignores_lower_bound`] becomes `f32::MIN`, which excludes
+    /// no row.
     async fn ann_lower_bound(
         &self,
         query: &Query,
