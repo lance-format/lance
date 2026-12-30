@@ -45,7 +45,7 @@ from ..lance import (
 )
 from ..query import FullTextQuery, MinHashQuery, TotalHits
 from ..types import _cast_source, _coerce_source, _WriteSource
-from ..util import _normalize_index_segment_ids
+from ..util import _normalize_ignored_scalar_indices, _normalize_index_segment_ids
 
 if TYPE_CHECKING:
     import uuid
@@ -1852,10 +1852,7 @@ class ScannerBuilder:
         potentially returning more matching rows. Explicit fragment and row
         selections still apply; use them to preserve a caller-defined scan scope.
         """
-        index_names = list(index_names)
-        if any(not isinstance(name, str) or not name for name in index_names):
-            raise ValueError("ignored_scalar_indices must contain non-empty strings")
-        self._ignored_scalar_indices = index_names
+        self._ignored_scalar_indices = _normalize_ignored_scalar_indices(index_names)
         return self
 
     def ordered_index(self, mode: str) -> ScannerBuilder:

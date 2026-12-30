@@ -56,7 +56,7 @@ from .types import (
     _rebase_nested_structs,
 )
 from .udf import BatchUDF, normalize_transform
-from .util import _check_take_indices
+from .util import _check_take_indices, _normalize_ignored_scalar_indices
 
 if TYPE_CHECKING:
     from pyarrow._compute import Expression
@@ -646,7 +646,7 @@ class LanceFragment(pa.dataset.Fragment):
         ] = None,
         order_by: Optional[List[Union[ColumnOrdering, str]]] = None,
         use_scalar_index: Optional[bool] = None,
-        ignored_scalar_indices: Optional[List[str]] = None,
+        ignored_scalar_indices: Optional[Iterable[str]] = None,
         io_buffer_size: Optional[int] = None,
         late_materialization: Optional[bool | List[str]] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -698,6 +698,10 @@ class LanceFragment(pa.dataset.Fragment):
                 ColumnOrdering(order.column_name, order.ascending, order.nulls_first)
                 for order in _normalize_orderings(order_by)
             ]
+        if ignored_scalar_indices is not None:
+            ignored_scalar_indices = _normalize_ignored_scalar_indices(
+                ignored_scalar_indices
+            )
         s = self._fragment.scanner(
             batch_size=batch_size,
             filter=filter_str,
@@ -806,7 +810,7 @@ class LanceFragment(pa.dataset.Fragment):
         ] = None,
         order_by: Optional[List[Union[ColumnOrdering, str]]] = None,
         use_scalar_index: Optional[bool] = None,
-        ignored_scalar_indices: Optional[List[str]] = None,
+        ignored_scalar_indices: Optional[Iterable[str]] = None,
         io_buffer_size: Optional[int] = None,
         late_materialization: Optional[bool | List[str]] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -851,7 +855,7 @@ class LanceFragment(pa.dataset.Fragment):
         include_deleted_rows: Optional[bool] = None,
         batch_size_bytes: Optional[int] = None,
         strict_batch_size: Optional[bool] = None,
-        ignored_scalar_indices: Optional[List[str]] = None,
+        ignored_scalar_indices: Optional[Iterable[str]] = None,
     ) -> pa.Table:
         return self.scanner(
             columns=columns,
@@ -885,7 +889,7 @@ class LanceFragment(pa.dataset.Fragment):
         *,
         batch_size_bytes: Optional[int] = None,
         use_scalar_index: Optional[bool] = None,
-        ignored_scalar_indices: Optional[List[str]] = None,
+        ignored_scalar_indices: Optional[Iterable[str]] = None,
         io_buffer_size: Optional[int] = None,
         late_materialization: Optional[bool | List[str]] = None,
         include_deleted_rows: Optional[bool] = None,
