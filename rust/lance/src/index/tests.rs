@@ -72,6 +72,7 @@ use lance_table::format::IndexMetadata;
 use lance_table::io::manifest::read_manifest_indexes;
 
 mod create;
+mod fts_covered_merge_receipt;
 mod fts_lone_task_receipt;
 mod fts_pre11_stemmer;
 mod lifecycle;

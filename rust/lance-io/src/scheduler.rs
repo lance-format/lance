@@ -3600,6 +3600,24 @@ mod tests {
     fn test_scheduler_state_event_fields() {
         use tracing_mock::{expect, subscriber};
 
+        // Callsite interest is process-wide. A parallel scheduler test without a
+        // subscriber can register the enabled! callsite first and cache Interest::never()
+        // even while this thread has the mock installed.
+        const CHILD_ENV: &str = "LANCE_TEST_SCHEDULER_STATE_EVENT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "expected one successful scheduler state test: {output:?}"
+            );
+            return;
+        }
+
         let event = expect::event()
             .with_target(SCHEDULER_STATE_EVENT_TARGET)
             .at_level(tracing::Level::TRACE)

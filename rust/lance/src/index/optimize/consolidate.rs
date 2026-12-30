@@ -8,7 +8,7 @@ use crate::dataset::fragment::FileFragment;
 
 /// Whether `options` ask for a consolidation: bounded, of selected segments,
 /// or of each segment behind the current minor version.
-pub(super) fn is_consolidation(options: &OptimizeOptions) -> bool {
+pub fn is_consolidation(options: &OptimizeOptions) -> bool {
     options.max_rows_to_consolidate.is_some()
         || options.segments_to_consolidate.is_some()
         || options.max_rows_to_upgrade.is_some()

@@ -651,14 +651,20 @@ impl Dataset {
                 .fold(refresh.affected_fragments(), |acc, b| acc | b)
                 & self.fragment_bitmap().as_ref();
             // Rebuilt from rows: the output records its own minor version.
-            return super::fts_covering::rebuild_segment(
+            let segment = super::fts_covering::rebuild_segment(
                 self,
                 &source_segments[0],
                 &sources,
                 fragments,
                 progress,
             )
-            .await;
+            .await?;
+            if in_local_optimize_scope() {
+                record_written_coverage(self, &segment).await?;
+            } else {
+                record_built_coverage(self, &segment).await?;
+            }
+            return Ok(segment);
         }
 
         let v0_remapped = staged.is_none() && has_remapped_source_coverage;
@@ -853,7 +859,7 @@ impl Dataset {
     }
 
     /// Cached verified query listing plus any unverifiable logical index names.
-    pub(super) async fn load_verified_index_listing(
+    pub(crate) async fn load_verified_index_listing(
         &self,
         raw_indices: &Arc<Vec<IndexMetadata>>,
     ) -> Result<(Arc<Vec<IndexMetadata>>, BTreeSet<String>)> {
@@ -2932,11 +2938,24 @@ impl DatasetIndexExt for Dataset {
                         .await?,
                 );
             }
+            let (catchup_results, catchup_local_built, preserve_order_names) =
+                crate::dataset::optimize::remapping::plan_and_build_frag_reuse_catchup(
+                    self, &options, &merged,
+                )
+                .await?;
+            merged.extend(catchup_results);
             merge_stage.complete();
 
             // Without results this still commits when MemWAL catch-up needs it.
             let commit_stage = stages.start("commit");
-            optimize::commit_optimize_indices(self, merged, &options).await?;
+            optimize::commit_optimize_indices_with_local_built(
+                self,
+                merged,
+                catchup_local_built,
+                &preserve_order_names,
+                &options,
+            )
+            .await?;
             commit_stage.complete();
             scope.finish();
             Ok(())
