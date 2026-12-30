@@ -481,22 +481,13 @@ impl ScanTarget {
     fn wants_transaction(self) -> bool {
         matches!(self, Self::Transaction)
     }
-
-    fn is_observed(self, header: &ManifestSectionHeader) -> bool {
-        match self {
-            Self::IndexSection => header.index_section.is_some(),
-            Self::Transaction => header.transaction_section.is_some(),
-        }
-    }
 }
 
 #[derive(Default)]
 struct ManifestSectionHeader {
     index_section: Option<u64>,
     reader_feature_flags: u64,
-    seen_reader_feature_flags: bool,
     writer_feature_flags: u64,
-    seen_writer_feature_flags: bool,
     transaction_file_range: Option<Range<u64>>,
     transaction_section_deprecated: Option<u64>,
     transaction_section: Option<u64>,
@@ -910,7 +901,12 @@ async fn scan_manifest_sections_with_chunk_size(
     }
 
     let mut header = ManifestSectionHeader::default();
-    let mut seen_body_field = false;
+    // Scan all top-level fields in bounded chunks to honor protobuf
+    // last-value-wins semantics while skipping length-delimited payloads
+    // (such as schema fields and fragments) without decoding them.
+    // TODO(#13635): once the format defines single-occurrence guarantees for
+    // non-repeated manifest fields, streamed early-header manifests can stop
+    // early once both feature flag words and the target section are observed.
     while wire.remaining() != 0 {
         let (tag, kind) = wire.read_key().await?;
         if (matches!(tag, 6 | 9 | 10 | 21 | 23) && kind != WireType::Varint)
@@ -921,33 +917,9 @@ async fn scan_manifest_sections_with_chunk_size(
             )));
         }
         match tag {
-            1 | 2 => {
-                // Early termination is only safe once both feature flag words
-                // and the requested section pointer have been observed before
-                // the body. If a requested section has not appeared yet (e.g.
-                // an unindexed manifest, an external-only transaction, or a
-                // writer that places pointers after fragments), keep scanning
-                // to EOF so field order affects speed only, never correctness.
-                if reader.is_some()
-                    && header.seen_reader_feature_flags
-                    && header.seen_writer_feature_flags
-                    && target.is_observed(&header)
-                    && !seen_body_field
-                {
-                    break;
-                }
-                seen_body_field = true;
-                wire.skip_field(tag, kind).await?;
-            }
             6 => header.index_section = Some(wire.read_varint().await?),
-            9 => {
-                header.reader_feature_flags = wire.read_varint().await?;
-                header.seen_reader_feature_flags = true;
-            }
-            10 => {
-                header.writer_feature_flags = wire.read_varint().await?;
-                header.seen_writer_feature_flags = true;
-            }
+            9 => header.reader_feature_flags = wire.read_varint().await?,
+            10 => header.writer_feature_flags = wire.read_varint().await?,
             12 => {
                 let len = wire.read_varint().await?;
                 let start = wire.file_pos;
@@ -1149,12 +1121,10 @@ pub struct ManifestIndex {
 /// Read all index metadata from a manifest without decoding its fragments.
 /// A manifest without an index section returns an empty list.
 ///
-/// Large manifests with an early header stop at the first schema or fragment
-/// field once both feature flag words and `index_section` have been observed.
-/// Legacy manifests and manifests without an `index_section` scan all
-/// top-level fields without decoding fragments. Although the scan skips schema
-/// and fragment payloads, it can read much of the file when field headers are
-/// close together.
+/// Scans top-level protobuf wire fields in bounded 64 KiB chunks, skipping
+/// schema and fragment payloads without decoding them. Because protobuf allows
+/// later duplicates to override earlier values, the scan walks to the end of
+/// the message so all field orders produce the same result as a full decode.
 ///
 /// # Example
 ///
@@ -1183,8 +1153,8 @@ pub async fn read_manifest_index_metadata(
 /// only entries selected by `full` into full [`IndexMetadata`]. Unselected
 /// entries skip covering-contract validation.
 ///
-/// As with [`read_manifest_index_metadata`], legacy manifests can require
-/// multiple range reads to scan top-level fields.
+/// As with [`read_manifest_index_metadata`], this scans top-level wire fields
+/// in bounded chunks without decoding fragments.
 ///
 /// # Example
 ///
@@ -1245,8 +1215,8 @@ pub enum ManifestTransaction {
 /// An inline transaction takes precedence over a transaction file reference.
 /// For a reference, this returns the filename for the caller to resolve.
 ///
-/// As with [`read_manifest_index_metadata`], legacy manifests can require
-/// multiple range reads to scan top-level fields for the transaction offset.
+/// As with [`read_manifest_index_metadata`], this scans top-level wire fields
+/// in bounded chunks without decoding fragments.
 ///
 /// # Example
 ///
@@ -1846,7 +1816,7 @@ mod test {
             assert!(error.to_string().contains(error_message), "{error}");
         } else {
             // The scan ignores reader flags nested inside unknown groups.
-            assert!(!scanned.unwrap().header.seen_reader_feature_flags);
+            assert_eq!(scanned.unwrap().header.reader_feature_flags, 0);
         }
     }
 
@@ -4036,6 +4006,104 @@ mod test {
             );
         }
 
+        #[rstest]
+        #[case::tail_buffered(0)]
+        #[case::streamed(70 * 1024)]
+        #[tokio::test]
+        async fn test_read_manifest_sections_late_overrides(#[case] payload_size: usize) {
+            let store = Storage::memory();
+            let path = Path::from(format!("late-overrides-{payload_size}.manifest"));
+            let old_index = sample_index("old-index");
+            let live_index = sample_index("live-index");
+            let mut sections = Vec::new();
+            let old_index_pos = append_section_frame(
+                &mut sections,
+                &pb::IndexSection {
+                    indices: vec![pb::IndexMetadata::from(&old_index)],
+                }
+                .encode_to_vec(),
+            );
+            let live_index_pos = append_section_frame(
+                &mut sections,
+                &pb::IndexSection {
+                    indices: vec![pb::IndexMetadata::from(&live_index)],
+                }
+                .encode_to_vec(),
+            );
+            let old_tx_pos = append_section_frame(
+                &mut sections,
+                &transaction("old-transaction").encode_to_vec(),
+            );
+            let live_tx = transaction("live-transaction");
+            let live_tx_pos = append_section_frame(&mut sections, &live_tx.encode_to_vec());
+            let mut rest = pb::Manifest::from(&large_manifest(1, payload_size));
+            rest.index_section = Some(live_index_pos);
+            rest.transaction_section = Some(live_tx_pos);
+            let location = write_custom_manifest(
+                &store,
+                &path,
+                &sections,
+                &[
+                    encode_varint_field(9, 0),
+                    encode_varint_field(10, 0),
+                    encode_varint_field(6, old_index_pos),
+                    encode_varint_field(23, old_tx_pos),
+                    rest.encode_to_vec(),
+                ],
+            )
+            .await;
+
+            let full = read_manifest(&store, &path, location.size).await.unwrap();
+            assert_eq!(
+                read_manifest_indexes(&store, &location, &full)
+                    .await
+                    .unwrap(),
+                vec![live_index.clone()]
+            );
+            assert_eq!(full.transaction_section, Some(live_tx_pos as usize));
+
+            assert_eq!(
+                read_manifest_index_metadata(&store, &location)
+                    .await
+                    .unwrap(),
+                vec![live_index]
+            );
+            assert_eq!(
+                read_manifest_transaction(&store, &location).await.unwrap(),
+                ManifestTransaction::Inline(SemanticTransaction::try_from(live_tx).unwrap())
+            );
+
+            // A later unknown reader-flag override after fragments must still be rejected.
+            let flag_path = Path::from(format!("late-flag-override-{payload_size}.manifest"));
+            let mut flag_rest = pb::Manifest::from(&large_manifest(1, payload_size));
+            flag_rest.reader_feature_flags = FLAG_UNKNOWN;
+            let flag_location = write_custom_manifest(
+                &store,
+                &flag_path,
+                &sections,
+                &[
+                    encode_varint_field(9, 0),
+                    encode_varint_field(10, 0),
+                    encode_varint_field(6, old_index_pos),
+                    encode_varint_field(23, old_tx_pos),
+                    flag_rest.encode_to_vec(),
+                ],
+            )
+            .await;
+            assert!(matches!(
+                read_manifest_index_metadata(&store, &flag_location)
+                    .await
+                    .unwrap_err(),
+                Error::NotSupported { .. }
+            ));
+            assert!(matches!(
+                read_manifest_transaction(&store, &flag_location)
+                    .await
+                    .unwrap_err(),
+                Error::NotSupported { .. }
+            ));
+        }
+
         #[tokio::test]
         async fn test_read_manifest_sections_bounded_io_on_large_manifest() {
             let (store, _) = Storage::from_uri("memory://sections-bounded")
@@ -4044,7 +4112,10 @@ mod test {
             let store = store.with_block_size(8 * 1024 * 1024);
             let with_path = Path::from("sections-bounded-with.manifest");
             let without_path = Path::from("sections-bounded-without.manifest");
-            let mut with_sections = large_manifest(3000, 768);
+            // Large length-delimited fragments (> 2.5 MiB total, smaller than the
+            // 8 MiB block size) prove that range reads skip fragment payloads
+            // without fetching skipped middle chunks or buffering the whole file.
+            let mut with_sections = large_manifest(10, 256 * 1024);
             let index = sample_index("bounded");
             let inline_proto = transaction("bounded");
             let inline_transaction = Transaction::from(inline_proto.clone());
@@ -4060,7 +4131,7 @@ mod test {
             assert!(with_location.size.unwrap() < 8 * 1024 * 1024);
 
             let empty_index_path = Path::from("sections-bounded-empty-index.manifest");
-            let mut empty_index_manifest = large_manifest(3000, 768);
+            let mut empty_index_manifest = large_manifest(10, 256 * 1024);
             let empty_index_location = write_early_manifest(
                 &store,
                 &empty_index_path,
@@ -4072,7 +4143,7 @@ mod test {
             assert!(empty_index_location.size.unwrap() > 2 * 1024 * 1024);
             assert!(empty_index_location.size.unwrap() < 8 * 1024 * 1024);
 
-            let mut without_sections = large_manifest(3000, 768);
+            let mut without_sections = large_manifest(10, 256 * 1024);
             let without_proto = transaction("bounded-without-index");
             let without_transaction = Transaction::from(without_proto.clone());
             let without_location = write_early_manifest(
@@ -4085,13 +4156,25 @@ mod test {
             .await;
             assert!(without_location.size.unwrap() > 2 * 1024 * 1024);
             assert!(without_location.size.unwrap() < 8 * 1024 * 1024);
+
+            let assert_skips_payloads = |stats: &lance_io::utils::tracking_store::IoStats,
+                                         file_size: u64| {
+                assert!(stats.read_iops > 0);
+                assert!(
+                    stats.read_bytes < file_size / 2,
+                    "read {} bytes out of {} ({} requests)",
+                    stats.read_bytes,
+                    file_size,
+                    stats.read_iops
+                );
+            };
             store.io_stats_incremental();
 
             let read_indices = read_manifest_index_metadata(&store, &with_location)
                 .await
                 .unwrap();
             assert_eq!(read_indices, vec![index]);
-            assert_bounded_io(&store.io_stats_incremental());
+            assert_skips_payloads(&store.io_stats_incremental(), with_location.size.unwrap());
 
             assert_eq!(
                 read_manifest_transaction(&store, &with_location)
@@ -4099,28 +4182,29 @@ mod test {
                     .unwrap(),
                 ManifestTransaction::Inline(SemanticTransaction::try_from(inline_proto).unwrap())
             );
-            assert_bounded_io(&store.io_stats_incremental());
+            assert_skips_payloads(&store.io_stats_incremental(), with_location.size.unwrap());
 
-            // An explicit empty index section also stops early in <= 2 reads.
             assert!(
                 read_manifest_index_metadata(&store, &empty_index_location)
                     .await
                     .unwrap()
                     .is_empty()
             );
-            assert_bounded_io(&store.io_stats_incremental());
+            assert_skips_payloads(
+                &store.io_stats_incremental(),
+                empty_index_location.size.unwrap(),
+            );
 
-            // Without an index section, reading the inline transaction still
-            // stops at the first schema/fragment field in <= 2 reads, while
-            // reading index metadata scans the remaining wire fields without
-            // decoding fragments so a late index_section is never missed.
             assert_eq!(
                 read_manifest_transaction(&store, &without_location)
                     .await
                     .unwrap(),
                 ManifestTransaction::Inline(SemanticTransaction::try_from(without_proto).unwrap())
             );
-            assert_bounded_io(&store.io_stats_incremental());
+            assert_skips_payloads(
+                &store.io_stats_incremental(),
+                without_location.size.unwrap(),
+            );
 
             assert!(
                 read_manifest_index_metadata(&store, &without_location)
@@ -4128,7 +4212,10 @@ mod test {
                     .unwrap()
                     .is_empty()
             );
-            store.io_stats_incremental();
+            assert_skips_payloads(
+                &store.io_stats_incremental(),
+                without_location.size.unwrap(),
+            );
         }
 
         #[test]
