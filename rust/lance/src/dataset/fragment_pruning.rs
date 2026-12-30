@@ -8,7 +8,7 @@ use arrow_schema::DataType;
 use async_recursion::async_recursion;
 use datafusion::common::DFSchema;
 use datafusion_expr::{Expr, ExprSchemable, Operator};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::planner::Planner;
@@ -243,8 +243,18 @@ impl Dataset {
         })
     }
 
-    #[async_recursion]
-    async fn evaluate_fragment_filter(
+    // Boxed by hand: the lifetime bounds `#[async_recursion]` adds stop rustc from caching
+    // the `Send` proof, which made this slow to compile. See `lance_derive::async_trait`.
+    fn evaluate_fragment_filter<'a>(
+        &'a self,
+        expr: &'a Expr,
+        indices: Option<&'a LazyPruningIndices<'a>>,
+        all_fragments: &'a RoaringBitmap,
+    ) -> BoxFuture<'a, Result<RoaringBitmap>> {
+        Box::pin(self.evaluate_fragment_filter_impl(expr, indices, all_fragments))
+    }
+
+    async fn evaluate_fragment_filter_impl(
         &self,
         expr: &Expr,
         indices: Option<PruningIndexSource<'async_recursion>>,
