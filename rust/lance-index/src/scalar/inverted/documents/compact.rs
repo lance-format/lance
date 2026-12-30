@@ -20,13 +20,12 @@ use super::{DocId, TOTAL_TOKENS_KEY, corrupt_docs};
 /// Smaller partitions keep zero-copy Arrow buffers (`Raw` / `U32`).
 pub(super) const COMPACT_MIN_DOCS: usize = 4_096;
 
-/// Streaming row-count threshold and fallback window size for unbudgeted,
-/// unpooled document column reads when `num_docs > DOC_READ_WINDOW_ROWS`.
-pub(super) const DOC_READ_WINDOW_ROWS: usize = 524_288;
+/// Row-count threshold and default window size for unbudgeted, unpooled
+/// document column reads when `num_docs > DOC_READ_WINDOW_ROWS`.
+pub(super) const DOC_READ_WINDOW_ROWS: usize = 1_048_576;
 
-/// Decode readahead for page-aligned Lance V2 document streams (at most one
-/// page-aligned batch in flight under V2.0 byte-based admission).
-pub(super) const DOC_READ_STREAM_READAHEAD: u32 = 1;
+/// Bounded concurrent `read_range` window pipeline depth for document column reads.
+pub(super) const DOC_READ_WINDOW_CONCURRENCY: usize = 3;
 
 /// Maximum run or fragment-span count for compact address and lookup tables.
 pub(super) const MAX_COMPACT_RUNS: usize = 4_096;

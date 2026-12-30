@@ -2124,6 +2124,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
         max_range_rows: Arc<AtomicUsize>,
         range_calls: Arc<AtomicUsize>,
         forward_batch_size_bytes: bool,
+        forward_as_any: bool,
     }
 
     impl DeepSizeOf for GuardStore {
@@ -2135,7 +2136,11 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
     #[async_trait]
     impl IndexStore for GuardStore {
         fn as_any(&self) -> &dyn std::any::Any {
-            self
+            if self.forward_as_any {
+                self.inner.as_any()
+            } else {
+                self
+            }
         }
 
         fn clone_arc(&self) -> Arc<dyn IndexStore> {
@@ -2144,6 +2149,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
                 max_range_rows: Arc::clone(&self.max_range_rows),
                 range_calls: Arc::clone(&self.range_calls),
                 forward_batch_size_bytes: self.forward_batch_size_bytes,
+                forward_as_any: self.forward_as_any,
             })
         }
 
@@ -2175,6 +2181,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
                 max_range_rows: Arc::clone(&self.max_range_rows),
                 range_calls: Arc::clone(&self.range_calls),
                 forward_batch_size_bytes: self.forward_batch_size_bytes,
+                forward_as_any: self.forward_as_any,
             })
         }
 
@@ -2184,6 +2191,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
                 max_range_rows: Arc::clone(&self.max_range_rows),
                 range_calls: Arc::clone(&self.range_calls),
                 forward_batch_size_bytes: self.forward_batch_size_bytes,
+                forward_as_any: self.forward_as_any,
             })
         }
 
@@ -2236,12 +2244,16 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
     )
     .await;
 
-    // 1. Default/unverified reader (`with_batch_size_bytes -> None`) AND a
-    //    wrapper store that forwards `with_batch_size_bytes -> Some(...)`
-    //    while inheriting default `read_range_stream`: both must use strictly
-    //    bounded `<= DOC_READ_WINDOW_ROWS` `read_range` calls and NEVER call
+    // 1. Default/unverified reader, wrapper forwarding `with_batch_size_bytes`,
+    //    AND wrapper forwarding BOTH `as_any()` (to `LanceIndexStore`) AND
+    //    `with_batch_size_bytes`: every variant must use strictly bounded
+    //    `<= DOC_READ_WINDOW_ROWS` `read_range` calls and NEVER invoke
     //    `read_range_stream`.
-    for (part_id, forward_batch_size_bytes) in [(0u64, false), (2u64, true)] {
+    for (part_id, forward_batch_size_bytes, forward_as_any) in [
+        (0u64, false, false),
+        (2u64, true, false),
+        (3u64, true, true),
+    ] {
         let max_range_rows = Arc::new(AtomicUsize::new(0));
         let range_calls = Arc::new(AtomicUsize::new(0));
         let guard_store: Arc<dyn IndexStore> = Arc::new(GuardStore {
@@ -2249,11 +2261,18 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
             max_range_rows: Arc::clone(&max_range_rows),
             range_calls: Arc::clone(&range_calls),
             forward_batch_size_bytes,
+            forward_as_any,
         });
+        assert_eq!(
+            guard_store
+                .as_any()
+                .is::<crate::scalar::lance_format::LanceIndexStore>(),
+            forward_as_any
+        );
         let wrapper_reader = guard_store.open_index_file(path).await.unwrap();
         assert_eq!(
             wrapper_reader
-                .with_batch_size_bytes(DOC_COMBINED_WINDOW_BYTES)
+                .with_batch_size_bytes(8 * 1024 * 1024)
                 .is_some(),
             forward_batch_size_bytes
         );
@@ -2282,39 +2301,18 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
         );
     }
 
-    // 2. Real multi-page Lance V2 `CurrentIndexReader` via `LanceIndexStore`
-    //    (`with_batch_size_bytes -> Some`): exercises byte-bounded streaming
-    //    end-to-end across multiple 8 MiB V2.0 pages (`n_multi = 1_100_000 > 1_048_576`).
-    let multi_path = "bounded_v2_multipage.lance";
-    let n_multi = DOC_U64_STREAM_ROWS + 51_424;
-    let multi_addrs: Vec<u64> = (0..n_multi as u64).map(|i| (4u64 << 32) | i).collect();
-    let multi_lens = vec![7u32; n_multi];
-    let multi_total_tokens = 7 * n_multi as u64;
-    write_documents(
-        store.as_ref(),
-        multi_path,
-        UInt64Array::from(multi_addrs.clone()),
-        UInt32Array::from(multi_lens),
-        Some(&multi_total_tokens.to_string()),
-    )
-    .await;
+    // 2. Native `LanceIndexStore` end-to-end pipelined windowed prewarm over
+    //    `> DOC_READ_WINDOW_ROWS` documents.
     let v2_cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
-    let v2_reader = store.open_index_file(multi_path).await.unwrap();
-    assert!(
-        v2_reader
-            .with_batch_size_bytes(DOC_COMBINED_WINDOW_BYTES)
-            .is_some(),
-        "Lance V2 CurrentIndexReader must advertise byte-bounded streaming"
-    );
     let v2_docs = PartitionDocuments::from_physical(
         store,
-        multi_path.to_owned(),
+        path.to_owned(),
         1,
         WeakLanceCache::from(v2_cache.as_ref()),
         Uuid::new_v4(),
-        n_multi,
+        n,
         0,
-        Some(multi_total_tokens),
+        Some(total_tokens),
         true,
         ROW_ID,
         None,
@@ -2322,9 +2320,9 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
     );
     v2_docs.prewarm().await.unwrap();
     let v2_res = v2_docs.address_projection().await.unwrap();
-    assert_eq!(v2_res.address(DocId::new(0)), Some(multi_addrs[0]));
+    assert_eq!(v2_res.address(DocId::new(0)), Some(addrs[0]));
     assert_eq!(
-        v2_res.address(DocId::new((n_multi - 1) as u32)),
-        Some(multi_addrs[n_multi - 1])
+        v2_res.address(DocId::new((n - 1) as u32)),
+        Some(addrs[n - 1])
     );
 }
