@@ -101,7 +101,8 @@ public class AsyncScanner implements AutoCloseable {
               options.getSubstraitAggregate(),
               options.isIncludeDeletedRows(),
               options.isStrictBatchSize(),
-              options.isDisableScoringAutoprojection());
+              options.isDisableScoringAutoprojection(),
+              options.getFtsQueryOptions().getMinimumShouldMatch());
     }
     scanner.allocator = allocator;
     return scanner;
@@ -140,7 +141,8 @@ public class AsyncScanner implements AutoCloseable {
       Optional<ByteBuffer> substraitAggregate,
       boolean includeDeletedRows,
       boolean strictBatchSize,
-      boolean disableScoringAutoprojection);
+      boolean disableScoringAutoprojection,
+      Optional<Integer> minimumShouldMatch);
 
   /**
    * Asynchronously scan batches and return a CompletableFuture.
