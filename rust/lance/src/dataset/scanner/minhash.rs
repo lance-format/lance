@@ -109,7 +109,12 @@ impl Scanner {
                 ))
             })?;
 
-        let index = self
+        let target_fragments: &[Fragment] = self
+            .fragments
+            .as_deref()
+            .unwrap_or_else(|| self.dataset.fragments());
+
+        let (segments, params, unindexed_fragments) = if let Some(index) = self
             .dataset
             .load_scalar_index(
                 IndexCriteria::default()
@@ -117,33 +122,113 @@ impl Scanner {
                     .supports_minhash(),
             )
             .await?
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "No MinHash LSH index found for column {}; create a \"minhashlsh\" scalar index on the column before running a MinHash search",
-                    query.column
-                ))
-            })?;
-        let segments = self.dataset.load_indices_by_name(&index.name).await?;
-        let details = segments
-            .first()
-            .and_then(|segment| segment.index_details.as_deref())
-            .ok_or_else(|| {
+        {
+            let segments = self.dataset.load_indices_by_name(&index.name).await?;
+            if segments.is_empty()
+                || segments
+                    .iter()
+                    .any(|segment| segment.index_details.is_none())
+            {
+                return Err(Error::invalid_input(format!(
+                    "MinHash LSH index {} on column {} has a segment with no index details",
+                    index.name, query.column
+                )));
+            }
+            validate_segment_params_compatible(&[], &segments)?;
+            let details = segments[0].index_details.as_deref().ok_or_else(|| {
                 Error::invalid_input(format!(
                     "MinHash LSH index {} on column {} has no segment with index details",
                     index.name, query.column
                 ))
             })?;
-        let params = MinHashLshIndexParams::from_details_any(details)?;
-
-        let target_fragments: &[Fragment] = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
-        if target_fragments.is_empty() {
-            return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
-        }
-        let unindexed_fragments =
-            self.retain_target_fragments(self.dataset.unindexed_fragments(&index.name).await?);
+            let params = MinHashLshIndexParams::from_details_any(details)?;
+            if target_fragments.is_empty() {
+                return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
+            }
+            let unindexed_fragments =
+                self.retain_target_fragments(self.dataset.unindexed_fragments(&index.name).await?);
+            (segments, params, unindexed_fragments)
+        } else {
+            // Tagged column replacement withdraws coverage while preserving
+            // hashing parameters so flat searches over the live rows keep working
+            // without advertising or opening withdrawn signatures.
+            let criteria = IndexCriteria::default()
+                .for_column(&query.column)
+                .supports_minhash();
+            let stored = crate::index::loading::load_all_indices(&self.dataset).await?;
+            let hide_incompatible =
+                crate::index::frag_reuse_with_stable_row_ids::has_frag_reuse_with_stable_row_ids(
+                    &self.dataset.manifest,
+                    &stored,
+                );
+            let mut matched_index_name = None;
+            for index in crate::index::scalar::minhash_lsh::withdrawn_minhash_definitions(
+                &self.dataset.manifest,
+                &stored,
+            ) {
+                let Some(field) = index
+                    .keyed_field()
+                    .and_then(|id| self.dataset.schema().field_by_id(id))
+                else {
+                    continue;
+                };
+                if crate::index::scalar::index_matches_criteria(
+                    index,
+                    &criteria,
+                    &[field],
+                    true,
+                    self.dataset.schema(),
+                )? {
+                    matched_index_name = Some(index.name.clone());
+                    break;
+                }
+            }
+            let Some(index_name) = matched_index_name else {
+                return Err(Error::invalid_input(format!(
+                    "No MinHash LSH index found for column {}; create a \"minhashlsh\" scalar index on the column before running a MinHash search",
+                    query.column
+                )));
+            };
+            let matching_segments: Vec<IndexMetadata> = stored
+                .iter()
+                .filter(|segment| segment.name == index_name)
+                .cloned()
+                .collect();
+            for segment in &matching_segments {
+                let is_valid_withdrawn_sibling = crate::index::segment::index_is_usable(segment)
+                    && (!hide_incompatible
+                        || !crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse(
+                            segment,
+                        ))
+                    && crate::index::segment::segment_has_minhashlsh_details(segment)
+                    && segment.index_details.is_some()
+                    && segment
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(RoaringBitmap::is_empty);
+                if !is_valid_withdrawn_sibling {
+                    return Err(Error::invalid_input(format!(
+                        "MinHash LSH index {} on column {} has an incompatible or excluded sibling segment ({}); rebuild the index before running a MinHash search",
+                        index_name, query.column, segment.uuid
+                    )));
+                }
+            }
+            validate_segment_params_compatible(&[], &matching_segments)?;
+            let details = matching_segments[0]
+                .index_details
+                .as_deref()
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "MinHash LSH index {} on column {} has no segment with index details",
+                        index_name, query.column
+                    ))
+                })?;
+            let params = MinHashLshIndexParams::from_details_any(details)?;
+            if target_fragments.is_empty() {
+                return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
+            }
+            (Vec::new(), params, target_fragments.to_vec())
+        };
         let all_unindexed = unindexed_fragments.len() == target_fragments.len();
 
         // Rows whose value was replaced by a data overlay newer than the index
@@ -163,16 +248,30 @@ impl Scanner {
                     MaskDomain::RowId,
                 )
                 .await?;
-            let segments = self.prune_minhash_segments(segments).await;
-            Some(Arc::new(MinHashSearchExec::new(
-                self.dataset.clone(),
-                query.clone(),
-                search_limit,
-                segments,
-                prefilter_source,
-                overlay_block,
-                self.external_row_mask.clone(),
-            )) as Arc<dyn ExecutionPlan>)
+            let segments: Vec<_> = self
+                .prune_minhash_segments(segments)
+                .await
+                .into_iter()
+                .filter(|segment| {
+                    !segment
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(roaring::RoaringBitmap::is_empty)
+                })
+                .collect();
+            if segments.is_empty() {
+                None
+            } else {
+                Some(Arc::new(MinHashSearchExec::new(
+                    self.dataset.clone(),
+                    query.clone(),
+                    search_limit,
+                    segments,
+                    prefilter_source,
+                    overlay_block,
+                    self.external_row_mask.clone(),
+                )) as Arc<dyn ExecutionPlan>)
+            }
         };
         // fast_search trades the unindexed rows for the index-only cost
         let flat_plan =

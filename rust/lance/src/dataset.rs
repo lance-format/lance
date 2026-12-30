@@ -75,7 +75,7 @@ pub mod delta;
 pub mod expire;
 pub mod files;
 pub mod fragment;
-mod fragment_pruning;
+pub(crate) mod fragment_pruning;
 pub(crate) mod fragment_slice;
 mod hash_joiner;
 pub mod index;
@@ -96,7 +96,9 @@ pub use snapshot_identity::SnapshotIdentity;
 mod staged;
 pub mod statistics;
 mod take;
-pub use staged::{StagedCommitBuilder, StagedTransaction, StagedUpdateBuilder};
+pub use staged::{
+    StagedCommitBuilder, StagedMergeInsertBuilder, StagedTransaction, StagedUpdateBuilder,
+};
 
 /// Transaction definitions for updating datasets
 ///

@@ -380,24 +380,32 @@ async fn test_dropping_a_read_cancels_it_in_the_provider() {
     });
 }
 
+#[rstest::rstest]
+#[case::permission_denied("fixture.deny", "denied by the fixture: for this test", false)]
+#[case::invalid_argument("fixture.invalid", "rejected by the fixture: for this test", true)]
 #[tokio::test]
-async fn test_open_errors_cross_the_library_boundary() {
+async fn test_open_errors_cross_the_library_boundary(
+    #[case] option: &str,
+    #[case] expected: &str,
+    #[case] is_invalid_input: bool,
+) {
     let loaded = load_provider();
     let params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-            HashMap::from([("fixture.deny".to_string(), "for this test".to_string())]),
+            HashMap::from([(option.to_string(), "for this test".to_string())]),
         ))),
         ..Default::default()
     };
     let error =
         Storage::from_uri_and_params(registry(loaded.provider), "fixture://bucket", &params)
             .await
-            .unwrap_err()
-            .to_string();
-    assert!(
-        error.contains("denied by the fixture: for this test"),
-        "{error}"
+            .unwrap_err();
+    assert_eq!(
+        matches!(error, lance_io::storage::Error::InvalidInput { .. }),
+        is_invalid_input,
+        "{error:?}"
     );
+    assert!(error.to_string().contains(expected), "{error}");
 }
 
 fn rows(first_id: i64, batches: u32) -> impl RecordBatchReader + Send + 'static {

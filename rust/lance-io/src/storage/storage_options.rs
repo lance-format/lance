@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -34,6 +34,10 @@ use object_store::azure::AzureConfigKey;
 use object_store::gcp::GoogleConfigKey;
 use tokio::sync::{Mutex, RwLock};
 
+use super::copy_diagnostics::{
+    CopyOperationEvent, CopyOperationId, credential_lock_acquired, next_credential_cache_id,
+    record_current,
+};
 use crate::{Error, Result};
 
 /// Key for the expiration timestamp in storage options HashMap
@@ -383,6 +387,7 @@ pub struct StorageOptionsAccessor {
 
     /// Serializes provider fetches while allowing fresh scopes to read the cache.
     refresh_gate: Mutex<()>,
+    cache_id: OnceLock<u64>,
 
     /// Duration before expiry to trigger refresh
     refresh_offset: Duration,
@@ -496,6 +501,7 @@ impl StorageOptionsAccessor {
             provider: None,
             cache: RwLock::new(Arc::default()),
             refresh_gate: Mutex::new(()),
+            cache_id: OnceLock::new(),
             refresh_offset,
             scope_resolved: false,
             scoped_provider: None,
@@ -516,6 +522,7 @@ impl StorageOptionsAccessor {
             provider: Some(provider),
             cache: RwLock::new(Arc::default()),
             refresh_gate: Mutex::new(()),
+            cache_id: OnceLock::new(),
             refresh_offset: Duration::from_millis(DEFAULT_REFRESH_OFFSET_MILLIS),
             scope_resolved: false,
             scoped_provider: None,
@@ -542,6 +549,7 @@ impl StorageOptionsAccessor {
             provider: Some(provider),
             cache: RwLock::new(Arc::default()),
             refresh_gate: Mutex::new(()),
+            cache_id: OnceLock::new(),
             refresh_offset,
             scope_resolved: false,
             scoped_provider: None,
@@ -610,7 +618,13 @@ impl StorageOptionsAccessor {
             return Ok(options);
         }
 
+        let cache = CopyOperationId::current().map(|_| {
+            let cache = *self.cache_id.get_or_init(next_credential_cache_id);
+            record_current(|| CopyOperationEvent::CredentialLockWaiting { cache });
+            cache
+        });
         let _refresh = self.refresh_gate.lock().await;
+        let _owner = cache.map(credential_lock_acquired);
         // A different scope may have refreshed the shared map while we waited.
         if !force && let Some(options) = self.fresh_options(scope).await {
             return Ok(options);
@@ -620,12 +634,21 @@ impl StorageOptionsAccessor {
             "Refreshing storage options from provider: {}",
             provider.provider_id()
         );
+        if let Some(cache) = cache {
+            record_current(|| CopyOperationEvent::CredentialRefreshStarted { cache });
+        }
         let fetched = if force {
             provider.force_fetch_storage_options().await
         } else {
             provider.fetch_storage_options().await
+        };
+        if let Some(cache) = cache {
+            record_current(|| CopyOperationEvent::CredentialRefreshReturned {
+                cache,
+                success: fetched.is_ok(),
+            });
         }
-        .map_err(|e| {
+        let fetched = fetched.map_err(|e| {
             Error::io_source(Box::new(std::io::Error::other(format!(
                 "Failed to fetch storage options: {}",
                 e
@@ -835,6 +858,9 @@ impl StorageOptionsAccessor {
 mod tests {
     use super::*;
     use crate::storage::StorageOptions;
+    use crate::storage::copy_diagnostics::{
+        CopyDiagnostics, CopyObservation, CopyOperation, CopyOperationEvent as Event,
+    };
     use mock_instant::thread_local::MockClock;
     use rstest::rstest;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1934,6 +1960,149 @@ mod tests {
         fn provider_id(&self) -> String {
             "gated-provider".into()
         }
+    }
+
+    fn refresh_trace(
+        events: &std::sync::Mutex<Vec<CopyObservation>>,
+        kind: CopyOperation,
+    ) -> Vec<Event> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| {
+                op.operation == kind
+                    && matches!(
+                        op.event,
+                        Event::CredentialLockWaiting { .. }
+                            | Event::CredentialLockAcquired { .. }
+                            | Event::CredentialLockReleasing { .. }
+                            | Event::CredentialRefreshStarted { .. }
+                            | Event::CredentialRefreshReturned { .. }
+                    )
+            })
+            .map(|op| op.event.clone())
+            .collect::<Vec<_>>()
+    }
+
+    #[tokio::test]
+    async fn observed_refresh_distinguishes_holder_waiter_and_cache_hit() {
+        let provider = Arc::new(GatedProvider {
+            inner: TransitionProvider::default(),
+            entered: Notify::new(),
+            resume: Semaphore::new(0),
+        });
+        *provider.inner.options.write().await = Some(vended_options());
+        let parent = Arc::new(StorageOptionsAccessor::with_provider(provider.clone()));
+        let scoped = parent.scoped_to_base(Some(7));
+        let (diagnostics, events) = CopyDiagnostics::recording();
+        let trace = |kind| refresh_trace(&events, kind);
+        let source = CopyOperation::SourceMetadata;
+        let destination = CopyOperation::DestinationMetadata;
+        let holder = diagnostics.run(source, scoped.get_storage_options());
+        let waiter = diagnostics.run(destination, parent.get_storage_options());
+        tokio::pin!(holder, waiter);
+        assert!(futures::poll!(&mut holder).is_pending());
+        assert!(futures::poll!(&mut waiter).is_pending());
+        assert_eq!(CopyOperationId::current(), None);
+        let waiting = trace(destination);
+        let [Event::CredentialLockWaiting { cache }] = waiting[..] else {
+            panic!("expected only a pending lock acquisition");
+        };
+        let acquired = Event::CredentialLockAcquired { cache };
+        let started = Event::CredentialRefreshStarted { cache };
+        let releasing = Event::CredentialLockReleasing { cache };
+        assert_eq!(
+            trace(source),
+            [waiting[0].clone(), acquired.clone(), started.clone()]
+        );
+        provider.resume.add_permits(1);
+        assert_eq!(holder.await.unwrap().0["token"], "seven");
+        assert_eq!(waiter.await.unwrap().0["token"], "shared");
+        assert_eq!(
+            trace(source),
+            [
+                waiting[0].clone(),
+                acquired.clone(),
+                started,
+                Event::CredentialRefreshReturned {
+                    cache,
+                    success: true
+                },
+                releasing.clone()
+            ]
+        );
+        assert_eq!(
+            trace(destination),
+            [waiting[0].clone(), acquired, releasing]
+        );
+        diagnostics
+            .run(CopyOperation::OpenStream, parent.get_storage_options())
+            .await
+            .unwrap();
+        assert!(trace(CopyOperation::OpenStream).is_empty());
+        assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn observed_refresh_releases_on_cancel_and_forced_error() {
+        let provider = Arc::new(GatedProvider {
+            inner: TransitionProvider::default(),
+            entered: Notify::new(),
+            resume: Semaphore::new(1),
+        });
+        *provider.inner.options.write().await = Some(vended_options());
+        let accessor = StorageOptionsAccessor::with_provider(provider.clone());
+        accessor.get_storage_options().await.unwrap();
+        let (diagnostics, events) = CopyDiagnostics::recording();
+        let mut cancelled = Box::pin(diagnostics.run(
+            CopyOperation::SourceMetadata,
+            accessor.refresh_storage_options(),
+        ));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        let mut failed = Box::pin(diagnostics.run(
+            CopyOperation::DestinationMetadata,
+            accessor.refresh_storage_options(),
+        ));
+        assert!(futures::poll!(&mut failed).is_pending());
+        // Cancellation can run inside another operation's poll.
+        let unrelated = diagnostics.submit(CopyOperation::OpenStream);
+        diagnostics.in_scope(unrelated, || drop(cancelled));
+        provider.inner.fail.store(true, Ordering::SeqCst);
+        provider.resume.add_permits(1);
+        let error = failed.await.unwrap_err();
+        assert!(error.to_string().contains("injected provider failure"));
+        assert_eq!(
+            accessor.get_storage_options().await.unwrap().0["token"],
+            "shared"
+        );
+        let owner = refresh_trace(&events, CopyOperation::SourceMetadata);
+        let Event::CredentialLockWaiting { cache } = owner[0] else {
+            panic!("missing refresh lock acquisition");
+        };
+        assert_eq!(
+            owner,
+            [
+                Event::CredentialLockWaiting { cache },
+                Event::CredentialLockAcquired { cache },
+                Event::CredentialRefreshStarted { cache },
+                Event::CredentialLockReleasing { cache },
+            ]
+        );
+        assert!(refresh_trace(&events, CopyOperation::OpenStream).is_empty());
+        assert_eq!(
+            refresh_trace(&events, CopyOperation::DestinationMetadata),
+            [
+                Event::CredentialLockWaiting { cache },
+                Event::CredentialLockAcquired { cache },
+                Event::CredentialRefreshStarted { cache },
+                Event::CredentialRefreshReturned {
+                    cache,
+                    success: false
+                },
+                Event::CredentialLockReleasing { cache },
+            ]
+        );
     }
 
     #[tokio::test]

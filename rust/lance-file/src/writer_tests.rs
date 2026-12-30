@@ -6834,6 +6834,206 @@ mod tests {
         assert_eq!(output.nulls(), lists.nulls());
         assert_eq!(output.value(0).to_data(), lists.value(0).to_data());
     }
+
+    #[rstest]
+    #[case::v2_2_utf8(ConcreteFileVersion::V2_2, false)]
+    #[case::v2_2_binary(ConcreteFileVersion::V2_2, true)]
+    #[case::v2_3_utf8(ConcreteFileVersion::V2_3, false)]
+    #[case::v2_3_binary(ConcreteFileVersion::V2_3, true)]
+    #[tokio::test]
+    async fn wide_view_arrays_flush_and_mixed_streaming_dict_round_trip(
+        #[case] version: ConcreteFileVersion,
+        #[case] is_binary: bool,
+    ) {
+        use arrow_array::{BinaryArray, BinaryViewArray, StringViewArray};
+
+        let make_plain = |rows: &[Option<&[u8]>]| -> ArrayRef {
+            if is_binary {
+                Arc::new(BinaryArray::from(rows.to_vec()))
+            } else {
+                Arc::new(StringArray::from(
+                    rows.iter()
+                        .map(|opt| opt.map(|b| std::str::from_utf8(b).unwrap()))
+                        .collect::<Vec<_>>(),
+                ))
+            }
+        };
+        let make_view = |rows: &[Option<&[u8]>]| -> ArrayRef {
+            if is_binary {
+                Arc::new(BinaryViewArray::from(rows.to_vec()))
+            } else {
+                Arc::new(StringViewArray::from(
+                    rows.iter()
+                        .map(|opt| opt.map(|b| std::str::from_utf8(b).unwrap()))
+                        .collect::<Vec<_>>(),
+                ))
+            }
+        };
+
+        let v0 = vec![b'a'; 64 * 1024];
+        let v1 = vec![b'b'; 64 * 1024];
+        let v2 = vec![b'c'; 64 * 1024];
+        let rows_a: Vec<Option<&[u8]>> = vec![
+            Some(v0.as_slice()),
+            None,
+            Some(v1.as_slice()),
+            Some(v0.as_slice()),
+            Some(v1.as_slice()),
+            Some(v0.as_slice()),
+            None,
+            Some(v1.as_slice()),
+        ];
+        let rows_b: Vec<Option<&[u8]>> = vec![
+            Some(v2.as_slice()),
+            Some(v0.as_slice()),
+            None,
+            Some(v2.as_slice()),
+            Some(v1.as_slice()),
+            Some(v2.as_slice()),
+            Some(v0.as_slice()),
+            None,
+        ];
+
+        let file_dt = if is_binary {
+            DataType::Binary
+        } else {
+            DataType::Utf8
+        };
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new("payload", file_dt, true)]));
+        let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+
+        async fn read_all(fs: &FsFixture) -> RecordBatch {
+            let reader = crate::testing::open_lance_file(
+                fs,
+                Arc::<DecoderPlugins>::default(),
+                FileReaderOptions::default(),
+            )
+            .await;
+            let batches: Vec<RecordBatch> = reader
+                .read_stream(
+                    ReadBatchParams::RangeFull,
+                    1024,
+                    16,
+                    lance_encoding::decoder::FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap()
+        }
+
+        // Case 1: Utf8View / BinaryView batches exceeding data_cache_bytes on activation.
+        {
+            let fs = FsFixture::default();
+            let sink = fs.storage.create(&fs.tmp_path).await.unwrap();
+            let mut writer = versions::create_writer(
+                version,
+                sink,
+                lance_schema.clone(),
+                FileWriterOptions {
+                    data_cache_bytes: Some(256 * 1024),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut expected_rows = Vec::new();
+            for rows in [&rows_a, &rows_b, &rows_a] {
+                let batch = RecordBatch::try_from_iter([("payload", make_view(rows))]).unwrap();
+                writer.write_batch(&batch).await.unwrap();
+                expected_rows.extend_from_slice(rows);
+            }
+            writer.finish().await.unwrap();
+
+            let actual = read_all(&fs).await;
+            let expected = make_plain(&expected_rows);
+            assert_eq!(actual.column(0).as_ref(), expected.as_ref());
+        }
+
+        // Case 2: Active streaming dictionary (plain Utf8/Binary) followed by a view batch
+        // across a flush, then another plain batch.
+        {
+            let fs = FsFixture::default();
+            let sink = fs.storage.create(&fs.tmp_path).await.unwrap();
+            let mut writer = versions::create_writer(
+                version,
+                sink,
+                lance_schema.clone(),
+                FileWriterOptions {
+                    data_cache_bytes: Some(256 * 1024),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut expected_rows = Vec::new();
+            let sequence: Vec<(&[Option<&[u8]>], bool)> = vec![
+                (&rows_a, false),
+                (&rows_a, false),
+                (&rows_b, true),
+                (&rows_a, false),
+            ];
+            for (rows, as_view) in sequence {
+                let arr = if as_view {
+                    make_view(rows)
+                } else {
+                    make_plain(rows)
+                };
+                let batch = RecordBatch::try_from_iter([("payload", arr)]).unwrap();
+                writer.write_batch(&batch).await.unwrap();
+                expected_rows.extend_from_slice(rows);
+            }
+            writer.finish().await.unwrap();
+
+            let actual = read_all(&fs).await;
+            let expected = make_plain(&expected_rows);
+            assert_eq!(actual.column(0).as_ref(), expected.as_ref());
+        }
+
+        // Case 3: Mixed plain + view arrays flushed together in the same AccumulationQueue
+        // page with keep_original_array=true, in BOTH input orders (plain->view & view->plain).
+        for plain_first in [true, false] {
+            let fs = FsFixture::default();
+            let sink = fs.storage.create(&fs.tmp_path).await.unwrap();
+            let mut writer = versions::create_writer(
+                version,
+                sink,
+                lance_schema.clone(),
+                FileWriterOptions {
+                    data_cache_bytes: Some(256 * 1024),
+                    keep_original_array: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let small_rows: Vec<Option<&[u8]>> = vec![Some(v0.as_slice()), None];
+            let first = if plain_first {
+                make_plain(&small_rows)
+            } else {
+                make_view(&small_rows)
+            };
+            let second = if plain_first {
+                make_view(&rows_b)
+            } else {
+                make_plain(&rows_b)
+            };
+            writer
+                .write_batch(&RecordBatch::try_from_iter([("payload", first)]).unwrap())
+                .await
+                .unwrap();
+            writer
+                .write_batch(&RecordBatch::try_from_iter([("payload", second)]).unwrap())
+                .await
+                .unwrap();
+            writer.finish().await.unwrap();
+
+            let actual = read_all(&fs).await;
+            let mut expected_rows = small_rows;
+            expected_rows.extend_from_slice(&rows_b);
+            let expected = make_plain(&expected_rows);
+            assert_eq!(actual.column(0).as_ref(), expected.as_ref());
+        }
+    }
 }
 
 #[cfg(test)]

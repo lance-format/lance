@@ -32,6 +32,7 @@ use datafusion_physical_expr::{LexOrdering, Partitioning, PhysicalExpr};
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::ProjectionExec;
+use futures::future::BoxFuture;
 use lance_arrow::SchemaExt as ArrowSchemaExt;
 use lance_core::datatypes::{OnMissing, format_field_path_minimal};
 use lance_core::{ROW_ADDR, ROW_ID};
@@ -974,8 +975,17 @@ impl Scanner {
         Ok(true)
     }
 
-    #[async_recursion]
-    async fn fragments_covered_by_fts_query_helper(
+    // Boxed by hand: the lifetime bounds `#[async_recursion]` adds stop rustc from caching
+    // the `Send` proof, which made this slow to compile. See `lance_derive::async_trait`.
+    fn fragments_covered_by_fts_query_helper<'a>(
+        &'a self,
+        query: &'a FtsQuery,
+        accum: &'a mut RoaringBitmap,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(self.fragments_covered_by_fts_query_helper_impl(query, accum))
+    }
+
+    async fn fragments_covered_by_fts_query_helper_impl(
         &self,
         query: &FtsQuery,
         accum: &mut RoaringBitmap,

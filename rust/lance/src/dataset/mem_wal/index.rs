@@ -273,6 +273,41 @@ impl IndexStore {
         Ok(store)
     }
 
+    /// Build every index for read-only WAL recovery, invoking `before_each`
+    /// before constructing each plugin and `after_each(&store, name)`
+    /// immediately after adding it.
+    ///
+    /// On error from either callback or plugin construction, `store` (and every
+    /// index constructed so far) is dropped before returning `Err`, allowing
+    /// callers holding an external gate and budget lease to release them only
+    /// after all constructed index heap has been destroyed.
+    pub(crate) fn from_specs_for_recovery<FBefore, FAfter>(
+        specs: &[MemIndexSpec],
+        schema: &LanceSchema,
+        max_rows: usize,
+        max_batches: usize,
+        mut before_each: FBefore,
+        mut after_each: FAfter,
+    ) -> Result<Self>
+    where
+        FBefore: FnMut(&str) -> Result<()>,
+        FAfter: FnMut(&Self, &str) -> Result<()>,
+    {
+        let mut store = Self::new();
+        let mut seen = HashMap::new();
+        for spec in specs {
+            if !first_under_its_name(&mut seen, spec)? {
+                continue;
+            }
+            before_each(&spec.name)?;
+            let index = spec.build_for_recovery(schema, max_rows, max_batches)?;
+            store.add_index(spec.name.clone(), index);
+            after_each(&store, &spec.name)?;
+        }
+        store.filter_catalog = MemIndexCatalog::new(specs, schema);
+        Ok(store)
+    }
+
     /// Add a built index. Indexes are added before any row is inserted.
     /// Filters reach only indexes built by [`Self::from_specs`].
     pub fn add_index(&mut self, name: String, index: Arc<dyn MemIndex>) {
@@ -503,6 +538,12 @@ impl IndexStore {
     /// Whether the store holds no named index.
     pub fn is_empty(&self) -> bool {
         self.indexes.is_empty()
+    }
+
+    /// Whether the store maintains any named index or owned primary-key index
+    /// that can allocate memory during [`Self::insert_batches`].
+    pub(crate) fn has_any_index(&self) -> bool {
+        !self.indexes.is_empty() || self.pk_index.is_some()
     }
 
     /// Every named index, sorted.
