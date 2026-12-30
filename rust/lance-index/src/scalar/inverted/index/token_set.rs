@@ -1490,6 +1490,11 @@ impl TokenDictionary {
         self.ends.len()
     }
 
+    #[inline]
+    pub(in super::super) fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     #[cfg(test)]
     pub(in super::super) fn table_capacity(&self) -> usize {
         self.ids.capacity()
@@ -1505,13 +1510,25 @@ impl TokenDictionary {
         (0..self.len() as u32).map(|token_id| (token_id, self.token(token_id)))
     }
 
-    pub(in super::super) fn get(&self, token: &str) -> Option<u32> {
-        let hash = self.hasher.hash_one(token.as_bytes());
+    /// Iterates `(token_id, token_utf8_bytes)` in token id order without
+    /// re-running UTF-8 validation on bytes already validated on insertion.
+    pub(in super::super) fn iter_bytes(&self) -> impl Iterator<Item = (u32, &[u8])> + '_ {
+        (0..self.len() as u32)
+            .map(|token_id| (token_id, token_bytes(&self.bytes, &self.ends, token_id)))
+    }
+
+    #[inline]
+    pub(in super::super) fn get_bytes(&self, token: &[u8]) -> Option<u32> {
+        let hash = self.hasher.hash_one(token);
         self.ids
             .find(hash, |&token_id| {
-                token_bytes(&self.bytes, &self.ends, token_id) == token.as_bytes()
+                token_bytes(&self.bytes, &self.ends, token_id) == token
             })
             .copied()
+    }
+
+    pub(in super::super) fn get(&self, token: &str) -> Option<u32> {
+        self.get_bytes(token.as_bytes())
     }
 
     /// Returns the id of `token`, assigning the next id if the token is new.
@@ -1519,16 +1536,17 @@ impl TokenDictionary {
     /// Performs a read-only `find` before inserting so overlapping tokens NEVER
     /// trigger `hashbrown::HashTable::entry` slot pre-reservation or table
     /// reallocation when the table is at load-factor capacity.
-    pub(in super::super) fn get_or_add(&mut self, token: &str) -> u32 {
+    #[inline]
+    pub(in super::super) fn get_or_add_bytes(&mut self, token: &[u8]) -> u32 {
         let Self {
             bytes,
             ends,
             ids,
             hasher,
         } = self;
-        let hash = hasher.hash_one(token.as_bytes());
+        let hash = hasher.hash_one(token);
         if let Some(&token_id) = ids.find(hash, |&token_id| {
-            token_bytes(bytes, ends, token_id) == token.as_bytes()
+            token_bytes(bytes, ends, token_id) == token
         }) {
             return token_id;
         }
@@ -1536,9 +1554,13 @@ impl TokenDictionary {
         ids.insert_unique(hash, token_id, |&id| {
             hasher.hash_one(token_bytes(bytes, ends, id))
         });
-        bytes.extend_from_slice(token.as_bytes());
+        bytes.extend_from_slice(token);
         ends.push(bytes.len() as u64);
         token_id
+    }
+
+    pub(in super::super) fn get_or_add(&mut self, token: &str) -> u32 {
+        self.get_or_add_bytes(token.as_bytes())
     }
 
     /// Drops the tokens with the given sorted ids and compacts the ids of the
@@ -1574,6 +1596,7 @@ impl TokenDictionary {
             + self.ids.allocation_size()
     }
 
+    #[inline]
     pub(in super::super) fn growth_bound_for_new_tokens(
         &self,
         new_tokens: usize,

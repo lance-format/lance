@@ -808,10 +808,7 @@ async fn consume_worker(
     Ok(WorkerOutput {
         partitions,
         files,
-        tail_partition: accumulated.map(|builder| TailPartition {
-            builder,
-            lease: None,
-        }),
+        tail_partition: accumulated.map(|builder| TailPartition::new(builder, None)),
     })
 }
 
@@ -1069,10 +1066,7 @@ mod tests {
         for id in 0..3 {
             tasks.spawn(async move {
                 Ok(WorkerOutput {
-                    tail_partition: Some(TailPartition {
-                        builder: small_run(id),
-                        lease: None,
-                    }),
+                    tail_partition: Some(TailPartition::new(small_run(id), None)),
                     ..Default::default()
                 })
             });

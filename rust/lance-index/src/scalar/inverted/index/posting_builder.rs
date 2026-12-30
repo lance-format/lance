@@ -456,6 +456,57 @@ impl PostingListBuilder {
         occ_growth.saturating_add(finish_growth)
     }
 
+    /// Sound O(1) upper bound on total peak + retained heap growth across ALL
+    /// posting lists during `InnerBuilder::merge_from(other)`, given exact
+    /// `self_posting_bytes = sum(self.pl.size())`,
+    /// `other_posting_bytes = sum(other.pl.size())`,
+    /// `other_vocab_len = other.posting_lists.len()`,
+    /// `total_entries = sum(self.pl.len()) + sum(other.pl.len())`, and
+    /// `total_occurrences = self_occurrences + other_occurrences`.
+    pub(in super::super) fn conservative_merge_growth_bound(
+        with_position: bool,
+        block_size: usize,
+        self_posting_bytes: usize,
+        other_posting_bytes: usize,
+        other_vocab_len: usize,
+        total_entries: usize,
+        total_occurrences: usize,
+    ) -> usize {
+        let max_block_bytes = block_size.saturating_mul(8).saturating_add(32);
+        let max_tail_block_cap = block_size
+            .saturating_mul(10)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX);
+        let per_block_overhead = std::mem::size_of::<PostingListOverflow>()
+            .saturating_add(std::mem::size_of::<FullBlocks>())
+            .saturating_add(max_tail_block_cap)
+            .saturating_add(max_block_bytes.saturating_add(4).saturating_mul(2))
+            .saturating_add(32);
+        let total_blocks_upper = total_entries / block_size.max(1);
+        let base_growth = self_posting_bytes
+            .saturating_add(other_posting_bytes.saturating_mul(2))
+            .saturating_add(other_vocab_len.saturating_mul(72))
+            .saturating_add(total_blocks_upper.saturating_mul(per_block_overhead));
+        if !with_position {
+            return base_growth;
+        }
+        // Positional merge additions (all disjoint from `self_posting_bytes`
+        // existing capacities already covered by `1 * self_posting_bytes` and
+        // `Box<PostingListOverflow>` already covered by `2 * other_posting_bytes`):
+        // - Every position encodes to at most 5 bytes in `PackedDelta` (<=4.01 B
+        //   per 128-position packed block, <=5 B per trailing varint).
+        // - Retained `EncodedPositionBlocks` data across all flushed/copied blocks:
+        //   <= 5 * total_occurrences + total_blocks_upper * (4096 + 160) for fixed
+        //   4 KiB chunk tails and `offsets`/`chunks` Vec growth.
+        // - Peak + retained `tail_positions` (`encoded_bytes` Vec doubling <=10x +
+        //   `pending_deltas` <=8x) across all tokens: <= 18 * total_occurrences.
+        // - Combined positional excess: 23 * total_occurrences + 4256 * total_blocks_upper.
+        let per_block_pos = 4096usize.saturating_add(160);
+        base_growth
+            .saturating_add(total_occurrences.saturating_mul(23))
+            .saturating_add(total_blocks_upper.saturating_mul(per_block_pos))
+    }
+
     /// Worst-case heap growth on an empty destination posting list when
     /// `append_from(other, doc_id_offset, ...)` inserts a newly introduced
     /// token from `other` while `other` remains live until `append_from`
@@ -732,6 +783,61 @@ impl PostingListBuilder {
             PositionRecorder::Count(_) => {
                 self.add_slice(doc_id, frequency, None);
             }
+        }
+    }
+
+    /// Non-positional fast-path insertion returning the exact signed heap-size
+    /// delta while updating `max_nested_bound` without calling `size()` or
+    /// `max_single_doc_nested_growth_bound()` on non-boundary tail appends.
+    #[inline]
+    pub(in super::super) fn add_count_with_size_delta(
+        &mut self,
+        doc_id: u32,
+        frequency: u32,
+        max_nested_bound: &mut usize,
+    ) -> i64 {
+        debug_assert!(!self.with_positions);
+        debug_assert!(self.open_doc().is_none());
+        let block_size = self.block_size();
+        let next_tail_len = usize::from(self.tail_len) + 1;
+        if next_tail_len < block_size {
+            let old_cap = if self.tail.spilled() {
+                self.tail.capacity()
+            } else {
+                0
+            };
+            push_varint(&mut self.tail, doc_id.wrapping_sub(self.last_tail_doc_id));
+            push_varint(&mut self.tail, frequency);
+            self.last_tail_doc_id = doc_id;
+            self.tail_len = next_tail_len as u8;
+            let new_cap = if self.tail.spilled() {
+                self.tail.capacity()
+            } else {
+                0
+            };
+            if new_cap > *max_nested_bound {
+                *max_nested_bound = new_cap;
+            }
+            if next_tail_len + 1 == block_size {
+                let bound = self.next_doc_finish_growth_bound();
+                if bound > *max_nested_bound {
+                    *max_nested_bound = bound;
+                }
+            }
+            new_cap as i64 - old_cap as i64
+        } else {
+            let old_size = self.size();
+            push_varint(&mut self.tail, doc_id.wrapping_sub(self.last_tail_doc_id));
+            push_varint(&mut self.tail, frequency);
+            self.last_tail_doc_id = doc_id;
+            self.flush_tail_block()
+                .expect("posting list block compression should succeed");
+            let new_size = self.size();
+            let bound = self.max_single_doc_nested_growth_bound();
+            if bound > *max_nested_bound {
+                *max_nested_bound = bound;
+            }
+            new_size as i64 - old_size as i64
         }
     }
 
@@ -1045,6 +1151,103 @@ impl PostingListBuilder {
                 0
             };
         Ok((is_new_doc, delta))
+    }
+
+    /// Positional fast-path occurrence append that updates `max_nested_bound`
+    /// only when buffer capacity grows (`delta > 0`), eliminating >99% of
+    /// per-occurrence bound recomputations.
+    #[inline]
+    pub(in super::super) fn add_occurrence_fast_path(
+        &mut self,
+        doc_id: u32,
+        position: u32,
+        max_nested_bound: &mut usize,
+    ) -> Result<(bool, i64)> {
+        let (is_new_doc, delta) = self.add_occurrence_with_size_delta(doc_id, position)?;
+        if delta > 0 {
+            let cap_bound = self
+                .overflow
+                .as_deref()
+                .map_or(0, |o| o.tail_positions.capacity_based_flush_bound())
+                .saturating_add(if self.tail.spilled() {
+                    self.tail.capacity()
+                } else {
+                    64
+                });
+            let exact_bound = self.max_single_doc_nested_growth_bound();
+            let bound = cap_bound.max(exact_bound);
+            if bound > *max_nested_bound {
+                *max_nested_bound = bound;
+            }
+        }
+        Ok((is_new_doc, delta))
+    }
+
+    /// Positional fast-path document close returning the exact signed heap-size
+    /// delta while updating `max_nested_bound` without calling `size()` or
+    /// `max_single_doc_nested_growth_bound()` on non-boundary tail appends.
+    #[inline]
+    pub(in super::super) fn finish_open_doc_with_size_delta(
+        &mut self,
+        doc_id: u32,
+        max_nested_bound: &mut usize,
+    ) -> Result<i64> {
+        if !self.with_positions {
+            return Ok(0);
+        }
+        let Some(overflow) = self.overflow.as_deref_mut() else {
+            return Ok(0);
+        };
+        let frequency = match overflow.open_doc {
+            Some(open_doc) if open_doc.doc_id == doc_id => {
+                overflow.open_doc = None;
+                open_doc.frequency
+            }
+            Some(open_doc) => {
+                return Err(Error::index(format!(
+                    "attempted to finish doc {} while doc {} is still open",
+                    doc_id, open_doc.doc_id
+                )));
+            }
+            None => return Ok(0),
+        };
+        let block_size = self.block_size();
+        let next_tail_len = usize::from(self.tail_len) + 1;
+        if next_tail_len < block_size {
+            let old_cap = if self.tail.spilled() {
+                self.tail.capacity()
+            } else {
+                0
+            };
+            push_varint(&mut self.tail, doc_id.wrapping_sub(self.last_tail_doc_id));
+            push_varint(&mut self.tail, frequency);
+            self.last_tail_doc_id = doc_id;
+            self.tail_len = next_tail_len as u8;
+            let new_cap = if self.tail.spilled() {
+                self.tail.capacity()
+            } else {
+                0
+            };
+            if new_cap != old_cap || next_tail_len + 1 == block_size {
+                let bound = self.max_single_doc_nested_growth_bound();
+                if bound > *max_nested_bound {
+                    *max_nested_bound = bound;
+                }
+            }
+            Ok(new_cap as i64 - old_cap as i64)
+        } else {
+            let old_size = self.size();
+            push_varint(&mut self.tail, doc_id.wrapping_sub(self.last_tail_doc_id));
+            push_varint(&mut self.tail, frequency);
+            self.last_tail_doc_id = doc_id;
+            self.flush_tail_block()?;
+            let new_size = self.size();
+            let bound = self.max_single_doc_nested_growth_bound();
+            if bound > *max_nested_bound {
+                *max_nested_bound = bound;
+            }
+            Ok(new_size as i64 - old_size as i64)
+        }
     }
 
     pub fn finish_open_doc(&mut self, doc_id: u32) -> Result<()> {

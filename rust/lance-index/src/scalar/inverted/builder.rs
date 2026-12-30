@@ -214,7 +214,7 @@ fn group_tail_builders(
             }
             continue;
         }
-        let memory_size = tail.builder.memory_size();
+        let memory_size = tail.memory_size();
         let num_docs = tail.builder.docs.len();
         match groups.last_mut() {
             Some(group)
@@ -250,20 +250,82 @@ fn merge_tail_group(group: Vec<TailPartition>) -> Result<(Vec<TailPartition>, bo
     for mut next in iter {
         if let (Some(current_lease), Some(next_lease)) = (current.lease.as_mut(), next.lease.take())
         {
-            let (retained_growth, transient_scratch) = current
-                .builder
-                .estimate_merge_admission_bytes(&next.builder)?;
             let broker = current_lease.broker().clone();
             let mut merge_credit = broker.new_tail_lease();
             let mut scratch_lease = broker.new_tail_lease();
-            if merge_credit.try_grow(retained_growth).is_ok()
-                && scratch_lease.try_grow(transient_scratch).is_ok()
-            {
-                current.builder.merge_from(next.builder)?;
+
+            // Fast tier for tails with incrementally tracked stats: probe a
+            // sound O(1) conservative upper bound before paying an O(V)
+            // token-dictionary admission scan. On ample memory this succeeds on
+            // the first try with zero extra hash lookups; on tight pools it
+            // silently falls back to the exact per-token scan.
+            let mut admitted = false;
+            if let (
+                Some(cur_posting_bytes),
+                Some(next_posting_bytes),
+                Some(cur_entries),
+                Some(next_entries),
+                Some(cur_occurrences),
+                Some(next_occurrences),
+            ) = (
+                current.posting_bytes,
+                next.posting_bytes,
+                current.total_posting_entries,
+                next.total_posting_entries,
+                current.total_token_occurrences,
+                next.total_token_occurrences,
+            ) {
+                let (fast_retained, fast_scratch) =
+                    current.builder.conservative_merge_admission_bytes(
+                        &next.builder,
+                        cur_posting_bytes,
+                        next_posting_bytes,
+                        cur_entries.saturating_add(next_entries),
+                        cur_occurrences.saturating_add(next_occurrences),
+                        next_occurrences,
+                    );
+                if merge_credit.try_grow_optimistic(fast_retained)
+                    && scratch_lease.try_grow_optimistic(fast_scratch)
+                {
+                    admitted = true;
+                } else {
+                    scratch_lease.release_all();
+                    merge_credit.release_all();
+                }
+            }
+
+            if !admitted {
+                let (retained_growth, transient_scratch) = current
+                    .builder
+                    .estimate_merge_admission_bytes(&next.builder)?;
+                if merge_credit.try_grow(retained_growth).is_ok()
+                    && scratch_lease.try_grow(transient_scratch).is_ok()
+                {
+                    admitted = true;
+                }
+            }
+
+            if admitted {
+                let posting_delta = current.builder.merge_from_with_size_delta(next.builder)?;
                 drop(scratch_lease);
+                current.posting_bytes = current
+                    .posting_bytes
+                    .map(|bytes| bytes.saturating_add_signed(posting_delta as isize));
+                current.total_posting_entries = current
+                    .total_posting_entries
+                    .zip(next.total_posting_entries)
+                    .map(|(a, b)| a.saturating_add(b));
+                current.total_token_occurrences = current
+                    .total_token_occurrences
+                    .zip(next.total_token_occurrences)
+                    .map(|(a, b)| a.saturating_add(b));
                 let _ = current_lease.absorb(next_lease);
                 let _ = current_lease.absorb(merge_credit);
-                current_lease.sync_down_to(current.builder.memory_size() as usize);
+                let actual_bytes = match current.posting_bytes {
+                    Some(bytes) => current.builder.outer_memory_size() + bytes,
+                    None => current.builder.memory_size() as usize,
+                };
+                current_lease.sync_down_to(actual_bytes);
                 merged_any = true;
             } else {
                 broker
@@ -277,7 +339,18 @@ fn merge_tail_group(group: Vec<TailPartition>) -> Result<(Vec<TailPartition>, bo
                 current = next;
             }
         } else {
-            current.builder.merge_from(next.builder)?;
+            let posting_delta = current.builder.merge_from_with_size_delta(next.builder)?;
+            current.posting_bytes = current
+                .posting_bytes
+                .map(|bytes| bytes.saturating_add_signed(posting_delta as isize));
+            current.total_posting_entries = current
+                .total_posting_entries
+                .zip(next.total_posting_entries)
+                .map(|(a, b)| a.saturating_add(b));
+            current.total_token_occurrences = current
+                .total_token_occurrences
+                .zip(next.total_token_occurrences)
+                .map(|(a, b)| a.saturating_add(b));
             merged_any = true;
         }
     }
@@ -2035,15 +2108,78 @@ impl InnerBuilder {
     /// `other` remains live), plus `token_id_map`, all four simultaneously
     /// live `PostingMergeScratch` vectors (`4 * block_size * size_of::<u32>()`),
     /// and decoded position deltas (`merge_scratch_bytes()`).
+    /// Sound O(1) conservative upper bound on `(retained_growth, transient_scratch)`
+    /// for `self.merge_from(other)` (both positional and non-positional), avoiding
+    /// an O(V) token-dictionary scan when the shared pool has ample headroom.
+    fn conservative_merge_admission_bytes(
+        &self,
+        other: &Self,
+        self_posting_bytes: usize,
+        other_posting_bytes: usize,
+        total_entries: usize,
+        total_occurrences: usize,
+        other_total_occurrences: usize,
+    ) -> (usize, usize) {
+        debug_assert_eq!(self.with_position, other.with_position);
+        let v_other = other.posting_lists.len();
+        let docs_growth = self.docs.append_growth_bound(other.docs.len());
+        let tokens_growth = self
+            .tokens
+            .growth_bound_for_new_tokens(v_other, other.tokens.bytes_len());
+        let posting_vec_growth = vec_bulk_reserve_growth_bound_bytes::<PostingListBuilder>(
+            self.posting_lists.len(),
+            self.posting_lists.capacity(),
+            v_other,
+        );
+        let posting_growth = PostingListBuilder::conservative_merge_growth_bound(
+            self.with_position,
+            self.block_size,
+            self_posting_bytes,
+            other_posting_bytes,
+            v_other,
+            total_entries,
+            total_occurrences,
+        );
+        let retained_growth = docs_growth
+            .saturating_add(tokens_growth)
+            .saturating_add(posting_vec_growth)
+            .saturating_add(posting_growth);
+
+        let transient_scratch = if v_other == 0 {
+            0
+        } else {
+            let token_id_map_bytes = v_other.saturating_mul(std::mem::size_of::<u32>());
+            let four_scratch_vecs_bytes = 4usize
+                .saturating_mul(self.block_size)
+                .saturating_mul(std::mem::size_of::<u32>());
+            // For positional builds, every block's `merge_scratch_bytes` is
+            // `(3 * block_positions + max_freq) * 4 + block_size * 8`, strictly
+            // bounded by `16 * other_total_occurrences + block_size * 8`.
+            let pos_scratch = if self.with_position {
+                other_total_occurrences.saturating_mul(16)
+            } else {
+                0
+            };
+            let max_posting_scratch = self
+                .block_size
+                .saturating_mul(8)
+                .saturating_add(pos_scratch);
+            token_id_map_bytes
+                .saturating_add(four_scratch_vecs_bytes)
+                .saturating_add(max_posting_scratch)
+        };
+        (retained_growth, transient_scratch)
+    }
+
     pub(super) fn estimate_merge_admission_bytes(&self, other: &Self) -> Result<(usize, usize)> {
         let doc_id_offset = self.docs.len() as u32;
         let mut new_tokens_count = 0usize;
         let mut new_tokens_bytes = 0usize;
         let mut posting_growth = 0usize;
 
-        for (other_tid, token) in other.tokens.iter() {
+        for (other_tid, token) in other.tokens.iter_bytes() {
             let other_pl = other.posting_lists.get(other_tid as usize);
-            match self.tokens.get(token) {
+            match self.tokens.get_bytes(token) {
                 Some(existing_tid) => {
                     if let Some(other_pl) = other_pl
                         && !other_pl.is_empty()
@@ -2255,8 +2391,8 @@ impl InnerBuilder {
         }
 
         let mut token_id_map = vec![u32::MAX; posting_lists.len()];
-        for (token_id, token) in tokens.iter() {
-            token_id_map[token_id as usize] = self.tokens.get_or_add(token);
+        for (token_id, token) in tokens.iter_bytes() {
+            token_id_map[token_id as usize] = self.tokens.get_or_add_bytes(token);
         }
 
         let doc_id_offset = self.docs.len() as u32;
@@ -2840,6 +2976,8 @@ enum DocIndexOutcome {
     Indexed {
         token_count: usize,
         posting_bytes: usize,
+        posting_entries: usize,
+        token_occurrences: usize,
         used_oversize: bool,
     },
 }
@@ -2866,6 +3004,12 @@ struct IndexWorker {
     /// Incrementally maintained `sum(pl.size())` across `self.builder.posting_lists`
     /// so retained-size accounting after staged merges is O(tokens_in_doc), never O(V).
     builder_posting_bytes: usize,
+    /// Incrementally maintained `sum(pl.len())` across `self.builder.posting_lists`
+    /// so tail merges can prove a sound O(1) upper bound.
+    builder_posting_entries: usize,
+    /// Incrementally maintained total emitted token occurrences in `self.builder`
+    /// so positional tail merges can bound `merge_scratch_bytes` in O(1).
+    builder_token_occurrences: usize,
     broker: Arc<FtsMemoryBroker>,
     stop: pipeline::Stop,
     builder_lease: SegmentLease,
@@ -2890,6 +3034,44 @@ struct IndexWorker {
 pub(super) struct TailPartition {
     pub(super) builder: InnerBuilder,
     lease: Option<SegmentLease>,
+    posting_bytes: Option<usize>,
+    total_posting_entries: Option<usize>,
+    total_token_occurrences: Option<usize>,
+}
+
+impl TailPartition {
+    fn new(builder: InnerBuilder, lease: Option<SegmentLease>) -> Self {
+        Self {
+            builder,
+            lease,
+            posting_bytes: None,
+            total_posting_entries: None,
+            total_token_occurrences: None,
+        }
+    }
+
+    fn with_tracked_stats(
+        builder: InnerBuilder,
+        lease: Option<SegmentLease>,
+        posting_bytes: usize,
+        total_posting_entries: usize,
+        total_token_occurrences: usize,
+    ) -> Self {
+        Self {
+            builder,
+            lease,
+            posting_bytes: Some(posting_bytes),
+            total_posting_entries: Some(total_posting_entries),
+            total_token_occurrences: Some(total_token_occurrences),
+        }
+    }
+
+    fn memory_size(&self) -> u64 {
+        match self.posting_bytes {
+            Some(bytes) => (self.builder.outer_memory_size() + bytes) as u64,
+            None => self.builder.memory_size(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2952,6 +3134,8 @@ impl IndexWorker {
     fn reset_empty_builder_and_leases(&mut self) {
         self.builder = self.new_empty_builder();
         self.builder_posting_bytes = 0;
+        self.builder_posting_entries = 0;
+        self.builder_token_occurrences = 0;
         self.builder_lease.release_all();
         self.credit_lease.release_all();
         self.token_ids = Vec::new();
@@ -3022,6 +3206,8 @@ impl IndexWorker {
             dest_store,
             builder,
             builder_posting_bytes: 0,
+            builder_posting_entries: 0,
+            builder_token_occurrences: 0,
             broker,
             stop,
             builder_lease,
@@ -3075,6 +3261,7 @@ impl IndexWorker {
         Ok(())
     }
 
+    #[inline]
     fn compute_fast_path_prepay_bytes(
         &self,
         input_bytes: usize,
@@ -3083,25 +3270,29 @@ impl IndexWorker {
         let max_tokens = bounds.max_tokens(input_bytes)?;
         let max_token_bytes = bounds.max_token_bytes(input_bytes)?;
 
-        // Standalone upper bound (used solely to decide whether a document
-        // could possibly approach `single_doc_memory_limit_bytes`).
-        let standalone_tokens =
-            TokenDictionary::default().growth_bound_for_new_tokens(max_tokens, max_token_bytes);
-        let standalone_pl_vec = vec_growth_bound_bytes::<PostingListBuilder>(0, 0, max_tokens);
-        let standalone_docs =
-            DocSet::with_coordinate_rank(self.coordinate_rank).append_growth_bound(1);
-        let standalone_temp = vec_growth_bound_bytes::<u32>(0, 0, max_tokens);
-        let per_token_standalone = if self.has_position() {
-            192usize
+        // Standalone upper bound is only consulted when a hard
+        // `single_doc_memory_limit_bytes` is configured.
+        let standalone_upper = if self.single_doc_memory_limit_bytes.is_some() {
+            let standalone_tokens =
+                TokenDictionary::default().growth_bound_for_new_tokens(max_tokens, max_token_bytes);
+            let standalone_pl_vec = vec_growth_bound_bytes::<PostingListBuilder>(0, 0, max_tokens);
+            let standalone_docs =
+                DocSet::with_coordinate_rank(self.coordinate_rank).append_growth_bound(1);
+            let standalone_temp = vec_growth_bound_bytes::<u32>(0, 0, max_tokens);
+            let per_token_standalone = if self.has_position() {
+                192usize
+            } else {
+                64usize
+            };
+            let standalone_nested = max_tokens.checked_mul(per_token_standalone)?;
+            standalone_tokens
+                .checked_add(standalone_pl_vec)?
+                .checked_add(standalone_docs)?
+                .checked_add(standalone_temp)?
+                .checked_add(standalone_nested)?
         } else {
-            64usize
+            0
         };
-        let standalone_nested = max_tokens.checked_mul(per_token_standalone)?;
-        let standalone_upper = standalone_tokens
-            .checked_add(standalone_pl_vec)?
-            .checked_add(standalone_docs)?
-            .checked_add(standalone_temp)?
-            .checked_add(standalone_nested)?;
 
         // Builder-relative prepay bound covering every outer & nested growth
         // on `self.builder` and `self.token_ids`.
@@ -3273,6 +3464,7 @@ impl IndexWorker {
             self.builder.posting_lists.capacity() * std::mem::size_of::<PostingListBuilder>();
         let doc_id = self.builder.docs.len() as u32;
         let mut token_num: u32 = 0;
+        let mut doc_token_occurrences: usize = 0;
         let mut posting_memory_delta = 0i64;
         let mut max_nested_bound = self.builder.max_posting_nested_growth_bytes;
 
@@ -3310,16 +3502,14 @@ impl IndexWorker {
                     );
                 }
                 let posting_list = &mut builder.posting_lists[token_id as usize];
-                match posting_list.add_occurrence_with_size_delta(doc_id, position) {
+                match posting_list.add_occurrence_fast_path(doc_id, position, &mut max_nested_bound)
+                {
                     Ok((is_new_doc, delta)) => {
                         if is_new_doc {
                             token_ids.push(token_id);
                         }
                         posting_memory_delta += delta;
-                        let bound = posting_list.max_single_doc_nested_growth_bound();
-                        if bound > max_nested_bound {
-                            max_nested_bound = bound;
-                        }
+                        doc_token_occurrences += 1;
                     }
                     Err(err) => {
                         loop_error = Some(err);
@@ -3409,19 +3599,16 @@ impl IndexWorker {
         let doc_delta = self.builder.docs.memory_size() as i64 - old_doc_bytes as i64;
         self.total_doc_length += text.len();
 
+        let mut doc_posting_entries = 0usize;
         if with_position {
+            doc_posting_entries = self.token_ids.len();
             for &token_id in &self.token_ids {
                 let posting_list = &mut self.builder.posting_lists[token_id as usize];
-                let old_size = posting_list.size();
-                posting_list.finish_open_doc(doc_id)?;
-                let new_size = posting_list.size();
-                posting_memory_delta += new_size as i64 - old_size as i64;
-                let bound = posting_list.max_single_doc_nested_growth_bound();
-                if bound > max_nested_bound {
-                    max_nested_bound = bound;
-                }
+                posting_memory_delta +=
+                    posting_list.finish_open_doc_with_size_delta(doc_id, &mut max_nested_bound)?;
             }
         } else if token_num > 0 {
+            doc_token_occurrences = self.token_ids.len();
             self.token_ids.sort_unstable();
             let mut iter = self.token_ids.iter();
             let mut current = *iter.next().unwrap();
@@ -3432,31 +3619,27 @@ impl IndexWorker {
                     continue;
                 }
                 let posting_list = &mut self.builder.posting_lists[current as usize];
-                let old_size = posting_list.size();
-                posting_list.add(doc_id, PositionRecorder::Count(count));
-                let new_size = posting_list.size();
-                posting_memory_delta += new_size as i64 - old_size as i64;
-                let bound = posting_list.max_single_doc_nested_growth_bound();
-                if bound > max_nested_bound {
-                    max_nested_bound = bound;
-                }
+                posting_memory_delta +=
+                    posting_list.add_count_with_size_delta(doc_id, count, &mut max_nested_bound);
+                doc_posting_entries += 1;
                 current = token_id;
                 count = 1;
             }
             let posting_list = &mut self.builder.posting_lists[current as usize];
-            let old_size = posting_list.size();
-            posting_list.add(doc_id, PositionRecorder::Count(count));
-            let new_size = posting_list.size();
-            posting_memory_delta += new_size as i64 - old_size as i64;
-            let bound = posting_list.max_single_doc_nested_growth_bound();
-            if bound > max_nested_bound {
-                max_nested_bound = bound;
-            }
+            posting_memory_delta +=
+                posting_list.add_count_with_size_delta(doc_id, count, &mut max_nested_bound);
+            doc_posting_entries += 1;
         }
         self.builder.max_posting_nested_growth_bytes = max_nested_bound;
         self.builder_posting_bytes = self
             .builder_posting_bytes
             .saturating_add_signed(posting_memory_delta as isize);
+        self.builder_posting_entries = self
+            .builder_posting_entries
+            .saturating_add(doc_posting_entries);
+        self.builder_token_occurrences = self
+            .builder_token_occurrences
+            .saturating_add(doc_token_occurrences);
         self.last_token_count = self.token_ids.len();
 
         let builder_delta = token_delta
@@ -3616,6 +3799,7 @@ impl IndexWorker {
 
         token_ids.clear();
         let mut token_num: u32 = 0;
+        let mut token_occurrences: usize = 0;
         let mut last_position = None;
         let mut abort: Option<DocIndexAbort> = None;
         let posting_tail_codec = builder.posting_tail_codec;
@@ -3708,6 +3892,7 @@ impl IndexWorker {
                             token_ids.push(token_id);
                             temp_actual = token_ids.capacity() * std::mem::size_of::<u32>();
                         }
+                        token_occurrences += 1;
                         if delta >= 0 {
                             builder_actual += delta as usize;
                         } else {
@@ -3782,6 +3967,7 @@ impl IndexWorker {
                     return false;
                 }
                 token_ids.push(token_id);
+                token_occurrences += 1;
                 temp_actual = token_ids.capacity() * std::mem::size_of::<u32>();
                 if let Err(err) = check_hard_limit(builder_actual, temp_actual) {
                     abort = Some(err);
@@ -3864,7 +4050,9 @@ impl IndexWorker {
         builder_actual += builder.docs.memory_size() - old_doc_bytes;
         check_hard_limit(builder_actual, temp_actual)?;
 
+        let mut posting_entries = 0usize;
         if with_position {
+            posting_entries = token_ids.len();
             for &token_id in token_ids.iter() {
                 let finish_growth =
                     builder.posting_lists[token_id as usize].next_doc_finish_growth_bound();
@@ -3941,6 +4129,7 @@ impl IndexWorker {
                     &mut builder_actual,
                     &mut used_oversize,
                 )?;
+                posting_entries += 1;
                 current = token_id;
                 count = 1;
             }
@@ -3952,6 +4141,7 @@ impl IndexWorker {
                 &mut builder_actual,
                 &mut used_oversize,
             )?;
+            posting_entries += 1;
         }
 
         let posting_bytes = builder_actual.saturating_sub(builder.outer_memory_size());
@@ -3960,6 +4150,8 @@ impl IndexWorker {
         Ok(DocIndexOutcome::Indexed {
             token_count: token_ids.len(),
             posting_bytes,
+            posting_entries,
+            token_occurrences,
             used_oversize,
         })
     }
@@ -4054,6 +4246,8 @@ impl IndexWorker {
                     Ok(DocIndexOutcome::Indexed {
                         token_count,
                         posting_bytes,
+                        posting_entries,
+                        token_occurrences,
                         ..
                     }) => {
                         drop(staged_token_ids);
@@ -4083,6 +4277,11 @@ impl IndexWorker {
                                 self.builder_posting_bytes = self
                                     .builder_posting_bytes
                                     .saturating_add_signed(posting_delta as isize);
+                                self.builder_posting_entries =
+                                    self.builder_posting_entries.saturating_add(posting_entries);
+                                self.builder_token_occurrences = self
+                                    .builder_token_occurrences
+                                    .saturating_add(token_occurrences);
                                 let _ = self.builder_lease.absorb(staged_lease);
                                 let _ = self.builder_lease.absorb(merge_credit);
                                 self.builder_lease.sync_down_to(
@@ -4109,6 +4308,8 @@ impl IndexWorker {
                         self.flush().await?;
                         self.builder = staged_builder;
                         self.builder_posting_bytes = posting_bytes;
+                        self.builder_posting_entries = posting_entries;
+                        self.builder_token_occurrences = token_occurrences;
                         self.builder_lease = staged_lease;
                         self.last_token_count = token_count;
                         self.sync_tracked_memory_size();
@@ -4175,9 +4376,13 @@ impl IndexWorker {
                 Ok(DocIndexOutcome::Indexed {
                     token_count,
                     posting_bytes,
+                    posting_entries,
+                    token_occurrences,
                     ..
                 }) => {
                     self.builder_posting_bytes = posting_bytes;
+                    self.builder_posting_entries = posting_entries;
+                    self.builder_token_occurrences = token_occurrences;
                     self.total_doc_length += text.len();
                     self.last_token_count = token_count;
                     self.trim_temporary_buffers();
@@ -4271,9 +4476,13 @@ impl IndexWorker {
                             Ok(DocIndexOutcome::Indexed {
                                 token_count,
                                 posting_bytes,
+                                posting_entries,
+                                token_occurrences,
                                 used_oversize,
                             }) => {
                                 self.builder_posting_bytes = posting_bytes;
+                                self.builder_posting_entries = posting_entries;
+                                self.builder_token_occurrences = token_occurrences;
                                 self.total_doc_length += text.len();
                                 self.last_token_count = token_count;
                                 self.trim_temporary_buffers();
@@ -4369,6 +4578,8 @@ impl IndexWorker {
         let replacement = self.new_empty_builder();
         let builder = std::mem::replace(&mut self.builder, replacement);
         self.builder_posting_bytes = 0;
+        self.builder_posting_entries = 0;
+        self.builder_token_occurrences = 0;
         let replacement_lease = self
             .broker
             .new_worker_lease(self.worker_id, self.builder_lease.max_bytes());
@@ -4434,10 +4645,13 @@ impl IndexWorker {
             None
         } else {
             self.builder_lease.convert_to_tail();
-            Some(TailPartition {
-                builder: self.builder,
-                lease: Some(self.builder_lease),
-            })
+            Some(TailPartition::with_tracked_stats(
+                self.builder,
+                Some(self.builder_lease),
+                self.builder_posting_bytes,
+                self.builder_posting_entries,
+                self.builder_token_occurrences,
+            ))
         };
         Ok(WorkerOutput {
             partitions: self.partitions,
@@ -4474,10 +4688,13 @@ impl IndexWorker {
         if self.builder.docs.is_empty() {
             let tail_partition = if self.coordinate_rank > 0 {
                 self.builder_lease.convert_to_tail();
-                Some(TailPartition {
-                    builder: self.builder,
-                    lease: Some(self.builder_lease),
-                })
+                Some(TailPartition::with_tracked_stats(
+                    self.builder,
+                    Some(self.builder_lease),
+                    self.builder_posting_bytes,
+                    self.builder_posting_entries,
+                    self.builder_token_occurrences,
+                ))
             } else {
                 None
             };
@@ -4518,10 +4735,13 @@ impl IndexWorker {
         Ok(WorkerOutput {
             partitions: self.partitions,
             files: self.files,
-            tail_partition: Some(TailPartition {
-                builder: self.builder,
-                lease: Some(self.builder_lease),
-            }),
+            tail_partition: Some(TailPartition::with_tracked_stats(
+                self.builder,
+                Some(self.builder_lease),
+                self.builder_posting_bytes,
+                self.builder_posting_entries,
+                self.builder_token_occurrences,
+            )),
         })
     }
 }
@@ -6845,10 +7065,7 @@ mod tests {
             let doc = builder.docs.append(row, 1);
             builder.posting_lists[token as usize].add(doc, PositionRecorder::Count(1));
         }
-        TailPartition {
-            builder,
-            lease: None,
-        }
+        TailPartition::new(builder, None)
     }
 
     #[rstest::rstest]
@@ -7551,10 +7768,7 @@ mod tests {
             for posting_list in &mut builder.posting_lists {
                 posting_list.add(doc, PositionRecorder::Count(1));
             }
-            TailPartition {
-                builder,
-                lease: None,
-            }
+            TailPartition::new(builder, None)
         };
         let tails = (0..4).map(tail_with_shared_tokens).collect::<Vec<_>>();
         let single = tails[0].builder.memory_size();
@@ -7743,14 +7957,8 @@ mod tests {
 
         let merged = merge_tail_partitions(
             vec![
-                TailPartition {
-                    builder: first,
-                    lease: None,
-                },
-                TailPartition {
-                    builder: second,
-                    lease: None,
-                },
+                TailPartition::new(first, None),
+                TailPartition::new(second, None),
             ],
             u64::MAX,
         )

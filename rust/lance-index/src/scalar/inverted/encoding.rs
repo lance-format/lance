@@ -657,6 +657,17 @@ impl PositionBlockBuilder {
                         self.encoded_bytes.capacity(),
                         other.encoded_bytes.len(),
                     )
+                } else if other.encoded_bytes.is_empty()
+                    && self.pending_deltas.len() + other.pending_deltas.len() < BLOCK_SIZE
+                {
+                    // Neither side has packed blocks and combined pending deltas
+                    // stay below `BLOCK_SIZE`, so `append_from_builder` only
+                    // pushes into `self.pending_deltas` without flushing.
+                    super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+                        self.pending_deltas.len(),
+                        self.pending_deltas.capacity(),
+                        other.pending_deltas.len(),
+                    )
                 } else {
                     // Each shifted block spans at most 2 adjacent blocks from
                     // `other`, so total recompressed encoded bytes is bounded by
@@ -696,6 +707,17 @@ impl PositionBlockBuilder {
             1,
         );
         encoded_growth.saturating_add(pending_growth)
+    }
+
+    /// Capacity-only upper bound on `max_block_flush_growth_bound()` so
+    /// fast-path callers only need to refresh it when buffer capacity grows
+    /// (`delta > 0`).
+    #[inline]
+    pub(super) fn capacity_based_flush_bound(&self) -> usize {
+        let encoded_bound = self.encoded_bytes.capacity().max(2048);
+        let pending_bound = (self.pending_deltas.capacity() * std::mem::size_of::<u32>())
+            .max(BLOCK_SIZE * std::mem::size_of::<u32>());
+        encoded_bound.saturating_add(pending_bound)
     }
 
     pub(super) fn is_empty(&self) -> bool {

@@ -23,6 +23,7 @@ const MAX_RETAINED_CREDIT_CAP_BYTES: usize = 16 << 20;
 
 /// Exact worst-case heap byte growth when appending `added` elements to a
 /// `Vec<T>` with current `(len, cap)` via `push` or amortized `reserve`.
+#[inline]
 pub(in super::super) fn vec_growth_bound_bytes<T>(len: usize, cap: usize, added: usize) -> usize {
     let elem = std::mem::size_of::<T>();
     if elem == 0 || added == 0 {
@@ -55,6 +56,7 @@ pub(in super::super) fn vec_growth_bound_bytes<T>(len: usize, cap: usize, added:
 /// `Vec::resize_with` / `Vec::extend_from_slice` adding `added` elements to
 /// `(len, cap)`. Matches Rust std `RawVec::grow_amortized`:
 /// `max(cap * 2, len + added, min_cap)`.
+#[inline]
 pub(in super::super) fn vec_bulk_reserve_growth_bound_bytes<T>(
     len: usize,
     cap: usize,
@@ -185,6 +187,11 @@ impl BrokerState {
 
 pub(super) struct FtsMemoryBroker {
     state: Mutex<BrokerState>,
+    /// Lock-free mirror of `(state.drain_active ? state.permit_holder_id : 0)`
+    /// updated under `state` with `Ordering::Release` so the per-document hot
+    /// path checks for active sibling drains with a single shared `Acquire`
+    /// load instead of contending on the global mutex.
+    drain_holder_id: AtomicU64,
     chunk_bytes: usize,
     max_retained_credit_bytes: usize,
     allow_soft_oversize: bool,
@@ -265,6 +272,7 @@ impl FtsMemoryBroker {
                 drain_epoch: 0,
                 active_ingesting_workers: workers,
             }),
+            drain_holder_id: AtomicU64::new(0),
             chunk_bytes,
             max_retained_credit_bytes,
             allow_soft_oversize,
@@ -337,9 +345,10 @@ impl FtsMemoryBroker {
         }
     }
 
+    #[inline]
     pub(super) fn is_drain_active_for_other(&self, worker_id: u64) -> bool {
-        let state = self.state.lock().expect("FtsMemoryBroker mutex poisoned");
-        state.drain_active && state.permit_holder_id != worker_id
+        let holder = self.drain_holder_id.load(Ordering::Acquire);
+        holder != 0 && holder != worker_id
     }
 
     pub(super) fn try_acquire_chunk(
@@ -348,6 +357,17 @@ impl FtsMemoryBroker {
         preferred_bytes: usize,
         worker_id: u64,
         is_tail: bool,
+    ) -> std::result::Result<usize, AcquireError> {
+        self.try_acquire_chunk_inner(min_bytes, preferred_bytes, worker_id, is_tail, true)
+    }
+
+    fn try_acquire_chunk_inner(
+        &self,
+        min_bytes: usize,
+        preferred_bytes: usize,
+        worker_id: u64,
+        is_tail: bool,
+        record_failure: bool,
     ) -> std::result::Result<usize, AcquireError> {
         if min_bytes == 0 && preferred_bytes == 0 {
             return Ok(0);
@@ -363,7 +383,9 @@ impl FtsMemoryBroker {
                 Err(_) => match state.reservation.try_grow(min_bytes) {
                     Ok(()) => min_bytes,
                     Err(err) => {
-                        self.stats.try_grow_failures.fetch_add(1, Ordering::Relaxed);
+                        if record_failure {
+                            self.stats.try_grow_failures.fetch_add(1, Ordering::Relaxed);
+                        }
                         return Err(AcquireError::Exhausted(err));
                     }
                 },
@@ -372,7 +394,9 @@ impl FtsMemoryBroker {
             match state.reservation.try_grow(min_bytes) {
                 Ok(()) => min_bytes,
                 Err(err) => {
-                    self.stats.try_grow_failures.fetch_add(1, Ordering::Relaxed);
+                    if record_failure {
+                        self.stats.try_grow_failures.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Err(AcquireError::Exhausted(err));
                 }
             }
@@ -502,6 +526,7 @@ impl FtsMemoryBroker {
             state.drain_active = true;
             state.permit_holder_id = worker_id;
             state.permit_holder_bytes = 0;
+            self.drain_holder_id.store(worker_id, Ordering::Release);
             state.drain_epoch = state.drain_epoch.wrapping_add(1);
             let epoch = state.drain_epoch;
             self.drain_tx.send_replace(epoch);
@@ -596,6 +621,7 @@ impl Drop for DrainGuard {
             state.drain_active = false;
             state.permit_holder_id = 0;
             state.permit_holder_bytes = 0;
+            self.broker.drain_holder_id.store(0, Ordering::Release);
         }
         self.broker.barrier_notify.notify_waiters();
     }
@@ -668,6 +694,29 @@ impl SegmentLease {
             .try_acquire_chunk(delta, delta, self.worker_id, self.is_tail)?;
         self.bytes += granted;
         Ok(())
+    }
+
+    /// Best-effort probe used for O(1) conservative upper-bound admission
+    /// before falling back to an exact admission scan; does not record a
+    /// `try_grow_failures` stat when the conservative bound exceeds free pool
+    /// headroom.
+    pub(super) fn try_grow_optimistic(&mut self, delta: usize) -> bool {
+        if delta == 0 {
+            return true;
+        }
+        if !self.can_accommodate(delta) {
+            return false;
+        }
+        match self
+            .broker
+            .try_acquire_chunk_inner(delta, delta, self.worker_id, self.is_tail, false)
+        {
+            Ok(granted) => {
+                self.bytes += granted;
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub(super) fn try_grow_chunked(

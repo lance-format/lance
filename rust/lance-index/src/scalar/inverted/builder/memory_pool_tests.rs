@@ -582,14 +582,8 @@ async fn test_memory_pool_block_crossing_524k_occurrence_scratch_denial() -> Res
         Duration::from_secs(10),
         merge_tail_partitions_with_parallelism(
             vec![
-                TailPartition {
-                    builder: dest,
-                    lease: Some(dest_lease),
-                },
-                TailPartition {
-                    builder: incoming,
-                    lease: Some(incoming_lease),
-                },
+                TailPartition::new(dest, Some(dest_lease)),
+                TailPartition::new(incoming, Some(incoming_lease)),
             ],
             u64::MAX,
             1,
@@ -792,14 +786,8 @@ async fn test_memory_pool_scratch_admission_both_block_sizes(
 
     let denied = merge_tail_partitions_with_parallelism(
         vec![
-            TailPartition {
-                builder: left,
-                lease: Some(l_lease),
-            },
-            TailPartition {
-                builder: right,
-                lease: Some(r_lease),
-            },
+            TailPartition::new(left, Some(l_lease)),
+            TailPartition::new(right, Some(r_lease)),
         ],
         u64::MAX,
         1,
@@ -832,14 +820,8 @@ async fn test_memory_pool_scratch_admission_both_block_sizes(
 
     let permitted = merge_tail_partitions_with_parallelism(
         vec![
-            TailPartition {
-                builder: left2,
-                lease: Some(l_lease2),
-            },
-            TailPartition {
-                builder: right2,
-                lease: Some(r_lease2),
-            },
+            TailPartition::new(left2, Some(l_lease2)),
+            TailPartition::new(right2, Some(r_lease2)),
         ],
         u64::MAX,
         1,
@@ -1688,14 +1670,8 @@ async fn test_memory_pool_token_dictionary_overlapping_lookup_zero_growth_at_cap
 
     let merged = merge_tail_partitions_with_parallelism(
         vec![
-            TailPartition {
-                builder: dest,
-                lease: Some(d_lease),
-            },
-            TailPartition {
-                builder: incoming,
-                lease: Some(i_lease),
-            },
+            TailPartition::new(dest, Some(d_lease)),
+            TailPartition::new(incoming, Some(i_lease)),
         ],
         u64::MAX,
         1,
@@ -1969,5 +1945,223 @@ async fn test_memory_pool_staged_code_analyzer_incremental_size_tracking() -> Re
         .await?;
     drop(out);
     assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Verifies the two-tier tail merge admission for BOTH non-positional and
+/// positional builds:
+/// 1. `conservative_merge_admission_bytes` is a sound upper bound over
+///    `estimate_merge_admission_bytes` across inline tails, spilled tails,
+///    full-block copies, and cross-boundary block flushes.
+/// 2. On ample memory, the O(1) fast tier merges cleanly with exact incremental
+///    `posting_bytes`/`total_posting_entries` and zero `try_grow_failures`.
+/// 3. On a pool between the exact bound and the O(1) conservative bound, the
+///    optimistic probe silently falls back to the exact admission pass with zero
+///    spurious `try_grow_failures` or `merge_admission_denials`.
+#[rstest::rstest]
+#[case::without_positions(false)]
+#[case::with_positions(true)]
+#[tokio::test]
+async fn test_two_tier_tail_merge_admission_sound_and_fallback(
+    #[case] with_position: bool,
+) -> Result<()> {
+    let build_tail =
+        |worker_id: u64, broker: Arc<FtsMemoryBroker>, row_start: u64, row_count: u64| async move {
+            let dir = TempDir::default();
+            let store = make_local_store(&dir);
+            let id_alloc = Arc::new(std::sync::atomic::AtomicU64::new(worker_id * 100));
+            let params = InvertedIndexParams::default().with_position(with_position);
+            let tokenizer = params.build()?;
+            let cfg = IndexWorkerConfig {
+                with_position,
+                format_version: InvertedListFormatVersion::V3,
+                token_set_format: TokenSetFormat::default(),
+                single_doc_memory_limit_bytes: None,
+                write_options: PartitionWriteOptions::default(),
+                block_size: params.block_size,
+                coordinate_rank: 0,
+                identity_column: ROW_ADDR,
+                tokenizer_bounds: TokenizerExpansionBounds::from_params(&params),
+            };
+            let stop = pipeline::Stop::default();
+            let mut worker = IndexWorker::new_with_broker(
+                worker_id,
+                tokenizer,
+                store,
+                id_alloc,
+                cfg,
+                broker.clone(),
+                stop,
+            )
+            .await?;
+            let rows: Vec<(u64, String)> = (row_start..row_start + row_count)
+                .map(|i| {
+                    // Mix of hot shared tokens (flushes full blocks + crosses
+                    // boundaries), warm tokens (spilled tails), repeated occurrences,
+                    // and rare tokens (inline tails).
+                    let text = format!(
+                        "commonalpha commonbeta commonalpha warm{} rare{i}a rare{i}b",
+                        i % 17
+                    );
+                    (i, text)
+                })
+                .collect();
+            for chunk in rows.chunks(64) {
+                worker.process_batch(make_batch(chunk)).await?;
+            }
+            let guard = broker.new_ingest_guard();
+            let mut drain_rx = broker.subscribe_drain();
+            let mut ingesting_rx = broker.subscribe_ingesting();
+            let out = worker
+                .finish_with_coordination(guard, &mut drain_rx, &mut ingesting_rx)
+                .await?;
+            Result::Ok(out.tail_partition.expect("non-empty tail partition"))
+        };
+
+    // Pass 1: ample memory -> O(1) fast tier admits directly.
+    let ample_pool = PeakTrackingPool::fair(128 << 20);
+    let ample_stats = Arc::new(FtsMemoryStats::default());
+    let ample_broker = FtsMemoryBroker::new(ample_pool.clone(), 2, true, None, ample_stats.clone());
+    let (tail_a, tail_b) = tokio::join!(
+        build_tail(1, ample_broker.clone(), 0, 320),
+        build_tail(2, ample_broker.clone(), 320, 320),
+    );
+    let tail_a = tail_a?;
+    let tail_b = tail_b?;
+
+    // Verify incrementally tracked stats match exact builder ground truth.
+    let exact_a_pb: usize = tail_a
+        .builder
+        .posting_lists
+        .iter()
+        .map(|pl| pl.size() as usize)
+        .sum();
+    let exact_b_pb: usize = tail_b
+        .builder
+        .posting_lists
+        .iter()
+        .map(|pl| pl.size() as usize)
+        .sum();
+    let exact_a_entries: usize = tail_a.builder.posting_lists.iter().map(|pl| pl.len()).sum();
+    let exact_b_entries: usize = tail_b.builder.posting_lists.iter().map(|pl| pl.len()).sum();
+    assert_eq!(tail_a.posting_bytes, Some(exact_a_pb));
+    assert_eq!(tail_b.posting_bytes, Some(exact_b_pb));
+    assert_eq!(tail_a.total_posting_entries, Some(exact_a_entries));
+    assert_eq!(tail_b.total_posting_entries, Some(exact_b_entries));
+    let a_occ = tail_a
+        .total_token_occurrences
+        .expect("tracked token occurrences");
+    let b_occ = tail_b
+        .total_token_occurrences
+        .expect("tracked token occurrences");
+    assert!(a_occ >= exact_a_entries);
+    assert!(b_occ >= exact_b_entries);
+    let a_mem_before = tail_a.builder.memory_size() as usize;
+
+    let (exact_retained, exact_scratch) = tail_a
+        .builder
+        .estimate_merge_admission_bytes(&tail_b.builder)?;
+    let (fast_retained, fast_scratch) = tail_a.builder.conservative_merge_admission_bytes(
+        &tail_b.builder,
+        exact_a_pb,
+        exact_b_pb,
+        exact_a_entries + exact_b_entries,
+        a_occ + b_occ,
+        b_occ,
+    );
+    if !with_position {
+        assert!(
+            fast_retained >= exact_retained,
+            "O(1) conservative retained bound ({fast_retained}) must upper-bound exact ({exact_retained}) for non-positional"
+        );
+    }
+    assert!(
+        fast_scratch >= exact_scratch,
+        "O(1) conservative scratch bound ({fast_scratch}) must upper-bound exact ({exact_scratch}) for with_position={with_position}"
+    );
+
+    let merged_ample =
+        merge_tail_partitions_with_parallelism(vec![tail_a, tail_b], u64::MAX, 1).await?;
+    assert_eq!(merged_ample.len(), 1);
+    let actual_retained_growth =
+        (merged_ample[0].builder.memory_size() as usize).saturating_sub(a_mem_before);
+    assert!(
+        fast_retained >= actual_retained_growth,
+        "O(1) conservative retained bound ({fast_retained}) must upper-bound actual retained growth ({actual_retained_growth}) for with_position={with_position}"
+    );
+    assert_eq!(
+        merged_ample[0].memory_size(),
+        merged_ample[0].builder.memory_size(),
+        "incremental posting_bytes after O(1) merge must match exact memory_size()"
+    );
+    let exact_merged_entries: usize = merged_ample[0]
+        .builder
+        .posting_lists
+        .iter()
+        .map(|pl| pl.len())
+        .sum();
+    assert_eq!(
+        merged_ample[0].total_posting_entries,
+        Some(exact_merged_entries)
+    );
+    assert_eq!(ample_stats.snapshot().try_grow_failures, 0);
+    assert_eq!(ample_stats.snapshot().merge_admission_denials, 0);
+    drop(merged_ample);
+    assert_eq!(ample_pool.reserved(), 0);
+
+    // Pass 2: pool sized strictly between exact bound and O(1) conservative bound
+    // -> optimistic O(1) probe declines silently and exact pass succeeds with 0 failures!
+    let build_pool = PeakTrackingPool::fair(128 << 20);
+    let build_broker = FtsMemoryBroker::new(
+        build_pool,
+        2,
+        true,
+        None,
+        Arc::new(FtsMemoryStats::default()),
+    );
+    let (tail_c, tail_d) = tokio::join!(
+        build_tail(1, build_broker.clone(), 0, 320),
+        build_tail(2, build_broker.clone(), 320, 320),
+    );
+    let (mut tail_c, mut tail_d) = (tail_c?, tail_d?);
+    let base_bytes = tail_c.builder.memory_size() as usize + tail_d.builder.memory_size() as usize;
+    let exact_total = exact_retained + exact_scratch;
+    let fast_total = fast_retained + fast_scratch;
+    assert!(
+        fast_total > exact_total,
+        "test expects conservative bound ({fast_total}) > exact bound ({exact_total}) to exercise fallback"
+    );
+
+    let fallback_pool = PeakTrackingPool::fair(base_bytes + exact_total);
+    let fallback_stats = Arc::new(FtsMemoryStats::default());
+    let fallback_broker = FtsMemoryBroker::new(
+        fallback_pool.clone(),
+        1,
+        false,
+        None,
+        fallback_stats.clone(),
+    );
+    let mut lease_c = fallback_broker.new_tail_lease();
+    lease_c
+        .try_grow(tail_c.builder.memory_size() as usize)
+        .unwrap();
+    let mut lease_d = fallback_broker.new_tail_lease();
+    lease_d
+        .try_grow(tail_d.builder.memory_size() as usize)
+        .unwrap();
+    tail_c.lease = Some(lease_c);
+    tail_d.lease = Some(lease_d);
+
+    let merged_fallback =
+        merge_tail_partitions_with_parallelism(vec![tail_c, tail_d], u64::MAX, 1).await?;
+    assert_eq!(merged_fallback.len(), 1);
+    assert_eq!(
+        fallback_stats.snapshot().try_grow_failures,
+        0,
+        "optimistic O(1) fallback must not pollute try_grow_failures when exact pass admits"
+    );
+    assert_eq!(fallback_stats.snapshot().merge_admission_denials, 0);
+    drop(merged_fallback);
+    assert_eq!(fallback_pool.reserved(), 0);
     Ok(())
 }

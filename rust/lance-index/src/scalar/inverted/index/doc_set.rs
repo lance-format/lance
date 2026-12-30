@@ -1312,6 +1312,7 @@ impl DocSet {
             + self.inv.capacity() * std::mem::size_of::<(u64, u32)>()
     }
 
+    #[inline]
     pub(in super::super) fn append_growth_bound(&self, added_docs: usize) -> usize {
         if added_docs == 0 {
             return 0;
