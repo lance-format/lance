@@ -7,6 +7,7 @@ use crate::block_on;
 use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
+use crate::fragment::{ExportFragmentMetadata, FragmentConstructors};
 use crate::traits::{
     FromJObjectWithEnv, FromJString, IntoJava, JLance, export_vec, import_vec_from_method,
     import_vec_to_rust,
@@ -519,7 +520,17 @@ fn serialize_bitmap(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
 
 impl IntoJava for &DataOverlayFile {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let data_file = self.data_file.into_java(env)?;
+        self.export(env, None)
+    }
+}
+
+impl ExportFragmentMetadata for DataOverlayFile {
+    fn export<'local>(
+        &self,
+        env: &mut JNIEnv<'local>,
+        constructors: Option<&FragmentConstructors<'_>>,
+    ) -> Result<JObject<'local>> {
+        let data_file = self.data_file.export(env, constructors)?;
         let coverage = match &self.coverage {
             OverlayCoverage::Shared(bitmap) => {
                 let bytes = serialize_bitmap(bitmap)?;

@@ -527,7 +527,9 @@ public class FragmentTest {
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset testDataset =
           new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
+      try (Dataset dataset = testDataset.createEmptyDataset()) {
+        assertTrue(dataset.getFragments().isEmpty());
+      }
       List<FragmentMetadata> fragments = testDataset.createNewFragment(0, 10);
       assertEquals(0, fragments.size());
     }
@@ -542,6 +544,18 @@ public class FragmentTest {
       testDataset.createEmptyDataset().close();
       List<FragmentMetadata> fragments = testDataset.createNewFragment(20, 10);
       assertEquals(2, fragments.size());
+
+      FragmentOperation.Append append = new FragmentOperation.Append(fragments);
+      try (Dataset dataset = Dataset.commit(allocator, datasetPath, append, Optional.of(1L))) {
+        dataset.delete("id = 0");
+        List<Fragment> exported = dataset.getFragments();
+        assertEquals(fragments.size(), exported.size());
+        for (int i = 0; i < exported.size(); i++) {
+          FragmentMetadata metadata = exported.get(i).metadata();
+          assertEquals(fragments.get(i).getFiles(), metadata.getFiles());
+          assertEquals(dataset.getFragment(metadata.getId()).metadata(), metadata);
+        }
+      }
     }
   }
 

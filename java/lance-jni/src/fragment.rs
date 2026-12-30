@@ -6,7 +6,7 @@ use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi_and_data_type};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow::record_batch::RecordBatchReader;
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use jni::objects::{JByteArray, JIntArray, JMap, JValue, JValueGen};
+use jni::objects::{JByteArray, JIntArray, JMap, JMethodID, JValue, JValueGen};
 use jni::{
     JNIEnv,
     objects::{JClass, JLongArray, JObject, JString},
@@ -41,7 +41,8 @@ use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::session::session_from_handle;
 use crate::traits::{
-    FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec, import_vec_from_method,
+    FromJObjectWithEnv, IntoJava, JLance, export_iter, export_vec, import_vec,
+    import_vec_from_method,
 };
 use crate::utils::{extract_storage_options, to_java_map, to_rust_map};
 use crate::{
@@ -403,7 +404,7 @@ fn create_fragment<'a>(
         let source = narrow_reader_for_lance(Box::new(source), &arrow_schema)?;
         block_on(builder.schema(&schema).write_fragments(source))?
     };
-    export_vec(env, &fragments)
+    export_fragments(env, &fragments)
 }
 
 #[unsafe(no_mangle)]
@@ -852,8 +853,64 @@ impl IntoJava for &FragmentUpdateResult {
     }
 }
 
+// Keep the class references and their constructor IDs in the same JNI local frame.
+// A subsequent export may run under a different class loader.
+pub(crate) struct FragmentConstructors<'local> {
+    fragment_class: JClass<'local>,
+    fragment_ctor: JMethodID,
+    file_class: JClass<'local>,
+    file_ctor: JMethodID,
+}
+
+impl<'local> FragmentConstructors<'local> {
+    fn new(env: &mut JNIEnv<'local>) -> Result<Self> {
+        let fragment_class = env.find_class(FRAGMENT_METADATA_CLASS)?;
+        let fragment_ctor =
+            env.get_method_id(&fragment_class, "<init>", FRAGMENT_METADATA_CONSTRUCTOR_SIG)?;
+        let file_class = env.find_class(DATA_FILE_CLASS)?;
+        let file_ctor = env.get_method_id(&file_class, "<init>", DATA_FILE_CONSTRUCTOR_SIG)?;
+        Ok(Self {
+            fragment_class,
+            fragment_ctor,
+            file_class,
+            file_ctor,
+        })
+    }
+}
+
+pub(crate) fn export_fragments<'local>(
+    env: &mut JNIEnv<'local>,
+    fragments: &[Fragment],
+) -> Result<JObject<'local>> {
+    if fragments.is_empty() {
+        return export_vec(env, fragments);
+    }
+    let constructors = FragmentConstructors::new(env)?;
+    export_iter(env, fragments, |env, fragment| {
+        fragment.export(env, Some(&constructors))
+    })
+}
+
+pub(crate) trait ExportFragmentMetadata {
+    fn export<'local>(
+        &self,
+        env: &mut JNIEnv<'local>,
+        constructors: Option<&FragmentConstructors<'_>>,
+    ) -> Result<JObject<'local>>;
+}
+
 impl IntoJava for &DataFile {
-    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+    fn into_java<'local>(self, env: &mut JNIEnv<'local>) -> Result<JObject<'local>> {
+        self.export(env, None)
+    }
+}
+
+impl ExportFragmentMetadata for DataFile {
+    fn export<'local>(
+        &self,
+        env: &mut JNIEnv<'local>,
+        constructors: Option<&FragmentConstructors<'_>>,
+    ) -> Result<JObject<'local>> {
         let path = env.new_string(self.path.clone())?.into();
         let fields = JLance(self.fields.to_vec()).into_java(env)?;
         let column_indices = JLance(self.column_indices.to_vec()).into_java(env)?;
@@ -866,20 +923,29 @@ impl IntoJava for &DataFile {
             Some(size) => JLance(size.get() as i64).into_java(env)?,
             None => JObject::null(),
         };
-        Ok(env.new_object(
-            DATA_FILE_CLASS,
-            DATA_FILE_CONSTRUCTOR_SIG,
-            &[
-                JValueGen::Object(&path),
-                JValueGen::Object(&fields),
-                JValueGen::Object(&column_indices),
-                JValueGen::Int(self.file_major_version as i32),
-                JValueGen::Int(self.file_minor_version as i32),
-                JValueGen::Object(&file_size_bytes),
-                JValueGen::Object(&base_id),
-                JValueGen::Object(&file_metadata_size_bytes),
-            ],
-        )?)
+        let args = [
+            JValueGen::Object(&path),
+            JValueGen::Object(&fields),
+            JValueGen::Object(&column_indices),
+            JValueGen::Int(self.file_major_version as i32),
+            JValueGen::Int(self.file_minor_version as i32),
+            JValueGen::Object(&file_size_bytes),
+            JValueGen::Object(&base_id),
+            JValueGen::Object(&file_metadata_size_bytes),
+        ];
+        if let Some(constructors) = constructors {
+            // SAFETY: file_ctor belongs to file_class. The arguments match
+            // DATA_FILE_CONSTRUCTOR_SIG, including the two primitive version ints.
+            Ok(unsafe {
+                env.new_object_unchecked(
+                    &constructors.file_class,
+                    constructors.file_ctor,
+                    &args.map(|v| v.as_jni()),
+                )
+            }?)
+        } else {
+            Ok(env.new_object(DATA_FILE_CLASS, DATA_FILE_CONSTRUCTOR_SIG, &args)?)
+        }
     }
 }
 
@@ -959,13 +1025,20 @@ impl IntoJava for &RowDatasetVersionMeta {
 
 impl IntoJava for &Fragment {
     fn into_java<'local>(self, env: &mut JNIEnv<'local>) -> Result<JObject<'local>> {
-        let files = self.files.clone();
-        let files = export_vec::<DataFile>(env, &files)?;
-        let referenced_data_files = self
-            .referenced_lance_files()
-            .cloned()
-            .collect::<Vec<DataFile>>();
-        let referenced_data_files = export_vec::<DataFile>(env, &referenced_data_files)?;
+        self.export(env, None)
+    }
+}
+
+impl ExportFragmentMetadata for Fragment {
+    fn export<'local>(
+        &self,
+        env: &mut JNIEnv<'local>,
+        constructors: Option<&FragmentConstructors<'_>>,
+    ) -> Result<JObject<'local>> {
+        let export_file =
+            |env: &mut JNIEnv<'local>, file: &DataFile| file.export(env, constructors);
+        let files = export_iter(env, &self.files, export_file)?;
+        let referenced_data_files = export_iter(env, self.referenced_lance_files(), export_file)?;
         let deletion_file = match &self.deletion_file {
             Some(f) => f.into_java(env)?,
             None => JObject::null(),
@@ -992,25 +1065,40 @@ impl IntoJava for &Fragment {
             None => JObject::null(),
         };
         let metadata = to_java_map(env, &self.metadata)?;
-        let overlays = export_vec(env, &self.overlays)?;
+        let overlays = export_iter(env, &self.overlays, |env, overlay| {
+            overlay.export(env, constructors)
+        })?;
 
-        env.new_object(
-            FRAGMENT_METADATA_CLASS,
-            FRAGMENT_METADATA_CONSTRUCTOR_SIG,
-            &[
-                JValueGen::Int(self.id as i32),
-                JValueGen::Object(&files),
-                JValueGen::Object(physical_rows),
-                JValueGen::Object(&deletion_file),
-                JValueGen::Object(&row_id_meta),
-                JValueGen::Object(&created_at),
-                JValueGen::Object(&last_updated_at),
-                JValueGen::Object(&referenced_data_files),
-                JValueGen::Object(&clustering_id),
-                JValueGen::Object(&metadata),
-                JValueGen::Object(&overlays),
-            ],
-        )
+        let args = [
+            JValueGen::Int(self.id as i32),
+            JValueGen::Object(&files),
+            JValueGen::Object(physical_rows),
+            JValueGen::Object(&deletion_file),
+            JValueGen::Object(&row_id_meta),
+            JValueGen::Object(&created_at),
+            JValueGen::Object(&last_updated_at),
+            JValueGen::Object(&referenced_data_files),
+            JValueGen::Object(&clustering_id),
+            JValueGen::Object(&metadata),
+            JValueGen::Object(&overlays),
+        ];
+        if let Some(constructors) = constructors {
+            // SAFETY: fragment_ctor belongs to fragment_class. The arguments match
+            // FRAGMENT_METADATA_CONSTRUCTOR_SIG (one int followed by ten references).
+            unsafe {
+                env.new_object_unchecked(
+                    &constructors.fragment_class,
+                    constructors.fragment_ctor,
+                    &args.map(|v| v.as_jni()),
+                )
+            }
+        } else {
+            env.new_object(
+                FRAGMENT_METADATA_CLASS,
+                FRAGMENT_METADATA_CONSTRUCTOR_SIG,
+                &args,
+            )
+        }
         .map_err(|e| {
             Error::runtime_error(format!("failed to get {}: {}", FRAGMENT_METADATA_CLASS, e))
         })

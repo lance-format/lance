@@ -124,10 +124,18 @@ pub fn export_vec<'a, 'b, T>(env: &mut JNIEnv<'a>, vec: &'b [T]) -> Result<JObje
 where
     &'b T: IntoJava,
 {
+    export_iter(env, vec, |env, item| item.into_java(env))
+}
+
+pub(crate) fn export_iter<'local, T>(
+    env: &mut JNIEnv<'local>,
+    items: impl IntoIterator<Item = T>,
+    convert: impl Fn(&mut JNIEnv<'local>, T) -> Result<JObject<'local>>,
+) -> Result<JObject<'local>> {
     let array_list_class = env.find_class("java/util/ArrayList")?;
     let array_list = env.new_object(array_list_class, "()V", &[])?;
-    for e in vec {
-        let obj = &e.into_java(env)?;
+    for item in items {
+        let obj = &convert(env, item)?;
         env.call_method(
             &array_list,
             "add",

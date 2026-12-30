@@ -6,6 +6,7 @@ use crate::arrow_compat::widen_batch_for_java;
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
+use crate::fragment::export_fragments;
 use crate::session::handle_from_session;
 use crate::traits::{IntoJava, export_vec};
 use arrow::array::Float32Array;
@@ -93,7 +94,7 @@ fn inner_get_fragments<'local>(
         .iter()
         .map(|f| f.metadata().clone())
         .collect::<Vec<Fragment>>();
-    export_vec(env, &fragments)
+    export_fragments(env, &fragments)
 }
 
 #[unsafe(no_mangle)]
