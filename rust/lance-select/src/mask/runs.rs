@@ -162,14 +162,15 @@ impl<'a> TreeMapRangeRuns<'a> {
     }
 
     fn new(map: &'a RowAddrTreeMap, range: impl RangeBounds<u64>) -> Self {
+        let map = map.as_map();
         let Some((lo, hi)) = normalize_bounds(range) else {
-            return Self::empty(&map.inner);
+            return Self::empty(map);
         };
         let lo_frag = (lo >> 32) as u32;
         let hi_frag = (hi >> 32) as u32;
         if lo_frag == hi_frag {
             let mut iter = Self {
-                map: &map.inner,
+                map,
                 fragments: None,
                 next_frag_min: None,
                 current: CurrentFragment::Empty,
@@ -177,7 +178,7 @@ impl<'a> TreeMapRangeRuns<'a> {
                 lo,
                 hi,
             };
-            match map.inner.get(&lo_frag) {
+            match map.get(&lo_frag) {
                 Some(RowAddrSelection::Full) => {
                     iter.pending = Some(lo..=hi);
                 }
@@ -189,8 +190,8 @@ impl<'a> TreeMapRangeRuns<'a> {
             return iter;
         }
         Self {
-            map: &map.inner,
-            fragments: Some(map.inner.range(lo_frag..=hi_frag)),
+            map,
+            fragments: Some(map.range(lo_frag..=hi_frag)),
             next_frag_min: Some(lo_frag),
             current: CurrentFragment::Empty,
             pending: None,
@@ -579,7 +580,7 @@ impl RowAddrMask {
                 None => MaskRangeRunsInner::Block {
                     cursor: None,
                     hi: 0,
-                    blocked: TreeMapRangeRuns::empty(&block_list.inner),
+                    blocked: TreeMapRangeRuns::empty(block_list.as_map()),
                 },
             },
         })

@@ -421,6 +421,71 @@ fn bench_owned_union(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmarks modeling cached scalar-index postings (large multi-fragment bitset
+/// maps exceeding CPU cache, held by an index cache while queries clone,
+/// intersect, subtract, or scope them).
+fn bench_cow_shared(c: &mut Criterion) {
+    // Two 65,536-offset Roaring bitset containers per fragment (16 KiB/fragment):
+    // 3,072 fragments => ~48 MiB of roaring bitsets (~100M row addresses),
+    // matching high-cardinality cached scalar-index posting lists.
+    let mut representative_bitmap = roaring::RoaringBitmap::new();
+    for row_offset in (0..131_072u32).step_by(4) {
+        representative_bitmap.insert(row_offset);
+    }
+    let mut large_cached = RowAddrTreeMap::new();
+    for fragment in 0..3072u32 {
+        large_cached.insert_bitmap(fragment, representative_bitmap.clone());
+    }
+    let large_cached = large_cached.into_shared();
+    let mut small_probe = RowAddrTreeMap::new();
+    for fragment in [10u32, 600, 1500, 2900] {
+        let mut bm = roaring::RoaringBitmap::new();
+        bm.insert_range(0..1000);
+        small_probe.insert_bitmap(fragment, bm);
+    }
+    let empty = RowAddrTreeMap::new();
+    let disjoint = RowAddrTreeMap::from_iter([(9999u64 << 32) | 1, (9999u64 << 32) | 2]);
+    let all_frags: Vec<u32> = (0..3072u32).collect();
+
+    let mut group = c.benchmark_group("cow_shared_3072frags_48MB");
+    group.sample_size(20);
+    group.bench_function("clone_cached", |b| {
+        b.iter(|| std::hint::black_box(large_cached.clone()));
+    });
+    group.bench_function("shared_bitand_asymmetric_4frags", |b| {
+        b.iter(|| {
+            let result = large_cached.clone() & small_probe.clone();
+            std::hint::black_box(result)
+        });
+    });
+    group.bench_function("shared_sub_empty_nulls", |b| {
+        b.iter(|| {
+            let result = large_cached.clone() - &empty;
+            std::hint::black_box(result)
+        });
+    });
+    group.bench_function("shared_sub_disjoint_dv", |b| {
+        b.iter(|| {
+            let result = large_cached.clone() - &disjoint;
+            std::hint::black_box(result)
+        });
+    });
+    group.bench_function("shared_retain_all_fragments", |b| {
+        b.iter(|| {
+            let mut copy = large_cached.clone();
+            copy.retain_fragments(all_frags.iter().copied());
+            std::hint::black_box(copy)
+        });
+    });
+    group.bench_function("union_all_single_non_empty", |b| {
+        b.iter(|| {
+            let result = lance_select::RowSetOps::union_all(&[&empty, &large_cached, &empty]);
+            std::hint::black_box(result)
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_insert_range,
@@ -432,5 +497,6 @@ criterion_group!(
     bench_range_to_ranges_round_trip_runs,
     bench_runs_vs_rows,
     bench_owned_union,
+    bench_cow_shared,
 );
 criterion_main!(benches);

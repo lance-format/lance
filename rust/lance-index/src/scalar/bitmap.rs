@@ -703,7 +703,8 @@ impl CacheCodecImpl for BitmapIndexState {
             false
         };
         let null_bytes = r.read_raw()?;
-        let null_map = Arc::new(RowAddrTreeMap::deserialize_from(null_bytes.as_ref())?);
+        let null_map =
+            Arc::new(RowAddrTreeMap::deserialize_from(null_bytes.as_ref())?.into_shared());
         let lookup_batches = r.read_ipc_batches()?;
         let value_type = lookup_batches
             .first()
@@ -835,7 +836,7 @@ impl BitmapIndex {
             if let Some(fri) = &frag_reuse_index {
                 bitmap = fri.remap_row_addrs_tree_map(&bitmap);
             }
-            null_map = Arc::new(bitmap);
+            null_map = Arc::new(bitmap.into_shared());
         }
 
         Ok(Arc::new(Self::new(
@@ -883,7 +884,7 @@ impl BitmapIndex {
             if let Some(remapper) = &remapping {
                 bitmap = remap_row_addrs_tree_map_async(remapper.as_ref(), &bitmap).await?;
             }
-            null_map = Arc::new(bitmap);
+            null_map = Arc::new(bitmap.into_shared());
         }
 
         Ok(Arc::new(Self::new_with_batch_remapping(
@@ -1472,15 +1473,16 @@ impl BitmapIndex {
     /// Translate a bitmap as stored in the lookup file into current row
     /// addresses, through whichever remapping this index was loaded with.
     async fn remap_stored_bitmap(&self, bitmap: RowAddrTreeMap) -> Result<RowAddrTreeMap> {
-        if let Some(fri) = &self.frag_reuse_index {
+        let bitmap = if let Some(fri) = &self.frag_reuse_index {
             // Legacy synchronous remapping path.
-            Ok(fri.remap_row_addrs_tree_map(&bitmap))
+            fri.remap_row_addrs_tree_map(&bitmap)
         } else if let Some(remapper) = &self.batch_remapper {
             // Tagged asynchronous path.
-            remap_row_addrs_tree_map_async(remapper.as_ref(), &bitmap).await
+            remap_row_addrs_tree_map_async(remapper.as_ref(), &bitmap).await?
         } else {
-            Ok(bitmap)
-        }
+            bitmap
+        };
+        Ok(bitmap.into_shared())
     }
 
     /// Whether the lookup file stores this index's values in `index_map` order,
