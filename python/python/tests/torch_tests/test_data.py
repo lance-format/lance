@@ -1151,8 +1151,10 @@ def test_sample_batches_with_filter(tmp_path: Path):
     assert randomized_ids == all_ids
 
 
-@pytest.mark.parametrize("dtype", [np.uint8, np.int64])
-def test_convert_int_tensors(tmp_path: Path, dtype):
+@pytest.mark.parametrize(
+    "dtype, expected_dtype", [(np.uint8, torch.uint8), (np.int64, torch.int64)]
+)
+def test_convert_int_tensors(tmp_path: Path, dtype, expected_dtype):
     data = np.random.randint(0, 256, size=128 * 32, dtype=dtype)
     fsl = pa.FixedSizeListArray.from_arrays(data, 32)
     ids = pa.array(range(0, 128), type=pa.int32())
@@ -1165,7 +1167,7 @@ def test_convert_int_tensors(tmp_path: Path, dtype):
         batch_size=4,
     )
     first = next(iter(torch_ds))
-    assert first["vec"].dtype == torch.uint8 if dtype == np.uint8 else torch.int64
+    assert first["vec"].dtype == expected_dtype
     assert first["vec"].shape == (4, 32)
 
 
