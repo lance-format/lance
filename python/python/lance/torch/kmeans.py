@@ -325,23 +325,24 @@ class KMeans:
 
         total_dist = total_dist.item()
 
-        # this happens when there are too many NaNs or the data is just the same
-        # vectors repeated over and over. Performance may be bad but we don't
-        # want to crash.
+        # Zero is a lower bound for L2 and cosine distances, but dot distances
+        # are 1 - x.y and can sum to zero before the centroids are stationary.
         if total_dist == 0:
-            LOGGER.warning(
-                "Kmeans::train: total_dist is 0, this is unusual."
-                " This could result in bad performance during search."
-            )
-            raise StopIteration("kmeans: converged")
-
-        if abs(total_dist - last_dist) / abs(total_dist) < self.tolerance:
+            if self.metric != "dot" or not counts_per_part.any():
+                LOGGER.warning(
+                    "Kmeans::train: total_dist is 0, this is unusual."
+                    " This could result in bad performance during search."
+                )
+                raise StopIteration("kmeans: converged")
+        elif abs(total_dist - last_dist) / abs(total_dist) < self.tolerance:
             raise StopIteration("kmeans: converged")
 
         # cast to the type we get the data in
-        self.centroids = self._updated_centroids(new_centroids, counts_per_part).type(
-            dtype
-        )
+        updated = self._updated_centroids(new_centroids, counts_per_part).type(dtype)
+        stationary = total_dist == 0 and torch.equal(updated, self.centroids)
+        self.centroids = updated
+        if stationary:
+            raise StopIteration("kmeans: converged")
         return total_dist
 
     def rebuild_index(self):
