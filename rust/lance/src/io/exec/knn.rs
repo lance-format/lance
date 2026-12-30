@@ -269,17 +269,20 @@ pub fn check_segment_contract(
     }
 }
 
-/// Widen Int8 queries for Float32 index models and normalize cosine queries.
-pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
-    let mut query = query;
-    if query.key.data_type() == &DataType::Int8
+/// Whether an Int8 `query` is widened for `index`: Int8 builds train Float32 centroids
+/// and quantizers. Exact refinement and unindexed rows still use the Int8 column.
+fn index_widens_query(index: &dyn VectorIndex, query: &Query) -> bool {
+    query.key.data_type() == &DataType::Int8
         && index
             .ivf_model()
             .centroids_array()
             .is_some_and(|centroids| centroids.value_type() == DataType::Float32)
-    {
-        // Int8 builds train Float32 centroids and quantizers. Widen only the ANN
-        // query; exact refinement and unindexed rows still use the Int8 column.
+}
+
+/// Widen Int8 queries for Float32 index models and normalize cosine queries.
+pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
+    let mut query = query;
+    if index_widens_query(index, &query) {
         query.key = cast(query.key.as_ref(), &DataType::Float32)?;
     }
     if index.metric_type() != DistanceType::Cosine {
@@ -6266,6 +6269,18 @@ mod tests {
             searched_partitions,
             search_threads,
         )
+    }
+
+    pub(super) fn prepared_index_with_metric(metric: DistanceType) -> Arc<dyn VectorIndex> {
+        Arc::new(PreparedThreadCapturingIndex {
+            metric,
+            kind: PreparedIndexKind::Flat,
+            prepared_partitions: Arc::default(),
+            searched_partitions: Arc::default(),
+            search_threads: Arc::default(),
+            row_ids: Vec::new(),
+            batch_sizes: Arc::default(),
+        })
     }
 
     #[rstest]

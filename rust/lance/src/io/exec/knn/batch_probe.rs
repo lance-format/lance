@@ -43,6 +43,7 @@ use lance_index::prefilter::PreFilter;
 use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
 use lance_index::vector::graph::OrderedFloat;
 use lance_index::vector::{DIST_COL, Query, VectorIndex};
+use lance_linalg::distance::DistanceType;
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -53,8 +54,8 @@ use super::direct_take::{
 };
 use super::{
     AnnIndexMetrics, LateSearchBudget, ResultRestriction, SegmentFilter, UnseenRowSource,
-    normalize_batch_query_for_index, restrict_to_segment, retain_rows_with_vectors,
-    segment_owns_rows,
+    index_widens_query, normalize_batch_query_for_index, restrict_to_segment,
+    retain_rows_with_vectors, segment_owns_rows,
 };
 use crate::Dataset;
 use crate::index::prefilter::DatasetPreFilter;
@@ -68,7 +69,7 @@ use crate::index::vector::ivf::search_memory::{
 const MAX_HELD_RANKING_BYTES: usize = 64 * 1024 * 1024;
 /// Smaller threshold for unit tests, which keeps the first of two segments only.
 #[cfg(test)]
-const MAX_HELD_RANKING_BYTES: usize = 3 * 1024;
+const MAX_HELD_RANKING_BYTES: usize = 4 * 1024;
 
 /// One query's probe plan against one index delta.
 pub(super) struct QueryProbePlan {
@@ -105,6 +106,41 @@ impl QueryProbePlan {
     }
 }
 
+/// The batch query as the segments of an index search it.
+///
+/// A normalized query is as large as the batch, so the segments that need the same
+/// vectors share one copy, however many of them are searched or wait for late search.
+pub(super) struct SegmentQueries {
+    query: Query,
+    query_count: usize,
+    /// The metric and the widening that each copy is for.
+    shared: Vec<((DistanceType, bool), Query)>,
+}
+
+impl SegmentQueries {
+    pub(super) fn new(query: Query, query_count: usize) -> Self {
+        Self {
+            query,
+            query_count,
+            shared: Vec::new(),
+        }
+    }
+
+    /// Each query vector normalized independently (cosine only) for `index`, see
+    /// [`normalize_batch_query_for_index`].
+    pub(super) fn for_index(&mut self, index: &dyn VectorIndex) -> DataFusionResult<Query> {
+        let form = (index.metric_type(), index_widens_query(index, &self.query));
+        if let Some((_, query)) = self.shared.iter().find(|(shared, _)| *shared == form) {
+            return Ok(query.clone());
+        }
+        let dim = self.query.key.len() / self.query_count;
+        let query =
+            normalize_batch_query_for_index(index, self.query.clone(), self.query_count, dim)?;
+        self.shared.push((form, query.clone()));
+        Ok(query)
+    }
+}
+
 /// A searched index delta: the opened index, the batch query normalized for
 /// it, one probe plan per query (in query order), and its segment ownership.
 pub(super) struct BatchDelta {
@@ -117,24 +153,19 @@ pub(super) struct BatchDelta {
 
 impl BatchDelta {
     /// Load the filter of one opened segment and rank its partitions for every vector of
-    /// the batch `query`.
+    /// the batch `query`, which is normalized for `index`.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn plan(
         dataset: &Arc<Dataset>,
         segment: &IndexMetadata,
         index: Arc<dyn VectorIndex>,
-        query: &Query,
+        query: Query,
         query_count: usize,
         prefilter: &Arc<DatasetPreFilter>,
         restriction: ResultRestriction,
         memory: Option<Arc<PartitionSearchMemory>>,
     ) -> DataFusionResult<Self> {
         let filter = SegmentFilter::load(dataset, segment, prefilter.clone(), restriction).await?;
-        let dim = query.key.len() / query_count;
-        // Normalize each query vector independently (cosine only) before ranking;
-        // see normalize_batch_query_for_index.
-        let query =
-            normalize_batch_query_for_index(index.as_ref(), query.clone(), query_count, dim)?;
         let mut delta = Self {
             memory: memory.map(|pool| SegmentSearchMemory::new(pool, &index)),
             index,
@@ -167,7 +198,7 @@ impl BatchDelta {
         self.plans
             .iter()
             .map(|plan| {
-                plan.partitions.get_buffer_memory_size() + plan.q_c_dists.get_buffer_memory_size()
+                plan.partitions.get_array_memory_size() + plan.q_c_dists.get_array_memory_size()
             })
             .sum()
     }
@@ -917,7 +948,7 @@ mod tests {
     use super::super::direct_take::TakeIoEstimate;
     use super::super::tests::{
         PreparedThreadCapturingIndex, base_query, empty_prefilter, prefilter_with_mask,
-        prepared_index_multi, prepared_metrics,
+        prepared_index_multi, prepared_index_with_metric, prepared_metrics,
     };
     use super::*;
 
@@ -973,6 +1004,25 @@ mod tests {
         hits.into_iter()
             .map(|hit| (hit.distance.0, hit.row_id))
             .collect()
+    }
+
+    /// A normalized batch is as large as the batch itself, so the segments share one.
+    #[test]
+    fn test_segments_share_one_normalized_batch() {
+        let mut query = base_query();
+        query.key = Arc::new(Float32Array::from(vec![2.0, 0.0, 0.0, 4.0]));
+        let mut queries = SegmentQueries::new(query.clone(), 2);
+        let [first, second] = [(); 2].map(|_| {
+            let index = prepared_index_with_metric(DistanceType::Cosine);
+            queries.for_index(index.as_ref()).unwrap().key
+        });
+        assert!(Arc::ptr_eq(&first, &second));
+        let normalized = first.as_primitive::<Float32Type>().values();
+        assert_eq!(normalized, &[1.0, 0.0, 0.0, 1.0]);
+
+        let index = prepared_index_with_metric(DistanceType::L2);
+        let unchanged = queries.for_index(index.as_ref()).unwrap().key;
+        assert!(Arc::ptr_eq(&unchanged, &query.key));
     }
 
     /// While the queries compare the work of all deltas with a direct take, only the

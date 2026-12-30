@@ -1206,6 +1206,7 @@ fn far_tenant_queries(second: f32) -> FixedSizeListArray {
 #[case::flat_l2("IVF_FLAT", DistanceType::L2, 1)]
 #[case::pq_cosine("IVF_PQ", DistanceType::Cosine, 1)]
 #[case::pq_l2_two_segments("IVF_PQ", DistanceType::L2, 2)]
+#[case::pq_cosine_two_segments("IVF_PQ", DistanceType::Cosine, 2)]
 #[case::sq_dot("IVF_SQ", DistanceType::Dot, 1)]
 #[tokio::test]
 async fn test_direct_take_serves_a_batch_like_single_queries(
@@ -1270,6 +1271,34 @@ async fn test_direct_take_serves_only_the_cold_queries_of_a_batch(#[case] num_se
         assert_batch_takes_like_single(&dataset, &queries, DistanceType::L2, [false, true]).await;
     assert!(single[0] >= 24 && single[1] == 0, "{single:?}");
     assert_eq!(batch, single[0]);
+}
+
+/// When all partitions are in memory, two segments search with the same normalized batch,
+/// and every query returns what it returns alone. The second query has the direction of the
+/// first one and another length.
+#[tokio::test]
+async fn test_cosine_batch_searches_two_segments_like_single_queries() {
+    let dir = TempStrDir::default();
+    let params = far_tenant_index("IVF_PQ", DistanceType::Cosine);
+    far_tenant_dataset(dir.as_str(), &params, 2).await;
+    let dataset = open_with_cache(dir.as_str(), 64 << 20).await;
+    let queries = far_tenant_queries(-0.5);
+    warm_partitions(&dataset, &queries.value(0), 128).await;
+
+    let mut expected = Vec::new();
+    for query_index in 0..2 {
+        let query = queries.value(query_index);
+        let (rows, ..) = search_far_tenant(&dataset, &query, DistanceType::Cosine).await;
+        expected.extend(
+            rows.into_iter()
+                .map(|(_, row_id, distance)| (query_index as i32, row_id, distance)),
+        );
+    }
+    let (rows, direct_rows, partitions) =
+        search_far_tenant(&dataset, &queries, DistanceType::Cosine).await;
+    assert_eq!(rows, expected);
+    assert_eq!((rows.len(), direct_rows), (20, 0));
+    assert!(partitions > 0);
 }
 
 /// Partitions that are not in memory lead to the direct take in whichever segment they

@@ -29,7 +29,7 @@ use lance_index::vector::Query;
 use lance_table::format::IndexMetadata;
 
 use super::super::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
-use super::batch_probe::{BatchDelta, BatchDirectTake};
+use super::batch_probe::{BatchDelta, BatchDirectTake, SegmentQueries};
 use super::batch_quantized::{
     QuantizedBatchOptions, QuantizedBatchSearch, open_vector_segments_for_batch_with_concurrency,
     vector_open_concurrency,
@@ -458,6 +458,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
             // open, keeping decoded centroid/codebook memory bounded by
             // `open_concurrency` instead of total segment count.
             let mut direct_take = None;
+            let mut segment_queries = SegmentQueries::new(query.clone(), query_count);
             for (window_index, window) in indices.chunks(window_size).enumerate() {
                 let opened_indices = open_vector_segments_for_batch_with_concurrency(
                     &ds,
@@ -509,19 +510,20 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     .iter()
                     .zip(opened_indices)
                     .map(|(index_meta, index)| {
-                        BatchDelta::plan(
+                        let query = segment_queries.for_index(index.as_ref())?;
+                        Ok(BatchDelta::plan(
                             &ds,
                             index_meta,
                             index,
-                            &query,
+                            query,
                             query_count,
                             &pre_filter,
                             restriction,
                             memory.clone(),
                         )
-                        .boxed()
+                        .boxed())
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<DataFusionResult<Vec<_>>>()?;
                 if let Some(direct_take) = &mut direct_take {
                     let planned = direct_take.choose_before_early_search(planning).await?;
                     let direct_take = &*direct_take;
