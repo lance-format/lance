@@ -9,6 +9,8 @@
 
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_ids_async};
 use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -71,6 +73,22 @@ pub(super) const TOTAL_TOKENS_KEY: &str = "total_tokens";
 /// document cache for subsequent queries.
 const SPARSE_DOCUMENT_READ_PERCENT: usize = 10;
 
+/// Minimum partition size for compacting resident document columns.
+/// Smaller partitions keep zero-copy Arrow buffers (`Raw` / `U32`).
+const COMPACT_MIN_DOCS: usize = 4_096;
+
+/// Row window size for unbudgeted, unpooled document column reads when
+/// `num_docs > DOC_READ_WINDOW_ROWS`, bounding transient Arrow `concat_batches`
+/// heap while issuing only `ceil(N / 1M)` range reads.
+const DOC_READ_WINDOW_ROWS: usize = 1_048_576;
+
+/// Maximum run or fragment-span count for compact address and lookup tables.
+const MAX_COMPACT_RUNS: usize = 4_096;
+
+/// Maximum overlapping non-decreasing runs kept in [`AddressDocIdLookup::OverlappingRuns`]
+/// before falling back to [`AddressDocIdLookup::Sorted`].
+const MAX_OVERLAPPING_LOOKUP_RUNS: usize = 16;
+
 /// Dense, immutable document identity inside one FTS partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct DocId(u32);
@@ -96,6 +114,427 @@ pub(super) struct PartitionStats {
     pub(crate) total_tokens: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ContiguousRun {
+    doc_start: u32,
+    doc_len: u32,
+    addr_start: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FragmentSpan {
+    doc_start: u32,
+    doc_len: u32,
+    fragment_id: u32,
+}
+
+/// Compact RAM-only representation of one partition's `DocId -> row address`
+/// column. Small, strict-budgeted, cold-pooled, or fragmented partitions keep
+/// zero-copy Arrow [`UInt64Array`] backing.
+#[derive(Debug)]
+pub(super) enum CompactRowAddresses {
+    Empty,
+    /// Single unit-stride run: `addr[i] = base + i`. Heap: 0 B.
+    SingleRun {
+        len: usize,
+        base: u64,
+    },
+    /// `2..=cap` unit-stride runs (`cap = (len / 16).min(MAX_COMPACT_RUNS)`).
+    ContiguousRuns {
+        len: usize,
+        runs: Box<[ContiguousRun]>,
+    },
+    /// Contiguous high-32-bit fragment spans (`<= cap`) + plain `u32` row offsets.
+    FragmentOffsets {
+        spans: Box<[FragmentSpan]>,
+        offsets: Box<[u32]>,
+    },
+    /// Zero-copy fallback (`N < COMPACT_MIN_DOCS`, strict budgeted / cold pooled
+    /// loads, or `> MAX_COMPACT_RUNS` fragment spans).
+    Raw(Arc<UInt64Array>),
+}
+
+impl CompactRowAddresses {
+    pub(super) fn from_raw_array(array: Arc<UInt64Array>) -> Self {
+        if array.is_empty() {
+            Self::Empty
+        } else {
+            Self::Raw(array)
+        }
+    }
+
+    pub(super) fn from_array_compact(array: Arc<UInt64Array>) -> Self {
+        let len = array.len();
+        if len == 0 {
+            return Self::Empty;
+        }
+        if len < COMPACT_MIN_DOCS {
+            return Self::Raw(array);
+        }
+        let mut builder = CompactRowAddressesBuilder::new(len);
+        for &addr in array.values() {
+            if !builder.push_or_abort_on_raw(addr) {
+                return Self::Raw(array);
+            }
+        }
+        builder.finish()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::SingleRun { len, .. } | Self::ContiguousRuns { len, .. } => *len,
+            Self::FragmentOffsets { offsets, .. } => offsets.len(),
+            Self::Raw(array) => array.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn value(&self, index: usize) -> u64 {
+        match self {
+            Self::Empty => panic!("index {index} out of bounds for empty CompactRowAddresses"),
+            Self::SingleRun { len, base } => {
+                debug_assert!(index < *len);
+                *base + index as u64
+            }
+            Self::ContiguousRuns { len, runs } => {
+                debug_assert!(index < *len);
+                let doc_id = index as u32;
+                let pos = runs.partition_point(|run| run.doc_start <= doc_id) - 1;
+                let run = runs[pos];
+                run.addr_start + u64::from(doc_id - run.doc_start)
+            }
+            Self::FragmentOffsets { spans, offsets } => {
+                debug_assert!(index < offsets.len());
+                let frag_id = if spans.len() == 1 {
+                    spans[0].fragment_id
+                } else {
+                    let doc_id = index as u32;
+                    let pos = spans.partition_point(|span| span.doc_start <= doc_id) - 1;
+                    spans[pos].fragment_id
+                };
+                (u64::from(frag_id) << 32) | u64::from(offsets[index])
+            }
+            Self::Raw(array) => array.value(index),
+        }
+    }
+
+    pub(super) fn backing_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::SingleRun { .. } => 0,
+            Self::ContiguousRuns { runs, .. } => std::mem::size_of_val(runs.as_ref()),
+            Self::FragmentOffsets { spans, offsets } => {
+                std::mem::size_of_val(spans.as_ref()) + std::mem::size_of_val(offsets.as_ref())
+            }
+            Self::Raw(array) => array.len() * std::mem::size_of::<u64>(),
+        }
+    }
+
+    pub(super) fn slice_u64_window(&self, start: usize, len: usize) -> UInt64Array {
+        match self {
+            Self::Raw(array) => array.slice(start, len),
+            _ => UInt64Array::from_iter_values((start..start + len).map(|i| self.value(i))),
+        }
+    }
+}
+
+impl DeepSizeOf for CompactRowAddresses {
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        self.backing_bytes()
+    }
+}
+
+enum CompactRowAddressesBuilderState {
+    Empty,
+    Runs {
+        len: usize,
+        runs: Vec<ContiguousRun>,
+    },
+    FragmentOffsets {
+        spans: Vec<FragmentSpan>,
+        offsets: Vec<u32>,
+    },
+    Raw(Vec<u64>),
+}
+
+struct CompactRowAddressesBuilder {
+    expected_len: usize,
+    max_runs: usize,
+    state: CompactRowAddressesBuilderState,
+}
+
+impl CompactRowAddressesBuilder {
+    fn new(expected_len: usize) -> Self {
+        Self {
+            expected_len,
+            max_runs: (expected_len / 16).min(MAX_COMPACT_RUNS),
+            state: CompactRowAddressesBuilderState::Empty,
+        }
+    }
+
+    fn expand_runs_to_fragment_offsets(
+        expected_len: usize,
+        max_runs: usize,
+        runs: Vec<ContiguousRun>,
+        next_addr: u64,
+    ) -> std::result::Result<(Vec<FragmentSpan>, Vec<u32>), Vec<u64>> {
+        let mut spans: Vec<FragmentSpan> = Vec::new();
+        let mut offsets = Vec::with_capacity(expected_len);
+        let push_to_spans =
+            |spans: &mut Vec<FragmentSpan>, offsets: &mut Vec<u32>, addr: u64| -> bool {
+                let frag_id = (addr >> 32) as u32;
+                let lo = addr as u32;
+                let doc_id = offsets.len() as u32;
+                if let Some(last) = spans.last_mut()
+                    && last.fragment_id == frag_id
+                    && last.doc_len < u32::MAX
+                {
+                    last.doc_len += 1;
+                    offsets.push(lo);
+                    return true;
+                }
+                if spans.len() >= max_runs {
+                    return false;
+                }
+                spans.push(FragmentSpan {
+                    doc_start: doc_id,
+                    doc_len: 1,
+                    fragment_id: frag_id,
+                });
+                offsets.push(lo);
+                true
+            };
+
+        let mut overflowed_at: Option<(usize, u32)> = None;
+        'outer: for (run_idx, run) in runs.iter().enumerate() {
+            for offset in 0..run.doc_len {
+                let addr = run.addr_start + u64::from(offset);
+                if !push_to_spans(&mut spans, &mut offsets, addr) {
+                    overflowed_at = Some((run_idx, offset));
+                    break 'outer;
+                }
+            }
+        }
+        if overflowed_at.is_none() && push_to_spans(&mut spans, &mut offsets, next_addr) {
+            return Ok((spans, offsets));
+        }
+
+        drop(spans);
+        drop(offsets);
+        let mut raw = Vec::with_capacity(expected_len);
+        for run in runs {
+            for offset in 0..run.doc_len {
+                raw.push(run.addr_start + u64::from(offset));
+            }
+        }
+        raw.push(next_addr);
+        Err(raw)
+    }
+
+    /// Push one address. Returns `false` if this address would force fallback to `Raw`
+    /// (used by [`CompactRowAddresses::from_array_compact`] to reuse the existing Arrow buffer).
+    fn push_or_abort_on_raw(&mut self, addr: u64) -> bool {
+        let state = std::mem::replace(&mut self.state, CompactRowAddressesBuilderState::Empty);
+        match state {
+            CompactRowAddressesBuilderState::Empty => {
+                self.state = CompactRowAddressesBuilderState::Runs {
+                    len: 1,
+                    runs: vec![ContiguousRun {
+                        doc_start: 0,
+                        doc_len: 1,
+                        addr_start: addr,
+                    }],
+                };
+                true
+            }
+            CompactRowAddressesBuilderState::Runs { mut len, mut runs } => {
+                let last = runs.last_mut().expect("Runs state is non-empty");
+                if last.doc_len < u32::MAX
+                    && last.addr_start.checked_add(u64::from(last.doc_len)) == Some(addr)
+                {
+                    last.doc_len += 1;
+                    len += 1;
+                    self.state = CompactRowAddressesBuilderState::Runs { len, runs };
+                    true
+                } else if runs.len() < self.max_runs {
+                    runs.push(ContiguousRun {
+                        doc_start: len as u32,
+                        doc_len: 1,
+                        addr_start: addr,
+                    });
+                    len += 1;
+                    self.state = CompactRowAddressesBuilderState::Runs { len, runs };
+                    true
+                } else {
+                    match Self::expand_runs_to_fragment_offsets(
+                        self.expected_len,
+                        self.max_runs,
+                        runs,
+                        addr,
+                    ) {
+                        Ok((spans, offsets)) => {
+                            self.state =
+                                CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets };
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                }
+            }
+            CompactRowAddressesBuilderState::FragmentOffsets {
+                mut spans,
+                mut offsets,
+            } => {
+                let frag_id = (addr >> 32) as u32;
+                let lo = addr as u32;
+                let doc_id = offsets.len() as u32;
+                if let Some(last) = spans.last_mut()
+                    && last.fragment_id == frag_id
+                    && last.doc_len < u32::MAX
+                {
+                    last.doc_len += 1;
+                    offsets.push(lo);
+                    self.state =
+                        CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets };
+                    true
+                } else if spans.len() < self.max_runs {
+                    spans.push(FragmentSpan {
+                        doc_start: doc_id,
+                        doc_len: 1,
+                        fragment_id: frag_id,
+                    });
+                    offsets.push(lo);
+                    self.state =
+                        CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets };
+                    true
+                } else {
+                    false
+                }
+            }
+            CompactRowAddressesBuilderState::Raw(_) => false,
+        }
+    }
+
+    fn push(&mut self, addr: u64) {
+        let state = std::mem::replace(&mut self.state, CompactRowAddressesBuilderState::Empty);
+        self.state = match state {
+            CompactRowAddressesBuilderState::Empty => CompactRowAddressesBuilderState::Runs {
+                len: 1,
+                runs: vec![ContiguousRun {
+                    doc_start: 0,
+                    doc_len: 1,
+                    addr_start: addr,
+                }],
+            },
+            CompactRowAddressesBuilderState::Runs { mut len, mut runs } => {
+                let last = runs.last_mut().expect("Runs state is non-empty");
+                if last.doc_len < u32::MAX
+                    && last.addr_start.checked_add(u64::from(last.doc_len)) == Some(addr)
+                {
+                    last.doc_len += 1;
+                    len += 1;
+                    CompactRowAddressesBuilderState::Runs { len, runs }
+                } else if runs.len() < self.max_runs {
+                    runs.push(ContiguousRun {
+                        doc_start: len as u32,
+                        doc_len: 1,
+                        addr_start: addr,
+                    });
+                    len += 1;
+                    CompactRowAddressesBuilderState::Runs { len, runs }
+                } else {
+                    match Self::expand_runs_to_fragment_offsets(
+                        self.expected_len,
+                        self.max_runs,
+                        runs,
+                        addr,
+                    ) {
+                        Ok((spans, offsets)) => {
+                            CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets }
+                        }
+                        Err(raw) => CompactRowAddressesBuilderState::Raw(raw),
+                    }
+                }
+            }
+            CompactRowAddressesBuilderState::FragmentOffsets {
+                mut spans,
+                mut offsets,
+            } => {
+                let frag_id = (addr >> 32) as u32;
+                let lo = addr as u32;
+                let doc_id = offsets.len() as u32;
+                if let Some(last) = spans.last_mut()
+                    && last.fragment_id == frag_id
+                    && last.doc_len < u32::MAX
+                {
+                    last.doc_len += 1;
+                    offsets.push(lo);
+                    CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets }
+                } else if spans.len() < self.max_runs {
+                    spans.push(FragmentSpan {
+                        doc_start: doc_id,
+                        doc_len: 1,
+                        fragment_id: frag_id,
+                    });
+                    offsets.push(lo);
+                    CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets }
+                } else {
+                    // Expand accumulated `(spans, offsets)` in memory with zero S3 reread.
+                    let mut raw = Vec::with_capacity(self.expected_len);
+                    for span in &spans {
+                        let high = u64::from(span.fragment_id) << 32;
+                        let start = span.doc_start as usize;
+                        let end = start + span.doc_len as usize;
+                        raw.extend(offsets[start..end].iter().map(|&v| high | u64::from(v)));
+                    }
+                    drop(spans);
+                    drop(offsets);
+                    raw.push(addr);
+                    CompactRowAddressesBuilderState::Raw(raw)
+                }
+            }
+            CompactRowAddressesBuilderState::Raw(mut raw) => {
+                raw.push(addr);
+                CompactRowAddressesBuilderState::Raw(raw)
+            }
+        };
+    }
+
+    fn push_slice(&mut self, values: &[u64]) {
+        for &addr in values {
+            self.push(addr);
+        }
+    }
+
+    fn finish(self) -> CompactRowAddresses {
+        match self.state {
+            CompactRowAddressesBuilderState::Empty => CompactRowAddresses::Empty,
+            CompactRowAddressesBuilderState::Runs { len, runs } => {
+                if runs.len() == 1 {
+                    CompactRowAddresses::SingleRun {
+                        len,
+                        base: runs[0].addr_start,
+                    }
+                } else {
+                    CompactRowAddresses::ContiguousRuns {
+                        len,
+                        runs: runs.into_boxed_slice(),
+                    }
+                }
+            }
+            CompactRowAddressesBuilderState::FragmentOffsets { spans, offsets } => {
+                CompactRowAddresses::FragmentOffsets {
+                    spans: spans.into_boxed_slice(),
+                    offsets: offsets.into_boxed_slice(),
+                }
+            }
+            CompactRowAddressesBuilderState::Raw(raw) => {
+                CompactRowAddresses::Raw(Arc::new(UInt64Array::from(raw)))
+            }
+        }
+    }
+}
+
 /// One partition's immutable `DocId -> row address` column.
 ///
 /// The independently weighed cache entry is the only long-lived owner. The
@@ -103,12 +542,12 @@ pub(super) struct PartitionStats {
 /// so cache eviction releases the column once in-flight queries finish.
 #[derive(Debug)]
 pub(super) struct CachedDocRowIds {
-    pub(crate) row_ids: Arc<UInt64Array>,
+    pub(crate) row_ids: Arc<CompactRowAddresses>,
 }
 
 impl DeepSizeOf for CachedDocRowIds {
-    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
-        self.row_ids.len() * std::mem::size_of::<u64>()
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        std::mem::size_of::<CompactRowAddresses>() + self.row_ids.deep_size_of_children(context)
     }
 }
 
@@ -197,9 +636,322 @@ impl CacheKey for PartitionReverseLookupKey {
     }
 }
 
+#[derive(Debug)]
+enum ExactDocLengths {
+    /// V3 only: every doc has `dequantize_doc_length(norms[i]) == exact_len`. Heap: 0 B.
+    ExactFromNorms,
+    /// V3 only: `exact(i) = dequantize_doc_length(norms[i]) + residuals[i]` when
+    /// `residuals[i] < u8::MAX`, else binary-search sorted `exceptions` by `doc_id`.
+    NormResidualU8 {
+        residuals: Box<[u8]>,
+        exceptions: Box<[(u32, u32)]>,
+    },
+    /// V3 only: `exact(i) = dequantize_doc_length(norms[i]) + residuals[i]`.
+    NormResidualU16(Box<[u16]>),
+    /// V2 only (`quantized_scoring == false`): `max_len <= u8::MAX`.
+    U8(Box<[u8]>),
+    /// V2 only (`quantized_scoring == false`): `max_len <= u16::MAX`.
+    U16(Box<[u16]>),
+    /// Zero-copy fallback (`N < COMPACT_MIN_DOCS`, strict budgeted stores,
+    /// `try_new_for_test` unnormalized V3, or dense `>1M`-token corpora).
+    U32(ScalarBuffer<u32>),
+}
+
+impl DeepSizeOf for ExactDocLengths {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        match self {
+            Self::ExactFromNorms => 0,
+            Self::NormResidualU8 {
+                residuals,
+                exceptions,
+            } => {
+                std::mem::size_of_val(residuals.as_ref())
+                    + std::mem::size_of_val(exceptions.as_ref())
+            }
+            Self::NormResidualU16(residuals) => std::mem::size_of_val(residuals.as_ref()),
+            Self::U8(values) => std::mem::size_of_val(values.as_ref()),
+            Self::U16(values) => std::mem::size_of_val(values.as_ref()),
+            Self::U32(values) => values.deep_size_of_children(context),
+        }
+    }
+}
+
+enum DocLengthsBuilderV3 {
+    AllZero,
+    ResidualU8 {
+        residuals: Vec<u8>,
+        exceptions: Vec<(u32, u32)>,
+        max_residual: u32,
+    },
+    ResidualU16(Vec<u16>),
+    RawU32(Vec<u32>),
+}
+
+enum DocLengthsBuilderV2 {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+enum DocLengthsBuilderMode {
+    V3 {
+        norms: Vec<u8>,
+        exact: DocLengthsBuilderV3,
+    },
+    V2(DocLengthsBuilderV2),
+}
+
+struct DocLengthsBuilder {
+    expected_num_docs: usize,
+    doc_count: usize,
+    total_tokens: u64,
+    mode: DocLengthsBuilderMode,
+}
+
+impl DocLengthsBuilder {
+    fn new(expected_num_docs: usize, quantized_scoring: bool) -> Self {
+        let mode = if quantized_scoring {
+            DocLengthsBuilderMode::V3 {
+                norms: Vec::with_capacity(expected_num_docs),
+                exact: DocLengthsBuilderV3::AllZero,
+            }
+        } else {
+            DocLengthsBuilderMode::V2(DocLengthsBuilderV2::U8(Vec::with_capacity(
+                expected_num_docs,
+            )))
+        };
+        Self {
+            expected_num_docs,
+            doc_count: 0,
+            total_tokens: 0,
+            mode,
+        }
+    }
+
+    fn push_slice(&mut self, values: &[u32], path: &str) -> Result<()> {
+        for &length in values {
+            self.total_tokens = self
+                .total_tokens
+                .checked_add(u64::from(length))
+                .ok_or_else(|| corrupt_docs(path, format!("{NUM_TOKEN_COL} sum overflows u64")))?;
+            let doc_id = self.doc_count as u32;
+            self.doc_count += 1;
+            match &mut self.mode {
+                DocLengthsBuilderMode::V3 { norms, exact } => {
+                    let norm = quantize_doc_length(length);
+                    let base = dequantize_doc_length(norm);
+                    let residual = length - base;
+                    norms.push(norm);
+                    let current = std::mem::replace(exact, DocLengthsBuilderV3::AllZero);
+                    *exact = match current {
+                        DocLengthsBuilderV3::AllZero => {
+                            if residual == 0 {
+                                DocLengthsBuilderV3::AllZero
+                            } else {
+                                let mut residuals = Vec::with_capacity(self.expected_num_docs);
+                                residuals.resize(doc_id as usize, 0u8);
+                                let mut exceptions = Vec::new();
+                                if residual < u32::from(u8::MAX) {
+                                    residuals.push(residual as u8);
+                                } else {
+                                    residuals.push(u8::MAX);
+                                    exceptions.push((doc_id, length));
+                                }
+                                DocLengthsBuilderV3::ResidualU8 {
+                                    residuals,
+                                    exceptions,
+                                    max_residual: residual,
+                                }
+                            }
+                        }
+                        DocLengthsBuilderV3::ResidualU8 {
+                            mut residuals,
+                            mut exceptions,
+                            mut max_residual,
+                        } => {
+                            max_residual = max_residual.max(residual);
+                            if residual < u32::from(u8::MAX) {
+                                residuals.push(residual as u8);
+                            } else {
+                                residuals.push(u8::MAX);
+                                exceptions.push((doc_id, length));
+                            }
+                            if exceptions.len().saturating_mul(8) >= self.expected_num_docs {
+                                if max_residual <= u32::from(u16::MAX) {
+                                    let mut promoted = Vec::with_capacity(self.expected_num_docs);
+                                    let mut exc_idx = 0usize;
+                                    for (i, &r) in residuals.iter().enumerate() {
+                                        if r < u8::MAX {
+                                            promoted.push(u16::from(r));
+                                        } else {
+                                            let (_, exact_len) = exceptions[exc_idx];
+                                            exc_idx += 1;
+                                            let res = exact_len - dequantize_doc_length(norms[i]);
+                                            promoted.push(res as u16);
+                                        }
+                                    }
+                                    drop(residuals);
+                                    drop(exceptions);
+                                    DocLengthsBuilderV3::ResidualU16(promoted)
+                                } else {
+                                    let mut promoted = Vec::with_capacity(self.expected_num_docs);
+                                    let mut exc_idx = 0usize;
+                                    for (i, &r) in residuals.iter().enumerate() {
+                                        if r < u8::MAX {
+                                            promoted.push(
+                                                dequantize_doc_length(norms[i]) + u32::from(r),
+                                            );
+                                        } else {
+                                            let (_, exact_len) = exceptions[exc_idx];
+                                            exc_idx += 1;
+                                            promoted.push(exact_len);
+                                        }
+                                    }
+                                    drop(residuals);
+                                    drop(exceptions);
+                                    DocLengthsBuilderV3::RawU32(promoted)
+                                }
+                            } else {
+                                DocLengthsBuilderV3::ResidualU8 {
+                                    residuals,
+                                    exceptions,
+                                    max_residual,
+                                }
+                            }
+                        }
+                        DocLengthsBuilderV3::ResidualU16(mut residuals) => {
+                            if residual <= u32::from(u16::MAX) {
+                                residuals.push(residual as u16);
+                                DocLengthsBuilderV3::ResidualU16(residuals)
+                            } else {
+                                let mut promoted = Vec::with_capacity(self.expected_num_docs);
+                                for (i, &r) in residuals.iter().enumerate() {
+                                    promoted.push(dequantize_doc_length(norms[i]) + u32::from(r));
+                                }
+                                drop(residuals);
+                                promoted.push(length);
+                                DocLengthsBuilderV3::RawU32(promoted)
+                            }
+                        }
+                        DocLengthsBuilderV3::RawU32(mut raw) => {
+                            raw.push(length);
+                            DocLengthsBuilderV3::RawU32(raw)
+                        }
+                    };
+                }
+                DocLengthsBuilderMode::V2(state) => {
+                    let current = std::mem::replace(state, DocLengthsBuilderV2::U8(Vec::new()));
+                    *state = match current {
+                        DocLengthsBuilderV2::U8(mut vec) => {
+                            if length <= u32::from(u8::MAX) {
+                                vec.push(length as u8);
+                                DocLengthsBuilderV2::U8(vec)
+                            } else if length <= u32::from(u16::MAX) {
+                                let mut promoted = Vec::with_capacity(self.expected_num_docs);
+                                promoted.extend(vec.into_iter().map(u16::from));
+                                promoted.push(length as u16);
+                                DocLengthsBuilderV2::U16(promoted)
+                            } else {
+                                let mut promoted = Vec::with_capacity(self.expected_num_docs);
+                                promoted.extend(vec.into_iter().map(u32::from));
+                                promoted.push(length);
+                                DocLengthsBuilderV2::U32(promoted)
+                            }
+                        }
+                        DocLengthsBuilderV2::U16(mut vec) => {
+                            if length <= u32::from(u16::MAX) {
+                                vec.push(length as u16);
+                                DocLengthsBuilderV2::U16(vec)
+                            } else {
+                                let mut promoted = Vec::with_capacity(self.expected_num_docs);
+                                promoted.extend(vec.into_iter().map(u32::from));
+                                promoted.push(length);
+                                DocLengthsBuilderV2::U32(promoted)
+                            }
+                        }
+                        DocLengthsBuilderV2::U32(mut vec) => {
+                            vec.push(length);
+                            DocLengthsBuilderV2::U32(vec)
+                        }
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, persisted_total_tokens: Option<u64>, path: &str) -> Result<DocLengths> {
+        if self.doc_count != self.expected_num_docs {
+            return Err(corrupt_docs(
+                path,
+                format!(
+                    "{NUM_TOKEN_COL} has {} rows but the file footer reports {}",
+                    self.doc_count, self.expected_num_docs
+                ),
+            ));
+        }
+        if let Some(expected) = persisted_total_tokens
+            && expected != self.total_tokens
+        {
+            return Err(corrupt_docs(
+                path,
+                format!(
+                    "{TOTAL_TOKENS_KEY} metadata is {expected}, but {NUM_TOKEN_COL} sums to {}",
+                    self.total_tokens
+                ),
+            ));
+        }
+        match self.mode {
+            DocLengthsBuilderMode::V3 { norms, exact } => {
+                let values = match exact {
+                    DocLengthsBuilderV3::AllZero => ExactDocLengths::ExactFromNorms,
+                    DocLengthsBuilderV3::ResidualU8 {
+                        residuals,
+                        exceptions,
+                        ..
+                    } => ExactDocLengths::NormResidualU8 {
+                        residuals: residuals.into_boxed_slice(),
+                        exceptions: exceptions.into_boxed_slice(),
+                    },
+                    DocLengthsBuilderV3::ResidualU16(residuals) => {
+                        ExactDocLengths::NormResidualU16(residuals.into_boxed_slice())
+                    }
+                    DocLengthsBuilderV3::RawU32(raw) => {
+                        ExactDocLengths::U32(ScalarBuffer::from(raw))
+                    }
+                };
+                Ok(DocLengths {
+                    num_docs: self.doc_count,
+                    values,
+                    total_tokens: self.total_tokens,
+                    quantized_scoring: true,
+                    norms: OnceLock::from(norms.into_boxed_slice()),
+                    admitted_norms: None,
+                })
+            }
+            DocLengthsBuilderMode::V2(state) => {
+                let values = match state {
+                    DocLengthsBuilderV2::U8(vec) => ExactDocLengths::U8(vec.into_boxed_slice()),
+                    DocLengthsBuilderV2::U16(vec) => ExactDocLengths::U16(vec.into_boxed_slice()),
+                    DocLengthsBuilderV2::U32(vec) => ExactDocLengths::U32(ScalarBuffer::from(vec)),
+                };
+                Ok(DocLengths {
+                    num_docs: self.doc_count,
+                    values,
+                    total_tokens: self.total_tokens,
+                    quantized_scoring: false,
+                    norms: OnceLock::new(),
+                    admitted_norms: None,
+                })
+            }
+        }
+    }
+}
+
 /// Exact document lengths plus the optional quantized scoring representation.
 pub(super) struct DocLengths {
-    values: ScalarBuffer<u32>,
+    num_docs: usize,
+    values: ExactDocLengths,
     total_tokens: u64,
     quantized_scoring: bool,
     norms: OnceLock<Box<[u8]>>,
@@ -209,7 +961,7 @@ pub(super) struct DocLengths {
 impl std::fmt::Debug for DocLengths {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DocLengths")
-            .field("num_docs", &self.values.len())
+            .field("num_docs", &self.num_docs)
             .field("total_tokens", &self.total_tokens)
             .field("quantized_scoring", &self.quantized_scoring)
             .finish()
@@ -222,7 +974,7 @@ impl DeepSizeOf for DocLengths {
         // `OnceLock` initialization never exceeds Moka's recorded weight.
         self.values.deep_size_of_children(context)
             + if self.quantized_scoring {
-                self.values.len()
+                self.num_docs
             } else {
                 0
             }
@@ -261,8 +1013,10 @@ impl DocLengths {
                 ),
             ));
         }
+        let num_docs = values.len();
         Ok(Self {
-            values,
+            num_docs,
+            values: ExactDocLengths::U32(values),
             total_tokens,
             quantized_scoring,
             norms: OnceLock::new(),
@@ -270,8 +1024,20 @@ impl DocLengths {
         })
     }
 
+    fn try_new_compact(
+        values: &[u32],
+        expected_num_docs: usize,
+        persisted_total_tokens: Option<u64>,
+        quantized_scoring: bool,
+        path: &str,
+    ) -> Result<Self> {
+        let mut builder = DocLengthsBuilder::new(expected_num_docs, quantized_scoring);
+        builder.push_slice(values, path)?;
+        builder.finish(persisted_total_tokens, path)
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.values.len()
+        self.num_docs
     }
 
     pub(crate) fn total_tokens(&self) -> u64 {
@@ -286,24 +1052,109 @@ impl DocLengths {
             return Ok(Vec::new());
         };
         let mut allocations = PostingAllocations::default();
-        let buffer = self.values.inner();
-        allocations.add(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
-        allocations.add(
-            Arc::as_ptr(self) as usize,
-            2 * size_of::<usize>() + size_of::<Self>()
-            // This shared slot can be populated by scoring on any clone.
-            + if self.quantized_scoring && self.admitted_norms.is_none() {
-                self.values.len()
+        match &self.values {
+            ExactDocLengths::ExactFromNorms => {}
+            ExactDocLengths::NormResidualU8 {
+                residuals,
+                exceptions,
+            } => {
+                allocations.add(
+                    residuals.as_ptr() as usize,
+                    std::mem::size_of_val(residuals.as_ref()),
+                );
+                allocations.add(
+                    exceptions.as_ptr() as usize,
+                    std::mem::size_of_val(exceptions.as_ref()),
+                );
+            }
+            ExactDocLengths::NormResidualU16(residuals) => {
+                allocations.add(
+                    residuals.as_ptr() as usize,
+                    std::mem::size_of_val(residuals.as_ref()),
+                );
+            }
+            ExactDocLengths::U8(values) => {
+                allocations.add(
+                    values.as_ptr() as usize,
+                    std::mem::size_of_val(values.as_ref()),
+                );
+            }
+            ExactDocLengths::U16(values) => {
+                allocations.add(
+                    values.as_ptr() as usize,
+                    std::mem::size_of_val(values.as_ref()),
+                );
+            }
+            ExactDocLengths::U32(values) => {
+                let buffer = values.inner();
+                allocations.add(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+            }
+        }
+        if self.quantized_scoring && self.admitted_norms.is_none() {
+            if let Some(norms) = self.norms.get() {
+                allocations.add(
+                    norms.as_ptr() as usize,
+                    std::mem::size_of_val(norms.as_ref()),
+                );
+                allocations.add(
+                    Arc::as_ptr(self) as usize,
+                    2 * size_of::<usize>() + size_of::<Self>(),
+                );
             } else {
-                0
-            },
-        );
+                allocations.add(
+                    Arc::as_ptr(self) as usize,
+                    2 * size_of::<usize>() + size_of::<Self>() + self.num_docs,
+                );
+            }
+        } else {
+            allocations.add(
+                Arc::as_ptr(self) as usize,
+                2 * size_of::<usize>() + size_of::<Self>(),
+            );
+        }
         memory.pin_lengths(allocations)
     }
 
     #[inline]
     pub(crate) fn exact(&self, doc_id: DocId) -> u32 {
-        self.values[doc_id.as_usize()]
+        let index = doc_id.as_usize();
+        match &self.values {
+            ExactDocLengths::ExactFromNorms => {
+                let norms = self
+                    .norms
+                    .get()
+                    .expect("ExactFromNorms requires initialized norms");
+                dequantize_doc_length(norms[index])
+            }
+            ExactDocLengths::NormResidualU8 {
+                residuals,
+                exceptions,
+            } => {
+                let residual = residuals[index];
+                if residual < u8::MAX {
+                    let norms = self
+                        .norms
+                        .get()
+                        .expect("NormResidualU8 requires initialized norms");
+                    dequantize_doc_length(norms[index]) + u32::from(residual)
+                } else {
+                    let pos = exceptions
+                        .binary_search_by_key(&doc_id.get(), |&(id, _)| id)
+                        .expect("NormResidualU8 exception table missing sentinel doc_id");
+                    exceptions[pos].1
+                }
+            }
+            ExactDocLengths::NormResidualU16(residuals) => {
+                let norms = self
+                    .norms
+                    .get()
+                    .expect("NormResidualU16 requires initialized norms");
+                dequantize_doc_length(norms[index]) + u32::from(residuals[index])
+            }
+            ExactDocLengths::U8(values) => u32::from(values[index]),
+            ExactDocLengths::U16(values) => u32::from(values[index]),
+            ExactDocLengths::U32(values) => values[index],
+        }
     }
 
     pub(crate) fn scoring_norms(&self) -> Option<&[u8]> {
@@ -313,9 +1164,8 @@ impl DocLengths {
         Some(
             self.norms
                 .get_or_init(|| {
-                    self.values
-                        .iter()
-                        .map(|&length| quantize_doc_length(length))
+                    (0..self.num_docs)
+                        .map(|index| quantize_doc_length(self.exact(DocId::new(index as u32))))
                         .collect()
                 })
                 .as_ref(),
@@ -355,7 +1205,7 @@ impl DocLengths {
 #[derive(Debug)]
 enum AddressValues {
     Shared { len: usize },
-    Owned(Arc<Vec<u64>>),
+    Owned(Arc<CompactRowAddresses>),
 }
 
 impl AddressValues {
@@ -371,42 +1221,295 @@ impl DeepSizeOf for AddressValues {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         match self {
             Self::Shared { .. } => 0,
-            Self::Owned(values) => values.deep_size_of_children(context),
+            Self::Owned(values) => {
+                std::mem::size_of::<CompactRowAddresses>() + values.deep_size_of_children(context)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AddressLookupRun {
+    start_doc_id: u32,
+    end_doc_id: u32,
+    live_start: u32,
+    live_end: u32,
+    min_addr: u64,
+    max_addr: u64,
+}
+
+impl AddressLookupRun {
+    fn live_positions_in_range(
+        &self,
+        projection: &ResidentAddressProjection,
+        start: u64,
+        end: u64,
+    ) -> Range<usize> {
+        if end < self.min_addr || start > self.max_addr {
+            return 0..0;
+        }
+        let lo = self.live_start as usize;
+        let hi = self.live_end as usize;
+        let sparse_live = projection
+            .projection
+            .live_docs
+            .as_ref()
+            .filter(|live| live.len() as usize != projection.len());
+        let doc_at = |pos: usize| -> u32 {
+            match sparse_live {
+                Some(live) => live.select(pos as u32).expect("live_pos < live_len"),
+                None => pos as u32,
+            }
+        };
+        let first = if start <= self.min_addr {
+            lo
+        } else {
+            let mut l = lo;
+            let mut r = hi;
+            while l < r {
+                let m = l + (r - l) / 2;
+                if projection.stored_address(doc_at(m) as usize) < start {
+                    l = m + 1;
+                } else {
+                    r = m;
+                }
+            }
+            l
+        };
+        if first >= hi {
+            return first..first;
+        }
+        if start == end {
+            if projection.stored_address(doc_at(first) as usize) != start {
+                return first..first;
+            }
+            let mut last = first + 1;
+            while last < hi && projection.stored_address(doc_at(last) as usize) == start {
+                last += 1;
+            }
+            return first..last;
+        }
+        let after_last = if end >= self.max_addr {
+            hi
+        } else {
+            let mut l = first;
+            let mut r = hi;
+            while l < r {
+                let m = l + (r - l) / 2;
+                if projection.stored_address(doc_at(m) as usize) <= end {
+                    l = m + 1;
+                } else {
+                    r = m;
+                }
+            }
+            l
+        };
+        first..after_last
+    }
+}
+
+/// Iterator over live `DocId`s matching a single row address.
+pub(super) enum AddressDocIdsIter<'a> {
+    LiveRange {
+        projection: &'a ResidentAddressProjection,
+        positions: Range<usize>,
+    },
+    Slice {
+        slice: &'a [u32],
+        index: usize,
+    },
+    Collected(std::vec::IntoIter<u32>),
+}
+
+impl Iterator for AddressDocIdsIter<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::LiveRange {
+                projection,
+                positions,
+            } => positions
+                .next()
+                .map(|pos| AddressDocIdLookup::live_doc_id_at(projection, pos)),
+            Self::Slice { slice, index } => {
+                if *index < slice.len() {
+                    let doc_id = slice[*index];
+                    *index += 1;
+                    Some(doc_id)
+                } else {
+                    None
+                }
+            }
+            Self::Collected(iter) => iter.next(),
         }
     }
 }
 
 /// A compact address-sorted view of the live DocIds in a projection.
 ///
-/// Most newly built partitions already store addresses in DocId order, so the
-/// identity variant adds no per-document memory. Remapped or otherwise
-/// unsorted projections keep only a u32 permutation instead of duplicating
-/// the u64 address column.
+/// Ordered, remapped-monotonic, disjoint-run, and low-fanout parallel-built
+/// (`<= 16` overlapping runs) partitions avoid allocating a `4N` permutation.
+/// Arbitrary permutations fall back to `Sorted(Box<[u32]>)`.
 #[derive(Debug)]
 pub(super) enum AddressDocIdLookup {
     Identity,
+    MonotonicLive,
+    DisjointRuns(Box<[AddressLookupRun]>),
+    OverlappingRuns(Box<[AddressLookupRun]>),
     Sorted(Box<[u32]>),
 }
 
 impl DeepSizeOf for AddressDocIdLookup {
     fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
         match self {
-            Self::Identity => 0,
+            Self::Identity | Self::MonotonicLive => 0,
+            Self::DisjointRuns(runs) | Self::OverlappingRuns(runs) => {
+                std::mem::size_of_val(runs.as_ref())
+            }
             Self::Sorted(doc_ids) => std::mem::size_of_val(doc_ids.as_ref()),
         }
     }
 }
 
 impl AddressDocIdLookup {
-    fn build(projection: &ResidentAddressProjection) -> Self {
-        if projection.projection.live_docs.is_none()
-            && (1..projection.len()).all(|index| {
-                projection.stored_address(index - 1) <= projection.stored_address(index)
-            })
+    #[inline]
+    fn live_doc_id_at(projection: &ResidentAddressProjection, live_pos: usize) -> u32 {
+        match projection
+            .projection
+            .live_docs
+            .as_ref()
+            .filter(|live| live.len() as usize != projection.len())
         {
-            return Self::Identity;
+            Some(live) => live
+                .select(live_pos as u32)
+                .expect("live_pos must be < live_len"),
+            None => live_pos as u32,
+        }
+    }
+
+    fn build(projection: &ResidentAddressProjection) -> Self {
+        let live_len = projection.live_len();
+        let sparse_live = projection
+            .projection
+            .live_docs
+            .as_ref()
+            .filter(|live| live.len() as usize != projection.len());
+        if live_len == 0 {
+            return if sparse_live.is_some() {
+                Self::MonotonicLive
+            } else {
+                Self::Identity
+            };
         }
 
+        // Cap run metadata at `<= 2 * live_len` bytes (`<= 4,096` runs) and drop
+        // `runs` before allocating `Sorted`, keeping peak strictly `<= 4 * live_len`.
+        let max_runs = (live_len / 16).min(MAX_COMPACT_RUNS);
+        let mut runs: Vec<AddressLookupRun> = Vec::new();
+        let mut run_start_doc_id = 0u32;
+        let mut run_live_start = 0u32;
+        let mut run_min_addr = 0u64;
+        let mut prev: Option<(u32, u64)> = None;
+        let mut exceeded = false;
+
+        let mut visit = |live_pos: usize, doc_id: u32| -> bool {
+            let Ok(live_pos_u32) = u32::try_from(live_pos) else {
+                exceeded = true;
+                return false;
+            };
+            let addr = projection.stored_address(doc_id as usize);
+            match prev {
+                None => {
+                    run_start_doc_id = doc_id;
+                    run_live_start = live_pos_u32;
+                    run_min_addr = addr;
+                    prev = Some((doc_id, addr));
+                    true
+                }
+                Some((prev_doc_id, prev_addr)) => {
+                    if addr >= prev_addr {
+                        prev = Some((doc_id, addr));
+                        true
+                    } else {
+                        if runs.len() + 1 >= max_runs {
+                            exceeded = true;
+                            return false;
+                        }
+                        let Some(end_doc_id) = prev_doc_id.checked_add(1) else {
+                            exceeded = true;
+                            return false;
+                        };
+                        runs.push(AddressLookupRun {
+                            start_doc_id: run_start_doc_id,
+                            end_doc_id,
+                            live_start: run_live_start,
+                            live_end: live_pos_u32,
+                            min_addr: run_min_addr,
+                            max_addr: prev_addr,
+                        });
+                        run_start_doc_id = doc_id;
+                        run_live_start = live_pos_u32;
+                        run_min_addr = addr;
+                        prev = Some((doc_id, addr));
+                        true
+                    }
+                }
+            }
+        };
+
+        match sparse_live {
+            Some(live) => {
+                for (live_pos, doc_id) in live.iter().enumerate() {
+                    if !visit(live_pos, doc_id) {
+                        break;
+                    }
+                }
+            }
+            None => {
+                for doc_id in 0..projection.len() {
+                    if !visit(doc_id, doc_id as u32) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !exceeded && runs.is_empty() {
+            return if sparse_live.is_some() {
+                Self::MonotonicLive
+            } else {
+                Self::Identity
+            };
+        }
+
+        if !exceeded
+            && let Some((last_doc_id, last_addr)) = prev
+            && let (Some(end_doc_id), Ok(live_end)) =
+                (last_doc_id.checked_add(1), u32::try_from(live_len))
+        {
+            runs.push(AddressLookupRun {
+                start_doc_id: run_start_doc_id,
+                end_doc_id,
+                live_start: run_live_start,
+                live_end,
+                min_addr: run_min_addr,
+                max_addr: last_addr,
+            });
+            runs.sort_unstable_by_key(|run| (run.min_addr, run.max_addr, run.start_doc_id));
+            let disjoint = runs
+                .windows(2)
+                .all(|pair| pair[0].max_addr < pair[1].min_addr);
+            if disjoint {
+                return Self::DisjointRuns(runs.into_boxed_slice());
+            }
+            if runs.len() <= MAX_OVERLAPPING_LOOKUP_RUNS {
+                return Self::OverlappingRuns(runs.into_boxed_slice());
+            }
+        }
+
+        // Explicitly drop run metadata before allocating the `4N` fallback.
+        drop(runs);
         let mut doc_ids = match projection.projection.live_docs.as_ref() {
             Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
             None => (0..projection.len() as u32).collect::<Vec<_>>(),
@@ -416,34 +1519,17 @@ impl AddressDocIdLookup {
         Self::Sorted(doc_ids.into_boxed_slice())
     }
 
-    fn len(&self, projection: &ResidentAddressProjection) -> usize {
-        match self {
-            Self::Identity => projection.len(),
-            Self::Sorted(doc_ids) => doc_ids.len(),
-        }
-    }
-
-    fn doc_id_at(&self, position: usize) -> u32 {
-        match self {
-            Self::Identity => position as u32,
-            Self::Sorted(doc_ids) => doc_ids[position],
-        }
-    }
-
-    fn address_at(&self, projection: &ResidentAddressProjection, position: usize) -> u64 {
-        projection.stored_address(self.doc_id_at(position) as usize)
-    }
-
-    fn partition_point(
-        &self,
+    fn partition_point_linear(
         projection: &ResidentAddressProjection,
+        len: usize,
+        mut doc_at: impl FnMut(usize) -> u32,
         mut predicate: impl FnMut(u64) -> bool,
     ) -> usize {
         let mut left = 0;
-        let mut right = self.len(projection);
+        let mut right = len;
         while left < right {
             let middle = left + (right - left) / 2;
-            if predicate(self.address_at(projection, middle)) {
+            if predicate(projection.stored_address(doc_at(middle) as usize)) {
                 left = middle + 1;
             } else {
                 right = middle;
@@ -452,27 +1538,267 @@ impl AddressDocIdLookup {
         left
     }
 
+    fn range_linear(
+        projection: &ResidentAddressProjection,
+        len: usize,
+        mut doc_at: impl FnMut(usize) -> u32,
+        start: u64,
+        end: u64,
+    ) -> Range<usize> {
+        let first = Self::partition_point_linear(projection, len, &mut doc_at, |addr| addr < start);
+        if start == end {
+            if first >= len || projection.stored_address(doc_at(first) as usize) != start {
+                return first..first;
+            }
+            let mut last = first + 1;
+            while last < len && projection.stored_address(doc_at(last) as usize) == start {
+                last += 1;
+            }
+            return first..last;
+        }
+        let after_last =
+            Self::partition_point_linear(projection, len, &mut doc_at, |addr| addr <= end);
+        first..after_last
+    }
+
     /// The positions of every live DocId whose address falls in `start..=end`.
+    /// Only valid for linear views (`Identity`, `MonotonicLive`, `Sorted`).
     fn positions_in_address_range(
         &self,
         projection: &ResidentAddressProjection,
         start: u64,
         end: u64,
     ) -> Range<usize> {
-        let len = self.len(projection);
-        let first = self.partition_point(projection, |address| address < start);
-        if start == end {
-            if first >= len || self.address_at(projection, first) != start {
-                return first..first;
+        match self {
+            Self::Identity => {
+                Self::range_linear(projection, projection.len(), |pos| pos as u32, start, end)
             }
-            let mut last = first + 1;
-            while last < len && self.address_at(projection, last) == start {
-                last += 1;
+            Self::MonotonicLive => Self::range_linear(
+                projection,
+                projection.live_len(),
+                |pos| Self::live_doc_id_at(projection, pos),
+                start,
+                end,
+            ),
+            Self::Sorted(doc_ids) => {
+                Self::range_linear(projection, doc_ids.len(), |pos| doc_ids[pos], start, end)
             }
-            return first..last;
+            Self::DisjointRuns(_) | Self::OverlappingRuns(_) => {
+                unreachable!("positions_in_address_range is only valid on linear views")
+            }
         }
-        let after_last = self.partition_point(projection, |address| address <= end);
-        first..after_last
+    }
+
+    fn address_bounds(&self, projection: &ResidentAddressProjection) -> (u64, u64) {
+        let live_len = projection.live_len();
+        if live_len == 0 {
+            return (1, 0);
+        }
+        match self {
+            Self::Identity => (
+                projection.stored_address(0),
+                projection.stored_address(projection.len() - 1),
+            ),
+            Self::MonotonicLive => (
+                projection.stored_address(Self::live_doc_id_at(projection, 0) as usize),
+                projection.stored_address(Self::live_doc_id_at(projection, live_len - 1) as usize),
+            ),
+            Self::DisjointRuns(runs) => (runs[0].min_addr, runs[runs.len() - 1].max_addr),
+            Self::OverlappingRuns(runs) => (
+                runs[0].min_addr,
+                runs.iter().map(|run| run.max_addr).max().unwrap_or(0),
+            ),
+            Self::Sorted(doc_ids) => (
+                projection.stored_address(doc_ids[0] as usize),
+                projection.stored_address(doc_ids[doc_ids.len() - 1] as usize),
+            ),
+        }
+    }
+
+    fn for_each_doc_id_at(
+        &self,
+        projection: &ResidentAddressProjection,
+        address: u64,
+        mut visit: impl FnMut(u32),
+    ) {
+        match self {
+            Self::Identity => {
+                for pos in self.positions_in_address_range(projection, address, address) {
+                    visit(pos as u32);
+                }
+            }
+            Self::MonotonicLive => {
+                for pos in self.positions_in_address_range(projection, address, address) {
+                    visit(Self::live_doc_id_at(projection, pos));
+                }
+            }
+            Self::DisjointRuns(runs) => {
+                let idx = runs.partition_point(|run| run.max_addr < address);
+                if idx < runs.len() && runs[idx].min_addr <= address {
+                    for pos in runs[idx].live_positions_in_range(projection, address, address) {
+                        visit(Self::live_doc_id_at(projection, pos));
+                    }
+                }
+            }
+            Self::OverlappingRuns(runs) => {
+                for run in runs.iter() {
+                    if run.min_addr > address {
+                        break;
+                    }
+                    if run.max_addr < address {
+                        continue;
+                    }
+                    for pos in run.live_positions_in_range(projection, address, address) {
+                        visit(Self::live_doc_id_at(projection, pos));
+                    }
+                }
+            }
+            Self::Sorted(doc_ids) => {
+                for pos in self.positions_in_address_range(projection, address, address) {
+                    visit(doc_ids[pos]);
+                }
+            }
+        }
+    }
+
+    fn doc_ids_at<'a>(
+        &'a self,
+        projection: &'a ResidentAddressProjection,
+        address: u64,
+    ) -> AddressDocIdsIter<'a> {
+        match self {
+            Self::Identity | Self::MonotonicLive => AddressDocIdsIter::LiveRange {
+                projection,
+                positions: self.positions_in_address_range(projection, address, address),
+            },
+            Self::DisjointRuns(runs) => {
+                let idx = runs.partition_point(|run| run.max_addr < address);
+                let positions = if idx < runs.len() && runs[idx].min_addr <= address {
+                    runs[idx].live_positions_in_range(projection, address, address)
+                } else {
+                    0..0
+                };
+                AddressDocIdsIter::LiveRange {
+                    projection,
+                    positions,
+                }
+            }
+            Self::OverlappingRuns(runs) => {
+                let mut matched = Vec::new();
+                for run in runs.iter() {
+                    if run.min_addr > address {
+                        break;
+                    }
+                    if run.max_addr < address {
+                        continue;
+                    }
+                    for pos in run.live_positions_in_range(projection, address, address) {
+                        matched.push(Self::live_doc_id_at(projection, pos));
+                    }
+                }
+                if matched.len() > 1 {
+                    matched.sort_unstable();
+                }
+                AddressDocIdsIter::Collected(matched.into_iter())
+            }
+            Self::Sorted(doc_ids) => {
+                let range = self.positions_in_address_range(projection, address, address);
+                AddressDocIdsIter::Slice {
+                    slice: &doc_ids[range],
+                    index: 0,
+                }
+            }
+        }
+    }
+
+    fn num_distinct_rows(&self, projection: &ResidentAddressProjection) -> usize {
+        let live_len = projection.live_len();
+        if live_len == 0 {
+            return 0;
+        }
+        let sparse_live = projection
+            .projection
+            .live_docs
+            .as_ref()
+            .filter(|live| live.len() as usize != projection.len());
+        match self {
+            Self::Identity => {
+                count_row_id_runs((0..projection.len()).map(|i| projection.stored_address(i)))
+            }
+            Self::MonotonicLive => match sparse_live {
+                Some(live) => {
+                    count_row_id_runs(live.iter().map(|d| projection.stored_address(d as usize)))
+                }
+                None => {
+                    count_row_id_runs((0..projection.len()).map(|i| projection.stored_address(i)))
+                }
+            },
+            Self::DisjointRuns(runs) => runs
+                .iter()
+                .map(|run| match sparse_live {
+                    Some(live) => count_row_id_runs(
+                        live.range(run.start_doc_id..run.end_doc_id)
+                            .map(|d| projection.stored_address(d as usize)),
+                    ),
+                    None => count_row_id_runs(
+                        (run.start_doc_id..run.end_doc_id)
+                            .map(|d| projection.stored_address(d as usize)),
+                    ),
+                })
+                .sum(),
+            Self::OverlappingRuns(runs) => {
+                enum RunIter<'a> {
+                    Dense(Range<u32>),
+                    Sparse(roaring::bitmap::Iter<'a>),
+                }
+                impl Iterator for RunIter<'_> {
+                    type Item = u32;
+                    fn next(&mut self) -> Option<u32> {
+                        match self {
+                            Self::Dense(range) => range.next(),
+                            Self::Sparse(iter) => iter.next(),
+                        }
+                    }
+                }
+                let mut iters: Vec<RunIter<'_>> = runs
+                    .iter()
+                    .map(|run| match sparse_live {
+                        Some(live) => RunIter::Sparse(live.range(run.start_doc_id..run.end_doc_id)),
+                        None => RunIter::Dense(run.start_doc_id..run.end_doc_id),
+                    })
+                    .collect();
+                let mut heap: BinaryHeap<Reverse<(u64, usize)>> =
+                    BinaryHeap::with_capacity(runs.len());
+                for (run_idx, iter) in iters.iter_mut().enumerate() {
+                    if let Some(doc_id) = iter.next() {
+                        heap.push(Reverse((
+                            projection.stored_address(doc_id as usize),
+                            run_idx,
+                        )));
+                    }
+                }
+                let mut distinct = 0usize;
+                let mut prev_addr: Option<u64> = None;
+                while let Some(Reverse((addr, run_idx))) = heap.pop() {
+                    if prev_addr != Some(addr) {
+                        distinct += 1;
+                        prev_addr = Some(addr);
+                    }
+                    if let Some(next_doc) = iters[run_idx].next() {
+                        heap.push(Reverse((
+                            projection.stored_address(next_doc as usize),
+                            run_idx,
+                        )));
+                    }
+                }
+                distinct
+            }
+            Self::Sorted(doc_ids) => count_row_id_runs(
+                doc_ids
+                    .iter()
+                    .map(|&doc_id| projection.stored_address(doc_id as usize)),
+            ),
+        }
     }
 
     fn insert_address_range(
@@ -482,8 +1808,44 @@ impl AddressDocIdLookup {
         end: u64,
         selected: &mut RoaringBitmap,
     ) {
-        for position in self.positions_in_address_range(projection, start, end) {
-            selected.insert(self.doc_id_at(position));
+        match self {
+            Self::Identity => {
+                for position in self.positions_in_address_range(projection, start, end) {
+                    selected.insert(position as u32);
+                }
+            }
+            Self::MonotonicLive => {
+                for position in self.positions_in_address_range(projection, start, end) {
+                    selected.insert(Self::live_doc_id_at(projection, position));
+                }
+            }
+            Self::DisjointRuns(runs) => {
+                let mut idx = runs.partition_point(|run| run.max_addr < start);
+                while idx < runs.len() && runs[idx].min_addr <= end {
+                    for position in runs[idx].live_positions_in_range(projection, start, end) {
+                        selected.insert(Self::live_doc_id_at(projection, position));
+                    }
+                    idx += 1;
+                }
+            }
+            Self::OverlappingRuns(runs) => {
+                for run in runs.iter() {
+                    if run.min_addr > end {
+                        break;
+                    }
+                    if run.max_addr < start {
+                        continue;
+                    }
+                    for position in run.live_positions_in_range(projection, start, end) {
+                        selected.insert(Self::live_doc_id_at(projection, position));
+                    }
+                }
+            }
+            Self::Sorted(doc_ids) => {
+                for position in self.positions_in_address_range(projection, start, end) {
+                    selected.insert(doc_ids[position]);
+                }
+            }
         }
     }
 
@@ -521,17 +1883,36 @@ impl AddressDocIdLookup {
     ) -> std::result::Result<RoaringBitmap, RowAddressProjectionOrderError> {
         let mut selected = RoaringBitmap::new();
         for &address in addresses {
-            let first = self.partition_point(projection, |candidate| candidate < address);
-            let after_last = self.partition_point(projection, |candidate| candidate <= address);
-            if after_last.saturating_sub(first) > 1 {
+            let mut first: Option<u32> = None;
+            let mut second: Option<u32> = None;
+            self.for_each_doc_id_at(projection, address, |doc_id| match (first, second) {
+                (None, _) => first = Some(doc_id),
+                (Some(a), None) => {
+                    if doc_id < a {
+                        second = Some(a);
+                        first = Some(doc_id);
+                    } else {
+                        second = Some(doc_id);
+                    }
+                }
+                (Some(a), Some(b)) => {
+                    if doc_id < a {
+                        second = Some(a);
+                        first = Some(doc_id);
+                    } else if doc_id < b {
+                        second = Some(doc_id);
+                    }
+                }
+            });
+            if let (Some(first_doc_id), Some(duplicate_doc_id)) = (first, second) {
                 return Err(RowAddressProjectionOrderError::Duplicate {
-                    first_doc_id: DocId::new(self.doc_id_at(first)),
-                    duplicate_doc_id: DocId::new(self.doc_id_at(first + 1)),
+                    first_doc_id: DocId::new(first_doc_id),
+                    duplicate_doc_id: DocId::new(duplicate_doc_id),
                     address: RowAddress::new_from_u64(address),
                 });
             }
-            if first < after_last {
-                selected.insert(self.doc_id_at(first));
+            if let Some(doc_id) = first {
+                selected.insert(doc_id);
             }
         }
         Ok(selected)
@@ -599,29 +1980,29 @@ pub(super) struct ResidentAddressProjection {
 #[derive(Debug, Clone)]
 enum ResidentAddressValues {
     Shared {
-        values: Arc<UInt64Array>,
+        values: Arc<CompactRowAddresses>,
         /// Shared query memory reservation for an evictable `Shared` address
         /// column. Concurrent readers upgrading `shared_addresses` clone this
         /// handle so the reservation stays charged until the last reader drops.
         _reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     },
-    Owned(Arc<Vec<u64>>),
+    Owned(Arc<CompactRowAddresses>),
 }
 
 #[derive(Debug)]
 struct SharedAddressReservationEntry {
-    array: Weak<UInt64Array>,
+    array: Weak<CompactRowAddresses>,
     pool_ptr: usize,
     reservation: Weak<datafusion_execution::memory_pool::MemoryReservation>,
 }
 
-/// Pool-keyed active query memory reservations for live shared `UInt64Array`
-/// address buffers.
+/// Pool-keyed active query memory reservations for live shared
+/// [`CompactRowAddresses`] buffers.
 ///
 /// Serialized by a short-lived mutex so concurrent readers on the SAME
-/// `(UInt64Array, MemoryPool)` atomically reuse one `8N` reservation without
+/// `(CompactRowAddresses, MemoryPool)` atomically reuse one reservation without
 /// double-charging, while readers on DIFFERENT `MemoryPool`s validate and
-/// charge their own pool independently and concurrent array rotations remain
+/// charge their own pool independently and concurrent buffer rotations remain
 /// isolated from stale readers.
 #[derive(Debug, Default)]
 struct SharedAddressReservations {
@@ -643,7 +2024,7 @@ impl SharedAddressReservations {
     /// one (letting the caller drop its redundant `reservation`).
     fn reuse_or_register(
         &mut self,
-        values: &Arc<UInt64Array>,
+        values: &Arc<CompactRowAddresses>,
         pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
         reservation: Arc<datafusion_execution::memory_pool::MemoryReservation>,
     ) -> Arc<datafusion_execution::memory_pool::MemoryReservation> {
@@ -667,7 +2048,7 @@ impl SharedAddressReservations {
 
     fn get_or_reserve(
         &mut self,
-        values: &Arc<UInt64Array>,
+        values: &Arc<CompactRowAddresses>,
         pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
         bytes: usize,
     ) -> Result<Arc<datafusion_execution::memory_pool::MemoryReservation>> {
@@ -699,7 +2080,7 @@ impl SharedAddressReservations {
 
     fn any_live(
         &mut self,
-        values: &Arc<UInt64Array>,
+        values: &Arc<CompactRowAddresses>,
     ) -> Option<Arc<datafusion_execution::memory_pool::MemoryReservation>> {
         let array_ptr = Arc::as_ptr(values);
         self.prune_dead();
@@ -729,7 +2110,7 @@ pub(super) struct SharedAddressReservationTable {
 impl SharedAddressReservationTable {
     fn reuse_or_register(
         &self,
-        values: &Arc<UInt64Array>,
+        values: &Arc<CompactRowAddresses>,
         pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
         reservation: Arc<datafusion_execution::memory_pool::MemoryReservation>,
     ) -> Arc<datafusion_execution::memory_pool::MemoryReservation> {
@@ -741,7 +2122,7 @@ impl SharedAddressReservationTable {
 
     fn get_or_reserve(
         &self,
-        values: &Arc<UInt64Array>,
+        values: &Arc<CompactRowAddresses>,
         pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
         bytes: usize,
     ) -> Result<Arc<datafusion_execution::memory_pool::MemoryReservation>> {
@@ -761,7 +2142,7 @@ impl SharedAddressReservationTable {
 
     fn any_live(
         &self,
-        values: &Arc<UInt64Array>,
+        values: &Arc<CompactRowAddresses>,
     ) -> Option<Arc<datafusion_execution::memory_pool::MemoryReservation>> {
         if !self.has_entries.load(AtomicOrdering::Acquire) {
             return None;
@@ -1353,7 +2734,9 @@ pub(super) fn resident_row_address_projection_for_test(
     addresses: Vec<u64>,
 ) -> ResidentAddressProjection {
     let projection = Arc::new(VersionAddressProjection {
-        addresses: AddressValues::Owned(Arc::new(addresses)),
+        addresses: AddressValues::Owned(Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+            UInt64Array::from(addresses),
+        )))),
         live_docs: None,
         doc_ids_by_address: OnceCell::new(),
         live_address_hull: OnceCell::new(),
@@ -1423,100 +2806,142 @@ fn validate_document_identities(
     Ok(())
 }
 
-impl VersionAddressProjection {
-    /// Additive sibling of [`Self::try_new`] for mappings that require
-    /// asynchronous batch row-ID translation.
-    async fn try_new_with_remapping(
-        raw: &UInt64Array,
-        num_docs: usize,
-        remapping: &dyn BatchRowIdRemapper,
-        path: &str,
-        ordered_validation: Arc<AtomicU8>,
-    ) -> Result<Self> {
-        let mut projection = Self::try_new(raw, num_docs, None, path, ordered_validation)?;
-        let mut addresses = Vec::with_capacity(raw.len());
-        let mut live_docs = RoaringBitmap::new();
-        for ids in raw.values().chunks(BATCH_REMAP_CHUNK_SIZE) {
-            for address in remap_row_ids_async(remapping, ids).await? {
-                let doc_id = addresses.len() as u32;
-                if let Some(address) = address {
-                    live_docs.insert(doc_id);
-                    addresses.push(address);
-                } else {
-                    addresses.push(0);
-                }
-            }
+enum RemappedAddressSink {
+    Compact(CompactRowAddressesBuilder),
+    Raw(Vec<u64>),
+}
+
+/// Incremental builder for remapped [`VersionAddressProjection`]s.
+///
+/// Feeds `prev_addr.saturating_add(1)` (or `0` at slot `0`) into dead slots so
+/// uncompacted tombstoned partitions stay [`CompactRowAddresses::SingleRun`]
+/// (`0 B`) and compacted offset-shifted partitions stay
+/// [`CompactRowAddresses::FragmentOffsets`] (`4 B/doc`). Callers always consult
+/// `live_docs` before reading a slot.
+struct RemappedProjectionBuilder {
+    addresses: RemappedAddressSink,
+    live_docs: RoaringBitmap,
+    all_live: bool,
+    doc_count: usize,
+    last_addr: Option<u64>,
+}
+
+impl RemappedProjectionBuilder {
+    fn new(expected_len: usize, compact: bool) -> Self {
+        let addresses = if compact {
+            RemappedAddressSink::Compact(CompactRowAddressesBuilder::new(expected_len))
+        } else {
+            RemappedAddressSink::Raw(Vec::with_capacity(expected_len))
+        };
+        Self {
+            addresses,
+            live_docs: RoaringBitmap::new(),
+            all_live: true,
+            doc_count: 0,
+            last_addr: None,
         }
-        projection.addresses = AddressValues::Owned(Arc::new(addresses));
-        projection.live_docs = Some(Arc::new(live_docs));
-        Ok(projection)
     }
 
-    fn try_new(
-        raw: &UInt64Array,
-        expected_num_docs: usize,
-        remapper: Option<&dyn RowIdRemapper>,
-        path: &str,
-        ordered_validation: Arc<AtomicU8>,
-    ) -> Result<Self> {
-        validate_document_identities(raw, expected_num_docs, path)?;
-
-        let Some(remapper) = remapper else {
-            return Ok(Self {
-                addresses: AddressValues::Shared { len: raw.len() },
-                live_docs: None,
-                doc_ids_by_address: OnceCell::new(),
-                live_address_hull: OnceCell::new(),
-                monotonic_runs: std::sync::OnceLock::new(),
-                ordered_validation,
-                materialized_candidate_cost: AtomicUsize::new(0),
-                #[cfg(test)]
-                ordered_validation_visited_docs: AtomicUsize::new(0),
-            });
-        };
-
-        let mut addresses = Vec::with_capacity(raw.len());
-        let mut all_live = true;
-        let mut live_docs = RoaringBitmap::new();
-        for (doc_id, &address) in raw.values().iter().enumerate() {
-            match remapper.remap_row_id(address) {
-                Some(current) => {
-                    addresses.push(current);
-                    if !all_live {
-                        let pushed = live_docs.try_push(doc_id as u32);
+    fn push_mapped(&mut self, mapped: Option<u64>) {
+        let doc_id = self.doc_count;
+        self.doc_count += 1;
+        let stored = match mapped {
+            Some(current) => {
+                if !self.all_live {
+                    let pushed = self.live_docs.try_push(doc_id as u32);
+                    debug_assert!(pushed.is_ok(), "doc_id indices are strictly ascending");
+                }
+                self.last_addr = Some(current);
+                current
+            }
+            None => {
+                if self.all_live {
+                    self.all_live = false;
+                    // Completed 65,536-doc prefix chunks will never receive
+                    // later `try_push` calls, so a 1-interval run container
+                    // stays 4 bytes. Populate the current partial chunk via
+                    // `try_push` so `roaring` builds a bounded array/bitmap
+                    // container (<= 8 KiB) instead of a run container that
+                    // never auto-converts on subsequent pushes.
+                    let full_chunks_end = doc_id & !0xFFFF;
+                    if full_chunks_end > 0 {
+                        self.live_docs.insert_range(0..(full_chunks_end as u32));
+                    }
+                    for prev in full_chunks_end..doc_id {
+                        let pushed = self.live_docs.try_push(prev as u32);
                         debug_assert!(pushed.is_ok(), "doc_id indices are strictly ascending");
                     }
                 }
-                None => {
-                    if all_live {
-                        all_live = false;
-                        // Completed 65,536-doc prefix chunks will never receive
-                        // later `try_push` calls, so a 1-interval run container
-                        // stays 4 bytes. Populate the current partial chunk via
-                        // `try_push` so `roaring` builds a bounded array/bitmap
-                        // container (<= 8 KiB) instead of a run container that
-                        // never auto-converts on subsequent pushes.
-                        let full_chunks_end = doc_id & !0xFFFF;
-                        if full_chunks_end > 0 {
-                            live_docs.insert_range(0..(full_chunks_end as u32));
-                        }
-                        for prev in full_chunks_end..doc_id {
-                            let pushed = live_docs.try_push(prev as u32);
-                            debug_assert!(pushed.is_ok(), "doc_id indices are strictly ascending");
-                        }
-                    }
-                    // The value in a dead slot is intentionally meaningless;
-                    // callers must consult `live_docs` before reading it.
-                    addresses.push(0);
-                }
+                // Dead slots are never read because callers check `live_docs` first.
+                // Continuing `prev + 1` keeps uncompacted tombstoned partitions in
+                // `SingleRun` (0 B) and compacted partitions in `FragmentOffsets` (4 B/doc).
+                let fill = self.last_addr.map_or(0, |prev| prev.saturating_add(1));
+                self.last_addr = Some(fill);
+                fill
+            }
+        };
+        match &mut self.addresses {
+            RemappedAddressSink::Compact(builder) => builder.push(stored),
+            RemappedAddressSink::Raw(vec) => vec.push(stored),
+        }
+    }
+
+    fn push_sync_slice(&mut self, raw: &[u64], remapper: &dyn RowIdRemapper) {
+        for &address in raw {
+            self.push_mapped(remapper.remap_row_id(address));
+        }
+    }
+
+    fn push_sync_compact(&mut self, raw: &CompactRowAddresses, remapper: &dyn RowIdRemapper) {
+        for index in 0..raw.len() {
+            self.push_mapped(remapper.remap_row_id(raw.value(index)));
+        }
+    }
+
+    async fn push_batch_slice(
+        &mut self,
+        raw: &[u64],
+        remapping: &dyn BatchRowIdRemapper,
+    ) -> Result<()> {
+        for ids in raw.chunks(BATCH_REMAP_CHUNK_SIZE) {
+            for address in remap_row_ids_async(remapping, ids).await? {
+                self.push_mapped(address);
             }
         }
-        if all_live && !raw.is_empty() {
-            live_docs.insert_range(0..=(raw.len() - 1) as u32);
+        Ok(())
+    }
+
+    async fn push_batch_compact(
+        &mut self,
+        raw: &CompactRowAddresses,
+        remapping: &dyn BatchRowIdRemapper,
+    ) -> Result<()> {
+        let len = raw.len();
+        let mut chunk = Vec::with_capacity(len.min(BATCH_REMAP_CHUNK_SIZE));
+        for start in (0..len).step_by(BATCH_REMAP_CHUNK_SIZE) {
+            let end = (start + BATCH_REMAP_CHUNK_SIZE).min(len);
+            chunk.clear();
+            chunk.extend((start..end).map(|i| raw.value(i)));
+            for address in remap_row_ids_async(remapping, &chunk).await? {
+                self.push_mapped(address);
+            }
         }
-        Ok(Self {
+        Ok(())
+    }
+
+    fn finish(mut self, ordered_validation: Arc<AtomicU8>) -> VersionAddressProjection {
+        if self.all_live && self.doc_count > 0 {
+            self.live_docs.insert_range(0..=(self.doc_count - 1) as u32);
+        }
+        let addresses = match self.addresses {
+            RemappedAddressSink::Compact(builder) => builder.finish(),
+            RemappedAddressSink::Raw(vec) => {
+                CompactRowAddresses::from_raw_array(Arc::new(UInt64Array::from(vec)))
+            }
+        };
+        VersionAddressProjection {
             addresses: AddressValues::Owned(Arc::new(addresses)),
-            live_docs: Some(Arc::new(live_docs)),
+            live_docs: Some(Arc::new(self.live_docs)),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
             monotonic_runs: std::sync::OnceLock::new(),
@@ -1524,13 +2949,83 @@ impl VersionAddressProjection {
             materialized_candidate_cost: AtomicUsize::new(0),
             #[cfg(test)]
             ordered_validation_visited_docs: AtomicUsize::new(0),
-        })
+        }
+    }
+}
+
+impl VersionAddressProjection {
+    fn new_shared(len: usize, ordered_validation: Arc<AtomicU8>) -> Self {
+        Self {
+            addresses: AddressValues::Shared { len },
+            live_docs: None,
+            doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
+            ordered_validation,
+            materialized_candidate_cost: AtomicUsize::new(0),
+            #[cfg(test)]
+            ordered_validation_visited_docs: AtomicUsize::new(0),
+        }
+    }
+
+    /// Additive sibling of [`Self::try_new`] for mappings that require
+    /// asynchronous batch row-ID translation.
+    async fn try_new_with_remapping(
+        raw: &UInt64Array,
+        num_docs: usize,
+        remapping: &dyn BatchRowIdRemapper,
+        compact: bool,
+        path: &str,
+        ordered_validation: Arc<AtomicU8>,
+    ) -> Result<Self> {
+        validate_document_identities(raw, num_docs, path)?;
+        let mut builder = RemappedProjectionBuilder::new(raw.len(), compact);
+        builder.push_batch_slice(raw.values(), remapping).await?;
+        Ok(builder.finish(ordered_validation))
+    }
+
+    fn try_new_with_options(
+        raw: &UInt64Array,
+        expected_num_docs: usize,
+        remapper: Option<&dyn RowIdRemapper>,
+        compact: bool,
+        path: &str,
+        ordered_validation: Arc<AtomicU8>,
+    ) -> Result<Self> {
+        validate_document_identities(raw, expected_num_docs, path)?;
+
+        let Some(remapper) = remapper else {
+            return Ok(Self::new_shared(raw.len(), ordered_validation));
+        };
+
+        let mut builder = RemappedProjectionBuilder::new(raw.len(), compact);
+        builder.push_sync_slice(raw.values(), remapper);
+        Ok(builder.finish(ordered_validation))
+    }
+
+    #[cfg(test)]
+    fn try_new(
+        raw: &UInt64Array,
+        expected_num_docs: usize,
+        remapper: Option<&dyn RowIdRemapper>,
+        path: &str,
+        ordered_validation: Arc<AtomicU8>,
+    ) -> Result<Self> {
+        Self::try_new_with_options(
+            raw,
+            expected_num_docs,
+            remapper,
+            expected_num_docs >= COMPACT_MIN_DOCS,
+            path,
+            ordered_validation,
+        )
     }
 
     async fn try_new_async(
         raw: Arc<UInt64Array>,
         expected_num_docs: usize,
         remapper: Option<Arc<dyn RowIdRemapper>>,
+        compact: bool,
         path: String,
         ordered_validation: Arc<AtomicU8>,
         guard: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
@@ -1538,10 +3033,11 @@ impl VersionAddressProjection {
         const CPU_OFFLOAD_MIN_DOCS: usize = 16_384;
         if remapper.is_some() && raw.len() >= CPU_OFFLOAD_MIN_DOCS {
             let (projection, _guard) = spawn_cpu(move || {
-                let res = Self::try_new(
+                let res = Self::try_new_with_options(
                     raw.as_ref(),
                     expected_num_docs,
                     remapper.as_deref(),
+                    compact,
                     &path,
                     ordered_validation,
                 );
@@ -1551,10 +3047,11 @@ impl VersionAddressProjection {
             .await?;
             Ok(projection)
         } else {
-            Self::try_new(
+            Self::try_new_with_options(
                 raw.as_ref(),
                 expected_num_docs,
                 remapper.as_deref(),
+                compact,
                 &path,
                 ordered_validation,
             )
@@ -1564,14 +3061,14 @@ impl VersionAddressProjection {
     #[cfg(test)]
     fn resident(
         self: &Arc<Self>,
-        shared_addresses: Option<Arc<UInt64Array>>,
+        shared_addresses: Option<Arc<CompactRowAddresses>>,
     ) -> Option<ResidentAddressProjection> {
         self.resident_with_reservation(shared_addresses, None, None)
     }
 
     fn resident_with_reservation(
         self: &Arc<Self>,
-        shared_addresses: Option<Arc<UInt64Array>>,
+        shared_addresses: Option<Arc<CompactRowAddresses>>,
         reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
         reverse_lookup_cache: Option<ReverseLookupCacheBinding>,
     ) -> Option<ResidentAddressProjection> {
@@ -1791,7 +3288,7 @@ impl ResidentAddressProjection {
     fn stored_address(&self, index: usize) -> u64 {
         match &self.addresses {
             ResidentAddressValues::Shared { values, .. } => values.value(index),
-            ResidentAddressValues::Owned(values) => values[index],
+            ResidentAddressValues::Owned(values) => values.value(index),
         }
     }
 
@@ -2288,7 +3785,7 @@ pub(super) struct PartitionDocumentsSharedState {
     pub(super) shared_lengths: Arc<ArcSwapWeak<DocLengths>>,
     pub(super) shared_projection: Arc<ArcSwapWeak<VersionAddressProjection>>,
     pub(super) shared_reverse_lookup: Arc<ArcSwapWeak<AddressDocIdLookup>>,
-    pub(super) shared_addresses: Arc<ArcSwapWeak<UInt64Array>>,
+    pub(super) shared_addresses: Arc<ArcSwapWeak<CompactRowAddresses>>,
     pub(super) shared_address_reservations: Arc<SharedAddressReservationTable>,
     pub(super) ordered_validation: Arc<AtomicU8>,
     pub(super) prewarm_complete: Arc<OnceCell<()>>,
@@ -2299,7 +3796,7 @@ impl DeepSizeOf for PartitionDocumentsSharedState {
         std::mem::size_of::<ArcSwapWeak<DocLengths>>()
             + std::mem::size_of::<ArcSwapWeak<VersionAddressProjection>>()
             + std::mem::size_of::<ArcSwapWeak<AddressDocIdLookup>>()
-            + std::mem::size_of::<ArcSwapWeak<UInt64Array>>()
+            + std::mem::size_of::<ArcSwapWeak<CompactRowAddresses>>()
             + std::mem::size_of::<SharedAddressReservationTable>()
             + std::mem::size_of::<AtomicU8>()
             + std::mem::size_of::<OnceCell<()>>()
@@ -2333,7 +3830,7 @@ pub(super) struct PartitionDocuments {
     projection: Arc<OnceCell<Arc<VersionAddressProjection>>>,
     shared_projection: Arc<ArcSwapWeak<VersionAddressProjection>>,
     shared_reverse_lookup: Arc<ArcSwapWeak<AddressDocIdLookup>>,
-    shared_addresses: Arc<ArcSwapWeak<UInt64Array>>,
+    shared_addresses: Arc<ArcSwapWeak<CompactRowAddresses>>,
     shared_address_reservations: Arc<SharedAddressReservationTable>,
     ordered_validation: Arc<AtomicU8>,
     prewarm_complete: Arc<OnceCell<()>>,
@@ -2622,17 +4119,7 @@ impl AddressKeyedDocuments {
                 projection,
                 doc_ids_by_address,
                 ..
-            } => {
-                let len = doc_ids_by_address.len(projection);
-                if len == 0 {
-                    Some((1, 0))
-                } else {
-                    Some((
-                        doc_ids_by_address.address_at(projection, 0),
-                        doc_ids_by_address.address_at(projection, len - 1),
-                    ))
-                }
-            }
+            } => Some(doc_ids_by_address.address_bounds(projection)),
         }
     }
 
@@ -2652,12 +4139,13 @@ impl AddressKeyedDocuments {
                 doc_ids_by_address,
                 lengths,
                 ..
-            } => doc_ids_by_address
-                .positions_in_address_range(projection, address, address)
-                .map(|position| {
-                    u64::from(lengths.exact(DocId::new(doc_ids_by_address.doc_id_at(position))))
-                })
-                .sum(),
+            } => {
+                let mut sum = 0u64;
+                doc_ids_by_address.for_each_doc_id_at(projection, address, |doc_id| {
+                    sum += u64::from(lengths.exact(DocId::new(doc_id)));
+                });
+                sum
+            }
         }
     }
 
@@ -2673,11 +4161,7 @@ impl AddressKeyedDocuments {
                 projection,
                 doc_ids_by_address,
                 ..
-            } => Some(
-                doc_ids_by_address
-                    .positions_in_address_range(projection, address, address)
-                    .map(|position| doc_ids_by_address.doc_id_at(position)),
-            ),
+            } => Some(doc_ids_by_address.doc_ids_at(projection, address)),
         }
     }
 
@@ -2698,12 +4182,7 @@ impl AddressKeyedDocuments {
                 if *strictly_ascending {
                     return self.len();
                 }
-                // The lookup lists the live DocIds in address order, so the
-                // documents of one row form a contiguous run.
-                count_row_id_runs(
-                    (0..doc_ids_by_address.len(projection))
-                        .map(|position| doc_ids_by_address.address_at(projection, position)),
-                )
+                doc_ids_by_address.num_distinct_rows(projection)
             }
         }
     }
@@ -2943,7 +4422,8 @@ impl PartitionDocuments {
         {
             self.shared_reverse_lookup.store(Arc::downgrade(&lookup));
         }
-        if self.shared_addresses.load().strong_count() == 0
+        if !self.is_remapped()
+            && self.shared_addresses.load().strong_count() == 0
             && let Some(row_ids) = self.index_cache.try_get_immediate_with_key(&DocRowIdsKey {
                 partition_id: self.partition_id,
             })
@@ -2998,7 +4478,7 @@ impl PartitionDocuments {
                 self.shared_reverse_lookup.store(Arc::downgrade(&lookup));
             }
         }
-        if self.shared_addresses.load().strong_count() == 0 {
+        if !self.is_remapped() && self.shared_addresses.load().strong_count() == 0 {
             let key = DocRowIdsKey {
                 partition_id: self.partition_id,
             };
@@ -3115,9 +4595,23 @@ impl PartitionDocuments {
         self.num_docs
     }
 
-    /// Bytes retained by the shared `UInt64Array` address column (`8N`).
-    pub(crate) fn retained_address_bytes(&self) -> usize {
-        self.num_docs.saturating_mul(std::mem::size_of::<u64>())
+    #[inline]
+    fn is_remapped(&self) -> bool {
+        self.remapper.is_some() || self.batch_remapper.is_some()
+    }
+
+    #[inline]
+    fn should_compact(&self, has_pool_reservation: bool) -> bool {
+        self.num_docs >= COMPACT_MIN_DOCS
+            && !has_pool_reservation
+            && index_payload_budget(self.store.as_ref()).is_none()
+    }
+
+    #[inline]
+    fn should_window_read(&self, has_pool_reservation: bool) -> bool {
+        self.num_docs > DOC_READ_WINDOW_ROWS
+            && !has_pool_reservation
+            && index_payload_budget(self.store.as_ref()).is_none()
     }
 
     /// Upper-bound peak bytes allocated when materializing a cold address
@@ -3244,7 +4738,7 @@ impl PartitionDocuments {
         if let Some(row_ids) = self.shared_addresses.load().upgrade() {
             for start in (0..row_ids.len()).step_by(CAN_COPY_WINDOW_ROWS) {
                 let len = (row_ids.len() - start).min(CAN_COPY_WINDOW_ROWS);
-                let window = row_ids.slice(start, len);
+                let window = row_ids.slice_u64_window(start, len);
                 if filter.filter_row_ids(&window).true_count() != len {
                     return Ok(false);
                 }
@@ -3297,7 +4791,7 @@ impl PartitionDocuments {
     }
 
     #[cfg(test)]
-    pub(crate) fn address_buffer_handle(&self) -> Weak<UInt64Array> {
+    pub(crate) fn address_buffer_handle(&self) -> Weak<CompactRowAddresses> {
         self.shared_addresses.load_full()
     }
 
@@ -3536,7 +5030,7 @@ impl PartitionDocuments {
     async fn row_ids_column_with_io_stats(
         &self,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
-    ) -> Result<Arc<UInt64Array>> {
+    ) -> Result<Arc<CompactRowAddresses>> {
         self.row_ids_column_with_cache_and_reservation(&self.index_cache, None, io_stats)
             .await
             .map(|(row_ids, _)| row_ids)
@@ -3551,13 +5045,16 @@ impl PartitionDocuments {
         )>,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(
-        Arc<UInt64Array>,
+        Arc<CompactRowAddresses>,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     )> {
         let store = self.store.clone();
         let path = self.path.clone();
         let num_docs = self.num_docs;
         let identity = self.identity_column;
+        let has_pool_reservation = pool_reservation.is_some();
+        let compact = self.should_compact(has_pool_reservation);
+        let windowed = self.should_window_read(has_pool_reservation);
         let cached = index_cache
             .get_or_insert_with_key(
                 DocRowIdsKey {
@@ -3568,12 +5065,32 @@ impl PartitionDocuments {
                         Some(stats) => store.open_index_file_with_io_stats(&path, stats).await?,
                         None => store.open_index_file(&path).await?,
                     };
-                    let batch = reader.read_range(0..num_docs, Some(&[identity])).await?;
-                    let row_ids = required_u64_column(&batch, identity, &path)?;
-                    validate_document_identities(row_ids, num_docs, &path)?;
-                    Ok(CachedDocRowIds {
-                        row_ids: Arc::new(row_ids.clone()),
-                    })
+                    if windowed {
+                        let mut builder = CompactRowAddressesBuilder::new(num_docs);
+                        for start in (0..num_docs).step_by(DOC_READ_WINDOW_ROWS) {
+                            let end = (start + DOC_READ_WINDOW_ROWS).min(num_docs);
+                            let batch = reader.read_range(start..end, Some(&[identity])).await?;
+                            let row_ids = required_u64_column(&batch, identity, &path)?;
+                            validate_document_identities(row_ids, end - start, &path)?;
+                            builder.push_slice(row_ids.values());
+                        }
+                        Ok(CachedDocRowIds {
+                            row_ids: Arc::new(builder.finish()),
+                        })
+                    } else {
+                        let batch = reader.read_range(0..num_docs, Some(&[identity])).await?;
+                        let row_ids = required_u64_column(&batch, identity, &path)?;
+                        validate_document_identities(row_ids, num_docs, &path)?;
+                        let row_ids = Arc::new(row_ids.clone());
+                        let compact_ids = if compact {
+                            CompactRowAddresses::from_array_compact(row_ids)
+                        } else {
+                            CompactRowAddresses::from_raw_array(row_ids)
+                        };
+                        Ok(CachedDocRowIds {
+                            row_ids: Arc::new(compact_ids),
+                        })
+                    }
                 },
             )
             .await?;
@@ -3606,6 +5123,15 @@ impl PartitionDocuments {
                 format!("{NUM_TOKEN_COL} contains null values"),
             ));
         }
+        if self.should_compact(false) {
+            return DocLengths::try_new_compact(
+                column.values(),
+                self.num_docs,
+                self.persisted_total_tokens,
+                self.quantized_scoring,
+                &self.path,
+            );
+        }
         let mut lengths = DocLengths::try_new(
             column.values().clone(),
             self.num_docs,
@@ -3624,6 +5150,40 @@ impl PartitionDocuments {
             lengths.admitted_norms = Some(budget.reserve(bytes)?);
         }
         Ok(lengths)
+    }
+
+    async fn read_lengths_from_reader(&self, reader: &dyn IndexReader) -> Result<DocLengths> {
+        if self.should_window_read(false) {
+            let mut builder = DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
+            for start in (0..self.num_docs).step_by(DOC_READ_WINDOW_ROWS) {
+                let end = (start + DOC_READ_WINDOW_ROWS).min(self.num_docs);
+                let batch = reader
+                    .read_range(start..end, Some(&[NUM_TOKEN_COL]))
+                    .await?;
+                let column = required_u32_column(&batch, NUM_TOKEN_COL, &self.path)?;
+                if column.null_count() != 0 {
+                    return Err(corrupt_docs(
+                        &self.path,
+                        format!("{NUM_TOKEN_COL} contains null values"),
+                    ));
+                }
+                if column.len() != end - start {
+                    return Err(corrupt_docs(
+                        &self.path,
+                        format!(
+                            "{NUM_TOKEN_COL} returned {} rows for range {start}..{end}",
+                            column.len()
+                        ),
+                    ));
+                }
+                builder.push_slice(column.values(), &self.path)?;
+            }
+            return builder.finish(self.persisted_total_tokens, &self.path);
+        }
+        let batch = reader
+            .read_range(0..self.num_docs, Some(&[NUM_TOKEN_COL]))
+            .await?;
+        self.lengths_from_batch(&batch)
     }
 
     #[cfg(test)]
@@ -3696,10 +5256,7 @@ impl PartitionDocuments {
             let cached = index_cache
                 .get_or_insert_with_key(key, || async {
                     let reader = self.reader_with_io_stats(io_stats).await?;
-                    let batch = reader
-                        .read_range(0..self.num_docs, Some(&[NUM_TOKEN_COL]))
-                        .await?;
-                    self.lengths_from_batch(&batch)
+                    self.read_lengths_from_reader(reader.as_ref()).await
                 })
                 .await?;
             self.shared_lengths.store(Arc::downgrade(&cached));
@@ -3711,10 +5268,9 @@ impl PartitionDocuments {
         self.lengths
             .get_or_try_init(|| async {
                 let reader = self.reader_with_io_stats(io_stats).await?;
-                let batch = reader
-                    .read_range(0..self.num_docs, Some(&[NUM_TOKEN_COL]))
-                    .await?;
-                self.lengths_from_batch(&batch).map(Arc::new)
+                self.read_lengths_from_reader(reader.as_ref())
+                    .await
+                    .map(Arc::new)
             })
             .await
             .cloned()
@@ -3824,7 +5380,7 @@ impl PartitionDocuments {
                     Some(pool) => Some(self.shared_address_reservations.get_or_reserve(
                         &values,
                         pool,
-                        self.retained_address_bytes(),
+                        values.backing_bytes(),
                     )?),
                     None => self.shared_address_reservations.any_live(&values),
                 };
@@ -3907,6 +5463,117 @@ impl PartitionDocuments {
             .map(|(proj, _)| proj)
     }
 
+    /// Build a remapped [`VersionAddressProjection`] directly without inserting
+    /// `DocRowIdsKey` into `index_cache` or storing `self.shared_addresses`.
+    ///
+    /// Passively probes `DocRowIdsKey` first so an already-resident raw column
+    /// belonging to an unremapped mapping is reused with 0 I/O and preserved.
+    async fn build_remapped_projection(
+        &self,
+        index_cache: &WeakLanceCache,
+        has_pool_reservation: bool,
+        remap_guard: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<VersionAddressProjection> {
+        const CPU_OFFLOAD_MIN_DOCS: usize = 16_384;
+        let compact = self.should_compact(has_pool_reservation);
+        let windowed = self.should_window_read(has_pool_reservation);
+        let ordered_validation = Arc::clone(&self.ordered_validation);
+
+        let existing_raw = if index_cache.is_enabled() {
+            index_cache
+                .get_resident_with_key(&DocRowIdsKey {
+                    partition_id: self.partition_id,
+                })
+                .await
+                .map(|cached| cached.row_ids.clone())
+        } else {
+            None
+        };
+
+        if let Some(existing_raw) = existing_raw {
+            if let Some(remapping) = &self.batch_remapper {
+                let mut builder = RemappedProjectionBuilder::new(self.num_docs, compact);
+                builder
+                    .push_batch_compact(existing_raw.as_ref(), remapping.as_ref())
+                    .await?;
+                return Ok(builder.finish(ordered_validation));
+            }
+            if let Some(remapper) = self.remapper.clone() {
+                if existing_raw.len() >= CPU_OFFLOAD_MIN_DOCS {
+                    let num_docs = self.num_docs;
+                    let (projection, _guard) = spawn_cpu(move || {
+                        let mut builder = RemappedProjectionBuilder::new(num_docs, compact);
+                        builder.push_sync_compact(existing_raw.as_ref(), remapper.as_ref());
+                        drop(existing_raw);
+                        Result::Ok((builder.finish(ordered_validation), remap_guard))
+                    })
+                    .await?;
+                    return Ok(projection);
+                }
+                let mut builder = RemappedProjectionBuilder::new(self.num_docs, compact);
+                builder.push_sync_compact(existing_raw.as_ref(), remapper.as_ref());
+                return Ok(builder.finish(ordered_validation));
+            }
+        }
+
+        let reader = self.reader_with_io_stats(io_stats).await?;
+        let identity = self.identity_column;
+        if windowed {
+            let mut builder = RemappedProjectionBuilder::new(self.num_docs, compact);
+            for start in (0..self.num_docs).step_by(DOC_READ_WINDOW_ROWS) {
+                let end = (start + DOC_READ_WINDOW_ROWS).min(self.num_docs);
+                let batch = reader.read_range(start..end, Some(&[identity])).await?;
+                let row_ids = required_u64_column(&batch, identity, &self.path)?;
+                validate_document_identities(row_ids, end - start, &self.path)?;
+                if let Some(remapping) = &self.batch_remapper {
+                    builder
+                        .push_batch_slice(row_ids.values(), remapping.as_ref())
+                        .await?;
+                } else if let Some(remapper) = self.remapper.clone() {
+                    let raw_window = Arc::new(row_ids.clone());
+                    let guard = remap_guard.clone();
+                    builder = spawn_cpu(move || {
+                        let _guard = guard;
+                        builder.push_sync_slice(raw_window.values(), remapper.as_ref());
+                        drop(raw_window);
+                        Result::Ok(builder)
+                    })
+                    .await?;
+                }
+            }
+            return Ok(builder.finish(ordered_validation));
+        }
+
+        let batch = reader
+            .read_range(0..self.num_docs, Some(&[identity]))
+            .await?;
+        let row_ids = required_u64_column(&batch, identity, &self.path)?;
+        validate_document_identities(row_ids, self.num_docs, &self.path)?;
+        if let Some(remapping) = &self.batch_remapper {
+            VersionAddressProjection::try_new_with_remapping(
+                row_ids,
+                self.num_docs,
+                remapping.as_ref(),
+                compact,
+                &self.path,
+                ordered_validation,
+            )
+            .await
+        } else {
+            VersionAddressProjection::try_new_async(
+                Arc::new(row_ids.clone()),
+                self.num_docs,
+                self.remapper.clone(),
+                compact,
+                self.path.clone(),
+                ordered_validation,
+                remap_guard,
+            )
+            .await
+        }
+    }
+
     async fn address_projection_with_cache_and_reservation(
         &self,
         index_cache: &WeakLanceCache,
@@ -3967,6 +5634,70 @@ impl PartitionDocuments {
             }
         }
 
+        if self.is_remapped() {
+            let has_pool_reservation = pool_reservation.is_some();
+            let remap_guard = pool_reservation.map(|(_, res)| res);
+            let projection = if cache_backed {
+                if let Some(existing) = self.shared_projection.load().upgrade() {
+                    existing
+                } else {
+                    let key = PartitionAddressProjectionKey {
+                        mapping_id: self.mapping_id,
+                        partition_id: self.partition_id,
+                    };
+                    if let Some(local_proj) = self.projection.get() {
+                        let cached = match index_cache.get_resident_with_key(&key).await {
+                            Some(existing) => existing,
+                            None => {
+                                index_cache.insert_with_key(&key, local_proj.clone()).await;
+                                local_proj.clone()
+                            }
+                        };
+                        self.shared_projection.store(Arc::downgrade(&cached));
+                        cached
+                    } else {
+                        let cached = index_cache
+                            .get_or_insert_with_key(key, || {
+                                self.build_remapped_projection(
+                                    index_cache,
+                                    has_pool_reservation,
+                                    remap_guard.clone(),
+                                    io_stats,
+                                )
+                            })
+                            .await?;
+                        self.shared_projection.store(Arc::downgrade(&cached));
+                        cached
+                    }
+                }
+            } else if let Some(existing) = self.projection.get() {
+                existing.clone()
+            } else {
+                self.projection
+                    .get_or_try_init(|| async {
+                        self.build_remapped_projection(
+                            index_cache,
+                            has_pool_reservation,
+                            remap_guard.clone(),
+                            io_stats,
+                        )
+                        .await
+                        .map(Arc::new)
+                    })
+                    .await
+                    .cloned()?
+            };
+            let resident = projection
+                .resident_with_reservation(None, None, self.reverse_lookup_cache_binding())
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "remapped address projection for {} could not bind its owned column",
+                        self.path
+                    ))
+                })?;
+            return Ok((resident, None));
+        }
+
         let (row_ids, chosen_reservation) = self
             .row_ids_column_with_cache_and_reservation(index_cache, pool_reservation, io_stats)
             .await?;
@@ -3992,29 +5723,13 @@ impl PartitionDocuments {
                     cached
                 } else {
                     let ordered_validation = Arc::clone(&self.ordered_validation);
-                    let remap_guard = chosen_reservation.clone();
+                    let num_docs = self.num_docs;
                     let cached = index_cache
-                        .get_or_insert_with_key(key, || async {
-                            if let Some(remapping) = &self.batch_remapper {
-                                VersionAddressProjection::try_new_with_remapping(
-                                    row_ids.as_ref(),
-                                    self.num_docs,
-                                    remapping.as_ref(),
-                                    &self.path,
-                                    ordered_validation,
-                                )
-                                .await
-                            } else {
-                                VersionAddressProjection::try_new_async(
-                                    row_ids.clone(),
-                                    self.num_docs,
-                                    self.remapper.clone(),
-                                    self.path.clone(),
-                                    ordered_validation,
-                                    remap_guard,
-                                )
-                                .await
-                            }
+                        .get_or_insert_with_key(key, || async move {
+                            Ok(VersionAddressProjection::new_shared(
+                                num_docs,
+                                ordered_validation,
+                            ))
                         })
                         .await?;
                     self.shared_projection.store(Arc::downgrade(&cached));
@@ -4025,40 +5740,18 @@ impl PartitionDocuments {
             existing.clone()
         } else {
             let ordered_validation = Arc::clone(&self.ordered_validation);
-            let remap_guard = chosen_reservation.clone();
+            let num_docs = self.num_docs;
             self.projection
-                .get_or_try_init(|| async {
-                    if let Some(remapping) = &self.batch_remapper {
-                        // Tagged asynchronous path.
-                        VersionAddressProjection::try_new_with_remapping(
-                            row_ids.as_ref(),
-                            self.num_docs,
-                            remapping.as_ref(),
-                            &self.path,
-                            ordered_validation,
-                        )
-                        .await
-                        .map(Arc::new)
-                    } else {
-                        // Legacy synchronous remapping path.
-                        VersionAddressProjection::try_new_async(
-                            row_ids.clone(),
-                            self.num_docs,
-                            self.remapper.clone(),
-                            self.path.clone(),
-                            ordered_validation,
-                            remap_guard,
-                        )
-                        .await
-                        .map(Arc::new)
-                    }
+                .get_or_try_init(|| async move {
+                    Ok::<_, Error>(Arc::new(VersionAddressProjection::new_shared(
+                        num_docs,
+                        ordered_validation,
+                    )))
                 })
                 .await
                 .cloned()?
         };
-        // An owned projection stays in the partition's OnceCell or cache. Its cold
-        // reservation covers construction, including remapping scratch that
-        // has already been freed. A shared raw column stays pinned by readers.
+        // A shared raw/compact column stays pinned by readers.
         let shared_reservation = match &projection.addresses {
             AddressValues::Shared { .. } => chosen_reservation,
             AddressValues::Owned(_) => None,
@@ -4713,64 +6406,175 @@ impl PartitionDocuments {
                         need_combined_read = false;
                     }
                     if let Some(row_ids) = existing_row_ids {
-                        self.shared_addresses
-                            .store(Arc::downgrade(&row_ids.row_ids));
+                        if !self.is_remapped() {
+                            self.shared_addresses
+                                .store(Arc::downgrade(&row_ids.row_ids));
+                        }
+                        need_combined_read = false;
+                    }
+                    if self.is_remapped()
+                        && let Some(existing_proj) =
+                            fetch_active_warm_ram_entry(&warm_cache, &proj_key).await
+                    {
+                        self.shared_projection.store(Arc::downgrade(&existing_proj));
                         need_combined_read = false;
                     }
                 }
                 if need_combined_read {
                     let reader = self.reader().await?;
                     let identity = self.identity_column;
-                    let batch = reader
-                        .read_range(0..self.num_docs, Some(&[identity, NUM_TOKEN_COL]))
-                        .await?;
-                    let lengths = self.lengths_from_batch(&batch)?;
-                    let raw = required_u64_column(&batch, identity, &self.path)?;
-                    validate_document_identities(raw, self.num_docs, &self.path)?;
-                    let row_ids_owned = Arc::new(raw.clone());
-                    let row_ids = if cache_backed {
-                        // In physically-prefixed caches, never replace the array behind
-                        // another reader's weak projection when a demand read or another
-                        // prewarm won the race.
-                        let cached_row_ids = warm_cache
-                            .get_or_insert_with_key(row_ids_key.clone(), || async move {
-                                Ok(CachedDocRowIds {
-                                    row_ids: row_ids_owned,
-                                })
-                            })
+                    let compact = self.should_compact(false);
+                    let windowed = self.should_window_read(false);
+                    let (lengths, row_ids_opt, projection) = if windowed {
+                        let mut lengths_builder =
+                            DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
+                        if self.is_remapped() {
+                            let mut remap_builder =
+                                RemappedProjectionBuilder::new(self.num_docs, compact);
+                            for start in (0..self.num_docs).step_by(DOC_READ_WINDOW_ROWS) {
+                                let end = (start + DOC_READ_WINDOW_ROWS).min(self.num_docs);
+                                let batch = reader
+                                    .read_range(start..end, Some(&[identity, NUM_TOKEN_COL]))
+                                    .await?;
+                                let len_col =
+                                    required_u32_column(&batch, NUM_TOKEN_COL, &self.path)?;
+                                if len_col.null_count() != 0 {
+                                    return Err(corrupt_docs(
+                                        &self.path,
+                                        format!("{NUM_TOKEN_COL} contains null values"),
+                                    ));
+                                }
+                                if len_col.len() != end - start {
+                                    return Err(corrupt_docs(
+                                        &self.path,
+                                        format!(
+                                            "{NUM_TOKEN_COL} returned {} rows for range {start}..{end}",
+                                            len_col.len()
+                                        ),
+                                    ));
+                                }
+                                let raw = required_u64_column(&batch, identity, &self.path)?;
+                                validate_document_identities(raw, end - start, &self.path)?;
+                                lengths_builder.push_slice(len_col.values(), &self.path)?;
+                                if let Some(remapping) = &self.batch_remapper {
+                                    remap_builder
+                                        .push_batch_slice(raw.values(), remapping.as_ref())
+                                        .await?;
+                                } else if let Some(remapper) = self.remapper.clone() {
+                                    let raw_window = Arc::new(raw.clone());
+                                    remap_builder = spawn_cpu(move || {
+                                        remap_builder
+                                            .push_sync_slice(raw_window.values(), remapper.as_ref());
+                                        drop(raw_window);
+                                        Result::Ok(remap_builder)
+                                    })
+                                    .await?;
+                                }
+                            }
+                            let lengths =
+                                lengths_builder.finish(self.persisted_total_tokens, &self.path)?;
+                            let projection =
+                                remap_builder.finish(Arc::clone(&self.ordered_validation));
+                            (lengths, None, projection)
+                        } else {
+                            let mut addr_builder = CompactRowAddressesBuilder::new(self.num_docs);
+                            for start in (0..self.num_docs).step_by(DOC_READ_WINDOW_ROWS) {
+                                let end = (start + DOC_READ_WINDOW_ROWS).min(self.num_docs);
+                                let batch = reader
+                                    .read_range(start..end, Some(&[identity, NUM_TOKEN_COL]))
+                                    .await?;
+                                let len_col =
+                                    required_u32_column(&batch, NUM_TOKEN_COL, &self.path)?;
+                                if len_col.null_count() != 0 {
+                                    return Err(corrupt_docs(
+                                        &self.path,
+                                        format!("{NUM_TOKEN_COL} contains null values"),
+                                    ));
+                                }
+                                if len_col.len() != end - start {
+                                    return Err(corrupt_docs(
+                                        &self.path,
+                                        format!(
+                                            "{NUM_TOKEN_COL} returned {} rows for range {start}..{end}",
+                                            len_col.len()
+                                        ),
+                                    ));
+                                }
+                                let raw = required_u64_column(&batch, identity, &self.path)?;
+                                validate_document_identities(raw, end - start, &self.path)?;
+                                lengths_builder.push_slice(len_col.values(), &self.path)?;
+                                addr_builder.push_slice(raw.values());
+                            }
+                            let lengths =
+                                lengths_builder.finish(self.persisted_total_tokens, &self.path)?;
+                            let row_ids = Arc::new(addr_builder.finish());
+                            let projection = VersionAddressProjection::new_shared(
+                                self.num_docs,
+                                Arc::clone(&self.ordered_validation),
+                            );
+                            (lengths, Some(row_ids), projection)
+                        }
+                    } else {
+                        let batch = reader
+                            .read_range(0..self.num_docs, Some(&[identity, NUM_TOKEN_COL]))
                             .await?;
-                        cached_row_ids.row_ids.clone()
-                    } else {
-                        row_ids_owned
+                        let lengths = self.lengths_from_batch(&batch)?;
+                        let raw = required_u64_column(&batch, identity, &self.path)?;
+                        validate_document_identities(raw, self.num_docs, &self.path)?;
+                        if self.is_remapped() {
+                            let projection = if let Some(remapping) = &self.batch_remapper {
+                                VersionAddressProjection::try_new_with_remapping(
+                                    raw,
+                                    self.num_docs,
+                                    remapping.as_ref(),
+                                    compact,
+                                    &self.path,
+                                    Arc::clone(&self.ordered_validation),
+                                )
+                                .await?
+                            } else {
+                                VersionAddressProjection::try_new_async(
+                                    Arc::new(raw.clone()),
+                                    self.num_docs,
+                                    self.remapper.clone(),
+                                    compact,
+                                    self.path.clone(),
+                                    Arc::clone(&self.ordered_validation),
+                                    None,
+                                )
+                                .await?
+                            };
+                            (lengths, None, projection)
+                        } else {
+                            let raw_arc = Arc::new(raw.clone());
+                            let row_ids_owned = Arc::new(if compact {
+                                CompactRowAddresses::from_array_compact(raw_arc)
+                            } else {
+                                CompactRowAddresses::from_raw_array(raw_arc)
+                            });
+                            let projection = VersionAddressProjection::new_shared(
+                                self.num_docs,
+                                Arc::clone(&self.ordered_validation),
+                            );
+                            (lengths, Some(row_ids_owned), projection)
+                        }
                     };
-                    if cache_backed {
-                        self.shared_addresses.store(Arc::downgrade(&row_ids));
-                    }
-
-                    let projection = if let Some(remapping) = &self.batch_remapper {
-                        // Tagged asynchronous path.
-                        VersionAddressProjection::try_new_with_remapping(
-                            row_ids.as_ref(),
-                            self.num_docs,
-                            remapping.as_ref(),
-                            &self.path,
-                            Arc::clone(&self.ordered_validation),
-                        )
-                        .await?
-                    } else {
-                        // Legacy synchronous remapping path.
-                        VersionAddressProjection::try_new_async(
-                            row_ids.clone(),
-                            self.num_docs,
-                            self.remapper.clone(),
-                            self.path.clone(),
-                            Arc::clone(&self.ordered_validation),
-                            None,
-                        )
-                        .await?
-                    };
 
                     if cache_backed {
+                        if let Some(row_ids_owned) = row_ids_opt {
+                            // In physically-prefixed caches, never replace the array behind
+                            // another reader's weak projection when a demand read or another
+                            // prewarm won the race.
+                            let cached_row_ids = warm_cache
+                                .get_or_insert_with_key(row_ids_key.clone(), || async move {
+                                    Ok(CachedDocRowIds {
+                                        row_ids: row_ids_owned,
+                                    })
+                                })
+                                .await?;
+                            self.shared_addresses
+                                .store(Arc::downgrade(&cached_row_ids.row_ids));
+                        }
                         let cached_lengths = warm_cache
                             .get_or_insert_with_key(
                                 lengths_key.clone(),
@@ -4786,15 +6590,17 @@ impl PartitionDocuments {
                             .await?;
                         self.shared_projection.store(Arc::downgrade(&cached_proj));
                     } else {
-                        warm_cache
-                            .insert_with_key(
-                                &row_ids_key,
-                                Arc::new(CachedDocRowIds {
-                                    row_ids: row_ids.clone(),
-                                }),
-                            )
-                            .await;
-                        self.shared_addresses.store(Arc::downgrade(&row_ids));
+                        if let Some(row_ids) = row_ids_opt {
+                            warm_cache
+                                .insert_with_key(
+                                    &row_ids_key,
+                                    Arc::new(CachedDocRowIds {
+                                        row_ids: row_ids.clone(),
+                                    }),
+                                )
+                                .await;
+                            self.shared_addresses.store(Arc::downgrade(&row_ids));
+                        }
                         // A concurrent single-column request may win either OnceCell.
                         // Awaiting the accessors below joins that initialization without
                         // replacing the already-published value.
@@ -4887,7 +6693,8 @@ impl PartitionDocuments {
                 warm_cache.insert_with_key(&proj_key, pinned.clone()).await;
                 self.shared_projection.store(Arc::downgrade(&pinned));
             }
-            if warm_cache.is_enabled()
+            if !self.is_remapped()
+                && warm_cache.is_enabled()
                 && let Some(pinned_arr) = self.shared_addresses.load().upgrade()
                 && fetch_active_warm_ram_entry(&warm_cache, &row_ids_key)
                     .await
@@ -5378,10 +7185,16 @@ mod tests {
         assert!(wrong_type.to_string().contains("expected UInt32"));
     }
 
+    fn test_owned_addresses(values: Vec<u64>) -> AddressValues {
+        AddressValues::Owned(Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+            UInt64Array::from(values),
+        ))))
+    }
+
     #[tokio::test]
     async fn live_documents_use_doc_ids() {
         let projection = Arc::new(VersionAddressProjection {
-            addresses: AddressValues::Owned(Arc::new(vec![10, 20, 30])),
+            addresses: test_owned_addresses(vec![10, 20, 30]),
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
@@ -5405,7 +7218,7 @@ mod tests {
         );
 
         let empty = Arc::new(VersionAddressProjection {
-            addresses: AddressValues::Owned(Arc::new(vec![10, 20, 30])),
+            addresses: test_owned_addresses(vec![10, 20, 30]),
             live_docs: Some(Arc::new(RoaringBitmap::new())),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
@@ -5480,7 +7293,9 @@ mod tests {
 
     #[test]
     fn ordered_row_address_projection_maps_identity_domain() {
-        let addresses = Arc::new(UInt64Array::from(vec![10, 20, 30]));
+        let addresses = Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+            UInt64Array::from(vec![10, 20, 30]),
+        )));
         let projection = Arc::new(VersionAddressProjection {
             addresses: AddressValues::Shared {
                 len: addresses.len(),
@@ -5596,7 +7411,7 @@ mod tests {
     #[test]
     fn ordered_row_address_projection_skips_deleted_slots() {
         let projection = Arc::new(VersionAddressProjection {
-            addresses: AddressValues::Owned(Arc::new(vec![10, 0, 30, 0, 50])),
+            addresses: test_owned_addresses(vec![10, 0, 30, 0, 50]),
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2, 4]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
@@ -5699,7 +7514,7 @@ mod tests {
     #[test]
     fn ordered_row_address_projection_rejects_duplicate_address() {
         let projection = Arc::new(VersionAddressProjection {
-            addresses: AddressValues::Owned(Arc::new(vec![10, 20, 20, 30])),
+            addresses: test_owned_addresses(vec![10, 20, 20, 30]),
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
@@ -5843,12 +7658,12 @@ mod tests {
             u64::from(RowAddress::new_from_parts(fragment_id, row_offset))
         };
         let projection = Arc::new(VersionAddressProjection {
-            addresses: AddressValues::Owned(Arc::new(vec![
+            addresses: test_owned_addresses(vec![
                 row_address(2, 5),
                 row_address(1, 2),
                 row_address(1, 2),
                 row_address(1, 4),
-            ])),
+            ]),
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
@@ -5900,7 +7715,7 @@ mod tests {
     #[tokio::test]
     async fn candidate_projection_ignores_deleted_duplicate_addresses() {
         let projection = Arc::new(VersionAddressProjection {
-            addresses: AddressValues::Owned(Arc::new(vec![30, 10, 10, 20])),
+            addresses: test_owned_addresses(vec![30, 10, 10, 20]),
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 1, 3]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
@@ -5922,7 +7737,7 @@ mod tests {
     #[test]
     fn lazy_visibility_projects_only_candidate_doc_ids() {
         let projection = Arc::new(VersionAddressProjection {
-            addresses: AddressValues::Owned(Arc::new(vec![10, 20, 30])),
+            addresses: test_owned_addresses(vec![10, 20, 30]),
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
@@ -5981,7 +7796,9 @@ mod tests {
             )
             .expect("valid projection"),
         );
-        let projection = projection.resident(Some(raw)).unwrap();
+        let projection = projection
+            .resident(Some(Arc::new(CompactRowAddresses::from_raw_array(raw))))
+            .unwrap();
 
         assert_eq!(projection.dense_and_strictly_ascending(), expected);
         // Later checks answer from the cached verdict without rescanning.
@@ -6975,8 +8792,12 @@ mod tests {
         use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
         let table = SharedAddressReservationTable::default();
-        let v1 = Arc::new(UInt64Array::from_iter_values([1, 2, 3, 4]));
-        let v2 = Arc::new(UInt64Array::from_iter_values([5, 6, 7, 8]));
+        let v1 = Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+            UInt64Array::from_iter_values([1, 2, 3, 4]),
+        )));
+        let v2 = Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+            UInt64Array::from_iter_values([5, 6, 7, 8]),
+        )));
         let pool1: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
         let pool2: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
         let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16));
@@ -7038,7 +8859,9 @@ mod tests {
         // Dropping the array itself while a reservation survives lets prune_dead
         // reclaim the dead entry and clear has_entries on both any_live and a
         // failing get_or_reserve (true -> false error transition).
-        let v3 = Arc::new(UInt64Array::from_iter_values([9, 10]));
+        let v3 = Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+            UInt64Array::from_iter_values([9, 10]),
+        )));
         let res3 = table.get_or_reserve(&v3, &pool1, 128).unwrap();
         assert!(table.has_entries_flag());
         drop(v3);
@@ -7047,7 +8870,9 @@ mod tests {
         drop(res3);
         assert_eq!(pool1.reserved(), 0);
 
-        let v4 = Arc::new(UInt64Array::from_iter_values([11, 12]));
+        let v4 = Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+            UInt64Array::from_iter_values([11, 12]),
+        )));
         let res4 = table.get_or_reserve(&v4, &pool1, 128).unwrap();
         assert!(table.has_entries_flag());
         drop(v4);
@@ -7067,7 +8892,9 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
 
         // Phase 1: Barrier-synchronized concurrent get_or_reserve charges the pool once.
-        let v1 = Arc::new(UInt64Array::from_iter_values([1, 2, 3, 4]));
+        let v1 = Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+            UInt64Array::from_iter_values([1, 2, 3, 4]),
+        )));
         shared_addresses.store(Arc::downgrade(&v1));
         let workers = 8usize;
         let start = Barrier::new(workers);
@@ -7107,7 +8934,9 @@ mod tests {
         // post-publish barrier.
         for _ in 0..64 {
             shared_addresses.store(Arc::downgrade(&v1));
-            let v_next = Arc::new(UInt64Array::from_iter_values([10, 20, 30, 40]));
+            let v_next = Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
+                UInt64Array::from_iter_values([10, 20, 30, 40]),
+            )));
             let r_raw = MemoryConsumer::new("test_rotate").register(&pool);
             reserve_bytes(Some(&r_raw), 2048).unwrap();
             let start_phase2 = Barrier::new(9);
@@ -7286,5 +9115,716 @@ mod tests {
             owned.immediate_visibility(Arc::new(RowAddrMask::all_rows()), true),
             Some(DocVisibility::Selected(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn compact_row_addresses_variants_overflow_and_zero_reread_fallback() {
+        // 1. Empty
+        let empty =
+            CompactRowAddresses::from_array_compact(Arc::new(UInt64Array::from(Vec::<u64>::new())));
+        assert!(matches!(empty, CompactRowAddresses::Empty));
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.backing_bytes(), 0);
+
+        // 2. SingleRun (0 B heap)
+        let n = 8_192usize;
+        let single_vals: Vec<u64> = (0..n as u64).map(|i| (3u64 << 32) | i).collect();
+        let single = CompactRowAddresses::from_array_compact(Arc::new(UInt64Array::from(
+            single_vals.clone(),
+        )));
+        assert!(matches!(single, CompactRowAddresses::SingleRun { .. }));
+        assert_eq!(single.backing_bytes(), 0);
+        for (i, &expected) in single_vals.iter().enumerate() {
+            assert_eq!(single.value(i), expected);
+        }
+        assert_eq!(
+            single.slice_u64_window(100, 32).values(),
+            &single_vals[100..132]
+        );
+
+        // 3. ContiguousRuns (K = 6 parallel-built runs, <= 96 B heap)
+        let mut run_vals = Vec::with_capacity(n);
+        for run in 0..6u64 {
+            let chunk = if run < 5 { n / 6 } else { n - 5 * (n / 6) };
+            for i in 0..chunk as u64 {
+                run_vals.push(((10 - run) << 32) | (i + 50));
+            }
+        }
+        let runs =
+            CompactRowAddresses::from_array_compact(Arc::new(UInt64Array::from(run_vals.clone())));
+        assert!(matches!(runs, CompactRowAddresses::ContiguousRuns { .. }));
+        assert_eq!(
+            runs.backing_bytes(),
+            6 * std::mem::size_of::<ContiguousRun>()
+        );
+        for (i, &expected) in run_vals.iter().enumerate() {
+            assert_eq!(runs.value(i), expected);
+        }
+        assert_eq!(
+            runs.slice_u64_window(1300, 200).values(),
+            &run_vals[1300..1500]
+        );
+
+        // 4. FragmentOffsets (non-unit stride within 2 fragments -> ~4 B/doc)
+        let frag_vals: Vec<u64> = (0..n as u64)
+            .map(|i| {
+                let frag = if i < (n / 2) as u64 { 1u64 } else { 7u64 };
+                (frag << 32) | (i * 3)
+            })
+            .collect();
+        let frags =
+            CompactRowAddresses::from_array_compact(Arc::new(UInt64Array::from(frag_vals.clone())));
+        assert!(matches!(frags, CompactRowAddresses::FragmentOffsets { .. }));
+        assert_eq!(
+            frags.backing_bytes(),
+            2 * std::mem::size_of::<FragmentSpan>() + n * std::mem::size_of::<u32>()
+        );
+        for (i, &expected) in frag_vals.iter().enumerate() {
+            assert_eq!(frags.value(i), expected);
+        }
+
+        // 5. >MAX_COMPACT_RUNS fragment spans: both builder in-memory fallback and
+        //    from_array_compact zero-copy fallback produce exact Raw values.
+        let many_n = 10_000usize;
+        let many_vals: Vec<u64> = (0..many_n as u64)
+            .map(|i| ((i % 5_000) << 32) | (i * 2))
+            .collect();
+        let arr = Arc::new(UInt64Array::from(many_vals.clone()));
+        let from_arr = CompactRowAddresses::from_array_compact(arr.clone());
+        match &from_arr {
+            CompactRowAddresses::Raw(inner) => assert!(Arc::ptr_eq(inner, &arr)),
+            other => panic!("expected zero-copy Raw fallback, got {other:?}"),
+        }
+        let mut builder = CompactRowAddressesBuilder::new(many_n);
+        builder.push_slice(&many_vals);
+        let from_builder = builder.finish();
+        assert!(matches!(from_builder, CompactRowAddresses::Raw(_)));
+        assert_eq!(
+            from_builder.backing_bytes(),
+            many_n * std::mem::size_of::<u64>()
+        );
+        for (i, &expected) in many_vals.iter().enumerate() {
+            assert_eq!(from_builder.value(i), expected);
+        }
+
+        // 6. u32::MAX row-offset boundary & u64::MAX overflow guard
+        let mut boundary_vals = vec![
+            (1u64 << 32) | u64::from(u32::MAX - 1),
+            (1u64 << 32) | u64::from(u32::MAX),
+            2u64 << 32,
+            u64::MAX - 1,
+            u64::MAX,
+            0,
+        ];
+        boundary_vals.extend(1..COMPACT_MIN_DOCS as u64);
+        let mut b = CompactRowAddressesBuilder::new(boundary_vals.len());
+        b.push_slice(&boundary_vals);
+        let boundary = b.finish();
+        for (i, &expected) in boundary_vals.iter().enumerate() {
+            assert_eq!(boundary.value(i), expected, "mismatch at {i}");
+        }
+
+        // 7. can_copy_unchanged works through compact shared_addresses windows
+        let (_dir, store, cache) = test_store();
+        let path = "compact_copy.lance";
+        write_documents(
+            store.as_ref(),
+            path,
+            UInt64Array::from(single_vals.clone()),
+            UInt32Array::from(vec![5u32; n]),
+            Some(&(5 * n as u64).to_string()),
+        )
+        .await;
+        let docs = open_documents(store, path, cache.as_ref(), None)
+            .await
+            .unwrap();
+        docs.prewarm().await.unwrap();
+        let upgraded = docs.address_buffer_handle().upgrade().unwrap();
+        assert!(matches!(
+            upgraded.as_ref(),
+            CompactRowAddresses::SingleRun { .. }
+        ));
+        assert!(
+            docs.can_copy_unchanged(Some(&OldIndexDataFilter::Fragments {
+                to_keep: RoaringBitmap::from_iter([3]),
+                to_remove: RoaringBitmap::from_iter([99]),
+            }))
+            .await
+            .unwrap()
+        );
+        assert!(
+            !docs
+                .can_copy_unchanged(Some(&OldIndexDataFilter::Fragments {
+                    to_keep: RoaringBitmap::from_iter([99]),
+                    to_remove: RoaringBitmap::from_iter([3]),
+                }))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn doc_lengths_exact_parity_and_compact_ceilings_v3_and_v2() {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let n = 4_096usize;
+        // Gate 1 R2 boundary lengths: 2303 has first residual == 255, 4096 has residual == 0.
+        let boundary_lengths = [
+            0u32,
+            1,
+            7,
+            8,
+            2_302,
+            2_303,
+            3_839,
+            3_840,
+            4_095,
+            4_096,
+            65_535,
+            65_536,
+            1_048_575,
+            1_048_576,
+            u32::MAX,
+        ];
+        assert_eq!(
+            2_303 - dequantize_doc_length(quantize_doc_length(2_303)),
+            255
+        );
+        assert_eq!(4_096 - dequantize_doc_length(quantize_doc_length(4_096)), 0);
+
+        // 1. V3 ExactFromNorms (all <= 7 or exact bucket floor 4096 -> 1.0 B/doc)
+        let exact_vals: Vec<u32> = (0..n)
+            .map(|i| if i % 10 == 0 { 4_096 } else { (i % 8) as u32 })
+            .collect();
+        let exact_sum: u64 = exact_vals.iter().map(|&v| u64::from(v)).sum();
+        let v3_exact =
+            DocLengths::try_new_compact(&exact_vals, n, Some(exact_sum), true, "v3_exact").unwrap();
+        assert!(matches!(v3_exact.values, ExactDocLengths::ExactFromNorms));
+        assert!(v3_exact.scoring_ready());
+        assert_eq!(
+            v3_exact.deep_size_of() - std::mem::size_of::<DocLengths>(),
+            n
+        );
+        for (i, &expected) in exact_vals.iter().enumerate() {
+            assert_eq!(v3_exact.exact(DocId::new(i as u32)), expected);
+            assert_eq!(
+                v3_exact.scoring(DocId::new(i as u32)),
+                dequantize_doc_length(quantize_doc_length(expected))
+            );
+        }
+
+        // 2. V3 NormResidualU8 with boundary exceptions (2303, 4095, u32::MAX)
+        let mut res8_vals: Vec<u32> = (0..n).map(|i| (i % 500) as u32).collect();
+        for (i, &b) in boundary_lengths.iter().enumerate() {
+            res8_vals[i] = b;
+        }
+        let res8_sum: u64 = res8_vals.iter().map(|&v| u64::from(v)).sum();
+        let v3_res8 = Arc::new(
+            DocLengths::try_new_compact(&res8_vals, n, Some(res8_sum), true, "v3_res8").unwrap(),
+        );
+        assert!(matches!(
+            v3_res8.values,
+            ExactDocLengths::NormResidualU8 { .. }
+        ));
+        assert!(v3_res8.scoring_ready());
+        assert!(v3_res8.deep_size_of() < 3 * n);
+        for (i, &expected) in res8_vals.iter().enumerate() {
+            assert_eq!(
+                v3_res8.exact(DocId::new(i as u32)),
+                expected,
+                "v3_res8 mismatch at doc {i}"
+            );
+            assert_eq!(
+                v3_res8.scoring_norms().unwrap()[i],
+                quantize_doc_length(expected)
+            );
+        }
+        // pin_for_search registers compact backing bytes (< 5N)
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+        let pinned = v3_res8.pin_for_search(Some(&mem)).unwrap();
+        assert!(pool.reserved() > 0 && pool.reserved() < 3 * n);
+        drop(pinned);
+        assert_eq!(pool.reserved(), 0);
+
+        // 3. V3 NormResidualU16 (many residual >= 255 docs, all <= 1_048_575)
+        let res16_vals: Vec<u32> = (0..n).map(|i| 10_000 + (i as u32 * 37) % 500_000).collect();
+        let res16_sum: u64 = res16_vals.iter().map(|&v| u64::from(v)).sum();
+        let v3_res16 =
+            DocLengths::try_new_compact(&res16_vals, n, Some(res16_sum), true, "v3_res16").unwrap();
+        assert!(matches!(
+            v3_res16.values,
+            ExactDocLengths::NormResidualU16(_)
+        ));
+        assert_eq!(
+            v3_res16.deep_size_of() - std::mem::size_of::<DocLengths>(),
+            3 * n
+        );
+        for (i, &expected) in res16_vals.iter().enumerate() {
+            assert_eq!(v3_res16.exact(DocId::new(i as u32)), expected);
+        }
+
+        // 4. V3 U32 fallback (many docs with residual > u16::MAX)
+        let res32_vals: Vec<u32> = (0..n).map(|i| 2_000_000 + (i as u32 * 13)).collect();
+        let res32_sum: u64 = res32_vals.iter().map(|&v| u64::from(v)).sum();
+        let v3_res32 =
+            DocLengths::try_new_compact(&res32_vals, n, Some(res32_sum), true, "v3_res32").unwrap();
+        assert!(matches!(v3_res32.values, ExactDocLengths::U32(_)));
+        for (i, &expected) in res32_vals.iter().enumerate() {
+            assert_eq!(v3_res32.exact(DocId::new(i as u32)), expected);
+        }
+
+        // 5. V2 U8, U16, U32
+        let v2_u8_vals: Vec<u32> = (0..n).map(|i| (i % 256) as u32).collect();
+        let v2_u8 = DocLengths::try_new_compact(&v2_u8_vals, n, None, false, "v2_u8").unwrap();
+        assert!(matches!(v2_u8.values, ExactDocLengths::U8(_)));
+        assert_eq!(v2_u8.deep_size_of() - std::mem::size_of::<DocLengths>(), n);
+        assert_eq!(v2_u8.exact(DocId::new(255)), 255);
+
+        let v2_u16_vals: Vec<u32> = (0..n).map(|i| (i * 15) as u32).collect();
+        let v2_u16 = DocLengths::try_new_compact(&v2_u16_vals, n, None, false, "v2_u16").unwrap();
+        assert!(matches!(v2_u16.values, ExactDocLengths::U16(_)));
+        assert_eq!(
+            v2_u16.deep_size_of() - std::mem::size_of::<DocLengths>(),
+            2 * n
+        );
+        assert_eq!(v2_u16.exact(DocId::new(4000)), 60_000);
+
+        let mut v2_u32_vals = v2_u16_vals;
+        v2_u32_vals[10] = 100_000;
+        let v2_u32 = DocLengths::try_new_compact(&v2_u32_vals, n, None, false, "v2_u32").unwrap();
+        assert!(matches!(v2_u32.values, ExactDocLengths::U32(_)));
+        assert_eq!(v2_u32.exact(DocId::new(10)), 100_000);
+    }
+
+    #[test]
+    fn address_doc_id_lookup_all_five_variants_parity() {
+        let make_proj = |addrs: Vec<u64>, live: Option<RoaringBitmap>| {
+            let proj = Arc::new(VersionAddressProjection {
+                addresses: test_owned_addresses(addrs),
+                live_docs: live.map(Arc::new),
+                doc_ids_by_address: OnceCell::new(),
+                live_address_hull: OnceCell::new(),
+                monotonic_runs: std::sync::OnceLock::new(),
+                ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
+                materialized_candidate_cost: AtomicUsize::new(0),
+                ordered_validation_visited_docs: AtomicUsize::new(0),
+            });
+            proj.resident(None).unwrap()
+        };
+
+        let verify_against_oracle = |proj: &ResidentAddressProjection,
+                                     lookup: &AddressDocIdLookup,
+                                     lens: &Arc<DocLengths>| {
+            let mut oracle: HashMap<u64, Vec<u32>> = HashMap::new();
+            for doc_id in 0..proj.len() as u32 {
+                if let Some(addr) = proj.address(DocId::new(doc_id)) {
+                    oracle.entry(addr).or_default().push(doc_id);
+                }
+            }
+            let keyed = AddressKeyedDocuments(AddressKeyedSource::Modern {
+                projection: proj.clone(),
+                doc_ids_by_address: Arc::new(AddressDocIdLookup::build(proj)),
+                lengths: lens.clone(),
+                strictly_ascending: false,
+            });
+            let expected_bounds = if oracle.is_empty() {
+                (1, 0)
+            } else {
+                (*oracle.keys().min().unwrap(), *oracle.keys().max().unwrap())
+            };
+            assert_eq!(lookup.address_bounds(proj), expected_bounds);
+            assert_eq!(keyed.address_bounds(), Some(expected_bounds));
+            assert_eq!(lookup.num_distinct_rows(proj), oracle.len());
+            assert_eq!(keyed.num_distinct_rows(), oracle.len());
+
+            for (&addr, expected_docs) in &oracle {
+                let got_docs: Vec<u32> = lookup.doc_ids_at(proj, addr).collect();
+                assert_eq!(&got_docs, expected_docs);
+                let expected_len: u64 = expected_docs
+                    .iter()
+                    .map(|&d| u64::from(lens.exact(DocId::new(d))))
+                    .sum();
+                assert_eq!(keyed.doc_length_at(addr), expected_len);
+            }
+            // Non-existent address
+            assert_eq!(keyed.doc_length_at(999_999_999), 0);
+            assert_eq!(lookup.doc_ids_at(proj, 999_999_999).count(), 0);
+
+            // Range query via matching_doc_ids
+            let sample_addrs: Vec<u64> = oracle.keys().copied().step_by(7).collect();
+            let tree: RowAddrTreeMap = sample_addrs.iter().copied().collect();
+            let expected_bitmap: RoaringBitmap = sample_addrs
+                .iter()
+                .flat_map(|a| oracle[a].iter().copied())
+                .collect();
+            assert_eq!(lookup.matching_doc_ids(proj, &tree), expected_bitmap);
+
+            // Duplicate detection via matching_sorted_addresses
+            for (&addr, expected_docs) in &oracle {
+                if expected_docs.len() > 1 {
+                    let err = lookup.matching_sorted_addresses(proj, &[addr]).unwrap_err();
+                    assert_eq!(
+                        err,
+                        RowAddressProjectionOrderError::Duplicate {
+                            first_doc_id: DocId::new(expected_docs[0]),
+                            duplicate_doc_id: DocId::new(expected_docs[1]),
+                            address: RowAddress::new_from_u64(addr),
+                        }
+                    );
+                } else {
+                    let got = lookup.matching_sorted_addresses(proj, &[addr]).unwrap();
+                    assert_eq!(got, RoaringBitmap::from_iter(expected_docs.iter().copied()));
+                }
+            }
+        };
+
+        let n = 512usize;
+        let lens = Arc::new(
+            DocLengths::try_new(
+                ScalarBuffer::from((0..n as u32).map(|i| (i % 50) + 1).collect::<Vec<_>>()),
+                n,
+                None,
+                false,
+                "lookup_test",
+            )
+            .unwrap(),
+        );
+
+        // 1. Identity (dense non-decreasing with duplicate list elements)
+        let mut id_addrs: Vec<u64> = (0..n as u64).map(|i| (1u64 << 32) | (i * 2)).collect();
+        id_addrs[10] = id_addrs[9];
+        let proj = make_proj(id_addrs, None);
+        let lookup = AddressDocIdLookup::build(&proj);
+        assert!(matches!(lookup, AddressDocIdLookup::Identity));
+        assert_eq!(
+            lookup.deep_size_of() - std::mem::size_of::<AddressDocIdLookup>(),
+            0
+        );
+        verify_against_oracle(&proj, &lookup, &lens);
+
+        // 2. MonotonicLive (sparse live_docs, non-decreasing) & all-dead
+        let live: RoaringBitmap = (0..n as u32).filter(|i| i % 5 != 0).collect();
+        let proj = make_proj(
+            (0..n as u64).map(|i| (2u64 << 32) | (i * 3)).collect(),
+            Some(live),
+        );
+        let lookup = AddressDocIdLookup::build(&proj);
+        assert!(matches!(lookup, AddressDocIdLookup::MonotonicLive));
+        assert_eq!(
+            lookup.deep_size_of() - std::mem::size_of::<AddressDocIdLookup>(),
+            0
+        );
+        verify_against_oracle(&proj, &lookup, &lens);
+
+        let all_dead = make_proj(vec![10; n], Some(RoaringBitmap::new()));
+        let dead_lookup = AddressDocIdLookup::build(&all_dead);
+        assert!(matches!(dead_lookup, AddressDocIdLookup::MonotonicLive));
+        verify_against_oracle(&all_dead, &dead_lookup, &lens);
+
+        // 3. DisjointRuns (4 out-of-order disjoint runs)
+        let mut disj = Vec::with_capacity(n);
+        for &frag in &[4u64, 3, 2, 1] {
+            for i in 0..(n / 4) as u64 {
+                disj.push((frag << 32) | i);
+            }
+        }
+        let proj = make_proj(disj, None);
+        let lookup = AddressDocIdLookup::build(&proj);
+        assert!(matches!(lookup, AddressDocIdLookup::DisjointRuns(ref r) if r.len() == 4));
+        verify_against_oracle(&proj, &lookup, &lens);
+
+        // 4. OverlappingRuns (K = 6 parallel-built interleaved runs with cross-run duplicate!)
+        let mut ov = Vec::with_capacity(n);
+        for run in 0..6u64 {
+            let chunk = if run < 5 { n / 6 } else { n - 5 * (n / 6) };
+            for i in 0..chunk as u64 {
+                let offset = if i == 5 && (run == 1 || run == 4) {
+                    50 // monotonic cross-run duplicate (40+run < 50 < 60+run)
+                } else {
+                    i * 10 + run
+                };
+                ov.push((1u64 << 32) | offset);
+            }
+        }
+        let live_ov: RoaringBitmap = (0..n as u32).filter(|i| i % 11 != 0).collect();
+        let proj = make_proj(ov, Some(live_ov));
+        let lookup = AddressDocIdLookup::build(&proj);
+        assert!(matches!(lookup, AddressDocIdLookup::OverlappingRuns(ref r) if r.len() == 6));
+        assert!(
+            lookup.deep_size_of() - std::mem::size_of::<AddressDocIdLookup>()
+                <= MAX_OVERLAPPING_LOOKUP_RUNS * std::mem::size_of::<AddressLookupRun>()
+        );
+        verify_against_oracle(&proj, &lookup, &lens);
+
+        // 5. Sorted fallback (descending -> >16 runs)
+        let desc: Vec<u64> = (0..n as u64).rev().collect();
+        let proj = make_proj(desc, None);
+        let lookup = AddressDocIdLookup::build(&proj);
+        assert!(matches!(lookup, AddressDocIdLookup::Sorted(_)));
+        verify_against_oracle(&proj, &lookup, &lens);
+    }
+
+    #[tokio::test]
+    async fn fri_prewarm_recovery_and_demand_never_insert_doc_row_ids_and_preserve_unremapped() {
+        let (_dir, store, cache) = eviction_test_store();
+        let store: Arc<dyn IndexStore> = store;
+        let path = "fri_docs.lance";
+        let n = 4_096usize;
+        let raw_addrs: Vec<u64> = (0..n as u64).map(|i| (1u64 << 32) | i).collect();
+        let raw_lens: Vec<u32> = (0..n as u32).map(|i| (i % 300) + 1).collect();
+        let total_tokens: u64 = raw_lens.iter().map(|&v| u64::from(v)).sum();
+        write_documents(
+            store.as_ref(),
+            path,
+            UInt64Array::from(raw_addrs.clone()),
+            UInt32Array::from(raw_lens),
+            Some(&total_tokens.to_string()),
+        )
+        .await;
+
+        // 5% deleted uncompacted FRI (slot 0 live -> SingleRun 0 B; slot 0 dead -> 2-run ContiguousRuns 32 B)
+        let deleted_mapping: HashMap<u64, Option<u64>> = (0..n as u64)
+            .filter(|i| i % 20 == 1)
+            .map(|i| ((1u64 << 32) | i, None))
+            .collect();
+        let remapper = Arc::new(TestRemapper {
+            mapping: deleted_mapping,
+        });
+        let make_phys = |remapping: Option<DocumentRemapping>, store_arg: Arc<dyn IndexStore>| {
+            PartitionDocuments::from_physical(
+                store_arg,
+                path.to_owned(),
+                0,
+                WeakLanceCache::from(cache.as_ref()),
+                Uuid::new_v4(),
+                n,
+                0,
+                Some(total_tokens),
+                true,
+                ROW_ID,
+                remapping,
+                None,
+            )
+        };
+
+        // (a) Sync remapped prewarm: Owned SingleRun (0 B), MonotonicLive (0 B), DocRowIdsKey absent!
+        let docs_sync = make_phys(
+            Some(DocumentRemapping::Sync(remapper.clone())),
+            store.clone(),
+        );
+        docs_sync.prewarm().await.unwrap();
+        assert!(docs_sync.query_ready());
+        assert!(
+            cache
+                .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+                .await
+                .is_none(),
+            "remapped prewarm must never insert DocRowIdsKey"
+        );
+        let proj = docs_sync.current_projection().unwrap();
+        match &proj.addresses {
+            AddressValues::Owned(addrs) => {
+                assert!(matches!(
+                    addrs.as_ref(),
+                    CompactRowAddresses::SingleRun { .. }
+                ));
+                assert_eq!(addrs.backing_bytes(), 0);
+            }
+            other => panic!("expected Owned SingleRun, got {other:?}"),
+        }
+
+        // Also check slot-0-dead FRI stays tiny (ContiguousRuns <= 32 B) and omits DocRowIdsKey.
+        let dead_zero_remapper = Arc::new(TestRemapper {
+            mapping: HashMap::from([(1u64 << 32, None), ((1u64 << 32) | 20, None)]),
+        });
+        let docs_dead0 = make_phys(
+            Some(DocumentRemapping::Sync(dead_zero_remapper)),
+            store.clone(),
+        );
+        docs_dead0.prewarm().await.unwrap();
+        match &docs_dead0.current_projection().unwrap().addresses {
+            AddressValues::Owned(addrs) => {
+                assert!(addrs.backing_bytes() <= 2 * std::mem::size_of::<ContiguousRun>());
+            }
+            other => panic!("expected Owned compact projection, got {other:?}"),
+        }
+        assert!(
+            cache
+                .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+                .await
+                .is_none()
+        );
+
+        // (b) Partial-residency recovery: lengths resident, projection evicted -> prewarm recovers
+        //     without inserting DocRowIdsKey!
+        let saved_lengths = cache
+            .get_resident_with_key(&DocLengthsKey { partition_id: 0 })
+            .await
+            .unwrap();
+        cache.clear().await;
+        cache
+            .insert_with_key(&DocLengthsKey { partition_id: 0 }, saved_lengths)
+            .await;
+        docs_sync.prewarm().await.unwrap();
+        assert!(docs_sync.query_ready());
+        assert!(
+            cache
+                .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+                .await
+                .is_none(),
+            "partial-residency recovery must never insert DocRowIdsKey"
+        );
+
+        // (c) Batch remapped demand load: never inserts DocRowIdsKey!
+        cache.clear().await;
+        let docs_batch = make_phys(
+            Some(DocumentRemapping::Batch(remapper.clone())),
+            store.clone(),
+        );
+        let resident = docs_batch.address_projection().await.unwrap();
+        assert_eq!(resident.address(DocId::new(0)), Some(1u64 << 32));
+        assert_eq!(resident.address(DocId::new(1)), None);
+        assert_eq!(resident.address(DocId::new(2)), Some((1u64 << 32) | 2));
+        assert!(
+            cache
+                .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+                .await
+                .is_none(),
+            "demand remapping must never insert DocRowIdsKey"
+        );
+
+        // (d) Pre-existing DocRowIdsKey belonging to an unremapped mapping is reused with 0 I/O
+        //     and preserved in cache.
+        cache.clear().await;
+        let unremapped = make_phys(None, store.clone());
+        unremapped.prewarm().await.unwrap();
+        assert!(
+            cache
+                .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+                .await
+                .is_some()
+        );
+        let (counting, counts) = counted_store(store.clone(), path);
+        let remapped_reuse = make_phys(Some(DocumentRemapping::Sync(remapper)), counting);
+        remapped_reuse.prewarm().await.unwrap();
+        assert_eq!(
+            counts.address_rows.load(Ordering::Relaxed),
+            0,
+            "remapped prewarm should reuse already-resident DocRowIdsKey with 0 address reads"
+        );
+        assert!(
+            cache
+                .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+                .await
+                .is_some(),
+            "unremapped mapping's DocRowIdsKey must be preserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_compact_shared_vs_owned_and_cold_pooled_reservations() {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let (_dir, store, cache) = eviction_test_store();
+        let store: Arc<dyn IndexStore> = store;
+        let n = 8_192usize;
+
+        // 1. Contiguous unremapped partition -> prewarmed SingleRun (0 B warm pin),
+        //    cold pooled exact 8N budget succeeds without overrun.
+        let single_addrs: Vec<u64> = (0..n as u64).map(|i| (4u64 << 32) | i).collect();
+        let lens = UInt32Array::from(vec![10u32; n]);
+        write_documents(
+            store.as_ref(),
+            "single.lance",
+            UInt64Array::from(single_addrs),
+            lens.clone(),
+            Some(&(10 * n as u64).to_string()),
+        )
+        .await;
+        let docs = open_documents(store.clone(), "single.lance", cache.as_ref(), None)
+            .await
+            .unwrap();
+        let exact_8n_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(n * 8));
+        {
+            let (cold_proj, cold_res) = docs
+                .address_projection_for_search(Some(&exact_8n_pool), None)
+                .await
+                .unwrap();
+            assert!(cold_res.is_some());
+            assert_eq!(exact_8n_pool.reserved(), n * 8);
+            assert!(cold_proj.has_query_reservation());
+            let upgraded = docs.address_buffer_handle().upgrade().unwrap();
+            assert!(matches!(upgraded.as_ref(), CompactRowAddresses::Raw(_)));
+        }
+        assert_eq!(exact_8n_pool.reserved(), 0);
+
+        // Clear cache and prewarm unpooled -> compacts to SingleRun (0 B backing_bytes).
+        cache.clear().await;
+        docs.prewarm().await.unwrap();
+        let warm_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        {
+            let (warm_proj, warm_res) = docs
+                .acquire_resident_address_projection(Some(&warm_pool))
+                .unwrap()
+                .unwrap();
+            assert!(warm_res.is_some());
+            assert!(warm_proj.has_query_reservation());
+            assert_eq!(warm_pool.reserved(), 0);
+        }
+
+        // 2. FragmentOffsets unremapped partition -> warm pin charges exact backing_bytes (< 8N)
+        //    and distinct pools charge independently.
+        let frag_addrs: Vec<u64> = (0..n as u64).map(|i| (5u64 << 32) | (i * 3)).collect();
+        write_documents(
+            store.as_ref(),
+            "frags.lance",
+            UInt64Array::from(frag_addrs),
+            lens,
+            Some(&(10 * n as u64).to_string()),
+        )
+        .await;
+        let frag_docs = open_documents(store.clone(), "frags.lance", cache.as_ref(), None)
+            .await
+            .unwrap();
+        frag_docs.prewarm().await.unwrap();
+        let expected_backing = frag_docs
+            .address_buffer_handle()
+            .upgrade()
+            .unwrap()
+            .backing_bytes();
+        assert!(expected_backing > 0 && expected_backing < n * 5);
+        let pool_a: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(n * 8));
+        let pool_b: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(n * 8));
+        {
+            let (_pa, _ra) = frag_docs
+                .acquire_resident_address_projection(Some(&pool_a))
+                .unwrap()
+                .unwrap();
+            let (_pb, _rb) = frag_docs
+                .acquire_resident_address_projection(Some(&pool_b))
+                .unwrap()
+                .unwrap();
+            assert_eq!(pool_a.reserved(), expected_backing);
+            assert_eq!(pool_b.reserved(), expected_backing);
+        }
+        assert_eq!(pool_a.reserved(), 0);
+        assert_eq!(pool_b.reserved(), 0);
+
+        // 3. Warm Owned remapped projection preserves 0-byte None reservation contract.
+        let remapper = Arc::new(TestRemapper {
+            mapping: HashMap::new(),
+        });
+        let owned_docs = open_documents(store, "single.lance", cache.as_ref(), Some(remapper))
+            .await
+            .unwrap();
+        owned_docs.prewarm().await.unwrap();
+        let (owned_proj, owned_res) = owned_docs
+            .acquire_resident_address_projection(Some(&pool_a))
+            .unwrap()
+            .unwrap();
+        assert!(owned_res.is_none());
+        assert!(owned_proj.has_query_reservation());
+        assert_eq!(pool_a.reserved(), 0);
     }
 }
