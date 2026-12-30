@@ -765,6 +765,17 @@ impl LsmVectorSearchPlanner {
         Ok(result)
     }
 
+    /// Resolve `self.vector_column` against the table schema into its canonical
+    /// minimally escaped path (matching `GenerationRead` keys and `Schema::field`,
+    /// normalizing over-quoted names like `` `vector` `` -> `vector` while
+    /// preserving literal dotted column names like `a.b` -> `` `a.b` ``).
+    fn canonical_vector_column(&self) -> String {
+        resolve_field_with_canonical_path(&self.identity_schema, &self.vector_column)
+            .or_else(|| resolve_field_with_canonical_path(&self.base_schema, &self.vector_column))
+            .map(|(_, canonical)| canonical)
+            .unwrap_or_else(|| self.vector_column.clone())
+    }
+
     /// Build KNN plan for a single data source.
     ///
     #[allow(clippy::too_many_arguments)]
@@ -797,15 +808,16 @@ impl LsmVectorSearchPlanner {
                     scanner.filter_expr(filter.clone());
                     scanner.prefilter(true);
                 }
+                let base_vector_column = self.canonical_vector_column();
                 let query_arr = single_query_array(query_vector);
-                scanner.nearest(&self.vector_column, query_arr.as_ref(), k)?;
+                scanner.nearest(&base_vector_column, query_arr.as_ref(), k)?;
                 // The base may have no vector index on the column, one whose
                 // metric differs from the query's, or one that misses part of the
                 // base: `fast_search` returns nothing for the rows it cannot see,
                 // so search the base flat instead. Translate normalized cosine
                 // and flat scans from their metric's units to the plan scale.
                 let index_name =
-                    usable_vector_index(dataset, &self.vector_column, self.distance_type).await?;
+                    usable_vector_index(dataset, &base_vector_column, self.distance_type).await?;
                 let indexed = match index_name.as_deref() {
                     Some(name) => index_covers_all_fragments(dataset, name).await?,
                     None => false,
@@ -823,7 +835,7 @@ impl LsmVectorSearchPlanner {
                     && self.distance_type == lance_linalg::distance::DistanceType::Cosine
                     && let Some(name) = index_name.as_deref()
                 {
-                    scanner_normalizes_cosine(dataset, &self.vector_column, name).await?
+                    scanner_normalizes_cosine(dataset, &base_vector_column, name).await?
                 } else {
                     false
                 };
@@ -897,7 +909,8 @@ impl LsmVectorSearchPlanner {
                 );
                 // The index is on this generation's own column, under the name
                 // it had when the generation was frozen.
-                let Some(vector_column) = generation.stored_name(&self.vector_column) else {
+                let generation_column = self.canonical_vector_column();
+                let Some(vector_column) = generation.stored_name(&generation_column) else {
                     // The table dropped the column the search names, so this
                     // generation has no candidates to offer.
                     return Ok((self.empty_plan(projection)?, KnnCandidates::Prefiltered));
@@ -1030,15 +1043,22 @@ impl LsmVectorSearchPlanner {
                             cols.clone(),
                         )
                     });
+                let generation_column = self.canonical_vector_column();
                 let vector_column = match &generation {
-                    Some(generation) => match generation.stored_name(&self.vector_column) {
+                    Some(generation) => match generation.stored_name(&generation_column) {
                         Some(stored) => stored.to_string(),
                         // Created before the searched column existed: no candidates.
                         None => {
                             return Ok((self.empty_plan(projection)?, KnnCandidates::Prefiltered));
                         }
                     },
-                    None => self.vector_column.clone(),
+                    None => {
+                        if schema.field_with_name(&self.vector_column).is_ok() {
+                            self.vector_column.clone()
+                        } else {
+                            generation_column
+                        }
+                    }
                 };
                 let (stored_filter, above) = match &mut generation {
                     Some(generation) => generation.split_filter(self.filter.as_ref()),
@@ -1141,10 +1161,10 @@ fn single_query_array(query_vector: &FixedSizeListArray) -> arrow_array::ArrayRe
 
 mod eligibility;
 pub use eligibility::eligible_fsl_mask;
-use eligibility::wrap_knn_vector_distance_exec;
 pub(in crate::dataset::mem_wal) use eligibility::{
     collect_eligible_multivector_indices, resolve_field_in_schema, resolve_vector_with_parent_nulls,
 };
+use eligibility::{resolve_field_with_canonical_path, wrap_knn_vector_distance_exec};
 
 #[cfg(test)]
 mod tests {
@@ -5478,52 +5498,58 @@ mod tests {
             .insert_with_batch_position(&mem_batch, off, Some(pos))
             .unwrap();
 
-        let snapshot = ShardSnapshot::new(shard_id)
-            .with_current_generation(2)
-            .with_sstable(1, "gen_1".to_string());
+        let index_store = Arc::new(index_store);
         let query = FixedSizeListArray::try_new_from_values(
             Float32Array::from(vec![1.0_f32, 0.0, 0.0, 1.0]),
             2,
         )
         .unwrap();
 
-        let scanner = LsmScanner::new(base.clone(), vec![snapshot], vec!["id".to_string()])
-            .with_in_memory_memtables(
-                shard_id,
-                InMemoryMemTables {
-                    active: InMemoryMemTableRef {
-                        batch_store,
-                        index_store: Arc::new(index_store),
-                        schema: schema.clone(),
-                        generation: 2,
+        // Exercise both bare `vector` and backtick-quoted `` `vector` `` so
+        // `GenerationRead::stored_name` resolves minimally escaped paths and
+        // SSTable id=4 ranks first for both spellings.
+        for column in ["vector", "`vector`"] {
+            let snapshot = ShardSnapshot::new(shard_id)
+                .with_current_generation(2)
+                .with_sstable(1, "gen_1".to_string());
+            let scanner = LsmScanner::new(base.clone(), vec![snapshot], vec!["id".to_string()])
+                .with_in_memory_memtables(
+                    shard_id,
+                    InMemoryMemTables {
+                        active: InMemoryMemTableRef {
+                            batch_store: batch_store.clone(),
+                            index_store: index_store.clone(),
+                            schema: schema.clone(),
+                            generation: 2,
+                        },
+                        frozen: vec![],
                     },
-                    frozen: vec![],
-                },
-            )
-            .filter("active = true")
-            .unwrap()
-            .nearest("vector", &query, 3)
-            .unwrap()
-            .distance_metric(DistanceType::Cosine);
+                )
+                .filter("active = true")
+                .unwrap()
+                .nearest(column, &query, 3)
+                .unwrap()
+                .distance_metric(DistanceType::Cosine);
 
-        let plan = scanner.create_plan().await.unwrap();
-        let batches: Vec<RecordBatch> = plan
-            .execute(0, SessionContext::new().task_ctx())
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let scores = collect_id_dist(&batches);
-        // Expected order across SSTable + ActiveMemTable + BaseTable:
-        // id=4 (SSTable, NaN stripped -> 0.0), id=6 (ActiveMemTable, zero-norm stripped -> 0.6), id=2 (Base -> 1.0).
-        // id=1's Base row was shadowed by ActiveMemTable's [-1,0] (d=3.0); id=3 filtered out.
-        assert_eq!(scores.len(), 3, "{scores:?}");
-        assert_eq!(scores[0].0, 4);
-        assert!(scores[0].1.abs() < 1e-5);
-        assert_eq!(scores[1].0, 6);
-        assert!((scores[1].1 - 0.6).abs() < 1e-5);
-        assert_eq!(scores[2].0, 2);
-        assert!((scores[2].1 - 1.0).abs() < 1e-5);
+            let plan = scanner.create_plan().await.unwrap();
+            let batches: Vec<RecordBatch> = plan
+                .execute(0, SessionContext::new().task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let scores = collect_id_dist(&batches);
+            // Expected order across SSTable + ActiveMemTable + BaseTable:
+            // id=4 (SSTable, NaN stripped -> 0.0), id=6 (ActiveMemTable, zero-norm stripped -> 0.6), id=2 (Base -> 1.0).
+            // id=1's Base row was shadowed by ActiveMemTable's [-1,0] (d=3.0); id=3 filtered out.
+            assert_eq!(scores.len(), 3, "column={column} scores={scores:?}");
+            assert_eq!(scores[0].0, 4, "SSTable id=4 must rank first for {column}");
+            assert!(scores[0].1.abs() < 1e-5);
+            assert_eq!(scores[1].0, 6);
+            assert!((scores[1].1 - 0.6).abs() < 1e-5);
+            assert_eq!(scores[2].0, 2);
+            assert!((scores[2].1 - 1.0).abs() < 1e-5);
+        }
 
         // Projected search (`project(&["id"])`) with an empty ActiveMemTable must still
         // succeed and return valid BaseTable + SSTable results.
@@ -5882,6 +5908,40 @@ mod tests {
                 .await
                 .is_err(),
             "UInt8 + Cosine must fail closed even on empty sources and zero-norm query"
+        );
+
+        // 5. Canonical path resolution preserves literal dotted top-level names
+        //    and normalizes over-quoted names to minimally escaped GenerationRead keys.
+        let dotted_schema = ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "a.b",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                true,
+            ),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                true,
+            ),
+        ]);
+        assert_eq!(
+            resolve_field_with_canonical_path(&dotted_schema, "a.b")
+                .map(|(_, path)| path)
+                .as_deref(),
+            Some("`a.b`")
+        );
+        assert_eq!(
+            resolve_field_with_canonical_path(&dotted_schema, "`a.b`")
+                .map(|(_, path)| path)
+                .as_deref(),
+            Some("`a.b`")
+        );
+        assert_eq!(
+            resolve_field_with_canonical_path(&dotted_schema, "`vector`")
+                .map(|(_, path)| path)
+                .as_deref(),
+            Some("vector")
         );
     }
 }

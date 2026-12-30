@@ -134,14 +134,17 @@ pub fn eligible_fsl_mask(
     }
 }
 
-/// Resolve `column` (top-level or nested struct path) in `schema` and return its
-/// `FieldRef`, or `None` if absent.
-pub(in crate::dataset::mem_wal) fn resolve_field_in_schema(
+/// Resolve `column` (top-level literal name, backtick-quoted name, or nested
+/// struct path) in `schema`, returning both the matched `FieldRef` and its
+/// canonical minimally escaped path (matching `GenerationRead`'s keys while
+/// preserving literal dotted column names).
+pub(super) fn resolve_field_with_canonical_path(
     schema: &arrow_schema::Schema,
     column: &str,
-) -> Option<arrow_schema::FieldRef> {
+) -> Option<(arrow_schema::FieldRef, String)> {
     if let Ok(field) = schema.field_with_name(column) {
-        return Some(Arc::new(field.clone()));
+        let canonical = lance_core::datatypes::format_field_path_minimal(&[field.name().as_str()]);
+        return Some((Arc::new(field.clone()), canonical));
     }
     let parts = lance_core::datatypes::parse_field_path(column).ok()?;
     let (first, rest) = parts.split_first()?;
@@ -152,7 +155,18 @@ pub(in crate::dataset::mem_wal) fn resolve_field_in_schema(
         };
         current = children.iter().find(|f| f.name() == part)?.clone();
     }
-    Some(current)
+    let segs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let canonical = lance_core::datatypes::format_field_path_minimal(&segs);
+    Some((current, canonical))
+}
+
+/// Resolve `column` (top-level or nested struct path) in `schema` and return its
+/// `FieldRef`, or `None` if absent.
+pub(in crate::dataset::mem_wal) fn resolve_field_in_schema(
+    schema: &arrow_schema::Schema,
+    column: &str,
+) -> Option<arrow_schema::FieldRef> {
+    resolve_field_with_canonical_path(schema, column).map(|(field, _)| field)
 }
 
 /// Wrap every `KNNVectorDistanceExec` inside a base or SSTable subplan so flat
