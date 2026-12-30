@@ -897,10 +897,21 @@ impl PostingListReader {
             None => ByteGroupPlanner::new(max_bytes),
         }));
         let pinned_for_reads = pinned_v2_metadata.as_deref();
+        // Shared staging budget across in-flight reads, the 1-slot handoff
+        // channel, and the chunk currently being planned: allows up to
+        // `read_concurrency` chunk reads to stay concurrently saturated while
+        // 1 chunk is actively being planned in `spawn_blocking`, and strictly
+        // caps total live raw chunks to `read_concurrency + 1` (<= 3) even
+        // under slow planning or cache publication backpressure.
+        let chunk_budget = Arc::new(tokio::sync::Semaphore::new(read_concurrency + 1));
         let reads = stream::iter(ranges)
             .map(|(start, end)| {
                 let warm_cache = &warm_cache;
+                let chunk_budget = chunk_budget.clone();
                 async move {
+                    let permit = chunk_budget.acquire_owned().await.map_err(|_| {
+                        Error::internal("prewarm chunk budget semaphore closed unexpectedly")
+                    })?;
                     self.read_and_publish_chunk_positions(
                         start,
                         end,
@@ -912,21 +923,24 @@ impl PostingListReader {
                         pinned_for_reads,
                     )
                     .await
-                    .map(|batch| (start, end, batch, end == token_count))
+                    .map(|batch| (start, end, batch, end == token_count, permit))
                 }
             })
             .buffered(read_concurrency);
-        // Overlap S3 chunk reads with ordered single-pass planning via a small
-        // bounded channel so `reads` stays saturated while `spawn_blocking`
-        // encodes compact groups, without sacrificing strict chunk ordering or
-        // increasing peak buffered chunks.
-        let (read_tx, read_rx) = tokio::sync::mpsc::channel(read_concurrency);
+        let (read_tx, read_rx) = tokio::sync::mpsc::channel(1);
         let read_driver = async move {
             futures::pin_mut!(reads);
-            while let Some(item) = reads.next().await {
-                let is_err = item.is_err();
-                if read_tx.send(item).await.is_err() || is_err {
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = read_tx.closed() => break,
+                    next = reads.next() => {
+                        let Some(item) = next else { break };
+                        let is_err = item.is_err();
+                        if read_tx.send(item).await.is_err() || is_err {
+                            break;
+                        }
+                    }
                 }
             }
         };
@@ -939,27 +953,31 @@ impl PostingListReader {
             let planner = planner.clone();
             let pinned_for_plan = pinned_for_plan.clone();
             async move {
-                let (start, end, batch, last) = result?;
+                let (start, end, batch, last, permit) = result?;
                 spawn_blocking(move || {
-                    let mut planner = planner.lock().map_err(|error| {
-                        Error::internal(format!("posting group planner lock poisoned: {error}"))
-                    })?;
-                    let ext_scores = pinned_for_plan
-                        .as_deref()
-                        .filter(|meta| end <= meta.max_scores.len())
-                        .map(|meta| &meta.max_scores[start..end]);
-                    let ext_lens = pinned_for_plan
-                        .as_deref()
-                        .filter(|meta| end <= meta.lengths.len())
-                        .map(|meta| &meta.lengths[start..end]);
-                    planner.push_planned_with_metadata(
-                        batch,
-                        last,
-                        ext_scores,
-                        ext_lens,
-                        inline_metadata,
-                        num_docs_for_plan,
-                    )
+                    let planned = {
+                        let mut planner = planner.lock().map_err(|error| {
+                            Error::internal(format!("posting group planner lock poisoned: {error}"))
+                        })?;
+                        let ext_scores = pinned_for_plan
+                            .as_deref()
+                            .filter(|meta| end <= meta.max_scores.len())
+                            .map(|meta| &meta.max_scores[start..end]);
+                        let ext_lens = pinned_for_plan
+                            .as_deref()
+                            .filter(|meta| end <= meta.lengths.len())
+                            .map(|meta| &meta.lengths[start..end]);
+                        planner.push_planned_with_metadata(
+                            batch,
+                            last,
+                            ext_scores,
+                            ext_lens,
+                            inline_metadata,
+                            num_docs_for_plan,
+                        )
+                    };
+                    drop(permit);
+                    planned
                 })
                 .await
                 .map_err(|error| {
