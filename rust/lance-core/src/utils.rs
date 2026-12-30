@@ -9,6 +9,8 @@ pub mod backoff;
 pub mod bit;
 pub mod blob;
 pub mod bloomfilter;
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod cgroup;
 pub mod cpu;
 pub mod deletion;
 pub mod fragment_reuse;

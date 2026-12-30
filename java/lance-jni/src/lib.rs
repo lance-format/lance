@@ -87,7 +87,15 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 pub static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // Leave explicit settings, including Tokio's validation, to Tokio itself.
+    if env::var_os("TOKIO_WORKER_THREADS").is_none()
+        && let Some(limit) = lance_core::utils::tokio::cgroup_cpu_limit()
+    {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        builder.worker_threads(cpus.min(limit));
+    }
+    builder
         .enable_all()
         .build()
         .expect("Failed to create tokio runtime")
@@ -213,4 +221,40 @@ pub extern "system" fn JNI_OnLoad(
         .expect("Dispatcher already initialized");
 
     jni::sys::JNI_VERSION_1_8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::automatic(None)]
+    #[case::explicit(Some(3))]
+    fn runtime_worker_threads(#[case] workers: Option<usize>) {
+        const CHILD_ENV: &str = "LANCE_TEST_JNI_RUNTIME_CHILD";
+        if env::var_os(CHILD_ENV).is_none() {
+            let mut command = std::process::Command::new(env::current_exe().unwrap());
+            command
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD_ENV, "1")
+                .env("LANCE_CPU_THREADS", "1")
+                .env_remove("TOKIO_WORKER_THREADS");
+            if let Some(workers) = workers {
+                command.env("TOKIO_WORKER_THREADS", workers.to_string());
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let detected = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let automatic = lance_core::utils::tokio::cgroup_cpu_limit()
+            .map_or(detected, |limit| detected.min(limit));
+        assert_eq!(RT.metrics().num_workers(), workers.unwrap_or(automatic));
+    }
 }

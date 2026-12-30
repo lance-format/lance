@@ -15,6 +15,30 @@ use tracing::Span;
 
 use crate::Error;
 
+/// The tightest visible Linux cgroup CPU quota, rounded up to whole CPUs.
+///
+/// Returns `None` when unlimited, unavailable, or outside Linux. This does not
+/// apply affinity, compute reservations, or explicit thread settings. Callers
+/// sizing automatic defaults should cap their detected parallelism by this
+/// limit, and preserve explicit settings independently.
+///
+/// ```
+/// use lance_core::utils::tokio::cgroup_cpu_limit;
+/// let detected = std::thread::available_parallelism().map_or(1, |n| n.get());
+/// let workers = cgroup_cpu_limit().map_or(detected, |limit| detected.min(limit));
+/// assert!(workers >= 1);
+/// ```
+pub fn cgroup_cpu_limit() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::utils::cgroup::cpu_quota(std::path::Path::new("/"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Process-wide defaults for Lance's compute pool.
 ///
 /// Each `None` uses the corresponding environment variable, then the automatic
@@ -84,6 +108,7 @@ impl ComputeConfig {
                 .map_err(Error::invalid_input)?,
         };
         let cpus = num_cpus::get();
+        let cpus = cgroup_cpu_limit().map_or(cpus, |limit| cpus.min(limit));
         let io_core_reservation = match self.io_core_reservation {
             Some(value) => {
                 if cpu_threads.is_none() && value >= cpus {
@@ -752,7 +777,9 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-                assert_eq!(get_global_num_compute_intensive_cpus(), num_cpus::get());
+                let cpus = num_cpus::get();
+                let cpus = cgroup_cpu_limit().map_or(cpus, |limit| cpus.min(limit));
+                assert_eq!(get_global_num_compute_intensive_cpus(), cpus);
                 assert_eq!(*IO_CORE_RESERVATION, 0);
             }
             "environment" => {
@@ -788,6 +815,7 @@ mod tests {
                     assert_eq!(observed, (2, 0));
                 } else {
                     let cpus = num_cpus::get();
+                    let cpus = cgroup_cpu_limit().map_or(cpus, |limit| cpus.min(limit));
                     let reservation = default_io_core_reservation(cpus);
                     assert_eq!(observed, (cpus - reservation, reservation));
                 }
