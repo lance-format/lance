@@ -518,7 +518,7 @@ def _finish_disjoint_compaction_task(
     return [new_result, old_result] if newer_first else [old_result, new_result]
 
 
-@pytest.mark.parametrize("winner", ["append", "delete", "upsert"])
+@pytest.mark.parametrize("winner", ["append", "delete", "upsert", "delete-fragment"])
 @pytest.mark.parametrize(
     "newer_first", [False, True], ids=["older-first", "newer-first"]
 )
@@ -543,6 +543,9 @@ def test_compaction_results_from_different_versions(
     elif winner == "delete":
         writer.delete("id = 0")
         del rows[0]
+    elif winner == "delete-fragment":
+        writer.delete("id IN (0, 1)")
+        del rows[0], rows[1]
     else:
         (
             writer.merge_insert("id")
@@ -557,7 +560,7 @@ def test_compaction_results_from_different_versions(
         writer, old_result, other_task, options, newer_first
     )
     coordinator = lance.dataset(tmp_path)
-    if winner == "append":
+    if winner != "delete-fragment":
         metrics = Compaction.commit(coordinator, results, options)
         assert (metrics.fragments_removed, metrics.fragments_added) == (4, 2)
     else:
@@ -568,13 +571,15 @@ def test_compaction_results_from_different_versions(
         assert err.value.rewrite.status == "not_published"
     latest = lance.dataset(tmp_path, session=lance.Session())
     after = latest.get_fragments()
-    if winner == "append":
+    if winner in ("append", "upsert"):
         original_ids = {f.fragment_id for f in base.get_fragments()}
         (appended,) = [
             f.metadata for f in fragments if f.fragment_id not in original_ids
         ]
         assert len(after) == 3
         assert appended in [f.metadata for f in after]
+    elif winner == "delete":
+        assert len(after) == 2
     else:
         assert [f.metadata for f in after] == [f.metadata for f in fragments]
     expected = pa.table({"id": list(rows), "value": list(rows.values())})
