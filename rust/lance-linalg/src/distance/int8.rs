@@ -37,7 +37,7 @@ lance_core::dispatch! {
     static DOT_I8_BATCH: Dispatch<BatchKernel<i8>> = {
         #[cfg(target_arch = "aarch64")]
         {
-            &[arm::DOT_I8_BATCH_DOTPROD, DOT_I8_BATCH_SCALAR]
+            &[arm::DOT_I8_BATCH_DOTPROD, arm::DOT_I8_BATCH_NEON, DOT_I8_BATCH_SCALAR]
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -50,7 +50,7 @@ lance_core::dispatch! {
     static L2_I8_BATCH: Dispatch<BatchKernel<i8>> = {
         #[cfg(target_arch = "aarch64")]
         {
-            &[arm::L2_I8_BATCH_DOTPROD, L2_I8_BATCH_SCALAR]
+            &[arm::L2_I8_BATCH_DOTPROD, arm::L2_I8_BATCH_NEON, L2_I8_BATCH_SCALAR]
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -63,7 +63,7 @@ lance_core::dispatch! {
     static COSINE_I8_BATCH: Dispatch<BatchKernel<i8>> = {
         #[cfg(target_arch = "aarch64")]
         {
-            &[arm::COSINE_I8_BATCH_DOTPROD, COSINE_I8_BATCH_SCALAR]
+            &[arm::COSINE_I8_BATCH_DOTPROD, arm::COSINE_I8_BATCH_NEON, COSINE_I8_BATCH_SCALAR]
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -247,6 +247,47 @@ mod arm {
         dot_and_norm_i8_chunk_scalar, dot_from_sum, dot_i8_chunk_scalar, l2_from_terms,
     };
 
+    // Each product fits in i16, but a pair of (-128 * -128) products does not.
+    // Widen before adding adjacent products. The batch loops bound each sum to 2^30.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    pub(super) fn dot_and_norm_i8_chunk_neon(a: &[i8], b: &[i8]) -> DotAndNorm {
+        let len = a.len().min(b.len());
+        let (left, mut left_tail) = a[..len].as_chunks::<16>();
+        let (right, mut right_tail) = b[..len].as_chunks::<16>();
+        let mut dot = vdupq_n_s32(0);
+        let mut norm = vdupq_n_s32(0);
+        for (left, right) in left.iter().zip(right) {
+            // SAFETY: Each array contains 16 bytes and NEON permits unaligned loads.
+            let (x, y) = unsafe { (vld1q_s8(left.as_ptr()), vld1q_s8(right.as_ptr())) };
+            let (xl, yl) = (vget_low_s8(x), vget_low_s8(y));
+            dot = vpadalq_s16(dot, vmull_s8(xl, yl));
+            norm = vpadalq_s16(norm, vmull_s8(yl, yl));
+            dot = vpadalq_s16(dot, vmull_high_s8(x, y));
+            norm = vpadalq_s16(norm, vmull_high_s8(y, y));
+        }
+        if left_tail.len() >= 8 {
+            // SAFETY: Both tails have the same length and at least eight bytes.
+            let (x, y) = unsafe { (vld1_s8(left_tail.as_ptr()), vld1_s8(right_tail.as_ptr())) };
+            dot = vpadalq_s16(dot, vmull_s8(x, y));
+            norm = vpadalq_s16(norm, vmull_s8(y, y));
+            left_tail = &left_tail[8..];
+            right_tail = &right_tail[8..];
+        }
+        let tail = dot_and_norm_i8_chunk_scalar(left_tail, right_tail);
+        DotAndNorm {
+            dot: vaddvq_s32(dot).wrapping_add(tail.dot),
+            norm_b_sq: (vaddvq_s32(norm) as u32).wrapping_add(tail.norm_b_sq),
+        }
+    }
+
+    // Inlining lets LLVM discard the norm when only the dot product is needed.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    pub(super) fn dot_i8_chunk_neon(a: &[i8], b: &[i8]) -> i32 {
+        dot_and_norm_i8_chunk_neon(a, b).dot
+    }
+
     /// NEON SDOT path: 64 elements/iter with four accumulators, then 16 elements/iter.
     #[target_feature(enable = "dotprod")]
     #[inline]
@@ -329,6 +370,52 @@ mod arm {
         DotAndNorm {
             dot: vaddvq_s32(acc_dot).wrapping_add(tail.dot),
             norm_b_sq: (vaddvq_s32(acc_nb) as u32).wrapping_add(tail.norm_b_sq),
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) DOT_I8_BATCH_NEON: BatchKernel<i8>)]
+        pub(super) fn dot_i8_batch_neon(query: &[i8], batch: &[i8], dim: usize, out: &mut [f32]) {
+            dot_batch_body!(query, batch, dim, out, dot_i8_chunk_neon);
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) L2_I8_BATCH_NEON: BatchKernel<i8>)]
+        pub(super) fn l2_i8_batch_neon(query: &[i8], batch: &[i8], dim: usize, out: &mut [f32]) {
+            // Avoid setting up two accumulators per row without a full 16-byte block.
+            if dim < 16 {
+                return super::l2_i8_batch_scalar(query, batch, dim, out);
+            }
+            l2_batch_body!(
+                query,
+                batch,
+                dim,
+                out,
+                dot_i8_chunk_neon,
+                dot_and_norm_i8_chunk_neon
+            );
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) COSINE_I8_BATCH_NEON: BatchKernel<i8>)]
+        pub(super) fn cosine_i8_batch_neon(query: &[i8], batch: &[i8], dim: usize, out: &mut [f32]) {
+            // Use the same short-row path as L2 for the fused dot and norm.
+            if dim < 16 {
+                return super::cosine_i8_batch_scalar(query, batch, dim, out);
+            }
+            cosine_batch_body!(
+                query,
+                batch,
+                dim,
+                out,
+                dot_i8_chunk_neon,
+                dot_and_norm_i8_chunk_neon
+            );
         }
     }
 
@@ -513,7 +600,8 @@ mod tests {
     #[test]
     fn batch_kernels_match_reference_and_f32_across_dims_and_patterns() {
         const DIMS: &[usize] = &[
-            1, 3, 7, 15, 16, 31, 32, 50, 63, 64, 65, 127, 128, 130, 255, 256, 384, 1024, 1536,
+            1, 3, 7, 8, 15, 16, 17, 24, 31, 32, 50, 63, 64, 65, 127, 128, 130, 255, 256, 384, 1024,
+            1536,
         ];
         for &dim in DIMS {
             let alt = |first: i8, second: i8| {
@@ -708,6 +796,40 @@ mod tests {
                         1e-6,
                         &format!("{} dim={dim} row={i}", candidate.name()),
                     );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn aarch64_neon_selection_and_chunk_parity() {
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            return;
+        }
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            assert_eq!(
+                DOT_I8_BATCH.selected().name(),
+                arm::DOT_I8_BATCH_NEON.name()
+            );
+            assert_eq!(L2_I8_BATCH.selected().name(), arm::L2_I8_BATCH_NEON.name());
+            assert_eq!(
+                COSINE_I8_BATCH.selected().name(),
+                arm::COSINE_I8_BATCH_NEON.name()
+            );
+        }
+
+        let n = I8_I32_ACCUMULATOR_MAX_LEN;
+        let a = random_i8(n + 1, 7);
+        let b = random_i8(n + 3, 11);
+        let min = vec![i8::MIN; n];
+        for len in (0..=128).chain([n - 1, n]) {
+            for (x, y) in [(&a[1..1 + len], &b[3..3 + len]), (&min[..len], &min[..len])] {
+                let expected = dot_and_norm_i8_chunk_scalar(x, y);
+                // SAFETY: NEON was detected above, including on DOTPROD hosts.
+                unsafe {
+                    assert_eq!(arm::dot_i8_chunk_neon(x, y), expected.dot, "len={len}");
+                    assert_eq!(arm::dot_and_norm_i8_chunk_neon(x, y), expected, "len={len}");
                 }
             }
         }
