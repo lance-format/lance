@@ -971,6 +971,21 @@ async fn test_optimize_indices_vector_catchup_all_types(
     assert_eq!(dataset.manifest.version, v1 + 1);
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();
     assert_eq!(v0_fri_version_count(&dataset).await, 0);
+    let merged_res = dataset
+        .scan()
+        .nearest("vec", &query, 10)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(merged_res.num_rows(), 10);
+    for &id in merged_res["id"].as_primitive::<Int32Type>().values() {
+        assert_ne!(
+            id % 10,
+            0,
+            "deleted row {id} leaked into merged ANN results"
+        );
+    }
 }
 
 /// Vector `SingleSegmentRebalance` and `lance.vector_index.row_addr_domain="false"`
@@ -1033,6 +1048,27 @@ async fn test_optimize_indices_vector_single_segment_rebalance_and_row_addr_doma
             v0_fri_version_count(&dataset).await,
             0,
             "row_addr_domain=false after index creation must still catch up and drain FRI"
+        );
+        let query = Float32Array::from(vec![0.25f32; 8]);
+        let indexed = dataset
+            .scan()
+            .nearest("vec", &query, 10)
+            .unwrap()
+            .nprobes(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let flat = dataset
+            .scan()
+            .nearest("vec", &query, 10)
+            .unwrap()
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            indexed["id"].as_primitive::<Int32Type>().values(),
+            flat["id"].as_primitive::<Int32Type>().values()
         );
     }
 
@@ -1119,6 +1155,27 @@ async fn test_optimize_indices_vector_single_segment_rebalance_and_row_addr_doma
             v0_fri_version_count(&dataset).await,
             0,
             "SingleSegmentRebalance + catch-up must advance watermarks and drain FRI"
+        );
+        let query = Float32Array::from(vec![0.25f32; 8]);
+        let indexed = dataset
+            .scan()
+            .nearest("vec", &query, 10)
+            .unwrap()
+            .nprobes(64)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let flat = dataset
+            .scan()
+            .nearest("vec", &query, 10)
+            .unwrap()
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            indexed["id"].as_primitive::<Int32Type>().values(),
+            flat["id"].as_primitive::<Int32Type>().values()
         );
     }
 }

@@ -16,12 +16,16 @@ use crate::index::frag_reuse::{
     open_frag_reuse_index,
 };
 use crate::index::frag_reuse_reader::{CachedMapping, open_mapping};
+use crate::index::frag_reuse_with_stable_row_ids::{
+    has_frag_reuse_with_stable_row_ids, is_hidden_by_frag_reuse,
+};
 use crate::index::lifecycle::DerivedIndexListing;
 use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
 use crate::index::optimize::{
     IndexSegmentResult, is_consolidation, optimizable_indices, optimization_unavailable_reason,
     verified_zone_coverage,
 };
+use crate::index::segment::index_is_usable;
 use crate::{Dataset, index};
 use lance_core::Error;
 use lance_core::utils::address::RowAddress;
@@ -1146,6 +1150,15 @@ pub(crate) async fn plan_and_build_frag_reuse_catchup(
     else {
         return Ok((Vec::new(), Vec::new(), HashSet::new()));
     };
+    if has_frag_reuse_with_stable_row_ids(&dataset.manifest, &raw_indices)
+        && raw_indices.iter().any(is_hidden_by_frag_reuse)
+    {
+        log::warn!(
+            "Skipping deferred fragment-reuse catch-up: dataset uses stable row IDs with \
+             incompatible legacy indices hidden by the fragment reuse index"
+        );
+        return Ok((Vec::new(), Vec::new(), HashSet::new()));
+    }
 
     enum FriSnapshot<'a> {
         V0(lance_index::frag_reuse::CompactFragReuseIndex),
@@ -1177,8 +1190,13 @@ pub(crate) async fn plan_and_build_frag_reuse_catchup(
         .iter()
         .flat_map(|result| result.replaces.iter().copied())
         .collect();
+    let usable_raw_indices: Vec<IndexMetadata> = raw_indices
+        .iter()
+        .filter(|segment| index_is_usable(segment))
+        .cloned()
+        .collect();
     let candidates: Vec<(String, Vec<&IndexMetadata>)> =
-        optimizable_indices(raw_indices.as_slice(), options)?
+        optimizable_indices(usable_raw_indices.as_slice(), options)?
             .into_iter()
             .filter(|(_, segments)| {
                 segments
