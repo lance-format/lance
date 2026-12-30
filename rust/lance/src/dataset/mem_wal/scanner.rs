@@ -546,10 +546,10 @@ pub(in crate::dataset::mem_wal) fn normalize_vector_query_to_fsl(
                 }
                 if fsl.value_length() != shape.dim {
                     return Err(Error::invalid_input(format!(
-                        "query vector dimension {} does not match column '{}' dimension {}",
+                        "query vector dimension {} does not match column dimension {} for '{}'",
                         fsl.value_length(),
-                        column,
-                        shape.dim
+                        shape.dim,
+                        column
                     )));
                 }
                 fsl.value(0)
@@ -563,10 +563,10 @@ pub(in crate::dataset::mem_wal) fn normalize_vector_query_to_fsl(
             _ => {
                 if query.len() != dim {
                     return Err(Error::invalid_input(format!(
-                        "query vector dimension {} does not match column '{}' dimension {}",
+                        "query vector dimension {} does not match column dimension {} for '{}'",
                         query.len(),
-                        column,
-                        shape.dim
+                        shape.dim,
+                        column
                     )));
                 }
                 query.slice(0, query.len())
@@ -578,10 +578,10 @@ pub(in crate::dataset::mem_wal) fn normalize_vector_query_to_fsl(
                 let fsl = query.as_fixed_size_list();
                 if fsl.value_length() != shape.dim {
                     return Err(Error::invalid_input(format!(
-                        "query vector dimension {} does not match column '{}' dimension {}",
+                        "query vector dimension {} does not match column dimension {} for '{}'",
                         fsl.value_length(),
-                        column,
-                        shape.dim
+                        shape.dim,
+                        column
                     )));
                 }
                 // FixedSizeListArray slicing also slices its child values buffer.
@@ -592,10 +592,10 @@ pub(in crate::dataset::mem_wal) fn normalize_vector_query_to_fsl(
             _ => {
                 if query.len() != dim {
                     return Err(Error::invalid_input(format!(
-                        "query vector dimension {} does not match column '{}' dimension {}",
+                        "query vector dimension {} does not match column dimension {} for '{}'",
                         query.len(),
-                        column,
-                        shape.dim
+                        shape.dim,
+                        column
                     )));
                 }
                 query.slice(0, query.len())
