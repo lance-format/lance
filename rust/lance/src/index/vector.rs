@@ -1304,6 +1304,7 @@ pub(crate) async fn build_distributed_vector_index(
     params: &VectorIndexParams,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     fragment_ids: &[u32],
+    address_domain: bool,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<(Uuid, Vec<IndexFile>)> {
     lance_index::resources::admission::check_unscoped_index_build("distributed vector build")?;
@@ -1317,7 +1318,6 @@ pub(crate) async fn build_distributed_vector_index(
         Some(fragment_ids),
     )
     .await?;
-    let address_domain = vector_build_stores_row_addrs(dataset, params);
     let stages = &params.stages;
 
     let ivf_centroids = ivf_params
@@ -4142,6 +4142,7 @@ mod tests {
             &params,
             None,
             &[fragment_id],
+            false,
             noop_progress(),
         )
         .await
@@ -4988,6 +4989,7 @@ mod tests {
             &params,
             None,
             &[invalid_id],
+            false,
             noop_progress(),
         )
         .await;
@@ -5041,6 +5043,7 @@ mod tests {
             &params,
             None,
             &fragments,
+            false,
             noop_progress(),
         )
         .await
@@ -5096,6 +5099,7 @@ mod tests {
             &params,
             None,
             &[],
+            false,
             noop_progress(),
         )
         .await;
@@ -5240,6 +5244,7 @@ mod tests {
             &params,
             None,
             &[valid_id],
+            false,
             noop_progress(),
         )
         .await;

@@ -722,6 +722,7 @@ fn execute_segment<'a>(
                             vec_params,
                             fri,
                             fragments,
+                            address_domain,
                             progress.clone(),
                         ))
                         .await?;
