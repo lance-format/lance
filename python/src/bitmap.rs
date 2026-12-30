@@ -393,31 +393,46 @@ impl PyBitmap {
 
     /// Add all values from an iterable, cloning the underlying bitmap first
     /// if it is shared with another `Bitmap`.
-    fn update(&mut self, values: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn update(mut slf: PyRefMut<'_, Self>, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        // Extracting the receiver as an operand would borrow it a second time.
+        if slf.as_ptr() == values.as_ptr() {
+            return Ok(());
+        }
         let other = required_operand(values)?;
-        *Arc::make_mut(&mut self.0) |= &*other;
+        *Arc::make_mut(&mut slf.0) |= &*other;
         Ok(())
     }
 
-    fn __ior__(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.update(other)
+    fn __ior__(slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        Self::update(slf, other)
     }
 
-    fn __iand__(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __iand__(mut slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        if slf.as_ptr() == other.as_ptr() {
+            return Ok(());
+        }
         let other = required_operand(other)?;
-        *Arc::make_mut(&mut self.0) &= &*other;
+        *Arc::make_mut(&mut slf.0) &= &*other;
         Ok(())
     }
 
-    fn __isub__(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __isub__(mut slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        if slf.as_ptr() == other.as_ptr() {
+            slf.0 = Arc::default();
+            return Ok(());
+        }
         let other = required_operand(other)?;
-        *Arc::make_mut(&mut self.0) -= &*other;
+        *Arc::make_mut(&mut slf.0) -= &*other;
         Ok(())
     }
 
-    fn __ixor__(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __ixor__(mut slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        if slf.as_ptr() == other.as_ptr() {
+            slf.0 = Arc::default();
+            return Ok(());
+        }
         let other = required_operand(other)?;
-        *Arc::make_mut(&mut self.0) ^= &*other;
+        *Arc::make_mut(&mut slf.0) ^= &*other;
         Ok(())
     }
 

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, RecordBatch, cast::AsArray};
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
@@ -27,7 +27,9 @@ use super::exec::{
 };
 use crate::dataset::mem_wal::index::{FtsQueryExpr, IndexedFilter, MemTableVisibility};
 use crate::dataset::mem_wal::scanner::{
-    SearchQuery, SearchState, exec::validate_pk_types, parse_filter_expr, validate_nearest_query,
+    SearchQuery, SearchState, exec::validate_pk_types, normalize_vector_query_to_fsl,
+    parse_filter_expr, reject_unresolved_multivector_query, resolve_field_in_schema,
+    resolve_vector_column_shape, validate_nearest_query, validate_vector_distance_type,
 };
 
 use crate::dataset::mem_wal::index::IndexStore;
@@ -747,25 +749,13 @@ impl MemTableScanner {
     /// * `k` - Number of nearest neighbors to return.
     pub fn nearest(&mut self, column: &str, query: &dyn Array, k: usize) -> Result<&mut Self> {
         validate_nearest_query(query, k)?;
-        let mut query_vector = query.slice(0, query.len());
-        if let Ok(field) = self.schema.field_with_name(column)
-            && let DataType::FixedSizeList(item, dim) = field.data_type()
-            && item.data_type() == &DataType::Float16
-        {
-            use crate::dataset::mem_wal::scanner::{coerce_f16_fsl_query, coerce_f16_query};
-
-            query_vector = if let Some(fsl) = query.as_fixed_size_list_opt() {
-                Arc::new(coerce_f16_fsl_query(fsl, *dim)?)
+        let query_vector: Arc<dyn Array> =
+            if resolve_field_in_schema(&self.schema, column).is_some() {
+                let shape = resolve_vector_column_shape(&self.schema, column)?;
+                Arc::new(normalize_vector_query_to_fsl(query, &shape, column)?)
             } else {
-                if query.len() != *dim as usize {
-                    return Err(Error::invalid_input(format!(
-                        "query vector dimension {} does not match column dimension {dim}",
-                        query.len()
-                    )));
-                }
-                coerce_f16_query(query_vector)?
+                query.slice(0, query.len())
             };
-        }
         self.search.set_vector(VectorQuery {
             column: column.to_string(),
             query_vector,
@@ -1373,8 +1363,33 @@ impl MemTableScanner {
         // `SupersededLog` and the answering index natively filters superseded
         // rows. Raw scans (`pk_columns.is_none()`) leave `dedup_pk = false` so
         // superseded rows are always retained.
-        let mem_query = query.mem_query()?;
-        let answering_index = self.indexes.index_answering(&query.column, &mem_query);
+        // Resolve column shape and validate query + metric eagerly so empty
+        // memtables fail closed on unsupported metrics/shapes, and skip HNSW
+        // lookup for multivector columns (HnswMemIndex only indexes
+        // FixedSizeList).
+        let column_shape = if resolve_field_in_schema(&self.schema, &query.column).is_some() {
+            let shape = resolve_vector_column_shape(&self.schema, &query.column)?;
+            let normalized =
+                normalize_vector_query_to_fsl(query.query_vector.as_ref(), &shape, &query.column)?;
+            validate_vector_distance_type(
+                query.distance_type.unwrap_or(DistanceType::L2),
+                &shape,
+                &normalized.value_type(),
+            )?;
+            Some(shape)
+        } else {
+            reject_unresolved_multivector_query(query.query_vector.as_ref(), &query.column)?;
+            None
+        };
+        let is_multivector = column_shape
+            .as_ref()
+            .is_some_and(|shape| shape.is_multivector);
+        let answering_index = if is_multivector {
+            None
+        } else {
+            let mem_query = query.mem_query()?;
+            self.indexes.index_answering(&query.column, &mem_query)
+        };
         let dedup_pk = pk_columns.is_some();
         let hnsw_safe_with_pk = pk_columns
             .as_ref()
@@ -1423,7 +1438,8 @@ impl MemTableScanner {
             )?
             .with_filter(filter_predicate)
             .with_pk_columns(pk_columns)
-            .with_indexes(self.indexes.clone());
+            .with_indexes(self.indexes.clone())
+            .with_column_shape(column_shape);
             // Rank only the rows a filtered scan would read, via the same
             // index/leftover split of the filter.
             if self.use_index

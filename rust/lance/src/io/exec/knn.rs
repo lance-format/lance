@@ -5835,6 +5835,96 @@ mod tests {
         ));
     }
 
+    /// Compaction never reuses fragment ids, so a compacted table always builds
+    /// the restricted prefilter: fragment ids alone cannot prove that no index
+    /// still physically holds entries of a retired fragment. The partition check
+    /// must still see that every stored row is live and drop the filter, while a
+    /// stored entry of a retired fragment keeps it.
+    #[tokio::test]
+    async fn test_compacted_table_keeps_partition_fast_path() {
+        const ROWS_PER_FRAGMENT: u64 = 2048;
+        let data = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(4)),
+            )
+            .into_reader_rows(RowCount::from(ROWS_PER_FRAGMENT), BatchCount::from(3));
+        let mut dataset = Dataset::write(
+            data,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 3);
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vector_idx".to_owned()),
+                &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+                true,
+            )
+            .await
+            .unwrap();
+        crate::dataset::optimize::compact_files(&mut dataset, Default::default(), None)
+            .await
+            .unwrap();
+        let live = dataset.fragment_bitmap().as_ref().clone();
+        assert_eq!(live.iter().collect::<Vec<_>>(), vec![3]);
+        let indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].fragment_bitmap.as_ref(), Some(&live));
+        let dataset = Arc::new(dataset);
+        assert!(DatasetPreFilter::has_deletion_or_ownership_mask(
+            &dataset, &indices
+        ));
+
+        let base = Arc::new(DatasetPreFilter::new(dataset.clone(), &indices, None));
+        base.wait_for_ready().await.unwrap();
+        let prefilter = SegmentFilter::load(
+            &dataset,
+            &indices[0],
+            base,
+            ResultRestriction::for_indices(&indices),
+        )
+        .await
+        .unwrap()
+        .prefilter;
+        prefilter.wait_for_ready().await.unwrap();
+        assert!(prefilter.needs_partition_row_ids());
+        let stored = (0..3 * ROWS_PER_FRAGMENT)
+            .map(|offset| 3_u64 << 32 | offset)
+            .collect::<RowAddrTreeMap>();
+        assert!(prefilter.is_empty_for(&stored));
+        let mut with_retired_entry = stored;
+        with_retired_entry.insert(0);
+        assert!(!prefilter.is_empty_for(&with_retired_entry));
+
+        let query = Float32Array::from(vec![0.5; 4]);
+        let mut scanner = dataset.scan();
+        scanner
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .project(&Vec::<String>::new())
+            .unwrap()
+            .with_row_id();
+        let indexed = scanner.try_into_batch().await.unwrap();
+        let mut scanner = dataset.scan();
+        scanner
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .use_index(false)
+            .project(&Vec::<String>::new())
+            .unwrap()
+            .with_row_id();
+        let flat = scanner.try_into_batch().await.unwrap();
+        assert_eq!(&indexed["_rowid"], &flat["_rowid"]);
+    }
+
     #[tokio::test]
     async fn test_append_only_deltas_keep_empty_prefilter_fast_path() {
         let first = lance_datagen::gen_batch()

@@ -2285,19 +2285,55 @@ impl IndexReader for V1IndexReader {
     }
 }
 
+tokio::task_local! {
+    /// Per-query I/O stats recorder scoped around scalar index loads and
+    /// expression-driven searches (`eval_search`), so cold opens, speculative
+    /// footer prefetches, and lazy unbound index-file reads attribute I/O to
+    /// the executing query without storing per-query state on cached index
+    /// stores or cached `IndexReader`s.
+    static ACTIVE_INDEX_IO_STATS: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>;
+}
+
+pub(crate) fn active_index_io_stats()
+-> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+    ACTIVE_INDEX_IO_STATS.try_with(Arc::clone).ok()
+}
+
+pub(crate) async fn scope_index_io_stats<F: std::future::Future>(
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    future: F,
+) -> F::Output {
+    match io_stats {
+        Some(stats) => ACTIVE_INDEX_IO_STATS.scope(stats, future).await,
+        None => future.await,
+    }
+}
+
 /// Newtype wrapper to allow implementing IndexReader for CurrentFileReader (a foreign type),
-/// carrying the precharged whole-file `SmallReader` buffer size when `file_size <= block_size`.
-pub(super) struct CurrentIndexReader(CurrentFileReader, usize);
+/// carrying the precharged whole-file `SmallReader` buffer size when `file_size <= block_size`
+/// and whether `self.0` already has an explicit per-query `IoStatsRecorder` bound.
+pub(super) struct CurrentIndexReader(CurrentFileReader, usize, bool);
 
 impl CurrentIndexReader {
-    fn from_reader(reader: CurrentFileReader, storage: &Storage) -> Self {
+    fn from_reader_with_io_stats(
+        reader: CurrentFileReader,
+        storage: &Storage,
+        has_explicit_io_stats: bool,
+    ) -> Self {
         let file_size = reader.metadata().file_size();
         let small_reader_retained_bytes = if file_size <= storage.block_size() as u64 {
             usize::try_from(file_size).unwrap_or(usize::MAX)
         } else {
             0
         };
-        Self(reader, small_reader_retained_bytes)
+        Self(reader, small_reader_retained_bytes, has_explicit_io_stats)
+    }
+
+    fn reader_for_io(&self) -> Option<CurrentFileReader> {
+        (!self.2)
+            .then(active_index_io_stats)
+            .flatten()
+            .map(|stats| self.0.with_io_stats(stats))
     }
 }
 
@@ -2680,7 +2716,9 @@ impl CurrentIndexReader {
         range: Range<usize>,
         projection: &[&str],
     ) -> Result<Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
-        self.0
+        let scoped = self.reader_for_io();
+        let base_reader = scoped.as_ref().unwrap_or(&self.0);
+        base_reader
             .read_stream_projected_with_inline_decode(
                 ReadBatchParams::Range(range),
                 1,
@@ -2760,8 +2798,12 @@ impl CurrentIndexReader {
                 runs.push(range);
             }
         }
-        let admitted_reader = self.0.admit_flat_index_ranges(&runs, &projection).await?;
-        let reader = admitted_reader.as_ref().unwrap_or(&self.0);
+        let scoped = self.reader_for_io();
+        let base_reader = scoped.as_ref().unwrap_or(&self.0);
+        let admitted_reader = base_reader
+            .admit_flat_index_ranges(&runs, &projection)
+            .await?;
+        let reader = admitted_reader.as_ref().unwrap_or(base_reader);
         let params = match runs.as_slice() {
             [run] => ReadBatchParams::Range(run.clone()),
             _ => ReadBatchParams::Ranges(
@@ -2867,7 +2909,7 @@ impl IndexReader for CurrentIndexReader {
         &self,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
     ) -> Option<Arc<dyn IndexReader>> {
-        Some(Arc::new(Self(self.0.with_io_stats(stats), self.1)))
+        Some(Arc::new(Self(self.0.with_io_stats(stats), self.1, true)))
     }
 
     fn metadata_cache(&self) -> Option<WeakLanceCache> {
@@ -2878,7 +2920,7 @@ impl IndexReader for CurrentIndexReader {
         Ok(self
             .0
             .with_decode_budget(bytes)?
-            .map(|reader| Arc::new(Self(reader, self.1)) as Arc<dyn IndexReader>))
+            .map(|reader| Arc::new(Self(reader, self.1, self.2)) as Arc<dyn IndexReader>))
     }
 
     async fn try_prepare_binary_value(
@@ -2897,8 +2939,9 @@ impl IndexReader for CurrentIndexReader {
         let [column_index] = projection.column_indices.as_slice() else {
             return Ok(None);
         };
-        Ok(self
-            .0
+        let scoped = self.reader_for_io();
+        let base_reader = scoped.as_ref().unwrap_or(&self.0);
+        Ok(base_reader
             .try_prepare_binary_value(*column_index as usize, row)
             .await?
             .map(|value| Arc::new(LanceBinaryReader(value)) as Arc<dyn IndexBinaryReader>))
@@ -2969,7 +3012,9 @@ impl IndexReader for CurrentIndexReader {
     }
 
     async fn read_global_buffer(&self, n: u32) -> Result<Bytes> {
-        CurrentFileReader::read_global_buffer(&self.0, n).await
+        let scoped = self.reader_for_io();
+        let base_reader = scoped.as_ref().unwrap_or(&self.0);
+        CurrentFileReader::read_global_buffer(base_reader, n).await
     }
 
     async fn read_range(
@@ -2985,11 +3030,12 @@ impl IndexReader for CurrentIndexReader {
         }
         let rows = range.len();
         let batch_size = u32::try_from(rows).unwrap_or(u32::MAX);
-        let admitted_reader = self
-            .0
+        let scoped = self.reader_for_io();
+        let base_reader = scoped.as_ref().unwrap_or(&self.0);
+        let admitted_reader = base_reader
             .admit_flat_index_ranges(std::slice::from_ref(&range), &projection)
             .await?;
-        let reader = admitted_reader.as_ref().unwrap_or(&self.0);
+        let reader = admitted_reader.as_ref().unwrap_or(base_reader);
         let mut batches = reader
             .read_stream_projected(
                 ReadBatchParams::Range(range),
@@ -3060,8 +3106,12 @@ impl IndexReader for CurrentIndexReader {
             return empty_batch();
         }
         let projection = self.resolve_projection(projection)?;
-        let admitted_reader = self.0.admit_flat_index_ranges(ranges, &projection).await?;
-        let reader = admitted_reader.as_ref().unwrap_or(&self.0);
+        let scoped = self.reader_for_io();
+        let base_reader = scoped.as_ref().unwrap_or(&self.0);
+        let admitted_reader = base_reader
+            .admit_flat_index_ranges(ranges, &projection)
+            .await?;
+        let reader = admitted_reader.as_ref().unwrap_or(base_reader);
         // `DecodeBatchScheduler::schedule_ranges` requires sorted,
         // non-overlapping ranges; sort internally and permute the
         // result back to caller order so callers don't have to know.
@@ -3143,7 +3193,9 @@ impl IndexReader for CurrentIndexReader {
         // (only the final batch is shorter), so the stream is page-aligned with
         // `read_record_batch` when the range starts on a page boundary.
         let batch_size = u32::try_from(batch_size.max(1)).unwrap_or(u32::MAX);
-        self.0
+        let scoped = self.reader_for_io();
+        let base_reader = scoped.as_ref().unwrap_or(&self.0);
+        base_reader
             .read_stream_projected(
                 ReadBatchParams::Range(range),
                 batch_size,
@@ -3167,7 +3219,11 @@ impl IndexReader for CurrentIndexReader {
     }
 
     fn with_batch_size_bytes(&self, bytes: u64) -> Option<Arc<dyn IndexReader>> {
-        Some(Arc::new(Self(self.0.with_batch_size_bytes(bytes), self.1)))
+        Some(Arc::new(Self(
+            self.0.with_batch_size_bytes(bytes),
+            self.1,
+            self.2,
+        )))
     }
 
     fn guarantees_byte_splitting(&self) -> bool {
@@ -3366,6 +3422,7 @@ impl LanceIndexStore {
         path: Path,
         metadata: Arc<CachedFileMetadata>,
         options: FileReaderOptions,
+        has_explicit_io_stats: bool,
     ) -> Result<Arc<CurrentIndexReader>> {
         let io = Arc::new(
             LanceEncodingsIo::new(file_scheduler).with_read_chunk_size(options.read_chunk_size),
@@ -3380,9 +3437,10 @@ impl LanceIndexStore {
             options,
         )
         .await?;
-        Ok(Arc::new(CurrentIndexReader::from_reader(
+        Ok(Arc::new(CurrentIndexReader::from_reader_with_io_stats(
             reader,
             &self.storage,
+            has_explicit_io_stats,
         )))
     }
 
@@ -3418,7 +3476,7 @@ impl LanceIndexStore {
                 .open_file_with_priority(&path, self.io_priority, &known_size)
                 .await?;
             let reader = self
-                .open_current_with_metadata(base_file_scheduler, path, metadata, options)
+                .open_current_with_metadata(base_file_scheduler, path, metadata, options, false)
                 .await?;
             return Ok(Some(reader));
         }
@@ -3451,6 +3509,10 @@ impl LanceIndexStore {
         let prefetch_file_scheduler = prefetch_scheduler
             .open_reader(guarded)
             .with_priority(self.io_priority);
+        let prefetch_file_scheduler = match active_index_io_stats() {
+            Some(stats) => prefetch_file_scheduler.with_io_stats(stats),
+            None => prefetch_file_scheduler,
+        };
         let prefetch_file_scheduler = if let Some(&recorded_size) = self.file_sizes.get(name)
             && let Some(read_size) = self.validated_metadata_read_size(
                 name,
@@ -3480,8 +3542,8 @@ impl LanceIndexStore {
                     .await;
                 // Drop `reader` / `prefetch_scheduler` before rebinding bare `inner`
                 // onto `self.scheduler` so `SmallReader`'s already-downloaded bytes
-                // are preserved without retaining `PermitGuardedReader` or the
-                // isolated scheduler.
+                // are preserved without retaining `PermitGuardedReader`, any
+                // per-query `IoStatsRecorder`, or the isolated scheduler.
                 drop(reader);
                 drop(prefetch_scheduler);
                 let base_file_scheduler = self
@@ -3489,7 +3551,7 @@ impl LanceIndexStore {
                     .open_reader(inner)
                     .with_priority(self.io_priority);
                 let rebound = self
-                    .open_current_with_metadata(base_file_scheduler, path, metadata, options)
+                    .open_current_with_metadata(base_file_scheduler, path, metadata, options, false)
                     .await?;
                 Ok(Some(rebound))
             }
@@ -3502,6 +3564,10 @@ impl LanceIndexStore {
         open_io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
         bind_returned_reader: bool,
     ) -> Result<OpenedIndexFile> {
+        let (open_io_stats, bind_returned_reader) = match open_io_stats {
+            Some(stats) => (Some(stats), bind_returned_reader),
+            None => (active_index_io_stats(), false),
+        };
         let path = self.index_file_path(name)?;
         // Use cached file size if available, otherwise unknown (requires HEAD call)
         let cached_size = self
@@ -3543,13 +3609,20 @@ impl LanceIndexStore {
             && let Some(metadata) = self.scoped_metadata_cache.get_with_key(&metadata_key).await
         {
             self.record_opened_file_metadata(name, summarize_file_metadata(&metadata));
-            let reader_scheduler = if bind_returned_reader {
-                open_file_scheduler
-            } else {
-                base_file_scheduler
-            };
+            let (reader_scheduler, has_explicit_io_stats) =
+                if bind_returned_reader && open_io_stats.is_some() {
+                    (open_file_scheduler, true)
+                } else {
+                    (base_file_scheduler, false)
+                };
             let reader = self
-                .open_current_with_metadata(reader_scheduler, path, metadata, options)
+                .open_current_with_metadata(
+                    reader_scheduler,
+                    path,
+                    metadata,
+                    options,
+                    has_explicit_io_stats,
+                )
                 .await?;
             return Ok(OpenedIndexFile::Current(reader));
         }
@@ -3603,7 +3676,11 @@ impl LanceIndexStore {
                 self.record_opened_file_metadata(name, summarize_file_metadata(reader.metadata()));
                 if self.payload_read_budget.is_some() {
                     return Ok(OpenedIndexFile::Current(Arc::new(
-                        CurrentIndexReader::from_reader(reader, &self.storage),
+                        CurrentIndexReader::from_reader_with_io_stats(
+                            reader,
+                            &self.storage,
+                            open_io_stats.is_some(),
+                        ),
                     )));
                 }
                 let metadata = reader.metadata().clone();
@@ -3616,12 +3693,22 @@ impl LanceIndexStore {
                     // rebuild a zero-I/O handle on the unbound base scheduler so no
                     // per-request recorder is retained.
                     let unbound = self
-                        .open_current_with_metadata(base_file_scheduler, path, metadata, options)
+                        .open_current_with_metadata(
+                            base_file_scheduler,
+                            path,
+                            metadata,
+                            options,
+                            false,
+                        )
                         .await?;
                     return Ok(OpenedIndexFile::Current(unbound));
                 }
                 Ok(OpenedIndexFile::Current(Arc::new(
-                    CurrentIndexReader::from_reader(reader, &self.storage),
+                    CurrentIndexReader::from_reader_with_io_stats(
+                        reader,
+                        &self.storage,
+                        open_io_stats.is_some() && bind_returned_reader,
+                    ),
                 )))
             }
         }
@@ -6529,7 +6616,7 @@ mod tests {
                 },
             )
             .await?;
-            let reader = CurrentIndexReader(reader, 0);
+            let reader = CurrentIndexReader(reader, 0, false);
             let split = reader.read_range_stream(0..4, None, 4, 1).await?;
             assert!(split.try_collect::<Vec<_>>().await?.len() > 1);
             Arc::new(reader)

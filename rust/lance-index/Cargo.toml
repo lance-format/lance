@@ -215,5 +215,9 @@ name = "inverted_request_cache"
 harness = false
 
 [[bench]]
+name = "fts_prewarm_cache_size"
+harness = false
+
+[[bench]]
 name = "minhash_lsh"
 harness = false

@@ -34,7 +34,10 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, types::Float32Type};
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, GenericListArray, OffsetSizeTrait, cast::AsArray,
+    types::Float32Type,
+};
 use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion::common::ToDFSchema;
 use datafusion::execution::context::SessionState;
@@ -50,6 +53,7 @@ use lance_core::{Error, Result};
 use lance_datafusion::logical_expr::resolve_comparisons;
 use lance_datafusion::planner::resolve_column;
 use lance_datafusion::udf::{balance_filter_chains, register_functions};
+use lance_linalg::distance::DistanceType;
 
 mod block_list;
 mod builder;
@@ -81,7 +85,10 @@ pub use point_lookup::LsmPointLookupPlanner;
 pub use projection::DISTANCE_COLUMN;
 pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer, sstable_dataset_builder};
 pub use vector_search::LsmVectorSearchPlanner;
-pub(crate) use vector_search::eligible_fsl_mask;
+pub(in crate::dataset::mem_wal) use vector_search::{
+    collect_eligible_multivector_indices, eligible_fsl_mask, resolve_field_in_schema,
+    resolve_vector_with_parent_nulls,
+};
 
 /// Rewrite Blob v2 fields in an Arrow schema to their `Dataset::scan()`
 /// descriptor view, preserving nullability and any [`LANCE_FIELD_ID_KEY`].
@@ -402,28 +409,280 @@ pub(super) fn coerce_f16_query(query: ArrayRef) -> Result<ArrayRef> {
     }
 }
 
-/// Validate a single list query for a Float16 column and coerce its values.
-pub(super) fn coerce_f16_fsl_query(
-    query: &FixedSizeListArray,
-    dim: i32,
-) -> Result<FixedSizeListArray> {
-    validate_query_non_null(query)?;
-    if query.len() != 1 || query.value_length() != dim {
+/// Resolved shape of a MemWAL vector column (`FixedSizeList<T, D>` for single
+/// vectors, or `List<FixedSizeList<T, D>>` for multivectors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::dataset::mem_wal) struct VectorColumnShape {
+    pub(in crate::dataset::mem_wal) element: DataType,
+    pub(in crate::dataset::mem_wal) dim: i32,
+    pub(in crate::dataset::mem_wal) is_multivector: bool,
+}
+
+/// Resolve a top-level or nested struct vector column's element type,
+/// dimension, and single- vs multivector shape in `schema`.
+pub(in crate::dataset::mem_wal) fn resolve_vector_column_shape(
+    schema: &ArrowSchema,
+    column: &str,
+) -> Result<VectorColumnShape> {
+    let field = resolve_field_in_schema(schema, column)
+        .ok_or_else(|| Error::invalid_input(format!("vector column '{}' not found", column)))?;
+    let (element, dim, is_multivector) = match field.data_type() {
+        DataType::FixedSizeList(item, dim) => (item.data_type().clone(), *dim, false),
+        DataType::List(list_item) => match list_item.data_type() {
+            DataType::FixedSizeList(item, dim) => (item.data_type().clone(), *dim, true),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "column '{}' is not a valid vector or multivector column (got List<{:?}>)",
+                    column, other
+                )));
+            }
+        },
+        other => {
+            return Err(Error::invalid_input(format!(
+                "column '{}' is not a fixed-size-list or multivector list column (got {:?})",
+                column, other
+            )));
+        }
+    };
+    if dim <= 0 {
         return Err(Error::invalid_input(format!(
-            "Float16 vector search expects one query of dimension {dim}, got {} vectors of dimension {}",
-            query.len(),
-            query.value_length()
+            "vector column '{}' must have positive dimension, got {}",
+            column, dim
         )));
     }
-    if query.value_type() == DataType::Float16 {
-        return Ok(query.clone());
-    }
-    Ok(FixedSizeListArray::try_new(
-        std::sync::Arc::new(Field::new("item", DataType::Float16, true)),
+    Ok(VectorColumnShape {
+        element,
         dim,
-        coerce_f16_query(query.value(0))?,
+        is_multivector,
+    })
+}
+
+/// Validate that `distance_type` is supported for `shape` and `query_element`,
+/// matching `DistanceType::batch` / `DistanceType::multivec` before any
+/// eligibility or empty-source shortcuts can mask an unsupported metric.
+pub(in crate::dataset::mem_wal) fn validate_vector_distance_type(
+    distance_type: DistanceType,
+    shape: &VectorColumnShape,
+    query_element: &DataType,
+) -> Result<()> {
+    if shape.is_multivector {
+        if shape.element == DataType::Int8 {
+            return Err(Error::invalid_input(
+                "Multivector distance does not support Int8 vectors".to_string(),
+            ));
+        }
+        return crate::index::vector::utils::validate_distance_type_for(
+            distance_type,
+            &shape.element,
+        );
+    }
+    if matches!(shape.element, DataType::Int16 | DataType::Int32)
+        && query_element == &DataType::Int8
+    {
+        return if matches!(
+            distance_type,
+            DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot
+        ) {
+            Ok(())
+        } else {
+            Err(Error::invalid_input(format!(
+                "Distance type {} does not support {} vectors with Int8 query",
+                distance_type, shape.element
+            )))
+        };
+    }
+    crate::index::vector::utils::validate_distance_type_for(distance_type, &shape.element)
+}
+
+fn flatten_list_query<O: OffsetSizeTrait>(
+    query: &GenericListArray<O>,
+    column: &str,
+    dim: usize,
+) -> Result<ArrayRef> {
+    let offsets = query.value_offsets();
+    for (index, bounds) in offsets.windows(2).enumerate() {
+        let query_dim = bounds[1] - bounds[0];
+        if query_dim.to_usize() != Some(dim) {
+            return Err(Error::invalid_input(format!(
+                "query dim({query_dim:?}) doesn't match the column {column} vector dim({dim}) at query index {index}"
+            )));
+        }
+    }
+    let (Some(start), Some(end)) = (offsets[0].to_usize(), offsets[query.len()].to_usize()) else {
+        return Err(Error::invalid_input(format!(
+            "query offsets for column {column} do not fit in usize"
+        )));
+    };
+    Ok(query.values().slice(start, end - start))
+}
+
+/// Normalize and validate a query vector against `shape` into a
+/// `FixedSizeListArray` of width `shape.dim`.
+///
+/// - Single-vector columns accept a flat primitive array of length `dim` or a
+///   1-row `FixedSizeListArray`, preserving legacy `Int8` queries against
+///   `Float32`/`Int16`/`Int32` columns alongside `Float32 -> Float16|Float64`
+///   coercion.
+/// - Multivector columns accept a 1-token flat primitive array, a `>= 1`-row
+///   `FixedSizeListArray`, or a `List`/`LargeList` of primitive tokens of
+///   length `dim`, with strict element validation (`Float16|Float32|Float64|UInt8`
+///   and `Float32 -> Float16|Float64` coercion).
+pub(in crate::dataset::mem_wal) fn normalize_vector_query_to_fsl(
+    query: &dyn Array,
+    shape: &VectorColumnShape,
+    column: &str,
+) -> Result<FixedSizeListArray> {
+    if query.is_empty() {
+        return Err(Error::invalid_input(
+            "query vector must have non-zero length".to_string(),
+        ));
+    }
+    validate_query_non_null(query)?;
+    let dim = usize::try_from(shape.dim).map_err(|_| {
+        Error::invalid_input(format!(
+            "vector column '{}' has invalid dimension {}",
+            column, shape.dim
+        ))
+    })?;
+
+    let flat_values: ArrayRef = if !shape.is_multivector {
+        match query.data_type() {
+            DataType::FixedSizeList(_, _) => {
+                let fsl = query.as_fixed_size_list();
+                if fsl.len() != 1 {
+                    return Err(Error::invalid_input(format!(
+                        "single-vector search on column '{column}' expects a single query vector, got {} rows",
+                        fsl.len()
+                    )));
+                }
+                if fsl.value_length() != shape.dim {
+                    return Err(Error::invalid_input(format!(
+                        "query vector dimension {} does not match column dimension {} for '{}'",
+                        fsl.value_length(),
+                        shape.dim,
+                        column
+                    )));
+                }
+                fsl.value(0)
+            }
+            DataType::List(_) | DataType::LargeList(_) => {
+                return Err(Error::invalid_input(format!(
+                    "single-vector search on column '{column}' does not support list query type {:?}",
+                    query.data_type()
+                )));
+            }
+            _ => {
+                if query.len() != dim {
+                    return Err(Error::invalid_input(format!(
+                        "query vector dimension {} does not match column dimension {} for '{}'",
+                        query.len(),
+                        shape.dim,
+                        column
+                    )));
+                }
+                query.slice(0, query.len())
+            }
+        }
+    } else {
+        match query.data_type() {
+            DataType::FixedSizeList(_, _) => {
+                let fsl = query.as_fixed_size_list();
+                if fsl.value_length() != shape.dim {
+                    return Err(Error::invalid_input(format!(
+                        "query vector dimension {} does not match column dimension {} for '{}'",
+                        fsl.value_length(),
+                        shape.dim,
+                        column
+                    )));
+                }
+                // FixedSizeListArray slicing also slices its child values buffer.
+                fsl.values().clone()
+            }
+            DataType::List(_) => flatten_list_query(query.as_list::<i32>(), column, dim)?,
+            DataType::LargeList(_) => flatten_list_query(query.as_list::<i64>(), column, dim)?,
+            _ => {
+                if query.len() != dim {
+                    return Err(Error::invalid_input(format!(
+                        "query vector dimension {} does not match column dimension {} for '{}'",
+                        query.len(),
+                        shape.dim,
+                        column
+                    )));
+                }
+                query.slice(0, query.len())
+            }
+        }
+    };
+
+    if flat_values.is_empty() {
+        return Err(Error::invalid_input(
+            "query vector must have non-zero length".to_string(),
+        ));
+    }
+    if flat_values.null_count() != 0 {
+        return Err(Error::invalid_input(
+            "query vector values must be non-null".to_string(),
+        ));
+    }
+
+    if shape.is_multivector
+        && !matches!(
+            shape.element,
+            DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::UInt8
+        )
+    {
+        return Err(Error::invalid_input(format!(
+            "Multivector column '{}' has unsupported element type {}",
+            column, shape.element
+        )));
+    }
+
+    let coerced = match (&shape.element, flat_values.data_type()) {
+        (elem, q) if elem == q => flat_values,
+        (elem, DataType::Float32) if elem.is_floating() => coerce_float_vector(
+            flat_values.as_primitive::<Float32Type>(),
+            FloatType::try_from(elem)?,
+        )?,
+        (DataType::Float32 | DataType::Int16 | DataType::Int32, DataType::Int8)
+            if !shape.is_multivector =>
+        {
+            flat_values
+        }
+        (elem, q) => {
+            return Err(Error::invalid_input(format!(
+                "Column '{}' has element type {} and the query vector is {}",
+                column, elem, q
+            )));
+        }
+    };
+
+    Ok(FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", coerced.data_type().clone(), true)),
+        shape.dim,
+        coerced,
         None,
     )?)
+}
+
+/// Reject multi-row `FixedSizeList` and `List`/`LargeList` queries when `column`
+/// cannot be resolved in the target schema (e.g., schema evolution) so callers
+/// fail closed instead of silently treating an unresolved column as empty.
+pub(in crate::dataset::mem_wal) fn reject_unresolved_multivector_query(
+    query: &dyn Array,
+    column: &str,
+) -> Result<()> {
+    match query.data_type() {
+        DataType::FixedSizeList(_, _) if query.len() != 1 => Err(Error::invalid_input(format!(
+            "vector column '{}' not found in schema; multi-row FixedSizeList query ({} rows) cannot be dispatched",
+            column,
+            query.len()
+        ))),
+        DataType::List(_) | DataType::LargeList(_) => Err(Error::invalid_input(format!(
+            "vector column '{}' not found in schema; list query cannot be dispatched",
+            column
+        ))),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
