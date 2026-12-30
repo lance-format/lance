@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 use std::sync::{LazyLock, Weak};
 
@@ -46,7 +46,6 @@ use object_store::{
     RenameTargetMode, Result as OSResult, UploadPart,
 };
 use rand::Rng;
-use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -469,6 +468,9 @@ struct TokenBucketState {
 /// Per-category throttle state: an AIMD controller paired with a token bucket.
 struct OperationThrottle {
     controller: AimdController,
+    /// A plain lock, never held across an await. A fair async lock is handed to
+    /// its first waiter on release, and a waiter whose combinator stopped
+    /// polling it would then hold the bucket for every other request.
     bucket: Mutex<TokenBucketState>,
     burst_capacity: f64,
     max_retries: usize,
@@ -509,7 +511,7 @@ impl OperationThrottle {
     async fn acquire_token(&self) {
         record_current(|| CopyOperationEvent::PermitWaiting);
         let sleep_duration = {
-            let mut bucket = self.bucket.lock().await;
+            let mut bucket = self.lock_bucket();
             let now = tokio::time::Instant::now();
             let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
             bucket.tokens = (bucket.tokens + elapsed * bucket.rate).min(self.burst_capacity);
@@ -532,16 +534,19 @@ impl OperationThrottle {
         record_current(|| CopyOperationEvent::PermitAcquired);
     }
 
+    /// The bucket's state. The guarded code only does arithmetic on plain
+    /// numbers, so the state stays usable even from a poisoned lock.
+    fn lock_bucket(&self) -> MutexGuard<'_, TokenBucketState> {
+        self.bucket.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Update the bucket's fill rate from the controller.
-    async fn update_bucket_rate(&self, new_rate: f64) {
-        let mut bucket = self.bucket.lock().await;
-        bucket.rate = new_rate;
+    fn update_bucket_rate(&self, new_rate: f64) {
+        self.lock_bucket().rate = new_rate;
     }
 
     /// Classify a result and feed it back to the AIMD controller without
-    /// acquiring a token. Uses `try_lock` for the bucket update so that if the
-    /// bucket lock is contended the rate update is deferred to the next
-    /// `throttled()` call.
+    /// acquiring a token.
     fn observe_outcome<T>(&self, result: &OSResult<T>) {
         let outcome = match result {
             Ok(_) => RequestOutcome::Success,
@@ -560,9 +565,7 @@ impl OperationThrottle {
             .err()
             .map(|error| error as &dyn std::fmt::Display);
         let new_rate = self.record_outcome(outcome, error);
-        if let Ok(mut bucket) = self.bucket.try_lock() {
-            bucket.rate = new_rate;
-        }
+        self.update_bucket_rate(new_rate);
     }
 
     fn backoff_cap_ms(&self, attempt: usize) -> u64 {
@@ -649,7 +652,7 @@ impl OperationThrottle {
                 .err()
                 .map(|error| error as &dyn std::fmt::Display);
             let new_rate = self.record_outcome(outcome, error);
-            self.update_bucket_rate(new_rate).await;
+            self.update_bucket_rate(new_rate);
 
             match &result {
                 Err(err) if is_throttle_error(err) && attempt < max_retries => {
@@ -1182,7 +1185,7 @@ impl HttpService for AimdHttpService {
                 outcome,
                 result.as_ref().err().map(|err| err as &dyn Display),
             );
-            delete.update_bucket_rate(new_rate).await;
+            delete.update_bucket_rate(new_rate);
             return result;
         }
         let Some(write) = self.write.as_ref() else {
@@ -1264,7 +1267,7 @@ impl HttpService for AimdHttpService {
                 RequestOutcome::Success
             };
             let new_rate = write.record_outcome(outcome, error);
-            write.update_bucket_rate(new_rate).await;
+            write.update_bucket_rate(new_rate);
 
             if is_retryable && attempt < max_retries {
                 let backoff_ms = write.compute_backoff(attempt);
@@ -1753,10 +1756,12 @@ mod tests {
         );
     }
 
+    use futures::TryStreamExt;
     use object_store::memory::InMemory;
     use rstest::rstest;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[rstest]
     #[case::category_option(Some("8000"), Some("7000"), Some("6000"), Some("5000"), 8000.0)]
@@ -3082,6 +3087,111 @@ mod tests {
         let result = throttled.get(&path).await.unwrap();
         let bytes = result.bytes().await.unwrap();
         assert_eq!(bytes.as_ref(), b"test data");
+    }
+
+    /// Rates and burst so high that tokens never run out: a request can only
+    /// wait for the bucket itself.
+    fn unlimited_config() -> AimdThrottleConfig {
+        AimdThrottleConfig::default()
+            .with_burst_capacity(u32::MAX)
+            .with_aimd(
+                AimdConfig::default()
+                    .with_max_rate(0.0)
+                    .with_initial_rate(1e9),
+            )
+    }
+
+    /// A request queued for the bucket and then no longer polled, as in a stage
+    /// of chained `try_buffer_unordered` its consumer stopped polling, must not
+    /// hold up the other requests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_unpolled_token_request_does_not_block_others() {
+        let config = unlimited_config();
+        let throttle =
+            Arc::new(OperationThrottle::new(config.read.clone(), u32::MAX, &config).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let contenders: Vec<_> = (0..3)
+            .map(|_| {
+                let throttle = Arc::clone(&throttle);
+                let stop = Arc::clone(&stop);
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        throttle.acquire_token().await;
+                    }
+                })
+            })
+            .collect();
+
+        // Tokens never run out, so a request is left waiting only if it queues
+        // for a bucket another thread holds. The yield gives each poll a fresh
+        // cooperative budget, so a pending poll is not an exhausted budget.
+        let mut stalled = None;
+        for _ in 0..20_000 {
+            let mut request = Box::pin(throttle.acquire_token());
+            if futures::poll!(request.as_mut()).is_pending() {
+                stalled = Some(request);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let other = tokio::time::timeout(Duration::from_secs(1), throttle.acquire_token()).await;
+        let stalled_a_request = stalled.is_some();
+        drop(stalled);
+        stop.store(true, Ordering::Relaxed);
+        for contender in contenders {
+            contender.await.unwrap();
+        }
+        assert!(
+            other.is_ok(),
+            "a request waited behind one that is no longer polled (stalled a request: {stalled_a_request})"
+        );
+    }
+
+    /// The shape that stopped every read in a process: two chained
+    /// `try_buffer_unordered` stages of throttled reads, while other tasks read
+    /// through the same budget on other threads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_chained_buffered_reads_finish_while_others_read() {
+        let store = Arc::new(
+            AimdThrottledStore::new(Arc::new(InMemory::new()), unlimited_config()).unwrap(),
+        );
+        let path = Path::from("data");
+        store
+            .put(&path, PutPayload::from_static(b"0123456789"))
+            .await
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let others: Vec<_> = (0..3)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                let path = path.clone();
+                let stop = Arc::clone(&stop);
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        store.get_range(&path, 0..4).await.unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        let read = |store: Arc<AimdThrottledStore>, path: Path| async move {
+            store.get_range(&path, 0..4).await
+        };
+        let pipeline = futures::stream::iter(0..2_000)
+            .map(|_| Ok(read(Arc::clone(&store), path.clone())))
+            .try_buffer_unordered(16)
+            .map_ok(|_| read(Arc::clone(&store), path.clone()))
+            .try_buffer_unordered(16)
+            .try_collect::<Vec<_>>();
+        let finished = tokio::time::timeout(Duration::from_secs(5), pipeline).await;
+        stop.store(true, Ordering::Relaxed);
+        for other in others {
+            other.await.unwrap();
+        }
+        assert_eq!(
+            finished.expect("the chained reads stopped").unwrap().len(),
+            2_000
+        );
     }
 
     #[tokio::test]
