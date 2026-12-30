@@ -877,7 +877,7 @@ pub struct Manifest {
     /// * 1 << 8: the dataset may reference recognized V2 data files with different
     ///    exact versions. Readers and writers must use each DataFile's version
     ///    instead of treating data_format.version as a snapshot-wide identity.
-    ///    This bit is paired in the reader and writer feature words and is one-way.
+    ///    This bit is paired in the reader and writer feature words.
     /// * 1 << 9: the table uses stable row ids and carries a fragment reuse index.
     /// * 1 << 12: fragment records live in fragment_tree. The fragments list
     ///    must be empty. Readers that do not know this bit must refuse the dataset.
@@ -901,14 +901,12 @@ pub struct Manifest {
     ///    derived snapshots, including clone and restore, because data files may
     ///    retain version 1 seeds. Legacy seeds may coexist and must be decoded
     ///    with their original semantics.
-    /// * 1 << 23: the schema contains, or a snapshot this one derives from
-    ///    contained, a "decimal:32" or "decimal:64" field, or a fixed_size_list,
-    ///    possibly nested, of them. Such a field requires data storage version
-    ///    2.3 or later. Both feature words carry the bit, set in every commit
-    ///    whose schema has such a field and kept in derived snapshots, including
-    ///    clone and restore. Readers and writers that do not implement these
-    ///    logical types must refuse the dataset. Reserved until readers and
-    ///    writers implement these logical types.
+    /// * 1 << 23: the schema contains a "decimal:32" or "decimal:64" field, or a
+    ///    fixed_size_list, possibly nested, of them. Such a field requires data
+    ///    storage version 2.3 or later. Both feature words carry the bit. Readers
+    ///    and writers that do not implement these logical types must refuse the
+    ///    dataset. Reserved until readers and writers implement these logical
+    ///    types.
     /// * 1 << 24: some index segment retained by this manifest sets
     ///    IndexMetadata.index_feature_flags to a nonzero value.
     #[prost(uint64, tag = "9")]
@@ -935,6 +933,9 @@ pub struct Manifest {
     ///    recognize.
     /// * 1 << 26: table_uuid is present. Writers must preserve the UUID across
     ///    versions and branches. This bit must never be set in reader_feature_flags.
+    /// * 1 << 27: set only on request. A writer must not derive the flags from
+    ///    the content of the table. This bit must never be set in
+    ///    reader_feature_flags.
     #[prost(uint64, tag = "10")]
     pub writer_feature_flags: u64,
     /// Highest fragment id ever allocated or reserved in this lineage.
@@ -1313,8 +1314,7 @@ pub struct IndexMetadata {
     /// not resolve to the same final fragment ID.
     ///
     /// Requires flag 1 << 20 (FLAG_LOCAL_FRAGMENT_ALIASES) in both reader and
-    /// writer feature flags while nonempty. Both bits are cleared when no
-    /// retained segment has a nonempty map.
+    /// writer feature flags while nonempty.
     #[prost(map = "uint32, uint32", tag = "14")]
     pub local_fragment_aliases: ::std::collections::HashMap<u32, u32>,
     /// Capabilities a client must implement to use this index segment, as a

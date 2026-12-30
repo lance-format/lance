@@ -3,5 +3,6 @@ nav:
   - File Format: file
   - Table Format: table
   - Index Formats: index
+  - Table Features: features.md
   - Catalog Specs: catalog
   - Namespace Client Spec: namespace

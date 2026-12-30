@@ -250,7 +250,7 @@ extension must match `file_type`, using `.arrow` for the Arrow IPC format and `.
 format. Because the path does not depend on `fragment_id`, it stays valid if the fragment is renumbered.
 Each new deletion file is written to a new, unique path (for example, derived from a UUID), so existing
 files are never overwritten. Setting `path` requires `FLAG_DELETION_FILE_PATHS` (`2^21`) in both reader and
-writer feature flags, and the writer flag remains set on subsequent versions.
+writer feature flags, and older writers clear the reader flag when no fragment sets a path.
 
 When `DeletionFile.inline` is set, the deletion vector is stored directly in the manifest as a
 Roaring bitmap with no external file (requires `FLAG_INLINE_DELETIONS`).
