@@ -430,6 +430,26 @@ def test_pydantic_serialized_list(tmp_path, entry_point, dtype):
         assert lance.dataset(tmp_path).to_table() == expected
 
 
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+def test_pydantic_string_list_snapshot(tmp_path, write):
+    buffer = []
+
+    class Document(BaseModel):
+        tags: list[str | None]
+
+        def model_dump(self, **kwargs):
+            buffer[:] = self.tags
+            return {"tags": buffer}
+
+    tags = [["red", "blue"], [], ["green", None]]
+    rows = [Document(tags=values) for values in tags]
+    args = () if write is lance.write_dataset else (Document,)
+    ds = write(*args, rows, tmp_path, max_rows_per_file=1)
+    assert ds.to_table()["tags"].to_pylist() == tags
+
+
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
 @pytest.mark.parametrize("dtype", [None, pa.int32(), pa.float64()])
 def test_pydantic_mutated_nested_list(tmp_path, entry_point, dtype):

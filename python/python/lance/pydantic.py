@@ -622,6 +622,13 @@ def _prepare_value(value, dtype, annotation, field, path, names_mode):
             if child.bit_width < 64:
                 _check_float_range(value, child, path)
             return value
+        if (
+            pa.types.is_string(child)
+            and type(value) is list
+            and all(type(item) is str or item is None for item in value)
+        ):
+            # A custom model_dump can reuse the same list for the next row.
+            return value.copy()
         return [
             _prepare_value(
                 item,
