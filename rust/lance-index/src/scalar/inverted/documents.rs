@@ -42,7 +42,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use crate::FtsPrewarmDocumentStatus;
-use crate::scalar::lance_format::index_payload_budget;
+use crate::scalar::lance_format::{index_payload_budget, physical_store_identity};
 use crate::scalar::{IndexReader, IndexStore, OldIndexDataFilter, RowIdRemapper};
 
 use super::index::{
@@ -109,6 +109,58 @@ pub(super) struct PartitionStats {
     pub(crate) total_tokens: u64,
 }
 
+#[derive(Debug)]
+enum CachedRowIdsStoreIdentity {
+    Verified {
+        store_id: lance_io::storage::PhysicalStoreId,
+        index_dir: Box<str>,
+    },
+    UnverifiedInstance {
+        store_data_ptr: usize,
+        _guard: Weak<dyn IndexStore>,
+    },
+}
+
+impl CachedRowIdsStoreIdentity {
+    fn from_store(store: &Arc<dyn IndexStore>) -> Self {
+        match physical_store_identity(store.as_ref()) {
+            Some(identity) => Self::Verified {
+                store_id: identity.store_id,
+                index_dir: identity.index_dir.into_boxed_str(),
+            },
+            None => Self::UnverifiedInstance {
+                store_data_ptr: Arc::as_ptr(store) as *const () as usize,
+                _guard: Arc::downgrade(store),
+            },
+        }
+    }
+
+    fn matches(&self, store: &Arc<dyn IndexStore>) -> bool {
+        match self {
+            Self::Verified {
+                store_id,
+                index_dir,
+            } => physical_store_identity(store.as_ref()).is_some_and(|other| {
+                other.store_id == *store_id && other.index_dir.as_str() == index_dir.as_ref()
+            }),
+            Self::UnverifiedInstance {
+                store_data_ptr,
+                _guard,
+            } => {
+                _guard.strong_count() > 0
+                    && (Arc::as_ptr(store) as *const () as usize) == *store_data_ptr
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Verified { index_dir, .. } => index_dir.len(),
+            Self::UnverifiedInstance { .. } => 0,
+        }
+    }
+}
+
 /// One partition's immutable `DocId -> row address` column.
 ///
 /// The independently weighed cache entry is the only long-lived owner. The
@@ -117,6 +169,7 @@ pub(super) struct PartitionStats {
 #[derive(Debug)]
 pub(super) struct CachedDocRowIds {
     pub(crate) row_ids: Arc<CompactRowAddresses>,
+    store_identity: CachedRowIdsStoreIdentity,
     pub(crate) source_path: Box<str>,
     pub(crate) identity_column: &'static str,
     pub(crate) persisted_total_tokens: Option<u64>,
@@ -125,12 +178,14 @@ pub(super) struct CachedDocRowIds {
 impl CachedDocRowIds {
     pub(super) fn new(
         row_ids: Arc<CompactRowAddresses>,
+        store: &Arc<dyn IndexStore>,
         source_path: &str,
         identity_column: &'static str,
         persisted_total_tokens: Option<u64>,
     ) -> Self {
         Self {
             row_ids,
+            store_identity: CachedRowIdsStoreIdentity::from_store(store),
             source_path: source_path.into(),
             identity_column,
             persisted_total_tokens,
@@ -139,22 +194,31 @@ impl CachedDocRowIds {
 
     pub(super) fn matches_source(
         &self,
+        store: &Arc<dyn IndexStore>,
         source_path: &str,
         identity_column: &'static str,
         num_docs: usize,
         persisted_total_tokens: Option<u64>,
     ) -> bool {
         self.row_ids.len() == num_docs
+            && self.store_identity.matches(store)
             && self.source_path.as_ref() == source_path
             && self.identity_column == identity_column
             && self.persisted_total_tokens == persisted_total_tokens
+    }
+
+    #[cfg(test)]
+    pub(super) fn metadata_heap_bytes(&self) -> usize {
+        self.source_path.len() + self.store_identity.heap_bytes()
     }
 }
 
 impl DeepSizeOf for CachedDocRowIds {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         // `Arc<T>::deep_size_of_children` already accounts for `size_of::<T>()`.
-        self.row_ids.deep_size_of_children(context) + self.source_path.len()
+        self.row_ids.deep_size_of_children(context)
+            + self.source_path.len()
+            + self.store_identity.heap_bytes()
     }
 }
 
@@ -3676,6 +3740,26 @@ impl PartitionDocuments {
         }
     }
 
+    fn matches_cached_row_ids(&self, cached: &CachedDocRowIds) -> bool {
+        cached.matches_source(
+            &self.store,
+            &self.path,
+            self.identity_column,
+            self.num_docs,
+            self.persisted_total_tokens,
+        )
+    }
+
+    fn new_cached_row_ids(&self, row_ids: Arc<CompactRowAddresses>) -> CachedDocRowIds {
+        CachedDocRowIds::new(
+            row_ids,
+            &self.store,
+            &self.path,
+            self.identity_column,
+            self.persisted_total_tokens,
+        )
+    }
+
     pub(crate) fn prebind_from_cache(&self) {
         if !self.use_physical_cache || !self.index_cache.is_enabled() {
             return;
@@ -3714,14 +3798,7 @@ impl PartitionDocuments {
                 .try_get_immediate_with_key(&DocRowIdsKey {
                     partition_id: self.partition_id,
                 })
-                .filter(|cached| {
-                    cached.matches_source(
-                        &self.path,
-                        self.identity_column,
-                        self.num_docs,
-                        self.persisted_total_tokens,
-                    )
-                })
+                .filter(|cached| self.matches_cached_row_ids(cached))
         {
             self.shared_addresses
                 .store(Arc::downgrade(&row_ids.row_ids));
@@ -3781,14 +3858,7 @@ impl PartitionDocuments {
                 .index_cache
                 .try_get_immediate_with_key(&key)
                 .or(self.index_cache.get_resident_with_key(&key).await)
-                .filter(|cached| {
-                    cached.matches_source(
-                        &self.path,
-                        self.identity_column,
-                        self.num_docs,
-                        self.persisted_total_tokens,
-                    )
-                });
+                .filter(|cached| self.matches_cached_row_ids(cached));
             if let Some(row_ids) = hit {
                 self.shared_addresses
                     .store(Arc::downgrade(&row_ids.row_ids));
@@ -4168,14 +4238,7 @@ impl PartitionDocuments {
                                 .get_resident_with_key(&row_ids_key)
                                 .await
                             {
-                                Some(actual)
-                                    if actual.matches_source(
-                                        &self.path,
-                                        self.identity_column,
-                                        self.num_docs,
-                                        self.persisted_total_tokens,
-                                    ) =>
-                                {
+                                Some(actual) if self.matches_cached_row_ids(&actual) => {
                                     self.shared_addresses.store(Arc::downgrade(&actual.row_ids));
                                     true
                                 }
@@ -4184,14 +4247,7 @@ impl PartitionDocuments {
                         } else if self.shared_addresses.load().strong_count() > 0 {
                             match fetch_active_warm_ram_entry(&self.index_cache, &row_ids_key).await
                             {
-                                Some(actual)
-                                    if actual.matches_source(
-                                        &self.path,
-                                        self.identity_column,
-                                        self.num_docs,
-                                        self.persisted_total_tokens,
-                                    ) =>
-                                {
+                                Some(actual) if self.matches_cached_row_ids(&actual) => {
                                     self.shared_addresses.store(Arc::downgrade(&actual.row_ids));
                                     true
                                 }
@@ -4395,6 +4451,7 @@ impl PartitionDocuments {
                         }
                         Ok(CachedDocRowIds::new(
                             Arc::new(builder.finish()),
+                            &store,
                             &path,
                             identity,
                             persisted_total_tokens,
@@ -4411,6 +4468,7 @@ impl PartitionDocuments {
                         };
                         Ok(CachedDocRowIds::new(
                             Arc::new(compact_ids),
+                            &store,
                             &path,
                             identity,
                             persisted_total_tokens,
@@ -4419,12 +4477,7 @@ impl PartitionDocuments {
                 },
             )
             .await?;
-        let row_ids = if cached.matches_source(
-            &self.path,
-            self.identity_column,
-            self.num_docs,
-            self.persisted_total_tokens,
-        ) {
+        let row_ids = if self.matches_cached_row_ids(&cached) {
             cached.row_ids.clone()
         } else {
             // Unprefixed cache held another file under this partition ID; read
@@ -4865,14 +4918,7 @@ impl PartitionDocuments {
                 },
             )
             .await
-            .filter(|cached| {
-                cached.matches_source(
-                    &self.path,
-                    self.identity_column,
-                    self.num_docs,
-                    self.persisted_total_tokens,
-                )
-            })
+            .filter(|cached| self.matches_cached_row_ids(cached))
             .map(|cached| cached.row_ids.clone()),
             None => None,
         };
@@ -5116,25 +5162,13 @@ impl PartitionDocuments {
                 if index_cache.is_enabled()
                     && probe_resident_doc_row_ids(index_cache, &row_ids_key)
                         .await
-                        .filter(|cached| {
-                            cached.matches_source(
-                                &self.path,
-                                self.identity_column,
-                                self.num_docs,
-                                self.persisted_total_tokens,
-                            )
-                        })
+                        .filter(|cached| self.matches_cached_row_ids(cached))
                         .is_none()
                 {
                     index_cache
                         .insert_with_key(
                             &row_ids_key,
-                            Arc::new(CachedDocRowIds::new(
-                                row_ids.clone(),
-                                &self.path,
-                                self.identity_column,
-                                self.persisted_total_tokens,
-                            )),
+                            Arc::new(self.new_cached_row_ids(row_ids.clone())),
                         )
                         .await;
                 }
@@ -5866,14 +5900,7 @@ impl PartitionDocuments {
                         && let Some(row_ids) =
                             fetch_active_warm_ram_entry(&warm_cache, &row_ids_key)
                                 .await
-                                .filter(|cached| {
-                                    cached.matches_source(
-                                        &self.path,
-                                        self.identity_column,
-                                        self.num_docs,
-                                        self.persisted_total_tokens,
-                                    )
-                                })
+                                .filter(|cached| self.matches_cached_row_ids(cached))
                     {
                         if !self.is_remapped() {
                             self.shared_addresses
@@ -6043,16 +6070,10 @@ impl PartitionDocuments {
                             // In physically-prefixed caches, never replace the array behind
                             // another reader's weak projection when a demand read or another
                             // prewarm won the race.
-                            let source_path = self.path.clone();
-                            let persisted_total_tokens = self.persisted_total_tokens;
+                            let cached_entry = self.new_cached_row_ids(row_ids_owned);
                             let cached_row_ids = warm_cache
                                 .get_or_insert_with_key(row_ids_key.clone(), || async move {
-                                    Ok(CachedDocRowIds::new(
-                                        row_ids_owned,
-                                        &source_path,
-                                        identity,
-                                        persisted_total_tokens,
-                                    ))
+                                    Ok(cached_entry)
                                 })
                                 .await?;
                             self.shared_addresses
@@ -6077,12 +6098,7 @@ impl PartitionDocuments {
                             warm_cache
                                 .insert_with_key(
                                     &row_ids_key,
-                                    Arc::new(CachedDocRowIds::new(
-                                        row_ids.clone(),
-                                        &self.path,
-                                        identity,
-                                        self.persisted_total_tokens,
-                                    )),
+                                    Arc::new(self.new_cached_row_ids(row_ids.clone())),
                                 )
                                 .await;
                             self.shared_addresses.store(Arc::downgrade(&row_ids));
@@ -6190,15 +6206,7 @@ impl PartitionDocuments {
                     .is_none()
             {
                 warm_cache
-                    .insert_with_key(
-                        &row_ids_key,
-                        Arc::new(CachedDocRowIds::new(
-                            pinned_arr,
-                            &self.path,
-                            self.identity_column,
-                            self.persisted_total_tokens,
-                        )),
-                    )
+                    .insert_with_key(&row_ids_key, Arc::new(self.new_cached_row_ids(pinned_arr)))
                     .await;
             }
             let projection = self.address_projection_with_cache(&warm_cache).await?;

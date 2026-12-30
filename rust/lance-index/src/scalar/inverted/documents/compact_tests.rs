@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use arrow::buffer::ScalarBuffer;
 use arrow_array::{RecordBatch, UInt32Array, UInt64Array};
@@ -14,8 +14,10 @@ use lance_core::cache::{
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::tempfile::TempObjDir;
 use lance_core::{ROW_ID, Result};
 use lance_derive::async_trait;
+use lance_io::storage::Storage;
 use lance_select::RowAddrTreeMap;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
@@ -23,6 +25,7 @@ use uuid::Uuid;
 
 use crate::scalar::inverted::index::{NUM_TOKEN_COL, dequantize_doc_length, quantize_doc_length};
 use crate::scalar::inverted::search_memory::FtsSearchMemory;
+use crate::scalar::lance_format::LanceIndexStore;
 use crate::scalar::{IndexFile, IndexReader, IndexStore, IndexWriter, OldIndexDataFilter};
 
 use super::compact::{ContiguousRun, ExactDocLengths, FragmentSpan};
@@ -96,6 +99,7 @@ impl CacheBackend for NoResidentProbeBackend {
 struct EvictOnLengthsReadReader {
     inner: Arc<dyn IndexReader>,
     cache: Arc<LanceCache>,
+    armed: Arc<AtomicBool>,
     evictions: Arc<AtomicUsize>,
 }
 
@@ -115,7 +119,7 @@ impl IndexReader for EvictOnLengthsReadReader {
         projection: Option<&[&str]>,
     ) -> Result<RecordBatch> {
         let batch = self.inner.read_range(range, projection).await?;
-        if projection == Some(&[NUM_TOKEN_COL]) {
+        if self.armed.load(Ordering::Acquire) && projection == Some(&[NUM_TOKEN_COL]) {
             self.cache
                 .invalidate_with_key(&DocRowIdsKey { partition_id: 0 })
                 .await;
@@ -154,6 +158,7 @@ struct EvictOnLengthsReadStore {
     inner: Arc<dyn IndexStore>,
     target: String,
     cache: Arc<LanceCache>,
+    armed: Arc<AtomicBool>,
     evictions: Arc<AtomicUsize>,
 }
 
@@ -174,6 +179,7 @@ impl IndexStore for EvictOnLengthsReadStore {
             inner: self.inner.clone(),
             target: self.target.clone(),
             cache: self.cache.clone(),
+            armed: self.armed.clone(),
             evictions: self.evictions.clone(),
         })
     }
@@ -196,6 +202,7 @@ impl IndexStore for EvictOnLengthsReadStore {
             Ok(Arc::new(EvictOnLengthsReadReader {
                 inner: reader,
                 cache: self.cache.clone(),
+                armed: self.armed.clone(),
                 evictions: self.evictions.clone(),
             }))
         } else {
@@ -208,6 +215,7 @@ impl IndexStore for EvictOnLengthsReadStore {
             inner: self.inner.with_io_buffer_size(bytes),
             target: self.target.clone(),
             cache: self.cache.clone(),
+            armed: self.armed.clone(),
             evictions: self.evictions.clone(),
         })
     }
@@ -217,6 +225,7 @@ impl IndexStore for EvictOnLengthsReadStore {
             inner: self.inner.with_io_priority(io_priority),
             target: self.target.clone(),
             cache: self.cache.clone(),
+            armed: self.armed.clone(),
             evictions: self.evictions.clone(),
         })
     }
@@ -868,29 +877,37 @@ async fn fri_prewarm_recovery_and_demand_never_insert_doc_row_ids_and_preserve_u
     // (d) Pre-existing DocRowIdsKey belonging to an unremapped mapping is reused with 0 I/O
     //     and preserved in cache (both physical-cache and direct-loader `use_physical_cache=false`).
     cache.clear().await;
-    let unremapped = make_phys(None, store.clone());
-    unremapped.prewarm().await.unwrap();
-    let cached_raw = cache
+    let verified_unremapped = make_phys(None, store.clone());
+    verified_unremapped.prewarm().await.unwrap();
+    let cached_verified = cache
         .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
         .await
         .unwrap();
     // Verify CachedDocRowIds exact Moka DeepSizeOf without double-counting CompactRowAddresses header.
     assert_eq!(
-        cached_raw.as_ref().deep_size_of(),
+        cached_verified.as_ref().deep_size_of(),
         std::mem::size_of::<CachedDocRowIds>()
             + std::mem::size_of::<CompactRowAddresses>()
-            + cached_raw.row_ids.backing_bytes()
-            + cached_raw.source_path.len()
+            + cached_verified.row_ids.backing_bytes()
+            + cached_verified.metadata_heap_bytes()
     );
     assert_eq!(
         AddressValues::Shared { len: n }.deep_size_of(),
         std::mem::size_of::<AddressValues>()
     );
+
+    cache.clear().await;
     let (counting, counts) = counted_store(store.clone(), path);
-    let remapped_reuse = make_phys(Some(DocumentRemapping::Sync(remapper.clone())), counting);
+    let unremapped = make_phys(None, counting.clone());
+    unremapped.prewarm().await.unwrap();
+    let before_addr_rows = counts.address_rows.load(Ordering::Relaxed);
+    let remapped_reuse = make_phys(
+        Some(DocumentRemapping::Sync(remapper.clone())),
+        counting.clone(),
+    );
     remapped_reuse.prewarm().await.unwrap();
     assert_eq!(
-        counts.address_rows.load(Ordering::Relaxed),
+        counts.address_rows.load(Ordering::Relaxed) - before_addr_rows,
         0,
         "physical-cache remapped prewarm should reuse already-resident DocRowIdsKey with 0 address reads"
     );
@@ -904,24 +921,20 @@ async fn fri_prewarm_recovery_and_demand_never_insert_doc_row_ids_and_preserve_u
 
     // (e) Direct-loader (`use_physical_cache=false`, as in `InvertedIndex::load`) FRI prewarm
     //     also reuses resident `DocRowIdsKey` with 0 address reads while reading lengths only.
-    let (direct_counting, direct_counts) = counted_store(store.clone(), path);
-    let direct_remapped = open_documents(
-        direct_counting,
-        path,
-        cache.as_ref(),
-        Some(remapper.clone()),
-    )
-    .await
-    .unwrap();
+    let before_direct_addr_rows = counts.address_rows.load(Ordering::Relaxed);
+    let before_direct_len_rows = counts.length_rows.load(Ordering::Relaxed);
+    let direct_remapped = open_documents(counting, path, cache.as_ref(), Some(remapper.clone()))
+        .await
+        .unwrap();
     direct_remapped.prewarm().await.unwrap();
     assert!(direct_remapped.query_ready());
     assert_eq!(
-        direct_counts.address_rows.load(Ordering::Relaxed),
+        counts.address_rows.load(Ordering::Relaxed) - before_direct_addr_rows,
         0,
         "direct-loader remapped prewarm must reuse resident DocRowIdsKey with 0 address reads"
     );
     assert_eq!(
-        direct_counts.length_rows.load(Ordering::Relaxed),
+        counts.length_rows.load(Ordering::Relaxed) - before_direct_len_rows,
         n,
         "direct-loader remapped prewarm should read only NUM_TOKEN_COL"
     );
@@ -965,7 +978,17 @@ async fn remapped_prewarm_consumes_pinned_row_ids_under_eviction_and_no_resident
     //     construction, incurring 0 address reads even when cache is cleared mid-lengths-read.
     for is_physical in [false, true] {
         cache.clear().await;
-        let warmer = open_documents(store.clone(), path, cache.as_ref(), None)
+        let (counting, counts) = counted_store(store.clone(), path);
+        let armed = Arc::new(AtomicBool::new(false));
+        let evictions = Arc::new(AtomicUsize::new(0));
+        let evicting_store: Arc<dyn IndexStore> = Arc::new(EvictOnLengthsReadStore {
+            inner: counting,
+            target: path.to_owned(),
+            cache: cache.clone(),
+            armed: armed.clone(),
+            evictions: evictions.clone(),
+        });
+        let warmer = open_documents(evicting_store.clone(), path, cache.as_ref(), None)
             .await
             .unwrap();
         warmer.prewarm().await.unwrap();
@@ -976,14 +999,9 @@ async fn remapped_prewarm_consumes_pinned_row_ids_under_eviction_and_no_resident
                 .is_some()
         );
 
-        let (counting, counts) = counted_store(store.clone(), path);
-        let evictions = Arc::new(AtomicUsize::new(0));
-        let evicting_store: Arc<dyn IndexStore> = Arc::new(EvictOnLengthsReadStore {
-            inner: counting,
-            target: path.to_owned(),
-            cache: cache.clone(),
-            evictions: evictions.clone(),
-        });
+        let before_addr_rows = counts.address_rows.load(Ordering::Relaxed);
+        let before_len_rows = counts.length_rows.load(Ordering::Relaxed);
+        armed.store(true, Ordering::Release);
         let docs = if is_physical {
             PartitionDocuments::from_physical(
                 evicting_store,
@@ -1011,11 +1029,14 @@ async fn remapped_prewarm_consumes_pinned_row_ids_under_eviction_and_no_resident
             "is_physical={is_physical}: cache eviction must trigger during lengths read"
         );
         assert_eq!(
-            counts.address_rows.load(Ordering::Relaxed),
+            counts.address_rows.load(Ordering::Relaxed) - before_addr_rows,
             0,
             "is_physical={is_physical}: prewarm must consume pinned row IDs with 0 address reads after mid-lengths eviction"
         );
-        assert_eq!(counts.length_rows.load(Ordering::Relaxed), n);
+        assert_eq!(
+            counts.length_rows.load(Ordering::Relaxed) - before_len_rows,
+            n
+        );
         assert!(
             cache
                 .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
@@ -1035,7 +1056,8 @@ async fn remapped_prewarm_consumes_pinned_row_ids_under_eviction_and_no_resident
     let no_res_cache = Arc::new(LanceCache::with_backend(Arc::new(
         NoResidentProbeBackend::default(),
     )));
-    let warmer = open_documents(store.clone(), path, no_res_cache.as_ref(), None)
+    let (counting, counts) = counted_store(store.clone(), path);
+    let warmer = open_documents(counting.clone(), path, no_res_cache.as_ref(), None)
         .await
         .unwrap();
     warmer.prewarm().await.unwrap();
@@ -1056,10 +1078,10 @@ async fn remapped_prewarm_consumes_pinned_row_ids_under_eviction_and_no_resident
 
     // Prewarm (both direct-loader and physical-cache) -> 0 address reads.
     for is_physical in [false, true] {
-        let (counting, counts) = counted_store(store.clone(), path);
+        let before_addr_rows = counts.address_rows.load(Ordering::Relaxed);
         let docs = if is_physical {
             PartitionDocuments::from_physical(
-                counting,
+                counting.clone(),
                 path.to_owned(),
                 0,
                 WeakLanceCache::from(no_res_cache.as_ref()),
@@ -1074,7 +1096,7 @@ async fn remapped_prewarm_consumes_pinned_row_ids_under_eviction_and_no_resident
             )
         } else {
             open_documents(
-                counting,
+                counting.clone(),
                 path,
                 no_res_cache.as_ref(),
                 Some(remapper.clone()),
@@ -1084,7 +1106,7 @@ async fn remapped_prewarm_consumes_pinned_row_ids_under_eviction_and_no_resident
         };
         docs.prewarm().await.unwrap();
         assert_eq!(
-            counts.address_rows.load(Ordering::Relaxed),
+            counts.address_rows.load(Ordering::Relaxed) - before_addr_rows,
             0,
             "is_physical={is_physical}: prewarm on non-resident-probe backend must incur 0 address reads"
         );
@@ -1095,9 +1117,9 @@ async fn remapped_prewarm_consumes_pinned_row_ids_under_eviction_and_no_resident
     }
 
     // Demand `address_projection()` (`pinned_raw == None`) on non-resident-probe backend -> 0 address reads.
-    let (demand_counting, demand_counts) = counted_store(store.clone(), path);
+    let before_demand_addr_rows = counts.address_rows.load(Ordering::Relaxed);
     let demand_docs = open_documents(
-        demand_counting,
+        counting,
         path,
         no_res_cache.as_ref(),
         Some(remapper.clone()),
@@ -1106,13 +1128,194 @@ async fn remapped_prewarm_consumes_pinned_row_ids_under_eviction_and_no_resident
     .unwrap();
     let demand_proj = demand_docs.address_projection().await.unwrap();
     assert_eq!(
-        demand_counts.address_rows.load(Ordering::Relaxed),
+        counts.address_rows.load(Ordering::Relaxed) - before_demand_addr_rows,
         0,
         "demand remapping on non-resident-probe backend must reuse cached row IDs with 0 address reads"
     );
     assert_eq!(demand_proj.address(DocId::new(0)), Some(2u64 << 32));
     assert_eq!(demand_proj.address(DocId::new(1)), None);
     assert_eq!(demand_proj.address(DocId::new(2)), Some((2u64 << 32) | 2));
+}
+
+#[tokio::test]
+async fn same_filename_distinct_directory_and_verified_cross_open_isolation() {
+    let dir_a = TempObjDir::default();
+    let dir_b = TempObjDir::default();
+    let shared_cache = Arc::new(LanceCache::with_capacity(16 * 1024 * 1024));
+    // Mirror `InvertedIndex::load`'s direct loader (`with_key_prefix("part-0")`),
+    // where two distinct index directories share one cache prefix.
+    let part_cache = shared_cache.with_key_prefix("part-0");
+
+    let store_a = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        dir_a.clone(),
+        shared_cache.clone(),
+    ));
+    let store_b = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        dir_b.clone(),
+        shared_cache.clone(),
+    ));
+
+    let path = "part_0_docs.lance";
+    let n = 8_192usize;
+    let lens = UInt32Array::from(vec![10u32; n]);
+    let total_tokens = (10 * n as u64).to_string();
+    let addrs_a: Vec<u64> = (0..n as u64).map(|i| (4u64 << 32) | i).collect();
+    let addrs_b: Vec<u64> = (0..n as u64).map(|i| (9u64 << 32) | i).collect();
+    write_documents(
+        store_a.as_ref(),
+        path,
+        UInt64Array::from(addrs_a),
+        lens.clone(),
+        Some(&total_tokens),
+    )
+    .await;
+    write_documents(
+        store_b.as_ref(),
+        path,
+        UInt64Array::from(addrs_b),
+        lens,
+        Some(&total_tokens),
+    )
+    .await;
+
+    // 1. Prewarm directory A unremapped into the shared `part-0` cache.
+    let docs_a = open_documents(store_a.clone(), path, &part_cache, None)
+        .await
+        .unwrap();
+    docs_a.prewarm().await.unwrap();
+    let cached_a = part_cache
+        .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+        .await
+        .expect("dir A prewarm populates DocRowIdsKey");
+    let store_a_dyn: Arc<dyn IndexStore> = store_a.clone();
+    let store_b_dyn: Arc<dyn IndexStore> = store_b.clone();
+    assert!(cached_a.matches_source(&store_a_dyn, path, ROW_ID, n, Some(10 * n as u64)));
+    assert!(!cached_a.matches_source(&store_b_dyn, path, ROW_ID, n, Some(10 * n as u64)));
+
+    // 2. Same-filename, distinct-directory remapped `prewarm()` on directory B MUST reject
+    //    directory A's cached addresses and project directory B's fragment-9 addresses.
+    let identity_remapper = Arc::new(TestRemapper {
+        mapping: HashMap::new(),
+    });
+    let docs_b_prewarm = open_documents(
+        store_b.clone(),
+        path,
+        &part_cache,
+        Some(identity_remapper.clone()),
+    )
+    .await
+    .unwrap();
+    docs_b_prewarm.prewarm().await.unwrap();
+    let proj_b_prewarm = docs_b_prewarm.address_projection().await.unwrap();
+    assert_eq!(proj_b_prewarm.address(DocId::new(0)), Some(9u64 << 32));
+    assert_eq!(
+        proj_b_prewarm.address(DocId::new(1)),
+        Some((9u64 << 32) | 1)
+    );
+    assert_eq!(
+        proj_b_prewarm.address(DocId::new((n - 1) as u32)),
+        Some((9u64 << 32) | (n as u64 - 1))
+    );
+
+    // 3. Same-filename, distinct-directory remapped DEMAND `address_projection()` on B
+    //    (with dir A's DocRowIdsKey still resident) MUST also project fragment-9 addresses.
+    let docs_b_demand = open_documents(
+        store_b.clone(),
+        path,
+        &part_cache,
+        Some(identity_remapper.clone()),
+    )
+    .await
+    .unwrap();
+    let proj_b_demand = docs_b_demand.address_projection().await.unwrap();
+    assert_eq!(proj_b_demand.address(DocId::new(0)), Some(9u64 << 32));
+    assert_eq!(
+        proj_b_demand.address(DocId::new((n - 1) as u32)),
+        Some((9u64 << 32) | (n as u64 - 1))
+    );
+
+    // 4. Same-filename, distinct-directory unremapped DEMAND `address_projection()` on B
+    //    MUST also return fragment-9 addresses rather than dir A's cached fragment-4 entry.
+    let docs_b_unremapped = open_documents(store_b.clone(), path, &part_cache, None)
+        .await
+        .unwrap();
+    let proj_b_unremapped = docs_b_unremapped.address_projection().await.unwrap();
+    assert_eq!(proj_b_unremapped.address(DocId::new(0)), Some(9u64 << 32));
+    assert_eq!(
+        proj_b_unremapped.address(DocId::new((n - 1) as u32)),
+        Some((9u64 << 32) | (n as u64 - 1))
+    );
+
+    // 5. Verified cross-open reuse: a SECOND independent `LanceIndexStore` pointing to
+    //    directory A matches `cached_a` and reuses it on demand with 0 scheduler bytes read.
+    let store_a2 = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        dir_a.clone(),
+        shared_cache.clone(),
+    ));
+    let store_a2_dyn: Arc<dyn IndexStore> = store_a2.clone();
+    assert!(cached_a.matches_source(&store_a2_dyn, path, ROW_ID, n, Some(10 * n as u64)));
+    let docs_a2_demand = open_documents(
+        store_a2.clone(),
+        path,
+        &part_cache,
+        Some(identity_remapper.clone()),
+    )
+    .await
+    .unwrap();
+    let bytes_before = store_a2.scheduler_stats().bytes_read;
+    let proj_a2_demand = docs_a2_demand.address_projection().await.unwrap();
+    assert_eq!(
+        store_a2.scheduler_stats().bytes_read,
+        bytes_before,
+        "verified second LanceIndexStore for dir A must reuse cached DocRowIdsKey with 0 address I/O"
+    );
+    assert_eq!(proj_a2_demand.address(DocId::new(0)), Some(4u64 << 32));
+    assert_eq!(
+        proj_a2_demand.address(DocId::new((n - 1) as u32)),
+        Some((4u64 << 32) | (n as u64 - 1))
+    );
+
+    // 6. Unverified custom stores (e.g. two distinct CountingStore wrappers over dir A & dir B)
+    //    fail closed across store instances on both prewarm and demand.
+    part_cache.clear().await;
+    let (custom_a, _) = counted_store(store_a.clone(), path);
+    let (custom_b, counts_b) = counted_store(store_b.clone(), path);
+    let custom_docs_a = open_documents(custom_a, path, &part_cache, None)
+        .await
+        .unwrap();
+    custom_docs_a.prewarm().await.unwrap();
+
+    let custom_docs_b_prewarm = open_documents(
+        custom_b.clone(),
+        path,
+        &part_cache,
+        Some(identity_remapper.clone()),
+    )
+    .await
+    .unwrap();
+    custom_docs_b_prewarm.prewarm().await.unwrap();
+    assert_eq!(counts_b.address_rows.load(Ordering::Relaxed), n);
+    assert_eq!(
+        custom_docs_b_prewarm
+            .address_projection()
+            .await
+            .unwrap()
+            .address(DocId::new(0)),
+        Some(9u64 << 32)
+    );
+
+    let custom_docs_b_demand = open_documents(custom_b, path, &part_cache, Some(identity_remapper))
+        .await
+        .unwrap();
+    let proj_custom_b_demand = custom_docs_b_demand.address_projection().await.unwrap();
+    assert_eq!(counts_b.address_rows.load(Ordering::Relaxed), 2 * n);
+    assert_eq!(
+        proj_custom_b_demand.address(DocId::new(0)),
+        Some(9u64 << 32)
+    );
 }
 
 #[tokio::test]
@@ -1340,18 +1543,19 @@ async fn warm_compact_shared_vs_owned_and_cold_pooled_reservations() {
         ("fragment_offsets", compact_frag),
     ] {
         cache.clear().await;
+        let (counting, counts) = counted_store(store.clone(), "frags.lance");
         cache
             .insert_with_key(
                 &DocRowIdsKey { partition_id: 0 },
                 Arc::new(CachedDocRowIds::new(
                     Arc::new(cached_addrs),
+                    &counting,
                     "frags.lance",
                     ROW_ID,
                     Some(10 * n as u64),
                 )),
             )
             .await;
-        let (counting, counts) = counted_store(store.clone(), "frags.lance");
         let batch_docs = PartitionDocuments::from_physical(
             counting,
             "frags.lance".to_owned(),
