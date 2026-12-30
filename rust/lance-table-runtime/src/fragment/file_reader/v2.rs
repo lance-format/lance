@@ -558,6 +558,15 @@ impl GenericFileReader for Reader {
             ..self.clone()
         })
     }
+
+    fn with_bypass_backpressure(&self) -> Option<(Box<dyn GenericFileReader>, u64)> {
+        let reader: Box<dyn GenericFileReader> = Box::new(Self {
+            reader: Arc::new(self.reader.with_bypass_backpressure()),
+            file_scheduler: self.file_scheduler.with_bypass_backpressure(),
+            ..self.clone()
+        });
+        Some((reader, self.file_scheduler.io_buffer_size()))
+    }
 }
 
 #[cfg(test)]

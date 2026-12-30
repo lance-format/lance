@@ -38,7 +38,7 @@ const DECODED_FALL_WEIGHT: f64 = 0.25;
 /// Decoded bytes per byte on disk a scan assumes for pages whose decoded size
 /// the metadata does not give, until it has decoded a batch. Compressed pages
 /// decode to a few times their size on disk.
-const UNMEASURED_DECODED_PER_RAW: f64 = 4.0;
+pub(crate) const UNMEASURED_DECODED_PER_RAW: f64 = 4.0;
 
 /// Rows in the unit a reader measures first when its decoded size is unknown.
 /// It is admitted on the assumed ratio, so it is kept small: data that decodes

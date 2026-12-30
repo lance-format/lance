@@ -35,12 +35,15 @@
 //! special casing.
 
 mod selection;
+mod window;
 mod writer;
 
 pub use selection::{OverlayBatchSelection, OverlayReadSelection};
+pub(crate) use window::{BatchWindows, OverlayWindows, WindowPlanner};
 pub use writer::{OverlayWriter, WriteOverlayError};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZero;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -288,6 +291,8 @@ struct LoadedAtomicFieldOverlay {
     /// Reader over the overlay data file, projected to the covered atomic fields; shared
     /// across the atomic fields that the same file covers.
     reader: Arc<dyn GenericFileReader>,
+    /// Size of the overlay data file, if known.
+    file_size: Option<NonZero<u64>>,
 }
 
 /// The overlays that apply to a single relevant atomic field — either a projected
@@ -927,12 +932,12 @@ pub async fn resolve_overlays_with_context(
     // Open each needed file once, concurrently. The reader is shared (via `Arc`) by
     // every atomic field that file covers.
     //
-    // These reads use priority 0 (highest): they are issued only when a ready
-    // consumer polls the batch task (see `merge_overlay_batch`), so we have already
-    // committed to reading this batch and the overlay reads cannot clog the
-    // backpressure queue ahead of work we are not ready for. (A future optimization
-    // could start the overlay fetches earlier to fill compute bubbles, which would
-    // want a priority tied to the base read.)
+    // The readers use the read's config, so in a scan their requests rank with
+    // the fragment's own (its reader priority), and within it by the rows each
+    // overlay read has scheduled, from 0. The reads are issued only when a
+    // consumer polls a batch task, so they cannot clog the back-pressure queue
+    // ahead of work the read has not committed to. Reads of several batches at
+    // once (see `OverlayWindows`) skip back-pressure instead, bounded by size.
     let opened: Vec<Option<Arc<dyn GenericFileReader>>> =
         futures::future::try_join_all(planner.files.iter().enumerate().map(|(i, file)| {
             let needed = file_needed[i];
@@ -971,6 +976,7 @@ pub async fn resolve_overlays_with_context(
                 file: overlay.file,
                 coverage: overlay.coverage.clone(),
                 reader: reader.clone(),
+                file_size: planner.files[overlay.file].data_file.file_size_bytes.get(),
             });
         }
         if !overlays_newest_first.is_empty() {
@@ -1122,45 +1128,70 @@ pub async fn merge_overlay_batch(
     selection: &OverlayBatchSelection,
     plans: &[LoadedAtomicField],
 ) -> Result<RecordBatch> {
-    let atomic_field_work = futures::future::try_join_all(plans.iter().map(|plan| async move {
-        let coverages: Vec<&RoaringBitmap> = plan
-            .overlays_newest_first
-            .iter()
-            .map(|overlay| overlay.coverage.as_ref())
-            .collect();
-        let routing = match selection {
-            OverlayBatchSelection::Range(range) => {
-                route_contiguous(range.start, (range.end - range.start) as usize, &coverages)
-            }
-            OverlayBatchSelection::Indices(indices) => route_overlays(indices.values(), &coverages),
-        };
-        if !routing.any_overlay {
-            return Ok::<_, Error>((plan, None));
-        }
-        // Retain the pruned top-level column because it carries every struct
-        // ancestor's validity alongside the atomic field value.
-        let atomic_field = &plan.fetch_projection.fields[0];
-        let fetched = futures::future::try_join_all(
-            plan.overlays_newest_first
+    merge_overlay_batch_in_windows(base, selection, plans, None).await
+}
+
+/// [`merge_overlay_batch`], taking the values of the fields `windows` serves
+/// from the windows covering the batch instead of reading them for it alone.
+pub(crate) async fn merge_overlay_batch_in_windows(
+    base: ReadBatchFut,
+    selection: &OverlayBatchSelection,
+    plans: &[LoadedAtomicField],
+    windows: Option<&BatchWindows>,
+) -> Result<RecordBatch> {
+    let atomic_field_work =
+        futures::future::try_join_all(plans.iter().enumerate().map(|(index, plan)| async move {
+            let coverages: Vec<&RoaringBitmap> = plan
+                .overlays_newest_first
                 .iter()
-                .zip(&routing.offsets_in_overlay)
-                .map(|(overlay, offsets_in_overlay)| async move {
-                    let column = fetch_overlay_values(
-                        overlay.reader.as_ref(),
-                        plan.fetch_projection.clone(),
-                        offsets_in_overlay,
+                .map(|overlay| overlay.coverage.as_ref())
+                .collect();
+            let routing = match selection {
+                OverlayBatchSelection::Range(range) => {
+                    route_contiguous(range.start, (range.end - range.start) as usize, &coverages)
+                }
+                OverlayBatchSelection::Indices(indices) => {
+                    route_overlays(indices.values(), &coverages)
+                }
+            };
+            if !routing.any_overlay {
+                return Ok::<_, Error>((plan, None));
+            }
+            let columns = match windows {
+                Some(windows) if windows.serves(index) => {
+                    windows.values(index, &routing.offsets_in_overlay).await?
+                }
+                _ => {
+                    futures::future::try_join_all(
+                        plan.overlays_newest_first
+                            .iter()
+                            .zip(&routing.offsets_in_overlay)
+                            .map(|(overlay, offsets_in_overlay)| {
+                                fetch_overlay_values(
+                                    overlay.reader.as_ref(),
+                                    plan.fetch_projection.clone(),
+                                    offsets_in_overlay,
+                                )
+                            }),
                     )
-                    .await?;
+                    .await?
+                }
+            };
+            // Retain the pruned top-level column because it carries every struct
+            // ancestor's validity alongside the atomic field value.
+            let atomic_field = &plan.fetch_projection.fields[0];
+            let fetched = columns
+                .into_iter()
+                .map(|column| {
                     let value = descend_by_ids(&column, atomic_field, &plan.ancestor_ids)?;
                     Ok::<_, Error>(FetchedAtomicField {
                         top_level: column,
                         value,
                     })
-                }),
-        )
-        .await?;
-        Ok((plan, Some((routing, fetched))))
-    }));
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((plan, Some((routing, fetched))))
+        }));
 
     // The base read and every overlay value read proceed concurrently.
     let (batch, resolved) = futures::future::try_join(base, atomic_field_work).await?;

@@ -118,6 +118,46 @@ impl OverlayReadSelection {
         }
     }
 
+    /// Whether the selected rows ascend through the fragment without repeats:
+    /// a range, or ranges that are sorted and disjoint.
+    pub(super) fn is_ascending(&self) -> bool {
+        match &self.selection {
+            Selection::Range(_) => true,
+            Selection::Ranges { ranges, .. } => {
+                ranges.windows(2).all(|pair| pair[0].end <= pair[1].start)
+            }
+            Selection::Indices(..) => false,
+        }
+    }
+
+    /// The physical rows of the selected rows `rows` of an ascending
+    /// selection, as ascending ranges. Empty for a take.
+    pub(super) fn frag_ranges(&self, rows: Range<usize>) -> Vec<Range<u32>> {
+        match &self.selection {
+            Selection::Range(range) => {
+                vec![range.start + rows.start as u32..range.start + rows.end as u32]
+            }
+            Selection::Ranges { ranges, ends } => {
+                let mut frag_ranges = Vec::new();
+                let first = ends.partition_point(|end| *end <= rows.start);
+                let mut preceding_rows = if first == 0 { 0 } else { ends[first - 1] };
+                for (range, &end) in ranges[first..].iter().zip(&ends[first..]) {
+                    if preceding_rows >= rows.end {
+                        break;
+                    }
+                    let begin = (rows.start.max(preceding_rows) - preceding_rows) as u64;
+                    let stop = (rows.end.min(end) - preceding_rows) as u64;
+                    if begin < stop {
+                        frag_ranges.push((range.start + begin) as u32..(range.start + stop) as u32);
+                    }
+                    preceding_rows = end;
+                }
+                frag_ranges
+            }
+            Selection::Indices(..) => Vec::new(),
+        }
+    }
+
     /// Slice this batch's physical rows, preserving order and repeats.
     /// Contiguous reads stay a range through routing; only disjoint ranges need
     /// an offsets buffer, and only for the batch being consumed.

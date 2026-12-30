@@ -145,6 +145,14 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     fn with_io_stats(&self, _stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {
         self.clone_box()
     }
+
+    /// A clone whose reads skip the scan scheduler's byte back-pressure, with
+    /// the size of that scheduler's I/O buffer (0 when it has none), for reads
+    /// whose caller already bounds their size. Readers without a scan scheduler
+    /// (v1, all-null) return `None`.
+    fn with_bypass_backpressure(&self) -> Option<(Box<dyn GenericFileReader>, u64)> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

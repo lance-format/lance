@@ -1551,14 +1551,14 @@ pub(crate) mod tests {
         };
         use arrow_buffer::NullBuffer;
         use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
-        use futures::{StreamExt, TryStreamExt};
+        use futures::{FutureExt, StreamExt, TryStreamExt};
         use lance_core::datatypes::Schema;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_file::version::LanceFileVersion;
         use lance_file::writer::FileWriterOptions;
         use lance_io::object_store::ObjectStoreParams;
         use lance_io::read_budget::QueryId;
-        use lance_io::scheduler::IoStats;
+        use lance_io::scheduler::{IoStats, ScanScheduler, SchedulerConfig};
         use lance_io::utils::CachedFileSize;
         use lance_io::utils::tracking_store::IoRequestRecord;
         use lance_table::format::DataFile;
@@ -2993,6 +2993,430 @@ pub(crate) mod tests {
                 })
                 .collect();
             assert_eq!(col(&merged, "val").values(), &expected);
+        }
+
+        /// One fragment of `n` rows with `id` (field 0) = row and `emb` (field 1)
+        /// = vectors of `dim` values equal to the row.
+        async fn create_vector_dataset(n: u32, dim: i32) -> Dataset {
+            let item = Arc::new(ArrowField::new("item", DataType::Float32, true));
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, true),
+                ArrowField::new("emb", DataType::FixedSizeList(item, dim), true),
+            ]));
+            let rows = (0..n).collect::<Vec<_>>();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(0..n as i32)),
+                    vectors(&rows, dim, 0.0),
+                ],
+            )
+            .unwrap();
+            let write_params = WriteParams {
+                max_rows_per_file: n as usize,
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                ..Default::default()
+            };
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            Dataset::write(reader, "memory://", Some(write_params))
+                .await
+                .unwrap()
+        }
+
+        /// Vectors of `dim` values equal to `offset + add`, one per offset.
+        fn vectors(offsets: &[u32], dim: i32, add: f32) -> ArrayRef {
+            let item = Arc::new(ArrowField::new("item", DataType::Float32, true));
+            let values = offsets
+                .iter()
+                .flat_map(|&offset| std::iter::repeat_n(offset as f32 + add, dim as usize))
+                .collect::<Vec<_>>();
+            Arc::new(
+                FixedSizeListArray::try_new(item, dim, Arc::new(Float32Array::from(values)), None)
+                    .unwrap(),
+            )
+        }
+
+        /// The first value of each `emb` vector in `batch`.
+        fn first_emb_values(batch: &RecordBatch) -> Vec<f32> {
+            let emb = batch
+                .column_by_name("emb")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap();
+            (0..emb.len())
+                .map(|row| {
+                    emb.value(row)
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .unwrap()
+                        .value(0)
+                })
+                .collect()
+        }
+
+        /// A scan reads an overlay's values for a window of consecutive batches
+        /// at once: windows of 1, 2, 4, ... batches, not one read per batch.
+        #[tokio::test]
+        async fn test_scan_reads_overlay_values_per_window() {
+            const N: u32 = 6_400;
+            let dataset = create_vector_dataset(N, 4).await;
+            let covered = (0..N).step_by(7).collect::<Vec<_>>();
+            let dataset = commit_overlay(
+                dataset,
+                "sparse",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap(covered.iter().copied())),
+                vec![vectors(&covered, 4, 0.5)],
+                LanceFileVersion::V2_1,
+            )
+            .await;
+            let store = dataset.table_state.object_store.clone();
+            let reader = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(
+                    &dataset.schema().project_by_ids(&[1], true),
+                    FragReadConfig::default(),
+                )
+                .await
+                .unwrap();
+            let stream = reader.read_all(100).await.unwrap();
+            // The overlay file was opened above: count only its value reads.
+            store.io_stats_incremental();
+            let batches = stream.buffered(4).try_collect::<Vec<_>>().await.unwrap();
+            let overlay_reads = store
+                .io_stats_incremental()
+                .requests
+                .iter()
+                .filter(|request| request.path.filename() == Some("sparse.lance"))
+                .count();
+
+            assert_eq!(batches.len(), 64);
+            let values = batches
+                .iter()
+                .flat_map(first_emb_values)
+                .collect::<Vec<_>>();
+            let expected = (0..N)
+                .map(|row| row as f32 + if row % 7 == 0 { 0.5 } else { 0.0 })
+                .collect::<Vec<_>>();
+            assert_eq!(values, expected);
+            // 64 batches in 7 windows of 1, 2, 4, 8, 16, 32 and 1 batches.
+            assert!(
+                overlay_reads <= 14,
+                "{overlay_reads} overlay reads for 64 batches"
+            );
+        }
+
+        /// Reading values per window returns what the per-batch reads of a take
+        /// return: the newest overlay wins, deleted rows drop out, struct validity
+        /// comes from the newest overlay of any child, and a column whose base read
+        /// is skipped is built from overlays alone.
+        #[rstest]
+        #[case::all(None)]
+        #[case::range(Some(vec![13..587]))]
+        #[case::ranges(Some(vec![0..50, 120..121, 200..599]))]
+        #[tokio::test]
+        async fn test_windowed_scan_matches_take(
+            #[case] ranges: Option<Vec<std::ops::Range<u64>>>,
+            #[values(7, 64)] batch_size: u32,
+        ) {
+            const N: u32 = 600;
+            let version = LanceFileVersion::V2_1;
+            let s_fields = Fields::from(vec![
+                ArrowField::new("a", DataType::Int32, true),
+                ArrowField::new("b", DataType::Int32, true),
+            ]);
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, true),
+                ArrowField::new("s", DataType::Struct(s_fields.clone()), true),
+            ]));
+            let s = StructArray::new(
+                s_fields,
+                vec![
+                    Arc::new(Int32Array::from_iter_values(0..N as i32)),
+                    Arc::new(Int32Array::from_iter_values((0..N as i32).map(|v| -v))),
+                ],
+                Some(NullBuffer::from(
+                    (0..N).map(|row| row % 13 != 0).collect::<Vec<_>>(),
+                )),
+            );
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(0..N as i32)),
+                    Arc::new(s),
+                ],
+            )
+            .unwrap();
+            let write_params = WriteParams {
+                max_rows_per_file: N as usize,
+                data_storage_version: Some(version),
+                ..Default::default()
+            };
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
+                .await
+                .unwrap();
+            dataset.delete("id % 11 = 0").await.unwrap();
+
+            let child = |name: &str, rows: &[u32], add: i32, valid: fn(u32) -> bool| {
+                let fields = Fields::from(vec![ArrowField::new(name, DataType::Int32, true)]);
+                let values = Int32Array::from_iter(
+                    rows.iter()
+                        .map(|&row| (row % 4 != 1).then_some(row as i32 + add)),
+                );
+                Arc::new(StructArray::new(
+                    fields,
+                    vec![Arc::new(values)],
+                    Some(NullBuffer::from(
+                        rows.iter().map(|&row| valid(row)).collect::<Vec<_>>(),
+                    )),
+                )) as ArrayRef
+            };
+            let all = (0..N).collect::<Vec<_>>();
+            let every_third = (0..N).step_by(3).collect::<Vec<_>>();
+            let middle = (100..400).collect::<Vec<_>>();
+            let every_fifth = (0..N).step_by(5).collect::<Vec<_>>();
+            let overlays: [(&str, &[i32], &[u32], ArrayRef); 4] = [
+                (
+                    "id_all",
+                    &[0],
+                    &all,
+                    i32_array(all.iter().map(|&row| Some(row as i32 + 10_000))),
+                ),
+                (
+                    "a_old",
+                    &[2],
+                    &every_third,
+                    child("a", &every_third, 1_000, |row| row % 9 != 0),
+                ),
+                ("b_mid", &[3], &middle, child("b", &middle, 2_000, |_| true)),
+                (
+                    "a_new",
+                    &[2],
+                    &every_fifth,
+                    child("a", &every_fifth, 3_000, |row| row % 10 != 0),
+                ),
+            ];
+            for (name, fields, rows, values) in overlays {
+                dataset = commit_overlay(
+                    dataset,
+                    name,
+                    0,
+                    fields,
+                    OverlayCoverage::dense(bitmap(rows.iter().copied())),
+                    vec![values],
+                    version,
+                )
+                .await;
+            }
+
+            let reader = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(&full_schema(&dataset), FragReadConfig::default())
+                .await
+                .unwrap();
+            let (stream, rows) = match &ranges {
+                None => (reader.read_all(batch_size).await.unwrap(), (0..N).collect()),
+                Some(ranges) => (
+                    reader
+                        .read_ranges(ranges.clone().into(), batch_size)
+                        .await
+                        .unwrap(),
+                    ranges
+                        .iter()
+                        .flat_map(|range| range.start as u32..range.end as u32)
+                        .collect::<Vec<_>>(),
+                ),
+            };
+            let batches = stream.buffered(3).try_collect::<Vec<_>>().await.unwrap();
+            assert!(batches.len() > 3, "{} batches", batches.len());
+            let scanned =
+                arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+            let taken = reader.take_as_batch(&rows, None).await.unwrap();
+            assert_eq!(scanned, taken);
+            assert!(col(&scanned, "id").values().iter().all(|id| *id >= 10_000));
+        }
+
+        /// With an I/O buffer smaller than one batch's overlay values, every window
+        /// still completes: its reads skip byte back-pressure, so they never wait
+        /// for buffer bytes held by base pages of batches not yet polled.
+        #[tokio::test]
+        async fn test_windowed_scan_completes_under_a_small_io_buffer() {
+            const N: u32 = 4_096;
+            const DIM: i32 = 64;
+            let mut dataset = create_vector_dataset(N, DIM).await;
+            let all = (0..N).collect::<Vec<_>>();
+            dataset = commit_overlay(
+                dataset,
+                "dense",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap(all.iter().copied())),
+                vec![vectors(&all, DIM, 0.25)],
+                LanceFileVersion::V2_1,
+            )
+            .await;
+            for k in 0..16_u32 {
+                let rows = (0..N)
+                    .filter(|row| {
+                        (row.wrapping_mul(2_654_435_761) ^ k.wrapping_mul(40_503)) % 20 == 0
+                    })
+                    .collect::<Vec<_>>();
+                dataset = commit_overlay(
+                    dataset,
+                    &format!("sparse_{k}"),
+                    0,
+                    &[1],
+                    OverlayCoverage::dense(bitmap(rows.iter().copied())),
+                    vec![vectors(&rows, DIM, 0.5 + k as f32)],
+                    LanceFileVersion::V2_1,
+                )
+                .await;
+            }
+            let scheduler = ScanScheduler::new(
+                dataset.table_state.object_store.clone(),
+                SchedulerConfig::new(64 << 10),
+            );
+            let reader = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(
+                    &dataset.schema().project_by_ids(&[1], true),
+                    FragReadConfig::default().with_scan_scheduler(scheduler),
+                )
+                .await
+                .unwrap();
+            let batches = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                reader
+                    .read_all(512)
+                    .await
+                    .unwrap()
+                    .buffered(4)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            })
+            .await
+            .expect("a windowed scan stalled under a small I/O buffer");
+            let scanned = batches
+                .iter()
+                .flat_map(first_emb_values)
+                .collect::<Vec<_>>();
+            let taken = first_emb_values(&reader.take_as_batch(&all, None).await.unwrap());
+            assert_eq!(scanned, taken);
+            assert!(scanned.iter().all(|value| value.fract() != 0.0));
+        }
+
+        /// A window's fetch is shared by its batches: it completes when they are
+        /// polled in any order, when the batch that started it is dropped, and when
+        /// another of its batches is never polled.
+        #[tokio::test]
+        async fn test_window_batches_complete_in_any_order() {
+            const N: u32 = 2_000;
+            let dataset = create_vector_dataset(N, 4).await;
+            let covered = (0..N).step_by(3).collect::<Vec<_>>();
+            let dataset = commit_overlay(
+                dataset,
+                "every_third",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap(covered.iter().copied())),
+                vec![vectors(&covered, 4, 0.5)],
+                LanceFileVersion::V2_1,
+            )
+            .await;
+            let reader = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(
+                    &dataset.schema().project_by_ids(&[1], true),
+                    FragReadConfig::default(),
+                )
+                .await
+                .unwrap();
+            // 20 batches in windows of batches [0], [1, 2], [3..7), [7..15), [15..20).
+            let mut batches = reader
+                .read_all(100)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(Some)
+                .collect::<Vec<_>>();
+            let expected = |batch: usize| {
+                (batch as u32 * 100..(batch as u32 + 1) * 100)
+                    .map(|row| row as f32 + if row % 3 == 0 { 0.5 } else { 0.0 })
+                    .collect::<Vec<_>>()
+            };
+            // Batch 1 starts its window's fetch and is dropped; batch 2 finishes it.
+            drop(batches[1].take().unwrap().now_or_never());
+            let batch = batches[2].take().unwrap().await.unwrap();
+            assert_eq!(first_emb_values(&batch), expected(2));
+            // Batch 9 is never polled.
+            drop(batches[9].take());
+            for (index, batch) in batches.into_iter().enumerate().rev() {
+                if let Some(batch) = batch {
+                    assert_eq!(first_emb_values(&batch.await.unwrap()), expected(index));
+                }
+            }
+        }
+
+        /// A failed window read fails every batch of the window with the original
+        /// error, and batches of windows without overlay values still succeed.
+        #[tokio::test]
+        async fn test_window_read_error_reaches_every_batch_of_the_window() {
+            const N: u32 = 4_000;
+            const DIM: i32 = 128;
+            let dataset = create_vector_dataset(N, DIM).await;
+            let covered = (0..700).collect::<Vec<_>>();
+            let dataset = commit_overlay(
+                dataset,
+                "failing",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap(covered.iter().copied())),
+                vec![vectors(&covered, DIM, 0.5)],
+                LanceFileVersion::V2_1,
+            )
+            .await;
+            let reader = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(
+                    &dataset.schema().project_by_ids(&[1], true),
+                    FragReadConfig::default(),
+                )
+                .await
+                .unwrap();
+            let stream = reader.read_all(100).await.unwrap();
+            // The overlay file is open; its values are read when batches are polled.
+            dataset
+                .table_state
+                .object_store
+                .delete(&Path::from("data/failing.lance"))
+                .await
+                .unwrap();
+            let results = stream.buffered(4).collect::<Vec<_>>().await;
+
+            // Rows 0..700 are batches 0 to 6, in windows [0], [1, 2] and [3..7).
+            assert_eq!(results.len(), 40);
+            for (index, result) in results.iter().enumerate() {
+                match result {
+                    Err(err) if index < 7 => assert!(err.is_not_found(), "{err:?}"),
+                    Ok(batch) if index >= 7 => assert_eq!(
+                        first_emb_values(batch),
+                        (index as u32 * 100..(index as u32 + 1) * 100)
+                            .map(|row| row as f32)
+                            .collect::<Vec<_>>()
+                    ),
+                    other => panic!("batch {index}: {other:?}"),
+                }
+            }
         }
 
         /// An empty selection must not trip over the overlay path: the plan exists

@@ -35,9 +35,9 @@ use super::{
 };
 use crate::caches::DSMetadataCache;
 use crate::overlay::{
-    OverlayReadPlanner, OverlayReadSelection, estimate_overlay_reads_with_context,
-    fields_served_by_overlays, mark_base_skipped, merge_overlay_batch, plan_overlays_for_schema,
-    resolve_overlays_with_context,
+    OverlayReadPlanner, OverlayReadSelection, OverlayWindows, WindowPlanner,
+    estimate_overlay_reads_with_context, fields_served_by_overlays, mark_base_skipped,
+    merge_overlay_batch_in_windows, plan_overlays_for_schema, resolve_overlays_with_context,
 };
 use crate::read_budget::DecodedColumnWidths;
 use crate::rowids::{
@@ -835,6 +835,8 @@ impl FragmentReader {
             return Ok(merged);
         }
         let plans = Arc::new(plans);
+        let mut windows =
+            OverlayWindows::try_new(selection.clone(), plans.clone()).map(WindowPlanner::new);
 
         // Batches arrive in physical read order, so a running total of the rows seen
         // so far identifies its selection slice. Materialize only the batch's
@@ -847,12 +849,21 @@ impl FragmentReader {
                 rows_seen += num_rows as usize;
                 let selection = selection.clone();
                 let plans = plans.clone();
+                let batch_windows = windows
+                    .as_mut()
+                    .map(|windows| windows.batch(start..rows_seen));
                 let inner = task.task;
                 ReadBatchTask {
                     num_rows,
                     task: async move {
                         let batch_selection = selection.batch(start, num_rows as usize)?;
-                        merge_overlay_batch(inner, &batch_selection, &plans).await
+                        merge_overlay_batch_in_windows(
+                            inner,
+                            &batch_selection,
+                            &plans,
+                            batch_windows.as_ref(),
+                        )
+                        .await
                     }
                     .boxed(),
                 }

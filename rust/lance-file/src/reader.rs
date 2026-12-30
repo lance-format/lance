@@ -2810,6 +2810,15 @@ impl ProjectedFileReader {
         }
     }
 
+    /// Returns a clone of this reader whose reads skip the scan scheduler's
+    /// byte back-pressure, for reads whose caller already bounds their size.
+    pub fn with_bypass_backpressure(&self) -> Self {
+        match self.core.scheduler.with_bypass_backpressure() {
+            Some(scheduler) => self.with_scheduler(scheduler),
+            None => self.clone(),
+        }
+    }
+
     /// Returns the number of rows in the file.
     pub fn num_rows(&self) -> u64 {
         self.core.num_rows()
