@@ -271,6 +271,7 @@ mod tests {
     #[rstest::rstest]
     #[case::bit_offset(vec![false, true], 1, true)]
     #[case::shared_bytes(vec![false; 9], 0, false)]
+    #[case::next_byte((0..9).map(|i| i == 8).collect(), 8, true)]
     fn test_inline_value_boolean_round_trip(
         #[case] values: Vec<bool>,
         #[case] offset: usize,
