@@ -28,7 +28,8 @@ use crate::scalar::inverted::search_memory::FtsSearchMemory;
 use crate::scalar::lance_format::LanceIndexStore;
 use crate::scalar::{IndexFile, IndexReader, IndexStore, IndexWriter, OldIndexDataFilter};
 
-use super::compact::{ContiguousRun, ExactDocLengths, FragmentSpan};
+use super::compact::{ContiguousRun, ExactDocLengths, FragmentSpan, MAX_OVERLAPPING_LOOKUP_RUNS};
+use super::lookup::AddressLookupRun;
 use super::tests::{
     TestRemapper, counted_store, eviction_test_store, open_documents, test_owned_addresses,
     test_store, write_documents,
@@ -1543,8 +1544,8 @@ async fn multi_window_prewarm_falls_back_in_memory_without_rereading() {
     docs.prewarm().await.unwrap();
     assert_eq!(
         counts.range_calls.load(Ordering::Relaxed),
-        2,
-        "multi-window prewarm should read exactly two windows"
+        1,
+        "multi-window prewarm should issue a single streamed range read"
     );
     assert_eq!(
         counts.address_rows.load(Ordering::Relaxed),
@@ -1762,5 +1763,290 @@ async fn warm_compact_shared_vs_owned_and_cold_pooled_reservations() {
         );
         assert_eq!(proj.address(DocId::new(0)), Some(5u64 << 32));
         assert_eq!(proj.address(DocId::new(1)), Some((5u64 << 32) | 3));
+    }
+}
+
+#[test]
+fn out_of_order_contiguous_runs_build_disjoint_lookup_with_unit_stride() {
+    // Mimics parallel-built 32-vCPU FTS indices where worker chunks arrive out of
+    // order (e.g. chunk 0, chunk 2, chunk 1, ...) so greedy `addr >= prev_addr`
+    // merging would falsely create overlapping runs and fall back to `Sorted`.
+    let num_chunks = 64u32;
+    let chunk_len = 128u32;
+    let n = (num_chunks * chunk_len) as usize;
+    let mut raw = Vec::with_capacity(n);
+    // Deterministic permutation mixing high and low chunks without any overlap.
+    let order: Vec<u32> = (0..num_chunks).map(|i| (i * 19 + 7) % num_chunks).collect();
+    for &chunk_id in &order {
+        let frag = u64::from(chunk_id / 16);
+        let base_off = u64::from((chunk_id % 16) * chunk_len);
+        for off in 0..chunk_len {
+            raw.push((frag << 32) | (base_off + u64::from(off)));
+        }
+    }
+
+    let compact = CompactRowAddresses::from_array_compact(Arc::new(UInt64Array::from(raw.clone())));
+    assert!(
+        matches!(compact, CompactRowAddresses::ContiguousRuns { ref runs, .. } if runs.len() == num_chunks as usize),
+        "expected 64 ContiguousRuns, got {compact:?}"
+    );
+
+    // Dense and sparse (5% tombstoned) projections must both stay DisjointRuns with unit_stride.
+    for sparse in [false, true] {
+        let live_docs = if sparse {
+            let mut bm = RoaringBitmap::new();
+            for d in 0..n as u32 {
+                if d % 20 != 19 {
+                    bm.insert(d);
+                }
+            }
+            Some(Arc::new(bm))
+        } else {
+            None
+        };
+        let proj = ResidentAddressProjection {
+            projection: Arc::new(VersionAddressProjection {
+                addresses: AddressValues::Owned(Arc::new(CompactRowAddresses::from_array_compact(
+                    Arc::new(UInt64Array::from(raw.clone())),
+                ))),
+                live_docs: live_docs.clone(),
+                doc_ids_by_address: OnceCell::new(),
+                live_address_hull: OnceCell::new(),
+                monotonic_runs: std::sync::OnceLock::new(),
+                ordered_validation: Arc::new(AtomicU8::new(0)),
+                materialized_candidate_cost: AtomicUsize::new(0),
+                ordered_validation_visited_docs: AtomicUsize::new(0),
+            }),
+            addresses: ResidentAddressValues::Owned(Arc::new(
+                CompactRowAddresses::from_array_compact(Arc::new(UInt64Array::from(raw.clone()))),
+            )),
+            reverse_lookup_cache: None,
+        };
+        let lookup = AddressDocIdLookup::build(&proj);
+        match &lookup {
+            AddressDocIdLookup::DisjointRuns(runs) => {
+                assert_eq!(runs.len(), num_chunks as usize);
+                assert!(runs.iter().all(|r| r.unit_stride));
+            }
+            other => panic!("sparse={sparse}: expected DisjointRuns, got {other:?}"),
+        }
+
+        // Exact hull check
+        let expected_hull = raw
+            .iter()
+            .enumerate()
+            .filter(|(d, _)| live_docs.as_ref().is_none_or(|bm| bm.contains(*d as u32)))
+            .fold(None, |acc: Option<(u64, u64)>, (_, &a)| {
+                Some(match acc {
+                    Some((lo, hi)) => (lo.min(a), hi.max(a)),
+                    None => (a, a),
+                })
+            });
+        assert_eq!(proj.live_address_hull(), expected_hull);
+
+        // Point lookups for every doc + non-existent addresses
+        for (doc_id, &addr) in raw.iter().enumerate() {
+            let expected: Vec<u32> = if live_docs
+                .as_ref()
+                .is_none_or(|bm| bm.contains(doc_id as u32))
+            {
+                vec![doc_id as u32]
+            } else {
+                vec![]
+            };
+            let got: Vec<u32> = lookup.doc_ids_at(&proj, addr).collect();
+            assert_eq!(got, expected, "sparse={sparse} doc={doc_id} addr={addr:#x}");
+        }
+        assert_eq!(lookup.doc_ids_at(&proj, 99u64 << 32).count(), 0);
+        assert_eq!(
+            lookup.num_distinct_rows(&proj),
+            proj.live_len(),
+            "sparse={sparse} distinct rows"
+        );
+    }
+}
+
+#[test]
+fn out_of_order_fragment_offsets_fri_build_disjoint_lookup_and_match_oracle() {
+    // Out-of-order parallel chunks remapped with 5% deletions + shifted offsets
+    // exceed MAX_COMPACT_RUNS run breaks so they promote to `FragmentOffsets`
+    // with 40 fragment spans. Pass 1 gap/fragment splitting must produce
+    // `DisjointRuns` (not `Sorted`) and match linear oracle.
+    let num_chunks = 40u32;
+    let chunk_len = 2_500u32;
+    let n = (num_chunks * chunk_len) as usize;
+    let order: Vec<u32> = (0..num_chunks).map(|i| (i * 13 + 5) % num_chunks).collect();
+    let mut raw = Vec::with_capacity(n);
+    for &chunk_id in &order {
+        let frag = u64::from(chunk_id / 10);
+        let base_off = u64::from((chunk_id % 10) * chunk_len);
+        for off in 0..chunk_len {
+            raw.push((frag << 32) | (base_off + u64::from(off)));
+        }
+    }
+
+    let mut builder = RemappedProjectionBuilder::new(n, true);
+    for &addr in &raw {
+        let frag = addr >> 32;
+        let off = addr & 0xFFFF_FFFF;
+        let mapped = if off % 20 == 19 {
+            None
+        } else {
+            Some(((frag + 100) << 32) | (off - off / 20))
+        };
+        builder.push_mapped(mapped);
+    }
+    let version = Arc::new(builder.finish(Arc::new(AtomicU8::new(0))));
+    let owned = match &version.addresses {
+        AddressValues::Owned(a) => a.clone(),
+        _ => unreachable!(),
+    };
+    assert!(
+        matches!(owned.as_ref(), CompactRowAddresses::FragmentOffsets { .. }),
+        "expected FragmentOffsets, got {owned:?}"
+    );
+    let proj = ResidentAddressProjection {
+        projection: version,
+        addresses: ResidentAddressValues::Owned(owned),
+        reverse_lookup_cache: None,
+    };
+
+    let lookup = AddressDocIdLookup::build(&proj);
+    assert!(
+        matches!(lookup, AddressDocIdLookup::DisjointRuns(ref r) if r.len() == num_chunks as usize),
+        "expected 40 DisjointRuns on FRI FragmentOffsets, got {lookup:?}"
+    );
+
+    // Verify point lookup + range matching against brute-force oracle
+    let mut expected_by_addr: HashMap<u64, Vec<u32>> = HashMap::new();
+    for d in 0..n as u32 {
+        if let Some(a) = proj.address(DocId::new(d)) {
+            expected_by_addr.entry(a).or_default().push(d);
+        }
+    }
+    for (&addr, expected) in &expected_by_addr {
+        let got: Vec<u32> = lookup.doc_ids_at(&proj, addr).collect();
+        assert_eq!(&got, expected, "FRI point lookup mismatch at {addr:#x}");
+    }
+    let mut mask = RowAddrTreeMap::new();
+    mask.insert_range((101u64 << 32)..=((102u64 << 32) | 500));
+    let got_bm = lookup.matching_doc_ids(&proj, &mask);
+    let expected_bm: RoaringBitmap = expected_by_addr
+        .iter()
+        .filter(|&(&a, _)| ((101u64 << 32)..=((102u64 << 32) | 500)).contains(&a))
+        .flat_map(|(_, ds)| ds.iter().copied())
+        .collect();
+    assert_eq!(got_bm, expected_bm);
+}
+
+#[test]
+fn pass2_overlapping_runs_recovered_when_gap_split_exceeds_overlap_cap() {
+    // 4 overlapping monotonic workers (`K = 4 <= 16`), each jumping across 10
+    // fragments (`40 > 16` gap-split pieces), must be captured as `OverlappingRuns(4)`
+    // by Pass 2 rather than falling back to `Sorted`.
+    let n = 8_000usize;
+    let mut raw = Vec::with_capacity(n);
+    for worker in 0..4u64 {
+        for i in 0..(n / 4) as u64 {
+            let frag = i / 200; // 10 fragments per worker, overlapping across workers
+            let off = (i % 200) * 4 + worker;
+            raw.push((frag << 32) | off);
+        }
+    }
+    let compact = CompactRowAddresses::from_array_compact(Arc::new(UInt64Array::from(raw.clone())));
+    assert!(matches!(
+        compact,
+        CompactRowAddresses::FragmentOffsets { .. }
+    ));
+    let compact = Arc::new(compact);
+    let proj = ResidentAddressProjection {
+        projection: Arc::new(VersionAddressProjection {
+            addresses: AddressValues::Owned(compact.clone()),
+            live_docs: None,
+            doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
+            ordered_validation: Arc::new(AtomicU8::new(0)),
+            materialized_candidate_cost: AtomicUsize::new(0),
+            ordered_validation_visited_docs: AtomicUsize::new(0),
+        }),
+        addresses: ResidentAddressValues::Owned(compact),
+        reverse_lookup_cache: None,
+    };
+    let lookup = AddressDocIdLookup::build(&proj);
+    assert!(
+        matches!(lookup, AddressDocIdLookup::OverlappingRuns(ref runs) if runs.len() == 4),
+        "expected OverlappingRuns(4), got {lookup:?}"
+    );
+    for (d, &addr) in raw.iter().enumerate() {
+        let got: Vec<u32> = lookup.doc_ids_at(&proj, addr).collect();
+        assert_eq!(got, vec![d as u32]);
+    }
+}
+
+#[test]
+fn sorted_fallback_on_overlapping_contiguous_runs_and_fragment_offsets_matches_oracle() {
+    // Case A: 20 genuinely overlapping ContiguousRuns (duplicate row addresses) -> Sorted via k-way merge.
+    let mut raw_dup = Vec::new();
+    for run_i in 0..20u64 {
+        for off in 0..256u64 {
+            raw_dup.push((1u64 << 32) | (run_i * 10 + off));
+        }
+    }
+    // Case B: 60 genuinely overlapping FragmentOffsets runs across 3 fragments
+    // (20 overlapping monotonic runs > MAX_OVERLAPPING_LOOKUP_RUNS) -> Sorted via per-fragment bucket sort.
+    let mut raw_frag = Vec::new();
+    for run_i in 0..60u64 {
+        for off in 0..100u64 {
+            let frag = run_i % 3;
+            raw_frag.push((frag << 32) | (off * 60 + run_i));
+        }
+    }
+
+    for (label, raw, expect_contig) in [
+        ("overlapping_contiguous", raw_dup, true),
+        ("overlapping_fragment_offsets", raw_frag, false),
+    ] {
+        let compact = Arc::new(CompactRowAddresses::from_array_compact(Arc::new(
+            UInt64Array::from(raw.clone()),
+        )));
+        if expect_contig {
+            assert!(matches!(
+                compact.as_ref(),
+                CompactRowAddresses::ContiguousRuns { .. }
+            ));
+        } else {
+            assert!(matches!(
+                compact.as_ref(),
+                CompactRowAddresses::FragmentOffsets { .. }
+            ));
+        }
+        let proj = ResidentAddressProjection {
+            projection: Arc::new(VersionAddressProjection {
+                addresses: AddressValues::Owned(compact.clone()),
+                live_docs: None,
+                doc_ids_by_address: OnceCell::new(),
+                live_address_hull: OnceCell::new(),
+                monotonic_runs: std::sync::OnceLock::new(),
+                ordered_validation: Arc::new(AtomicU8::new(0)),
+                materialized_candidate_cost: AtomicUsize::new(0),
+                ordered_validation_visited_docs: AtomicUsize::new(0),
+            }),
+            addresses: ResidentAddressValues::Owned(compact),
+            reverse_lookup_cache: None,
+        };
+        let lookup = AddressDocIdLookup::build(&proj);
+        let mut expected: Vec<u32> = (0..raw.len() as u32).collect();
+        expected.sort_unstable_by_key(|&d| (raw[d as usize], d));
+        match lookup {
+            AddressDocIdLookup::Sorted(ref got) => {
+                assert_eq!(
+                    got.as_ref(),
+                    expected.as_slice(),
+                    "{label}: Sorted order mismatch"
+                );
+            }
+            other => panic!("{label}: expected Sorted, got {other:?}"),
+        }
     }
 }

@@ -10,6 +10,7 @@ use arrow_array::UInt64Array;
 use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
+use roaring::RoaringBitmap;
 
 use super::super::index::{NUM_TOKEN_COL, dequantize_doc_length, quantize_doc_length};
 use super::super::search_memory::{FtsSearchMemory, PostingAllocations};
@@ -19,10 +20,14 @@ use super::{DocId, TOTAL_TOKENS_KEY, corrupt_docs};
 /// Smaller partitions keep zero-copy Arrow buffers (`Raw` / `U32`).
 pub(super) const COMPACT_MIN_DOCS: usize = 4_096;
 
-/// Row window size for unbudgeted, unpooled document column reads when
-/// `num_docs > DOC_READ_WINDOW_ROWS`, bounding transient Arrow `concat_batches`
-/// heap while issuing only `ceil(N / 1M)` range reads.
-pub(super) const DOC_READ_WINDOW_ROWS: usize = 1_048_576;
+/// Streaming batch size for unbudgeted, unpooled document column reads when
+/// `num_docs > DOC_READ_WINDOW_ROWS`, bounding transient Arrow decode buffers
+/// to `DOC_READ_STREAM_READAHEAD` batches while issuing a single scheduled range
+/// read without extra sequential object-store round trips.
+pub(super) const DOC_READ_WINDOW_ROWS: usize = 524_288;
+
+/// Pipelined decode readahead for [`DOC_READ_WINDOW_ROWS`] document streams.
+pub(super) const DOC_READ_STREAM_READAHEAD: u32 = 2;
 
 /// Maximum run or fragment-span count for compact address and lookup tables.
 pub(super) const MAX_COMPACT_RUNS: usize = 4_096;
@@ -33,16 +38,16 @@ pub(super) const MAX_OVERLAPPING_LOOKUP_RUNS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::scalar::inverted) struct ContiguousRun {
-    doc_start: u32,
-    doc_len: u32,
-    addr_start: u64,
+    pub(super) doc_start: u32,
+    pub(super) doc_len: u32,
+    pub(super) addr_start: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::scalar::inverted) struct FragmentSpan {
-    doc_start: u32,
-    doc_len: u32,
-    fragment_id: u32,
+    pub(super) doc_start: u32,
+    pub(super) doc_len: u32,
+    pub(super) fragment_id: u32,
 }
 
 /// Compact RAM-only representation of one partition's `DocId -> row address`
@@ -136,6 +141,70 @@ impl CompactRowAddresses {
         }
     }
 
+    /// Look up the row address at `index`, exploiting a caller-maintained run/span
+    /// hint for O(1) amortized sequential / monotonic `doc_id` scans.
+    #[inline]
+    pub(super) fn value_with_hint(&self, index: usize, run_hint: &mut usize) -> u64 {
+        match self {
+            Self::Empty => panic!("index {index} out of bounds for empty CompactRowAddresses"),
+            Self::SingleRun { len, base } => {
+                debug_assert!(index < *len);
+                *base + index as u64
+            }
+            Self::ContiguousRuns { len, runs } => {
+                debug_assert!(index < *len);
+                let doc_id = index as u32;
+                let idx = *run_hint;
+                if let Some(run) = runs.get(idx)
+                    && doc_id >= run.doc_start
+                    && doc_id - run.doc_start < run.doc_len
+                {
+                    return run.addr_start + u64::from(doc_id - run.doc_start);
+                }
+                if let Some(next_idx) = idx.checked_add(1)
+                    && let Some(run) = runs.get(next_idx)
+                    && doc_id >= run.doc_start
+                    && doc_id - run.doc_start < run.doc_len
+                {
+                    *run_hint = next_idx;
+                    return run.addr_start + u64::from(doc_id - run.doc_start);
+                }
+                let pos = runs.partition_point(|run| run.doc_start <= doc_id) - 1;
+                *run_hint = pos;
+                let run = runs[pos];
+                run.addr_start + u64::from(doc_id - run.doc_start)
+            }
+            Self::FragmentOffsets { spans, offsets } => {
+                debug_assert!(index < offsets.len());
+                let frag_id = if spans.len() == 1 {
+                    spans[0].fragment_id
+                } else {
+                    let doc_id = index as u32;
+                    let idx = *run_hint;
+                    if let Some(span) = spans.get(idx)
+                        && doc_id >= span.doc_start
+                        && doc_id - span.doc_start < span.doc_len
+                    {
+                        span.fragment_id
+                    } else if let Some(next_idx) = idx.checked_add(1)
+                        && let Some(span) = spans.get(next_idx)
+                        && doc_id >= span.doc_start
+                        && doc_id - span.doc_start < span.doc_len
+                    {
+                        *run_hint = next_idx;
+                        span.fragment_id
+                    } else {
+                        let pos = spans.partition_point(|span| span.doc_start <= doc_id) - 1;
+                        *run_hint = pos;
+                        spans[pos].fragment_id
+                    }
+                };
+                (u64::from(frag_id) << 32) | u64::from(offsets[index])
+            }
+            Self::Raw(array) => array.value(index),
+        }
+    }
+
     pub(super) fn backing_bytes(&self) -> usize {
         match self {
             Self::Empty | Self::SingleRun { .. } => 0,
@@ -147,10 +216,258 @@ impl CompactRowAddresses {
         }
     }
 
+    pub(super) fn for_each_address_while(&self, mut visit: impl FnMut(u32, u64) -> bool) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::SingleRun { len, base } => {
+                for i in 0..*len {
+                    if !visit(i as u32, *base + i as u64) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::ContiguousRuns { runs, .. } => {
+                for run in runs.iter() {
+                    for off in 0..run.doc_len {
+                        if !visit(run.doc_start + off, run.addr_start + u64::from(off)) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Self::FragmentOffsets { spans, offsets } => {
+                for span in spans.iter() {
+                    let high = u64::from(span.fragment_id) << 32;
+                    let start = span.doc_start as usize;
+                    let end = start + span.doc_len as usize;
+                    for (offset_idx, &lo) in offsets[start..end].iter().enumerate() {
+                        if !visit(span.doc_start + offset_idx as u32, high | u64::from(lo)) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Self::Raw(array) => {
+                for (i, &addr) in array.values().iter().enumerate() {
+                    if !visit(i as u32, addr) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub(super) fn for_each_live_address_while(
+        &self,
+        live: Option<&RoaringBitmap>,
+        mut visit: impl FnMut(u32, u64) -> bool,
+    ) -> bool {
+        let Some(live) = live else {
+            return self.for_each_address_while(visit);
+        };
+        match self {
+            Self::Empty => true,
+            Self::SingleRun { base, .. } => {
+                for doc_id in live.iter() {
+                    if !visit(doc_id, *base + u64::from(doc_id)) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::ContiguousRuns { runs, .. } => {
+                for run in runs.iter() {
+                    let last = run.doc_start + (run.doc_len - 1);
+                    for doc_id in live.range(run.doc_start..=last) {
+                        if !visit(doc_id, run.addr_start + u64::from(doc_id - run.doc_start)) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Self::FragmentOffsets { spans, offsets } => {
+                for span in spans.iter() {
+                    let high = u64::from(span.fragment_id) << 32;
+                    let last = span.doc_start + (span.doc_len - 1);
+                    for doc_id in live.range(span.doc_start..=last) {
+                        if !visit(doc_id, high | u64::from(offsets[doc_id as usize])) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Self::Raw(array) => {
+                let values = array.values();
+                for doc_id in live.iter() {
+                    if !visit(doc_id, values[doc_id as usize]) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub(super) fn live_address_hull(&self, live: Option<&RoaringBitmap>) -> Option<(u64, u64)> {
+        match self {
+            Self::Empty => None,
+            Self::SingleRun { len, base } => match live {
+                None => Some((*base, *base + (*len - 1) as u64)),
+                Some(live) => Some((
+                    *base + u64::from(live.min()?),
+                    *base + u64::from(live.max()?),
+                )),
+            },
+            Self::ContiguousRuns { runs, .. } => {
+                let mut hull: Option<(u64, u64)> = None;
+                for run in runs.iter() {
+                    let (lo, hi) = match live {
+                        None => (run.addr_start, run.addr_start + u64::from(run.doc_len - 1)),
+                        Some(live) => {
+                            let last_slot = run.doc_start + (run.doc_len - 1);
+                            let Some(first) = live.range(run.doc_start..=last_slot).next() else {
+                                continue;
+                            };
+                            let last = live
+                                .range(run.doc_start..=last_slot)
+                                .next_back()
+                                .unwrap_or(first);
+                            (
+                                run.addr_start + u64::from(first - run.doc_start),
+                                run.addr_start + u64::from(last - run.doc_start),
+                            )
+                        }
+                    };
+                    hull = Some(match hull {
+                        Some((min_a, max_a)) => (min_a.min(lo), max_a.max(hi)),
+                        None => (lo, hi),
+                    });
+                }
+                hull
+            }
+            Self::FragmentOffsets { .. } | Self::Raw(_) => {
+                let mut hull: Option<(u64, u64)> = None;
+                self.for_each_live_address_while(live, |_, addr| {
+                    hull = Some(match hull {
+                        Some((min_a, max_a)) => (min_a.min(addr), max_a.max(addr)),
+                        None => (addr, addr),
+                    });
+                    true
+                });
+                hull
+            }
+        }
+    }
+
+    pub(super) fn check_range_monotonic(&self, start_doc_id: u32, end_doc_id: u32) -> bool {
+        if end_doc_id <= start_doc_id.saturating_add(1) {
+            return true;
+        }
+        match self {
+            Self::Empty | Self::SingleRun { .. } => true,
+            Self::ContiguousRuns { runs, .. } => {
+                let mut idx = runs.partition_point(|r| r.doc_start <= start_doc_id) - 1;
+                loop {
+                    let run = runs[idx];
+                    let run_end_excl = run.doc_start.saturating_add(run.doc_len);
+                    let seg_last = run_end_excl.min(end_doc_id) - 1;
+                    let prev = run.addr_start + u64::from(seg_last - run.doc_start);
+                    if run_end_excl >= end_doc_id {
+                        return true;
+                    }
+                    idx += 1;
+                    if runs[idx].addr_start < prev {
+                        return false;
+                    }
+                }
+            }
+            Self::FragmentOffsets { spans, offsets } => {
+                let mut idx = spans.partition_point(|s| s.doc_start <= start_doc_id) - 1;
+                let mut prev = (u64::from(spans[idx].fragment_id) << 32)
+                    | u64::from(offsets[start_doc_id as usize]);
+                let mut cursor = start_doc_id as usize + 1;
+                let end = end_doc_id as usize;
+                while cursor < end {
+                    let span = spans[idx];
+                    let span_end = (span.doc_start as usize + span.doc_len as usize).min(end);
+                    let high = u64::from(span.fragment_id) << 32;
+                    for &lo in &offsets[cursor..span_end] {
+                        let cur = high | u64::from(lo);
+                        if cur < prev {
+                            return false;
+                        }
+                        prev = cur;
+                    }
+                    cursor = span_end;
+                    idx += 1;
+                }
+                true
+            }
+            Self::Raw(array) => array.values()[start_doc_id as usize..end_doc_id as usize]
+                .windows(2)
+                .all(|pair| pair[0] <= pair[1]),
+        }
+    }
+
+    pub(super) fn fill_window(&self, start: usize, end: usize, out: &mut Vec<u64>) {
+        out.clear();
+        if start >= end {
+            return;
+        }
+        match self {
+            Self::Empty => {}
+            Self::SingleRun { base, .. } => {
+                out.extend((start..end).map(|i| *base + i as u64));
+            }
+            Self::ContiguousRuns { runs, .. } => {
+                let mut idx = runs.partition_point(|r| r.doc_start as usize <= start) - 1;
+                let mut cursor = start;
+                while cursor < end {
+                    let run = runs[idx];
+                    let run_start = run.doc_start as usize;
+                    let seg_end = (run_start + run.doc_len as usize).min(end);
+                    let base = run.addr_start + (cursor - run_start) as u64;
+                    out.extend((0..(seg_end - cursor) as u64).map(|off| base + off));
+                    cursor = seg_end;
+                    idx += 1;
+                }
+            }
+            Self::FragmentOffsets { spans, offsets } => {
+                let mut idx = spans.partition_point(|s| s.doc_start as usize <= start) - 1;
+                let mut cursor = start;
+                while cursor < end {
+                    let span = spans[idx];
+                    let span_end = (span.doc_start as usize + span.doc_len as usize).min(end);
+                    let high = u64::from(span.fragment_id) << 32;
+                    out.extend(
+                        offsets[cursor..span_end]
+                            .iter()
+                            .map(|&lo| high | u64::from(lo)),
+                    );
+                    cursor = span_end;
+                    idx += 1;
+                }
+            }
+            Self::Raw(array) => {
+                out.extend_from_slice(&array.values()[start..end]);
+            }
+        }
+    }
+
     pub(super) fn slice_u64_window(&self, start: usize, len: usize) -> UInt64Array {
         match self {
             Self::Raw(array) => array.slice(start, len),
-            _ => UInt64Array::from_iter_values((start..start + len).map(|i| self.value(i))),
+            _ => {
+                let mut out = Vec::with_capacity(len);
+                self.fill_window(start, start + len, &mut out);
+                UInt64Array::from(out)
+            }
         }
     }
 }

@@ -10,17 +10,18 @@
 mod compact;
 #[cfg(test)]
 mod compact_tests;
+mod lookup;
 
 pub(super) use compact::DocLengths;
 use compact::{
-    COMPACT_MIN_DOCS, CompactRowAddresses, CompactRowAddressesBuilder, DOC_READ_WINDOW_ROWS,
-    DocLengthsBuilder, MAX_COMPACT_RUNS, MAX_OVERLAPPING_LOOKUP_RUNS,
+    COMPACT_MIN_DOCS, CompactRowAddresses, CompactRowAddressesBuilder, DOC_READ_STREAM_READAHEAD,
+    DOC_READ_WINDOW_ROWS, DocLengthsBuilder,
 };
+pub(super) use lookup::AddressDocIdLookup;
 
+use futures::TryStreamExt;
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_ids_async};
 use std::borrow::Cow;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
@@ -37,7 +38,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_io::storage::Path;
-use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap};
+use lance_select::{RowAddrMask, RowAddrSelection};
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
@@ -346,929 +347,6 @@ impl DeepSizeOf for AddressValues {
             Self::Shared { .. } => 0,
             // `Arc<T>::deep_size_of_children` already accounts for `size_of::<T>()`.
             Self::Owned(values) => values.deep_size_of_children(context),
-        }
-    }
-}
-
-#[inline]
-fn next_live_doc(live: &RoaringBitmap, from: u32, end_excl: u32) -> Option<u32> {
-    if from >= end_excl {
-        return None;
-    }
-    if live.contains(from) {
-        return Some(from);
-    }
-    let mut iter = live.iter();
-    iter.advance_to(from);
-    iter.next().filter(|&doc_id| doc_id < end_excl)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct AddressLookupRun {
-    start_doc_id: u32,
-    end_doc_id: u32,
-    min_addr: u64,
-    max_addr: u64,
-    all_live: bool,
-    all_slots_monotonic: bool,
-}
-
-impl AddressLookupRun {
-    fn check_slots_monotonic(
-        projection: &ResidentAddressProjection,
-        start_doc_id: u32,
-        end_doc_id: u32,
-        all_live: bool,
-    ) -> bool {
-        if all_live || end_doc_id <= start_doc_id.saturating_add(1) {
-            return true;
-        }
-        if matches!(
-            &projection.addresses,
-            ResidentAddressValues::Shared { values, .. } | ResidentAddressValues::Owned(values)
-                if matches!(values.as_ref(), CompactRowAddresses::SingleRun { .. })
-        ) {
-            return true;
-        }
-        let mut prev = projection.stored_address(start_doc_id as usize);
-        for doc_id in (start_doc_id + 1)..end_doc_id {
-            let cur = projection.stored_address(doc_id as usize);
-            if cur < prev {
-                return false;
-            }
-            prev = cur;
-        }
-        true
-    }
-
-    fn doc_id_range_for_addresses(
-        &self,
-        projection: &ResidentAddressProjection,
-        start: u64,
-        end: u64,
-    ) -> Range<u32> {
-        if end < self.min_addr || start > self.max_addr || self.start_doc_id >= self.end_doc_id {
-            return 0..0;
-        }
-        if self.all_live || self.all_slots_monotonic {
-            let first = if start <= self.min_addr {
-                self.start_doc_id
-            } else {
-                let mut l = self.start_doc_id;
-                let mut r = self.end_doc_id;
-                while l < r {
-                    let m = l + (r - l) / 2;
-                    if projection.stored_address(m as usize) < start {
-                        l = m + 1;
-                    } else {
-                        r = m;
-                    }
-                }
-                l
-            };
-            if first >= self.end_doc_id {
-                return 0..0;
-            }
-            if start == end {
-                if projection.stored_address(first as usize) != start {
-                    return 0..0;
-                }
-                let mut last = first + 1;
-                while last < self.end_doc_id && projection.stored_address(last as usize) == start {
-                    last += 1;
-                }
-                return first..last;
-            }
-            let after_last = if end >= self.max_addr {
-                self.end_doc_id
-            } else {
-                let mut l = first;
-                let mut r = self.end_doc_id;
-                while l < r {
-                    let m = l + (r - l) / 2;
-                    if projection.stored_address(m as usize) <= end {
-                        l = m + 1;
-                    } else {
-                        r = m;
-                    }
-                }
-                l
-            };
-            return first..after_last;
-        }
-
-        // Sparse run with non-monotonic dead-slot fills: binary-search over
-        // `doc_id` using `contains`/`advance_to` (O(log N * log containers),
-        // zero `RoaringBitmap::select()` or `len()` scans).
-        let live = projection
-            .projection
-            .live_docs
-            .as_deref()
-            .expect("sparse AddressLookupRun requires live_docs");
-        let first = if start <= self.min_addr {
-            self.start_doc_id
-        } else {
-            let mut l = self.start_doc_id;
-            let mut r = self.end_doc_id;
-            let mut ans = self.end_doc_id;
-            while l < r {
-                let m = l + (r - l) / 2;
-                match next_live_doc(live, m, r) {
-                    Some(d) => {
-                        if projection.stored_address(d as usize) < start {
-                            l = d + 1;
-                        } else {
-                            ans = d;
-                            r = m;
-                        }
-                    }
-                    None => {
-                        r = m;
-                    }
-                }
-            }
-            ans
-        };
-        if first >= self.end_doc_id {
-            return 0..0;
-        }
-        if start == end {
-            if projection.stored_address(first as usize) != start {
-                return 0..0;
-            }
-            let mut last = first + 1;
-            if last < self.end_doc_id {
-                let mut iter = live.iter();
-                iter.advance_to(last);
-                for doc_id in iter {
-                    if doc_id >= self.end_doc_id
-                        || projection.stored_address(doc_id as usize) != start
-                    {
-                        break;
-                    }
-                    last = doc_id + 1;
-                }
-            }
-            return first..last;
-        }
-        let after_last = if end >= self.max_addr {
-            self.end_doc_id
-        } else {
-            let mut l = first;
-            let mut r = self.end_doc_id;
-            let mut ans = self.end_doc_id;
-            while l < r {
-                let m = l + (r - l) / 2;
-                match next_live_doc(live, m, r) {
-                    Some(d) => {
-                        if projection.stored_address(d as usize) <= end {
-                            l = d + 1;
-                        } else {
-                            ans = d;
-                            r = m;
-                        }
-                    }
-                    None => {
-                        r = m;
-                    }
-                }
-            }
-            ans
-        };
-        first..after_last
-    }
-
-    fn for_each_live_in_range(
-        &self,
-        projection: &ResidentAddressProjection,
-        start: u64,
-        end: u64,
-        mut visit: impl FnMut(u32),
-    ) {
-        let range = self.doc_id_range_for_addresses(projection, start, end);
-        if range.is_empty() {
-            return;
-        }
-        if self.all_live {
-            for doc_id in range {
-                visit(doc_id);
-            }
-        } else {
-            let live = projection
-                .projection
-                .live_docs
-                .as_deref()
-                .expect("sparse AddressLookupRun requires live_docs");
-            if range.end - range.start == 1 {
-                if live.contains(range.start) {
-                    visit(range.start);
-                }
-            } else {
-                for doc_id in live.range(range) {
-                    visit(doc_id);
-                }
-            }
-        }
-    }
-
-    fn insert_live_in_range(
-        &self,
-        projection: &ResidentAddressProjection,
-        start: u64,
-        end: u64,
-        selected: &mut RoaringBitmap,
-    ) {
-        let range = self.doc_id_range_for_addresses(projection, start, end);
-        if range.is_empty() {
-            return;
-        }
-        if self.all_live {
-            selected.insert_range(range);
-        } else {
-            let live = projection
-                .projection
-                .live_docs
-                .as_deref()
-                .expect("sparse AddressLookupRun requires live_docs");
-            if range.end - range.start == 1 {
-                if live.contains(range.start) {
-                    selected.insert(range.start);
-                }
-            } else {
-                for doc_id in live.range(range) {
-                    selected.insert(doc_id);
-                }
-            }
-        }
-    }
-
-    fn iter_live_at<'a>(
-        &self,
-        projection: &'a ResidentAddressProjection,
-        address: u64,
-    ) -> AddressDocIdsIter<'a> {
-        let range = self.doc_id_range_for_addresses(projection, address, address);
-        if range.is_empty() {
-            return AddressDocIdsIter::Empty;
-        }
-        if self.all_live {
-            AddressDocIdsIter::DenseRange(range)
-        } else {
-            let live = projection
-                .projection
-                .live_docs
-                .as_deref()
-                .expect("sparse AddressLookupRun requires live_docs");
-            if range.end - range.start == 1 {
-                if live.contains(range.start) {
-                    AddressDocIdsIter::DenseRange(range)
-                } else {
-                    AddressDocIdsIter::Empty
-                }
-            } else {
-                AddressDocIdsIter::SparseRange(live.range(range))
-            }
-        }
-    }
-}
-
-/// Iterator over live `DocId`s matching a single row address.
-pub(super) enum AddressDocIdsIter<'a> {
-    Empty,
-    DenseRange(Range<u32>),
-    SparseRange(roaring::bitmap::Iter<'a>),
-    Slice { slice: &'a [u32], index: usize },
-    Collected(std::vec::IntoIter<u32>),
-}
-
-impl Iterator for AddressDocIdsIter<'_> {
-    type Item = u32;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Empty => None,
-            Self::DenseRange(range) => range.next(),
-            Self::SparseRange(iter) => iter.next(),
-            Self::Slice { slice, index } => {
-                if *index < slice.len() {
-                    let doc_id = slice[*index];
-                    *index += 1;
-                    Some(doc_id)
-                } else {
-                    None
-                }
-            }
-            Self::Collected(iter) => iter.next(),
-        }
-    }
-}
-
-/// A compact address-sorted view of the live DocIds in a projection.
-///
-/// Ordered, remapped-monotonic, disjoint-run, and low-fanout parallel-built
-/// (`<= 16` overlapping runs) partitions avoid allocating a `4N` permutation.
-/// Arbitrary permutations fall back to `Sorted(Box<[u32]>)`.
-#[derive(Debug)]
-pub(super) enum AddressDocIdLookup {
-    Identity,
-    MonotonicLive(Option<AddressLookupRun>),
-    DisjointRuns(Box<[AddressLookupRun]>),
-    OverlappingRuns(Box<[AddressLookupRun]>),
-    Sorted(Box<[u32]>),
-}
-
-impl DeepSizeOf for AddressDocIdLookup {
-    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
-        match self {
-            Self::Identity | Self::MonotonicLive(_) => 0,
-            Self::DisjointRuns(runs) | Self::OverlappingRuns(runs) => {
-                std::mem::size_of_val(runs.as_ref())
-            }
-            Self::Sorted(doc_ids) => std::mem::size_of_val(doc_ids.as_ref()),
-        }
-    }
-}
-
-impl AddressDocIdLookup {
-    fn build(projection: &ResidentAddressProjection) -> Self {
-        let live_len = projection.live_len();
-        let sparse_live = projection
-            .projection
-            .live_docs
-            .as_ref()
-            .filter(|live| live.len() as usize != projection.len());
-        if live_len == 0 {
-            return if sparse_live.is_some() {
-                Self::MonotonicLive(None)
-            } else {
-                Self::Identity
-            };
-        }
-
-        // Cap run metadata at `<= 2 * live_len` bytes (`<= 4,096` runs) and drop
-        // `runs` before allocating `Sorted`, keeping peak strictly `<= 4 * live_len`.
-        let max_runs = (live_len / 16).min(MAX_COMPACT_RUNS);
-        let mut runs: Vec<AddressLookupRun> = Vec::new();
-        let mut run_start_doc_id = 0u32;
-        let mut run_live_count = 0u32;
-        let mut run_min_addr = 0u64;
-        let mut prev: Option<(u32, u64)> = None;
-        let mut exceeded = false;
-
-        let mut visit = |doc_id: u32| -> bool {
-            let addr = projection.stored_address(doc_id as usize);
-            match prev {
-                None => {
-                    run_start_doc_id = doc_id;
-                    run_live_count = 1;
-                    run_min_addr = addr;
-                    prev = Some((doc_id, addr));
-                    true
-                }
-                Some((prev_doc_id, prev_addr)) => {
-                    if addr >= prev_addr {
-                        run_live_count = run_live_count.saturating_add(1);
-                        prev = Some((doc_id, addr));
-                        true
-                    } else {
-                        if runs.len() + 1 >= max_runs {
-                            exceeded = true;
-                            return false;
-                        }
-                        let Some(end_doc_id) = prev_doc_id.checked_add(1) else {
-                            exceeded = true;
-                            return false;
-                        };
-                        let all_live = sparse_live.is_none()
-                            || run_live_count == end_doc_id - run_start_doc_id;
-                        let all_slots_monotonic = AddressLookupRun::check_slots_monotonic(
-                            projection,
-                            run_start_doc_id,
-                            end_doc_id,
-                            all_live,
-                        );
-                        runs.push(AddressLookupRun {
-                            start_doc_id: run_start_doc_id,
-                            end_doc_id,
-                            min_addr: run_min_addr,
-                            max_addr: prev_addr,
-                            all_live,
-                            all_slots_monotonic,
-                        });
-                        run_start_doc_id = doc_id;
-                        run_live_count = 1;
-                        run_min_addr = addr;
-                        prev = Some((doc_id, addr));
-                        true
-                    }
-                }
-            }
-        };
-
-        match sparse_live {
-            Some(live) => {
-                for doc_id in live.iter() {
-                    if !visit(doc_id) {
-                        break;
-                    }
-                }
-            }
-            None => {
-                for doc_id in 0..projection.len() {
-                    if !visit(doc_id as u32) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if !exceeded && runs.is_empty() {
-            if sparse_live.is_none() {
-                return Self::Identity;
-            }
-            if let Some((last_doc_id, last_addr)) = prev
-                && let Some(end_doc_id) = last_doc_id.checked_add(1)
-            {
-                let all_live = run_live_count == end_doc_id - run_start_doc_id;
-                let all_slots_monotonic = AddressLookupRun::check_slots_monotonic(
-                    projection,
-                    run_start_doc_id,
-                    end_doc_id,
-                    all_live,
-                );
-                return Self::MonotonicLive(Some(AddressLookupRun {
-                    start_doc_id: run_start_doc_id,
-                    end_doc_id,
-                    min_addr: run_min_addr,
-                    max_addr: last_addr,
-                    all_live,
-                    all_slots_monotonic,
-                }));
-            }
-        }
-
-        if !exceeded
-            && let Some((last_doc_id, last_addr)) = prev
-            && let Some(end_doc_id) = last_doc_id.checked_add(1)
-        {
-            let all_live = sparse_live.is_none() || run_live_count == end_doc_id - run_start_doc_id;
-            let all_slots_monotonic = AddressLookupRun::check_slots_monotonic(
-                projection,
-                run_start_doc_id,
-                end_doc_id,
-                all_live,
-            );
-            runs.push(AddressLookupRun {
-                start_doc_id: run_start_doc_id,
-                end_doc_id,
-                min_addr: run_min_addr,
-                max_addr: last_addr,
-                all_live,
-                all_slots_monotonic,
-            });
-            runs.sort_unstable_by_key(|run| (run.min_addr, run.max_addr, run.start_doc_id));
-            let disjoint = runs
-                .windows(2)
-                .all(|pair| pair[0].max_addr < pair[1].min_addr);
-            if disjoint {
-                return Self::DisjointRuns(runs.into_boxed_slice());
-            }
-            if runs.len() <= MAX_OVERLAPPING_LOOKUP_RUNS {
-                return Self::OverlappingRuns(runs.into_boxed_slice());
-            }
-        }
-
-        // Explicitly drop run metadata before allocating the `4N` fallback.
-        drop(runs);
-        let mut doc_ids = match projection.projection.live_docs.as_ref() {
-            Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
-            None => (0..projection.len() as u32).collect::<Vec<_>>(),
-        };
-        doc_ids
-            .sort_unstable_by_key(|&doc_id| (projection.stored_address(doc_id as usize), doc_id));
-        Self::Sorted(doc_ids.into_boxed_slice())
-    }
-
-    fn partition_point_linear(
-        projection: &ResidentAddressProjection,
-        len: usize,
-        mut doc_at: impl FnMut(usize) -> u32,
-        mut predicate: impl FnMut(u64) -> bool,
-    ) -> usize {
-        let mut left = 0;
-        let mut right = len;
-        while left < right {
-            let middle = left + (right - left) / 2;
-            if predicate(projection.stored_address(doc_at(middle) as usize)) {
-                left = middle + 1;
-            } else {
-                right = middle;
-            }
-        }
-        left
-    }
-
-    fn range_linear(
-        projection: &ResidentAddressProjection,
-        len: usize,
-        mut doc_at: impl FnMut(usize) -> u32,
-        start: u64,
-        end: u64,
-    ) -> Range<usize> {
-        let first = Self::partition_point_linear(projection, len, &mut doc_at, |addr| addr < start);
-        if start == end {
-            if first >= len || projection.stored_address(doc_at(first) as usize) != start {
-                return first..first;
-            }
-            let mut last = first + 1;
-            while last < len && projection.stored_address(doc_at(last) as usize) == start {
-                last += 1;
-            }
-            return first..last;
-        }
-        let after_last =
-            Self::partition_point_linear(projection, len, &mut doc_at, |addr| addr <= end);
-        first..after_last
-    }
-
-    /// The positions of every live DocId whose address falls in `start..=end`.
-    /// Only valid for dense linear views (`Identity`, `Sorted`).
-    fn positions_in_address_range(
-        &self,
-        projection: &ResidentAddressProjection,
-        start: u64,
-        end: u64,
-    ) -> Range<usize> {
-        match self {
-            Self::Identity => {
-                Self::range_linear(projection, projection.len(), |pos| pos as u32, start, end)
-            }
-            Self::Sorted(doc_ids) => {
-                Self::range_linear(projection, doc_ids.len(), |pos| doc_ids[pos], start, end)
-            }
-            Self::MonotonicLive(_) | Self::DisjointRuns(_) | Self::OverlappingRuns(_) => {
-                unreachable!("positions_in_address_range is only valid on dense linear views")
-            }
-        }
-    }
-
-    fn address_bounds(&self, projection: &ResidentAddressProjection) -> (u64, u64) {
-        match self {
-            Self::Identity => {
-                if projection.len() == 0 {
-                    (1, 0)
-                } else {
-                    (
-                        projection.stored_address(0),
-                        projection.stored_address(projection.len() - 1),
-                    )
-                }
-            }
-            Self::MonotonicLive(None) => (1, 0),
-            Self::MonotonicLive(Some(run)) => (run.min_addr, run.max_addr),
-            Self::DisjointRuns(runs) => (runs[0].min_addr, runs[runs.len() - 1].max_addr),
-            Self::OverlappingRuns(runs) => (
-                runs[0].min_addr,
-                runs.iter().map(|run| run.max_addr).max().unwrap_or(0),
-            ),
-            Self::Sorted(doc_ids) => {
-                if doc_ids.is_empty() {
-                    (1, 0)
-                } else {
-                    (
-                        projection.stored_address(doc_ids[0] as usize),
-                        projection.stored_address(doc_ids[doc_ids.len() - 1] as usize),
-                    )
-                }
-            }
-        }
-    }
-
-    fn for_each_doc_id_at(
-        &self,
-        projection: &ResidentAddressProjection,
-        address: u64,
-        mut visit: impl FnMut(u32),
-    ) {
-        match self {
-            Self::Identity => {
-                for pos in self.positions_in_address_range(projection, address, address) {
-                    visit(pos as u32);
-                }
-            }
-            Self::MonotonicLive(None) => {}
-            Self::MonotonicLive(Some(run)) => {
-                run.for_each_live_in_range(projection, address, address, visit);
-            }
-            Self::DisjointRuns(runs) => {
-                let idx = runs.partition_point(|run| run.max_addr < address);
-                if idx < runs.len() && runs[idx].min_addr <= address {
-                    runs[idx].for_each_live_in_range(projection, address, address, visit);
-                }
-            }
-            Self::OverlappingRuns(runs) => {
-                for run in runs.iter() {
-                    if run.min_addr > address {
-                        break;
-                    }
-                    if run.max_addr < address {
-                        continue;
-                    }
-                    run.for_each_live_in_range(projection, address, address, &mut visit);
-                }
-            }
-            Self::Sorted(doc_ids) => {
-                for pos in self.positions_in_address_range(projection, address, address) {
-                    visit(doc_ids[pos]);
-                }
-            }
-        }
-    }
-
-    fn doc_ids_at<'a>(
-        &'a self,
-        projection: &'a ResidentAddressProjection,
-        address: u64,
-    ) -> AddressDocIdsIter<'a> {
-        match self {
-            Self::Identity => {
-                let range = self.positions_in_address_range(projection, address, address);
-                AddressDocIdsIter::DenseRange(range.start as u32..range.end as u32)
-            }
-            Self::MonotonicLive(None) => AddressDocIdsIter::Empty,
-            Self::MonotonicLive(Some(run)) => run.iter_live_at(projection, address),
-            Self::DisjointRuns(runs) => {
-                let idx = runs.partition_point(|run| run.max_addr < address);
-                if idx < runs.len() && runs[idx].min_addr <= address {
-                    runs[idx].iter_live_at(projection, address)
-                } else {
-                    AddressDocIdsIter::Empty
-                }
-            }
-            Self::OverlappingRuns(runs) => {
-                let mut matched = Vec::new();
-                for run in runs.iter() {
-                    if run.min_addr > address {
-                        break;
-                    }
-                    if run.max_addr < address {
-                        continue;
-                    }
-                    run.for_each_live_in_range(projection, address, address, |doc_id| {
-                        matched.push(doc_id);
-                    });
-                }
-                if matched.len() > 1 {
-                    matched.sort_unstable();
-                }
-                AddressDocIdsIter::Collected(matched.into_iter())
-            }
-            Self::Sorted(doc_ids) => {
-                let range = self.positions_in_address_range(projection, address, address);
-                AddressDocIdsIter::Slice {
-                    slice: &doc_ids[range],
-                    index: 0,
-                }
-            }
-        }
-    }
-
-    fn num_distinct_rows(&self, projection: &ResidentAddressProjection) -> usize {
-        match self {
-            Self::Identity => {
-                count_row_id_runs((0..projection.len()).map(|i| projection.stored_address(i)))
-            }
-            Self::MonotonicLive(None) => 0,
-            Self::MonotonicLive(Some(run)) => {
-                if run.all_live {
-                    count_row_id_runs(
-                        (run.start_doc_id..run.end_doc_id)
-                            .map(|d| projection.stored_address(d as usize)),
-                    )
-                } else {
-                    let live = projection
-                        .projection
-                        .live_docs
-                        .as_deref()
-                        .expect("sparse MonotonicLive requires live_docs");
-                    count_row_id_runs(
-                        live.range(run.start_doc_id..run.end_doc_id)
-                            .map(|d| projection.stored_address(d as usize)),
-                    )
-                }
-            }
-            Self::DisjointRuns(runs) => runs
-                .iter()
-                .map(|run| {
-                    if run.all_live {
-                        count_row_id_runs(
-                            (run.start_doc_id..run.end_doc_id)
-                                .map(|d| projection.stored_address(d as usize)),
-                        )
-                    } else {
-                        let live = projection
-                            .projection
-                            .live_docs
-                            .as_deref()
-                            .expect("sparse DisjointRuns requires live_docs");
-                        count_row_id_runs(
-                            live.range(run.start_doc_id..run.end_doc_id)
-                                .map(|d| projection.stored_address(d as usize)),
-                        )
-                    }
-                })
-                .sum(),
-            Self::OverlappingRuns(runs) => {
-                enum RunIter<'a> {
-                    Dense(Range<u32>),
-                    Sparse(roaring::bitmap::Iter<'a>),
-                }
-                impl Iterator for RunIter<'_> {
-                    type Item = u32;
-                    fn next(&mut self) -> Option<u32> {
-                        match self {
-                            Self::Dense(range) => range.next(),
-                            Self::Sparse(iter) => iter.next(),
-                        }
-                    }
-                }
-                let mut iters: Vec<RunIter<'_>> = runs
-                    .iter()
-                    .map(|run| {
-                        if run.all_live {
-                            RunIter::Dense(run.start_doc_id..run.end_doc_id)
-                        } else {
-                            let live = projection
-                                .projection
-                                .live_docs
-                                .as_deref()
-                                .expect("sparse OverlappingRuns requires live_docs");
-                            RunIter::Sparse(live.range(run.start_doc_id..run.end_doc_id))
-                        }
-                    })
-                    .collect();
-                let mut heap: BinaryHeap<Reverse<(u64, usize)>> =
-                    BinaryHeap::with_capacity(runs.len());
-                for (run_idx, iter) in iters.iter_mut().enumerate() {
-                    if let Some(doc_id) = iter.next() {
-                        heap.push(Reverse((
-                            projection.stored_address(doc_id as usize),
-                            run_idx,
-                        )));
-                    }
-                }
-                let mut distinct = 0usize;
-                let mut prev_addr: Option<u64> = None;
-                while let Some(Reverse((addr, run_idx))) = heap.pop() {
-                    if prev_addr != Some(addr) {
-                        distinct += 1;
-                        prev_addr = Some(addr);
-                    }
-                    if let Some(next_doc) = iters[run_idx].next() {
-                        heap.push(Reverse((
-                            projection.stored_address(next_doc as usize),
-                            run_idx,
-                        )));
-                    }
-                }
-                distinct
-            }
-            Self::Sorted(doc_ids) => count_row_id_runs(
-                doc_ids
-                    .iter()
-                    .map(|&doc_id| projection.stored_address(doc_id as usize)),
-            ),
-        }
-    }
-
-    fn insert_address_range(
-        &self,
-        projection: &ResidentAddressProjection,
-        start: u64,
-        end: u64,
-        selected: &mut RoaringBitmap,
-    ) {
-        match self {
-            Self::Identity => {
-                let range = self.positions_in_address_range(projection, start, end);
-                if !range.is_empty() {
-                    selected.insert_range(range.start as u32..range.end as u32);
-                }
-            }
-            Self::MonotonicLive(None) => {}
-            Self::MonotonicLive(Some(run)) => {
-                run.insert_live_in_range(projection, start, end, selected);
-            }
-            Self::DisjointRuns(runs) => {
-                let mut idx = runs.partition_point(|run| run.max_addr < start);
-                while idx < runs.len() && runs[idx].min_addr <= end {
-                    runs[idx].insert_live_in_range(projection, start, end, selected);
-                    idx += 1;
-                }
-            }
-            Self::OverlappingRuns(runs) => {
-                for run in runs.iter() {
-                    if run.min_addr > end {
-                        break;
-                    }
-                    if run.max_addr < start {
-                        continue;
-                    }
-                    run.insert_live_in_range(projection, start, end, selected);
-                }
-            }
-            Self::Sorted(doc_ids) => {
-                for position in self.positions_in_address_range(projection, start, end) {
-                    selected.insert(doc_ids[position]);
-                }
-            }
-        }
-    }
-
-    fn matching_doc_ids(
-        &self,
-        projection: &ResidentAddressProjection,
-        addresses: &RowAddrTreeMap,
-    ) -> RoaringBitmap {
-        let mut selected = RoaringBitmap::new();
-        for (&fragment_id, selection) in addresses.iter() {
-            match selection {
-                RowAddrSelection::Full => {
-                    let start = u64::from(RowAddress::new_from_parts(fragment_id, 0));
-                    let end = u64::from(RowAddress::new_from_parts(fragment_id, u32::MAX));
-                    self.insert_address_range(projection, start, end, &mut selected);
-                }
-                RowAddrSelection::Partial(offsets) => {
-                    let mut offsets = offsets.iter();
-                    while let Some(range) = offsets.next_range() {
-                        let start =
-                            u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
-                        let end = u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
-                        self.insert_address_range(projection, start, end, &mut selected);
-                    }
-                }
-            }
-        }
-        selected
-    }
-
-    fn matching_sorted_addresses(
-        &self,
-        projection: &ResidentAddressProjection,
-        addresses: &[u64],
-    ) -> std::result::Result<RoaringBitmap, RowAddressProjectionOrderError> {
-        let mut selected = RoaringBitmap::new();
-        for &address in addresses {
-            let mut first: Option<u32> = None;
-            let mut second: Option<u32> = None;
-            self.for_each_doc_id_at(projection, address, |doc_id| match (first, second) {
-                (None, _) => first = Some(doc_id),
-                (Some(a), None) => {
-                    if doc_id < a {
-                        second = Some(a);
-                        first = Some(doc_id);
-                    } else {
-                        second = Some(doc_id);
-                    }
-                }
-                (Some(a), Some(b)) => {
-                    if doc_id < a {
-                        second = Some(a);
-                        first = Some(doc_id);
-                    } else if doc_id < b {
-                        second = Some(doc_id);
-                    }
-                }
-            });
-            if let (Some(first_doc_id), Some(duplicate_doc_id)) = (first, second) {
-                return Err(RowAddressProjectionOrderError::Duplicate {
-                    first_doc_id: DocId::new(first_doc_id),
-                    duplicate_doc_id: DocId::new(duplicate_doc_id),
-                    address: RowAddress::new_from_u64(address),
-                });
-            }
-            if let Some(doc_id) = first {
-                selected.insert(doc_id);
-            }
-        }
-        Ok(selected)
-    }
-
-    fn visibility(
-        &self,
-        projection: &ResidentAddressProjection,
-        mask: &RowAddrMask,
-    ) -> DocVisibility {
-        match mask {
-            RowAddrMask::AllowList(allowed) => {
-                DocVisibility::Selected(Arc::new(self.matching_doc_ids(projection, allowed)))
-            }
-            RowAddrMask::BlockList(blocked) => {
-                let blocked = self.matching_doc_ids(projection, blocked);
-                let mut selected = (*projection.live_doc_ids()).clone();
-                selected -= &blocked;
-                DocVisibility::Selected(Arc::new(selected))
-            }
         }
     }
 }
@@ -1662,78 +740,65 @@ impl MonotonicRowAddressRuns {
         let mut first_out_of_order: Option<(DocId, u64, DocId, u64)> = None;
         let mut exceeded_max_runs = false;
 
-        let mut visit = |live_pos: usize, doc_id: u32| -> bool {
-            let Ok(live_pos_u32) = u32::try_from(live_pos) else {
-                exceeded_max_runs = true;
-                return false;
-            };
-            let addr = projection.stored_address(doc_id as usize);
-            match prev {
-                None => {
-                    run_start_doc_id = doc_id;
-                    run_live_start = live_pos_u32;
-                    run_min_addr = addr;
-                    prev = Some((doc_id, addr));
-                    true
-                }
-                Some((prev_doc_id, prev_addr)) => {
-                    if addr > prev_addr {
-                        prev = Some((doc_id, addr));
-                        true
-                    } else if addr == prev_addr {
-                        duplicate = Some((DocId::new(prev_doc_id), DocId::new(doc_id), addr));
-                        false
-                    } else {
-                        if first_out_of_order.is_none() {
-                            first_out_of_order = Some((
-                                DocId::new(prev_doc_id),
-                                prev_addr,
-                                DocId::new(doc_id),
-                                addr,
-                            ));
-                        }
-                        let Some(end_doc_id) = prev_doc_id.checked_add(1) else {
-                            exceeded_max_runs = true;
-                            return false;
-                        };
-                        runs.push(MonotonicAddressRun {
-                            start_doc_id: run_start_doc_id,
-                            end_doc_id,
-                            live_start: run_live_start,
-                            live_end: live_pos_u32,
-                            min_addr: run_min_addr,
-                            max_addr: prev_addr,
-                        });
-                        if runs.len() >= MAX_MONOTONIC_ADDRESS_RUNS {
-                            exceeded_max_runs = true;
-                            return false;
-                        }
+        let mut live_pos = 0usize;
+        projection.compact_addresses().for_each_live_address_while(
+            sparse_live.map(|b| b.as_ref()),
+            |doc_id, addr| {
+                let Ok(live_pos_u32) = u32::try_from(live_pos) else {
+                    exceeded_max_runs = true;
+                    return false;
+                };
+                live_pos += 1;
+                match prev {
+                    None => {
                         run_start_doc_id = doc_id;
                         run_live_start = live_pos_u32;
                         run_min_addr = addr;
                         prev = Some((doc_id, addr));
                         true
                     }
-                }
-            }
-        };
-
-        match sparse_live {
-            Some(live) => {
-                for (live_pos, doc_id) in live.iter().enumerate() {
-                    if !visit(live_pos, doc_id) {
-                        break;
+                    Some((prev_doc_id, prev_addr)) => {
+                        if addr > prev_addr {
+                            prev = Some((doc_id, addr));
+                            true
+                        } else if addr == prev_addr {
+                            duplicate = Some((DocId::new(prev_doc_id), DocId::new(doc_id), addr));
+                            false
+                        } else {
+                            if first_out_of_order.is_none() {
+                                first_out_of_order = Some((
+                                    DocId::new(prev_doc_id),
+                                    prev_addr,
+                                    DocId::new(doc_id),
+                                    addr,
+                                ));
+                            }
+                            let Some(end_doc_id) = prev_doc_id.checked_add(1) else {
+                                exceeded_max_runs = true;
+                                return false;
+                            };
+                            runs.push(MonotonicAddressRun {
+                                start_doc_id: run_start_doc_id,
+                                end_doc_id,
+                                live_start: run_live_start,
+                                live_end: live_pos_u32,
+                                min_addr: run_min_addr,
+                                max_addr: prev_addr,
+                            });
+                            if runs.len() >= MAX_MONOTONIC_ADDRESS_RUNS {
+                                exceeded_max_runs = true;
+                                return false;
+                            }
+                            run_start_doc_id = doc_id;
+                            run_live_start = live_pos_u32;
+                            run_min_addr = addr;
+                            prev = Some((doc_id, addr));
+                            true
+                        }
                     }
                 }
-            }
-            None => {
-                for doc_id in 0..projection.len() {
-                    if !visit(doc_id, doc_id as u32) {
-                        break;
-                    }
-                }
-            }
-        }
+            },
+        );
 
         if let Some((first_doc_id, duplicate_doc_id, addr)) = duplicate {
             // Only publish `Duplicate` when no earlier out-of-order transition
@@ -1882,48 +947,47 @@ impl std::fmt::Display for RowAddressProjectionOrderError {
 impl std::error::Error for RowAddressProjectionOrderError {}
 
 impl OrderedRowAddressProjection {
-    fn validate_doc_ids(
-        projection: &ResidentAddressProjection,
-        doc_ids: impl Iterator<Item = u32>,
-    ) -> std::result::Result<(), RowAddressProjectionOrderError> {
-        let mut previous = None;
-        for doc_id in doc_ids {
-            #[cfg(test)]
-            projection
-                .projection
-                .ordered_validation_visited_docs
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-            let doc_id = DocId::new(doc_id);
-            let address = projection.stored_address(doc_id.as_usize());
-            if let Some((previous_doc_id, previous_address)) = previous {
-                if address == previous_address {
-                    return Err(RowAddressProjectionOrderError::Duplicate {
-                        first_doc_id: previous_doc_id,
-                        duplicate_doc_id: doc_id,
-                        address: RowAddress::new_from_u64(address),
-                    });
-                }
-                if address < previous_address {
-                    return Err(RowAddressProjectionOrderError::OutOfOrder {
-                        previous_doc_id,
-                        previous_address: RowAddress::new_from_u64(previous_address),
-                        doc_id,
-                        address: RowAddress::new_from_u64(address),
-                    });
-                }
-            }
-            previous = Some((doc_id, address));
-        }
-        Ok(())
-    }
-
     fn validate(
         projection: &ResidentAddressProjection,
     ) -> std::result::Result<(), RowAddressProjectionOrderError> {
-        match projection.projection.live_docs.as_ref() {
-            Some(live_docs) => Self::validate_doc_ids(projection, live_docs.iter()),
-            None => Self::validate_doc_ids(projection, 0..projection.len() as u32),
+        let mut previous: Option<(DocId, u64)> = None;
+        let mut err: Option<RowAddressProjectionOrderError> = None;
+        let live = projection.projection.live_docs.as_deref();
+        projection
+            .compact_addresses()
+            .for_each_live_address_while(live, |doc_id, address| {
+                #[cfg(test)]
+                projection
+                    .projection
+                    .ordered_validation_visited_docs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                let doc_id = DocId::new(doc_id);
+                if let Some((previous_doc_id, previous_address)) = previous {
+                    if address == previous_address {
+                        err = Some(RowAddressProjectionOrderError::Duplicate {
+                            first_doc_id: previous_doc_id,
+                            duplicate_doc_id: doc_id,
+                            address: RowAddress::new_from_u64(address),
+                        });
+                        return false;
+                    }
+                    if address < previous_address {
+                        err = Some(RowAddressProjectionOrderError::OutOfOrder {
+                            previous_doc_id,
+                            previous_address: RowAddress::new_from_u64(previous_address),
+                            doc_id,
+                            address: RowAddress::new_from_u64(address),
+                        });
+                        return false;
+                    }
+                }
+                previous = Some((doc_id, address));
+                true
+            });
+        match err {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -2229,9 +1293,10 @@ impl RemappedProjectionBuilder {
     }
 
     fn push_sync_compact(&mut self, raw: &CompactRowAddresses, remapper: &dyn RowIdRemapper) {
-        for index in 0..raw.len() {
-            self.push_mapped(remapper.remap_row_id(raw.value(index)));
-        }
+        raw.for_each_address_while(|_, addr| {
+            self.push_mapped(remapper.remap_row_id(addr));
+            true
+        });
     }
 
     async fn push_batch_slice(
@@ -2269,8 +1334,7 @@ impl RemappedProjectionBuilder {
         let mut chunk = Vec::with_capacity(chunk_cap);
         for start in (0..len).step_by(chunk_cap) {
             let end = (start + chunk_cap).min(len);
-            chunk.clear();
-            chunk.extend((start..end).map(|i| raw.value(i)));
+            raw.fill_window(start, end, &mut chunk);
             for address in remap_row_ids_async(remapping, &chunk).await? {
                 self.push_mapped(address);
             }
@@ -2488,19 +1552,12 @@ impl ResidentAddressProjection {
     /// This scans the live projection because remapping may reorder addresses. Deleted
     /// DocId slots never contribute to the hull.
     pub(super) fn live_address_hull(&self) -> Option<(u64, u64)> {
-        let mut hull: Option<(u64, u64)> = None;
-        let mut include_doc = |doc_id: u32| {
-            let address = self.stored_address(doc_id as usize);
-            hull = Some(match hull {
-                Some((minimum, maximum)) => (minimum.min(address), maximum.max(address)),
-                None => (address, address),
-            });
-        };
-        match self.projection.live_docs.as_ref() {
-            Some(live_docs) => live_docs.iter().for_each(&mut include_doc),
-            None => (0..self.len() as u32).for_each(include_doc),
-        }
-        hull
+        let sparse_live = self
+            .projection
+            .live_docs
+            .as_deref()
+            .filter(|live| live.len() as usize != self.len());
+        self.compact_addresses().live_address_hull(sparse_live)
     }
 
     /// Decide whether another unknown-order source should be materialized.
@@ -2641,11 +1698,23 @@ impl ResidentAddressProjection {
         None
     }
 
-    fn stored_address(&self, index: usize) -> u64 {
+    #[inline]
+    fn compact_addresses(&self) -> &CompactRowAddresses {
         match &self.addresses {
-            ResidentAddressValues::Shared { values, .. } => values.value(index),
-            ResidentAddressValues::Owned(values) => values.value(index),
+            ResidentAddressValues::Shared { values, .. } | ResidentAddressValues::Owned(values) => {
+                values.as_ref()
+            }
         }
+    }
+
+    #[inline]
+    fn stored_address(&self, index: usize) -> u64 {
+        self.compact_addresses().value(index)
+    }
+
+    #[inline]
+    pub(super) fn stored_address_with_hint(&self, index: usize, run_hint: &mut usize) -> u64 {
+        self.compact_addresses().value_with_hint(index, run_hint)
     }
 
     pub(super) fn address(&self, doc_id: DocId) -> Option<u64> {
@@ -2658,6 +1727,20 @@ impl ResidentAddressProjection {
             None
         } else {
             Some(self.stored_address(doc_id.as_usize()))
+        }
+    }
+
+    #[inline]
+    pub(super) fn address_with_hint(&self, doc_id: DocId, run_hint: &mut usize) -> Option<u64> {
+        if self
+            .projection
+            .live_docs
+            .as_ref()
+            .is_some_and(|live| !live.contains(doc_id.get()))
+        {
+            None
+        } else {
+            Some(self.stored_address_with_hint(doc_id.as_usize(), run_hint))
         }
     }
 
@@ -2709,7 +1792,37 @@ impl ResidentAddressProjection {
         fragments: &mut RoaringBitmap,
     ) {
         match visibility {
-            DocVisibility::All => self.extend_fragments_where(fragments, |_| true),
+            DocVisibility::All => {
+                if self.projection.live_docs.is_none() {
+                    match self.compact_addresses() {
+                        CompactRowAddresses::Empty => return,
+                        CompactRowAddresses::SingleRun { len, base } => {
+                            let lo = RowAddress::from(*base).fragment_id();
+                            let hi = RowAddress::from(*base + (*len - 1) as u64).fragment_id();
+                            fragments.insert_range(lo..=hi);
+                            return;
+                        }
+                        CompactRowAddresses::ContiguousRuns { runs, .. } => {
+                            for run in runs.iter() {
+                                let lo = RowAddress::from(run.addr_start).fragment_id();
+                                let hi =
+                                    RowAddress::from(run.addr_start + u64::from(run.doc_len - 1))
+                                        .fragment_id();
+                                fragments.insert_range(lo..=hi);
+                            }
+                            return;
+                        }
+                        CompactRowAddresses::FragmentOffsets { spans, .. } => {
+                            for span in spans.iter() {
+                                fragments.insert(span.fragment_id);
+                            }
+                            return;
+                        }
+                        CompactRowAddresses::Raw(_) => {}
+                    }
+                }
+                self.extend_fragments_where(fragments, |_| true);
+            }
             DocVisibility::Selected(selected) => {
                 fragments.extend(
                     selected
@@ -2742,18 +1855,15 @@ impl ResidentAddressProjection {
     }
 
     fn extend_fragments_where(&self, fragments: &mut RoaringBitmap, visible: impl Fn(u64) -> bool) {
-        let mut include = |doc| {
-            let address = self.stored_address(doc as usize);
-            let fragment = RowAddress::from(address).fragment_id();
-            if !fragments.contains(fragment) && visible(address) {
-                fragments.insert(fragment);
-            }
-        };
-        if let Some(live) = &self.projection.live_docs {
-            live.iter().for_each(&mut include);
-        } else {
-            (0..self.len() as u32).for_each(include);
-        }
+        let live = self.projection.live_docs.as_deref();
+        self.compact_addresses()
+            .for_each_live_address_while(live, |_, address| {
+                let fragment = RowAddress::from(address).fragment_id();
+                if !fragments.contains(fragment) && visible(address) {
+                    fragments.insert(fragment);
+                }
+                true
+            });
     }
 
     fn live_doc_ids(&self) -> Arc<RoaringBitmap> {
@@ -3430,12 +2540,25 @@ impl AddressKeyedDocuments {
 
     /// Row address of `doc_id`, or [`RowAddress::TOMBSTONE_ROW`] when the slot is
     /// not live.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn row_address(&self, doc_id: u32) -> u64 {
         match &self.0 {
             AddressKeyedSource::Legacy(docs) => docs.row_id(doc_id),
             AddressKeyedSource::Modern { projection, .. } => projection
                 .address(DocId::new(doc_id))
+                .unwrap_or(RowAddress::TOMBSTONE_ROW),
+        }
+    }
+
+    /// Look up the row address for `doc_id` with a caller-maintained run hint
+    /// for O(1) amortized sequential / posting-list scans.
+    #[inline]
+    pub(crate) fn row_address_with_hint(&self, doc_id: u32, run_hint: &mut usize) -> u64 {
+        match &self.0 {
+            AddressKeyedSource::Legacy(docs) => docs.row_id(doc_id),
+            AddressKeyedSource::Modern { projection, .. } => projection
+                .address_with_hint(DocId::new(doc_id), run_hint)
                 .unwrap_or(RowAddress::TOMBSTONE_ROW),
         }
     }
@@ -3488,6 +2611,14 @@ impl AddressKeyedDocuments {
     /// them contributes.
     #[inline]
     pub(crate) fn doc_length_at(&self, address: u64) -> u64 {
+        let mut hint = 0usize;
+        self.doc_length_at_with_hint(address, &mut hint)
+    }
+
+    /// Look up the total row length at `address` using a caller-maintained run
+    /// hint for O(1) amortized ascending row-address scans (e.g., MAXSCORE).
+    #[inline]
+    pub(crate) fn doc_length_at_with_hint(&self, address: u64, run_hint: &mut usize) -> u64 {
         match &self.0 {
             AddressKeyedSource::Legacy(docs) => docs.doc_length_by_row_id(address),
             AddressKeyedSource::Modern {
@@ -3497,9 +2628,14 @@ impl AddressKeyedDocuments {
                 ..
             } => {
                 let mut sum = 0u64;
-                doc_ids_by_address.for_each_doc_id_at(projection, address, |doc_id| {
-                    sum += u64::from(lengths.exact(DocId::new(doc_id)));
-                });
+                doc_ids_by_address.for_each_doc_id_at_with_hint(
+                    projection,
+                    address,
+                    run_hint,
+                    |doc_id| {
+                        sum += u64::from(lengths.exact(DocId::new(doc_id)));
+                    },
+                );
                 sum
             }
         }
@@ -4449,12 +3585,36 @@ impl PartitionDocuments {
                     };
                     if windowed {
                         let mut builder = CompactRowAddressesBuilder::new(num_docs);
-                        for start in (0..num_docs).step_by(DOC_READ_WINDOW_ROWS) {
-                            let end = (start + DOC_READ_WINDOW_ROWS).min(num_docs);
-                            let batch = reader.read_range(start..end, Some(&[identity])).await?;
+                        let mut stream = reader
+                            .read_range_stream(
+                                0..num_docs,
+                                Some(&[identity]),
+                                DOC_READ_WINDOW_ROWS as u64,
+                                DOC_READ_STREAM_READAHEAD,
+                            )
+                            .await?;
+                        let mut seen_rows = 0usize;
+                        while let Some(batch) = stream.try_next().await? {
+                            let rows = batch.num_rows();
+                            if rows == 0 {
+                                continue;
+                            }
+                            if seen_rows.saturating_add(rows) > num_docs {
+                                return Err(corrupt_docs(
+                                    &path,
+                                    format!("{identity} stream exceeded {num_docs} rows"),
+                                ));
+                            }
                             let row_ids = required_u64_column(&batch, identity, &path)?;
-                            validate_document_identities(row_ids, end - start, &path)?;
+                            validate_document_identities(row_ids, rows, &path)?;
                             builder.push_slice(row_ids.values());
+                            seen_rows += rows;
+                        }
+                        if seen_rows != num_docs {
+                            return Err(corrupt_docs(
+                                &path,
+                                format!("{identity} stream returned {seen_rows} rows, expected {num_docs}"),
+                            ));
                         }
                         Ok(CachedDocRowIds::new(
                             Arc::new(builder.finish()),
@@ -4492,12 +3652,39 @@ impl PartitionDocuments {
             let reader = self.reader_with_io_stats(io_stats_for_fallback).await?;
             if windowed {
                 let mut builder = CompactRowAddressesBuilder::new(self.num_docs);
-                for start in (0..self.num_docs).step_by(DOC_READ_WINDOW_ROWS) {
-                    let end = (start + DOC_READ_WINDOW_ROWS).min(self.num_docs);
-                    let batch = reader.read_range(start..end, Some(&[identity])).await?;
+                let mut stream = reader
+                    .read_range_stream(
+                        0..self.num_docs,
+                        Some(&[identity]),
+                        DOC_READ_WINDOW_ROWS as u64,
+                        DOC_READ_STREAM_READAHEAD,
+                    )
+                    .await?;
+                let mut seen_rows = 0usize;
+                while let Some(batch) = stream.try_next().await? {
+                    let rows = batch.num_rows();
+                    if rows == 0 {
+                        continue;
+                    }
+                    if seen_rows.saturating_add(rows) > self.num_docs {
+                        return Err(corrupt_docs(
+                            &self.path,
+                            format!("{identity} stream exceeded {} rows", self.num_docs),
+                        ));
+                    }
                     let row_ids = required_u64_column(&batch, identity, &self.path)?;
-                    validate_document_identities(row_ids, end - start, &self.path)?;
+                    validate_document_identities(row_ids, rows, &self.path)?;
                     builder.push_slice(row_ids.values());
+                    seen_rows += rows;
+                }
+                if seen_rows != self.num_docs {
+                    return Err(corrupt_docs(
+                        &self.path,
+                        format!(
+                            "{identity} stream returned {seen_rows} rows, expected {}",
+                            self.num_docs
+                        ),
+                    ));
                 }
                 Arc::new(builder.finish())
             } else {
@@ -4574,11 +3761,26 @@ impl PartitionDocuments {
     async fn read_lengths_from_reader(&self, reader: &dyn IndexReader) -> Result<DocLengths> {
         if self.should_window_read(false) {
             let mut builder = DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
-            for start in (0..self.num_docs).step_by(DOC_READ_WINDOW_ROWS) {
-                let end = (start + DOC_READ_WINDOW_ROWS).min(self.num_docs);
-                let batch = reader
-                    .read_range(start..end, Some(&[NUM_TOKEN_COL]))
-                    .await?;
+            let mut stream = reader
+                .read_range_stream(
+                    0..self.num_docs,
+                    Some(&[NUM_TOKEN_COL]),
+                    DOC_READ_WINDOW_ROWS as u64,
+                    DOC_READ_STREAM_READAHEAD,
+                )
+                .await?;
+            let mut seen_rows = 0usize;
+            while let Some(batch) = stream.try_next().await? {
+                let rows = batch.num_rows();
+                if rows == 0 {
+                    continue;
+                }
+                if seen_rows.saturating_add(rows) > self.num_docs {
+                    return Err(corrupt_docs(
+                        &self.path,
+                        format!("{NUM_TOKEN_COL} stream exceeded {} rows", self.num_docs),
+                    ));
+                }
                 let column = required_u32_column(&batch, NUM_TOKEN_COL, &self.path)?;
                 if column.null_count() != 0 {
                     return Err(corrupt_docs(
@@ -4586,16 +3788,26 @@ impl PartitionDocuments {
                         format!("{NUM_TOKEN_COL} contains null values"),
                     ));
                 }
-                if column.len() != end - start {
+                if column.len() != rows {
                     return Err(corrupt_docs(
                         &self.path,
                         format!(
-                            "{NUM_TOKEN_COL} returned {} rows for range {start}..{end}",
+                            "{NUM_TOKEN_COL} returned {} rows for batch of {rows}",
                             column.len()
                         ),
                     ));
                 }
                 builder.push_slice(column.values(), &self.path)?;
+                seen_rows += rows;
+            }
+            if seen_rows != self.num_docs {
+                return Err(corrupt_docs(
+                    &self.path,
+                    format!(
+                        "{NUM_TOKEN_COL} stream returned {seen_rows} rows, expected {}",
+                        self.num_docs
+                    ),
+                ));
             }
             return builder.finish(self.persisted_total_tokens, &self.path);
         }
@@ -4960,11 +4172,28 @@ impl PartitionDocuments {
         let identity = self.identity_column;
         if windowed {
             let mut builder = RemappedProjectionBuilder::new(self.num_docs, compact);
-            for start in (0..self.num_docs).step_by(DOC_READ_WINDOW_ROWS) {
-                let end = (start + DOC_READ_WINDOW_ROWS).min(self.num_docs);
-                let batch = reader.read_range(start..end, Some(&[identity])).await?;
+            let mut stream = reader
+                .read_range_stream(
+                    0..self.num_docs,
+                    Some(&[identity]),
+                    DOC_READ_WINDOW_ROWS as u64,
+                    DOC_READ_STREAM_READAHEAD,
+                )
+                .await?;
+            let mut seen_rows = 0usize;
+            while let Some(batch) = stream.try_next().await? {
+                let rows = batch.num_rows();
+                if rows == 0 {
+                    continue;
+                }
+                if seen_rows.saturating_add(rows) > self.num_docs {
+                    return Err(corrupt_docs(
+                        &self.path,
+                        format!("{identity} stream exceeded {} rows", self.num_docs),
+                    ));
+                }
                 let row_ids = required_u64_column(&batch, identity, &self.path)?;
-                validate_document_identities(row_ids, end - start, &self.path)?;
+                validate_document_identities(row_ids, rows, &self.path)?;
                 if let Some(remapping) = &self.batch_remapper {
                     builder
                         .push_batch_slice(row_ids.values(), remapping.as_ref())
@@ -4980,6 +4209,16 @@ impl PartitionDocuments {
                     })
                     .await?;
                 }
+                seen_rows += rows;
+            }
+            if seen_rows != self.num_docs {
+                return Err(corrupt_docs(
+                    &self.path,
+                    format!(
+                        "{identity} stream returned {seen_rows} rows, expected {}",
+                        self.num_docs
+                    ),
+                ));
             }
             return Ok(builder.finish(ordered_validation));
         }
@@ -5966,14 +5205,29 @@ impl PartitionDocuments {
                     let (lengths, row_ids_opt, projection) = if windowed {
                         let mut lengths_builder =
                             DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
+                        let mut stream = reader
+                            .read_range_stream(
+                                0..self.num_docs,
+                                Some(&[identity, NUM_TOKEN_COL]),
+                                DOC_READ_WINDOW_ROWS as u64,
+                                DOC_READ_STREAM_READAHEAD,
+                            )
+                            .await?;
+                        let mut seen_rows = 0usize;
                         if self.is_remapped() {
                             let mut remap_builder =
                                 RemappedProjectionBuilder::new(self.num_docs, compact);
-                            for start in (0..self.num_docs).step_by(DOC_READ_WINDOW_ROWS) {
-                                let end = (start + DOC_READ_WINDOW_ROWS).min(self.num_docs);
-                                let batch = reader
-                                    .read_range(start..end, Some(&[identity, NUM_TOKEN_COL]))
-                                    .await?;
+                            while let Some(batch) = stream.try_next().await? {
+                                let rows = batch.num_rows();
+                                if rows == 0 {
+                                    continue;
+                                }
+                                if seen_rows.saturating_add(rows) > self.num_docs {
+                                    return Err(corrupt_docs(
+                                        &self.path,
+                                        format!("document stream exceeded {} rows", self.num_docs),
+                                    ));
+                                }
                                 let len_col =
                                     required_u32_column(&batch, NUM_TOKEN_COL, &self.path)?;
                                 if len_col.null_count() != 0 {
@@ -5982,17 +5236,17 @@ impl PartitionDocuments {
                                         format!("{NUM_TOKEN_COL} contains null values"),
                                     ));
                                 }
-                                if len_col.len() != end - start {
+                                if len_col.len() != rows {
                                     return Err(corrupt_docs(
                                         &self.path,
                                         format!(
-                                            "{NUM_TOKEN_COL} returned {} rows for range {start}..{end}",
+                                            "{NUM_TOKEN_COL} returned {} rows for batch of {rows}",
                                             len_col.len()
                                         ),
                                     ));
                                 }
                                 let raw = required_u64_column(&batch, identity, &self.path)?;
-                                validate_document_identities(raw, end - start, &self.path)?;
+                                validate_document_identities(raw, rows, &self.path)?;
                                 lengths_builder.push_slice(len_col.values(), &self.path)?;
                                 if let Some(remapping) = &self.batch_remapper {
                                     remap_builder
@@ -6001,13 +5255,25 @@ impl PartitionDocuments {
                                 } else if let Some(remapper) = self.remapper.clone() {
                                     let raw_window = Arc::new(raw.clone());
                                     remap_builder = spawn_cpu(move || {
-                                        remap_builder
-                                            .push_sync_slice(raw_window.values(), remapper.as_ref());
+                                        remap_builder.push_sync_slice(
+                                            raw_window.values(),
+                                            remapper.as_ref(),
+                                        );
                                         drop(raw_window);
                                         Result::Ok(remap_builder)
                                     })
                                     .await?;
                                 }
+                                seen_rows += rows;
+                            }
+                            if seen_rows != self.num_docs {
+                                return Err(corrupt_docs(
+                                    &self.path,
+                                    format!(
+                                        "document stream returned {seen_rows} rows, expected {}",
+                                        self.num_docs
+                                    ),
+                                ));
                             }
                             let lengths =
                                 lengths_builder.finish(self.persisted_total_tokens, &self.path)?;
@@ -6016,11 +5282,17 @@ impl PartitionDocuments {
                             (lengths, None, projection)
                         } else {
                             let mut addr_builder = CompactRowAddressesBuilder::new(self.num_docs);
-                            for start in (0..self.num_docs).step_by(DOC_READ_WINDOW_ROWS) {
-                                let end = (start + DOC_READ_WINDOW_ROWS).min(self.num_docs);
-                                let batch = reader
-                                    .read_range(start..end, Some(&[identity, NUM_TOKEN_COL]))
-                                    .await?;
+                            while let Some(batch) = stream.try_next().await? {
+                                let rows = batch.num_rows();
+                                if rows == 0 {
+                                    continue;
+                                }
+                                if seen_rows.saturating_add(rows) > self.num_docs {
+                                    return Err(corrupt_docs(
+                                        &self.path,
+                                        format!("document stream exceeded {} rows", self.num_docs),
+                                    ));
+                                }
                                 let len_col =
                                     required_u32_column(&batch, NUM_TOKEN_COL, &self.path)?;
                                 if len_col.null_count() != 0 {
@@ -6029,19 +5301,29 @@ impl PartitionDocuments {
                                         format!("{NUM_TOKEN_COL} contains null values"),
                                     ));
                                 }
-                                if len_col.len() != end - start {
+                                if len_col.len() != rows {
                                     return Err(corrupt_docs(
                                         &self.path,
                                         format!(
-                                            "{NUM_TOKEN_COL} returned {} rows for range {start}..{end}",
+                                            "{NUM_TOKEN_COL} returned {} rows for batch of {rows}",
                                             len_col.len()
                                         ),
                                     ));
                                 }
                                 let raw = required_u64_column(&batch, identity, &self.path)?;
-                                validate_document_identities(raw, end - start, &self.path)?;
+                                validate_document_identities(raw, rows, &self.path)?;
                                 lengths_builder.push_slice(len_col.values(), &self.path)?;
                                 addr_builder.push_slice(raw.values());
+                                seen_rows += rows;
+                            }
+                            if seen_rows != self.num_docs {
+                                return Err(corrupt_docs(
+                                    &self.path,
+                                    format!(
+                                        "document stream returned {seen_rows} rows, expected {}",
+                                        self.num_docs
+                                    ),
+                                ));
                             }
                             let lengths =
                                 lengths_builder.finish(self.persisted_total_tokens, &self.path)?;
@@ -6440,6 +5722,23 @@ mod tests {
                 fault.apply().await?;
             }
             self.inner.read_ranges(ranges, projection).await
+        }
+
+        async fn read_range_stream(
+            &self,
+            range: Range<usize>,
+            projection: Option<&[&str]>,
+            batch_size: u64,
+            batch_readahead: u32,
+        ) -> Result<std::pin::Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
+            self.counts.range_calls.fetch_add(1, Ordering::Relaxed);
+            self.counts.record(range.len(), projection);
+            if let Some(fault) = &self.fault {
+                fault.apply().await?;
+            }
+            self.inner
+                .read_range_stream(range, projection, batch_size, batch_readahead)
+                .await
         }
 
         async fn num_batches(&self, batch_size: u64) -> u32 {
