@@ -9,6 +9,7 @@ pub mod dataframe;
 #[cfg(feature = "datagen")]
 pub use lance_datafusion_exec::datagen;
 pub mod exec;
+pub mod filter_pushdown;
 pub use lance_datafusion_exec::expr;
 pub mod logical_expr;
 #[doc(hidden)]

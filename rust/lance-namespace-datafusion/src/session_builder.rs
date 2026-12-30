@@ -7,6 +7,8 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::optimizer::Optimizer;
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
+use lance_datafusion::filter_pushdown::guard_filter_pushdown_rules;
 use lance_datafusion::simplify_expressions::replace_simplify_expressions_rule;
 use std::sync::Arc;
 
@@ -107,6 +109,9 @@ impl SessionBuilder {
             .with_runtime_env(Arc::new(RuntimeEnv::default()))
             .with_default_features()
             .with_optimizer_rules(replace_simplify_expressions_rule(Optimizer::new().rules))
+            .with_physical_optimizer_rules(guard_filter_pushdown_rules(
+                PhysicalOptimizer::new().rules,
+            ))
             .build();
         let ctx = SessionContext::new_with_state(state);
 
