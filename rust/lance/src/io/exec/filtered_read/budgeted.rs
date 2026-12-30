@@ -833,7 +833,9 @@ impl FilteredReadStream {
             let opener = opener.clone();
             SpawnedTask::spawn(capture_compute_concurrency(
                 async move {
-                    let fragment = opener.open(scoped_fragment).await?;
+                    let Some(fragment) = opener.open(scoped_fragment).await? else {
+                        return Ok::<_, Error>(futures::stream::empty().boxed());
+                    };
                     if let Some(units) = fragment.window_units(scan.clone()).await? {
                         return Ok::<_, Error>(units);
                     }
@@ -1106,8 +1108,12 @@ impl FilteredReadStream {
             let fragments: Vec<Arc<OpenedFragmentRead>> = futures::stream::iter(scoped_fragments)
                 .map(|scoped_fragment| opener.open(scoped_fragment))
                 .buffered(readahead)
+                .try_filter_map(|opened| futures::future::ready(Ok(opened)))
                 .try_collect()
                 .await?;
+            if fragments.is_empty() {
+                return Ok::<_, Error>(futures::stream::iter(Vec::new()).flatten());
+            }
             let (mut rows, mut estimate) = (0, ReadEstimates::default());
             for fragment in &fragments {
                 let (fragment_rows, fragment_estimate) =
@@ -1376,10 +1382,13 @@ impl RowStreamRead {
                 .as_ref()
                 .map(|r| r.end),
             materialization_context: self.materialization_context.clone(),
+            dynamic_pruner: None,
+            pushed_dynamic_filter: None,
         };
         let fragments: Vec<Arc<OpenedFragmentRead>> = futures::stream::iter(scoped_fragments)
             .map(|scoped_fragment| opener.open(scoped_fragment))
             .buffered(fragment_readahead)
+            .try_filter_map(|opened| futures::future::ready(Ok(opened)))
             .try_collect()
             .await?;
         let (mut rows, mut estimate) = (0u64, ReadEstimates::default());
@@ -1568,16 +1577,23 @@ impl RowStreamRead {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll};
 
     use arrow_array::types::Int32Type;
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
-    use futures::TryStreamExt;
+    use futures::task::noop_waker;
+    use futures::{FutureExt, StreamExt, TryStreamExt};
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{array, gen_batch};
     use lance_file::version::LanceFileVersion;
+    use tokio::sync::Notify;
 
     use super::row_stream::DecodeProbe;
+    use super::{MaterializedBlobBatch, PendingStreamEvent, UnitCredit, poll_pending_streams};
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
     use crate::io::exec::filtered_read::{
@@ -1585,6 +1601,63 @@ mod tests {
     };
     use crate::session::Session;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    #[tokio::test]
+    async fn poll_pending_streams_skips_pending_and_returns_later_ready_in_same_poll() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        for oldest_first in [false, true] {
+            let live = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let wakeup = Arc::new(Notify::new());
+            let c0 = UnitCredit::acquire(&live, &peak, &wakeup);
+            let c1 = UnitCredit::acquire(&live, &peak, &wakeup);
+
+            let expected = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![7, 8, 9]))],
+            )
+            .unwrap();
+            let batch_for_stream = expected.clone();
+            let ready_fut = futures::future::ready(Ok(vec![MaterializedBlobBatch::unreserved(
+                batch_for_stream,
+            )]))
+            .boxed();
+
+            let mut pending_streams = vec![
+                (0u64, c0, futures::stream::pending().boxed()),
+                (
+                    1u64,
+                    c1,
+                    futures::stream::once(futures::future::ready(Ok(ready_fut))).boxed(),
+                ),
+            ];
+            let mut cursor = if oldest_first { 1 } else { 0 };
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+
+            let polled =
+                poll_pending_streams(&mut pending_streams, &mut cursor, oldest_first, &mut cx);
+            let batch_fut = match polled {
+                Poll::Ready(PendingStreamEvent::Batch { idx, batch_fut }) => {
+                    assert_eq!(idx, 1, "expected later Ready stream (idx=1) in same poll");
+                    assert_eq!(cursor, 0, "cursor must advance past idx=1 modulo len=2");
+                    batch_fut
+                }
+                Poll::Ready(PendingStreamEvent::Eof { idx }) => {
+                    panic!("unexpected Eof on stream {idx}")
+                }
+                Poll::Ready(PendingStreamEvent::Error { idx, err }) => {
+                    panic!("unexpected Error on stream {idx}: {err}")
+                }
+                Poll::Pending => panic!(
+                    "poll_pending_streams(oldest_first={oldest_first}) returned Pending instead of Ready stream 1"
+                ),
+            };
+            let batches = batch_fut.await.unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].batch(), &expected);
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn budgeted_multipart_decode_probe_observes_and_bounds_decodes() {

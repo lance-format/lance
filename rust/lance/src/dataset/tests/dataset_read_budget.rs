@@ -6362,25 +6362,23 @@ async fn test_budgeted_partitions_constrained_io_buffer_reordered_readiness() {
         .map(|p| plan.execute(p, ctx.clone()).unwrap())
         .collect();
 
-    let drain_fut =
-        futures::future::try_join_all(streams.into_iter().map(|s| s.try_collect::<Vec<_>>()));
-    let release_task = {
-        let gate = gate.clone();
-        let plan = plan.clone();
-        tokio::spawn(async move {
-            within(15, gate.wait_entered()).await;
-            within(15, async {
-                while plan.peak_live_units().await.unwrap_or(0) <= 2 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await;
-            gate.release();
+    let drain_fut = within(
+        30,
+        futures::future::try_join_all(streams.into_iter().map(|s| s.try_collect::<Vec<_>>())),
+    );
+    let release_fut = async {
+        within(15, gate.wait_entered()).await;
+        within(15, async {
+            while plan.peak_live_units().await.unwrap_or(0) <= 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         })
+        .await;
+        gate.release();
     };
 
-    let drained = within(30, drain_fut).await.unwrap();
-    release_task.await.unwrap();
+    let (drained, ()) = futures::future::join(drain_fut, release_fut).await;
+    let drained = drained.unwrap();
     assert!(
         plan.peak_live_units().await.unwrap_or(0) > 2,
         "test must admit more live units than decode workers (P = 2)"

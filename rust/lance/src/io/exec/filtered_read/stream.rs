@@ -286,6 +286,8 @@ impl FilteredReadStream {
         materialize_blob_v2_binary: bool,
         scan_budget: Option<ScanBudget>,
         plan_metrics: Option<&ExecutionPlanMetricsSet>,
+        dynamic_pruner: Option<Arc<dynamic_filter::DynamicFragmentPruner>>,
+        pushed_dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
     ) -> Result<Self> {
         let scan_scheduler =
             scan_scheduler.unwrap_or_else(|| Self::make_scan_scheduler(&dataset, &options));
@@ -349,6 +351,8 @@ impl FilteredReadStream {
             global_metrics: global_metrics.clone(),
             soft_limit: scan_range_after_filter.as_ref().map(|r| r.end),
             materialization_context,
+            dynamic_pruner,
+            pushed_dynamic_filter,
         };
         #[cfg(test)]
         let decode_probe = options.decode_probe.clone();
@@ -578,7 +582,8 @@ impl FilteredReadStream {
         // This is only valid when there is no refine filter left to evaluate.  An exact scalar
         // index result is exact for the indexed predicate, but not for the full predicate if a
         // refine filter can still reject rows.
-        let can_push_down_scan_range_after_filter = options.refine_filter.is_none();
+        let can_push_down_scan_range_after_filter =
+            options.refine_filter.is_none() && options.pushed_dynamic_filters.is_empty();
         let mut scan_planned_with_limit_pushed_down = false;
         let mut to_skip = if can_push_down_scan_range_after_filter {
             options

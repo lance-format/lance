@@ -57,7 +57,7 @@ async fn test_plan_upsert() {
         StreamingTableExec: partition_sizes=1, projection=[value, key]
       CooperativeExec
         LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, \
-        row_id=true, row_addr=true, full_filter=--, refine_filter=--"
+        row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]"
     ).await.unwrap();
 }
 
@@ -907,7 +907,7 @@ async fn test_fast_path_update_only() {
       ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
         StreamingTableExec: partition_sizes=1, projection=[value, key]
       CooperativeExec
-        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
+        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]"
     ).await.unwrap();
 }
 
@@ -954,7 +954,7 @@ async fn test_fast_path_conditional_update() {
       ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
         StreamingTableExec: partition_sizes=1, projection=[value, key]
       CooperativeExec
-        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
+        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]"
     ).await.unwrap();
 }
 
@@ -1008,7 +1008,7 @@ async fn test_fast_path_find_or_create() {
       ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
         StreamingTableExec: partition_sizes=1, projection=[value, key]
       CooperativeExec
-        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
+        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]"
     )
     .await
     .unwrap();

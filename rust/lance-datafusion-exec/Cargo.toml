@@ -11,6 +11,10 @@ keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
 
+# This crate exists so that `lance-index` can use DataFusion without waiting for
+# the `datafusion` crate to compile. Do not add `datafusion` or
+# `lance-datafusion` (which depends on it) here; use the smaller `datafusion-*`
+# crates. CI checks this: ci/check_no_datafusion.py.
 [dependencies]
 arrow = { workspace = true, features = ["ffi"] }
 arrow-array = { workspace = true, features = ["ffi"] }

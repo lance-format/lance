@@ -3,10 +3,10 @@
 
 macro_rules! pack_unpack_with_bits {
 
-    ($name:ident, $n:expr, $cpufeature:meta) => {
+    ($cpufeature:meta) => {
 
 
-        mod $name {
+        mod pack_unpack_with_bits {
 
             use crunchy::unroll;
             use super::BLOCK_LEN;
@@ -20,13 +20,14 @@ macro_rules! pack_unpack_with_bits {
                 load_unaligned,
                 store_unaligned};
 
-            const NUM_BITS: usize = $n;
-            const NUM_BYTES_PER_BLOCK: usize = NUM_BITS * BLOCK_LEN / 8;
-
+            // Generic over the width for compile time; see `impl_x86_backend!` in `simd_x86.rs`.
             #[$cpufeature]
-            pub(crate) unsafe fn pack<TDeltaComputer: Transformer>(input_arr: &[u32], output_arr: &mut [u8], mut delta_computer: TDeltaComputer) -> usize {
+            pub(crate) unsafe fn pack<const NUM_BITS: usize, TDeltaComputer: Transformer>(input_arr: &[u32], output_arr: &mut [u8], mut delta_computer: TDeltaComputer) -> usize {
+                // Bounds the shift counts: above 32, the NEON shift helpers are undefined behavior.
+                const { assert!(NUM_BITS > 0 && NUM_BITS < 32) };
+                let num_bytes_per_block = NUM_BITS * BLOCK_LEN / 8;
                 assert_eq!(input_arr.len(), BLOCK_LEN, "Input block too small {}, (expected {})", input_arr.len(), BLOCK_LEN);
-                assert!(output_arr.len() >= NUM_BYTES_PER_BLOCK, "Output array too small (numbits {}). {} <= {}", NUM_BITS, output_arr.len(), NUM_BYTES_PER_BLOCK);
+                assert!(output_arr.len() >= num_bytes_per_block, "Output array too small (numbits {}). {} <= {}", NUM_BITS, output_arr.len(), num_bytes_per_block);
 
                 let input_ptr = input_arr.as_ptr().cast::<DataType>();
                 let mut output_ptr = output_arr.as_mut_ptr().cast::<DataType>();
@@ -34,18 +35,18 @@ macro_rules! pack_unpack_with_bits {
 
                 unroll! {
                     for iter in 0..30 {
-                        const i: usize = 1 + iter;
+                        let i = 1 + iter;
 
-                        const bits_filled: usize = i * NUM_BITS;
-                        const inner_cursor: usize = bits_filled % 32;
-                        const remaining: usize = 32 - inner_cursor;
+                        let bits_filled = i * NUM_BITS;
+                        let inner_cursor = bits_filled % 32;
+                        let remaining = 32 - inner_cursor;
 
                         let offset_ptr = input_ptr.add(i);
                         let in_register: DataType = delta_computer.transform(load_unaligned(offset_ptr));
 
                         out_register =
                             if inner_cursor > 0 {
-                                op_or(out_register, left_shift_32::<{inner_cursor as i32}>(in_register))
+                                op_or(out_register, left_shift_32(in_register, inner_cursor))
                             } else {
                                 in_register
                             };
@@ -54,26 +55,31 @@ macro_rules! pack_unpack_with_bits {
                             store_unaligned(output_ptr, out_register);
                             output_ptr = output_ptr.add(1);
                             if 0 < remaining && remaining < NUM_BITS {
-                                out_register = right_shift_32::<{remaining as i32}>(in_register);
+                                out_register = right_shift_32(in_register, remaining);
                             }
                         }
                     }
                 }
                 let in_register: DataType = delta_computer.transform(load_unaligned(input_ptr.add(31)));
                 out_register = if 32 - NUM_BITS > 0 {
-                    op_or(out_register, left_shift_32::<{32 - NUM_BITS as i32}>(in_register))
+                    op_or(out_register, left_shift_32(in_register, 32 - NUM_BITS))
                 } else {
                     op_or(out_register, in_register)
                 };
                 store_unaligned(output_ptr, out_register);
 
-                NUM_BYTES_PER_BLOCK
+                num_bytes_per_block
             }
 
             #[$cpufeature]
-            pub(crate) unsafe fn unpack<Output: Sink>(compressed: &[u8], mut output: Output) -> usize {
-
-                assert!(compressed.len() >= NUM_BYTES_PER_BLOCK, "Compressed array seems too small. ({} < {}) ", compressed.len(), NUM_BYTES_PER_BLOCK);
+            pub(crate) unsafe fn unpack<const NUM_BITS: usize, Output: Sink>(compressed: &[u8], output: Output) -> usize {
+                // Bounds the shift counts, as in `pack`.
+                const { assert!(NUM_BITS > 0 && NUM_BITS < 32) };
+                // Large sinks are passed by pointer. A local copy lets LLVM keep the sink's state in
+                // registers instead of reloading it after every store.
+                let mut output = output;
+                let num_bytes_per_block = NUM_BITS * BLOCK_LEN / 8;
+                assert!(compressed.len() >= num_bytes_per_block, "Compressed array seems too small. ({} < {}) ", compressed.len(), num_bytes_per_block);
 
                 let mut input_ptr = compressed.as_ptr().cast::<DataType>();
 
@@ -87,13 +93,13 @@ macro_rules! pack_unpack_with_bits {
 
                 unroll! {
                     for iter in 0..31 {
-                        const i: usize = iter + 1;
+                        let i = iter + 1;
 
-                        const inner_cursor: usize = (i * NUM_BITS) % 32;
-                        const inner_capacity: usize = 32 - inner_cursor;
+                        let inner_cursor = (i * NUM_BITS) % 32;
+                        let inner_capacity = 32 - inner_cursor;
 
                         let shifted_in_register = if inner_cursor != 0 {
-                            right_shift_32::<{inner_cursor as i32}>(in_register)
+                            right_shift_32(in_register, inner_cursor)
                         } else {
                             in_register
                         };
@@ -109,7 +115,7 @@ macro_rules! pack_unpack_with_bits {
                             // our `DataType`. We need to read the next one.
                             if inner_capacity < NUM_BITS {
                                 let shifted = if inner_capacity != 0 {
-                                    left_shift_32::<{inner_capacity as i32}>(in_register)
+                                    left_shift_32(in_register, inner_capacity)
                                 } else {
                                     in_register
                                 };
@@ -123,7 +129,7 @@ macro_rules! pack_unpack_with_bits {
                 }
 
 
-                NUM_BYTES_PER_BLOCK
+                num_bytes_per_block
             }
         }
     }
@@ -204,38 +210,10 @@ macro_rules! declare_bitpacker {
         use super::super::most_significant_bit;
         use crunchy::unroll;
 
-        pack_unpack_with_bits!(pack_unpack_with_bits_1, 1, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_2, 2, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_3, 3, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_4, 4, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_5, 5, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_6, 6, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_7, 7, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_8, 8, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_9, 9, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_10, 10, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_11, 11, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_12, 12, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_13, 13, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_14, 14, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_15, 15, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_16, 16, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_17, 17, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_18, 18, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_19, 19, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_20, 20, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_21, 21, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_22, 22, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_23, 23, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_24, 24, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_25, 25, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_26, 26, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_27, 27, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_28, 28, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_29, 29, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_30, 30, $cpufeature);
-        pack_unpack_with_bits!(pack_unpack_with_bits_31, 31, $cpufeature);
+        pack_unpack_with_bits!($cpufeature);
         pack_unpack_with_bits_32!($cpufeature);
+
+        use pack_unpack_with_bits::{pack as pack_bits, unpack as unpack_bits};
 
         unsafe fn compress_generic<DeltaComputer: Transformer>(
             decompressed: &[u32],
@@ -245,37 +223,37 @@ macro_rules! declare_bitpacker {
         ) -> usize {
             match num_bits {
                 0 => 0,
-                1 => pack_unpack_with_bits_1::pack(decompressed, compressed, delta_computer),
-                2 => pack_unpack_with_bits_2::pack(decompressed, compressed, delta_computer),
-                3 => pack_unpack_with_bits_3::pack(decompressed, compressed, delta_computer),
-                4 => pack_unpack_with_bits_4::pack(decompressed, compressed, delta_computer),
-                5 => pack_unpack_with_bits_5::pack(decompressed, compressed, delta_computer),
-                6 => pack_unpack_with_bits_6::pack(decompressed, compressed, delta_computer),
-                7 => pack_unpack_with_bits_7::pack(decompressed, compressed, delta_computer),
-                8 => pack_unpack_with_bits_8::pack(decompressed, compressed, delta_computer),
-                9 => pack_unpack_with_bits_9::pack(decompressed, compressed, delta_computer),
-                10 => pack_unpack_with_bits_10::pack(decompressed, compressed, delta_computer),
-                11 => pack_unpack_with_bits_11::pack(decompressed, compressed, delta_computer),
-                12 => pack_unpack_with_bits_12::pack(decompressed, compressed, delta_computer),
-                13 => pack_unpack_with_bits_13::pack(decompressed, compressed, delta_computer),
-                14 => pack_unpack_with_bits_14::pack(decompressed, compressed, delta_computer),
-                15 => pack_unpack_with_bits_15::pack(decompressed, compressed, delta_computer),
-                16 => pack_unpack_with_bits_16::pack(decompressed, compressed, delta_computer),
-                17 => pack_unpack_with_bits_17::pack(decompressed, compressed, delta_computer),
-                18 => pack_unpack_with_bits_18::pack(decompressed, compressed, delta_computer),
-                19 => pack_unpack_with_bits_19::pack(decompressed, compressed, delta_computer),
-                20 => pack_unpack_with_bits_20::pack(decompressed, compressed, delta_computer),
-                21 => pack_unpack_with_bits_21::pack(decompressed, compressed, delta_computer),
-                22 => pack_unpack_with_bits_22::pack(decompressed, compressed, delta_computer),
-                23 => pack_unpack_with_bits_23::pack(decompressed, compressed, delta_computer),
-                24 => pack_unpack_with_bits_24::pack(decompressed, compressed, delta_computer),
-                25 => pack_unpack_with_bits_25::pack(decompressed, compressed, delta_computer),
-                26 => pack_unpack_with_bits_26::pack(decompressed, compressed, delta_computer),
-                27 => pack_unpack_with_bits_27::pack(decompressed, compressed, delta_computer),
-                28 => pack_unpack_with_bits_28::pack(decompressed, compressed, delta_computer),
-                29 => pack_unpack_with_bits_29::pack(decompressed, compressed, delta_computer),
-                30 => pack_unpack_with_bits_30::pack(decompressed, compressed, delta_computer),
-                31 => pack_unpack_with_bits_31::pack(decompressed, compressed, delta_computer),
+                1 => pack_bits::<1, _>(decompressed, compressed, delta_computer),
+                2 => pack_bits::<2, _>(decompressed, compressed, delta_computer),
+                3 => pack_bits::<3, _>(decompressed, compressed, delta_computer),
+                4 => pack_bits::<4, _>(decompressed, compressed, delta_computer),
+                5 => pack_bits::<5, _>(decompressed, compressed, delta_computer),
+                6 => pack_bits::<6, _>(decompressed, compressed, delta_computer),
+                7 => pack_bits::<7, _>(decompressed, compressed, delta_computer),
+                8 => pack_bits::<8, _>(decompressed, compressed, delta_computer),
+                9 => pack_bits::<9, _>(decompressed, compressed, delta_computer),
+                10 => pack_bits::<10, _>(decompressed, compressed, delta_computer),
+                11 => pack_bits::<11, _>(decompressed, compressed, delta_computer),
+                12 => pack_bits::<12, _>(decompressed, compressed, delta_computer),
+                13 => pack_bits::<13, _>(decompressed, compressed, delta_computer),
+                14 => pack_bits::<14, _>(decompressed, compressed, delta_computer),
+                15 => pack_bits::<15, _>(decompressed, compressed, delta_computer),
+                16 => pack_bits::<16, _>(decompressed, compressed, delta_computer),
+                17 => pack_bits::<17, _>(decompressed, compressed, delta_computer),
+                18 => pack_bits::<18, _>(decompressed, compressed, delta_computer),
+                19 => pack_bits::<19, _>(decompressed, compressed, delta_computer),
+                20 => pack_bits::<20, _>(decompressed, compressed, delta_computer),
+                21 => pack_bits::<21, _>(decompressed, compressed, delta_computer),
+                22 => pack_bits::<22, _>(decompressed, compressed, delta_computer),
+                23 => pack_bits::<23, _>(decompressed, compressed, delta_computer),
+                24 => pack_bits::<24, _>(decompressed, compressed, delta_computer),
+                25 => pack_bits::<25, _>(decompressed, compressed, delta_computer),
+                26 => pack_bits::<26, _>(decompressed, compressed, delta_computer),
+                27 => pack_bits::<27, _>(decompressed, compressed, delta_computer),
+                28 => pack_bits::<28, _>(decompressed, compressed, delta_computer),
+                29 => pack_bits::<29, _>(decompressed, compressed, delta_computer),
+                30 => pack_bits::<30, _>(decompressed, compressed, delta_computer),
+                31 => pack_bits::<31, _>(decompressed, compressed, delta_computer),
                 32 => pack_unpack_with_bits_32::pack(decompressed, compressed, delta_computer),
                 _ => {
                     panic!("Num bits must be <= 32. Was {}.", num_bits);
@@ -404,37 +382,37 @@ macro_rules! declare_bitpacker {
                     }
                     0
                 }
-                1 => pack_unpack_with_bits_1::unpack(compressed, sink),
-                2 => pack_unpack_with_bits_2::unpack(compressed, sink),
-                3 => pack_unpack_with_bits_3::unpack(compressed, sink),
-                4 => pack_unpack_with_bits_4::unpack(compressed, sink),
-                5 => pack_unpack_with_bits_5::unpack(compressed, sink),
-                6 => pack_unpack_with_bits_6::unpack(compressed, sink),
-                7 => pack_unpack_with_bits_7::unpack(compressed, sink),
-                8 => pack_unpack_with_bits_8::unpack(compressed, sink),
-                9 => pack_unpack_with_bits_9::unpack(compressed, sink),
-                10 => pack_unpack_with_bits_10::unpack(compressed, sink),
-                11 => pack_unpack_with_bits_11::unpack(compressed, sink),
-                12 => pack_unpack_with_bits_12::unpack(compressed, sink),
-                13 => pack_unpack_with_bits_13::unpack(compressed, sink),
-                14 => pack_unpack_with_bits_14::unpack(compressed, sink),
-                15 => pack_unpack_with_bits_15::unpack(compressed, sink),
-                16 => pack_unpack_with_bits_16::unpack(compressed, sink),
-                17 => pack_unpack_with_bits_17::unpack(compressed, sink),
-                18 => pack_unpack_with_bits_18::unpack(compressed, sink),
-                19 => pack_unpack_with_bits_19::unpack(compressed, sink),
-                20 => pack_unpack_with_bits_20::unpack(compressed, sink),
-                21 => pack_unpack_with_bits_21::unpack(compressed, sink),
-                22 => pack_unpack_with_bits_22::unpack(compressed, sink),
-                23 => pack_unpack_with_bits_23::unpack(compressed, sink),
-                24 => pack_unpack_with_bits_24::unpack(compressed, sink),
-                25 => pack_unpack_with_bits_25::unpack(compressed, sink),
-                26 => pack_unpack_with_bits_26::unpack(compressed, sink),
-                27 => pack_unpack_with_bits_27::unpack(compressed, sink),
-                28 => pack_unpack_with_bits_28::unpack(compressed, sink),
-                29 => pack_unpack_with_bits_29::unpack(compressed, sink),
-                30 => pack_unpack_with_bits_30::unpack(compressed, sink),
-                31 => pack_unpack_with_bits_31::unpack(compressed, sink),
+                1 => unpack_bits::<1, _>(compressed, sink),
+                2 => unpack_bits::<2, _>(compressed, sink),
+                3 => unpack_bits::<3, _>(compressed, sink),
+                4 => unpack_bits::<4, _>(compressed, sink),
+                5 => unpack_bits::<5, _>(compressed, sink),
+                6 => unpack_bits::<6, _>(compressed, sink),
+                7 => unpack_bits::<7, _>(compressed, sink),
+                8 => unpack_bits::<8, _>(compressed, sink),
+                9 => unpack_bits::<9, _>(compressed, sink),
+                10 => unpack_bits::<10, _>(compressed, sink),
+                11 => unpack_bits::<11, _>(compressed, sink),
+                12 => unpack_bits::<12, _>(compressed, sink),
+                13 => unpack_bits::<13, _>(compressed, sink),
+                14 => unpack_bits::<14, _>(compressed, sink),
+                15 => unpack_bits::<15, _>(compressed, sink),
+                16 => unpack_bits::<16, _>(compressed, sink),
+                17 => unpack_bits::<17, _>(compressed, sink),
+                18 => unpack_bits::<18, _>(compressed, sink),
+                19 => unpack_bits::<19, _>(compressed, sink),
+                20 => unpack_bits::<20, _>(compressed, sink),
+                21 => unpack_bits::<21, _>(compressed, sink),
+                22 => unpack_bits::<22, _>(compressed, sink),
+                23 => unpack_bits::<23, _>(compressed, sink),
+                24 => unpack_bits::<24, _>(compressed, sink),
+                25 => unpack_bits::<25, _>(compressed, sink),
+                26 => unpack_bits::<26, _>(compressed, sink),
+                27 => unpack_bits::<27, _>(compressed, sink),
+                28 => unpack_bits::<28, _>(compressed, sink),
+                29 => unpack_bits::<29, _>(compressed, sink),
+                30 => unpack_bits::<30, _>(compressed, sink),
+                31 => unpack_bits::<31, _>(compressed, sink),
                 32 => pack_unpack_with_bits_32::unpack(compressed, sink),
                 _ => {
                     panic!("Num bits must be <= 32. Was {}.", num_bits);

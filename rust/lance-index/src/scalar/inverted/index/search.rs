@@ -1,16 +1,126 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::partition::FuzzyAutomaton;
+use super::partition::{CursorPruningOptions, FuzzyAutomaton};
 use super::*;
+use crate::scalar::inverted::documents::{CachedRowAddressOrder, ResidentAddressProjection};
 use crate::scalar::inverted::search_memory::{
     FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap,
 };
+use crate::scalar::inverted::wand::{CompetitiveFloorMode, PostingSeed, unboosted_floor};
 use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation};
 use lance_core::utils::address::RowAddress;
 use smallvec::SmallVec;
+use std::sync::atomic::AtomicU64;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Zero-I/O priority bucket for cursor-guided partition ordering under
+/// `(score DESC, _rowaddr ASC)` search-after pagination:
+/// - Bucket 0: straddles `cursor_row_addr` with live rows `> cursor_row_addr`
+/// - Bucket 1: strictly after `cursor_row_addr` (`min_addr ASC`)
+/// - Bucket 2: hull unknown / unloaded (never triggers I/O)
+/// - Bucket 3: strictly `<= cursor_row_addr` (`max_addr DESC`; skipped if
+///   Buckets 0/1 saturate the cursor score tier)
+#[inline]
+fn cursor_hull_bucket(hull: Option<(u64, u64)>, cursor_row_addr: u64) -> (u8, u64) {
+    match hull {
+        Some((min_addr, max_addr)) if min_addr <= cursor_row_addr && max_addr > cursor_row_addr => {
+            (0, min_addr)
+        }
+        Some((min_addr, _)) if min_addr > cursor_row_addr => (1, min_addr),
+        None => (2, 0),
+        Some((_, max_addr)) => (3, u64::MAX - max_addr),
+    }
+}
+
+/// True when a sibling partition has already filled `limit` candidates at the
+/// exact cursor score tier with `_rowaddr <= kth`, proving no document in a
+/// partition with `hull` can beat them.
+#[inline]
+fn cursor_hull_pruned(
+    hull: Option<(u64, u64)>,
+    cursor: crate::scalar::inverted::query::FtsSearchAfter,
+    shared_kth: &AtomicU64,
+) -> bool {
+    let Some((min_addr, max_addr)) = hull else {
+        return false;
+    };
+    let kth = shared_kth.load(std::sync::atomic::Ordering::Acquire);
+    kth < u64::MAX && (max_addr <= cursor.row_addr || min_addr > kth)
+}
+
+/// Merge a bounded sub-window's rescored `(DocId, raw_score)` hits into a
+/// partition-wide running top-`limit` vector ordered by
+/// `(canonical_score DESC, row_addr ASC, doc_id ASC)`.
+///
+/// Non-finite canonical scores and deleted `DocId` slots are filtered out so
+/// they can never occupy a bounded top-`limit` slot. Both `merged` and
+/// `incoming` hold explicit `FtsSearchMemory` reservations while live.
+fn merge_monotonic_run_results(
+    merged: &mut FtsSearchResults<(DocId, f32, u64)>,
+    incoming: FtsSearchResults<(DocId, f32)>,
+    address_projection: &ResidentAddressProjection,
+    limit: usize,
+    boost: f32,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<()> {
+    let canonical_score =
+        |raw: f32| normalize_fts_score(if boost == 1.0 { raw } else { raw * boost });
+    let cmp_row = |a: &(DocId, f32, u64), b: &(DocId, f32, u64)| {
+        canonical_score(b.1)
+            .total_cmp(&canonical_score(a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.get().cmp(&b.0.get()))
+    };
+    let (incoming_raw, incoming_mem) = incoming.into_parts();
+    let mut incoming_rows = FtsSearchResults::with_capacity(incoming_raw.len(), memory)?;
+    for (doc_id, raw_score) in incoming_raw {
+        if !canonical_score(raw_score).is_finite() {
+            continue;
+        }
+        if let Some(row_addr) = address_projection.address(doc_id) {
+            incoming_rows.rows.push((doc_id, raw_score, row_addr));
+        }
+    }
+    drop(incoming_mem);
+    if incoming_rows.rows.is_empty() {
+        return Ok(());
+    }
+    incoming_rows.rows.sort_unstable_by(cmp_row);
+    let out_len = merged
+        .rows
+        .len()
+        .saturating_add(incoming_rows.rows.len())
+        .min(limit);
+    let mut next = FtsSearchResults::with_capacity(out_len, memory)?;
+    let (mut i, mut j) = (0usize, 0usize);
+    while next.rows.len() < out_len {
+        match (merged.rows.get(i), incoming_rows.rows.get(j)) {
+            (Some(a), Some(b)) => {
+                if cmp_row(a, b) != std::cmp::Ordering::Greater {
+                    next.rows.push(*a);
+                    i += 1;
+                } else {
+                    next.rows.push(*b);
+                    j += 1;
+                }
+            }
+            (Some(a), None) => {
+                next.rows.push(*a);
+                i += 1;
+            }
+            (None, Some(b)) => {
+                next.rows.push(*b);
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    drop(incoming_rows);
+    *merged = next;
+    Ok(())
+}
 
 async fn acquire_opt_permit(permits: &Option<Arc<Semaphore>>) -> Option<OwnedSemaphorePermit> {
     match permits {
@@ -1488,11 +1598,15 @@ impl InvertedIndex {
     /// segment using a canonical prepared vocabulary and global BM25 scorer.
     ///
     /// Passed orthogonally to [`FtsSearchParams`] so existing struct-literal callers remain
-    /// unchanged. Uses `CompetitiveFloorMode::Inclusive` across WAND, MaxScore, and
-    /// BulkConjunction kernels so equal-score ties are never dropped across block or
-    /// partition boundaries. When `row_id_to_addr` is `Some`, stored identifiers (for legacy
-    /// `_rowid`-domain segments under `stable_row_ids`) are resolved to snapshot `_rowaddr`
-    /// before local heap admission/eviction.
+    /// unchanged. Uses local `CompetitiveFloorMode::Exclusive` block-max pruning,
+    /// suffix-first cursor seek, and cross-partition cursor-tie saturation skipping
+    /// whenever local `doc_id` implies strictly increasing `_rowaddr` (positive finite
+    /// boost, `wand_factor == 1.0`, unremapped/ordered `_rowaddr` projection); automatically
+    /// falls back to `CompetitiveFloorMode::Inclusive` whenever local rank keys are
+    /// non-monotonic or a sibling partition's shared floor holds up the threshold. When
+    /// `row_id_to_addr` is `Some`, stored identifiers (for legacy `_rowid`-domain segments
+    /// under `stable_row_ids`) are resolved to snapshot `_rowaddr` before local heap
+    /// admission/eviction.
     #[allow(clippy::too_many_arguments)]
     pub async fn bm25_search_prepared_after(
         &self,
@@ -1833,6 +1947,14 @@ impl InvertedIndex {
         let store = self.live_store()?;
         let strict = index_payload_budget(store.as_ref()).is_some();
         let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
+        let cursor_tie_domain_is_row_addr = after.is_some()
+            && resolve_rank_key.is_none()
+            && stable_resolver.is_none()
+            && boost > 0.0
+            && boost.is_finite()
+            && params.wand_factor == 1.0;
+        let cursor_tie_kth_row_addr =
+            cursor_tie_domain_is_row_addr.then(|| Arc::new(AtomicU64::new(u64::MAX)));
         let shared_norm_addends = SharedNormAddends::default();
         let is_phrase_query = params.phrase_slop.is_some();
         let searched_partitions = self
@@ -1857,181 +1979,245 @@ impl InvertedIndex {
         if searched_partitions.is_empty() {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
         }
+        let partition_waves = if let Some(cursor) = after
+            && cursor_tie_domain_is_row_addr
+            && searched_partitions.len() > 1
+        {
+            // Snapshot each partition's cached hull bucket once before sorting so
+            // concurrent cache validation or eviction cannot mutate a sort key
+            // mid-sort and violate slice::sort's strict weak ordering.
+            let mut keyed: Vec<_> = searched_partitions
+                .into_iter()
+                .map(|(ordinal, part)| {
+                    let hull = part
+                        .docs
+                        .modern()
+                        .and_then(|docs| docs.peek_cached_live_address_hull());
+                    let (bucket, min_addr) = cursor_hull_bucket(hull, cursor.row_addr);
+                    ((bucket, min_addr, ordinal), (ordinal, part))
+                })
+                .collect();
+            keyed.sort_unstable_by_key(|(key, _)| *key);
+            let first_bucket = keyed[0].0.0;
+            let mut ordered: Vec<(usize, Arc<InvertedPartition>)> =
+                keyed.into_iter().map(|(_, item)| item).collect();
+            // When the leading partition straddles or immediately follows the
+            // cursor (bucket 0 or 1) and a limit is set, run it first as a
+            // single-partition wave so cursor-tier saturation publishes
+            // `cursor_tie_kth_row_addr` before any strict-prefix or higher
+            // suffix partitions perform I/O or scoring.
+            if params.limit.is_some() && first_bucket <= 1 {
+                let rest = ordered.split_off(1);
+                vec![ordered, rest]
+            } else {
+                vec![ordered]
+            }
+        } else {
+            vec![searched_partitions]
+        };
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
         let io_parallelism = self.live_store()?.io_parallelism();
-        let (chunk_size, buffered_chunks) = search_guard.scheduling(
-            searched_partitions.len(),
-            workers,
-            io_parallelism,
-            memory.as_deref(),
-        );
-        let mut parts = stream::iter(searched_partitions)
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let prepared = prepared.clone();
-                let tokens = tokens.clone();
-                let params = params.clone();
-                let mask = mask.clone();
-                let metrics = metrics.clone();
-                let impact_scorer = impact_scorer.clone();
-                let impact_shared_threshold = impact_shared_threshold.clone();
-                let shared_norm_addends = shared_norm_addends.clone();
-                let resolve_rank_key = resolve_rank_key.clone();
-                let stable_resolver = stable_resolver.clone();
-                let memory_pool = memory_pool.clone();
-                let memory = memory.clone();
-                async move {
-                    let load_tokens = tokens.clone();
-                    let load_params = params.clone();
-                    let load_mask = mask.clone();
-                    let load_metrics = metrics.clone();
-                    let load_memory_pool = memory_pool.clone();
-                    let load_memory = memory.clone();
-                    let stored_ids_resolver =
-                        matches!(stable_resolver, Some(FtsStableRowIdResolver::StoredIds));
-                    let load_stable_resolver = stable_resolver;
-                    let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
-                        let tokens = load_tokens.clone();
-                        let params = load_params.clone();
-                        let mask = load_mask.clone();
-                        let metrics = load_metrics.clone();
-                        let memory_pool = load_memory_pool.clone();
-                        let memory = load_memory.clone();
-                        let stable_resolver = load_stable_resolver.clone();
-                        let partition_term_ids =
-                            term_ids.map(|term_ids| term_ids.partition(partition_ordinal));
-                        async move {
-                            let documents = part.docs.modern().ok_or_else(|| {
-                                Error::internal("modern index contains legacy partition documents")
-                            })?;
-                            if mask.max_len() == Some(0) {
-                                return Result::Ok(None);
-                            }
-                            // The admitted path uses the exact address mask
-                            // without a retained reverse-lookup permutation.
-                            let materialize_selected = !strict
-                                && operator == Operator::Or
-                                && mask.max_len().is_some_and(|selected| {
-                                    u128::from(selected).saturating_mul(100)
-                                        <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
-                                            .saturating_mul(documents.len() as u128)
-                                });
-                            // Admit or pin the reverse lookup before decoding the address column.
-                            let (pinned_reverse_lookup, lookup_bytes) =
-                                if materialize_selected && !mask.is_select_all() {
-                                    documents.pin_or_size_reverse_lookup()
-                                } else {
-                                    (None, 0)
-                                };
-                            let addr_bytes = documents
-                                .address_projection_decode_bytes()
-                                .saturating_add(lookup_bytes);
-                            let lookup_reservation = if lookup_bytes > 0
-                                && let Some(pool) = &memory_pool
-                            {
-                                let reservation =
-                                    datafusion_execution::memory_pool::MemoryConsumer::new(
-                                        "FtsSearchAfterReverseLookup",
+        let mut ranked_addresses = BinaryHeap::new();
+        let address_memory = memory
+            .as_deref()
+            .filter(|_| !stable_order)
+            .map(FtsSearchMemory::reservation);
+        let mut ranked_rows =
+            FtsRankedDocumentHeap::new(limit, memory.as_deref().filter(|_| stable_order));
+        for wave in partition_waves {
+            let (chunk_size, buffered_chunks) =
+                search_guard.scheduling(wave.len(), workers, io_parallelism, memory.as_deref());
+            let mut parts = stream::iter(wave)
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let prepared = prepared.clone();
+                    let tokens = tokens.clone();
+                    let params = params.clone();
+                    let mask = mask.clone();
+                    let metrics = metrics.clone();
+                    let impact_scorer = impact_scorer.clone();
+                    let impact_shared_threshold = impact_shared_threshold.clone();
+                    let cursor_tie_kth_row_addr = cursor_tie_kth_row_addr.clone();
+                    let shared_norm_addends = shared_norm_addends.clone();
+                    let resolve_rank_key = resolve_rank_key.clone();
+                    let stable_resolver = stable_resolver.clone();
+                    let memory_pool = memory_pool.clone();
+                    let memory = memory.clone();
+                    async move {
+                        let load_tokens = tokens.clone();
+                        let load_params = params.clone();
+                        let load_mask = mask.clone();
+                        let load_metrics = metrics.clone();
+                        let load_memory_pool = memory_pool.clone();
+                        let load_memory = memory.clone();
+                        let load_cursor_tie_kth = cursor_tie_kth_row_addr.clone();
+                        let load_stable_resolver = stable_resolver;
+                        let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
+                            let tokens = load_tokens.clone();
+                            let params = load_params.clone();
+                            let mask = load_mask.clone();
+                            let metrics = load_metrics.clone();
+                            let memory_pool = load_memory_pool.clone();
+                            let memory = load_memory.clone();
+                            let cursor_tie_kth = load_cursor_tie_kth.clone();
+                            let stable_resolver = load_stable_resolver.clone();
+                            let partition_term_ids =
+                                term_ids.map(|term_ids| term_ids.partition(partition_ordinal));
+                            async move {
+                                let documents = part.docs.modern().ok_or_else(|| {
+                                    Error::internal(
+                                        "modern index contains legacy partition documents",
                                     )
-                                    .register(pool);
-                                reserve_bytes(Some(&reservation), lookup_bytes)?;
-                                Some(Arc::new(reservation))
-                            } else {
-                                None
-                            };
-                            let (address_projection, addr_reservation) = documents
-                                .address_projection_for_search(
-                                    memory_pool.as_ref(),
-                                    metrics.io_stats().map(|stats| stats.recorder()),
-                                )
-                                .await?;
-                            let visibility = documents
-                                .visibility_with_projection(
-                                    address_projection.clone(),
-                                    mask.clone(),
-                                    materialize_selected,
-                                    lookup_reservation.clone(),
-                                    pinned_reverse_lookup,
-                                )
-                                .await?;
-                            if !visibility
-                                .may_match_with_guard(
-                                    addr_reservation.clone(),
-                                    #[cfg(test)]
-                                    documents.live_hull_pause_hook(),
-                                )
-                                .await?
-                            {
-                                return Result::Ok(None);
-                            }
-                            let coordinate_projection = async {
-                                if stable_order {
-                                    let io_stats = metrics.io_stats().map(|stats| stats.recorder());
-                                    documents
-                                        .tiebreak_coordinates(memory.as_deref(), io_stats)
-                                        .await
+                                })?;
+                                if mask.max_len() == Some(0) {
+                                    return Result::Ok(None);
+                                }
+                                if let (Some(cursor), Some(shared_kth)) =
+                                    (after, cursor_tie_kth.as_ref())
+                                    && cursor_hull_pruned(
+                                        documents.peek_cached_live_address_hull(),
+                                        cursor,
+                                        shared_kth,
+                                    )
+                                {
+                                    return Result::Ok(None);
+                                }
+                                // The admitted path uses the exact address mask
+                                // without a retained reverse-lookup permutation.
+                                let materialize_selected = !strict
+                                    && operator == Operator::Or
+                                    && mask.max_len().is_some_and(|selected| {
+                                        u128::from(selected).saturating_mul(100)
+                                            <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
+                                                .saturating_mul(documents.len() as u128)
+                                    });
+                                // Admit or pin the reverse lookup before decoding the address column.
+                                let (pinned_reverse_lookup, lookup_bytes) =
+                                    if materialize_selected && !mask.is_select_all() {
+                                        documents.pin_or_size_reverse_lookup()
+                                    } else {
+                                        (None, 0)
+                                    };
+                                let addr_bytes = documents
+                                    .address_projection_decode_bytes()
+                                    .saturating_add(lookup_bytes);
+                                let lookup_reservation = if lookup_bytes > 0
+                                    && let Some(pool) = &memory_pool
+                                {
+                                    let reservation =
+                                        datafusion_execution::memory_pool::MemoryConsumer::new(
+                                            "FtsSearchAfterReverseLookup",
+                                        )
+                                        .register(pool);
+                                    reserve_bytes(Some(&reservation), lookup_bytes)?;
+                                    Some(Arc::new(reservation))
                                 } else {
-                                    Ok((Vec::new(), None))
+                                    None
+                                };
+                                let (address_projection, addr_reservation) = documents
+                                    .address_projection_for_search(
+                                        memory_pool.as_ref(),
+                                        metrics.io_stats().map(|stats| stats.recorder()),
+                                    )
+                                    .await?;
+                                if let (Some(cursor), Some(shared_kth)) =
+                                    (after, cursor_tie_kth.as_ref())
+                                    && cursor_hull_pruned(
+                                        address_projection.peek_cached_monotonic_hull(),
+                                        cursor,
+                                        shared_kth,
+                                    )
+                                {
+                                    return Result::Ok(None);
                                 }
-                            };
-                            let (postings, coordinates, lengths) = tokio::try_join!(
-                                part.fetch_posting_lists(
-                                    tokens.as_ref(),
-                                    params.as_ref(),
-                                    operator,
-                                    metrics.as_ref(),
-                                    PostingLoadOptions::cache_aware_exact(),
-                                    partition_term_ids,
-                                    memory.as_deref(),
-                                ),
-                                coordinate_projection,
-                                async {
-                                    match documents.cached_lengths() {
-                                        Some(lengths) => Ok(lengths),
-                                        None => {
-                                            documents
-                                                .lengths_with_io_stats(
-                                                    metrics
-                                                        .io_stats()
-                                                        .map(|stats| stats.recorder()),
-                                                )
-                                                .await
-                                        }
+                                let visibility = documents
+                                    .visibility_with_projection(
+                                        address_projection.clone(),
+                                        mask.clone(),
+                                        materialize_selected,
+                                        lookup_reservation.clone(),
+                                        pinned_reverse_lookup,
+                                    )
+                                    .await?;
+                                if !visibility
+                                    .may_match_with_guard(
+                                        addr_reservation.clone(),
+                                        #[cfg(test)]
+                                        documents.live_hull_pause_hook(),
+                                    )
+                                    .await?
+                                {
+                                    return Result::Ok(None);
+                                }
+                                let coordinate_projection = async {
+                                    if stable_order {
+                                        let io_stats =
+                                            metrics.io_stats().map(|stats| stats.recorder());
+                                        documents
+                                            .tiebreak_coordinates(memory.as_deref(), io_stats)
+                                            .await
+                                    } else {
+                                        Ok((Vec::new(), None))
                                     }
-                                },
-                            )?;
-                            let Some(postings) = postings else {
-                                return Result::Ok(None);
-                            };
-                            let lengths_memory = lengths.pin_for_search(memory.as_deref())?;
-                            let scoped_rank_key = match stable_resolver {
-                                Some(resolver @ FtsStableRowIdResolver::RowAddresses(_)) => {
-                                    let fragments = address_projection
-                                        .candidate_fragment_scope(&visibility)
-                                        .await?;
-                                    Some(resolver.prepare(fragments).await?)
-                                }
-                                Some(FtsStableRowIdResolver::StoredIds) | None => None,
-                            };
-                            Result::Ok(Some((
-                                part,
-                                lengths,
-                                visibility,
-                                postings,
-                                address_projection,
-                                coordinates,
-                                scoped_rank_key,
-                                addr_bytes,
-                                (addr_reservation, lookup_reservation, lengths_memory),
-                            )))
-                        }
-                    });
-                    let loads = stream::iter(loads)
-                        .buffer_unordered(io_parallelism)
-                        .try_filter_map(|loaded| async move { Ok(loaded) });
+                                };
+                                let (postings, coordinates, lengths) = tokio::try_join!(
+                                    part.fetch_posting_lists(
+                                        tokens.as_ref(),
+                                        params.as_ref(),
+                                        operator,
+                                        metrics.as_ref(),
+                                        PostingLoadOptions::cache_aware_exact(),
+                                        partition_term_ids,
+                                        memory.as_deref(),
+                                    ),
+                                    coordinate_projection,
+                                    async {
+                                        match documents.cached_lengths() {
+                                            Some(lengths) => Ok(lengths),
+                                            None => {
+                                                documents
+                                                    .lengths_with_io_stats(
+                                                        metrics
+                                                            .io_stats()
+                                                            .map(|stats| stats.recorder()),
+                                                    )
+                                                    .await
+                                            }
+                                        }
+                                    },
+                                )?;
+                                let Some(postings) = postings else {
+                                    return Result::Ok(None);
+                                };
+                                let lengths_memory = lengths.pin_for_search(memory.as_deref())?;
+                                let scoped_rank_key = match stable_resolver {
+                                    Some(resolver @ FtsStableRowIdResolver::RowAddresses(_)) => {
+                                        let fragments = address_projection
+                                            .candidate_fragment_scope(&visibility)
+                                            .await?;
+                                        Some(resolver.prepare(fragments).await?)
+                                    }
+                                    Some(FtsStableRowIdResolver::StoredIds) | None => None,
+                                };
+                                Result::Ok(Some((
+                                    part,
+                                    lengths,
+                                    visibility,
+                                    postings,
+                                    address_projection,
+                                    coordinates,
+                                    scoped_rank_key,
+                                    addr_bytes,
+                                    (addr_reservation, lookup_reservation, lengths_memory),
+                                )))
+                            }
+                        });
+                        let loads = stream::iter(loads)
+                            .buffer_unordered(io_parallelism)
+                            .try_filter_map(|loaded| async move { Ok(loaded) });
 
-                    let results = super::scheduling::score_ready_partitions(
+                        let results = super::scheduling::score_ready_partitions(
                         memory.clone(),
                         loads,
                         chunk_size,
@@ -2045,8 +2231,19 @@ impl InvertedIndex {
                                         .map_or(0, MemoryReservation::size),
                                 )
                         },
-                        move |loaded| {
+                        move |mut loaded| {
                             let _prepared = &prepared;
+                            if let Some(cursor) = after
+                                && cursor_tie_kth_row_addr.is_some()
+                                && loaded.len() > 1
+                            {
+                                loaded.sort_by_cached_key(
+                                    |(_, _, _, _, address_projection, _, _, _, _)| {
+                                        let hull = address_projection.peek_cached_monotonic_hull();
+                                        cursor_hull_bucket(hull, cursor.row_addr)
+                                    },
+                                );
+                            }
                             let mut results =
                                 FtsSearchResults::with_capacity(loaded.len(), memory.as_deref())?;
                             for (
@@ -2061,6 +2258,36 @@ impl InvertedIndex {
                                 _addr_reservation,
                             ) in loaded
                             {
+                                let pruning_eligible = scoped_rank_key.is_none()
+                                    && resolve_rank_key.is_none()
+                                    && boost > 0.0
+                                    && boost.is_finite()
+                                    && params.wand_factor == 1.0
+                                    && coordinates.is_empty();
+                                // Keep run discovery strictly behind `after.is_some()` and
+                                // resolver eligibility so cold non-cursor and SRID queries
+                                // never trigger an O(N) validation scan.
+                                let monotonic_runs = (after.is_some() && pruning_eligible)
+                                    .then(|| address_projection.monotonic_row_address_runs())
+                                    .flatten();
+                                let ordered_projection = (after.is_none()
+                                    && pruning_eligible
+                                    && address_projection.cached_row_address_order()
+                                        == CachedRowAddressOrder::Ordered)
+                                .then(|| address_projection.try_ordered_row_addresses().ok())
+                                .flatten();
+                                let hull = match monotonic_runs.as_ref() {
+                                    Some(runs) => runs.live_address_hull(),
+                                    None => ordered_projection
+                                        .as_ref()
+                                        .and_then(|ordered| ordered.live_address_hull()),
+                                };
+                                if let (Some(cursor), Some(shared_kth)) =
+                                    (after, cursor_tie_kth_row_addr.as_ref())
+                                    && cursor_hull_pruned(hull, cursor, shared_kth)
+                                {
+                                    continue;
+                                }
                                 let LoadedPostings {
                                     postings,
                                     grouped_expansions,
@@ -2110,38 +2337,544 @@ impl InvertedIndex {
                                     }
                                 };
                                 let monotonic_local_rank_key = exact_wand_score
-                                    && stored_ids_resolver
-                                    && after.is_none()
-                                    && scoped_rank_key.is_none()
-                                    && resolve_rank_key.is_none()
-                                    && boost == 1.0
-                                    && params.wand_factor == 1.0
-                                    && coordinates.is_empty()
-                                    && address_projection.is_strictly_ordered_row_addresses();
-                                let candidates = if exact_wand_score {
-                                    part.bm25_search_modern_with_search_after(
-                                        lengths.as_ref(),
-                                        &visibility,
-                                        params.as_ref(),
-                                        operator,
-                                        postings,
-                                        wand_scorer,
-                                        shared_norm_addends.clone(),
-                                        metrics.as_ref(),
-                                        threshold,
-                                        Some(SearchAfterConfig {
-                                            after,
-                                            resolve_row_addr: &resolver,
-                                            boost,
-                                        }),
-                                        monotonic_local_rank_key,
-                                        &coordinates,
-                                        memory.as_deref(),
-                                        candidate_memory.as_ref(),
-                                    )?
+                                    && (ordered_projection.is_some()
+                                        || monotonic_runs
+                                            .as_ref()
+                                            .is_some_and(|runs| runs.runs().len() == 1));
+                                let scored = if exact_wand_score {
+                                    if let (Some(cursor), Some(runs), Some(phase_limit)) =
+                                        (after, monotonic_runs.as_ref(), params.limit)
+                                        && !postings.iter().any(|p| p.has_grouped_terms())
+                                    {
+                                        drop(candidate_memory);
+                                        if phase_limit == 0 || runs.runs().is_empty() {
+                                            drop(postings);
+                                            drop(idf_by_position);
+                                            drop(idf_memory);
+                                            FtsSearchResults::with_capacity(0, memory.as_deref())?
+                                        } else {
+                                            // Pre-charge the immutable `PostingSeed` vector and
+                                            // owned token buffers before extracting seeds, then
+                                            // drop the initial iterators so peak memory covers
+                                            // only one active sub-window at a time.
+                                            let seed_memory =
+                                                memory.as_deref().map(FtsSearchMemory::reservation);
+                                            let pre_seed_bytes: usize = postings
+                                                .iter()
+                                                .map(PostingIterator::seed_memory_bytes)
+                                                .sum();
+                                            reserve_bytes(seed_memory.as_ref(), pre_seed_bytes)?;
+                                            let mut seeds = Vec::with_capacity(postings.len());
+                                            for posting in &postings {
+                                                if let Some(seed) = posting.to_seed() {
+                                                    seeds.push(seed);
+                                                }
+                                            }
+                                            let actual_seed_bytes = seeds
+                                                .capacity()
+                                                .saturating_mul(std::mem::size_of::<PostingSeed>())
+                                                .saturating_add(
+                                                    seeds
+                                                        .iter()
+                                                        .map(PostingSeed::token_capacity)
+                                                        .sum::<usize>(),
+                                                );
+                                            if let Some(extra) =
+                                                actual_seed_bytes.checked_sub(pre_seed_bytes)
+                                                && extra > 0
+                                            {
+                                                reserve_bytes(seed_memory.as_ref(), extra)?;
+                                            }
+                                            drop(postings);
+
+                                            // Start empty: `merge_monotonic_run_results`
+                                            // allocates exact merged output capacity only
+                                            // when a sub-window produces hits, avoiding
+                                            // upfront reservations for large sparse limits.
+                                            let mut merged_topk: FtsSearchResults<(
+                                                DocId,
+                                                f32,
+                                                u64,
+                                            )> = FtsSearchResults::with_capacity(
+                                                0,
+                                                memory.as_deref(),
+                                            )?;
+                                            let canonical_score = |raw: f32| {
+                                                normalize_fts_score(if boost == 1.0 {
+                                                    raw
+                                                } else {
+                                                    raw * boost
+                                                })
+                                            };
+                                            let cursor_score = cursor.score();
+                                            let shared_kth_val = || {
+                                                cursor_tie_kth_row_addr
+                                                    .as_ref()
+                                                    .map(|shared| {
+                                                        shared.load(
+                                                            std::sync::atomic::Ordering::Acquire,
+                                                        )
+                                                    })
+                                                    .unwrap_or(u64::MAX)
+                                            };
+                                            let publish_saturation =
+                                                |merged: &FtsSearchResults<(DocId, f32, u64)>| {
+                                                    if merged.rows.len() == phase_limit
+                                                        && let Some(&(_, raw, row_addr)) =
+                                                            merged.rows.last()
+                                                        && canonical_score(raw) == cursor_score
+                                                        && let Some(shared) =
+                                                            cursor_tie_kth_row_addr.as_ref()
+                                                    {
+                                                        shared.fetch_min(
+                                                            row_addr,
+                                                            std::sync::atomic::Ordering::AcqRel,
+                                                        );
+                                                    }
+                                                };
+                                            let run_subwindow =
+                                                |win_start: u64,
+                                                 win_end: u64,
+                                                 strict_prefix: bool,
+                                                 initial_floor: Option<(
+                                                    f32,
+                                                    CompetitiveFloorMode,
+                                                )>,
+                                                 merged: &mut FtsSearchResults<(
+                                                    DocId,
+                                                    f32,
+                                                    u64,
+                                                )>|
+                                                 -> Result<()> {
+                                                    if win_start >= win_end
+                                                        || !visibility
+                                                            .has_selected_in_range(win_start, win_end)
+                                                    {
+                                                        return Ok(());
+                                                    }
+                                                    let window_postings_memory = memory
+                                                        .as_deref()
+                                                        .map(FtsSearchMemory::reservation);
+                                                    let postings_vec_bytes = seeds
+                                                        .len()
+                                                        .saturating_mul(std::mem::size_of::<
+                                                            PostingIterator,
+                                                        >(
+                                                        ));
+                                                    reserve_bytes(
+                                                        window_postings_memory.as_ref(),
+                                                        postings_vec_bytes,
+                                                    )?;
+                                                    let mut window_postings =
+                                                        Vec::with_capacity(seeds.len());
+                                                    let actual_vec_bytes = window_postings
+                                                        .capacity()
+                                                        .saturating_mul(std::mem::size_of::<
+                                                            PostingIterator,
+                                                        >(
+                                                        ));
+                                                    if let Some(extra) = actual_vec_bytes
+                                                        .checked_sub(postings_vec_bytes)
+                                                        && extra > 0
+                                                    {
+                                                        reserve_bytes(
+                                                            window_postings_memory.as_ref(),
+                                                            extra,
+                                                        )?;
+                                                    }
+                                                    for seed in &seeds {
+                                                        let mut iter =
+                                                            seed.to_iterator(memory.as_deref())?;
+                                                        iter.seek_lower_bound(win_start);
+                                                        if iter
+                                                            .current_doc_id()
+                                                            .is_some_and(|doc| doc < win_end)
+                                                        {
+                                                            window_postings.push(iter);
+                                                        } else if matches!(operator, Operator::And)
+                                                        {
+                                                            // AND requires every term to have a
+                                                            // posting inside `[win_start, win_end)`.
+                                                            drop(iter);
+                                                            drop(window_postings);
+                                                            drop(window_postings_memory);
+                                                            return Ok(());
+                                                        }
+                                                    }
+                                                    if window_postings.is_empty() {
+                                                        drop(window_postings);
+                                                        drop(window_postings_memory);
+                                                        return Ok(());
+                                                    }
+                                                    let window_min_addr =
+                                                        u32::try_from(win_start).ok().and_then(
+                                                            |d| {
+                                                                address_projection
+                                                                    .address(DocId::new(d))
+                                                            },
+                                                        );
+                                                    let window_candidate_memory = memory
+                                                        .as_deref()
+                                                        .map(FtsSearchMemory::reservation);
+                                                    let (window_candidates, _) = part
+                                                        .bm25_search_modern_with_search_after_pruned(
+                                                            lengths.as_ref(),
+                                                            &visibility,
+                                                            params.as_ref(),
+                                                            operator,
+                                                            window_postings,
+                                                            wand_scorer.clone(),
+                                                            shared_norm_addends.clone(),
+                                                            metrics.as_ref(),
+                                                            threshold.clone(),
+                                                            Some(SearchAfterConfig {
+                                                                after,
+                                                                resolve_row_addr: &resolver,
+                                                                boost,
+                                                            }),
+                                                            true,
+                                                            CursorPruningOptions {
+                                                                min_doc_id: win_start,
+                                                                max_doc_id_exclusive: Some(win_end),
+                                                                cursor_tie_kth_row_addr:
+                                                                    cursor_tie_kth_row_addr.clone(),
+                                                                strict_prefix_of_cursor:
+                                                                    strict_prefix,
+                                                                partition_min_row_addr:
+                                                                    window_min_addr,
+                                                                initial_floor,
+                                                                postings_memory:
+                                                                    window_postings_memory,
+                                                            },
+                                                            &coordinates,
+                                                            memory.as_deref(),
+                                                            window_candidate_memory.as_ref(),
+                                                        )?;
+                                                    let window_scored =
+                                                        rescore_candidates_slice_with_memory(
+                                                            &idf_by_position,
+                                                            &grouped_expansions,
+                                                            window_candidates,
+                                                            impact_scorer.as_ref(),
+                                                            memory.as_deref(),
+                                                            window_candidate_memory.as_ref(),
+                                                        )?;
+                                                    drop(window_candidate_memory);
+                                                    if !window_scored.is_empty() {
+                                                        merge_monotonic_run_results(
+                                                            merged,
+                                                            window_scored,
+                                                            &address_projection,
+                                                            phase_limit,
+                                                            boost,
+                                                            memory.as_deref(),
+                                                        )?;
+                                                    }
+                                                    Ok(())
+                                                };
+
+                                            let scan_run_window =
+                                                |run: &crate::scalar::inverted::documents::MonotonicAddressRun,
+                                                 win_start: u64,
+                                                 win_end: u64,
+                                                 strict_prefix: bool,
+                                                 merged: &mut FtsSearchResults<(
+                                                    DocId,
+                                                    f32,
+                                                    u64,
+                                                )>|
+                                                 -> Result<()> {
+                                                    if win_start >= win_end
+                                                        || !visibility
+                                                            .has_selected_in_range(win_start, win_end)
+                                                    {
+                                                        return Ok(());
+                                                    }
+                                                    let old_worst = (merged.rows.len()
+                                                        == phase_limit)
+                                                        .then(|| merged.rows.last().copied())
+                                                        .flatten()
+                                                        .map(|(_, raw, addr)| {
+                                                            (canonical_score(raw), addr)
+                                                        });
+                                                    match old_worst {
+                                                        // Case 1: Already saturated at cursor
+                                                        // score before this run (Phase A only).
+                                                        Some((s_old, r_old))
+                                                            if !strict_prefix
+                                                                && s_old == cursor_score =>
+                                                        {
+                                                            let r_tie = r_old.min(shared_kth_val());
+                                                            let stop_r = r_tie
+                                                                .checked_add(1)
+                                                                .and_then(|next| {
+                                                                    run.lower_bound(
+                                                                        &address_projection,
+                                                                        next,
+                                                                    )
+                                                                })
+                                                                .unwrap_or(win_end)
+                                                                .min(win_end);
+                                                            let floor = unboosted_floor(
+                                                                cursor_score,
+                                                                boost,
+                                                            );
+                                                            run_subwindow(
+                                                                win_start,
+                                                                stop_r,
+                                                                false,
+                                                                Some((
+                                                                    floor,
+                                                                    CompetitiveFloorMode::Inclusive,
+                                                                )),
+                                                                merged,
+                                                            )?;
+                                                        }
+                                                        // Case 2: Heap full below cursor score.
+                                                        Some((s_old, r_old)) => {
+                                                            let tie_cutoff = r_old
+                                                                .checked_add(1)
+                                                                .and_then(|next| {
+                                                                    run.lower_bound(
+                                                                        &address_projection,
+                                                                        next,
+                                                                    )
+                                                                })
+                                                                .unwrap_or(win_end)
+                                                                .min(win_end);
+                                                            let old_floor =
+                                                                unboosted_floor(s_old, boost);
+                                                            if win_start < tie_cutoff {
+                                                                run_subwindow(
+                                                                    win_start,
+                                                                    tie_cutoff,
+                                                                    strict_prefix,
+                                                                    Some((
+                                                                        old_floor,
+                                                                        CompetitiveFloorMode::Inclusive,
+                                                                    )),
+                                                                    merged,
+                                                                )?;
+                                                            }
+                                                            if tie_cutoff < win_end {
+                                                                let Some(&(_, new_raw, r_new)) =
+                                                                    merged.rows.last()
+                                                                else {
+                                                                    return Ok(());
+                                                                };
+                                                                let s_new =
+                                                                    canonical_score(new_raw);
+                                                                if s_new == s_old {
+                                                                    // Subcase 2a: score unchanged,
+                                                                    // so R_new <= R_old; every doc
+                                                                    // in [tie_cutoff, win_end) has
+                                                                    // addr > R_old >= R_new.
+                                                                    run_subwindow(
+                                                                        tie_cutoff,
+                                                                        win_end,
+                                                                        strict_prefix,
+                                                                        Some((
+                                                                            old_floor,
+                                                                            CompetitiveFloorMode::Exclusive,
+                                                                        )),
+                                                                        merged,
+                                                                    )?;
+                                                                } else if !strict_prefix
+                                                                    && s_new == cursor_score
+                                                                {
+                                                                    // Subcase 2b: saturated during
+                                                                    // Sub-window 1; keep scanning
+                                                                    // through updated R_tie.
+                                                                    let r_tie =
+                                                                        r_new.min(shared_kth_val());
+                                                                    let stop_sat = r_tie
+                                                                        .checked_add(1)
+                                                                        .and_then(|next| {
+                                                                            run.lower_bound(
+                                                                                &address_projection,
+                                                                                next,
+                                                                            )
+                                                                        })
+                                                                        .unwrap_or(win_end)
+                                                                        .min(win_end);
+                                                                    let floor = unboosted_floor(
+                                                                        cursor_score,
+                                                                        boost,
+                                                                    );
+                                                                    run_subwindow(
+                                                                        tie_cutoff,
+                                                                        stop_sat,
+                                                                        false,
+                                                                        Some((
+                                                                            floor,
+                                                                            CompetitiveFloorMode::Inclusive,
+                                                                        )),
+                                                                        merged,
+                                                                    )?;
+                                                                } else {
+                                                                    // Subcase 2c: S_old < S_new <
+                                                                    // cursor_score; scan tail with
+                                                                    // Inclusive floor at S_new so
+                                                                    // ties in (R_old, R_new] are
+                                                                    // preserved while local WAND
+                                                                    // stays monotonic Exclusive.
+                                                                    let new_floor = unboosted_floor(
+                                                                        s_new, boost,
+                                                                    );
+                                                                    run_subwindow(
+                                                                        tie_cutoff,
+                                                                        win_end,
+                                                                        strict_prefix,
+                                                                        Some((
+                                                                            new_floor,
+                                                                            CompetitiveFloorMode::Inclusive,
+                                                                        )),
+                                                                        merged,
+                                                                    )?;
+                                                                }
+                                                            }
+                                                        }
+                                                        // Case 3: Heap not yet full.
+                                                        None => {
+                                                            run_subwindow(
+                                                                win_start,
+                                                                win_end,
+                                                                strict_prefix,
+                                                                None,
+                                                                merged,
+                                                            )?;
+                                                        }
+                                                    }
+                                                    Ok(())
+                                                };
+
+                                            // Phase A: docs with `_rowaddr > cursor.row_addr`
+                                            // across all monotonic runs. Inline capacity equals
+                                            // `MAX_MONOTONIC_ADDRESS_RUNS` so it never spills to
+                                            // an unaccounted heap buffer.
+                                            let next_after_cursor = cursor.row_addr.checked_add(1);
+                                            debug_assert!(
+                                                runs.runs().len()
+                                                    <= crate::scalar::inverted::documents::MAX_MONOTONIC_ADDRESS_RUNS
+                                            );
+                                            let mut split_by_run: SmallVec<
+                                                [Option<u64>;
+                                                    crate::scalar::inverted::documents::MAX_MONOTONIC_ADDRESS_RUNS],
+                                            > = SmallVec::new();
+                                            for run in runs.runs() {
+                                                let split = next_after_cursor.and_then(|next| {
+                                                    run.lower_bound(&address_projection, next)
+                                                });
+                                                split_by_run.push(split);
+                                                if let Some(split_doc_id) = split {
+                                                    scan_run_window(
+                                                        run,
+                                                        split_doc_id,
+                                                        u64::from(run.end_doc_id),
+                                                        false,
+                                                        &mut merged_topk,
+                                                    )?;
+                                                    publish_saturation(&merged_topk);
+                                                }
+                                            }
+
+                                            // Phase B: docs with `_rowaddr <= cursor.row_addr`,
+                                            // skipped wholesale once cursor score tier is saturated.
+                                            let phase_a_saturated = merged_topk.rows.len()
+                                                == phase_limit
+                                                && merged_topk.rows.last().is_some_and(
+                                                    |&(_, raw, _)| {
+                                                        canonical_score(raw) == cursor_score
+                                                    },
+                                                );
+                                            if !phase_a_saturated && shared_kth_val() == u64::MAX {
+                                                for (run, &split) in
+                                                    runs.runs().iter().zip(split_by_run.iter())
+                                                {
+                                                    if shared_kth_val() < u64::MAX {
+                                                        break;
+                                                    }
+                                                    let phase_b_end = split
+                                                        .unwrap_or(u64::from(run.end_doc_id));
+                                                    scan_run_window(
+                                                        run,
+                                                        u64::from(run.start_doc_id),
+                                                        phase_b_end,
+                                                        true,
+                                                        &mut merged_topk,
+                                                    )?;
+                                                }
+                                            }
+
+                                            drop(seeds);
+                                            drop(seed_memory);
+                                            drop(idf_by_position);
+                                            drop(idf_memory);
+                                            let (merged_rows, merged_mem) =
+                                                merged_topk.into_parts();
+                                            let mut scored = FtsSearchResults::with_capacity(
+                                                merged_rows.len(),
+                                                memory.as_deref(),
+                                            )?;
+                                            for (doc_id, raw_score, _) in merged_rows {
+                                                scored.rows.push((doc_id, raw_score));
+                                            }
+                                            drop(merged_mem);
+                                            scored
+                                        }
+                                    } else {
+                                        let strict_prefix = after.is_some_and(|cursor| {
+                                            hull.is_some_and(|(_, max_addr)| {
+                                                max_addr <= cursor.row_addr
+                                            })
+                                        });
+                                        let (candidates, _) = part
+                                            .bm25_search_modern_with_search_after_pruned(
+                                                lengths.as_ref(),
+                                                &visibility,
+                                                params.as_ref(),
+                                                operator,
+                                                postings,
+                                                wand_scorer,
+                                                shared_norm_addends.clone(),
+                                                metrics.as_ref(),
+                                                threshold,
+                                                Some(SearchAfterConfig {
+                                                    after,
+                                                    resolve_row_addr: &resolver,
+                                                    boost,
+                                                }),
+                                                monotonic_local_rank_key,
+                                                CursorPruningOptions {
+                                                    min_doc_id: 0,
+                                                    max_doc_id_exclusive: None,
+                                                    cursor_tie_kth_row_addr:
+                                                        cursor_tie_kth_row_addr.clone(),
+                                                    strict_prefix_of_cursor: strict_prefix,
+                                                    partition_min_row_addr: hull
+                                                        .map(|(min, _)| min),
+                                                    initial_floor: None,
+                                                    postings_memory: None,
+                                                },
+                                                &coordinates,
+                                                memory.as_deref(),
+                                                candidate_memory.as_ref(),
+                                            )?;
+                                        rescore_partition_candidates_with_memory(
+                                            PartitionCandidates {
+                                                idf_by_position,
+                                                grouped_expansions,
+                                                candidates,
+                                            },
+                                            impact_scorer.as_ref(),
+                                            memory.as_deref(),
+                                            candidate_memory,
+                                            idf_memory,
+                                        )?
+                                    }
                                 } else {
                                     let unbounded = params.as_ref().clone().with_limit(None);
-                                    part.bm25_search_modern_with_search_after(
+                                    let candidates = part.bm25_search_modern_with_search_after(
                                         lengths.as_ref(),
                                         &visibility,
                                         &unbounded,
@@ -2156,19 +2889,19 @@ impl InvertedIndex {
                                         &[],
                                         memory.as_deref(),
                                         candidate_memory.as_ref(),
+                                    )?;
+                                    rescore_partition_candidates_with_memory(
+                                        PartitionCandidates {
+                                            idf_by_position,
+                                            grouped_expansions,
+                                            candidates,
+                                        },
+                                        impact_scorer.as_ref(),
+                                        memory.as_deref(),
+                                        candidate_memory,
+                                        idf_memory,
                                     )?
                                 };
-                                let scored = rescore_partition_candidates_with_memory(
-                                    PartitionCandidates {
-                                        idf_by_position,
-                                        grouped_expansions,
-                                        candidates,
-                                    },
-                                    impact_scorer.as_ref(),
-                                    memory.as_deref(),
-                                    candidate_memory,
-                                    idf_memory,
-                                )?;
                                 let mut addresses = FtsSearchResults::unaccounted(Vec::new());
                                 let mut stable_rows = FtsSearchResults::unaccounted(Vec::new());
                                 if stable_order {
@@ -2245,38 +2978,33 @@ impl InvertedIndex {
                         },
                     )
                     .await?;
-                    Result::Ok(results)
-                }
-            })
-            .buffer_unordered(buffered_chunks);
-
-        let mut ranked_addresses = BinaryHeap::new();
-        let address_memory = memory
-            .as_deref()
-            .filter(|_| !stable_order)
-            .map(FtsSearchMemory::reservation);
-        let mut ranked_rows =
-            FtsRankedDocumentHeap::new(limit, memory.as_deref().filter(|_| stable_order));
-        while let Some((results, _permit)) = parts.try_next().await? {
-            let (results, _batch_memory) = results.into_parts();
-            for scored in results {
-                match scored {
-                    ExactPartitionCandidates::Addresses(scored) => {
-                        let (scored, _scored_memory) = scored.into_parts();
-                        for (row_addr, score) in scored {
-                            push_scored_key(
-                                &mut ranked_addresses,
-                                limit,
-                                row_addr,
-                                score,
-                                address_memory.as_ref(),
-                            )?;
-                        }
+                        Result::Ok(results)
                     }
-                    ExactPartitionCandidates::StableRows(scored) => {
-                        let (scored, scored_memory) = scored.into_parts();
-                        for candidate in scored {
-                            ranked_rows.push_candidate(candidate, scored_memory.reservation())?;
+                })
+                .buffer_unordered(buffered_chunks);
+
+            while let Some((results, _permit)) = parts.try_next().await? {
+                let (results, _batch_memory) = results.into_parts();
+                for scored in results {
+                    match scored {
+                        ExactPartitionCandidates::Addresses(scored) => {
+                            let (scored, _scored_memory) = scored.into_parts();
+                            for (row_addr, score) in scored {
+                                push_scored_key(
+                                    &mut ranked_addresses,
+                                    limit,
+                                    row_addr,
+                                    score,
+                                    address_memory.as_ref(),
+                                )?;
+                            }
+                        }
+                        ExactPartitionCandidates::StableRows(scored) => {
+                            let (scored, scored_memory) = scored.into_parts();
+                            for candidate in scored {
+                                ranked_rows
+                                    .push_candidate(candidate, scored_memory.reservation())?;
+                            }
                         }
                     }
                 }

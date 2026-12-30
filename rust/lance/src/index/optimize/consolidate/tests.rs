@@ -1529,6 +1529,7 @@ fn scalar_case(
         ),
         #[cfg(not(feature = "geo"))]
         "rtree" => return None,
+        "legacynobatchtest" => return None,
         other => panic!("index type '{other}' has no upgrade case: add one to scalar_case"),
     })
 }
