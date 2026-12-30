@@ -1871,19 +1871,25 @@ async fn test_merge_insert_conflict_with_update_without_filter() {
     );
 }
 
-/// An append can introduce a competing key for an upsert. An update-only
-/// merge can rebase because it only rewrites rows from its original snapshot.
+/// Stable-ID index joins keep the legacy probe's append behavior. Other
+/// plans keep their existing primary-key conflict checks.
 #[rstest::rstest]
-#[case::upsert(false, WhenNotMatched::InsertAll, WhenNotMatchedBySource::Keep)]
-#[case::indexed_stable_upsert(true, WhenNotMatched::InsertAll, WhenNotMatchedBySource::Keep)]
-#[case::indexed_stable_update(true, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Keep)]
-#[case::update(false, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Keep)]
-#[case::update_and_delete(false, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Delete)]
+#[case::upsert(false, WhenNotMatched::InsertAll, WhenNotMatchedBySource::Keep, false)]
+#[case::indexed_stable_upsert(true, WhenNotMatched::InsertAll, WhenNotMatchedBySource::Keep, false)]
+#[case::indexed_stable_update(true, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Keep, true)]
+#[case::update(false, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Keep, false)]
+#[case::update_and_delete(
+    false,
+    WhenNotMatched::DoNothing,
+    WhenNotMatchedBySource::Delete,
+    false
+)]
 #[tokio::test]
 async fn test_merge_insert_conflict_with_append(
     #[case] indexed_stable: bool,
     #[case] unmatched: WhenNotMatched,
     #[case] by_source: WhenNotMatchedBySource,
+    #[case] can_rebase: bool,
 ) {
     // Create schema with unenforced primary key on "id" column
     let schema = Arc::new(Schema::new(vec![
@@ -1928,8 +1934,6 @@ async fn test_merge_insert_conflict_with_append(
     }
     let dataset = Arc::new(dataset);
 
-    let update_only =
-        unmatched == WhenNotMatched::DoNothing && by_source == WhenNotMatchedBySource::Keep;
     let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
@@ -1955,7 +1959,7 @@ async fn test_merge_insert_conflict_with_append(
 
     // Key 1 matches, while key 100 can only be inserted by the upsert.
     let result = job.execute_batches(vec![batch(vec![1, 100], 1)]).await;
-    if !update_only {
+    if !can_rebase {
         assert!(
             matches!(&result, Err(Error::TooMuchWriteContention { message, .. }) if message.contains("0 retries")),
             "{result:?}"

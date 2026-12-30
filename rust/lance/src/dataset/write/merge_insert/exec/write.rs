@@ -960,12 +960,12 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             has_stable_row_ids,
             metrics.clone(),
         );
-        // Even an empty key filter prevents rebasing over an append. Only
-        // inserts and actions on unmatched target rows need that protection.
-        let needs_key_filter = self.params.insert_not_matched
-            || self.params.delete_not_matched_by_source
-                != crate::dataset::WhenNotMatchedBySource::Keep;
-        if needs_key_filter
+        let is_stable_index_join =
+            has_stable_row_ids && self.input.exists(|node| Ok(node.is::<IndexJoinExec>()))?;
+        // Match the legacy probe for stable-ID updates: even an empty filter
+        // blocks rebasing over an append. Other plans retain their filters so
+        // disjoint primary-key merges can compare keys during rebase.
+        if (!is_stable_index_join || self.params.insert_not_matched)
             && let Some(field_ids) = self.params.primary_key_field_ids(self.dataset.schema())
         {
             ledger = ledger.with_inserted_rows_filter(field_ids);
@@ -975,8 +975,6 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             .as_ref()
             .and_then(|context| context.preserve_row_lineage_below);
         let ledger: SharedLedger = Arc::new(Mutex::new(ledger));
-        let is_stable_index_join =
-            has_stable_row_ids && self.input.exists(|node| Ok(node.is::<IndexJoinExec>()))?;
         // Index joins can interleave inserts and updates across batches. Drain
         // both concurrently so inserts do not queue behind all the updates. The
         // cost is at least one file each, however small the merge.
