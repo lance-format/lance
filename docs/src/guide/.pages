@@ -5,6 +5,7 @@ nav:
     - Core Operations:
       - Read and Write: read_and_write.md
       - Data Types: data_types.md
+      - Table Features and Editions: table_features.md
       - Stable Row IDs and Lineage: row_ids.md
       - Blob API: blob.md
       - JSON Support: json.md

@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
-use crate::feature_flags::{Feature, FeatureSet};
+use crate::feature_flags::{Feature, FeatureChange, FeatureSet};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
@@ -1042,6 +1042,17 @@ pub struct ManifestBuildConfig {
     spilled_row_lineage: Arc<crate::rowids::version::SpilledRowLineage>,
     /// Physical counts from the replacement files, in transaction order.
     pub(crate) replacement_rows: Option<Arc<[u64]>>,
+    /// Features to enable or disable in this commit. Like the definitions above,
+    /// a commit-time input that is not part of the transaction.
+    feature_change: Option<RequestedFeatureChange>,
+}
+
+/// A change to the features of a table, with what is known about the versions before it.
+#[derive(Debug, Clone)]
+struct RequestedFeatureChange {
+    change: FeatureChange,
+    /// No version up to this one uses a feature that `change` disables.
+    history_checked_through: Option<u64>,
 }
 
 impl Default for ManifestBuildConfig {
@@ -1057,6 +1068,7 @@ impl Default for ManifestBuildConfig {
             replacement_rows: None,
             verified_clustering_schema: None,
             spilled_row_lineage: Default::default(),
+            feature_change: None,
         }
     }
 }
@@ -1223,6 +1235,46 @@ impl ManifestBuildConfig {
                 .iter()
                 .any(|definition| !current.contains(&definition.id))
         })
+    }
+
+    /// Change the features of the table in this commit.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::FeatureChange;
+    /// use lance_table::format::ManifestBuildConfig;
+    ///
+    /// let change = FeatureChange::parse(Some("17"), &[] as &[&str], &[] as &[&str])?;
+    /// let config = ManifestBuildConfig::new().with_feature_change(change);
+    /// assert!(config.feature_change().is_some());
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn with_feature_change(mut self, change: FeatureChange) -> Self {
+        self.feature_change = (!change.is_empty()).then_some(RequestedFeatureChange {
+            change,
+            history_checked_through: None,
+        });
+        self
+    }
+
+    /// The change to the features of the table in this commit, if any.
+    pub fn feature_change(&self) -> Option<&FeatureChange> {
+        self.feature_change.as_ref().map(|request| &request.change)
+    }
+
+    /// Like [`Self::with_feature_change`], for a caller that checked that no version up
+    /// to `version` uses a feature that `change` disables. Without that, a commit cannot
+    /// disable a feature that earlier versions may need.
+    #[doc(hidden)]
+    pub fn with_checked_feature_change(self, change: FeatureChange, version: u64) -> Self {
+        let mut config = self.with_feature_change(change);
+        if let Some(request) = &mut config.feature_change {
+            request.history_checked_through = Some(version);
+        }
+        config
+    }
+
+    pub(crate) fn feature_history_checked_through(&self) -> Option<u64> {
+        self.feature_change.as_ref()?.history_checked_through
     }
 
     /// Attach preloaded external row lineage sequences for fragments whose

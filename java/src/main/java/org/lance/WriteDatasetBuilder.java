@@ -29,6 +29,8 @@ import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.Schema;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -81,6 +83,8 @@ public class WriteDatasetBuilder {
   private FileWriteOptions fileWriteOptions = FileWriteOptions.builder().build();
   private Optional<Boolean> enableStableRowIds = Optional.empty();
   private boolean enableTableUUID;
+  private Optional<String> edition = Optional.empty();
+  private List<String> features = Collections.emptyList();
   private Optional<String> dataStorageVersion = Optional.empty();
   private Optional<List<BasePath>> initialBases = Optional.empty();
   private Optional<List<String>> targetBases = Optional.empty();
@@ -332,6 +336,31 @@ public class WriteDatasetBuilder {
   }
 
   /**
+   * Create the table with an edition: a set of features and a default file version, named after the
+   * first major version of Lance that supports it. Older clients cannot use the table.
+   *
+   * <p>Only for writes that create or overwrite a table; appends refuse it. Use {@link
+   * Dataset#updateFeatures} to change an existing table.
+   *
+   * <p>Example: {@code Dataset.write().edition("17")}
+   */
+  public WriteDatasetBuilder edition(String edition) {
+    this.edition = Optional.of(edition);
+    return this;
+  }
+
+  /**
+   * Enable features by name when a table is created or overwritten, in addition to those of the
+   * edition.
+   *
+   * <p>Example: {@code Dataset.write().features(Collections.singletonList("stable_row_ids"))}
+   */
+  public WriteDatasetBuilder features(List<String> features) {
+    this.features = new ArrayList<>(features);
+    return this;
+  }
+
+  /**
    * Sets the data storage version.
    *
    * @param dataStorageVersion The Lance file version to use (e.g., "legacy", "stable", "2.0")
@@ -524,6 +553,7 @@ public class WriteDatasetBuilder {
         new WriteParams.Builder()
             .withMode(mode)
             .withEnableTableUUID(enableTableUUID)
+            .withFeatures(features)
             .withStorageOptions(mergedStorageOptions)
             .withBaseStoreParams(baseStoreParams)
             .withFileWriteOptions(fileWriteOptions);
@@ -533,6 +563,7 @@ public class WriteDatasetBuilder {
     maxBytesPerFile.ifPresent(paramsBuilder::withMaxBytesPerFile);
     enableStableRowIds.ifPresent(paramsBuilder::withEnableStableRowIds);
     dataStorageVersion.ifPresent(paramsBuilder::withDataStorageVersion);
+    edition.ifPresent(paramsBuilder::withEdition);
 
     initialBases.ifPresent(paramsBuilder::withInitialBases);
     targetBases.ifPresent(paramsBuilder::withTargetBases);
@@ -569,6 +600,7 @@ public class WriteDatasetBuilder {
         new WriteParams.Builder()
             .withMode(mode)
             .withEnableTableUUID(enableTableUUID)
+            .withFeatures(features)
             .withStorageOptions(storageOptions)
             .withBaseStoreParams(baseStoreParams)
             .withFileWriteOptions(fileWriteOptions);
@@ -578,6 +610,7 @@ public class WriteDatasetBuilder {
     maxBytesPerFile.ifPresent(paramsBuilder::withMaxBytesPerFile);
     enableStableRowIds.ifPresent(paramsBuilder::withEnableStableRowIds);
     dataStorageVersion.ifPresent(paramsBuilder::withDataStorageVersion);
+    edition.ifPresent(paramsBuilder::withEdition);
     initialBases.ifPresent(paramsBuilder::withInitialBases);
     targetBases.ifPresent(paramsBuilder::withTargetBases);
     allowExternalBlobOutsideBases.ifPresent(paramsBuilder::withAllowExternalBlobOutsideBases);

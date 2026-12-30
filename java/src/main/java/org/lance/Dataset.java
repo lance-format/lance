@@ -257,6 +257,8 @@ public class Dataset implements Closeable {
               params.getMode(),
               params.getEnableStableRowIds(),
               params.getEnableTableUUID(),
+              params.getEdition(),
+              params.getFeatures(),
               params.getDataStorageVersion(),
               params.getEnableV2ManifestPaths(),
               params.getStorageOptions(),
@@ -300,6 +302,8 @@ public class Dataset implements Closeable {
       Optional<String> mode,
       Optional<Boolean> enableStableRowIds,
       boolean enableTableUUID,
+      Optional<String> edition,
+      List<String> features,
       Optional<String> dataStorageVersion,
       Optional<Boolean> enableV2ManifestPaths,
       Map<String, String> storageOptions,
@@ -325,6 +329,8 @@ public class Dataset implements Closeable {
    * @param mode write mode
    * @param enableStableRowIds whether to enable stable row ids
    * @param enableTableUUID whether to assign a persistent UUID on creation
+   * @param edition edition of the new table
+   * @param features names of features to enable in the new table
    * @param dataStorageVersion data storage version
    * @param enableV2ManifestPaths whether to enable v2 manifest paths
    * @param storageOptions storage options
@@ -349,6 +355,8 @@ public class Dataset implements Closeable {
       Optional<String> mode,
       Optional<Boolean> enableStableRowIds,
       boolean enableTableUUID,
+      Optional<String> edition,
+      List<String> features,
       Optional<String> dataStorageVersion,
       Optional<Boolean> enableV2ManifestPaths,
       Map<String, String> storageOptions,
@@ -407,6 +415,8 @@ public class Dataset implements Closeable {
             params.getMode(),
             params.getEnableStableRowIds(),
             params.getEnableTableUUID(),
+            params.getEdition(),
+            params.getFeatures(),
             params.getDataStorageVersion(),
             params.getEnableV2ManifestPaths(),
             params.getStorageOptions(),
@@ -998,6 +1008,47 @@ public class Dataset implements Closeable {
   }
 
   private native void nativeMigrateToStableRowIds();
+
+  /** The features this version of the dataset has enabled. */
+  public FeatureSet getFeatures() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetFeatures();
+    }
+  }
+
+  private native FeatureSet nativeGetFeatures();
+
+  /**
+   * Move the dataset to an edition, or enable and disable features.
+   *
+   * <p>This makes at most one commit, and none if there is nothing to change. It updates this
+   * dataset handle. Existing data files do not change. Moving to an edition also raises the version
+   * of new data files.
+   *
+   * <p>Enabling a feature can stop older versions of Lance from reading or writing the dataset.
+   * Upgrade every client before calling this.
+   *
+   * <pre>{@code
+   * dataset.updateFeatures(
+   *     Optional.of("17"), Collections.singletonList("stable_row_ids"), Collections.emptyList());
+   * }</pre>
+   *
+   * @param edition the edition to move to. Extra features that the dataset has enabled are kept
+   * @param enable names of features to enable. Features they depend on are enabled too. So is
+   *     {@code pinned_features}, if versions of Lance before 17 would drop one of them
+   * @param disable names of features to disable. This fails if a feature is still in use, is part
+   *     of the edition, or can never be disabled
+   */
+  public void updateFeatures(Optional<String> edition, List<String> enable, List<String> disable) {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeUpdateFeatures(edition, enable, disable);
+    }
+  }
+
+  private native void nativeUpdateFeatures(
+      Optional<String> edition, List<String> enable, List<String> disable);
 
   /**
    * Stop reusing field IDs in this dataset.

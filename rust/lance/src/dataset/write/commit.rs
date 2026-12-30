@@ -8,6 +8,7 @@ use std::time::Duration;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::storage::{Storage, StorageParams};
 use lance_select::RowAddrTreeMap;
+use lance_table::feature_flags::FeatureChange;
 use lance_table::format::{ClusteringDefinition, IndexMetadata};
 use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
@@ -113,6 +114,35 @@ impl<'a> CommitBuilder<'a> {
         self.inner = self
             .inner
             .use_non_reusable_field_ids(use_non_reusable_field_ids);
+        self
+    }
+
+    /// Change the features of the table in this commit.
+    ///
+    /// When the commit creates a table, these are the features it is created with.
+    /// Features that an existing table has to be migrated to cannot be enabled
+    /// here; use [`Dataset::update_features`], which migrates it.
+    ///
+    /// ```
+    /// use lance::dataset::{CommitBuilder, FeatureChange};
+    ///
+    /// let change = FeatureChange::parse(Some("17"), &["stable_row_ids"], &[] as &[&str])?;
+    /// let _builder = CommitBuilder::new("memory://dataset").with_feature_change(change);
+    /// # Ok::<(), lance::Error>(())
+    /// ```
+    pub fn with_feature_change(mut self, change: FeatureChange) -> Self {
+        self.inner = self.inner.with_feature_change(change);
+        self
+    }
+
+    /// Like [`Self::with_feature_change`], after checking that no version up to `version`
+    /// uses a feature that `change` disables.
+    pub(crate) fn with_checked_feature_change(
+        mut self,
+        change: FeatureChange,
+        version: u64,
+    ) -> Self {
+        self.inner = self.inner.with_checked_feature_change(change, version);
         self
     }
 
@@ -429,11 +459,6 @@ impl<'a> CommitBuilder<'a> {
         self.inner = self
             .inner
             .with_stable_row_id_migration_activation(next_row_id);
-        self
-    }
-
-    pub(crate) fn with_non_reusable_field_id_migration_activation(mut self) -> Self {
-        self.inner = self.inner.with_non_reusable_field_id_migration_activation();
         self
     }
 

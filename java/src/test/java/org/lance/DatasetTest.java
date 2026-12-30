@@ -1245,6 +1245,63 @@ public class DatasetTest {
   }
 
   @Test
+  void testUpdateFeatures(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testUpdateFeatures").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      dataset = testDataset.createEmptyDataset();
+      assertEquals("no edition", dataset.getFeatures().toString());
+      assertEquals(Optional.empty(), dataset.getFeatures().getEdition());
+      long version = dataset.version();
+
+      dataset.updateFeatures(
+          Optional.of("17"), Collections.singletonList("stable_row_ids"), Collections.emptyList());
+      FeatureSet features = dataset.getFeatures();
+      assertEquals("17 +stable_row_ids", features.toString());
+      assertEquals(Optional.of("17"), features.getEdition());
+      assertTrue(features.getNames().containsAll(List.of("stable_row_ids", "object_metadata")));
+      assertEquals(Optional.of("17.0"), features.getMinLanceVersion());
+      assertEquals(version + 1, dataset.version());
+
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              dataset.updateFeatures(
+                  Optional.empty(),
+                  Collections.emptyList(),
+                  Collections.singletonList("stable_row_ids")));
+    }
+  }
+
+  @Test
+  void testCreateWithEdition(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testCreateWithEdition").toString();
+    Schema schema = new Schema(List.of(Field.nullable("id", new ArrowType.Int(32, true))));
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      dataset =
+          Dataset.write()
+              .allocator(allocator)
+              .schema(schema)
+              .uri(datasetPath)
+              .edition("17")
+              .features(Collections.singletonList("stable_row_ids"))
+              .execute();
+      assertEquals("17 +stable_row_ids", dataset.getFeatures().toString());
+
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              Dataset.write()
+                  .allocator(allocator)
+                  .schema(schema)
+                  .uri(datasetPath + "2")
+                  .edition("0")
+                  .execute());
+    }
+  }
+
+  @Test
   void testMigrateToNonReusableFieldIds(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("testMigrateToNonReusableFieldIds").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {

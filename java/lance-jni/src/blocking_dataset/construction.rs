@@ -28,7 +28,9 @@ use lance::Error as LanceError;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::transaction::Operation;
-use lance::dataset::{Dataset, ReadParams, WriteDestination, WriteMode, WriteParams};
+use lance::dataset::{
+    Dataset, FeatureChange, ReadParams, WriteDestination, WriteMode, WriteParams,
+};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::io::{Storage, StorageParams};
 use lance::session::Session as LanceSession;
@@ -240,6 +242,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     mode: JObject,                     // Optional<String>
     enable_stable_row_ids: JObject,    // Optional<Boolean>
     enable_table_uuid: jboolean,       // Assign a UUID on creation only
+    edition: JObject,                  // Optional<String>
+    features: JObject,                 // List<String>
     data_storage_version: JObject,     // Optional<String>
     enable_v2_manifest_paths: JObject, // Optional<Boolean>
     storage_options_obj: JObject,      // Map<String, String>
@@ -266,6 +270,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
             mode,
             enable_stable_row_ids,
             enable_table_uuid,
+            edition,
+            features,
             data_storage_version,
             enable_v2_manifest_paths,
             storage_options_obj,
@@ -294,6 +300,8 @@ fn inner_create_with_ffi_schema<'local>(
     mode: JObject,                     // Optional<String>
     enable_stable_row_ids: JObject,    // Optional<Boolean>
     enable_table_uuid: jboolean,       // Assign a UUID on creation only
+    edition: JObject,                  // Optional<String>
+    features: JObject,                 // List<String>
     data_storage_version: JObject,     // Optional<String>
     enable_v2_manifest_paths: JObject, // Optional<Boolean>
     storage_options_obj: JObject,      // Map<String, String>
@@ -325,6 +333,8 @@ fn inner_create_with_ffi_schema<'local>(
         mode,
         enable_stable_row_ids,
         enable_table_uuid,
+        edition,
+        features,
         data_storage_version,
         enable_v2_manifest_paths,
         storage_options_obj,
@@ -426,6 +436,85 @@ fn inner_native_migrate_to_stable_row_ids(env: &mut JNIEnv, java_dataset: JObjec
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeUpdateFeatures(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    edition: JObject, // Optional<String>
+    enable: JObject,  // List<String>
+    disable: JObject, // List<String>
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_native_update_features(&mut env, java_dataset, edition, enable, disable)
+    )
+}
+
+fn inner_native_update_features(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    edition: JObject,
+    enable: JObject,
+    disable: JObject,
+) -> Result<()> {
+    let edition = env.get_string_opt(&edition)?;
+    let enable = env.get_strings(&enable)?;
+    let disable = env.get_strings(&disable)?;
+    let change = FeatureChange::parse(edition.as_deref(), &enable, &disable)?;
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.update_features(&change))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetFeatures<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+) -> JObject<'local> {
+    ok_or_throw!(env, inner_native_features(&mut env, java_dataset))
+}
+
+fn inner_native_features<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+) -> Result<JObject<'local>> {
+    let features = {
+        let dataset_guard =
+            unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+        dataset_guard.inner.features()
+    };
+    let to_java = |value: Option<&str>| -> Result<JObject<'local>> {
+        Ok(match value {
+            Some(value) => env.new_string(value)?.into(),
+            None => JObject::null(),
+        })
+    };
+    let summary = to_java(Some(&features.to_string()))?;
+    let edition = to_java(features.edition().map(|edition| edition.name()))?;
+    let min_lance_version = to_java(features.min_lance_version().as_deref())?;
+    let names = env.new_object("java/util/ArrayList", "()V", &[])?;
+    for name in features.names() {
+        let name = env.new_string(name)?;
+        env.call_method(
+            &names,
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[JValue::Object(&name)],
+        )?;
+    }
+    Ok(env.new_object(
+        "org/lance/FeatureSet",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;)V",
+        &[
+            JValue::Object(&summary),
+            JValue::Object(&edition),
+            JValue::Object(&names),
+            JValue::Object(&min_lance_version),
+        ],
+    )?)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeMigrateToNonReusableFieldIds(
     mut env: JNIEnv,
     java_dataset: JObject,
@@ -459,6 +548,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     mode: JObject,                                 // Optional<String>
     enable_stable_row_ids: JObject,                // Optional<Boolean>
     enable_table_uuid: jboolean,                   // Assign a UUID on creation only
+    edition: JObject,                              // Optional<String>
+    features: JObject,                             // List<String>
     data_storage_version: JObject,                 // Optional<String>
     enable_v2_manifest_paths: JObject,             // Optional<Boolean>
     storage_options_obj: JObject,                  // Map<String, String>
@@ -485,6 +576,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             mode,
             enable_stable_row_ids,
             enable_table_uuid,
+            edition,
+            features,
             data_storage_version,
             enable_v2_manifest_paths,
             storage_options_obj,
@@ -514,6 +607,8 @@ fn inner_create_with_ffi_stream<'local>(
     mode: JObject,                              // Optional<String>
     enable_stable_row_ids: JObject,             // Optional<Boolean>
     enable_table_uuid: jboolean,                // Assign a UUID on creation only
+    edition: JObject,                           // Optional<String>
+    features: JObject,                          // List<String>
     data_storage_version: JObject,              // Optional<String>
     enable_v2_manifest_paths: JObject,          // Optional<Boolean>
     storage_options_obj: JObject,               // Map<String, String>
@@ -543,6 +638,8 @@ fn inner_create_with_ffi_stream<'local>(
         mode,
         enable_stable_row_ids,
         enable_table_uuid,
+        edition,
+        features,
         data_storage_version,
         enable_v2_manifest_paths,
         storage_options_obj,
@@ -618,6 +715,8 @@ fn create_dataset<'local>(
     mode: JObject,
     enable_stable_row_ids: JObject,
     enable_table_uuid: jboolean, // Assign a UUID on creation only
+    edition: JObject,            // Optional<String>
+    features: JObject,           // List<String>
     data_storage_version: JObject,
     enable_v2_manifest_paths: JObject,
     storage_options_obj: JObject,
@@ -654,6 +753,10 @@ fn create_dataset<'local>(
     )?;
 
     write_params.enable_table_uuid = enable_table_uuid != 0;
+    let edition = env.get_string_opt(&edition)?;
+    let features = env.get_strings(&features)?;
+    let disabled: &[String] = &[];
+    write_params.features = FeatureChange::parse(edition.as_deref(), &features, disabled)?;
 
     // Set up namespace commit handler and storage options provider if namespace is provided
     if let Some((namespace, table_id)) = namespace_info {
