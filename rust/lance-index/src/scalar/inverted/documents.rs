@@ -3125,7 +3125,12 @@ impl PartitionDocuments {
 
     #[inline]
     fn should_window_read(&self, has_pool_reservation: bool) -> bool {
-        self.num_docs > DOC_READ_WINDOW_ROWS
+        self.should_window_read_with(has_pool_reservation, DOC_READ_WINDOW_ROWS)
+    }
+
+    #[inline]
+    fn should_window_read_with(&self, has_pool_reservation: bool, window_rows: usize) -> bool {
+        self.num_docs > window_rows
             && !has_pool_reservation
             && index_payload_budget(self.store.as_ref()).is_none()
     }
@@ -3755,7 +3760,7 @@ impl PartitionDocuments {
     }
 
     async fn read_lengths_from_reader(&self, reader: Arc<dyn IndexReader>) -> Result<DocLengths> {
-        if self.should_window_read(false) {
+        if self.should_window_read_with(false, DOC_U32_WINDOW_ROWS) {
             let mut builder = DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
             let mut stream = open_bounded_doc_stream(
                 reader,
@@ -5610,10 +5615,11 @@ fn open_bounded_doc_stream(
 // Per-window row bounds for `open_bounded_doc_stream` (pipelined with
 // `DOC_READ_WINDOW_CONCURRENCY = 3` concurrent `read_range` windows):
 // - `u64` (`ROW_ID`): 1,048,576 rows = 8 MiB/window (<= 24 MiB across 3 windows)
-// - `u32` (`NUM_TOKEN_COL`): 2,097,152 rows = 8 MiB/window (<= 24 MiB across 3 windows)
+// - `u32` (`NUM_TOKEN_COL`): 10,485,760 rows = 40 MiB/window (single parallel read up
+//   to 10M docs, matching baseline cold S3 IOPS/RTT, while bounding >10M partitions)
 // - Combined (`u64 + u32`): 1,048,576 rows = 12 MiB/window (<= 36 MiB across 3 windows)
 const DOC_U64_WINDOW_ROWS: usize = DOC_READ_WINDOW_ROWS;
-const DOC_U32_WINDOW_ROWS: usize = DOC_READ_WINDOW_ROWS * 2;
+const DOC_U32_WINDOW_ROWS: usize = DOC_READ_WINDOW_ROWS * 10;
 const DOC_COMBINED_WINDOW_ROWS: usize = DOC_READ_WINDOW_ROWS;
 
 fn required_u64_column<'a>(

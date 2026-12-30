@@ -13,11 +13,66 @@ use lance_core::utils::address::RowAddress;
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap};
 use roaring::RoaringBitmap;
 
-use super::compact::{CompactRowAddresses, MAX_COMPACT_RUNS, MAX_OVERLAPPING_LOOKUP_RUNS};
+use super::compact::{
+    CompactRowAddresses, FragmentSpan, MAX_COMPACT_RUNS, MAX_OVERLAPPING_LOOKUP_RUNS,
+};
 use super::{
     DocId, DocVisibility, ResidentAddressProjection, RowAddressProjectionOrderError,
     count_row_id_runs,
 };
+
+#[inline]
+fn gallop_partition_point<T>(slice: &[T], mut pred: impl FnMut(&T) -> bool) -> usize {
+    let len = slice.len();
+    if len == 0 || !pred(&slice[0]) {
+        return 0;
+    }
+    let mut prev = 0usize;
+    let mut step = 1usize;
+    let mut hi = 1usize;
+    while hi < len && pred(&slice[hi]) {
+        prev = hi;
+        step = step.saturating_mul(2);
+        hi = prev.saturating_add(step);
+    }
+    let start = prev + 1;
+    let end = hi.min(len);
+    start + slice[start..end].partition_point(pred)
+}
+
+#[inline]
+fn fragment_doc_range_in_monotonic_run(
+    spans: &[FragmentSpan],
+    run_start: u32,
+    run_end: u32,
+    target_frag: u32,
+) -> Range<u32> {
+    if run_start >= run_end || spans.is_empty() {
+        return 0..0;
+    }
+    let first_span = spans.partition_point(|s| s.doc_start + s.doc_len <= run_start);
+    if first_span >= spans.len() || spans[first_span].doc_start >= run_end {
+        return 0..0;
+    }
+    let after_last_span =
+        first_span + spans[first_span..].partition_point(|s| s.doc_start < run_end);
+    let run_spans = &spans[first_span..after_last_span];
+    let lo_s = run_spans.partition_point(|s| s.fragment_id < target_frag);
+    if lo_s >= run_spans.len() || run_spans[lo_s].fragment_id != target_frag {
+        return 0..0;
+    }
+    let mut hi_s = lo_s + 1;
+    while hi_s < run_spans.len() && run_spans[hi_s].fragment_id == target_frag {
+        hi_s += 1;
+    }
+    let doc_lo = run_spans[lo_s].doc_start.max(run_start);
+    let doc_hi = (run_spans[hi_s - 1].doc_start + run_spans[hi_s - 1].doc_len).min(run_end);
+    if doc_lo < doc_hi {
+        doc_lo..doc_hi
+    } else {
+        0..0
+    }
+}
 
 #[inline]
 fn next_live_doc(live: &RoaringBitmap, from: u32, end_excl: u32) -> Option<u32> {
@@ -115,35 +170,99 @@ impl AddressLookupRun {
         }
         if self.all_live || self.all_slots_monotonic {
             match projection.compact_addresses() {
-                CompactRowAddresses::FragmentOffsets { offsets, .. }
-                    if (self.min_addr >> 32) == (self.max_addr >> 32) =>
+                CompactRowAddresses::FragmentOffsets { spans, offsets }
+                    if (start >> 32) == (end >> 32) =>
                 {
-                    let slice = &offsets[self.start_doc_id as usize..self.end_doc_id as usize];
-                    let lo = if start <= self.min_addr {
+                    let frag_range = fragment_doc_range_in_monotonic_run(
+                        spans,
+                        self.start_doc_id,
+                        self.end_doc_id,
+                        (start >> 32) as u32,
+                    );
+                    if frag_range.is_empty() {
+                        return 0..0;
+                    }
+                    let slice = &offsets[frag_range.start as usize..frag_range.end as usize];
+                    let start_off = start as u32;
+                    let end_off = end as u32;
+                    let lo = if start_off <= slice[0] {
                         0
                     } else {
-                        slice.partition_point(|&off| off < start as u32)
+                        slice.partition_point(|&off| off < start_off)
                     };
                     if lo >= slice.len() {
                         return 0..0;
                     }
-                    if start == end {
-                        let target = start as u32;
-                        if slice[lo] != target {
+                    if start_off == end_off {
+                        if slice[lo] != start_off {
                             return 0..0;
                         }
                         let mut hi = lo + 1;
-                        while hi < slice.len() && slice[hi] == target {
+                        while hi < slice.len() && slice[hi] == start_off {
                             hi += 1;
                         }
-                        return (self.start_doc_id + lo as u32)..(self.start_doc_id + hi as u32);
+                        return (frag_range.start + lo as u32)..(frag_range.start + hi as u32);
                     }
-                    let hi = if end >= self.max_addr {
+                    let hi = if end_off >= slice[slice.len() - 1] {
                         slice.len()
                     } else {
-                        lo + slice[lo..].partition_point(|&off| off <= end as u32)
+                        lo + slice[lo..].partition_point(|&off| off <= end_off)
                     };
-                    return (self.start_doc_id + lo as u32)..(self.start_doc_id + hi as u32);
+                    return (frag_range.start + lo as u32)..(frag_range.start + hi as u32);
+                }
+                CompactRowAddresses::FragmentOffsets { spans, offsets } => {
+                    let first_span =
+                        spans.partition_point(|s| s.doc_start + s.doc_len <= self.start_doc_id);
+                    if first_span >= spans.len() || spans[first_span].doc_start >= self.end_doc_id {
+                        return 0..0;
+                    }
+                    let after_last_span = first_span
+                        + spans[first_span..].partition_point(|s| s.doc_start < self.end_doc_id);
+                    let run_spans = &spans[first_span..after_last_span];
+                    let start_frag = (start >> 32) as u32;
+                    let end_frag = (end >> 32) as u32;
+                    let lo_s = run_spans.partition_point(|s| s.fragment_id < start_frag);
+                    if lo_s >= run_spans.len() {
+                        return 0..0;
+                    }
+                    let first = if run_spans[lo_s].fragment_id > start_frag {
+                        run_spans[lo_s].doc_start.max(self.start_doc_id)
+                    } else {
+                        let mut s_end = lo_s + 1;
+                        while s_end < run_spans.len() && run_spans[s_end].fragment_id == start_frag
+                        {
+                            s_end += 1;
+                        }
+                        let doc_lo = run_spans[lo_s].doc_start.max(self.start_doc_id);
+                        let doc_hi = (run_spans[s_end - 1].doc_start
+                            + run_spans[s_end - 1].doc_len)
+                            .min(self.end_doc_id);
+                        let slice = &offsets[doc_lo as usize..doc_hi as usize];
+                        doc_lo + slice.partition_point(|&off| off < start as u32) as u32
+                    };
+                    let hi_s = run_spans.partition_point(|s| s.fragment_id <= end_frag);
+                    if hi_s == 0 {
+                        return 0..0;
+                    }
+                    let after_last = if run_spans[hi_s - 1].fragment_id < end_frag {
+                        (run_spans[hi_s - 1].doc_start + run_spans[hi_s - 1].doc_len)
+                            .min(self.end_doc_id)
+                    } else {
+                        let mut s_start = hi_s - 1;
+                        while s_start > 0 && run_spans[s_start - 1].fragment_id == end_frag {
+                            s_start -= 1;
+                        }
+                        let doc_lo = run_spans[s_start].doc_start.max(self.start_doc_id);
+                        let doc_hi = (run_spans[hi_s - 1].doc_start + run_spans[hi_s - 1].doc_len)
+                            .min(self.end_doc_id);
+                        let slice = &offsets[doc_lo as usize..doc_hi as usize];
+                        doc_lo + slice.partition_point(|&off| off <= end as u32) as u32
+                    };
+                    return if first < after_last {
+                        first..after_last
+                    } else {
+                        0..0
+                    };
                 }
                 CompactRowAddresses::Raw(array) => {
                     let slice =
@@ -345,6 +464,126 @@ impl AddressLookupRun {
         let range = self.doc_id_range_for_addresses(projection, start, end);
         if !range.is_empty() {
             selected.insert_range(range);
+        }
+    }
+
+    fn insert_fragment_partial(
+        &self,
+        projection: &ResidentAddressProjection,
+        fragment_id: u32,
+        filter_offsets: &RoaringBitmap,
+        selected: &mut RoaringBitmap,
+    ) {
+        let frag_start = u64::from(RowAddress::new_from_parts(fragment_id, 0));
+        let frag_end = u64::from(RowAddress::new_from_parts(fragment_id, u32::MAX));
+        if frag_end < self.min_addr
+            || frag_start > self.max_addr
+            || self.start_doc_id >= self.end_doc_id
+        {
+            return;
+        }
+        if self.unit_stride {
+            let mut iter = filter_offsets.iter();
+            while let Some(range) = iter.next_range() {
+                let start = u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
+                let end = u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
+                if end < self.min_addr {
+                    continue;
+                }
+                if start > self.max_addr {
+                    break;
+                }
+                let clamped_start = start.max(self.min_addr);
+                let clamped_end = end.min(self.max_addr);
+                let first = self.start_doc_id + (clamped_start - self.min_addr) as u32;
+                let after_last = self.start_doc_id + (clamped_end - self.min_addr) as u32 + 1;
+                selected.insert_range(first..after_last);
+            }
+            return;
+        }
+        if self.all_live || self.all_slots_monotonic {
+            match projection.compact_addresses() {
+                CompactRowAddresses::FragmentOffsets { spans, offsets } => {
+                    let frag_range = fragment_doc_range_in_monotonic_run(
+                        spans,
+                        self.start_doc_id,
+                        self.end_doc_id,
+                        fragment_id,
+                    );
+                    if frag_range.is_empty() {
+                        return;
+                    }
+                    let slice = &offsets[frag_range.start as usize..frag_range.end as usize];
+                    let mut cursor = 0usize;
+                    let mut iter = filter_offsets.iter();
+                    while let Some(range) = iter.next_range() {
+                        let r_start = *range.start();
+                        let r_end = *range.end();
+                        let lo =
+                            cursor + gallop_partition_point(&slice[cursor..], |&off| off < r_start);
+                        if lo >= slice.len() {
+                            break;
+                        }
+                        if slice[lo] > r_end {
+                            cursor = lo;
+                            continue;
+                        }
+                        let hi = lo + gallop_partition_point(&slice[lo..], |&off| off <= r_end);
+                        if lo < hi {
+                            selected.insert_range(
+                                (frag_range.start + lo as u32)..(frag_range.start + hi as u32),
+                            );
+                        }
+                        cursor = hi;
+                        if cursor >= slice.len() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+                CompactRowAddresses::Raw(array) => {
+                    let frag_range =
+                        self.doc_id_range_for_addresses(projection, frag_start, frag_end);
+                    if frag_range.is_empty() {
+                        return;
+                    }
+                    let slice = &array.values()[frag_range.start as usize..frag_range.end as usize];
+                    let mut cursor = 0usize;
+                    let mut iter = filter_offsets.iter();
+                    while let Some(range) = iter.next_range() {
+                        let start =
+                            u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
+                        let end = u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
+                        let lo =
+                            cursor + gallop_partition_point(&slice[cursor..], |&addr| addr < start);
+                        if lo >= slice.len() {
+                            break;
+                        }
+                        if slice[lo] > end {
+                            cursor = lo;
+                            continue;
+                        }
+                        let hi = lo + gallop_partition_point(&slice[lo..], |&addr| addr <= end);
+                        if lo < hi {
+                            selected.insert_range(
+                                (frag_range.start + lo as u32)..(frag_range.start + hi as u32),
+                            );
+                        }
+                        cursor = hi;
+                        if cursor >= slice.len() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let mut iter = filter_offsets.iter();
+        while let Some(range) = iter.next_range() {
+            let start = u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
+            let end = u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
+            self.insert_raw_range(projection, start, end, selected);
         }
     }
 
@@ -1265,6 +1504,222 @@ impl AddressDocIdLookup {
         }
     }
 
+    fn insert_fragment_partial(
+        &self,
+        projection: &ResidentAddressProjection,
+        fragment_id: u32,
+        filter_offsets: &RoaringBitmap,
+        selected: &mut RoaringBitmap,
+    ) {
+        let frag_start = u64::from(RowAddress::new_from_parts(fragment_id, 0));
+        let frag_end = u64::from(RowAddress::new_from_parts(fragment_id, u32::MAX));
+        match self {
+            Self::Identity => {
+                let frag_pos = self.positions_in_address_range(projection, frag_start, frag_end);
+                if frag_pos.is_empty() {
+                    return;
+                }
+                match projection.compact_addresses() {
+                    CompactRowAddresses::FragmentOffsets { offsets, .. } => {
+                        let slice = &offsets[frag_pos.start..frag_pos.end];
+                        let mut cursor = 0usize;
+                        let mut iter = filter_offsets.iter();
+                        while let Some(range) = iter.next_range() {
+                            let r_start = *range.start();
+                            let r_end = *range.end();
+                            let lo = cursor
+                                + gallop_partition_point(&slice[cursor..], |&off| off < r_start);
+                            if lo >= slice.len() {
+                                break;
+                            }
+                            if slice[lo] > r_end {
+                                cursor = lo;
+                                continue;
+                            }
+                            let hi = lo + gallop_partition_point(&slice[lo..], |&off| off <= r_end);
+                            if lo < hi {
+                                selected.insert_range(
+                                    (frag_pos.start + lo) as u32..(frag_pos.start + hi) as u32,
+                                );
+                            }
+                            cursor = hi;
+                            if cursor >= slice.len() {
+                                break;
+                            }
+                        }
+                    }
+                    CompactRowAddresses::Raw(array) => {
+                        let slice = &array.values()[frag_pos.start..frag_pos.end];
+                        let mut cursor = 0usize;
+                        let mut iter = filter_offsets.iter();
+                        while let Some(range) = iter.next_range() {
+                            let start =
+                                u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
+                            let end =
+                                u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
+                            let lo = cursor
+                                + gallop_partition_point(&slice[cursor..], |&addr| addr < start);
+                            if lo >= slice.len() {
+                                break;
+                            }
+                            if slice[lo] > end {
+                                cursor = lo;
+                                continue;
+                            }
+                            let hi = lo + gallop_partition_point(&slice[lo..], |&addr| addr <= end);
+                            if lo < hi {
+                                selected.insert_range(
+                                    (frag_pos.start + lo) as u32..(frag_pos.start + hi) as u32,
+                                );
+                            }
+                            cursor = hi;
+                            if cursor >= slice.len() {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        let mut iter = filter_offsets.iter();
+                        while let Some(range) = iter.next_range() {
+                            let start =
+                                u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
+                            let end =
+                                u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
+                            self.insert_address_range(projection, start, end, selected);
+                        }
+                    }
+                }
+            }
+            Self::MonotonicLive(None) => {}
+            Self::MonotonicLive(Some(run)) => {
+                run.insert_fragment_partial(projection, fragment_id, filter_offsets, selected);
+            }
+            Self::DisjointRuns(runs) => {
+                let mut idx = runs.partition_point(|run| run.max_addr < frag_start);
+                while idx < runs.len() && runs[idx].min_addr <= frag_end {
+                    runs[idx].insert_fragment_partial(
+                        projection,
+                        fragment_id,
+                        filter_offsets,
+                        selected,
+                    );
+                    idx += 1;
+                }
+            }
+            Self::OverlappingRuns(runs) => {
+                for run in runs.iter() {
+                    if run.min_addr > frag_end {
+                        break;
+                    }
+                    if run.max_addr < frag_start {
+                        continue;
+                    }
+                    run.insert_fragment_partial(projection, fragment_id, filter_offsets, selected);
+                }
+            }
+            Self::Sorted(doc_ids) => {
+                let frag_pos = self.positions_in_address_range(projection, frag_start, frag_end);
+                if frag_pos.is_empty() {
+                    return;
+                }
+                let sub = &doc_ids[frag_pos];
+                let mut cursor = 0usize;
+                let mut iter = filter_offsets.iter();
+                match projection.compact_addresses() {
+                    CompactRowAddresses::FragmentOffsets { offsets, .. } => {
+                        while let Some(range) = iter.next_range() {
+                            let r_start = *range.start();
+                            let r_end = *range.end();
+                            let lo = cursor
+                                + gallop_partition_point(&sub[cursor..], |&d| {
+                                    offsets[d as usize] < r_start
+                                });
+                            if lo >= sub.len() {
+                                break;
+                            }
+                            if offsets[sub[lo] as usize] > r_end {
+                                cursor = lo;
+                                continue;
+                            }
+                            let hi = lo
+                                + gallop_partition_point(&sub[lo..], |&d| {
+                                    offsets[d as usize] <= r_end
+                                });
+                            for &doc_id in &sub[lo..hi] {
+                                selected.insert(doc_id);
+                            }
+                            cursor = hi;
+                            if cursor >= sub.len() {
+                                break;
+                            }
+                        }
+                    }
+                    CompactRowAddresses::Raw(array) => {
+                        let values = array.values();
+                        while let Some(range) = iter.next_range() {
+                            let start =
+                                u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
+                            let end =
+                                u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
+                            let lo = cursor
+                                + gallop_partition_point(&sub[cursor..], |&d| {
+                                    values[d as usize] < start
+                                });
+                            if lo >= sub.len() {
+                                break;
+                            }
+                            if values[sub[lo] as usize] > end {
+                                cursor = lo;
+                                continue;
+                            }
+                            let hi = lo
+                                + gallop_partition_point(&sub[lo..], |&d| {
+                                    values[d as usize] <= end
+                                });
+                            for &doc_id in &sub[lo..hi] {
+                                selected.insert(doc_id);
+                            }
+                            cursor = hi;
+                            if cursor >= sub.len() {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        while let Some(range) = iter.next_range() {
+                            let start =
+                                u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
+                            let end =
+                                u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
+                            let lo = cursor
+                                + gallop_partition_point(&sub[cursor..], |&d| {
+                                    projection.stored_address(d as usize) < start
+                                });
+                            if lo >= sub.len() {
+                                break;
+                            }
+                            if projection.stored_address(sub[lo] as usize) > end {
+                                cursor = lo;
+                                continue;
+                            }
+                            let hi = lo
+                                + gallop_partition_point(&sub[lo..], |&d| {
+                                    projection.stored_address(d as usize) <= end
+                                });
+                            for &doc_id in &sub[lo..hi] {
+                                selected.insert(doc_id);
+                            }
+                            cursor = hi;
+                            if cursor >= sub.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn matching_doc_ids_raw(
         &self,
         projection: &ResidentAddressProjection,
@@ -1279,13 +1734,7 @@ impl AddressDocIdLookup {
                     self.insert_address_range(projection, start, end, &mut selected);
                 }
                 RowAddrSelection::Partial(offsets) => {
-                    let mut offsets = offsets.iter();
-                    while let Some(range) = offsets.next_range() {
-                        let start =
-                            u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
-                        let end = u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
-                        self.insert_address_range(projection, start, end, &mut selected);
-                    }
+                    self.insert_fragment_partial(projection, fragment_id, offsets, &mut selected);
                 }
             }
         }

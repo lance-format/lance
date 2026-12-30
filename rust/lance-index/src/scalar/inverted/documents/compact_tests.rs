@@ -2326,3 +2326,192 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
         Some(addrs[n - 1])
     );
 }
+
+#[test]
+fn multi_fragment_partial_filter_matches_oracle_across_all_lookup_variants() {
+    use lance_select::{RowAddrMask, RowAddrTreeMap};
+
+    let build_projection = |addrs: Vec<u64>, live: Option<RoaringBitmap>, compact: bool| {
+        let compact_addrs = if compact {
+            CompactRowAddresses::from_array_compact(Arc::new(UInt64Array::from(addrs)))
+        } else {
+            CompactRowAddresses::from_raw_array(Arc::new(UInt64Array::from(addrs)))
+        };
+        let proj = Arc::new(VersionAddressProjection {
+            values: AddressValues::Owned(Arc::new(compact_addrs)),
+            live_docs: live.map(Arc::new),
+            generation: 0,
+        });
+        ResidentAddressProjection {
+            projection: proj,
+            _shared_guard: None,
+            _reservation: None,
+        }
+    };
+
+    // Construct 5 representative multi-fragment cases covering all 5 lookup variants:
+    // 1. Identity over FragmentOffsets (20 fragments, gap every 5th offset -> FragmentOffsets)
+    let mut id_addrs = Vec::with_capacity(8_000);
+    for f in 0..20u64 {
+        for j in 0..400u64 {
+            id_addrs.push(((f + 100) << 32) | (j * 2));
+        }
+    }
+    // 2. MonotonicLive over FragmentOffsets (20%-deleted FRI with dead-slot continuation)
+    let mut fri_addrs = Vec::with_capacity(8_000);
+    let mut fri_live = RoaringBitmap::new();
+    let mut prev = 0u64;
+    for f in 0..20u64 {
+        for j in 0..400u64 {
+            let doc_id = (f * 400 + j) as u32;
+            if j % 5 == 4 {
+                prev = prev.saturating_add(1);
+                fri_addrs.push(prev);
+            } else {
+                let mapped = ((f + 100) << 32) | (j - j / 5);
+                fri_addrs.push(mapped);
+                fri_live.insert(doc_id);
+                prev = mapped;
+            }
+        }
+    }
+    // 3. DisjointRuns over FragmentOffsets (reverse fragment order, gaps in offsets)
+    let mut disj_addrs = Vec::with_capacity(8_000);
+    for f in (0..20u64).rev() {
+        for j in 0..400u64 {
+            disj_addrs.push(((f + 100) << 32) | (j * 3));
+        }
+    }
+    // 4. OverlappingRuns (K=6 interleaved workers, 20%-deleted FRI across 12 fragments)
+    let mut ov_addrs = Vec::with_capacity(7_200);
+    let mut ov_live = RoaringBitmap::new();
+    let mut ov_prev = 0u64;
+    for w in 0..6u64 {
+        for f in 0..12u64 {
+            for j in 0..100u64 {
+                let doc_id = ov_addrs.len() as u32;
+                let base_off = j * 6 + w;
+                if base_off % 5 == 4 {
+                    ov_prev = ov_prev.saturating_add(1);
+                    ov_addrs.push(ov_prev);
+                } else {
+                    let mapped = ((f + 100) << 32) | (base_off - base_off / 5);
+                    ov_addrs.push(mapped);
+                    ov_live.insert(doc_id);
+                    ov_prev = mapped;
+                }
+            }
+        }
+    }
+    // 5. Sorted over FragmentOffsets (deterministic hash permutation inside 8 fragments)
+    let mut rand_addrs = Vec::with_capacity(8_000);
+    for f in 0..8u64 {
+        for j in 0..1_000u64 {
+            let perm = (j * 397 + 17) % 1_000;
+            rand_addrs.push(((f + 100) << 32) | (perm * 2));
+        }
+    }
+
+    // Build a selective multi-fragment RowAddrTreeMap with:
+    // - Full fragment (102)
+    // - Missing fragment (99, 150)
+    // - Scattered Partial ranges + edge hits (offset 0, duplicates, gaps, beyond max)
+    let mut mask_addrs = RowAddrTreeMap::new();
+    mask_addrs.insert_fragment(102);
+    for frag in [99u32, 100, 101, 103, 105, 107, 111, 119, 150] {
+        for off in [
+            0u32, 1, 2, 7, 8, 9, 45, 46, 120, 121, 122, 315, 319, 500, 999, 5000,
+        ] {
+            mask_addrs.insert((u64::from(frag) << 32) | u64::from(off));
+        }
+        // Dense odd-offset run to exercise galloping across many tiny partial ranges.
+        for off in (150u32..250).step_by(3) {
+            mask_addrs.insert((u64::from(frag) << 32) | u64::from(off));
+        }
+    }
+
+    let cases: Vec<(&str, Vec<u64>, Option<RoaringBitmap>, bool)> = vec![
+        ("identity_frag_offsets", id_addrs.clone(), None, true),
+        ("identity_raw", id_addrs, None, false),
+        (
+            "monotonic_live_fri_20pct",
+            fri_addrs.clone(),
+            Some(fri_live.clone()),
+            true,
+        ),
+        ("monotonic_live_raw", fri_addrs, Some(fri_live), false),
+        ("disjoint_runs_frag_offsets", disj_addrs, None, true),
+        (
+            "overlapping_runs_k6_fri_20pct",
+            ov_addrs,
+            Some(ov_live),
+            true,
+        ),
+        ("sorted_random_frag_offsets", rand_addrs.clone(), None, true),
+        ("sorted_random_raw", rand_addrs, None, false),
+    ];
+
+    for (label, addrs, live, compact) in cases {
+        let proj = build_projection(addrs.clone(), live.clone(), compact);
+        let lookup = AddressDocIdLookup::build(&proj);
+        if label == "monotonic_live_fri_20pct" {
+            assert!(matches!(lookup, AddressDocIdLookup::MonotonicLive(Some(_))));
+            assert!(matches!(
+                proj.compact_addresses(),
+                CompactRowAddresses::FragmentOffsets { .. }
+            ));
+        } else if label == "overlapping_runs_k6_fri_20pct" {
+            assert!(matches!(lookup, AddressDocIdLookup::OverlappingRuns(_)));
+            assert!(matches!(
+                proj.compact_addresses(),
+                CompactRowAddresses::FragmentOffsets { .. }
+            ));
+        } else if label == "sorted_random_frag_offsets" {
+            assert!(matches!(lookup, AddressDocIdLookup::Sorted(_)));
+            assert!(matches!(
+                proj.compact_addresses(),
+                CompactRowAddresses::FragmentOffsets { .. }
+            ));
+        }
+
+        // Brute-force oracle for AllowList and BlockList
+        let mut expected_allow = RoaringBitmap::new();
+        let mut expected_block = RoaringBitmap::new();
+        for (idx, &addr) in addrs.iter().enumerate() {
+            let doc_id = idx as u32;
+            let is_live = live.as_ref().is_none_or(|b| b.contains(doc_id));
+            if !is_live {
+                continue;
+            }
+            if mask_addrs.contains(addr) {
+                expected_allow.insert(doc_id);
+            } else {
+                expected_block.insert(doc_id);
+            }
+        }
+
+        let got_allow = lookup.matching_doc_ids(&proj, &mask_addrs);
+        assert_eq!(got_allow, expected_allow, "{label}: AllowList mismatch");
+
+        match lookup.visibility(&proj, &RowAddrMask::BlockList(mask_addrs.clone())) {
+            DocVisibility::Selected(got_block) => {
+                assert_eq!(*got_block, expected_block, "{label}: BlockList mismatch");
+            }
+            other => panic!("{label}: expected Selected, got {other:?}"),
+        }
+
+        // Also verify cross-fragment single-address and range lookups on MonotonicLive
+        let probe_addr = (103u64 << 32) | 45;
+        let got_at: Vec<u32> = lookup.doc_ids_at(&proj, probe_addr).collect();
+        let exp_at: Vec<u32> = addrs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &a)| {
+                let d = i as u32;
+                let ok = live.as_ref().is_none_or(|b| b.contains(d));
+                (ok && a == probe_addr).then_some(d)
+            })
+            .collect();
+        assert_eq!(got_at, exp_at, "{label}: doc_ids_at mismatch");
+    }
+}
