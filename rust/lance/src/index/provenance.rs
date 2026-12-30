@@ -1281,7 +1281,8 @@ async fn verify_srid_fri_zonemap_source(
             None,
             CoverageComparison::Endpoints(mode),
         )
-        .await?;
+        .await?
+        .verified;
     }
     if !live.is_empty() {
         live -= super::scalar::zonemap::verify_staged_coverage(dataset, segment, &live).await?;
@@ -1598,22 +1599,29 @@ async fn unverified_coverage(
         }
     }
 
+    let mut unrecorded_fts = RoaringBitmap::new();
     let standalone_btree = !merging && segment_has_btree_details(segment);
     if let Some(record) = record
         && (record.0.snapshot_version != segment.dataset_version
             || rebased_build
             || standalone_btree
-            || segment_has_inverted_details(segment))
+            || is_fts)
     {
         let direct_build = record.0.snapshot_version == segment.dataset_version;
+        let fts_recorded = is_fts.then(|| {
+            record
+                .0
+                .fragments
+                .iter()
+                .copied()
+                .collect::<RoaringBitmap>()
+        });
         let comparison = if direct_build && rebased_build {
             CoverageComparison::Rebased
         } else {
             CoverageComparison::Endpoints(mode)
         };
-        let covering = if !merging
-            && segment.dataset_version >= dataset.manifest.version
-            && segment_has_inverted_details(segment)
+        let covering = if !merging && segment.dataset_version >= dataset.manifest.version && is_fts
         {
             // Query-time covering projection verifies COVERING_SOURCE in *_docs.lance
             // independently of segment.dataset_version; staged publication reconciles
@@ -1623,7 +1631,7 @@ async fn unverified_coverage(
             &segment.covering_fields
         };
         let indexed = indexed_field_ids(dataset.schema(), &segment.fields, covering)?;
-        coverage -= check_staged_coverage_record(
+        let check = check_staged_coverage_record(
             dataset,
             segment,
             &coverage,
@@ -1633,8 +1641,24 @@ async fn unverified_coverage(
             comparison,
         )
         .await?;
-        if !direct_build || is_fts || coverage.is_empty() {
+        coverage -= check.verified;
+        if !direct_build || coverage.is_empty() {
             return Ok(coverage);
+        }
+        if is_fts {
+            if !check.unversioned_files {
+                return Ok(coverage);
+            }
+            if let Some(recorded) = fts_recorded {
+                // On stores without object ETags/versions, fall back to the
+                // contiguous history walk only for fragments recorded in the
+                // receipt; extra bits from a widened bitmap remain unverified.
+                unrecorded_fts = &coverage - &recorded;
+                coverage &= &recorded;
+                if coverage.is_empty() {
+                    return Ok(unrecorded_fts);
+                }
+            }
         }
     }
 
@@ -1688,7 +1712,7 @@ async fn unverified_coverage(
         coverage -= built.fragment_bitmap().as_ref();
     }
     if coverage.is_empty() {
-        return Ok(coverage);
+        return Ok(unrecorded_fts);
     }
 
     if resumed.is_none() {
@@ -1730,7 +1754,7 @@ async fn unverified_coverage(
         coverage -=
             super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
     }
-    Ok(coverage)
+    Ok(coverage | unrecorded_fts)
 }
 
 /// Coverage walks of one commit, kept across its attempts so that an attempt

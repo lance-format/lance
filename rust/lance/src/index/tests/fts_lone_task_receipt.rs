@@ -947,3 +947,94 @@ async fn test_lone_task_fts_rejects_detached_origin_receipt_restamped_onto_attac
         "tampered detached-origin FTS segment must surface file-change error, got: {detached_tamper_err}"
     );
 }
+
+#[tokio::test]
+async fn test_unversioned_store_fts_keeps_recorded_coverage_after_append_without_widening() {
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
+
+    let batch0 = arrow_array::record_batch!(
+        ("id", Int32, [0, 1]),
+        ("text", Utf8, ["alpha one", "beta two"])
+    )
+    .unwrap();
+    let batch1 = arrow_array::record_batch!(
+        ("id", Int32, [2, 3]),
+        ("text", Utf8, ["gamma three", "delta four"])
+    )
+    .unwrap();
+    let mut dataset = write_text_dataset("memory://", vec![batch0]).await;
+    append_text_batch(&mut dataset, batch1).await;
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    // Strip both ETag and version from METADATA_FILE to model an unversioned store.
+    let mut policy = ProxyBackendPolicy::new();
+    policy.set_obj_meta_policy(
+        "unversioned FTS metadata",
+        Arc::new(|_, mut meta| {
+            if meta.location.filename() == Some(METADATA_FILE) {
+                meta.e_tag = None;
+                meta.version = None;
+            }
+            Ok(meta)
+        }),
+    );
+    let policy = Arc::new(std::sync::Mutex::new(policy));
+    Arc::make_mut(&mut dataset.table_state.storage).apply_wrapper(&TestBackendWrapper::new(
+        |inner| Arc::new(ProxyBackend::new(inner, policy.clone())),
+    ));
+
+    let params = InvertedIndexParams::default();
+    let staged = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
+        .name("text_idx".into())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    assert!(receipt_exists(&dataset, &staged).await);
+
+    // Advance the dataset with an unrelated append so commit must walk V -> V+1.
+    let batch2 = arrow_array::record_batch!(
+        ("id", Int32, [4, 5]),
+        ("text", Utf8, ["epsilon five", "zeta six"])
+    )
+    .unwrap();
+    append_text_batch(&mut dataset, batch2).await;
+
+    // 1. Widening fragment_bitmap to claim unrecorded fragment 1 must still be
+    //    rejected even though the contiguous history walk runs for fragment 0.
+    let mut widened = staged.clone();
+    widened.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1]));
+    let widened_err = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![widened],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(widened_err, Error::InvalidInput { .. })
+            && widened_err.to_string().contains("unverified coverage"),
+        "history walk on unversioned store must not resurrect unrecorded fragment 1, got: {widened_err}"
+    );
+
+    // 2. Committing the untouched staged segment preserves fragment 0 via the
+    //    contiguous history walk instead of withdrawing valid coverage.
+    dataset
+        .commit_existing_index_segments("text_idx", "text", vec![staged.clone()])
+        .await
+        .unwrap();
+    let published = load_all_indices_by_name(&dataset, "text_idx")
+        .await
+        .unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].uuid, staged.uuid);
+    assert_eq!(
+        published[0].fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0]))
+    );
+    assert_eq!(fts_search_ids(&dataset, "alpha").await, vec![0]);
+}
