@@ -986,8 +986,23 @@ pub(crate) async fn plan_staged_segments(
     Ok(Some(plans))
 }
 
-/// The tagged history of this snapshot, for planning segment groups the
-/// manifest does not list; `None` on a table without one.
+/// Whether any input may need tagged address translation. A training
+/// template supplies settings only and is not a merge input.
+pub(super) async fn tagged_history_affects_segments(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+) -> lance_core::Result<bool> {
+    if segments.is_empty() {
+        return Ok(false);
+    }
+    Ok(open_tagged_history(dataset).await?.is_some_and(|mapping| {
+        segments
+            .iter()
+            .any(|segment| mapping.may_need_translation(segment.fragment_bitmap.as_ref()))
+    }))
+}
+
+/// The tagged history of this snapshot; `None` on a table without one.
 async fn open_tagged_history(
     dataset: &Dataset,
 ) -> lance_core::Result<Option<Arc<super::frag_reuse_reader::FragmentReuseIndex>>> {

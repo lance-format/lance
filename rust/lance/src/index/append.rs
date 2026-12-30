@@ -638,16 +638,17 @@ async fn load_unindexed_training_data(
 }
 
 /// Build a fresh, canonical (non-sharded) scalar index over `fragment_ids`,
-/// reusing `reference_index`'s params and training criteria.
+/// using the planned parameters and the reference's training criteria.
 async fn rebuild_scalar_segment(
     dataset: &Dataset,
     reference_index: &Arc<dyn ScalarIndex>,
+    reference: &IndexMetadata,
     field_path: &str,
     uuid: Uuid,
     fragment_ids: Vec<u32>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<super::scalar::BuiltScalarIndex> {
-    let params = reference_index.derive_index_params()?;
+    let params = &super::scalar::json::training_params(reference_index.as_ref(), reference)?;
     let update_criteria = reference_index.update_criteria();
     // A zone map rebuild goes through the metadata-aware builder with the
     // same fragment ids: it scans exactly those fragments (less what their
@@ -688,7 +689,7 @@ async fn rebuild_scalar_segment(
         dataset,
         field_path,
         uuid,
-        &params,
+        params,
         true,
         None,
         Some((training_data, update_criteria.data_criteria.clone())),
@@ -742,6 +743,7 @@ pub(super) async fn rebuild_scalar_segment_from_rows<'a>(
         rebuild_scalar_segment(
             dataset,
             &index,
+            reference,
             &field_path,
             uuid,
             fragment_ids.clone(),
@@ -833,6 +835,8 @@ pub(super) fn select_scalar_segments_to_optimize<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn merge_scalar_indices<'a>(
     dataset: Arc<Dataset>,
+    task_reference: &IndexMetadata,
+    rebuild_all: bool,
     old_indices: &[&'a IndexMetadata],
     unindexed: &[Fragment],
     options: &OptimizeOptions,
@@ -857,9 +861,8 @@ async fn merge_scalar_indices<'a>(
         ));
     }
 
-    // An upgrade rebuilds every segment of the index from its rows.
-    let upgrade = options.max_rows_to_upgrade.is_some();
-    let selected = if upgrade {
+    // A format upgrade or a new JSON type replaces the whole input group.
+    let selected = if rebuild_all {
         Some(old_indices.to_vec())
     } else {
         select_scalar_segments_to_optimize(&dataset, old_indices, unindexed, options, refresh)
@@ -913,43 +916,6 @@ async fn merge_scalar_indices<'a>(
         }
     }
 
-    let mut learned_json_reference = None;
-    let json_requires_rebuild = if index_type == IndexType::Scalar {
-        let reference = selected_old_indices
-            .first()
-            .copied()
-            .unwrap_or(old_indices[old_indices.len() - 1]);
-        let learned = super::scalar::json::reference_with_learned_type(
-            dataset.as_ref(),
-            field_path,
-            reference,
-            old_indices,
-        )
-        .await?;
-        if learned.uuid != reference.uuid {
-            learned_json_reference = Some(learned);
-        }
-        let index = dataset
-            .open_scalar_index_for_maintenance(field_path, &learned.uuid, &NoOpMetricsCollector)
-            .await?;
-        super::scalar::json::needs_type_rebuild(
-            dataset.as_ref(),
-            field_path,
-            index.as_ref(),
-            unindexed,
-            old_indices,
-        )
-        .await?
-    } else {
-        false
-    };
-    if json_requires_rebuild {
-        // Learning a type must replace every segment, even in append mode.
-        // Retaining an empty segment's fallback type would leave incompatible
-        // query domains and disable indexed queries for the whole named index.
-        selected_old_indices = old_indices.to_vec();
-    }
-
     // On a tagged history the merged segment commits the live coverage its
     // file is written for. A selection that cannot claim it as a whole is
     // left untouched and only the unindexed fragments are indexed, as in
@@ -981,12 +947,12 @@ async fn merge_scalar_indices<'a>(
         ));
     }
 
-    // For the delta case (`selected` empty) the reference is purely
-    // for reading params; fall back to the last old index then.
+    // The first source describes the old data (filters, remaps and layout).
+    // An append has no old data, only the task's training reference.
     let reference_idx = selected_old_indices
         .first()
         .copied()
-        .unwrap_or(old_indices[old_indices.len() - 1]);
+        .unwrap_or(task_reference);
 
     // A list-element index whose key fields were dropped or changed type is no
     // longer queried. Leave it as it is rather than index new rows under keys
@@ -1007,16 +973,7 @@ async fn merge_scalar_indices<'a>(
     let reference_index = dataset
         .open_scalar_index_for_maintenance(field_path, &reference_idx.uuid, &NoOpMetricsCollector)
         .await?;
-    // A sibling supplies learned parameters, never the data being merged:
-    // coverage, filters and removal all refer to the selected source segment.
-    let training_reference = if let Some(learned) = learned_json_reference {
-        dataset
-            .open_scalar_index_for_maintenance(field_path, &learned.uuid, &NoOpMetricsCollector)
-            .await?
-    } else {
-        reference_index.clone()
-    };
-
+    let is_json = reference_index.as_any().is::<json::JsonIndex>();
     let update_criteria = reference_index.update_criteria();
 
     // Effective = bitmap ∩ live fragments; deleted = bitmap \ live fragments.
@@ -1061,7 +1018,8 @@ async fn merge_scalar_indices<'a>(
         RoaringBitmap::new(),
     )?;
     let row_merge = RowMergeKind::for_segment(reference_idx);
-    let summary = matches!(index_type, IndexType::ZoneMap | IndexType::BloomFilter);
+    let json_summary = super::scalar::json::summary_target_type(reference_idx).is_some();
+    let summary = json_summary || matches!(index_type, IndexType::ZoneMap | IndexType::BloomFilter);
     let has_reusable_fragments = if summary {
         let refreshed = overlay.affected_fragments();
         // A carried zone is keyed by its source fragment. Replacing a destination
@@ -1220,12 +1178,20 @@ async fn merge_scalar_indices<'a>(
     let can_merge_many = match index_type {
         IndexType::ZoneMap => zonemap_merges_by_zones,
         IndexType::BloomFilter => is_bloomfilter_mergeable,
+        _ if json_summary => {
+            !pending_unmaterialized_remap
+                && (tagged_coverage.is_none()
+                    || !super::frag_reuse::tagged_history_affects_segments(
+                        &dataset,
+                        &selected_old_indices,
+                    )
+                    .await?)
+        }
         _ => row_merge.is_some() && segment_has_merge_primitive(reference_idx),
     };
-    let can_merge_segments = !upgrade
+    let can_merge_segments = !rebuild_all
         && has_reusable_fragments
         && !update_criteria.requires_old_data
-        && !json_requires_rebuild
         && !ngram_requires_rebuild
         && !legacy_domain_mismatch
         && !needs_remap_rebuild
@@ -1236,7 +1202,12 @@ async fn merge_scalar_indices<'a>(
             || is_remappable
             || can_merge_many
             || index_type == IndexType::ZoneMap)
-        && (can_merge_many || selected_old_indices.len() == 1);
+        // Generic target updates are additive and cannot retire old JSON zones.
+        && (can_merge_many || (!json_summary && selected_old_indices.len() == 1))
+        // Even a single source must agree with the planned JSON type.
+        && (!is_json || super::scalar::json::can_merge(
+            &dataset, super::scalar::json::json_details(task_reference)?.target_data_type(), &selected_old_indices,
+        ).await?);
 
     // The committed bitmap names the fragments whose addresses the file
     // holds. A rebuild, and a merge whose pages were translated when their
@@ -1246,7 +1217,8 @@ async fn merge_scalar_indices<'a>(
     let created_index = if !can_merge_segments {
         rebuild_scalar_segment(
             dataset.as_ref(),
-            &training_reference,
+            &reference_index,
+            task_reference,
             field_path,
             new_uuid,
             rebuild_frags.iter().collect(),
@@ -1376,9 +1348,7 @@ async fn merge_scalar_indices<'a>(
                     .await?
             }
         };
-        if !dataset.manifest.uses_stable_row_ids()
-            && reference_index.as_any().is::<json::JsonIndex>()
-        {
+        if !dataset.manifest.uses_stable_row_ids() && is_json {
             // Match freshly built JSON segments on tables where addresses and
             // row ids coincide, including targets that always store addresses.
             json::relabel_as_row_id_domain(&mut created_index)?;
@@ -1788,24 +1758,11 @@ pub fn partition_dormant_vector_segments<'a>(
     })
 }
 
-/// Merge a list of provided unindexed data, with a specific number of previous indices
-/// into a new index, to improve the query performance.
-//
-// `old_indices` already implies `'index: 'call`. Writing the bound out would stop rustc from
-// caching the future's `Send` proof, which is slow to redo; see `lance_derive::async_trait`.
-pub fn merge_indices_with_unindexed_frags<'call, 'index>(
+/// Run a merge over the task's inputs using the reference chosen by the planner.
+pub(super) async fn merge_index_task<'a>(
     dataset: Arc<Dataset>,
-    old_indices: &'call [&'index IndexMetadata],
-    unindexed: &'call [Fragment],
-    options: &'call OptimizeOptions,
-) -> futures::future::BoxFuture<'call, Result<Option<IndexMergeResults<'index>>>> {
-    // The caller can drive this on a JVM thread. Keep the combined scalar and
-    // vector merge state out of the enclosing optimize task's poll frame.
-    merge_indices_impl(dataset, old_indices, unindexed, options).boxed()
-}
-
-async fn merge_indices_impl<'a>(
-    dataset: Arc<Dataset>,
+    task_reference: &IndexMetadata,
+    rebuild_all: bool,
     old_indices: &[&'a IndexMetadata],
     unindexed: &[Fragment],
     options: &OptimizeOptions,
@@ -1837,8 +1794,7 @@ async fn merge_indices_impl<'a>(
         }
     }
 
-    let upgrade = options.max_rows_to_upgrade.is_some();
-    let plain_fts_coverage = if !first_is_vector_index && !upgrade && resolved_fts.is_some() {
+    let plain_fts_coverage = if !first_is_vector_index && !rebuild_all && resolved_fts.is_some() {
         plain_fts_merge_source_coverage(&dataset, old_indices).await?
     } else {
         None
@@ -1936,12 +1892,14 @@ async fn merge_indices_impl<'a>(
                 }
                 // Optimize the live segments as usual; the dormant segments
                 // are superseded by whatever that produces.
-                let mut merged = merge_indices_with_unindexed_frags(
+                let mut merged = Box::pin(merge_index_task(
                     dataset.clone(),
+                    task_reference,
+                    rebuild_all,
                     &live_segments,
                     unindexed,
                     options,
-                )
+                ))
                 .await?;
                 if let Some(results) = merged.as_mut() {
                     results.removed_indices.extend(dormant_segments);
@@ -1999,7 +1957,7 @@ async fn merge_indices_impl<'a>(
                 selected
             };
 
-            if options.retrain || rebuild_dormant || options.max_rows_to_upgrade.is_some() {
+            if options.retrain || rebuild_dormant || rebuild_all {
                 // Validate maintenance preconditions across every selected
                 // segment before replacing them from source rows (metadata-only;
                 // superseded physical payloads and auxiliary files are skipped
@@ -2435,7 +2393,7 @@ async fn merge_indices_impl<'a>(
             };
             match index_type {
                 IndexType::Inverted => {
-                    let selected = if upgrade || !fts_segments_to_replace.is_empty() {
+                    let selected = if rebuild_all || !fts_segments_to_replace.is_empty() {
                         Some(select_segments_to_merge(
                             dataset.as_ref(),
                             old_indices,
@@ -2490,10 +2448,10 @@ async fn merge_indices_impl<'a>(
                         && old_indices
                             .iter()
                             .any(|segment| !segment.results_are_row_addrs());
-                    if requires_old_data || legacy_domain_mismatch || upgrade {
+                    if requires_old_data || legacy_domain_mismatch || rebuild_all {
                         // An upgrade rebuilds these segments over the
                         // fragments they cover; the others read the column.
-                        let scope = if upgrade {
+                        let scope = if rebuild_all {
                             let derived =
                                 tagged_segment_coverage(dataset.as_ref(), old_indices, None)
                                     .await?;
@@ -2658,6 +2616,8 @@ async fn merge_indices_impl<'a>(
                         copied,
                     )) = merge_scalar_indices(
                         dataset.clone(),
+                        task_reference,
+                        rebuild_all,
                         old_indices,
                         unindexed,
                         options,
@@ -2704,6 +2664,24 @@ async fn merge_indices_impl<'a>(
         files,
         copied_minor_version,
     }))
+}
+
+#[cfg(test)]
+fn merge_indices_with_unindexed_frags<'call, 'index>(
+    dataset: Arc<Dataset>,
+    old_indices: &'call [&'index IndexMetadata],
+    unindexed: &'call [Fragment],
+    options: &'call OptimizeOptions,
+) -> futures::future::BoxFuture<'call, Result<Option<IndexMergeResults<'index>>>> {
+    merge_index_task(
+        dataset,
+        old_indices.last().unwrap(),
+        options.max_rows_to_upgrade.is_some(),
+        old_indices,
+        unindexed,
+        options,
+    )
+    .boxed()
 }
 
 #[cfg(test)]
@@ -4057,7 +4035,7 @@ mod tests {
     /// Regression: a second `OptimizeOptions::append()` call on a steady-state
     /// vector index used to fall through to `optimize_vector_indices` and write
     /// a new UUID directory + manifest even though nothing had changed. The
-    /// no-op gate inside `merge_indices_with_unindexed_frags` should bail out
+    /// no-op gate inside `merge_index_task` should bail out
     /// once `select_steady_state_rebalance` returns `None`.
     #[tokio::test]
     async fn test_optimize_indices_append_is_noop_on_steady_state() {
@@ -6006,6 +5984,7 @@ mod tests {
         } else {
             OptimizeOptions::default()
         };
+        let options = options.max_rows_per_task(Some(1));
         dataset.optimize_indices(&options).await.unwrap();
 
         for (predicate, expected_rows) in [

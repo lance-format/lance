@@ -448,6 +448,9 @@ impl Dataset {
         let all_inverted = row_merge == Some(RowMergeKind::Inverted);
         let all_bloomfilter = source_segments.iter().all(segment_has_bloomfilter_details);
         let all_zonemap = source_segments.iter().all(segment_has_zonemap_details);
+        let json_summary = source_segments
+            .iter()
+            .all(|source| scalar::json::summary_target_type(source).is_some());
         let ngram = row_merge == Some(RowMergeKind::NGram)
             || (row_merge == Some(RowMergeKind::Json)
                 && source_segments.iter().all(|s| {
@@ -456,7 +459,7 @@ impl Dataset {
                         .and_then(scalar::json::merge_target_type)
                         == Some(IndexType::NGram)
                 }));
-        if !all_vector && row_merge.is_none() && !all_bloomfilter && !all_zonemap {
+        if !all_vector && row_merge.is_none() && !all_bloomfilter && !all_zonemap && !json_summary {
             return Err(Error::invalid_input(
                 "merge_existing_index_segments requires all segments to have the same supported index type"
                     .to_string(),
@@ -710,11 +713,7 @@ impl Dataset {
         let merge = MergeSources::new(self, &sources)?;
         let mut merged_segment = if ngram && v0_remapped {
             if row_merge == Some(RowMergeKind::Json) {
-                let details = sources
-                    .iter()
-                    .filter_map(|s| s.index_details.as_deref())
-                    .collect::<Vec<_>>();
-                scalar::json::validate_merge_segments(&details)?;
+                scalar::json::validate_merge_sources(&sources, scalar::json::Maintenance::Train)?;
             }
             scalar::ngram::rebuild_segment(self, &merge, &refresh).await?
         } else if row_merge == Some(RowMergeKind::Fm)
@@ -750,7 +749,16 @@ impl Dataset {
                     ScalarMergePlan::rows(self, &merge, &refresh, None, &[], kind).await?
                 }
             } else {
-                ScalarMergePlan::summary(self, &merge, &refresh, &[])?
+                let plan = ScalarMergePlan::summary(self, &merge, &refresh, &[])?;
+                if json_summary
+                    && !scalar::json::compatible_merge_parameters(self, &sources).await?
+                {
+                    return Err(Error::invalid_input(format!(
+                        "Cannot merge JSON index '{}': segments have different summary parameters or lack exact null rows",
+                        sources[0].name
+                    )));
+                }
+                plan
             };
             let uuid = Uuid::new_v4();
             let output = plan.execute(self, staged, uuid, progress).await?;
@@ -775,7 +783,7 @@ impl Dataset {
                         record_built_coverage(self, &merged_segment).await?;
                     }
                 }
-            } else if has_srid_fri && (all_zonemap || all_bloomfilter) {
+            } else if has_srid_fri && (all_zonemap || all_bloomfilter || json_summary) {
                 // Merged zones can retain earlier boundaries.
                 record_built_coverage(self, &merged_segment).await?;
             } else if can_record_build
