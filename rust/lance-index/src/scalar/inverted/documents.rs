@@ -3585,14 +3585,13 @@ impl PartitionDocuments {
                     };
                     if windowed {
                         let mut builder = CompactRowAddressesBuilder::new(num_docs);
-                        let mut stream = reader
-                            .read_range_stream(
-                                0..num_docs,
-                                Some(&[identity]),
-                                DOC_READ_WINDOW_ROWS as u64,
-                                DOC_READ_STREAM_READAHEAD,
-                            )
-                            .await?;
+                        let mut stream = open_bounded_doc_stream(
+                            reader,
+                            num_docs,
+                            &[identity],
+                            DOC_U64_WINDOW_BYTES,
+                        )
+                        .await?;
                         let mut seen_rows = 0usize;
                         while let Some(batch) = stream.try_next().await? {
                             let rows = batch.num_rows();
@@ -3652,14 +3651,13 @@ impl PartitionDocuments {
             let reader = self.reader_with_io_stats(io_stats_for_fallback).await?;
             if windowed {
                 let mut builder = CompactRowAddressesBuilder::new(self.num_docs);
-                let mut stream = reader
-                    .read_range_stream(
-                        0..self.num_docs,
-                        Some(&[identity]),
-                        DOC_READ_WINDOW_ROWS as u64,
-                        DOC_READ_STREAM_READAHEAD,
-                    )
-                    .await?;
+                let mut stream = open_bounded_doc_stream(
+                    reader,
+                    self.num_docs,
+                    &[identity],
+                    DOC_U64_WINDOW_BYTES,
+                )
+                .await?;
                 let mut seen_rows = 0usize;
                 while let Some(batch) = stream.try_next().await? {
                     let rows = batch.num_rows();
@@ -3758,17 +3756,16 @@ impl PartitionDocuments {
         Ok(lengths)
     }
 
-    async fn read_lengths_from_reader(&self, reader: &dyn IndexReader) -> Result<DocLengths> {
+    async fn read_lengths_from_reader(&self, reader: Arc<dyn IndexReader>) -> Result<DocLengths> {
         if self.should_window_read(false) {
             let mut builder = DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
-            let mut stream = reader
-                .read_range_stream(
-                    0..self.num_docs,
-                    Some(&[NUM_TOKEN_COL]),
-                    DOC_READ_WINDOW_ROWS as u64,
-                    DOC_READ_STREAM_READAHEAD,
-                )
-                .await?;
+            let mut stream = open_bounded_doc_stream(
+                reader,
+                self.num_docs,
+                &[NUM_TOKEN_COL],
+                DOC_U32_WINDOW_BYTES,
+            )
+            .await?;
             let mut seen_rows = 0usize;
             while let Some(batch) = stream.try_next().await? {
                 let rows = batch.num_rows();
@@ -3887,7 +3884,7 @@ impl PartitionDocuments {
             let cached = index_cache
                 .get_or_insert_with_key(key, || async {
                     let reader = self.reader_with_io_stats(io_stats).await?;
-                    self.read_lengths_from_reader(reader.as_ref()).await
+                    self.read_lengths_from_reader(reader).await
                 })
                 .await?;
             self.shared_lengths.store(Arc::downgrade(&cached));
@@ -3899,9 +3896,7 @@ impl PartitionDocuments {
         self.lengths
             .get_or_try_init(|| async {
                 let reader = self.reader_with_io_stats(io_stats).await?;
-                self.read_lengths_from_reader(reader.as_ref())
-                    .await
-                    .map(Arc::new)
+                self.read_lengths_from_reader(reader).await.map(Arc::new)
             })
             .await
             .cloned()
@@ -4172,14 +4167,9 @@ impl PartitionDocuments {
         let identity = self.identity_column;
         if windowed {
             let mut builder = RemappedProjectionBuilder::new(self.num_docs, compact);
-            let mut stream = reader
-                .read_range_stream(
-                    0..self.num_docs,
-                    Some(&[identity]),
-                    DOC_READ_WINDOW_ROWS as u64,
-                    DOC_READ_STREAM_READAHEAD,
-                )
-                .await?;
+            let mut stream =
+                open_bounded_doc_stream(reader, self.num_docs, &[identity], DOC_U64_WINDOW_BYTES)
+                    .await?;
             let mut seen_rows = 0usize;
             while let Some(batch) = stream.try_next().await? {
                 let rows = batch.num_rows();
@@ -5205,14 +5195,13 @@ impl PartitionDocuments {
                     let (lengths, row_ids_opt, projection) = if windowed {
                         let mut lengths_builder =
                             DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
-                        let mut stream = reader
-                            .read_range_stream(
-                                0..self.num_docs,
-                                Some(&[identity, NUM_TOKEN_COL]),
-                                DOC_READ_WINDOW_ROWS as u64,
-                                DOC_READ_STREAM_READAHEAD,
-                            )
-                            .await?;
+                        let mut stream = open_bounded_doc_stream(
+                            reader,
+                            self.num_docs,
+                            &[identity, NUM_TOKEN_COL],
+                            DOC_COMBINED_WINDOW_BYTES,
+                        )
+                        .await?;
                         let mut seen_rows = 0usize;
                         if self.is_remapped() {
                             let mut remap_builder =
@@ -5588,6 +5577,55 @@ fn required_u32_column<'a>(
             )
         })
 }
+
+/// Open a strictly memory-bounded document batch stream over `0..num_docs`.
+///
+/// Readers that support byte-bounded streaming (`with_batch_size_bytes -> Some`,
+/// i.e. Lance V2 `CurrentIndexReader`) stream in a single pipelined sequential
+/// I/O pass with `DOC_READ_WINDOW_ROWS` (`524_288`) rows per batch and
+/// `DOC_READ_STREAM_READAHEAD` (`2`), bounding decoded Arrow payload to
+/// `<= 12 MiB` (2-col) / `<= 8 MiB` (`u64`) / `<= 4 MiB` (`u32`).
+///
+/// All other readers (V1 and custom/default `IndexReader` implementations whose
+/// default `read_range_stream` materializes the full range) fall back to on-demand
+/// `DOC_READ_WINDOW_ROWS` `read_range` windows (`<= 6 MiB` decoded Arrow payload)
+/// and never invoke `read_range_stream`.
+async fn open_bounded_doc_stream(
+    reader: Arc<dyn IndexReader>,
+    num_docs: usize,
+    projection: &[&'static str],
+    max_window_bytes: u64,
+) -> Result<std::pin::Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
+    use futures::StreamExt;
+
+    if let Some(bounded) = reader.with_batch_size_bytes(max_window_bytes) {
+        return bounded
+            .read_range_stream(
+                0..num_docs,
+                Some(projection),
+                DOC_READ_WINDOW_ROWS as u64,
+                DOC_READ_STREAM_READAHEAD,
+            )
+            .await;
+    }
+    let projected = reader.schema().project(projection)?;
+    let schema: Arc<arrow_schema::Schema> = Arc::new((&projected).into());
+    let cols: Arc<[&'static str]> = Arc::from(projection);
+    let stream =
+        futures::stream::iter((0..num_docs).step_by(DOC_READ_WINDOW_ROWS)).then(move |start| {
+            let reader = Arc::clone(&reader);
+            let cols = Arc::clone(&cols);
+            let end = (start + DOC_READ_WINDOW_ROWS).min(num_docs);
+            async move { reader.read_range(start..end, Some(cols.as_ref())).await }
+        });
+    Ok(Box::pin(lance_io::stream::RecordBatchStreamAdapter::new(
+        schema, stream,
+    )))
+}
+
+const DOC_U64_WINDOW_BYTES: u64 = (DOC_READ_WINDOW_ROWS * std::mem::size_of::<u64>()) as u64;
+const DOC_U32_WINDOW_BYTES: u64 = (DOC_READ_WINDOW_ROWS * std::mem::size_of::<u32>()) as u64;
+const DOC_COMBINED_WINDOW_BYTES: u64 = DOC_U64_WINDOW_BYTES + DOC_U32_WINDOW_BYTES;
 
 fn required_u64_column<'a>(
     batch: &'a RecordBatch,

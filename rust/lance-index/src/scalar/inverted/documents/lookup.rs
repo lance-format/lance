@@ -43,6 +43,27 @@ pub(in crate::scalar::inverted) struct AddressLookupRun {
     pub(super) unit_stride: bool,
 }
 
+// Guarantees `(live_len / 16) * size_of::<AddressLookupRun>() <= 2 * live_len <= 4 * live_len`
+// so `AddressDocIdLookup::build` never exceeds the `4 * live_len` byte reverse-lookup reservation.
+const _: () = assert!(std::mem::size_of::<AddressLookupRun>() <= 32);
+
+#[inline]
+fn push_bounded_run(
+    runs: &mut Vec<AddressLookupRun>,
+    run_cap: usize,
+    run: AddressLookupRun,
+) -> bool {
+    if runs.len() >= run_cap {
+        return false;
+    }
+    if runs.len() == runs.capacity() {
+        let next_cap = runs.capacity().saturating_mul(2).max(1).min(run_cap);
+        runs.reserve_exact(next_cap - runs.len());
+    }
+    runs.push(run);
+    true
+}
+
 impl AddressLookupRun {
     fn check_slots_monotonic(
         projection: &ResidentAddressProjection,
@@ -501,6 +522,7 @@ impl AddressDocIdLookup {
             };
         }
 
+        let max_runs = (live_len / 16).min(MAX_COMPACT_RUNS);
         let addresses = projection.compact_addresses();
         match addresses {
             CompactRowAddresses::Empty => return Self::Identity,
@@ -545,9 +567,9 @@ impl AddressDocIdLookup {
                             unit_stride: false,
                         }));
                     }
-                } else {
-                    let mut lookup_runs = Vec::with_capacity(runs.len());
-                    let mut overflowed_doc_id = false;
+                } else if max_runs > 0 {
+                    let mut lookup_runs = Vec::with_capacity(runs.len().min(max_runs));
+                    let mut exceeded = false;
                     for run in runs.iter() {
                         let start = run.doc_start;
                         let last_slot = start + (run.doc_len - 1);
@@ -560,7 +582,7 @@ impl AddressDocIdLookup {
                                 let last =
                                     live.range(start..=last_slot).next_back().unwrap_or(first);
                                 let Some(end_excl) = last.checked_add(1) else {
-                                    overflowed_doc_id = true;
+                                    exceeded = true;
                                     break;
                                 };
                                 let all_live = live.range_cardinality(first..end_excl)
@@ -569,20 +591,27 @@ impl AddressDocIdLookup {
                             }
                         };
                         let Some(end_doc_id) = last.checked_add(1) else {
-                            overflowed_doc_id = true;
+                            exceeded = true;
                             break;
                         };
-                        lookup_runs.push(AddressLookupRun {
-                            start_doc_id: first,
-                            end_doc_id,
-                            min_addr: run.addr_start + u64::from(first - start),
-                            max_addr: run.addr_start + u64::from(last - start),
-                            all_live,
-                            all_slots_monotonic: true,
-                            unit_stride: true,
-                        });
+                        if !push_bounded_run(
+                            &mut lookup_runs,
+                            max_runs,
+                            AddressLookupRun {
+                                start_doc_id: first,
+                                end_doc_id,
+                                min_addr: run.addr_start + u64::from(first - start),
+                                max_addr: run.addr_start + u64::from(last - start),
+                                all_live,
+                                all_slots_monotonic: true,
+                                unit_stride: true,
+                            },
+                        ) {
+                            exceeded = true;
+                            break;
+                        }
                     }
-                    if !overflowed_doc_id && !lookup_runs.is_empty() {
+                    if !exceeded && !lookup_runs.is_empty() {
                         lookup_runs
                             .sort_unstable_by_key(|r| (r.min_addr, r.max_addr, r.start_doc_id));
                         if lookup_runs
@@ -594,80 +623,27 @@ impl AddressDocIdLookup {
                         if lookup_runs.len() <= MAX_OVERLAPPING_LOOKUP_RUNS {
                             return Self::OverlappingRuns(lookup_runs.into_boxed_slice());
                         }
-                        // Merge >16 genuinely overlapping unit-stride runs directly
-                        // without calling `stored_address` binary searches.
-                        enum RunCursor<'a> {
-                            Dense {
-                                next: u32,
-                                end: u32,
-                                base_doc: u32,
-                                base_addr: u64,
-                            },
-                            Sparse {
-                                iter: roaring::bitmap::Iter<'a>,
-                                base_doc: u32,
-                                base_addr: u64,
-                            },
-                        }
-                        impl RunCursor<'_> {
-                            fn next_entry(&mut self) -> Option<(u64, u32)> {
-                                match self {
-                                    Self::Dense {
-                                        next,
-                                        end,
-                                        base_doc,
-                                        base_addr,
-                                    } => {
-                                        if *next >= *end {
-                                            return None;
-                                        }
-                                        let d = *next;
-                                        *next += 1;
-                                        Some((*base_addr + u64::from(d - *base_doc), d))
-                                    }
-                                    Self::Sparse {
-                                        iter,
-                                        base_doc,
-                                        base_addr,
-                                    } => iter
-                                        .next()
-                                        .map(|d| (*base_addr + u64::from(d - *base_doc), d)),
-                                }
-                            }
-                        }
-                        let mut cursors: Vec<RunCursor<'_>> = lookup_runs
-                            .iter()
-                            .map(|r| match sparse_live {
-                                Some(live) if !r.all_live => RunCursor::Sparse {
-                                    iter: live.range(r.start_doc_id..r.end_doc_id),
-                                    base_doc: r.start_doc_id,
-                                    base_addr: r.min_addr,
-                                },
-                                _ => RunCursor::Dense {
-                                    next: r.start_doc_id,
-                                    end: r.end_doc_id,
-                                    base_doc: r.start_doc_id,
-                                    base_addr: r.min_addr,
-                                },
-                            })
-                            .collect();
-                        drop(lookup_runs);
-                        let mut heap: BinaryHeap<Reverse<(u64, u32, usize)>> =
-                            BinaryHeap::with_capacity(cursors.len());
-                        for (idx, cursor) in cursors.iter_mut().enumerate() {
-                            if let Some((addr, doc_id)) = cursor.next_entry() {
-                                heap.push(Reverse((addr, doc_id, idx)));
-                            }
-                        }
-                        let mut doc_ids = Vec::with_capacity(live_len);
-                        while let Some(Reverse((_, doc_id, idx))) = heap.pop() {
-                            doc_ids.push(doc_id);
-                            if let Some((addr, next_doc)) = cursors[idx].next_entry() {
-                                heap.push(Reverse((addr, next_doc, idx)));
-                            }
-                        }
-                        return Self::Sorted(doc_ids.into_boxed_slice());
                     }
+                    // Free run metadata before allocating the `4 * live_len` permutation
+                    // so peak build memory stays strictly `<= 4 * live_len` bytes.
+                    drop(lookup_runs);
+                    let mut doc_ids = match sparse_live {
+                        Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
+                        None => (0..projection.len() as u32).collect::<Vec<_>>(),
+                    };
+                    doc_ids.sort_unstable_by_key(|&doc_id| {
+                        (projection.stored_address(doc_id as usize), doc_id)
+                    });
+                    return Self::Sorted(doc_ids.into_boxed_slice());
+                } else {
+                    let mut doc_ids = match sparse_live {
+                        Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
+                        None => (0..projection.len() as u32).collect::<Vec<_>>(),
+                    };
+                    doc_ids.sort_unstable_by_key(|&doc_id| {
+                        (projection.stored_address(doc_id as usize), doc_id)
+                    });
+                    return Self::Sorted(doc_ids.into_boxed_slice());
                 }
             }
             CompactRowAddresses::FragmentOffsets { .. } | CompactRowAddresses::Raw(_) => {}
@@ -683,7 +659,6 @@ impl AddressDocIdLookup {
             runs: Vec<AddressLookupRun>,
             global_span: Option<(u32, u64, u32, u64, u32)>,
         }
-        let max_runs = (live_len / 16).min(MAX_COMPACT_RUNS);
         let scan_runs = |split_on_gaps: bool, run_cap: usize| -> RunScanResult {
             let mut runs: Vec<AddressLookupRun> = Vec::new();
             let mut run_start_doc_id = 0u32;
@@ -693,7 +668,7 @@ impl AddressDocIdLookup {
             let mut first_global: Option<(u32, u64)> = None;
             let mut prev: Option<(u32, u64)> = None;
             let mut globally_monotonic = true;
-            let mut runs_exceeded = false;
+            let mut runs_exceeded = run_cap == 0;
 
             addresses.for_each_live_address_while(sparse_live, |doc_id, addr| {
                 if first_global.is_none() {
@@ -752,15 +727,25 @@ impl AddressDocIdLookup {
                                 end_doc_id,
                                 all_live,
                             );
-                            runs.push(AddressLookupRun {
-                                start_doc_id: run_start_doc_id,
-                                end_doc_id,
-                                min_addr: run_min_addr,
-                                max_addr: prev_addr,
-                                all_live,
-                                all_slots_monotonic,
-                                unit_stride: all_live && run_unit_stride,
-                            });
+                            if !push_bounded_run(
+                                &mut runs,
+                                run_cap,
+                                AddressLookupRun {
+                                    start_doc_id: run_start_doc_id,
+                                    end_doc_id,
+                                    min_addr: run_min_addr,
+                                    max_addr: prev_addr,
+                                    all_live,
+                                    all_slots_monotonic,
+                                    unit_stride: all_live && run_unit_stride,
+                                },
+                            ) {
+                                runs_exceeded = true;
+                                runs.clear();
+                                runs.shrink_to_fit();
+                                prev = Some((doc_id, addr));
+                                return globally_monotonic;
+                            }
                             run_start_doc_id = doc_id;
                             run_live_count = 1;
                             run_min_addr = addr;
@@ -784,15 +769,23 @@ impl AddressDocIdLookup {
                     end_doc_id,
                     all_live,
                 );
-                runs.push(AddressLookupRun {
-                    start_doc_id: run_start_doc_id,
-                    end_doc_id,
-                    min_addr: run_min_addr,
-                    max_addr: last_addr,
-                    all_live,
-                    all_slots_monotonic,
-                    unit_stride: all_live && run_unit_stride,
-                });
+                if !push_bounded_run(
+                    &mut runs,
+                    run_cap,
+                    AddressLookupRun {
+                        start_doc_id: run_start_doc_id,
+                        end_doc_id,
+                        min_addr: run_min_addr,
+                        max_addr: last_addr,
+                        all_live,
+                        all_slots_monotonic,
+                        unit_stride: all_live && run_unit_stride,
+                    },
+                ) {
+                    runs_exceeded = true;
+                    runs.clear();
+                    runs.shrink_to_fit();
+                }
             }
             let global_span = first_global.and_then(|(first_doc, first_addr)| {
                 prev.map(|(last_doc, last_addr)| {
@@ -812,7 +805,7 @@ impl AddressDocIdLookup {
             runs_exceeded,
             mut runs,
             global_span,
-        } = scan_runs(true, max_runs.max(1));
+        } = scan_runs(true, max_runs);
 
         if globally_monotonic {
             if sparse_live.is_none() {
@@ -879,50 +872,27 @@ impl AddressDocIdLookup {
             drop(rev_runs);
         }
 
-        // `Sorted` fallback (`<= 4 * live_len` bytes, zero `partition_point` inside sort).
+        // `Sorted` fallback: strictly `<= 4 * live_len` bytes (in-place sort,
+        // zero concurrent scratch allocations alongside `doc_ids`).
+        let mut doc_ids = match sparse_live {
+            Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
+            None => (0..projection.len() as u32).collect::<Vec<_>>(),
+        };
         match addresses {
-            CompactRowAddresses::FragmentOffsets { spans, offsets } => {
-                let mut span_order: Vec<usize> = (0..spans.len()).collect();
-                span_order.sort_unstable_by_key(|&i| (spans[i].fragment_id, spans[i].doc_start));
-                let mut doc_ids = Vec::with_capacity(live_len);
-                let mut idx = 0usize;
-                while idx < span_order.len() {
-                    let frag_id = spans[span_order[idx]].fragment_id;
-                    let group_start = doc_ids.len();
-                    while idx < span_order.len() && spans[span_order[idx]].fragment_id == frag_id {
-                        let span = spans[span_order[idx]];
-                        let last = span.doc_start + (span.doc_len - 1);
-                        match sparse_live {
-                            Some(live) => doc_ids.extend(live.range(span.doc_start..=last)),
-                            None => doc_ids.extend(span.doc_start..=last),
-                        }
-                        idx += 1;
-                    }
-                    doc_ids[group_start..]
-                        .sort_unstable_by_key(|&doc_id| (offsets[doc_id as usize], doc_id));
-                }
-                Self::Sorted(doc_ids.into_boxed_slice())
+            CompactRowAddresses::FragmentOffsets { spans, offsets } if spans.len() == 1 => {
+                doc_ids.sort_unstable_by_key(|&doc_id| (offsets[doc_id as usize], doc_id));
             }
             CompactRowAddresses::Raw(array) => {
                 let values = array.values();
-                let mut doc_ids = match sparse_live {
-                    Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
-                    None => (0..projection.len() as u32).collect::<Vec<_>>(),
-                };
                 doc_ids.sort_unstable_by_key(|&doc_id| (values[doc_id as usize], doc_id));
-                Self::Sorted(doc_ids.into_boxed_slice())
             }
             _ => {
-                let mut doc_ids = match sparse_live {
-                    Some(live_docs) => live_docs.iter().collect::<Vec<_>>(),
-                    None => (0..projection.len() as u32).collect::<Vec<_>>(),
-                };
                 doc_ids.sort_unstable_by_key(|&doc_id| {
                     (projection.stored_address(doc_id as usize), doc_id)
                 });
-                Self::Sorted(doc_ids.into_boxed_slice())
             }
         }
+        Self::Sorted(doc_ids.into_boxed_slice())
     }
 
     fn partition_point_linear(
