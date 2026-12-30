@@ -266,16 +266,23 @@ public class FileReaderWriterTest {
   void testWriteWithStorage(@TempDir Path tempDir) {
     String filePath = "az://fail_bucket" + tempDir.resolve("test_write_with_storage");
     try (BufferAllocator allocator = new RootAllocator()) {
-      IllegalArgumentException missingAccount =
-          assertThrows(
-              IllegalArgumentException.class,
-              () -> LanceFileWriter.open(filePath, allocator, null, Collections.emptyMap()));
-      assertTrue(
-          missingAccount
-              .getMessage()
-              .contains(
-                  "Unable to find object store prefix: no Azure account "
-                      + "name in URI, and no storage account configured."));
+      // The Azure provider also resolves the account from case-insensitive environment keys.
+      if (System.getenv().keySet().stream()
+          .noneMatch(
+              key ->
+                  key.equalsIgnoreCase("azure_storage_account_name")
+                      || key.equalsIgnoreCase("account_name"))) {
+        IllegalArgumentException missingAccount =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> LanceFileWriter.open(filePath, allocator, null, Collections.emptyMap()));
+        assertTrue(
+            missingAccount
+                .getMessage()
+                .contains(
+                    "Unable to find object store prefix: no Azure account "
+                        + "name in URI, and no storage account configured."));
+      }
 
       Map<String, String> storageOptions =
           Map.of("account_name", "some_account", "account_key", "some_key");
