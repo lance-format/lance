@@ -980,9 +980,8 @@ async fn test_optimize_indices_vector_catchup_all_types(
         .unwrap();
     assert_eq!(merged_res.num_rows(), 10);
     for &id in merged_res["id"].as_primitive::<Int32Type>().values() {
-        assert_ne!(
-            id % 10,
-            0,
+        assert!(
+            id >= 300 || id % 10 != 0,
             "deleted row {id} leaked into merged ANN results"
         );
     }

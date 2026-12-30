@@ -25,7 +25,6 @@ use crate::index::optimize::{
     IndexSegmentResult, is_consolidation, optimizable_indices, optimization_unavailable_reason,
     verified_zone_coverage,
 };
-use crate::index::segment::index_is_usable;
 use crate::{Dataset, index};
 use lance_core::Error;
 use lance_core::utils::address::RowAddress;
@@ -1190,13 +1189,8 @@ pub(crate) async fn plan_and_build_frag_reuse_catchup(
         .iter()
         .flat_map(|result| result.replaces.iter().copied())
         .collect();
-    let usable_raw_indices: Vec<IndexMetadata> = raw_indices
-        .iter()
-        .filter(|segment| index_is_usable(segment))
-        .cloned()
-        .collect();
     let candidates: Vec<(String, Vec<&IndexMetadata>)> =
-        optimizable_indices(usable_raw_indices.as_slice(), options)?
+        optimizable_indices(raw_indices.as_slice(), options)?
             .into_iter()
             .filter(|(_, segments)| {
                 segments
