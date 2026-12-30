@@ -237,12 +237,8 @@ impl FileFragment {
 
     #[pyo3(signature=(filter=None))]
     fn count_rows(&self, filter: Option<String>) -> PyResult<usize> {
-        rt().runtime.block_on(async {
-            self.fragment
-                .count_rows(filter)
-                .await
-                .map_err(|e| PyIOError::new_err(e.to_string()))
-        })
+        rt().block_on(None, self.fragment.count_rows(filter))?
+            .map_err(|err| PyIOError::new_err(err.to_string()))
     }
 
     /// On-disk bytes for each current-schema field, as ``(field_id, bytes)``
