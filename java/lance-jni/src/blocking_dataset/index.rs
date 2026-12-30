@@ -8,11 +8,11 @@ use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::index::{
     IndexDescriptionSummary, index_description_to_java, index_metadata_to_java,
-    resolve_missing_index_details,
+    resolve_missing_index_details, u64_to_jlong,
 };
 use crate::index_progress::JavaIndexBuildProgress;
 use crate::traits::{FromJObjectWithEnv, FromJString, export_vec, import_vec_to_rust};
-use crate::utils::{get_scalar_index_params, get_vector_index_params};
+use crate::utils::{get_scalar_index_params, get_vector_index_params, to_java_long_obj};
 use crate::{block_on, traits::IntoJava};
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Float32Array, ListArray, StringArray, StructArray,
@@ -32,7 +32,9 @@ use lance::dataset::retrieval::{
     normalize_batch_query_for_index, search_vector_segment,
 };
 use lance::index::vector::utils::get_vector_type;
-use lance::index::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
+use lance::index::{
+    DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IndexTermStatistics, IntoIndexSegment,
+};
 use lance::table::format::IndexMetadata;
 use lance_index::IndexCriteria as RustIndexCriteria;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -1161,6 +1163,107 @@ fn inner_get_index_statistics<'local>(
     };
     let jstats = env.new_string(stats_json)?;
     Ok(jstats)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetIndexTermStatistics<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    index_name: JString,
+    terms: JObject,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_get_index_term_statistics(&mut env, java_dataset, index_name, terms)
+    )
+}
+
+fn inner_get_index_term_statistics<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    index_name: JString,
+    terms: JObject,
+) -> Result<JObject<'local>> {
+    let index_name = index_name.extract(env)?;
+    let list = env.get_list(&terms)?;
+    let mut iter = list.iter(env)?;
+    let mut tokens = Vec::with_capacity(list.size(env)? as usize);
+    while let Some(term) = iter.next(env)? {
+        let term = env.auto_local(JString::from(term));
+        tokens.push(term.extract(env)?);
+    }
+    let dataset = clone_dataset(env, &java_dataset)?.inner;
+    let stats = block_on(dataset.index_term_statistics(&index_name, &tokens))?;
+    term_statistics_to_java(env, stats)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetIndexTopTerms<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    index_name: JString,
+    limit: jint,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_get_index_top_terms(&mut env, java_dataset, index_name, limit)
+    )
+}
+
+fn inner_get_index_top_terms<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    index_name: JString,
+    limit: jint,
+) -> Result<JObject<'local>> {
+    let index_name = index_name.extract(env)?;
+    let limit = usize::try_from(limit)
+        .map_err(|_| Error::input_error(format!("limit must be non-negative, got {limit}")))?;
+    let dataset = clone_dataset(env, &java_dataset)?.inner;
+    let stats = block_on(dataset.index_top_terms(&index_name, limit))?;
+    term_statistics_to_java(env, stats)
+}
+
+fn term_statistics_to_java<'local>(
+    env: &mut JNIEnv<'local>,
+    stats: Vec<IndexTermStatistics>,
+) -> Result<JObject<'local>> {
+    let results = env.new_object(
+        "java/util/ArrayList",
+        "(I)V",
+        &[JValue::Int(stats.len() as jint)],
+    )?;
+    let list = env.get_list(&results)?;
+    let class = env.find_class("org/lance/index/IndexTermStatistics")?;
+    for stat in stats {
+        env.with_local_frame(8, |env| {
+            let term = env.new_string(stat.term)?;
+            let frequency = to_java_long_obj(
+                env,
+                stat.document_frequency
+                    .map(|v| u64_to_jlong("documentFrequency", v))
+                    .transpose()?,
+            )?;
+            let bytes = to_java_long_obj(
+                env,
+                stat.posting_bytes
+                    .map(|v| u64_to_jlong("postingBytes", v))
+                    .transpose()?,
+            )?;
+            let entry = env.new_object(
+                &class,
+                "(Ljava/lang/String;Ljava/lang/Long;Ljava/lang/Long;)V",
+                &[
+                    JValue::Object(&term),
+                    JValue::Object(&frequency),
+                    JValue::Object(&bytes),
+                ],
+            )?;
+            list.add(env, &entry)?;
+            Ok::<(), Error>(())
+        })?;
+    }
+    Ok(results)
 }
 
 #[unsafe(no_mangle)]

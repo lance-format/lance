@@ -32,6 +32,7 @@ import org.lance.index.IndexDescription;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexSegmentStatistics;
+import org.lance.index.IndexTermStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
 import org.lance.index.PrewarmOptions;
@@ -2715,6 +2716,56 @@ public class Dataset implements Closeable {
   }
 
   private native String nativeGetIndexStatistics(String indexName);
+
+  /**
+   * Looks up exact, already normalized dictionary terms in a named full-text index. Input order and
+   * duplicates are preserved. Missing terms have frequency zero if all segments can be inspected.
+   * Otherwise the frequency is unknown.
+   *
+   * <p>Frequencies count stored documents across all segments. They can include entries pending
+   * deletion and exclude unindexed rows. A list-element index counts each element as a document.
+   *
+   * <pre>{@code
+   * List<IndexTermStatistics> stats =
+   *     dataset.getIndexTermStatistics("text_idx", List.of("lance", "search"));
+   * }</pre>
+   */
+  public List<IndexTermStatistics> getIndexTermStatistics(String indexName, List<String> terms) {
+    Preconditions.checkArgument(
+        indexName != null && !indexName.isEmpty(), "indexName cannot be null or empty");
+    List<String> tokens = List.copyOf(terms);
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetIndexTermStatistics(indexName, tokens);
+    }
+  }
+
+  private native List<IndexTermStatistics> nativeGetIndexTermStatistics(
+      String indexName, List<String> terms);
+
+  /**
+   * Returns up to {@code limit} terms by descending stored document frequency, breaking ties by
+   * ascending UTF-8 bytes. Counts use the same units as {@link #getIndexTermStatistics}. Zero
+   * returns an empty list for a valid index.
+   *
+   * <p>Reads dictionaries and posting lengths across all segments. Aggregating a large vocabulary
+   * may spill to disk. The call fails if a segment cannot report its frequencies.
+   *
+   * <pre>{@code
+   * List<IndexTermStatistics> top = dataset.getIndexTopTerms("text_idx", 10);
+   * }</pre>
+   */
+  public List<IndexTermStatistics> getIndexTopTerms(String indexName, int limit) {
+    Preconditions.checkArgument(
+        indexName != null && !indexName.isEmpty(), "indexName cannot be null or empty");
+    Preconditions.checkArgument(limit >= 0, "limit must be non-negative, got %s", limit);
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetIndexTopTerms(indexName, limit);
+    }
+  }
+
+  private native List<IndexTermStatistics> nativeGetIndexTopTerms(String indexName, int limit);
 
   /**
    * Returns results in UUID request order at this dataset's read version.
