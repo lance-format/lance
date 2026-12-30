@@ -1344,18 +1344,27 @@ impl PostingIterator {
                 // SAFETY: this iterator owns the live state cell and has
                 // exclusive logical access while copying the prepared block.
                 let compressed = unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) };
-                for offset in block_offset..compressed.doc_ids.len() {
-                    let doc_id = compressed.doc_ids[offset];
-                    if u64::from(doc_id) > window_max {
-                        self.index = (block_idx << shift) + offset;
-                        self.block_idx = block_idx;
-                        self.current_doc = Some(DocInfo::Raw(RawDocInfo {
-                            doc_id,
-                            frequency: compressed.freqs[offset],
-                        }));
-                        return;
-                    }
-                    out.push((u64::from(doc_id), compressed.freqs[offset]));
+                let ids = &compressed.doc_ids[block_offset..];
+                let n = if ids.last().is_none_or(|&last| u64::from(last) <= window_max) {
+                    ids.len()
+                } else {
+                    ids.partition_point(|&doc| u64::from(doc) <= window_max)
+                };
+                let freqs = &compressed.freqs[block_offset..block_offset + n];
+                out.extend(
+                    ids[..n]
+                        .iter()
+                        .zip(freqs)
+                        .map(|(&doc, &freq)| (u64::from(doc), freq)),
+                );
+                if n < ids.len() {
+                    self.index += n;
+                    self.block_idx = block_idx;
+                    self.current_doc = Some(DocInfo::Raw(RawDocInfo {
+                        doc_id: ids[n],
+                        frequency: compressed.freqs[block_offset + n],
+                    }));
+                    return;
                 }
                 let next_start = (block_idx + 1) << shift;
                 if next_start >= list.length as usize {

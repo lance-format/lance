@@ -4,6 +4,46 @@
 use super::*;
 
 #[rstest]
+#[case::legacy(128)]
+#[case::large(256)]
+fn driver_copy_resumes_after_partial_and_complete_blocks(#[case] size: usize) {
+    let n = size + 5;
+    let ids: Vec<_> = (0..n as u32).map(|i| 2 * i).collect();
+    let freqs: Vec<_> = (0..n as u32).map(|i| 1 + i % 7).collect();
+    let list = generate_impact_posting_list_with_freqs_and_block_size(
+        ids.clone(),
+        freqs.clone(),
+        vec![10; n],
+        size,
+    );
+    let mut posting = PostingIterator::new("term".into(), 0, 0, list, n);
+    let mut out = Vec::new();
+    let mut start = 0;
+    for end in [1, 1, 8, size - 1, size, n] {
+        // Even an unbounded call consumes only the remainder of this block.
+        let upto = if end >= size {
+            u64::MAX
+        } else {
+            u64::from(ids[end - 1])
+        };
+        posting.take_docs_one_block_upto(upto, &mut out);
+        let expected: Vec<_> = (start..end)
+            .map(|i| (u64::from(ids[i]), freqs[i]))
+            .collect();
+        assert_eq!(out, expected);
+        assert_eq!(
+            posting.current_doc_id(),
+            ids.get(end).copied().map(u64::from)
+        );
+        start = end;
+    }
+    // Exhausted iterator returns an empty slice cleanly.
+    posting.take_docs_one_block_upto(u64::MAX, &mut out);
+    assert!(out.is_empty());
+    assert_eq!(posting.current_doc_id(), None);
+}
+
+#[rstest]
 #[case::all_essential(false)]
 #[case::single_essential(true)]
 fn maxscore_publishes_query_order_score_bits(#[case] single_essential: bool) {
