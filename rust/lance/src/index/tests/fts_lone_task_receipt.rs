@@ -704,3 +704,246 @@ async fn test_lone_task_fts_skips_receipt_on_unproven_sources_or_mismatched_refe
         "mismatched reference.fields vs old_segments.fields must fail closed without emitting a receipt"
     );
 }
+
+#[tokio::test]
+async fn test_lone_task_fts_rejects_future_version_and_metadata_mismatch() {
+    let dir = TempStrDir::default();
+    let batch0 = arrow_array::record_batch!(
+        ("id", Int32, [0, 1]),
+        ("text", Utf8, ["alpha one", "beta two"])
+    )
+    .unwrap();
+    let mut dataset = write_text_dataset(dir.as_str(), vec![batch0]).await;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let batch1 = arrow_array::record_batch!(
+        ("id", Int32, [2, 3]),
+        ("text", Utf8, ["omega three", "delta four"])
+    )
+    .unwrap();
+    append_text_batch(&mut dataset, batch1).await;
+
+    let options = OptimizeOptions::append();
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    let built = plan.tasks[0].execute(&dataset).await.unwrap().unwrap();
+    assert!(receipt_exists(&dataset, &built.segment).await);
+
+    // 1. Metadata-only mismatches with intact files and intact receipt must be
+    //    rejected by `validate_same_snapshot_fts_record` (`!matches_segment`).
+    let mut mismatched_version = built.segment.clone();
+    mismatched_version.index_version = 0;
+    let version_err = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![mismatched_version],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(version_err, Error::InvalidInput { .. })
+            && version_err.to_string().contains("unverified coverage"),
+        "metadata-only index_version mismatch with intact files must be rejected, got: {version_err}"
+    );
+
+    let id_field = dataset.schema().field("id").unwrap().id;
+    let mut mismatched_covering = built.segment.clone();
+    mismatched_covering.fields.push(id_field);
+    mismatched_covering.covering_fields.push(id_field);
+    let covering_err = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![mismatched_covering],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(covering_err, Error::InvalidInput { .. })
+            && covering_err.to_string().contains("unverified coverage"),
+        "metadata-only covering_fields mismatch with intact files must be rejected, got: {covering_err}"
+    );
+
+    // 2. A future-version segment (`dataset_version > manifest.version`) must
+    //    not publish unverified coverage even with an intact receipt.
+    let mut future_segment = built.segment.clone();
+    future_segment.dataset_version = dataset.version_id() + 1;
+    let future_err = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![future_segment.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(future_err, Error::InvalidInput { .. })
+            && future_err.to_string().contains("unverified coverage"),
+        "future-version FTS segment must be rejected as unverified coverage, got: {future_err}"
+    );
+
+    // 3. Tampering an FTS file on a future-version segment must still surface
+    //    the file-change error via `verify_fts_receipt_files`.
+    let store = dataset.storage_for_index(&future_segment).await.unwrap();
+    let target = dataset
+        .indice_files_dir(&future_segment)
+        .unwrap()
+        .join(future_segment.uuid.to_string())
+        .join(METADATA_FILE);
+    store.put(&target, b"tampered").await.unwrap();
+    let future_tamper_err = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![future_segment],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(future_tamper_err, Error::InvalidInput { .. })
+            && future_tamper_err
+                .to_string()
+                .contains("changed since the recorded build"),
+        "tampered future-version FTS segment must surface file-change error, got: {future_tamper_err}"
+    );
+}
+
+#[tokio::test]
+async fn test_lone_task_fts_rejects_detached_origin_receipt_restamped_onto_attached_snapshot() {
+    let dir = TempStrDir::default();
+    let batch0 = arrow_array::record_batch!(
+        ("id", Int32, [0, 1]),
+        ("text", Utf8, ["alpha one", "beta two"])
+    )
+    .unwrap();
+    let mut dataset = write_text_dataset(dir.as_str(), vec![batch0]).await;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Append fragment 1 onto a detached snapshot and build a lone-task FTS
+    // segment there so its receipt records a detached `snapshot_version`.
+    let detached_batch = arrow_array::record_batch!(
+        ("id", Int32, [2, 3]),
+        ("text", Utf8, ["detached three", "detached four"])
+    )
+    .unwrap();
+    let detached_append = crate::dataset::write::InsertBuilder::new(Arc::new(dataset.clone()))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![detached_batch])
+        .await
+        .unwrap();
+    let detached_ds = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_detached(true)
+        .execute(detached_append)
+        .await
+        .unwrap();
+    assert!(lance_table::format::is_detached_version(
+        detached_ds.version_id()
+    ));
+
+    let options = OptimizeOptions::append();
+    let detached_plan = plan_optimize_indices(&detached_ds, &options).await.unwrap();
+    let detached_built = detached_plan.tasks[0]
+        .execute(&detached_ds)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(receipt_exists(&detached_ds, &detached_built.segment).await);
+    assert!(lance_table::format::is_detached_version(
+        detached_built.segment.dataset_version
+    ));
+
+    // Append a distinct fragment 1 onto the attached lineage so the attached
+    // snapshot also owns fragment ID 1.
+    let attached_batch = arrow_array::record_batch!(
+        ("id", Int32, [20, 30]),
+        ("text", Utf8, ["attached three", "attached four"])
+    )
+    .unwrap();
+    append_text_batch(&mut dataset, attached_batch).await;
+    assert!(!lance_table::format::is_detached_version(
+        dataset.version_id()
+    ));
+    assert!(dataset.fragment_bitmap().contains(1));
+
+    // 1. Restamping the detached-origin segment onto the attached version must
+    //    reject its coverage because the receipt belongs to another detached
+    //    snapshot.
+    let mut restamped = detached_built.segment.clone();
+    restamped.dataset_version = dataset.version_id();
+    let detached_err = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![restamped.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(detached_err, Error::InvalidInput { .. })
+            && detached_err.to_string().contains("unverified coverage"),
+        "detached-origin FTS receipt restamped onto attached snapshot must be rejected, got: {detached_err}"
+    );
+
+    // 2. Tampering an FTS file on the detached-origin segment must still
+    //    surface the file-change error via `verify_fts_receipt_files`.
+    let store = dataset.storage_for_index(&restamped).await.unwrap();
+    let target = dataset
+        .indice_files_dir(&restamped)
+        .unwrap()
+        .join(restamped.uuid.to_string())
+        .join(METADATA_FILE);
+    store.put(&target, b"tampered").await.unwrap();
+    let detached_tamper_err = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![restamped],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(detached_tamper_err, Error::InvalidInput { .. })
+            && detached_tamper_err
+                .to_string()
+                .contains("changed since the recorded build"),
+        "tampered detached-origin FTS segment must surface file-change error, got: {detached_tamper_err}"
+    );
+}
