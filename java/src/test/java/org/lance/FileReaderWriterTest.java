@@ -263,27 +263,27 @@ public class FileReaderWriterTest {
   }
 
   @Test
-  void testWriteWithStorage(@TempDir Path tempDir) throws IOException {
+  void testWriteWithStorage(@TempDir Path tempDir) {
     String filePath = "az://fail_bucket" + tempDir.resolve("test_write_with_storage");
-    BufferAllocator allocator = new RootAllocator();
-    Map<String, String> storageOptions = new HashMap<>();
-    try {
-      LanceFileWriter.open(filePath, allocator, null, storageOptions);
-    } catch (IllegalArgumentException e) {
+    try (BufferAllocator allocator = new RootAllocator()) {
+      IllegalArgumentException missingAccount =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> LanceFileWriter.open(filePath, allocator, null, Collections.emptyMap()));
       assertTrue(
-          e.getMessage()
+          missingAccount
+              .getMessage()
               .contains(
                   "Unable to find object store prefix: no Azure account "
                       + "name in URI, and no storage account configured."));
-    }
 
-    storageOptions.put("account_name", "some_account");
-    storageOptions.put("account_key", "some_key");
-    try {
-      // Verify the config in storage options is worked. The message will change.
-      LanceFileWriter.open(filePath, allocator, null, storageOptions);
-    } catch (IOException e) {
-      assertTrue(e.getMessage().contains("Invalid Access Key"));
+      Map<String, String> storageOptions =
+          Map.of("account_name", "some_account", "account_key", "some_key");
+      IOException invalidKey =
+          assertThrows(
+              IOException.class,
+              () -> LanceFileWriter.open(filePath, allocator, null, storageOptions));
+      assertTrue(invalidKey.getMessage().contains("Invalid Access Key"));
     }
   }
 
