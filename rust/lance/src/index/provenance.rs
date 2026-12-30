@@ -51,15 +51,15 @@ pub(super) use fts::{
     is_plain_address_fts, local_build_version, plain_fts_coverage_requires_verification,
     plain_fts_merge_source_coverage, plain_fts_rewrite_candidates,
 };
-pub(crate) use receipt::record_written_coverage;
 use receipt::{
     CoverageComparison, StagedCoverageRecord, check_staged_coverage_record, local_built_coverage,
     read_staged_coverage_record, validate_same_snapshot_fts_record,
     validate_staged_coverage_record, verify_fts_receipt_files,
 };
+pub(crate) use receipt::{STAGED_COVERAGE_FILE, record_written_coverage};
 pub(super) use receipt::{
-    STAGED_COVERAGE_FILE, in_local_optimize_scope, record_built_coverage,
-    record_built_segment_coverage, with_local_optimize_coverage,
+    in_local_optimize_scope, record_built_coverage, record_built_segment_coverage,
+    with_local_optimize_coverage,
 };
 
 use row_id_moves::{
