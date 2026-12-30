@@ -139,6 +139,57 @@ fn resolve_worker_memory_limit_bytes(params: &InvertedIndexParams, num_workers: 
     resolve_build_memory_policy(params, num_workers).worker_memory_limit_bytes
 }
 
+/// Compute pool-backed flush serialization headroom for constrained Linux
+/// cgroups (`< 2 GiB`).
+///
+/// When `policy.single_doc_memory_limit_bytes` is `None` (default constrained
+/// cgroup auto-sizing), `memory.rs` already halved the cgroup's `limit / 4`
+/// worker budget (`total_pool_bytes = limit / 8`), leaving the other half
+/// outside the pool for flush serialization working set. Adding extra headroom
+/// inside that already-halved pool would double-reserve memory and cause
+/// excessive partition flushes.
+///
+/// When an explicit memory cap (`memory_limit_mb` or `LANCE_FTS_PARTITION_SIZE`)
+/// bypasses that `/ 2` division inside a constrained cgroup, reserve flush
+/// working-set headroom directly inside DataFusion's `MemoryReservation` (no
+/// private worker watermark), capped so fixed write buffers never consume more
+/// than `pool_limit / 8` and any single document up to
+/// `pool_limit / num_workers` still fits once sibling workers drain.
+fn resolve_flush_headroom_policy(
+    policy: &memory::FtsBuildMemoryPolicy,
+    pool_limit: MemoryLimit,
+    num_workers: usize,
+) -> memory_pool::FlushHeadroomPolicy {
+    if policy.constrained_cgroup_limit.is_none()
+        || policy.single_doc_memory_limit_bytes.is_none()
+        || num_workers <= 1
+    {
+        return memory_pool::FlushHeadroomPolicy::default();
+    }
+    let max_worker_multiplier = num_workers.saturating_sub(1).min(2);
+    let fixed_bytes = match pool_limit {
+        MemoryLimit::Finite(pool_limit) => {
+            let per_worker_share = pool_limit / num_workers;
+            let single_doc_with_headroom =
+                per_worker_share.saturating_mul(1 + max_worker_multiplier);
+            let slack = pool_limit.saturating_sub(single_doc_with_headroom);
+            let fixed_cap = slack.min(pool_limit / 8);
+            let fixed_raw = policy
+                .write_buffer_bytes
+                .unwrap_or(0)
+                .saturating_add(policy.write_options.posting_batch_bytes as u64);
+            usize::try_from(fixed_raw)
+                .unwrap_or(usize::MAX)
+                .min(fixed_cap)
+        }
+        _ => 0,
+    };
+    memory_pool::FlushHeadroomPolicy {
+        fixed_bytes,
+        max_worker_multiplier,
+    }
+}
+
 /// Merge the workers' leftover tail builders into as few partitions as the
 /// memory budget allows. Folding unconditionally would collapse every build
 /// whose workers never hit the flush threshold into a single partition, which
@@ -1331,35 +1382,8 @@ impl InvertedIndexBuilder {
                 .min((pool_limit / num_workers.max(1)).max(1) as u64),
             _ => policy.worker_memory_limit_bytes,
         };
-        // Inside constrained Linux cgroups (< 2 GiB), reserve flush
-        // serialization working-set headroom directly inside the DataFusion
-        // `MemoryPool` (no private worker watermark): every byte of flush
-        // headroom is tracked by the pool's `MemoryReservation` and sized so
-        // any single document up to `pool_limit / num_workers` still fits once
-        // sibling workers drain.
-        let flush_headroom = if policy.constrained_cgroup_limit.is_some() && num_workers > 1 {
-            let max_worker_multiplier = num_workers.saturating_sub(1).min(2);
-            let fixed_bytes = match pool.memory_limit() {
-                MemoryLimit::Finite(pool_limit) => {
-                    let per_worker_share = pool_limit / num_workers;
-                    let single_doc_with_headroom =
-                        per_worker_share.saturating_mul(1 + max_worker_multiplier);
-                    let slack = pool_limit.saturating_sub(single_doc_with_headroom);
-                    let fixed_raw = policy
-                        .write_buffer_bytes
-                        .unwrap_or(0)
-                        .saturating_add(policy.write_options.posting_batch_bytes as u64);
-                    usize::try_from(fixed_raw).unwrap_or(usize::MAX).min(slack)
-                }
-                _ => 0,
-            };
-            memory_pool::FlushHeadroomPolicy {
-                fixed_bytes,
-                max_worker_multiplier,
-            }
-        } else {
-            memory_pool::FlushHeadroomPolicy::default()
-        };
+        let flush_headroom =
+            resolve_flush_headroom_policy(&policy, pool.memory_limit(), num_workers);
         let broker = FtsMemoryBroker::new_with_flush_headroom(
             pool,
             num_workers,
