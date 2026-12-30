@@ -15,12 +15,14 @@ use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 #[allow(deprecated)]
 use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::Expr;
 use lance_core::datatypes::OnMissing;
 use lance_core::{Error, Result};
+use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
@@ -32,6 +34,7 @@ use crate::index::vector::details::vector_index_distance_scales;
 use crate::io::exec::TakeExec;
 use crate::io::exec::knn::scale_distance;
 
+use super::adopted_index::{AdoptedArms, AdoptedSearch, ServeRule, plan_adopted_arms};
 use super::collector::LsmDataSourceCollector;
 use super::data_source::LsmDataSource;
 use super::generation_read::{GenerationRead, memtable_matches_table};
@@ -93,7 +96,17 @@ impl ProbeBounds {
 ///               KNNExec: base table, k
 ///                        (fast_search[.refine()?]
 ///                         | ANN.refine() + flat tail + overlay correction | flat)
+///         … while the base index trails adopted SSTable fragments, the base splits:
+///         PkBlockFilterExec: block-list                     (base)
+///           UnionExec
+///             KNNExec: base table without the fragments below
+///             AdoptedFragmentKnnExec: per fragment, its SSTable's index (refined),
+///                                     masked by the base's deletions, values taken from base
+///             exact distances of the rows an overlay or a selective filter leaves
 /// ```
+///
+/// See [`super::adopted_index`] for when an adopted fragment is searched
+/// through its SSTable's index.
 ///
 /// # Index-Only Search (fast_search)
 ///
@@ -156,6 +169,8 @@ pub struct LsmVectorSearchPlanner {
     refine_factor: Option<u32>,
     /// See [`Self::with_distance_scale`].
     distance_scale: f32,
+    /// When an adopted fragment is searched through its SSTable's index.
+    adopted_serve_rule: ServeRule,
 }
 
 /// Multiple of the exact distance a flushed generation's `IVF_HNSW_SQ` index
@@ -190,7 +205,7 @@ fn sstable_distance_scale(distance_type: lance_linalg::distance::DistanceType) -
 /// the scanner so the scale follows the index the scanner will use. `None` means the
 /// scanner has nothing to select and searches flat, which reports exact rather
 /// than index-scaled distances.
-async fn usable_vector_index(
+pub(super) async fn usable_vector_index(
     dataset: &Dataset,
     column: &str,
     distance_type: lance_linalg::distance::DistanceType,
@@ -225,7 +240,7 @@ async fn usable_vector_index(
 
 /// How much of the base an index's segments cover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IndexCoverage {
+pub(super) enum IndexCoverage {
     /// Every fragment: an index-only search sees every row.
     Full,
     /// Some fragments, not all: the rest need a flat search.
@@ -244,7 +259,7 @@ enum IndexCoverage {
 /// nothing for those rows. A pre-0.8 segment carries no coverage bitmap, and the
 /// scanner reads unknown coverage as full coverage; this does the same, so those
 /// writers keep the index they always got.
-async fn index_coverage(dataset: &Dataset, name: &str) -> Result<IndexCoverage> {
+pub(super) async fn index_coverage(dataset: &Dataset, name: &str) -> Result<IndexCoverage> {
     let unknown_coverage = dataset
         .load_indices_by_name(name)
         .await?
@@ -331,7 +346,14 @@ impl LsmVectorSearchPlanner {
             ef: None,
             refine_factor: None,
             distance_scale: 1.0,
+            adopted_serve_rule: ServeRule::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_adopted_serve_rule(mut self, rule: ServeRule) -> Self {
+        self.adopted_serve_rule = rule;
+        self
     }
 
     /// Attach an optional prefilter predicate. Every source arm restricts its
@@ -785,10 +807,59 @@ impl LsmVectorSearchPlanner {
                 } else {
                     1.0
                 };
-                scanner.distance_range(
+                let distance_range = (
                     self.distance_range.0.map(|lower| lower / scale),
                     self.distance_range.1.map(|upper| upper / scale),
                 );
+                // Adopted fragments the index does not cover yet are searched
+                // through their SSTables' indexes rather than flat.
+                let output_schema =
+                    canonical_output_schema(projection, &self.base_schema, &self.pk_columns, true)?;
+                let adopted = if indexed {
+                    AdoptedArms::default()
+                } else {
+                    plan_adopted_arms(&AdoptedSearch {
+                        base: dataset,
+                        vector_column: &self.vector_column,
+                        distance_type: self.distance_type,
+                        base_index: index_name.as_deref(),
+                        coverage,
+                        query: query_arr.clone(),
+                        fetch_k: k,
+                        refine_factor: refine_factor.unwrap_or(1),
+                        ef: indexed_arm_ef(self.ef, requested_k, k, refine_factor),
+                        probe_bounds,
+                        filter: self.filter.as_ref(),
+                        distance_range,
+                        scale,
+                        columns: cols.clone(),
+                        output_schema: output_schema.clone(),
+                        session: self.session.as_ref(),
+                        store_params: self.store_params.as_ref(),
+                        sstable_cache: self.sstable_cache.as_ref(),
+                        warmer: self.warmer.as_ref(),
+                        serve_rule: self.adopted_serve_rule,
+                    })
+                    .await?
+                };
+                if !adopted.excluded.is_empty() {
+                    let scope: Vec<Fragment> = dataset
+                        .fragments()
+                        .iter()
+                        .filter(|fragment| !adopted.excluded.contains(fragment.id as u32))
+                        .cloned()
+                        .collect();
+                    if scope.is_empty() {
+                        // The adopted arms took over every base fragment, and
+                        // a filter may have left them nothing to search.
+                        return match adopted.plans.is_empty() {
+                            true => Ok(Arc::new(EmptyExec::new(output_schema))),
+                            false => Ok(UnionExec::try_new(adopted.plans)?),
+                        };
+                    }
+                    scanner.with_fragments(scope);
+                }
+                scanner.distance_range(distance_range.0, distance_range.1);
                 if let Some(minimum_nprobes) = probe_bounds.minimum_nprobes {
                     scanner.minimum_nprobes(minimum_nprobes);
                 }
@@ -820,7 +891,13 @@ impl LsmVectorSearchPlanner {
                         scanner.use_index(false);
                     }
                 }
-                scale_distance(scanner.create_plan().await?, scale)
+                let base_arm = scale_distance(scanner.create_plan().await?, scale)?;
+                if adopted.plans.is_empty() {
+                    return Ok(base_arm);
+                }
+                let mut arms = vec![project_to_canonical(base_arm, &output_schema)?];
+                arms.extend(adopted.plans);
+                Ok(UnionExec::try_new(arms)?)
             }
             LsmDataSource::SsTable { path, .. } => {
                 let dataset = open_sstable(

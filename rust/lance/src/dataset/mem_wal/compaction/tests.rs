@@ -12,10 +12,14 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use chrono::Utc;
+use datafusion::common::ScalarValue;
+use datafusion::execution::TaskContext;
+use datafusion::physical_plan::{ExecutionPlan, displayable};
 use futures::TryStreamExt;
 use lance_arrow::json::{JsonArray, json_field};
 use lance_core::datatypes::BlobKind;
 use lance_core::{Error, ROW_ID};
+use lance_datafusion::utils::ROWS_SCANNED_METRIC;
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::mem_wal::{CompactedSsTable, SsTable};
@@ -28,6 +32,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::dataset::cleanup::{CleanupPolicyBuilder, RemovalStats, cleanup_old_versions};
+use crate::dataset::mem_wal::scanner::{LsmDataSourceCollector, LsmPointLookupPlanner};
 use crate::dataset::mem_wal::util::sstable_uri;
 use crate::dataset::mem_wal::{
     DatasetMemWalExt, LsmScanner, ShardManifestStore, ShardWriterConfig, WalTailer,
@@ -926,6 +931,70 @@ async fn test_adopts_compatible_btree_segment() {
         batch["id"].as_primitive::<Int32Type>().values().to_vec(),
         vec![4]
     );
+}
+
+/// Rows `node` and every node below it report reading.
+fn rows_scanned(node: &Arc<dyn ExecutionPlan>) -> usize {
+    let own = node
+        .metrics()
+        .and_then(|metrics| metrics.sum_by_name(ROWS_SCANNED_METRIC))
+        .map_or(0, |count| count.as_usize());
+    own + node.children().into_iter().map(rows_scanned).sum::<usize>()
+}
+
+/// A key lookup finds a row of an adopted fragment through the key index
+/// segment adopted with it, reading only that row.
+#[tokio::test]
+async fn test_key_lookup_reads_an_adopted_fragment_through_its_segment() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["id"],
+        IndexType::BTree,
+        Some("id_idx".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    base.update_mem_wal_maintained_indexes(Some(vec!["id_idx".to_string()]))
+        .await
+        .unwrap();
+    let rows: Vec<_> = (3..=202).map(|id| (id, Some("gen1"))).collect();
+    let gen1 = fixture.sstable(1, &rows).await;
+    let outcome = fixture.compact(vec![gen1]).await.unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.adopted_index_segments, 1);
+
+    let base = fixture.base().await;
+    let planner = LsmPointLookupPlanner::new(
+        LsmDataSourceCollector::new(base.clone(), vec![]),
+        vec!["id".to_string()],
+        Arc::new(ArrowSchema::from(base.schema())),
+    )
+    .unwrap();
+    let plan = planner
+        .plan_lookup(&[ScalarValue::Int32(Some(150))], None)
+        .await
+        .unwrap();
+    let batches: Vec<RecordBatch> = plan
+        .execute(0, Arc::new(TaskContext::default()))
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let text = displayable(plan.as_ref()).indent(true).to_string();
+    assert_eq!(
+        batches
+            .iter()
+            .flat_map(|batch| batch["id"].as_primitive::<Int32Type>().values().to_vec())
+            .collect::<Vec<_>>(),
+        vec![150],
+        "{text}"
+    );
+    assert_eq!(rows_scanned(&plan), 1, "{text}");
 }
 
 #[tokio::test]
@@ -4288,6 +4357,21 @@ async fn test_adopted_fts_segments_merge_with_each_other_and_the_base() {
         assert_eq!(stats.adopted_index_segments, 1);
     }
     let base = fixture.base().await;
+    // Every fragment is searched through a segment: none is read flat.
+    let plan = LsmScanner::latest(base.clone())
+        .await
+        .unwrap()
+        .full_text_search(
+            FullTextSearchQuery::new("gen2_4".to_string())
+                .with_columns(&["name".to_string()])
+                .unwrap(),
+        )
+        .unwrap()
+        .create_plan()
+        .await
+        .unwrap();
+    let text = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(!text.contains("FlatMatch"), "{text}");
     let segments = base.load_indices_by_name("name_fts").await.unwrap();
     assert_eq!(segments.len(), 3);
     assert_eq!(

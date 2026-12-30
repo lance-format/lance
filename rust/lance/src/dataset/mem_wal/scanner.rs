@@ -37,6 +37,7 @@ use datafusion::common::ToDFSchema;
 use datafusion::prelude::{Expr, SessionContext};
 use lance_core::{Error, Result};
 
+mod adopted_index;
 mod block_list;
 mod builder;
 mod collector;
