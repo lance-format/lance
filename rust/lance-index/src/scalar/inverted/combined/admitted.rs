@@ -171,7 +171,7 @@ fn validate_columns(
             }
         }
     }
-    AdmittedBudgetIdentity::from_store(first_index.store.as_ref())
+    AdmittedBudgetIdentity::from_store(first_index.live_store()?.as_ref())
         .ok_or_else(|| Error::internal("admitted BM25F segment is missing its budget identity"))
 }
 

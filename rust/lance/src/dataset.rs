@@ -75,7 +75,7 @@ pub mod delta;
 pub mod expire;
 pub mod files;
 pub mod fragment;
-mod fragment_pruning;
+pub(crate) mod fragment_pruning;
 pub(crate) mod fragment_slice;
 mod hash_joiner;
 pub mod index;
@@ -96,7 +96,9 @@ pub use snapshot_identity::SnapshotIdentity;
 mod staged;
 pub mod statistics;
 mod take;
-pub use staged::{StagedCommitBuilder, StagedTransaction, StagedUpdateBuilder};
+pub use staged::{
+    StagedCommitBuilder, StagedMergeInsertBuilder, StagedTransaction, StagedUpdateBuilder,
+};
 
 /// Transaction definitions for updating datasets
 ///
@@ -294,6 +296,9 @@ pub struct Dataset {
     /// Pin successful FTS coverage verification across planning and execution.
     /// A build's historical transaction may disappear while a query is running.
     pub(crate) fts_coverage_withdrawals: Arc<crate::index::provenance::FtsCoverageCache>,
+    /// Pin legacy row-ID-domain scalar/FTS staleness verification across
+    /// planning, visibility, and execution on this snapshot.
+    pub(crate) legacy_row_id_coverage: Arc<crate::index::provenance::LegacyRowIdCoverageCache>,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
     /// Index metadata held in memory for an uncommitted staged dataset.
@@ -602,6 +607,7 @@ impl Dataset {
             index_cache,
             opened_vector_indices: Arc::default(),
             fts_coverage_withdrawals: Arc::default(),
+            legacy_row_id_coverage: Arc::default(),
             filter_schema: Default::default(),
             staged_indices: None,
         }
@@ -675,6 +681,7 @@ impl Dataset {
     fn reset_snapshot_caches(&mut self) {
         self.opened_vector_indices = Arc::default();
         self.fts_coverage_withdrawals = Arc::default();
+        self.legacy_row_id_coverage = Arc::default();
         self.filter_schema = Default::default();
     }
 
@@ -1713,13 +1720,25 @@ impl Dataset {
         build_config: &ManifestBuildConfig,
         commit_config: &CommitConfig,
     ) -> Result<()> {
-        self.apply_commit_with_options(
+        self.apply_commit_with_local_built(transaction, build_config, commit_config, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn apply_commit_with_local_built(
+        &mut self,
+        transaction: Transaction,
+        build_config: &ManifestBuildConfig,
+        commit_config: &CommitConfig,
+        local_built_indices: Vec<lance_table::format::IndexMetadata>,
+    ) -> Result<()> {
+        self.apply_commit_with_options_and_local_built(
             transaction,
             CommitTransactionOptions::new(
                 build_config,
                 commit_config,
                 self.table_state.manifest_location.naming_scheme,
             ),
+            local_built_indices,
         )
         .await
     }
@@ -1768,15 +1787,37 @@ impl Dataset {
         transaction: Transaction,
         options: CommitTransactionOptions<'_>,
     ) -> Result<()> {
+        self.apply_commit_with_options_and_local_built(transaction, options, Vec::new())
+            .await
+    }
+
+    async fn apply_commit_with_options_and_local_built(
+        &mut self,
+        transaction: Transaction,
+        options: CommitTransactionOptions<'_>,
+        local_built_indices: Vec<lance_table::format::IndexMetadata>,
+    ) -> Result<()> {
         // Keep the retry and rebase state machine out of every caller's future.
-        let (manifest, manifest_location) = Box::pin(commit_transaction(
-            self,
-            self.table_state.storage.as_ref(),
-            self.table_state.commit_handler.as_ref(),
-            &transaction,
-            options,
-        ))
-        .await?;
+        let (manifest, manifest_location) = if local_built_indices.is_empty() {
+            Box::pin(commit_transaction(
+                self,
+                self.table_state.storage.as_ref(),
+                self.table_state.commit_handler.as_ref(),
+                &transaction,
+                options,
+            ))
+            .await?
+        } else {
+            Box::pin(crate::io::commit::commit_transaction_with_local_built(
+                self,
+                self.table_state.storage.as_ref(),
+                self.table_state.commit_handler.as_ref(),
+                &transaction,
+                options,
+                local_built_indices,
+            ))
+            .await?
+        };
 
         self.set_manifest(Arc::new(manifest), manifest_location);
 

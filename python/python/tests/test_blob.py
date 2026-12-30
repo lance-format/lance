@@ -2438,7 +2438,7 @@ def test_add_columns_blob_v2_checkpoint_resume(tmp_path, add_columns_blob_datase
             raise RuntimeError("interrupted blob UDF")
         return pa.record_batch([pc.struct_field(batch["blob"], "kind")], schema=output)
 
-    with pytest.raises(OSError, match="interrupted blob UDF"):
+    with pytest.raises(RuntimeError, match="interrupted blob UDF"):
         ds.add_columns(blob_kind, batch_size=1)
     ds.add_columns(blob_kind, batch_size=1)
     assert calls == [0, 1, 2, 3, 3, 4, 5]
@@ -2559,7 +2559,7 @@ def test_blob_extension_add_columns_batch_udf_failure_cleans_files(tmp_path):
             ["blob"],
         )
 
-    with pytest.raises(OSError, match="udf failed after first fragment"):
+    with pytest.raises(RuntimeError, match="udf failed after first fragment"):
         ds.add_columns(fail_on_second_fragment, read_columns=["id"], batch_size=4)
 
     assert call_count == 2

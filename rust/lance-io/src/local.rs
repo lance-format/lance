@@ -477,6 +477,11 @@ impl LocalObjectReader {
         .await?
     }
 
+    fn stream_chunk_size(&self) -> usize {
+        // Each chunk schedules a blocking read. Amortize that cost for small block hints.
+        self.block_size.max(64 * 1024)
+    }
+
     fn get_range_u64_inner(
         &self,
         range: Range<u64>,
@@ -651,7 +656,7 @@ impl Reader for LocalObjectReader {
                 self.path.clone(),
                 self.io_tracker.clone(),
                 0..size,
-                self.block_size.max(8 * 1024),
+                self.stream_chunk_size(),
             ))
         })
     }
@@ -664,7 +669,7 @@ impl Reader for LocalObjectReader {
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
-        let chunk_size = self.block_size.max(8 * 1024);
+        let chunk_size = self.stream_chunk_size();
         Box::pin(async move {
             range_length(&range)?;
             Ok(stream_local_range(
@@ -723,6 +728,40 @@ impl Writer for tokio::fs::File {
 mod tests {
     use super::*;
     use crate::storage::Storage;
+    use futures::TryStreamExt;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::default(Storage::local(), 64 * 1024)]
+    #[case::above_floor(Storage::local().with_block_size(128 * 1024), 128 * 1024)]
+    #[tokio::test]
+    async fn test_stream_chunk_size(#[case] store: Storage, #[case] chunk_size: usize) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let data: Vec<_> = (0..chunk_size + 3).map(|i| (i % 251) as u8).collect();
+        std::fs::write(file.path(), &data).unwrap();
+        let path = Path::from_filesystem_path(file.path()).unwrap();
+        let reader = store.open(&path).await.unwrap();
+        assert_eq!(reader.block_size(), store.block_size());
+
+        // Leave a three-byte tail for the whole file and a one-byte tail for the range.
+        let whole = reader.get_stream().await.unwrap();
+        let range = reader
+            .get_range_stream_u64(1..(data.len() - 1) as u64)
+            .await
+            .unwrap();
+        assert_eq!(store.io_stats_snapshot().read_iops, 0);
+
+        for (mut stream, bytes) in [(whole, &data[..]), (range, &data[1..data.len() - 1])] {
+            for expected in bytes.chunks(chunk_size) {
+                let before = store.io_stats_snapshot().read_iops;
+                let chunk = stream.try_next().await.unwrap().unwrap();
+                assert_eq!(chunk.len(), expected.len());
+                assert_eq!(chunk.as_ref(), expected);
+                assert_eq!(store.io_stats_snapshot().read_iops, before + 1);
+            }
+            assert!(stream.try_next().await.unwrap().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn test_get_range_cached_and_eof() {

@@ -732,17 +732,22 @@ async fn eval_search(
     metrics: &dyn MetricsCollector,
     track_nulls: bool,
 ) -> Result<EvaluatedIndexExpr> {
-    let index = index_loader
-        .load_index(&search.column, &search.index_name, metrics)
-        .await?;
+    let io_stats = metrics.io_stats().map(|stats| stats.recorder());
+    let index = crate::scalar::lance_format::scope_index_io_stats(
+        io_stats.clone(),
+        index_loader.load_index(&search.column, &search.index_name, metrics),
+    )
+    .await?;
     metrics.record_scalar_index_evaluation();
-    let search_result = index
-        .search_with_options(
+    let search_result = crate::scalar::lance_format::scope_index_io_stats(
+        io_stats,
+        index.search_with_options(
             search.query.as_ref(),
             SearchOptions::default().with_track_nulls(track_nulls),
             metrics,
-        )
-        .await?;
+        ),
+    )
+    .await?;
     // Leave address-domain results as-is and tag row-id-domain results
     // accordingly; domain reconciliation happens when combining mismatched
     // siblings in `eval_and` / `eval_or`.

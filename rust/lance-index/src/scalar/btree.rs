@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-pub use lance_datafusion::OrderableScalarValue;
+pub use lance_datafusion_exec::OrderableScalarValue;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_record_batch_async};
 use lance_index_core::scalar::OrderedScalarIndex;
@@ -1834,8 +1834,9 @@ impl BTreeIndex {
         evaluate: &mut (impl FnMut(&FlatIndex, Q) -> Result<T> + Send),
     ) -> Result<Vec<T>> {
         let mut results = Vec::with_capacity(missing.len());
+        let io_stats = metrics.io_stats().map(|s| s.recorder());
         for chunk in missing.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
-            let reader = index_reader.get().await?;
+            let reader = index_reader.get_with_io_stats(io_stats.clone()).await?;
             // Held until the chunk's pages are evaluated and dropped.
             let _reservation = reserve_index_load(metrics, || {
                 let pages = chunk
@@ -1958,7 +1959,9 @@ impl BTreeIndex {
         index_reader: LazyIndexReader,
         metrics: &dyn MetricsCollector,
     ) -> Result<FlatIndex> {
-        let index_reader = index_reader.get().await?;
+        let index_reader = index_reader
+            .get_with_io_stats(metrics.io_stats().map(|s| s.recorder()))
+            .await?;
         let serialized_page = index_reader
             .read_record_batch(page_number as u64, self.batch_size)
             .await?;

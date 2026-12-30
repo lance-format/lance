@@ -64,7 +64,7 @@ use datafusion::physical_plan::replace_children_if_necessary;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
 use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion_physical_expr::{
     DynamicFilterTracking, LexOrdering, PhysicalExpr, PhysicalSortExpr,
@@ -302,20 +302,46 @@ impl TopKLateMaterialization {
         narrow.with_row_last_updated_at_version = full.with_row_last_updated_at_version;
         narrow.with_row_created_at_version = full.with_row_created_at_version;
         narrow.blob_handling = full.blob_handling.clone();
-        let narrow_read = read.with_projection(narrow).map_err(|e| e.to_string())?;
-        let mut input: Arc<dyn ExecutionPlan> = Arc::new(narrow_read);
-        for node in chain.iter().rev() {
-            input = rebuild(node, input)?;
-        }
-        let input =
-            with_field_metadata(input, &sort.input().schema()).map_err(|e| e.to_string())?;
+        let narrow_read = Arc::new(read.with_projection(narrow).map_err(|e| e.to_string())?);
+        let build_input =
+            |read_exec: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>, String> {
+                let mut input = read_exec;
+                for node in chain.iter().rev() {
+                    input = rebuild(node, input)?;
+                }
+                with_field_metadata(input, &sort.input().schema()).map_err(|e| e.to_string())
+            };
+        let input = build_input(narrow_read.clone())?;
 
         let schema = input.schema();
-        let mut top: Arc<dyn ExecutionPlan> = Arc::new(
-            SortExec::new(rebind(sort.expr(), &schema)?, input)
+        let new_sort_expr = rebind(sort.expr(), &schema)?;
+        let mut new_sort = SortExec::new(new_sort_expr.clone(), input)
+            .with_preserve_partitioning(sort.preserve_partitioning())
+            .with_fetch(sort.fetch());
+        let produced_dynamic_filter = |plan: &dyn ExecutionPlan| {
+            plan.dynamic_expressions_produced()
+                .into_iter()
+                .find_map(|expr| {
+                    (expr as Arc<dyn std::any::Any + Send + Sync>)
+                        .downcast::<DynamicFilterPhysicalExpr>()
+                        .ok()
+                })
+        };
+        if let Some(old_df) = produced_dynamic_filter(sort)
+            && let Some(old_id) = old_df.expression_id()
+            && let Some(new_df) = produced_dynamic_filter(&new_sort)
+            && let Some(rebound_read) = narrow_read
+                .with_rebound_dynamic_filter(old_id, &new_df)
+                .map_err(|e| e.to_string())?
+        {
+            let rebound_input = build_input(Arc::new(rebound_read))?;
+            new_sort = SortExec::new(new_sort_expr, rebound_input)
                 .with_preserve_partitioning(sort.preserve_partitioning())
-                .with_fetch(sort.fetch()),
-        );
+                .with_fetch(sort.fetch())
+                .with_dynamic_filter_expr(new_df)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut top: Arc<dyn ExecutionPlan> = Arc::new(new_sort);
         if let Some(merge) = merge {
             top = Arc::new(
                 SortPreservingMergeExec::new(rebind(merge.expr(), &schema)?, top)

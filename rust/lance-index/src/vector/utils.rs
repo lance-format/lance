@@ -4,8 +4,9 @@
 use crate::vector::storage::VectorStore;
 use arrow::{
     array::{ArrayData, make_array},
-    buffer::Buffer,
+    buffer::{BooleanBuffer, Buffer, NullBuffer},
     compute::cast,
+    util::bit_chunk_iterator::BitChunks,
 };
 use arrow_array::ArrowPrimitiveType;
 use arrow_array::types::{Float16Type, Float32Type, Float64Type};
@@ -429,6 +430,19 @@ pub fn is_finite(fsl: &FixedSizeListArray) -> BooleanArray {
     }
 }
 
+/// Returns `true` if all `len` bits starting at `start` in `nulls` are valid.
+///
+/// Reads 64-bit chunks directly from the underlying bitmap buffer to avoid
+/// per-row `NullBuffer::slice` refcount contention across rayon workers, and
+/// short-circuits on the first chunk containing a null bit.
+#[inline]
+fn all_bits_set(nulls: &NullBuffer, start: usize, len: usize) -> bool {
+    let chunks = BitChunks::new(nulls.buffer().as_slice(), nulls.offset() + start, len);
+    let rem_len = chunks.remainder_len();
+    let rem_ok = rem_len == 0 || chunks.remainder_bits() == (1u64 << rem_len) - 1;
+    chunks.iter().all(|chunk| chunk == u64::MAX) && rem_ok
+}
+
 /// Finite check for a float child type. Works on the flat values buffer by
 /// index instead of slicing an array per row, and reduces each row without
 /// short-circuiting so the loop compiles to a branchless SIMD reduction.
@@ -439,25 +453,56 @@ where
     let dim = fsl.value_length() as usize;
     let values = fsl.values().as_primitive::<T>();
     let data = values.values();
-    let child_nulls = values.nulls();
-    collect_rows_par(fsl.len(), dim * size_of::<T::Native>(), |row| {
-        let start = row * dim;
-        fsl.is_valid(row)
-            && child_nulls.is_none_or(|n| (start..start + dim).all(|i| n.is_valid(i)))
-            && data[start..start + dim]
+    let parent_nulls = fsl.nulls().filter(|n| n.null_count() > 0);
+    let child_nulls = values.nulls().filter(|n| n.null_count() > 0);
+    let row_bytes = dim * size_of::<T::Native>();
+    match (parent_nulls, child_nulls) {
+        (None, None) => collect_rows_par(fsl.len(), row_bytes, |row| {
+            let start = row * dim;
+            data[start..start + dim]
                 .iter()
                 .fold(true, |acc, v| acc & v.is_finite())
-    })
+        }),
+        (Some(parent), None) => collect_rows_par(fsl.len(), row_bytes, |row| {
+            let start = row * dim;
+            parent.is_valid(row)
+                && data[start..start + dim]
+                    .iter()
+                    .fold(true, |acc, v| acc & v.is_finite())
+        }),
+        (None, Some(child)) => collect_rows_par(fsl.len(), row_bytes, |row| {
+            let start = row * dim;
+            all_bits_set(child, start, dim)
+                && data[start..start + dim]
+                    .iter()
+                    .fold(true, |acc, v| acc & v.is_finite())
+        }),
+        (Some(parent), Some(child)) => collect_rows_par(fsl.len(), row_bytes, |row| {
+            let start = row * dim;
+            parent.is_valid(row)
+                && all_bits_set(child, start, dim)
+                && data[start..start + dim]
+                    .iter()
+                    .fold(true, |acc, v| acc & v.is_finite())
+        }),
+    }
 }
 
 /// Non-float child type: finiteness is not meaningful, only nulls count.
 fn is_finite_by_nulls(fsl: &FixedSizeListArray) -> BooleanArray {
     let dim = fsl.value_length() as usize;
-    let child_nulls = fsl.values().nulls();
-    collect_rows_par(fsl.len(), dim, |row| {
-        let start = row * dim;
-        fsl.is_valid(row) && child_nulls.is_none_or(|n| (start..start + dim).all(|i| n.is_valid(i)))
-    })
+    let parent_nulls = fsl.nulls().filter(|n| n.null_count() > 0);
+    let child_nulls = fsl.values().nulls().filter(|n| n.null_count() > 0);
+    match (parent_nulls, child_nulls) {
+        (None, None) => BooleanArray::new(BooleanBuffer::new_set(fsl.len()), None),
+        (Some(parent), None) => BooleanArray::new(parent.inner().clone(), None),
+        (None, Some(child)) => {
+            collect_rows_par(fsl.len(), dim, |row| all_bits_set(child, row * dim, dim))
+        }
+        (Some(parent), Some(child)) => collect_rows_par(fsl.len(), dim, |row| {
+            parent.is_valid(row) && all_bits_set(child, row * dim, dim)
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -771,6 +816,277 @@ mod tests {
         let values = Float32Array::from(Vec::<f32>::new());
         let fsl = FixedSizeListArray::try_new_from_values(values, 4).unwrap();
         assert!(is_finite(&fsl).is_empty());
+    }
+
+    #[test]
+    fn test_is_finite_zero_dim() {
+        let field = Arc::new(Field::new("item", DataType::Float32, true));
+        let fsl = FixedSizeListArray::try_new(
+            field.clone(),
+            0,
+            Arc::new(Float32Array::from(Vec::<f32>::new())),
+            None,
+        )
+        .unwrap();
+        assert!(is_finite(&fsl).is_empty());
+
+        let row_nulls = NullBuffer::from(vec![true, false, true]);
+        let fsl_with_rows = FixedSizeListArray::try_new(
+            field,
+            0,
+            Arc::new(Float32Array::from(Vec::<f32>::new())),
+            Some(row_nulls),
+        )
+        .unwrap();
+        assert_eq!(mask(&fsl_with_rows), vec![true, false, true]);
+
+        let u8_field = Arc::new(Field::new("item", DataType::UInt8, true));
+        let u8_fsl = FixedSizeListArray::try_new(
+            u8_field,
+            0,
+            Arc::new(UInt8Array::from(Vec::<u8>::new())),
+            Some(NullBuffer::from(vec![false, true])),
+        )
+        .unwrap();
+        assert_eq!(mask(&u8_fsl), vec![false, true]);
+    }
+
+    #[test]
+    fn test_is_finite_all_valid_null_buffers() {
+        let rows = 10;
+        let dim = 13;
+        let n = rows * dim;
+        let all_valid_parent = NullBuffer::new_valid(rows);
+        let all_valid_child = NullBuffer::new_valid(n);
+
+        // Float32 with all-valid parent and child NullBuffers.
+        let mut data = vec![1.0_f32; n];
+        data[3 * dim + 7] = f32::NAN;
+        let f32_values = Float32Array::new(data.into(), Some(all_valid_child.clone()));
+        let f32_fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            dim as i32,
+            Arc::new(f32_values),
+            Some(all_valid_parent.clone()),
+        )
+        .unwrap();
+        let mut expected = vec![true; rows];
+        expected[3] = false;
+        assert_eq!(mask(&f32_fsl), expected);
+
+        // Non-float (UInt8 and Int8) with all-valid NullBuffers.
+        let u8_values = UInt8Array::new(vec![1u8; n].into(), Some(all_valid_child.clone()));
+        let u8_fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::UInt8, true)),
+            dim as i32,
+            Arc::new(u8_values),
+            Some(all_valid_parent.clone()),
+        )
+        .unwrap();
+        assert_eq!(mask(&u8_fsl), vec![true; rows]);
+
+        let i8_values = Int8Array::new(vec![-1i8; n].into(), Some(all_valid_child));
+        let i8_fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Int8, true)),
+            dim as i32,
+            Arc::new(i8_values),
+            Some(all_valid_parent),
+        )
+        .unwrap();
+        assert_eq!(mask(&i8_fsl), vec![true; rows]);
+    }
+
+    #[test]
+    fn test_is_finite_non_float_parent_nulls_only_sliced() {
+        let dim = 13;
+        let rows = 8;
+        let values = UInt8Array::from(vec![7u8; rows * dim]);
+        let row_nulls = NullBuffer::from(vec![true, false, true, true, false, false, true, true]);
+        let fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::UInt8, true)),
+            dim as i32,
+            Arc::new(values),
+            Some(row_nulls),
+        )
+        .unwrap();
+        let sliced = fsl.slice(2, 5);
+        assert_eq!(mask(&sliced), vec![true, true, false, false, true]);
+        assert_eq!(is_finite(&sliced).null_count(), 0);
+    }
+
+    #[test]
+    fn test_is_finite_child_nulls_unaligned_and_sliced() {
+        // Test dims that span partial words, exact bytes, and multiple u64 words.
+        for dim in [13usize, 24, 128] {
+            let rows = 11;
+            let n = rows * dim;
+            let mut expected = vec![true; rows];
+            let mut child_vals: Vec<Option<f32>> = vec![Some(1.0); n];
+            // Put nulls at word boundary edges and mid-row positions.
+            for (row, col) in [(0, 0), (2, dim - 1), (5, dim / 2), (9, 0)] {
+                child_vals[row * dim + col] = None;
+                expected[row] = false;
+            }
+            // Combine with parent null and non-finite float values.
+            let mut parent_valid = vec![true; rows];
+            parent_valid[4] = false;
+            expected[4] = false;
+            child_vals[7 * dim + (dim - 1)] = Some(f32::NEG_INFINITY);
+            expected[7] = false;
+
+            let fsl = FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+                Arc::new(Float32Array::from(child_vals)),
+                Some(NullBuffer::from(parent_valid)),
+            )
+            .unwrap();
+            assert_eq!(mask(&fsl), expected, "full dim={dim}");
+            // Non-zero slice offsets exercise non-byte-aligned child bit offsets.
+            for (off, len) in [(1, 6), (2, 7), (3, 5)] {
+                assert_eq!(
+                    mask(&fsl.slice(off, len)),
+                    expected[off..off + len].to_vec(),
+                    "sliced dim={dim} off={off} len={len}"
+                );
+            }
+        }
+    }
+
+    /// Reference bit-by-bit implementation matching pre-fast-path semantics.
+    fn is_finite_reference(fsl: &FixedSizeListArray) -> BooleanArray {
+        let dim = fsl.value_length() as usize;
+        let values = fsl.values();
+        let child_nulls = values.nulls();
+        let out: Vec<bool> = (0..fsl.len())
+            .map(|row| {
+                let start = row * dim;
+                let nulls_ok = fsl.is_valid(row)
+                    && child_nulls.is_none_or(|n| (start..start + dim).all(|i| n.is_valid(i)));
+                if !nulls_ok {
+                    return false;
+                }
+                match values.data_type() {
+                    DataType::Float16 => values.as_primitive::<Float16Type>().values()
+                        [start..start + dim]
+                        .iter()
+                        .all(|v| v.is_finite()),
+                    DataType::Float32 => values.as_primitive::<Float32Type>().values()
+                        [start..start + dim]
+                        .iter()
+                        .all(|v| v.is_finite()),
+                    DataType::Float64 => values.as_primitive::<Float64Type>().values()
+                        [start..start + dim]
+                        .iter()
+                        .all(|v| v.is_finite()),
+                    _ => true,
+                }
+            })
+            .collect();
+        BooleanArray::from(out)
+    }
+
+    #[test]
+    fn test_is_finite_matches_reference_randomized() {
+        let mut rng = SmallRng::seed_from_u64(42);
+        for dim in [0usize, 1, 7, 13, 24, 63, 64, 65, 128] {
+            let rows = 20;
+            let n = rows * dim;
+            for (parent_mode, child_mode) in [
+                (0, 0), // none / none
+                (1, 1), // all-valid nullbuf / all-valid nullbuf
+                (2, 0), // sparse parent / none
+                (0, 2), // none / sparse child
+                (2, 2), // sparse parent / sparse child
+            ] {
+                let parent_nulls = match parent_mode {
+                    0 => None,
+                    1 => Some(NullBuffer::new_valid(rows)),
+                    _ => Some(NullBuffer::from_iter(
+                        (0..rows).map(|_| rng.random_bool(0.85)),
+                    )),
+                };
+                let child_nulls = match child_mode {
+                    0 => None,
+                    1 => Some(NullBuffer::new_valid(n)),
+                    _ => Some(NullBuffer::from_iter((0..n).map(|_| rng.random_bool(0.98)))),
+                };
+
+                // Float32
+                let f32_data: Vec<f32> = (0..n)
+                    .map(|_| match rng.random_range(0..100) {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => f32::NEG_INFINITY,
+                        _ => rng.random_range(-10.0..10.0),
+                    })
+                    .collect();
+                let f32_fsl = FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    dim as i32,
+                    Arc::new(Float32Array::new(f32_data.into(), child_nulls.clone())),
+                    parent_nulls.clone(),
+                )
+                .unwrap();
+                assert_eq!(is_finite(&f32_fsl), is_finite_reference(&f32_fsl));
+                if f32_fsl.len() >= 14 {
+                    assert_eq!(
+                        is_finite(&f32_fsl.slice(3, 11)),
+                        is_finite_reference(&f32_fsl.slice(3, 11))
+                    );
+                }
+
+                // Float16
+                let f16_data: Vec<f16> = (0..n)
+                    .map(|_| match rng.random_range(0..100) {
+                        0 => f16::NAN,
+                        1 => f16::INFINITY,
+                        _ => f16::from_f32(1.0),
+                    })
+                    .collect();
+                let f16_fsl = FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Float16, true)),
+                    dim as i32,
+                    Arc::new(Float16Array::new(f16_data.into(), child_nulls.clone())),
+                    parent_nulls.clone(),
+                )
+                .unwrap();
+                assert_eq!(is_finite(&f16_fsl), is_finite_reference(&f16_fsl));
+
+                // Float64
+                let f64_data: Vec<f64> = (0..n)
+                    .map(|_| match rng.random_range(0..100) {
+                        0 => f64::NAN,
+                        1 => f64::NEG_INFINITY,
+                        _ => 2.0,
+                    })
+                    .collect();
+                let f64_fsl = FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Float64, true)),
+                    dim as i32,
+                    Arc::new(Float64Array::new(f64_data.into(), child_nulls.clone())),
+                    parent_nulls.clone(),
+                )
+                .unwrap();
+                assert_eq!(is_finite(&f64_fsl), is_finite_reference(&f64_fsl));
+
+                // UInt8
+                let u8_fsl = FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::UInt8, true)),
+                    dim as i32,
+                    Arc::new(UInt8Array::new(vec![1u8; n].into(), child_nulls)),
+                    parent_nulls,
+                )
+                .unwrap();
+                assert_eq!(is_finite(&u8_fsl), is_finite_reference(&u8_fsl));
+                if u8_fsl.len() >= 14 {
+                    assert_eq!(
+                        is_finite(&u8_fsl.slice(3, 11)),
+                        is_finite_reference(&u8_fsl.slice(3, 11))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

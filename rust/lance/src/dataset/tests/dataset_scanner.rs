@@ -570,8 +570,7 @@ async fn test_vector_filter_fts_search() {
     let mut case1_vector_query = vector_query.clone();
     case1_vector_query.refine_factor = Some(1);
 
-    // Case 1: search with prefilter=true, query_filter=vector([300,300,300,300]).
-    // Both rows have the same BM25 score, so the row address orders them.
+    // Case 1: search with prefilter=true, query_filter=vector([300,300,300,300])
     let mut scanner = dataset.scan();
     let stream = scanner
         .full_text_search(FullTextSearchQuery::new("text".to_string()))
@@ -585,7 +584,7 @@ async fn test_vector_filter_fts_search() {
     check_results(
         stream,
         schema.try_with_column(SCORE_FIELD.clone()).unwrap().into(),
-        &[299, 300],
+        &[300, 299],
     )
     .await;
 

@@ -1251,7 +1251,7 @@ fn miniblock_levels_reject_non_wrapped_count_mismatch() {
     let error =
         DecodeMiniBlockTask::resolve_num_levels(Some(&decompressor), Some(&frame), None, None, 7)
             .unwrap_err();
-    assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
     assert!(error.to_string().contains("not congruent modulo 65536"));
 }
 
@@ -1271,11 +1271,97 @@ fn miniblock_levels_reject_cross_stream_count_disagreement() {
         7,
     )
     .unwrap_err();
-    assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
     assert!(
         error
             .to_string()
             .contains("structural streams disagree on the level count")
+    );
+}
+
+#[rstest]
+#[case::rep_codec_without_payload(true, false, false, false, "repetition")]
+#[case::rep_payload_without_codec(false, true, false, false, "repetition")]
+#[case::def_codec_without_payload(false, false, true, false, "definition")]
+#[case::def_payload_without_codec(false, false, false, true, "definition")]
+fn miniblock_levels_reject_codec_payload_presence_disagreement(
+    #[case] has_rep_codec: bool,
+    #[case] has_rep_payload: bool,
+    #[case] has_def_codec: bool,
+    #[case] has_def_payload: bool,
+    #[case] stream: &str,
+) {
+    let decompressor = ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 16 });
+    let frame = LanceBuffer::reinterpret_vec(vec![0_u16; 4]);
+    let codec = |present: bool| present.then_some(&decompressor as &dyn BlockDecompressor);
+    let payload = |present: bool| present.then_some(&frame);
+
+    let error = DecodeMiniBlockTask::resolve_num_levels(
+        codec(has_rep_codec),
+        payload(has_rep_payload),
+        codec(has_def_codec),
+        payload(has_def_payload),
+        4,
+    )
+    .expect_err("a codec and its payload must be present together");
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
+    assert!(
+        error.to_string().contains(stream),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("page layout and the chunk disagree"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn miniblock_levels_reject_a_decoded_count_that_does_not_match() {
+    /// Answers every request with one value fewer than asked, as a codec whose
+    /// payload is shorter than the page claims would.
+    #[derive(Debug)]
+    struct ShortDecompressor;
+
+    impl BlockDecompressor for ShortDecompressor {
+        fn decompress(
+            &self,
+            _data: Option<LanceBuffer>,
+            num_values: u64,
+        ) -> crate::Result<DataBlock> {
+            let num_values = num_values - 1;
+            Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+                num_values,
+                data: LanceBuffer::reinterpret_vec(vec![0_u16; num_values as usize]),
+                bits_per_value: 16,
+                block_info: BlockInfo::new(),
+            }))
+        }
+    }
+
+    let error =
+        DecodeMiniBlockTask::decode_levels(&ShortDecompressor, LanceBuffer::from(vec![0_u8; 8]), 4)
+            .unwrap_err();
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
+    assert!(
+        error.to_string().contains("decoded 3 values, expected 4"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn miniblock_levels_reject_a_width_other_than_16_bits() {
+    let decompressor = ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 32 });
+    let frame = LanceBuffer::reinterpret_vec(vec![0_u32; 4]);
+
+    let error = DecodeMiniBlockTask::decode_levels(&decompressor, frame, 4).unwrap_err();
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("decoded 32 bits per value, expected 16"),
+        "unexpected error: {error}"
     );
 }
 
@@ -1426,7 +1512,7 @@ mod wrapped_bitpacked_levels {
             6520,
         )
         .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(matches!(error, Error::CorruptFile { .. }));
         assert!(error.to_string().contains("structural streams disagree"));
     }
 

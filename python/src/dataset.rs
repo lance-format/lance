@@ -5999,11 +5999,19 @@ fn prepare_vector_index_params(
             };
 
             // It's important that the centroids are the same data type
-            // as the vectors that will be indexed.
+            // as the vectors that will be indexed. Int8 vectors are the
+            // exception: their centroids are Float32.
+            let centroid_type = match centroid_type {
+                DataType::FixedSizeList(field, dim) if field.data_type() == &DataType::Int8 => {
+                    let field = field.as_ref().clone().with_data_type(DataType::Float32);
+                    DataType::FixedSizeList(Arc::new(field), *dim)
+                }
+                centroid_type => centroid_type.clone(),
+            };
             let mut centroids: Arc<dyn Array> = batch.column(0).clone();
-            if centroids.data_type() != centroid_type {
+            if centroids.data_type() != &centroid_type {
                 centroids =
-                    cast_with_options(centroids.as_ref(), centroid_type, &Default::default())
+                    cast_with_options(centroids.as_ref(), &centroid_type, &Default::default())
                         .map_err(|e| {
                             PyValueError::new_err(format!(
                                 "Failed to cast centroids to vector type: {}",

@@ -9,6 +9,7 @@ import gc
 import math
 import operator
 import random
+import re
 from abc import ABC, abstractmethod
 from array import array
 from dataclasses import dataclass, field
@@ -34,6 +35,7 @@ from lance._dataset.scanner import _is_blob_field
 from lance.dependencies import numpy as np
 from lance.dependencies import torch
 from lance.log import LOGGER
+from lance.udf import _quoted
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -125,6 +127,10 @@ _COMPACT_SHARD_ORDER_MIN = 1 << 20
 _SHARD_UINT_BITS = array("I").itemsize * 8
 
 
+# The path of a nested field with every name quoted, such as "`item`.`vector`".
+_QUOTED_PATH = re.compile(r"`(?:[^`]|``)+`(?:\.`(?:[^`]|``)+`)+")
+
+
 def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
     shards: Union[list[int], array[int]]
     if num_shards < _COMPACT_SHARD_ORDER_MIN:
@@ -148,8 +154,21 @@ def _filtered_efficient_sample(
     if n == 0:
         return
     if isinstance(columns, dict):
-        raise NotImplementedError(
-            f"Partial filtered sampling requires column names, got {columns!r}"
+        # A nested column is read as an expression that only names its path.
+        source = next(iter(columns.values())) if len(columns) == 1 else None
+        if not isinstance(source, str) or not _QUOTED_PATH.fullmatch(source):
+            raise NotImplementedError(
+                f"Partial filtered sampling requires column names, got {columns!r}"
+            )
+        # Names that differ only by case are different fields.
+        drop_null = (
+            filter.startswith(source)
+            and filter[len(source) :].lower() == " is not null"
+        )
+    else:
+        drop_null = len(columns) == 1 and filter.lower() in (
+            f"{columns[0]} is not null".lower(),
+            f"{_quoted(columns[0])} is not null".lower(),
         )
 
     # Explicit shard offsets and limits replace scanner defaults. Keep the
@@ -186,10 +205,7 @@ def _filtered_efficient_sample(
             batch_size=shard_size,
             **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
-        if len(columns) == 1 and filter.lower() in (
-            f"{columns[0]} is not null".lower(),
-            f"`{columns[0]}` is not null".lower(),
-        ):
+        if drop_null:
             table = pc.drop_null(table)
         elif filter is not None:
             raise NotImplementedError(f"Can't yet run filter <{filter}> in-memory")
@@ -427,7 +443,15 @@ def _take_columns(
         return columns
 
     if columns is None:
-        columns = dataset._ds.schema.names
+        raw_names = dataset._ds.schema.names
+        extras = [
+            name
+            for enabled, name in ((add_row_id, "_rowid"), (add_row_addr, "_rowaddr"))
+            if enabled and name not in raw_names
+        ]
+        if not extras:
+            return None
+        return [*(_quoted(name) for name in raw_names), *extras]
     extras = [
         name
         for enabled, name in ((add_row_id, "_rowid"), (add_row_addr, "_rowaddr"))

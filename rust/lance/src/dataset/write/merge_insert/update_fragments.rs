@@ -307,6 +307,7 @@ impl MergeInsertJob {
         write_params: Arc<WriteParams>,
         may_move_rows: bool,
         created_blob_payloads: BlobPayloadInventory,
+        deletion_write_options: Option<&lance_table_runtime::write::DeletionWriteOptions>,
         pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> Result<MergeInsertWriteResult> {
         let source_schema = source.schema();
@@ -422,11 +423,14 @@ impl MergeInsertJob {
                 on,
                 capped_stream,
                 &fragment_column,
-                write_version,
-                &write_params,
-                &target_bases_info,
-                Some(created_blob_payloads),
-                pending_data_uploads,
+                adaptive::MoveRowsTarget {
+                    pending_data_uploads,
+                    write_version,
+                    write_params: &write_params,
+                    target_bases_info: &target_bases_info,
+                    deletion_write_options,
+                    created_blob_payloads: Some(created_blob_payloads),
+                },
             )
             .await;
         }
@@ -1068,6 +1072,7 @@ mod tests {
             Arc::new(WriteParams::default()),
             false,
             BlobPayloadInventory::default(),
+            None,
             None,
         )
         .await

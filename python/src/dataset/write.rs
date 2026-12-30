@@ -71,9 +71,9 @@ pub fn transforms_from_python(
                 let py_batch: PyArrowType<RecordBatch> = PyArrowType(batch.clone());
                 let result = udf_obj
                     .call_method1(py, "_call", (py_batch,))
-                    .map_err(|err| {
-                        lance::Error::invalid_input(format_python_error(err, py).unwrap())
-                    })?;
+                    // Carry the user's exception through Lance so the Python
+                    // bindings can re-raise it with its type and traceback.
+                    .map_err(|err| lance::Error::external(Box::new(err)))?;
                 let result_batch: PyArrowType<RecordBatch> = result
                     .extract(py)
                     .map_err(|err: PyErr| lance::Error::invalid_input(err.to_string()))?;
@@ -497,20 +497,6 @@ impl WriteFragmentProgress for PyWriteProgress {
         })?;
         Ok(())
     }
-}
-
-/// Formats a Python error just as it would in Python interpreter.
-fn format_python_error(e: PyErr, py: Python) -> PyResult<String> {
-    let sys_mod = py.import("sys")?;
-    // the traceback is the third element of the tuple returned by sys.exc_info()
-    let traceback = sys_mod.call_method0("exc_info")?.get_item(2)?;
-
-    let tracback_mod = py.import("traceback")?;
-    let fmt_func = tracback_mod.getattr("format_exception")?;
-    let e_type = e.get_type(py).to_owned();
-    let formatted = fmt_func.call1((e_type, &e, traceback))?;
-    let lines: Vec<String> = formatted.extract()?;
-    Ok(lines.join(""))
 }
 
 struct PyBatchUDFCheckpointWrapper {

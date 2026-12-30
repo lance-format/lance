@@ -281,6 +281,83 @@ impl<'a> ScalarMergePlan<'a> {
     }
 }
 
+/// Remap a single untagged-v0 `BloomFilter` or `ZoneMap` segment in memory
+/// through the table's fragment-reuse index without rereading already-indexed
+/// data files. Returns `Ok(None)` when the segment requires a full rebuild
+/// (JSON wrapper, legacy format/missing null rows, aliases, stale zone claim,
+/// empty live coverage, or inexact remapped ZoneMap zones).
+pub async fn try_summary_remap_segment(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    coverage: &RoaringBitmap,
+    zone_has_stale_claim: bool,
+) -> Result<Option<IndexMetadata>> {
+    if coverage.is_empty() || zone_has_stale_claim || !segment.local_fragment_aliases.is_empty() {
+        return Ok(None);
+    }
+    let is_bloomfilter = segment_has_bloomfilter_details(segment);
+    let is_zonemap = segment_has_zonemap_details(segment);
+    if !is_bloomfilter && !is_zonemap {
+        return Ok(None);
+    }
+    if is_zonemap
+        && segment.index_version
+            != lance_index::scalar::zonemap::ZoneMapIndexVersion::CURRENT as i32
+    {
+        return Ok(None);
+    }
+    if is_bloomfilter
+        && !super::bloomfilter::segments_merge_by_zones(dataset, segment, &[segment]).await?
+    {
+        return Ok(None);
+    }
+
+    let segment_slice = [segment];
+    let sources = MergeSources::new(dataset, &segment_slice)?;
+    let plan = SummaryMergePlan {
+        output_coverage: coverage.clone(),
+        retained_fragments: vec![coverage.clone()],
+        training_fragments: Vec::new(),
+    };
+    let uuid = Uuid::new_v4();
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    let created = if is_bloomfilter {
+        super::bloomfilter::open_and_merge_segments(
+            dataset,
+            sources.field_path(),
+            sources.segments(),
+            &plan.retained_fragments,
+            plan.training_fragments,
+            &store,
+            None,
+        )
+        .await?
+    } else {
+        match super::zonemap::open_and_merge_segments(
+            dataset,
+            sources.segments(),
+            sources.field_path(),
+            &plan,
+            None,
+            &store,
+            &lance_index::progress::NoopIndexBuildProgress,
+        )
+        .await
+        {
+            Ok(created) => created,
+            Err(Error::NotSupported { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    };
+    let built = super::BuiltScalarIndex::from_created(created, &store);
+    let copied_minor = Some(copied_minor_version(segment));
+    let mut metadata = sources.build_metadata(uuid, coverage.clone(), built, copied_minor);
+    metadata.created_at = segment.created_at;
+    metadata.clustering_id = segment.clustering_id;
+    metadata.metadata = segment.metadata.clone();
+    Ok(Some(metadata))
+}
+
 /// What a scalar merge must read from the current snapshot.
 pub(in crate::index) struct RefreshScope {
     /// Overlay replacements in physical row coordinates.

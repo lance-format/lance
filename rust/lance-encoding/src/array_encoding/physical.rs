@@ -150,8 +150,12 @@ fn decoder_from_packed_struct(
         .map(|field| field.data_type())
         .collect::<Vec<_>>();
 
-    let mut inner_schedulers = Vec::with_capacity(fields.len());
-    for i in 0..fields.len() {
+    // A projection can ask for only some children, but every packed row holds
+    // all stored children, so the requested ones cannot be found by width alone.
+    let layout_mismatch = !packed_children_match(fields, inner_encodings);
+    let num_inner = if layout_mismatch { 0 } else { fields.len() };
+    let mut inner_schedulers = Vec::with_capacity(num_inner);
+    for i in 0..num_inner {
         let inner_encoding = &inner_encodings[i];
         let inner_datatype = inner_datatypes[i];
         let inner_scheduler = decoder_from_array_encoding_boxed_with_caches(
@@ -168,11 +172,27 @@ fn decoder_from_packed_struct(
     let packed_buffer = packed_struct.buffer.as_ref().unwrap();
     let (buffer_offset, _) = get_buffer(packed_buffer, buffers);
 
-    Box::new(PackedStructPageScheduler::new(
-        inner_schedulers,
-        data_type.clone(),
-        buffer_offset,
-    ))
+    Box::new(
+        PackedStructPageScheduler::new(inner_schedulers, data_type.clone(), buffer_offset)
+            .with_layout_mismatch(layout_mismatch),
+    )
+}
+
+/// Whether `fields` are exactly the children stored in a packed struct page,
+/// including the children of nested structs.
+fn packed_children_match(fields: &arrow_schema::Fields, inner: &[pb::ArrayEncoding]) -> bool {
+    fields.len() == inner.len()
+        && fields
+            .iter()
+            .zip(inner)
+            .all(|(field, encoding)| match field.data_type() {
+                DataType::Struct(children) => matches!(
+                    &encoding.array_encoding,
+                    Some(pb::array_encoding::ArrayEncoding::PackedStruct(packed))
+                        if packed_children_match(children, &packed.inner)
+                ),
+                _ => true,
+            })
 }
 
 /// Static lower bound on retained memory (in bytes) when an encoding is scheduled

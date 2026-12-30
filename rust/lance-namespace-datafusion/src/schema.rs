@@ -82,10 +82,14 @@ fn is_not_supported(error: &lance::Error) -> bool {
     false
 }
 
-/// Whether `error` is the namespace reporting that the table does not exist.
+/// Whether `error` reports that there is no table to read: the namespace does
+/// not have it, or it is declared and nothing has been written to it yet.
 fn is_table_not_found(error: &lance::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = source {
+        if let Some(lance::Error::DatasetNotFound { .. }) = error.downcast_ref::<lance::Error>() {
+            return true;
+        }
         if let Some(error) = error.downcast_ref::<NamespaceError>() {
             return matches!(error, NamespaceError::TableNotFound { .. });
         }

@@ -1508,8 +1508,12 @@ async fn destination_coverage_requires_every_contributing_segment(#[case] scenar
         "plugin" => {
             // A segment requiring an unsupported consumer must not be opened or
             // counted toward the logical index's destination coverage.
+            indices[second].index_version = 0;
             indices[second].index_details = Some(Arc::new(
-                prost_types::Any::from_msg(&lance_index::pb::FmIndexDetails::default()).unwrap(),
+                prost_types::Any::from_msg(
+                    &crate::index::scalar::legacy_no_batch_test::LegacyNoBatchTestIndexDetails {},
+                )
+                .unwrap(),
             ));
             assert!(crate::index::segment::index_is_usable(&indices[second]));
         }
@@ -3084,7 +3088,10 @@ async fn unsupported_scalar_type_is_not_advertised_for_rewritten_fragments() {
     let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
     indices[0].index_version = 0;
     indices[0].index_details = Some(Arc::new(
-        prost_types::Any::from_msg(&lance_index::pb::FmIndexDetails::default()).unwrap(),
+        prost_types::Any::from_msg(
+            &crate::index::scalar::legacy_no_batch_test::LegacyNoBatchTestIndexDetails {},
+        )
+        .unwrap(),
     ));
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
@@ -3816,9 +3823,8 @@ async fn resolver_dispatch_v0_uses_the_compact_handle() {
 #[tokio::test]
 async fn legacy_api_plugin_keeps_untouched_segments_available() {
     use crate::index::frag_reuse::{ResolvedRemapping, open_row_id_remapping};
-    use lance_index::scalar::BuiltinIndexType;
 
-    // The FM plugin only implements the legacy synchronous API
+    // LegacyNoBatchTestPlugin only implements the legacy synchronous API
     // (supports_batch_row_id_remapping is false).
     let batch = arrow_array::record_batch!(
         ("i", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
@@ -3841,11 +3847,11 @@ async fn legacy_api_plugin_keeps_untouched_segments_available() {
     )
     .await
     .unwrap();
-    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
+    let params = ScalarIndexParams::new("LegacyNoBatchTest".to_string());
     dataset
         .create_index(
             &["text"],
-            IndexType::Fm,
+            IndexType::Scalar,
             Some("text_idx".into()),
             &params,
             true,
@@ -3868,7 +3874,7 @@ async fn legacy_api_plugin_keeps_untouched_segments_available() {
         .max_by_key(|fragment| fragment.id)
         .unwrap()
         .clone();
-    let untouched = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Fm, &params)
+    let untouched = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Scalar, &params)
         .name("text_idx".into())
         .replace(true)
         .fragments(vec![untouched_fragment.id as u32])
@@ -3883,8 +3889,8 @@ async fn legacy_api_plugin_keeps_untouched_segments_available() {
     .encode_to_vec();
     install(&mut dataset, content, destinations, false).await;
 
-    // The committed segment needs translation, which the FM plugin cannot do:
-    // it is excluded from coverage and substring queries fall back to a scan,
+    // The committed segment needs translation, which the legacy-API-only plugin
+    // cannot do: it is excluded from coverage and queries fall back to a scan,
     // still returning correct rows.
     let usable =
         crate::index::scalar_logical::load_named_scalar_segments(&dataset, "text", "text_idx")
@@ -3892,14 +3898,14 @@ async fn legacy_api_plugin_keeps_untouched_segments_available() {
             .unwrap();
     assert!(usable.is_empty());
     let mut scan = dataset.scan();
-    scan.filter("contains(text, 'row2')").unwrap();
+    scan.filter("text = 'row2'").unwrap();
     let plan = scan.explain_plan(false).await.unwrap();
     assert!(!plan.contains("ScalarIndexQuery"), "{plan}");
     let rows = scan.try_into_batch().await.unwrap();
     assert_eq!(rows.num_rows(), 1, "{plan}");
     assert_eq!(rows["i"].as_primitive::<Int32Type>().value(0), 2);
 
-    // The untouched FM segment resolves to identity, loads through the
+    // The untouched segment resolves to identity, loads through the
     // plugin's original entry point, and serves queries: the availability win
     // for legacy-API-only plugins.
     let mut all = crate::index::loading::load_all_indices(&dataset)
@@ -3923,7 +3929,7 @@ async fn legacy_api_plugin_keeps_untouched_segments_available() {
     assert_eq!(usable.len(), 1);
     assert_eq!(usable[0].uuid, untouched.uuid);
     let mut scan = dataset.scan();
-    scan.filter("contains(text, 'extra8')").unwrap();
+    scan.filter("text = 'extra8'").unwrap();
     let plan = scan.explain_plan(false).await.unwrap();
     assert!(plan.contains("ScalarIndexQuery"), "{plan}");
     let rows = scan.try_into_batch().await.unwrap();
@@ -3933,7 +3939,7 @@ async fn legacy_api_plugin_keeps_untouched_segments_available() {
     // correctly through the scan side of the plan.
     assert_eq!(
         dataset
-            .count_rows(Some("contains(text, 'row2')".into()))
+            .count_rows(Some("text = 'row2'".into()))
             .await
             .unwrap(),
         1

@@ -576,9 +576,10 @@ async fn has_overlay_stale_scalar_rows(
     fragments: &[Fragment],
     segment_uuids: Option<&HashSet<Uuid>>,
 ) -> Result<bool> {
-    if fragments
-        .iter()
-        .all(|fragment| fragment.overlays.is_empty())
+    if !dataset.manifest.uses_stable_row_ids()
+        && fragments
+            .iter()
+            .all(|fragment| fragment.overlays.is_empty())
     {
         return Ok(false);
     }

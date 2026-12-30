@@ -383,7 +383,7 @@ impl Scanner {
         Ok(self.set_projection_plan(plan))
     }
 
-    pub(in crate::dataset) fn set_projection_plan(&mut self, plan: ProjectionPlan) -> &mut Self {
+    pub(crate) fn set_projection_plan(&mut self, plan: ProjectionPlan) -> &mut Self {
         self.explicit_projection = true;
         self.projection_plan = plan;
         if self.legacy_with_row_id {

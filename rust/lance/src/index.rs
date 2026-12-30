@@ -22,7 +22,7 @@ mod frag_reuse_remapping;
 mod frag_reuse_v0_cache;
 pub(crate) mod frag_reuse_with_stable_row_ids;
 pub(crate) mod fts_covering;
-mod lifecycle;
+pub(crate) mod lifecycle;
 pub(crate) mod loading;
 pub(crate) mod local_fragment_aliases;
 pub mod mem_wal;
@@ -45,6 +45,7 @@ pub(crate) mod visibility;
 
 pub use crate::index::api::{
     DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
+    MergeIndexSegmentsOptions,
 };
 pub use crate::index::loading::DatasetIndexInternalExt;
 pub use crate::index::prefilter::{FilterLoader, PreFilter};

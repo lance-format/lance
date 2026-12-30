@@ -217,6 +217,18 @@ syncs their directory entries, including newly created directories. This increas
 write latency. Pass the option again when reopening a dataset for later writes;
 it is a store setting, not a dataset property. Only `"true"` and `"false"` are accepted.
 
+### Local writer thread
+
+Set `local_writer_thread` to `"true"` to write local files from a dedicated
+thread instead of tokio's per-write blocking tasks. This is much faster for
+large sequential writes. The default is `"false"`. Only `"true"` and `"false"` are accepted.
+
+With the thread enabled, `flush` only means the data is queued, and a write
+error can surface on a later write, flush or shutdown. Files are published only
+after shutdown has waited for the thread, so writers that finish normally are
+unaffected. Each writer also holds up to a few multiples of its write size in
+queued chunks, plus the one being filled and the one being written.
+
 ### Bulk copy strategy
 
 Lance streams bulk index-file movement and dataset deep-clone files through
