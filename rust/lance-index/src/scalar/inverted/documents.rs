@@ -2101,6 +2101,17 @@ impl DocVisibility {
         }
     }
 
+    #[inline]
+    pub(crate) fn selected_with_hint(&self, doc_id: DocId, run_hint: &mut usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Selected(selected) => selected.contains(doc_id.get()),
+            Self::Filtered { projection, mask } => projection
+                .address_with_hint(doc_id, run_hint)
+                .is_some_and(|address| mask.selected(address)),
+        }
+    }
+
     pub(crate) fn len(&self, total_docs: usize) -> usize {
         match self {
             Self::All => total_docs,
@@ -3759,15 +3770,15 @@ impl PartitionDocuments {
         Ok(lengths)
     }
 
-    async fn read_lengths_from_reader(&self, reader: Arc<dyn IndexReader>) -> Result<DocLengths> {
-        if self.should_window_read_with(false, DOC_U32_WINDOW_ROWS) {
+    async fn read_lengths_from_reader(
+        &self,
+        reader: Arc<dyn IndexReader>,
+        window_rows: usize,
+    ) -> Result<DocLengths> {
+        if self.should_window_read_with(false, window_rows) {
             let mut builder = DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
-            let mut stream = open_bounded_doc_stream(
-                reader,
-                self.num_docs,
-                &[NUM_TOKEN_COL],
-                DOC_U32_WINDOW_ROWS,
-            )?;
+            let mut stream =
+                open_bounded_doc_stream(reader, self.num_docs, &[NUM_TOKEN_COL], window_rows)?;
             let mut seen_rows = 0usize;
             while let Some(batch) = stream.try_next().await? {
                 let rows = batch.num_rows();
@@ -3861,6 +3872,16 @@ impl PartitionDocuments {
         index_cache: &WeakLanceCache,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<Arc<DocLengths>> {
+        self.lengths_with_cache_and_window(index_cache, io_stats, DOC_DEMAND_U32_WINDOW_ROWS)
+            .await
+    }
+
+    async fn lengths_with_cache_and_window(
+        &self,
+        index_cache: &WeakLanceCache,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        window_rows: usize,
+    ) -> Result<Arc<DocLengths>> {
         if self.use_physical_cache && index_cache.is_enabled() {
             if let Some(lengths) = self.shared_lengths.load().upgrade() {
                 return Ok(lengths);
@@ -3886,7 +3907,7 @@ impl PartitionDocuments {
             let cached = index_cache
                 .get_or_insert_with_key(key, || async {
                     let reader = self.reader_with_io_stats(io_stats).await?;
-                    self.read_lengths_from_reader(reader).await
+                    self.read_lengths_from_reader(reader, window_rows).await
                 })
                 .await?;
             self.shared_lengths.store(Arc::downgrade(&cached));
@@ -3898,7 +3919,9 @@ impl PartitionDocuments {
         self.lengths
             .get_or_try_init(|| async {
                 let reader = self.reader_with_io_stats(io_stats).await?;
-                self.read_lengths_from_reader(reader).await.map(Arc::new)
+                self.read_lengths_from_reader(reader, window_rows)
+                    .await
+                    .map(Arc::new)
             })
             .await
             .cloned()
@@ -5425,7 +5448,9 @@ impl PartitionDocuments {
                     }
                 }
 
-                let lengths = self.lengths_with_cache(&warm_cache, None).await?;
+                let lengths = self
+                    .lengths_with_cache_and_window(&warm_cache, None, DOC_PREWARM_U32_WINDOW_ROWS)
+                    .await?;
                 if !lengths.scoring_ready() {
                     spawn_cpu(move || {
                         let _ = lengths.scoring_norms();
@@ -5488,7 +5513,13 @@ impl PartitionDocuments {
                             .await;
                         self.shared_lengths.store(Arc::downgrade(&pinned));
                     } else {
-                        let reloaded = self.lengths_with_cache(&warm_cache, None).await?;
+                        let reloaded = self
+                            .lengths_with_cache_and_window(
+                                &warm_cache,
+                                None,
+                                DOC_PREWARM_U32_WINDOW_ROWS,
+                            )
+                            .await?;
                         if !reloaded.scoring_ready() {
                             spawn_cpu(move || {
                                 let _ = reloaded.scoring_norms();
@@ -5585,8 +5616,8 @@ fn required_u32_column<'a>(
 /// row order (`StreamExt::buffered`). This never calls `read_range_stream` (so
 /// default/custom/forwarding wrapper readers cannot materialize the full `0..N`
 /// range), bounds in-flight decoded Arrow payload across every `IndexStore` /
-/// `IndexReader` implementation (`<= 24 MiB` single-column, `<= 36 MiB`
-/// combined), and overlaps remote object-store RTTs across concurrent windows.
+/// `IndexReader` implementation according to the caller's `window_rows`, and
+/// overlaps remote object-store RTTs across concurrent windows.
 fn open_bounded_doc_stream(
     reader: Arc<dyn IndexReader>,
     num_docs: usize,
@@ -5615,11 +5646,15 @@ fn open_bounded_doc_stream(
 // Per-window row bounds for `open_bounded_doc_stream` (pipelined with
 // `DOC_READ_WINDOW_CONCURRENCY = 3` concurrent `read_range` windows):
 // - `u64` (`ROW_ID`): 1,048,576 rows = 8 MiB/window (<= 24 MiB across 3 windows)
-// - `u32` (`NUM_TOKEN_COL`): 10,485,760 rows = 40 MiB/window (single parallel read up
-//   to 10M docs, matching baseline cold S3 IOPS/RTT, while bounding >10M partitions)
-// - Combined (`u64 + u32`): 1,048,576 rows = 12 MiB/window (<= 36 MiB across 3 windows)
+// - Prewarm `u32` (`NUM_TOKEN_COL` recovery): 2,097,152 rows = 8 MiB/window
+//   (<= 24 MiB across 3 windows, preserving prewarm's tight memory envelope)
+// - Demand `u32` (`NUM_TOKEN_COL` cold search): 10,485,760 rows = 40 MiB/window
+//   (single parallel read up to 10M docs, matching baseline cold S3 IOPS/RTT,
+//   while still bounding >10M partitions to <= 120 MiB across 3 windows)
+// - Combined (`u64 + u32` prewarm): 1,048,576 rows = 12 MiB/window (<= 36 MiB across 3 windows)
 const DOC_U64_WINDOW_ROWS: usize = DOC_READ_WINDOW_ROWS;
-const DOC_U32_WINDOW_ROWS: usize = DOC_READ_WINDOW_ROWS * 10;
+const DOC_PREWARM_U32_WINDOW_ROWS: usize = DOC_READ_WINDOW_ROWS * 2;
+const DOC_DEMAND_U32_WINDOW_ROWS: usize = DOC_READ_WINDOW_ROWS * 10;
 const DOC_COMBINED_WINDOW_ROWS: usize = DOC_READ_WINDOW_ROWS;
 
 fn required_u64_column<'a>(

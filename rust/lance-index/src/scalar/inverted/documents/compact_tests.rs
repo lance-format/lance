@@ -2051,182 +2051,175 @@ fn sorted_fallback_on_overlapping_contiguous_runs_and_fragment_offsets_matches_o
     }
 }
 
+struct DefaultFallbackGuardReader {
+    inner: Arc<dyn IndexReader>,
+    max_range_rows: Arc<AtomicUsize>,
+    range_calls: Arc<AtomicUsize>,
+    forward_batch_size_bytes: bool,
+}
+
+#[async_trait]
+impl IndexReader for DefaultFallbackGuardReader {
+    async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+        self.inner.read_record_batch(n, batch_size).await
+    }
+
+    async fn read_range(
+        &self,
+        range: Range<usize>,
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        self.range_calls.fetch_add(1, Ordering::Relaxed);
+        self.max_range_rows
+            .fetch_max(range.len(), Ordering::Relaxed);
+        self.inner.read_range(range, projection).await
+    }
+
+    async fn read_range_stream(
+        &self,
+        _range: Range<usize>,
+        _projection: Option<&[&str]>,
+        _batch_size: u64,
+        _batch_readahead: u32,
+    ) -> Result<std::pin::Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
+        panic!(
+            "open_bounded_doc_stream must never invoke read_range_stream on unverified/wrapper stores"
+        );
+    }
+
+    fn with_batch_size_bytes(&self, bytes: u64) -> Option<Arc<dyn IndexReader>> {
+        if !self.forward_batch_size_bytes {
+            return None;
+        }
+        let bounded = self.inner.with_batch_size_bytes(bytes)?;
+        Some(Arc::new(Self {
+            inner: bounded,
+            max_range_rows: Arc::clone(&self.max_range_rows),
+            range_calls: Arc::clone(&self.range_calls),
+            forward_batch_size_bytes: true,
+        }))
+    }
+
+    async fn num_batches(&self, batch_size: u64) -> u32 {
+        self.inner.num_batches(batch_size).await
+    }
+
+    fn num_rows(&self) -> usize {
+        self.inner.num_rows()
+    }
+
+    fn schema(&self) -> &lance_core::datatypes::Schema {
+        self.inner.schema()
+    }
+}
+
+#[derive(Debug)]
+struct GuardStore {
+    inner: Arc<dyn IndexStore>,
+    max_range_rows: Arc<AtomicUsize>,
+    range_calls: Arc<AtomicUsize>,
+    forward_batch_size_bytes: bool,
+    forward_as_any: bool,
+}
+
+impl DeepSizeOf for GuardStore {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[async_trait]
+impl IndexStore for GuardStore {
+    fn as_any(&self) -> &dyn std::any::Any {
+        if self.forward_as_any {
+            self.inner.as_any()
+        } else {
+            self
+        }
+    }
+
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            max_range_rows: Arc::clone(&self.max_range_rows),
+            range_calls: Arc::clone(&self.range_calls),
+            forward_batch_size_bytes: self.forward_batch_size_bytes,
+            forward_as_any: self.forward_as_any,
+        })
+    }
+
+    fn io_parallelism(&self) -> usize {
+        self.inner.io_parallelism()
+    }
+
+    async fn new_index_file(
+        &self,
+        name: &str,
+        schema: Arc<Schema>,
+    ) -> Result<Box<dyn IndexWriter>> {
+        self.inner.new_index_file(name, schema).await
+    }
+
+    async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        let inner = self.inner.open_index_file(name).await?;
+        Ok(Arc::new(DefaultFallbackGuardReader {
+            inner,
+            max_range_rows: Arc::clone(&self.max_range_rows),
+            range_calls: Arc::clone(&self.range_calls),
+            forward_batch_size_bytes: self.forward_batch_size_bytes,
+        }))
+    }
+
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_buffer_size(bytes),
+            max_range_rows: Arc::clone(&self.max_range_rows),
+            range_calls: Arc::clone(&self.range_calls),
+            forward_batch_size_bytes: self.forward_batch_size_bytes,
+            forward_as_any: self.forward_as_any,
+        })
+    }
+
+    fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_priority(io_priority),
+            max_range_rows: Arc::clone(&self.max_range_rows),
+            range_calls: Arc::clone(&self.range_calls),
+            forward_batch_size_bytes: self.forward_batch_size_bytes,
+            forward_as_any: self.forward_as_any,
+        })
+    }
+
+    async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
+        self.inner.copy_index_file(name, dest_store).await
+    }
+
+    async fn copy_index_file_to(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+    ) -> Result<IndexFile> {
+        self.inner
+            .copy_index_file_to(name, new_name, dest_store)
+            .await
+    }
+
+    async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+        self.inner.rename_index_file(name, new_name).await
+    }
+
+    async fn delete_index_file(&self, name: &str) -> Result<()> {
+        self.inner.delete_index_file(name).await
+    }
+
+    async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+        self.inner.list_files_with_sizes().await
+    }
+}
+
 #[tokio::test]
 async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows() {
-    use lance_index_core::scalar::IndexReader;
-    use std::pin::Pin;
-
-    struct DefaultFallbackGuardReader {
-        inner: Arc<dyn IndexReader>,
-        max_range_rows: Arc<AtomicUsize>,
-        range_calls: Arc<AtomicUsize>,
-        forward_batch_size_bytes: bool,
-    }
-
-    #[async_trait]
-    impl IndexReader for DefaultFallbackGuardReader {
-        async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
-            self.inner.read_record_batch(n, batch_size).await
-        }
-
-        async fn read_range(
-            &self,
-            range: Range<usize>,
-            projection: Option<&[&str]>,
-        ) -> Result<RecordBatch> {
-            self.range_calls.fetch_add(1, Ordering::Relaxed);
-            self.max_range_rows
-                .fetch_max(range.len(), Ordering::Relaxed);
-            self.inner.read_range(range, projection).await
-        }
-
-        async fn read_range_stream(
-            &self,
-            _range: Range<usize>,
-            _projection: Option<&[&str]>,
-            _batch_size: u64,
-            _batch_readahead: u32,
-        ) -> Result<Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
-            panic!(
-                "open_bounded_doc_stream must never invoke read_range_stream on unverified/wrapper stores"
-            );
-        }
-
-        fn with_batch_size_bytes(&self, bytes: u64) -> Option<Arc<dyn IndexReader>> {
-            if !self.forward_batch_size_bytes {
-                return None;
-            }
-            let bounded = self.inner.with_batch_size_bytes(bytes)?;
-            Some(Arc::new(Self {
-                inner: bounded,
-                max_range_rows: Arc::clone(&self.max_range_rows),
-                range_calls: Arc::clone(&self.range_calls),
-                forward_batch_size_bytes: true,
-            }))
-        }
-
-        async fn num_batches(&self, batch_size: u64) -> u32 {
-            self.inner.num_batches(batch_size).await
-        }
-
-        fn num_rows(&self) -> usize {
-            self.inner.num_rows()
-        }
-
-        fn schema(&self) -> &lance_core::datatypes::Schema {
-            self.inner.schema()
-        }
-    }
-
-    #[derive(Debug)]
-    struct GuardStore {
-        inner: Arc<dyn IndexStore>,
-        max_range_rows: Arc<AtomicUsize>,
-        range_calls: Arc<AtomicUsize>,
-        forward_batch_size_bytes: bool,
-        forward_as_any: bool,
-    }
-
-    impl DeepSizeOf for GuardStore {
-        fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-            self.inner.deep_size_of_children(context)
-        }
-    }
-
-    #[async_trait]
-    impl IndexStore for GuardStore {
-        fn as_any(&self) -> &dyn std::any::Any {
-            if self.forward_as_any {
-                self.inner.as_any()
-            } else {
-                self
-            }
-        }
-
-        fn clone_arc(&self) -> Arc<dyn IndexStore> {
-            Arc::new(Self {
-                inner: self.inner.clone(),
-                max_range_rows: Arc::clone(&self.max_range_rows),
-                range_calls: Arc::clone(&self.range_calls),
-                forward_batch_size_bytes: self.forward_batch_size_bytes,
-                forward_as_any: self.forward_as_any,
-            })
-        }
-
-        fn io_parallelism(&self) -> usize {
-            self.inner.io_parallelism()
-        }
-
-        async fn new_index_file(
-            &self,
-            name: &str,
-            schema: Arc<Schema>,
-        ) -> Result<Box<dyn IndexWriter>> {
-            self.inner.new_index_file(name, schema).await
-        }
-
-        async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-            let inner = self.inner.open_index_file(name).await?;
-            Ok(Arc::new(DefaultFallbackGuardReader {
-                inner,
-                max_range_rows: Arc::clone(&self.max_range_rows),
-                range_calls: Arc::clone(&self.range_calls),
-                forward_batch_size_bytes: self.forward_batch_size_bytes,
-            }))
-        }
-
-        fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
-            Arc::new(Self {
-                inner: self.inner.with_io_buffer_size(bytes),
-                max_range_rows: Arc::clone(&self.max_range_rows),
-                range_calls: Arc::clone(&self.range_calls),
-                forward_batch_size_bytes: self.forward_batch_size_bytes,
-                forward_as_any: self.forward_as_any,
-            })
-        }
-
-        fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
-            Arc::new(Self {
-                inner: self.inner.with_io_priority(io_priority),
-                max_range_rows: Arc::clone(&self.max_range_rows),
-                range_calls: Arc::clone(&self.range_calls),
-                forward_batch_size_bytes: self.forward_batch_size_bytes,
-                forward_as_any: self.forward_as_any,
-            })
-        }
-
-        async fn copy_index_file(
-            &self,
-            name: &str,
-            dest_store: &dyn IndexStore,
-        ) -> Result<IndexFile> {
-            self.inner.copy_index_file(name, dest_store).await
-        }
-
-        async fn copy_index_file_to(
-            &self,
-            name: &str,
-            new_name: &str,
-            dest_store: &dyn IndexStore,
-        ) -> Result<IndexFile> {
-            self.inner
-                .copy_index_file_to(name, new_name, dest_store)
-                .await
-        }
-
-        async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
-            self.inner.rename_index_file(name, new_name).await
-        }
-
-        async fn delete_index_file(&self, name: &str) -> Result<()> {
-            self.inner.delete_index_file(name).await
-        }
-
-        async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
-            self.inner.list_files_with_sizes().await
-        }
-    }
-
     let (_dir, raw_store, _small_cache) = eviction_test_store();
     let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
     let store: Arc<dyn IndexStore> = raw_store;
@@ -2329,7 +2322,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
 
 #[test]
 fn multi_fragment_partial_filter_matches_oracle_across_all_lookup_variants() {
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
 
     let build_projection = |addrs: Vec<u64>, live: Option<RoaringBitmap>, compact: bool| {
         let compact_addrs = if compact {
@@ -2338,15 +2331,16 @@ fn multi_fragment_partial_filter_matches_oracle_across_all_lookup_variants() {
             CompactRowAddresses::from_raw_array(Arc::new(UInt64Array::from(addrs)))
         };
         let proj = Arc::new(VersionAddressProjection {
-            values: AddressValues::Owned(Arc::new(compact_addrs)),
+            addresses: AddressValues::Owned(Arc::new(compact_addrs)),
             live_docs: live.map(Arc::new),
-            generation: 0,
+            doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
+            ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
+            materialized_candidate_cost: AtomicUsize::new(0),
+            ordered_validation_visited_docs: AtomicUsize::new(0),
         });
-        ResidentAddressProjection {
-            projection: proj,
-            _shared_guard: None,
-            _reservation: None,
-        }
+        proj.resident(None).unwrap()
     };
 
     // Construct 5 representative multi-fragment cases covering all 5 lookup variants:
@@ -2500,6 +2494,44 @@ fn multi_fragment_partial_filter_matches_oracle_across_all_lookup_variants() {
             other => panic!("{label}: expected Selected, got {other:?}"),
         }
 
+        // Also verify `DocVisibility::selected_with_hint` matches `selected` and oracle
+        // in ascending `doc_id` order (the WAND/MaxScore filtered scoring hot path).
+        let filtered_allow = DocVisibility::Filtered {
+            projection: proj.clone(),
+            mask: Arc::new(RowAddrMask::AllowList(mask_addrs.clone())),
+        };
+        let filtered_block = DocVisibility::Filtered {
+            projection: proj.clone(),
+            mask: Arc::new(RowAddrMask::BlockList(mask_addrs.clone())),
+        };
+        let mut allow_hint = 0usize;
+        let mut block_hint = 0usize;
+        for doc_id in 0..addrs.len() as u32 {
+            let d = DocId::new(doc_id);
+            let got_a = filtered_allow.selected_with_hint(d, &mut allow_hint);
+            assert_eq!(
+                got_a,
+                filtered_allow.selected(d),
+                "{label}: allow selected_with_hint mismatch at {doc_id}"
+            );
+            assert_eq!(
+                got_a,
+                expected_allow.contains(doc_id),
+                "{label}: allow selected_with_hint oracle mismatch at {doc_id}"
+            );
+            let got_b = filtered_block.selected_with_hint(d, &mut block_hint);
+            assert_eq!(
+                got_b,
+                filtered_block.selected(d),
+                "{label}: block selected_with_hint mismatch at {doc_id}"
+            );
+            assert_eq!(
+                got_b,
+                expected_block.contains(doc_id),
+                "{label}: block selected_with_hint oracle mismatch at {doc_id}"
+            );
+        }
+
         // Also verify cross-fragment single-address and range lookups on MonotonicLive
         let probe_addr = (103u64 << 32) | 45;
         let got_at: Vec<u32> = lookup.doc_ids_at(&proj, probe_addr).collect();
@@ -2514,4 +2546,126 @@ fn multi_fragment_partial_filter_matches_oracle_across_all_lookup_variants() {
             .collect();
         assert_eq!(got_at, exp_at, "{label}: doc_ids_at mismatch");
     }
+}
+
+#[test]
+fn disjoint_runs_many_shuffled_chunks_partial_filter_matches_oracle() {
+    use lance_select::{RowAddrTreeMap, RowSetOps};
+
+    // 1,024 shuffled contiguous chunks of 64 rows in a single fragment (`DisjointRuns`).
+    let num_chunks = 1_024u32;
+    let chunk_len = 64u32;
+    let total = (num_chunks * chunk_len) as usize;
+    let mut chunk_order: Vec<u32> = (0..num_chunks).collect();
+    // Deterministic permutation (coprime stride) so all 1,024 runs are disjoint.
+    chunk_order.sort_by_key(|&c| (c.wrapping_mul(397) ^ 0x555) % num_chunks);
+    let mut addrs = Vec::with_capacity(total);
+    for chunk in chunk_order {
+        let base = (7u64 << 32) | u64::from(chunk * chunk_len);
+        for off in 0..chunk_len {
+            addrs.push(base + u64::from(off));
+        }
+    }
+
+    let compact_addrs =
+        CompactRowAddresses::from_array_compact(Arc::new(UInt64Array::from(addrs.clone())));
+    let proj = Arc::new(VersionAddressProjection {
+        addresses: AddressValues::Owned(Arc::new(compact_addrs)),
+        live_docs: None,
+        doc_ids_by_address: OnceCell::new(),
+        live_address_hull: OnceCell::new(),
+        monotonic_runs: std::sync::OnceLock::new(),
+        ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
+        materialized_candidate_cost: AtomicUsize::new(0),
+        ordered_validation_visited_docs: AtomicUsize::new(0),
+    })
+    .resident(None)
+    .unwrap();
+    let lookup = AddressDocIdLookup::build(&proj);
+    assert!(
+        matches!(lookup, AddressDocIdLookup::DisjointRuns(ref r) if r.len() == num_chunks as usize),
+        "expected DisjointRuns with {num_chunks} runs, got {lookup:?}"
+    );
+
+    // Every 16th row plus a multi-chunk spanning range that crosses several run boundaries.
+    let mut mask = RowAddrTreeMap::new();
+    for off in (0..total as u64).step_by(16) {
+        mask.insert((7u64 << 32) | off);
+    }
+    for off in 500..1_200u64 {
+        mask.insert((7u64 << 32) | off);
+    }
+
+    let expected: RoaringBitmap = addrs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &a)| mask.contains(a).then_some(i as u32))
+        .collect();
+    let got = lookup.matching_doc_ids(&proj, &mask);
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn prewarm_lengths_recovery_preserves_prewarm_u32_window() {
+    let (_dir, raw_store, _small_cache) = eviction_test_store();
+    let store: Arc<dyn IndexStore> = raw_store;
+    let path = "prewarm_lengths_recovery_window.lance";
+    let n = DOC_PREWARM_U32_WINDOW_ROWS + 128;
+    let addrs: Vec<u64> = (0..n as u64).map(|i| (5u64 << 32) | i).collect();
+    let lens = vec![7u32; n];
+    let total_tokens = 7 * n as u64;
+    write_documents(
+        store.as_ref(),
+        path,
+        UInt64Array::from(addrs),
+        UInt32Array::from(lens),
+        Some(&total_tokens.to_string()),
+    )
+    .await;
+
+    let cache = Arc::new(LanceCache::with_capacity(128 * 1024 * 1024));
+    let max_range_rows = Arc::new(AtomicUsize::new(0));
+    let range_calls = Arc::new(AtomicUsize::new(0));
+    let guard_store: Arc<dyn IndexStore> = Arc::new(GuardStore {
+        inner: Arc::clone(&store),
+        max_range_rows: Arc::clone(&max_range_rows),
+        range_calls: Arc::clone(&range_calls),
+        forward_batch_size_bytes: false,
+        forward_as_any: false,
+    });
+    let docs = PartitionDocuments::from_physical(
+        guard_store,
+        path.to_owned(),
+        42,
+        WeakLanceCache::from(cache.as_ref()),
+        Uuid::new_v4(),
+        n,
+        0,
+        Some(total_tokens),
+        true,
+        ROW_ID,
+        None,
+        None,
+    );
+
+    // Pre-populate row_ids + projection only, leaving lengths uncached, so
+    // `prewarm()` takes the lengths-only recovery route.
+    let _proj = docs.address_projection().await.unwrap();
+    max_range_rows.store(0, Ordering::Relaxed);
+    range_calls.store(0, Ordering::Relaxed);
+
+    docs.prewarm().await.unwrap();
+    assert_eq!(range_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        max_range_rows.load(Ordering::Relaxed),
+        DOC_PREWARM_U32_WINDOW_ROWS
+    );
+    assert_eq!(docs.lengths().await.unwrap().exact(DocId::new(0)), 7);
+    assert_eq!(
+        docs.lengths()
+            .await
+            .unwrap()
+            .exact(DocId::new((n - 1) as u32)),
+        7
+    );
 }

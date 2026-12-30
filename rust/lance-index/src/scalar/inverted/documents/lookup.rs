@@ -474,6 +474,25 @@ impl AddressLookupRun {
         filter_offsets: &RoaringBitmap,
         selected: &mut RoaringBitmap,
     ) {
+        let mut iter = filter_offsets.iter();
+        let mut current_range = iter.next_range();
+        self.insert_fragment_partial_from_cursor(
+            projection,
+            fragment_id,
+            &mut iter,
+            &mut current_range,
+            selected,
+        );
+    }
+
+    fn insert_fragment_partial_from_cursor(
+        &self,
+        projection: &ResidentAddressProjection,
+        fragment_id: u32,
+        iter: &mut roaring::bitmap::Iter<'_>,
+        current_range: &mut Option<std::ops::RangeInclusive<u32>>,
+        selected: &mut RoaringBitmap,
+    ) {
         let frag_start = u64::from(RowAddress::new_from_parts(fragment_id, 0));
         let frag_end = u64::from(RowAddress::new_from_parts(fragment_id, u32::MAX));
         if frag_end < self.min_addr
@@ -482,22 +501,67 @@ impl AddressLookupRun {
         {
             return;
         }
+        let run_lo_off = if self.min_addr > frag_start {
+            (self.min_addr - frag_start) as u32
+        } else {
+            0
+        };
+        let run_hi_off = if self.max_addr < frag_end {
+            (self.max_addr - frag_start) as u32
+        } else {
+            u32::MAX
+        };
+        while let Some(range) = current_range.as_ref() {
+            if *range.end() < run_lo_off {
+                *current_range = iter.next_range();
+            } else {
+                break;
+            }
+        }
+        if current_range
+            .as_ref()
+            .is_none_or(|range| *range.start() > run_hi_off)
+        {
+            return;
+        }
+
+        // Advance `current_range` past the portion handled by this run `[run_lo_off, run_hi_off]`.
+        // If `range.end() > run_hi_off`, trim `current_range` to `(run_hi_off + 1)..=*range.end()`
+        // and return `false` so the caller keeps the tail for the next disjoint run.
+        let advance_or_trim = |iter: &mut roaring::bitmap::Iter<'_>,
+                               current_range: &mut Option<std::ops::RangeInclusive<u32>>,
+                               raw_end: u32|
+         -> bool {
+            if raw_end <= run_hi_off {
+                *current_range = iter.next_range();
+                true
+            } else {
+                *current_range = Some((run_hi_off + 1)..=raw_end);
+                false
+            }
+        };
+
         if self.unit_stride {
-            let mut iter = filter_offsets.iter();
-            while let Some(range) = iter.next_range() {
-                let start = u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
-                let end = u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
-                if end < self.min_addr {
-                    continue;
-                }
-                if start > self.max_addr {
+            while let Some(range) = current_range.clone() {
+                let raw_start = *range.start();
+                let raw_end = *range.end();
+                if raw_start > run_hi_off {
                     break;
                 }
-                let clamped_start = start.max(self.min_addr);
-                let clamped_end = end.min(self.max_addr);
+                let clamped_start = u64::from(RowAddress::new_from_parts(
+                    fragment_id,
+                    raw_start.max(run_lo_off),
+                ));
+                let clamped_end = u64::from(RowAddress::new_from_parts(
+                    fragment_id,
+                    raw_end.min(run_hi_off),
+                ));
                 let first = self.start_doc_id + (clamped_start - self.min_addr) as u32;
                 let after_last = self.start_doc_id + (clamped_end - self.min_addr) as u32 + 1;
                 selected.insert_range(first..after_last);
+                if !advance_or_trim(iter, current_range, raw_end) {
+                    break;
+                }
             }
             return;
         }
@@ -515,26 +579,33 @@ impl AddressLookupRun {
                     }
                     let slice = &offsets[frag_range.start as usize..frag_range.end as usize];
                     let mut cursor = 0usize;
-                    let mut iter = filter_offsets.iter();
-                    while let Some(range) = iter.next_range() {
-                        let r_start = *range.start();
-                        let r_end = *range.end();
+                    while let Some(range) = current_range.clone() {
+                        let raw_start = *range.start();
+                        let raw_end = *range.end();
+                        if raw_start > run_hi_off {
+                            break;
+                        }
+                        let r_start = raw_start.max(run_lo_off);
+                        let r_end = raw_end.min(run_hi_off);
                         let lo =
                             cursor + gallop_partition_point(&slice[cursor..], |&off| off < r_start);
                         if lo >= slice.len() {
                             break;
                         }
-                        if slice[lo] > r_end {
+                        if slice[lo] <= r_end {
+                            let hi = lo + gallop_partition_point(&slice[lo..], |&off| off <= r_end);
+                            if lo < hi {
+                                selected.insert_range(
+                                    (frag_range.start + lo as u32)..(frag_range.start + hi as u32),
+                                );
+                            }
+                            cursor = hi;
+                        } else {
                             cursor = lo;
-                            continue;
                         }
-                        let hi = lo + gallop_partition_point(&slice[lo..], |&off| off <= r_end);
-                        if lo < hi {
-                            selected.insert_range(
-                                (frag_range.start + lo as u32)..(frag_range.start + hi as u32),
-                            );
+                        if !advance_or_trim(iter, current_range, raw_end) {
+                            break;
                         }
-                        cursor = hi;
                         if cursor >= slice.len() {
                             break;
                         }
@@ -549,27 +620,39 @@ impl AddressLookupRun {
                     }
                     let slice = &array.values()[frag_range.start as usize..frag_range.end as usize];
                     let mut cursor = 0usize;
-                    let mut iter = filter_offsets.iter();
-                    while let Some(range) = iter.next_range() {
-                        let start =
-                            u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
-                        let end = u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
+                    while let Some(range) = current_range.clone() {
+                        let raw_start = *range.start();
+                        let raw_end = *range.end();
+                        if raw_start > run_hi_off {
+                            break;
+                        }
+                        let start = u64::from(RowAddress::new_from_parts(
+                            fragment_id,
+                            raw_start.max(run_lo_off),
+                        ));
+                        let end = u64::from(RowAddress::new_from_parts(
+                            fragment_id,
+                            raw_end.min(run_hi_off),
+                        ));
                         let lo =
                             cursor + gallop_partition_point(&slice[cursor..], |&addr| addr < start);
                         if lo >= slice.len() {
                             break;
                         }
-                        if slice[lo] > end {
+                        if slice[lo] <= end {
+                            let hi = lo + gallop_partition_point(&slice[lo..], |&addr| addr <= end);
+                            if lo < hi {
+                                selected.insert_range(
+                                    (frag_range.start + lo as u32)..(frag_range.start + hi as u32),
+                                );
+                            }
+                            cursor = hi;
+                        } else {
                             cursor = lo;
-                            continue;
                         }
-                        let hi = lo + gallop_partition_point(&slice[lo..], |&addr| addr <= end);
-                        if lo < hi {
-                            selected.insert_range(
-                                (frag_range.start + lo as u32)..(frag_range.start + hi as u32),
-                            );
+                        if !advance_or_trim(iter, current_range, raw_end) {
+                            break;
                         }
-                        cursor = hi;
                         if cursor >= slice.len() {
                             break;
                         }
@@ -579,11 +662,24 @@ impl AddressLookupRun {
                 _ => {}
             }
         }
-        let mut iter = filter_offsets.iter();
-        while let Some(range) = iter.next_range() {
-            let start = u64::from(RowAddress::new_from_parts(fragment_id, *range.start()));
-            let end = u64::from(RowAddress::new_from_parts(fragment_id, *range.end()));
+        while let Some(range) = current_range.clone() {
+            let raw_start = *range.start();
+            let raw_end = *range.end();
+            if raw_start > run_hi_off {
+                break;
+            }
+            let start = u64::from(RowAddress::new_from_parts(
+                fragment_id,
+                raw_start.max(run_lo_off),
+            ));
+            let end = u64::from(RowAddress::new_from_parts(
+                fragment_id,
+                raw_end.min(run_hi_off),
+            ));
             self.insert_raw_range(projection, start, end, selected);
+            if !advance_or_trim(iter, current_range, raw_end) {
+                break;
+            }
         }
     }
 
@@ -1595,12 +1691,18 @@ impl AddressDocIdLookup {
                 run.insert_fragment_partial(projection, fragment_id, filter_offsets, selected);
             }
             Self::DisjointRuns(runs) => {
+                let mut iter = filter_offsets.iter();
+                let mut current_range = iter.next_range();
                 let mut idx = runs.partition_point(|run| run.max_addr < frag_start);
                 while idx < runs.len() && runs[idx].min_addr <= frag_end {
-                    runs[idx].insert_fragment_partial(
+                    if current_range.is_none() {
+                        break;
+                    }
+                    runs[idx].insert_fragment_partial_from_cursor(
                         projection,
                         fragment_id,
-                        filter_offsets,
+                        &mut iter,
+                        &mut current_range,
                         selected,
                     );
                     idx += 1;
