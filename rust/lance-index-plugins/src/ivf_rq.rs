@@ -34,11 +34,10 @@ use lance_index::vector::ivf::storage::IvfModel;
 use lance_index::vector::quantizer::{Quantization, Quantizer};
 use lance_index::vector::{ApproxMode, DIST_COL, Query, VectorIndex};
 use lance_index_api::{
-    BatchStream, BuildIndex, BuildJob, Clause, Error, Finished, FormatSupport, Hints,
-    IndexDescriptor, IndexPlugin, IndexSegment, IndexStorage, InputSpec, OpenContext,
-    OperatorPattern, Order, QueryIndex, ROW, RankPlan, RankRequest, Result, Rows, SCORE,
-    SegmentMeta, SegmentReader, SegmentWriter, Split, Stage, Task, TaskInput, VALUE, Writes,
-    function, hint,
+    BatchStream, BuildIndex, BuildJob, ColumnSegment, Error, Finished, FormatSupport, Hints,
+    IndexDescriptor, IndexPlugin, IndexSegment, IndexStorage, InputSpec, OpenContext, Order,
+    QueryIndex, ROW, RankPlan, RankQuery, RankRequest, Result, Rows, SCORE, Score, SegmentMeta,
+    SegmentReader, SegmentWriter, Split, Stage, Task, TaskInput, VALUE, Writes, function, hint,
 };
 use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_arrow;
@@ -204,31 +203,40 @@ impl IndexPlugin for IvfRqPlugin {
 
 #[async_trait]
 impl QueryIndex for IvfRqPlugin {
-    fn operators(&self, segment: &SegmentMeta) -> Result<Vec<OperatorPattern>> {
+    fn functions(&self, segment: &SegmentMeta) -> Result<Vec<String>> {
         let function = match metric(segment)? {
             Some(DistanceType::L2) => function::L2,
             Some(DistanceType::Cosine) => function::COSINE,
             Some(DistanceType::Dot) => function::DOT,
             _ => return Ok(Vec::new()),
         };
-        Ok(vec![OperatorPattern::new(function, 0)])
+        Ok(vec![function.to_string()])
     }
 
     fn plan_rank(
         &self,
-        segment: &SegmentMeta,
-        clause: &Clause,
+        segments: &[ColumnSegment],
+        query: &RankQuery,
         hints: &Hints,
     ) -> Result<Option<RankPlan>> {
+        // Lance merges the results of separate segments.
+        let ([ColumnSegment { segment, .. }], Score::Call(call)) = (segments, &query.score) else {
+            return Ok(None);
+        };
         // An index built for one distance ranks badly by another.
-        if clause.key_arg != 0 || distance_type(&clause.function) != metric(segment)? {
+        if query.highest_first
+            || query.filter.is_some()
+            || distance_type(&call.function) != metric(segment)?
+        {
             return Ok(None);
         }
-        let Some(vector) = clause
-            .args
-            .first()
-            .and_then(|vector| vector.value.as_primitive_opt::<Float32Type>())
-        else {
+        let Some((_, args)) = call.column_first() else {
+            return Ok(None);
+        };
+        let [vector] = args.as_slice() else {
+            return Ok(None);
+        };
+        let Some(vector) = vector.value.as_primitive_opt::<Float32Type>() else {
             return Ok(None);
         };
         let mode = hints
@@ -301,8 +309,13 @@ impl IndexSegment for IvfRqSegment {
             rq_graph_scoring: Default::default(),
         };
         let (partitions, distances) = self.index.find_partitions(&query).map_err(plugin_error)?;
-        let filter: Arc<dyn PreFilter> =
-            Arc::new(MaskFilter(Arc::new(from_row_mask(&request.mask))));
+        let [mask] = request.masks.as_slice() else {
+            return Err(Error::Invalid(format!(
+                "{} masks for one segment",
+                request.masks.len()
+            )));
+        };
+        let filter: Arc<dyn PreFilter> = Arc::new(MaskFilter(Arc::new(from_row_mask(mask))));
 
         // How many partitions to start with depends on how far apart their
         // centroids are and on how many rows the mask leaves.

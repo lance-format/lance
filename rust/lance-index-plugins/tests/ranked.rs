@@ -7,16 +7,20 @@
 mod common;
 
 use common::{
-    Counted, Search, assert_hits, delete_and_update, full_text, match_all, open_with, rows, table,
-    vector, write,
+    Counted, Search, assert_hits, delete_and_update, full_text, match_all, open_with,
+    rewrite_and_append, rows, table, vector, write,
 };
+use std::sync::Arc;
+
+use arrow_array::{RecordBatch, StringArray};
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
+use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::inverted::query::{
-    BooleanQuery, FtsQuery, MatchQuery, Occur, PhraseQuery,
+    BooleanQuery, BoostQuery, FtsQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
 };
 use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
 use lance_index_plugins::{FtsPlugin, IvfRqPlugin};
@@ -73,6 +77,57 @@ async fn ivf_rq_search(
     .recall(&dataset)
     .await;
     assert!(recall >= 0.5, "recall is {recall}");
+}
+
+/// The first segment still has the old vectors of these rows.
+#[rstest]
+#[tokio::test]
+async fn ivf_rq_ignores_replaced_vectors(#[values(false, true)] stable_row_ids: bool) {
+    let dir = TempStrDir::default();
+    let mut dataset = write(&dir, rows(0..150), stable_row_ids).await;
+    let params = VectorIndexParams::ivf_rq(2, 1, DistanceType::L2);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let replaced = 20..30;
+    let vectors = rows(521..531).column_by_name("vector").unwrap().clone();
+    let ids = rows(replaced.clone()).column_by_name("id").unwrap().clone();
+    let columns =
+        RecordBatch::try_from_iter_with_nullable([("id", ids, false), ("vector", vectors, true)])
+            .unwrap();
+    let dataset = rewrite_and_append(&dir, columns).await;
+    let segments = dataset.load_indices().await.unwrap();
+    assert_eq!(segments.len(), 2);
+
+    let plugin = Counted::new(IvfRqPlugin);
+    let dataset = open_with(&dir, plugin.clone()).await;
+    let search = Search {
+        metric: DistanceType::L2,
+        k: 5,
+        filter: None,
+        refine: None,
+        effort: Some(1.0),
+        use_index: true,
+    };
+    for id in replaced {
+        let hits = search.run(&dataset, &vector(id as u64)).await;
+        assert_eq!(plugin.take_searches(), 2);
+        assert_eq!(hits.len(), 5);
+        assert!(!hits.iter().any(|hit| hit.0 == id), "row {id} is stale");
+
+        let refined = Search {
+            refine: Some(4),
+            ..search
+        };
+        let hits = refined.run(&dataset, &vector(id as u64 + 501)).await;
+        assert_eq!(plugin.take_searches(), 2);
+        assert_eq!(hits[0].0, id, "row {id} has its new vector");
+        let mut found = hits.iter().map(|hit| hit.0).collect::<Vec<_>>();
+        found.sort_unstable();
+        found.dedup();
+        assert_eq!(found.len(), 5, "a row comes back once");
+    }
 }
 
 #[tokio::test]
@@ -175,12 +230,167 @@ fn phrase() -> FtsQuery {
         .into()
 }
 
+fn on(column: &str, terms: &str) -> MatchQuery {
+    MatchQuery::new(terms.to_string()).with_column(Some(column.to_string()))
+}
+
+fn all_of<const N: usize>(clauses: [(Occur, FtsQuery); N]) -> FtsQuery {
+    BooleanQuery::new(clauses).into()
+}
+
+fn best_of() -> FtsQuery {
+    MultiMatchQuery {
+        match_queries: vec![
+            term("moved banana"),
+            on("text", "moved k37").with_boost(2.0),
+        ],
+    }
+    .into()
+}
+
 fn boolean() -> FtsQuery {
-    BooleanQuery::new([
+    all_of([
         (Occur::Must, term("banana").into()),
         (Occur::MustNot, term("apple").into()),
     ])
-    .into()
+}
+
+/// Text searches made of several matches run as one search for each segment,
+/// or as one for all of them if they span columns.
+///
+/// Every row is indexed. Rows have moved from the first segment of each index
+/// to the second, and the first still has entries for them.
+#[rstest]
+#[case::must_and_must_not(boolean(), 2)]
+#[case::should(all_of([
+    (Occur::Should, term("banana").into()),
+    (Occur::Should, term("moved").with_boost(2.5).into()),
+]), 2)]
+#[case::must_and_should(all_of([
+    (Occur::Must, term("banana filler").with_operator(Operator::And).into()),
+    (Occur::Should, term("cherry").into()),
+]), 2)]
+#[case::should_and_must_not(all_of([
+    (Occur::Should, term("banana").into()),
+    (Occur::Should, term("cherry").into()),
+    (Occur::MustNot, term("filler").into()),
+]), 2)]
+#[case::nested_should(all_of([
+    (Occur::Must, all_of([
+        (Occur::Should, term("banana").into()),
+        (Occur::Should, term("cherry").into()),
+    ])),
+    (Occur::Must, term("filler").into()),
+]), 2)]
+#[case::boosting(
+    BoostQuery::new(term("banana").into(), term("filler").into(), Some(0.3)).into(), 2
+)]
+#[case::columns_must(all_of([
+    (Occur::Must, term("banana").into()),
+    (Occur::Must, on("text", "moved k37 k14").into()),
+]), 1)]
+#[case::columns_must_not(all_of([
+    (Occur::Must, term("banana").into()),
+    (Occur::MustNot, on("text", "moved k37").into()),
+]), 1)]
+#[case::columns_should(all_of([
+    (Occur::Should, term("banana").into()),
+    (Occur::Should, on("text", "moved k37").into()),
+]), 1)]
+// On its own, Lance searches each column for this and keeps the better score.
+#[case::columns_best_of(best_of(), 4)]
+#[case::columns_nested_best_of(all_of([
+    (Occur::Must, best_of()),
+    (Occur::Should, term("cherry").into()),
+]), 1)]
+#[case::columns_boosting(
+    BoostQuery::new(term("banana").into(), on("text", "moved").into(), Some(0.3)).into(), 1
+)]
+#[tokio::test]
+async fn fts_compound_search(
+    #[case] query: FtsQuery,
+    #[case] searches: usize,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let dir = TempStrDir::default();
+    let mut dataset = write(&dir, rows(0..150), stable_row_ids).await;
+    let params = InvertedIndexParams::default();
+    for column in ["body", "text"] {
+        dataset
+            .create_index(&[column], IndexType::Inverted, None, &params, true)
+            .await
+            .unwrap();
+    }
+    delete_and_update(dataset).await;
+    let mut dataset = Dataset::open(&dir).await.unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let plugin = Counted::new(FtsPlugin::default());
+    let dataset = open_with(&dir, plugin.clone()).await;
+    let built_in = Dataset::open(&dir).await.unwrap();
+    let query = FullTextSearchQuery::new_query(query);
+    for filter in [None, Some("id > 40")] {
+        let all = full_text(&built_in, query.clone(), filter, Some(1000)).await;
+        assert!(all.len() > 3, "{filter:?} leaves {} rows", all.len());
+        assert_eq!(plugin.take_searches(), 0);
+        let actual = full_text(&dataset, query.clone(), filter, Some(1000)).await;
+        assert_eq!(plugin.take_searches(), searches);
+        assert_hits(&actual, &all, &format!("{filter:?}"));
+
+        // Rows tie, so only the scores of the best are fixed.
+        let best = full_text(&dataset, query.clone(), filter, Some(3)).await;
+        assert_eq!(plugin.take_searches(), searches);
+        assert_eq!(best.len(), 3);
+        for ((id, score), (_, expected)) in best.iter().zip(&all) {
+            assert!((score - expected).abs() < 1e-5, "{score} != {expected}");
+            assert!(all.contains(&(*id, *score)), "row {id}");
+        }
+    }
+}
+
+/// The first segment of `body` still has the old text of these rows.
+#[rstest]
+#[case::one_match(term("banana").into(), 2)]
+#[case::one_column(boolean(), 2)]
+#[case::columns(all_of([
+    (Occur::Must, term("banana").into()),
+    (Occur::Should, on("text", "k14 k37").into()),
+]), 1)]
+#[tokio::test]
+async fn fts_ignores_replaced_text(
+    #[case] query: FtsQuery,
+    #[case] searches: usize,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let dir = TempStrDir::default();
+    let mut dataset = write(&dir, rows(0..150), stable_row_ids).await;
+    let params = InvertedIndexParams::default();
+    for column in ["body", "text"] {
+        dataset
+            .create_index(&[column], IndexType::Inverted, None, &params, true)
+            .await
+            .unwrap();
+    }
+    let ids = rows(0..50).column_by_name("id").unwrap().clone();
+    let text = StringArray::from_iter_values((0..50).map(|id| match id {
+        7 => "banana returns",
+        _ => "replaced",
+    }));
+    let columns = RecordBatch::try_from_iter([("id", ids), ("body", Arc::new(text) as _)]);
+    rewrite_and_append(&dir, columns.unwrap()).await;
+
+    let plugin = Counted::new(FtsPlugin::default());
+    let dataset = open_with(&dir, plugin.clone()).await;
+    let query = FullTextSearchQuery::new_query(query);
+    let hits = full_text(&dataset, query, None, Some(1000)).await;
+    assert_eq!(plugin.take_searches(), searches);
+    let mut replaced = hits.iter().map(|hit| hit.0).filter(|id| *id < 50);
+    assert_eq!(replaced.next(), Some(7));
+    assert_eq!(replaced.next(), None);
+    assert!(hits.len() > 10);
 }
 
 /// Rows 0 to 100 are indexed, and with `appended` another 50 are not.
@@ -196,14 +406,17 @@ async fn with_positions(dir: &str, appended: bool) {
     }
 }
 
-/// The plugin answers plain matches only. Lance's own reader still answers the
-/// rest, in the same session.
+/// The language has no phrases or expanded terms yet. Lance's own reader still
+/// answers those, in the same session.
 #[rstest]
 #[case::phrase(phrase(), false)]
 #[case::phrase_partly_indexed(phrase(), true)]
 #[case::fuzzy(term("bananna").with_fuzziness(Some(1)).into(), false)]
 #[case::fuzzy_partly_indexed(term("bananna").with_fuzziness(Some(1)).into(), true)]
-#[case::boolean(boolean(), false)]
+#[case::phrase_in_boolean(all_of([
+    (Occur::Must, phrase()),
+    (Occur::Should, term("cherry").into()),
+]), false)]
 #[tokio::test]
 async fn fts_declined_shapes_fall_back(#[case] query: FtsQuery, #[case] appended: bool) {
     let dir = TempStrDir::default();

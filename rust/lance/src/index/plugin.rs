@@ -28,12 +28,13 @@ use crate::index::scalar::fetch_index_details;
 pub mod build;
 mod files;
 mod filter;
+mod fts;
 #[doc(hidden)]
 pub mod ivf_rq;
 mod rank;
 
 use files::{DatasetFiles, OpenSegment, OpenSegmentKey, SessionCache};
-pub(crate) use filter::{PluginQueryParser, PluginScalarIndex};
+pub(crate) use filter::{PluginQueryParser, PluginScalarIndex, push_down};
 pub(crate) use rank::PluginRankExec;
 
 /// The index plugins a session may use, by the type URL of the segments they
@@ -141,11 +142,11 @@ impl PluginIndex {
                 return Ok(None);
             }
             // One type URL can cover several kinds of index, as it does for all
-            // vector indices. A plugin offers no operators for the others.
+            // vector indices. A plugin has no functions for the others.
             let Some(query) = candidate.as_query() else {
                 return Ok(None);
             };
-            if query.operators(&segment).map_err(plugin_error)?.is_empty() {
+            if query.functions(&segment).map_err(plugin_error)?.is_empty() {
                 return Ok(None);
             }
             plugin = Some(candidate);
@@ -177,10 +178,7 @@ impl PluginIndex {
         let key = OpenSegmentKey(&self.plugin.descriptor().name);
         let opened = cache
             .get_or_insert_with_key(key, || async {
-                let context = OpenContext {
-                    files: Arc::new(DatasetFiles::for_segment(dataset, index).await?),
-                    cache: Arc::new(SessionCache::new(&cache)),
-                };
+                let context = open_context(dataset, index).await?;
                 let segment = self
                     .query()?
                     .open(meta, context)
@@ -191,6 +189,15 @@ impl PluginIndex {
             .await?;
         Ok(opened.0.clone())
     }
+}
+
+/// What a plugin gets to open a segment with, or its part of a group.
+async fn open_context(dataset: &Dataset, index: &IndexMetadata) -> Result<OpenContext> {
+    let cache = dataset.index_cache.for_index(&index.uuid, None);
+    Ok(OpenContext {
+        files: Arc::new(DatasetFiles::for_segment(dataset, index).await?),
+        cache: Arc::new(SessionCache::new(&cache)),
+    })
 }
 
 pub(crate) fn plugin_error(error: PluginError) -> Error {

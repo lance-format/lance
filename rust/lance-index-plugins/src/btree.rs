@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::cmp::Ordering;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use arrow_array::Array;
 use async_trait::async_trait;
 use datafusion_common::ScalarValue;
 use lance_index::pbold;
 use lance_index::scalar::btree::BTreeIndexPlugin;
 use lance_index::scalar::{AnyQuery, SargableQuery};
 use lance_index_api::{
-    BuildIndex, BuildJob, Clause, Error, FilterPlan, Finished, Guarantee, IndexDescriptor,
-    IndexPlugin, IndexSegment, IndexStorage, Literal, OpenContext, OperatorPattern, Order,
-    QueryIndex, Result, SegmentMeta, SegmentWriter, Stage, Task, TaskInput, function,
+    BuildIndex, BuildJob, Call, Error, FilterPlan, Finished, Guarantee, IndexDescriptor,
+    IndexPlugin, IndexSegment, IndexStorage, Literal, OpenContext, Order, Predicate, QueryIndex,
+    Result, SegmentMeta, SegmentWriter, Stage, Task, TaskInput, function,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,33 +63,122 @@ fn decode(query: &[u8]) -> Result<Box<dyn AnyQuery>> {
     }))
 }
 
-/// One range or list. More than that is left to Lance, which intersects the
-/// results of separate searches.
-fn plan(clauses: &[Clause]) -> Option<Query> {
-    let range = |clause: &Clause| {
-        let value = clause.args.first()?.clone();
-        Some(match clause.function.as_str() {
-            function::EQ => (Bound::Included(value.clone()), Bound::Included(value)),
-            function::GT => (Bound::Excluded(value), Bound::Unbounded),
-            function::GT_EQ => (Bound::Included(value), Bound::Unbounded),
-            function::LT => (Bound::Unbounded, Bound::Excluded(value)),
-            function::LT_EQ => (Bound::Unbounded, Bound::Included(value)),
-            _ => return None,
-        })
-    };
-    match clauses {
-        [clause] if clause.function == function::IS_NULL => Some(Query::IsNull),
-        [clause] if clause.function == function::IN => {
-            Some(Query::In(clause.args.first()?.clone()))
-        }
-        [clause] => range(clause).map(|(low, high)| Query::Range(low, high)),
-        [a, b] => match (range(a)?, range(b)?) {
-            ((low, Bound::Unbounded), (Bound::Unbounded, high))
-            | ((Bound::Unbounded, high), (low, Bound::Unbounded)) => Some(Query::Range(low, high)),
-            _ => None,
-        },
+type Range = (Bound<Literal>, Bound<Literal>);
+
+/// The one range or list that answers `predicate`, if there is one. Lance
+/// combines the results of separate searches for the rest.
+fn plan(predicate: &Predicate) -> Result<Option<Query>> {
+    Ok(match predicate {
+        Predicate::Call(call) if call.function == function::IS_NULL => Some(Query::IsNull),
+        Predicate::Call(call) if call.function == function::IN => constants(call).map(Query::In),
+        Predicate::Call(call) => range(call).map(|(low, high)| Query::Range(low, high)),
+        Predicate::And(terms) => intersect(terms)?.map(|(low, high)| Query::Range(low, high)),
+        Predicate::Or(terms) => union(terms)?.map(Query::In),
+        _ => None,
+    })
+}
+
+fn constants(call: &Call) -> Option<Literal> {
+    let (_, args) = call.column_first()?;
+    match args.as_slice() {
+        [value] => Some((*value).clone()),
         _ => None,
     }
+}
+
+fn range(call: &Call) -> Option<Range> {
+    let value = constants(call)?;
+    Some(match call.function.as_str() {
+        function::EQ => (Bound::Included(value.clone()), Bound::Included(value)),
+        function::GT => (Bound::Excluded(value), Bound::Unbounded),
+        function::GT_EQ => (Bound::Included(value), Bound::Unbounded),
+        function::LT => (Bound::Unbounded, Bound::Excluded(value)),
+        function::LT_EQ => (Bound::Unbounded, Bound::Included(value)),
+        _ => return None,
+    })
+}
+
+/// The range that satisfies every term.
+fn intersect(terms: &[Predicate]) -> Result<Option<Range>> {
+    let mut all = (Bound::Unbounded, Bound::Unbounded);
+    for term in terms {
+        let Predicate::Call(call) = term else {
+            return Ok(None);
+        };
+        let Some((low, high)) = range(call) else {
+            return Ok(None);
+        };
+        let (Some(low), Some(high)) = (
+            tighter(all.0, low, Ordering::Greater)?,
+            tighter(all.1, high, Ordering::Less)?,
+        ) else {
+            return Ok(None);
+        };
+        all = (low, high);
+    }
+    // A range that nothing satisfies is for Lance to answer from the terms.
+    if let (
+        Bound::Included(low) | Bound::Excluded(low),
+        Bound::Included(high) | Bound::Excluded(high),
+    ) = (&all.0, &all.1)
+    {
+        let both_included = matches!(all, (Bound::Included(_), Bound::Included(_)));
+        match constant(low)?.partial_cmp(&constant(high)?) {
+            Some(Ordering::Less) => {}
+            Some(Ordering::Equal) if both_included => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(all))
+}
+
+/// The bound that rules out more, where a value on the `side` of another does.
+/// `None` if the two cannot be compared.
+fn tighter(a: Bound<Literal>, b: Bound<Literal>, side: Ordering) -> Result<Option<Bound<Literal>>> {
+    let order = match (&a, &b) {
+        (Bound::Unbounded, _) => return Ok(Some(b)),
+        (_, Bound::Unbounded) => return Ok(Some(a)),
+        (Bound::Included(x) | Bound::Excluded(x), Bound::Included(y) | Bound::Excluded(y)) => {
+            constant(x)?.partial_cmp(&constant(y)?)
+        }
+    };
+    Ok(order.map(|order| match order {
+        Ordering::Equal if matches!(a, Bound::Excluded(_)) => a,
+        Ordering::Equal => b,
+        order if order == side => a,
+        _ => b,
+    }))
+}
+
+/// The list of values that satisfy at least one term.
+fn union(terms: &[Predicate]) -> Result<Option<Literal>> {
+    let mut lists = Vec::with_capacity(terms.len());
+    for term in terms {
+        let Predicate::Call(call) = term else {
+            return Ok(None);
+        };
+        if call.function != function::EQ && call.function != function::IN {
+            return Ok(None);
+        }
+        let Some(values) = constants(call) else {
+            return Ok(None);
+        };
+        lists.push(values);
+    }
+    let Some(first) = lists.first() else {
+        return Ok(None);
+    };
+    if lists.iter().any(|list| list.field != first.field) {
+        return Ok(None);
+    }
+    let values = lists
+        .iter()
+        .map(|list| list.value.as_ref())
+        .collect::<Vec<&dyn Array>>();
+    Ok(Some(Literal {
+        field: first.field.clone(),
+        value: arrow_select::concat::concat(&values)?,
+    }))
 }
 
 impl IndexStorage for BTreePlugin {
@@ -109,19 +200,15 @@ impl IndexPlugin for BTreePlugin {
 
 #[async_trait]
 impl QueryIndex for BTreePlugin {
-    fn operators(&self, _: &SegmentMeta) -> Result<Vec<OperatorPattern>> {
-        Ok(FUNCTIONS
-            .iter()
-            .map(|function| OperatorPattern::new(*function, 0))
-            .collect())
+    fn functions(&self, _: &SegmentMeta) -> Result<Vec<String>> {
+        Ok(FUNCTIONS.map(str::to_string).to_vec())
     }
 
-    fn plan_filter(&self, _: &SegmentMeta, clauses: &[Clause]) -> Result<Option<FilterPlan>> {
-        let Some(query) = plan(clauses) else {
+    fn plan_filter(&self, _: &SegmentMeta, predicate: &Predicate) -> Result<Option<FilterPlan>> {
+        let Some(query) = plan(predicate)? else {
             return Ok(None);
         };
         Ok(Some(FilterPlan {
-            consumed: (0..clauses.len()).collect(),
             guarantee: Guarantee::Exact,
             query: serde_json::to_vec(&query)?.into(),
         }))

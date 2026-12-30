@@ -63,21 +63,26 @@ pub struct OrderedRequest {
     pub nulls_first: bool,
 }
 
-/// One top-k search of one segment.
+/// One top-k search of one segment, or of a group.
 #[derive(Debug, Clone)]
 pub struct RankRequest {
     /// From [`RankPlan::query`](crate::RankPlan::query).
     pub query: Bytes,
     /// `None` returns every match.
     pub k: Option<usize>,
-    /// Applied during the search, so that k rows survive it.
-    pub mask: RowMask,
+    /// The rows each segment may answer for, in the order the segments were
+    /// opened. Applied during the search, so that k rows survive it.
+    ///
+    /// Segments differ because one may still hold old entries for rows that
+    /// another has since taken over.
+    pub masks: Vec<RowMask>,
     /// The merged result of every [`IndexSegment::rank_state`], plus the same
     /// counts for rows outside the index. Set if the plan needs it.
     pub state: Option<Bytes>,
 }
 
-/// An open segment. Implement the methods the plugin's planning promises.
+/// An open segment, or a group opened as one. Implement the methods the
+/// plugin's planning promises.
 #[async_trait]
 pub trait IndexSegment: Send + Sync {
     /// Answer a planned filter.
@@ -90,7 +95,8 @@ pub trait IndexSegment: Send + Sync {
         not_supported("ordered")
     }
 
-    /// This segment's share of the counts that scores depend on.
+    /// This segment's share of the counts that scores depend on, such as
+    /// [`bm25`](crate::bm25).
     async fn rank_state(&self, _query: Bytes) -> Result<Bytes> {
         not_supported("rank_state")
     }
@@ -98,9 +104,9 @@ pub trait IndexSegment: Send + Sync {
     /// The k best rows, as batches of ([`ROW`](crate::ROW),
     /// [`SCORE`](crate::SCORE)) in any order.
     ///
-    /// A score is the value of the function, or close to it: Lance merges it
-    /// with exact scores of the rows outside the index. Low distances are best,
-    /// and high `bm25` scores.
+    /// A score is the value of [`RankQuery::score`](crate::RankQuery::score), or
+    /// close to it: Lance merges it with exact scores of the rows outside the
+    /// index.
     async fn rank(&self, _request: RankRequest) -> Result<BatchStream> {
         not_supported("rank")
     }

@@ -10,8 +10,8 @@ use lance_geo::rtree::RTreeIndexPlugin;
 use lance_index::pb::RTreeIndexDetails;
 use lance_index::scalar::AnyQuery;
 use lance_index_api::{
-    BuildIndex, BuildJob, Clause, FilterPlan, Finished, Guarantee, IndexDescriptor, IndexPlugin,
-    IndexSegment, IndexStorage, Literal, OpenContext, OperatorPattern, Order, QueryIndex, Result,
+    Arg, BuildIndex, BuildJob, FilterPlan, Finished, Guarantee, IndexDescriptor, IndexPlugin,
+    IndexSegment, IndexStorage, Literal, OpenContext, Order, Predicate, QueryIndex, Result,
     SegmentMeta, SegmentWriter, Stage, Task, TaskInput, function,
 };
 
@@ -67,26 +67,27 @@ impl IndexPlugin for RTreePlugin {
 
 #[async_trait]
 impl QueryIndex for RTreePlugin {
-    fn operators(&self, _: &SegmentMeta) -> Result<Vec<OperatorPattern>> {
-        Ok(FUNCTIONS
-            .iter()
-            .flat_map(|function| [0, 1].map(|key_arg| OperatorPattern::new(*function, key_arg)))
-            .chain([OperatorPattern::new(function::IS_NULL, 0)])
-            .collect())
+    fn functions(&self, _: &SegmentMeta) -> Result<Vec<String>> {
+        let functions = FUNCTIONS.iter().chain([&function::IS_NULL]);
+        Ok(functions.map(ToString::to_string).collect())
     }
 
-    fn plan_filter(&self, _: &SegmentMeta, clauses: &[Clause]) -> Result<Option<FilterPlan>> {
-        // Lance intersects the results of separate searches.
-        let [clause] = clauses else {
+    fn plan_filter(&self, _: &SegmentMeta, predicate: &Predicate) -> Result<Option<FilterPlan>> {
+        // Lance combines the results of separate searches.
+        let Predicate::Call(call) = predicate else {
             return Ok(None);
         };
-        let geometry = match clause.args.as_slice() {
-            [] => None,
-            [geometry] if geometry.value.is_valid(0) => Some(geometry),
+        // Boxes overlap or not regardless of which argument is the column.
+        let geometry = match call.args.as_slice() {
+            [Arg::Column(_)] if call.function == function::IS_NULL => None,
+            [Arg::Column(_), Arg::Literal(geometry)] | [Arg::Literal(geometry), Arg::Column(_)]
+                if geometry.value.is_valid(0) =>
+            {
+                Some(geometry)
+            }
             _ => return Ok(None),
         };
         Ok(Some(FilterPlan {
-            consumed: vec![0],
             guarantee: Guarantee::Superset,
             query: serde_json::to_vec(&geometry)?.into(),
         }))

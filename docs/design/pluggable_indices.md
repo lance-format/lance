@@ -18,16 +18,19 @@ The work is split like this:
 - **A query crate owns brute force.** It answers the same questions over any rows, without an index.
 - **The index owns the indexed part.** It plans and runs the query over the rows it covers. It never sees a manifest, a DataFusion plan or an unindexed row.
 
-This works because of one rule: **an index accelerates a function, but does not define it.** `st_intersects` and `bm25` must also work on rows that no index covers. The brute-force version defines the operation, and an index is a faster way to run it. If an index is missing or declines, the query gets slower, not wrong.
+Two rules make this work:
+
+- **An index accelerates a function, but does not define it.** `st_intersects` and `bm25` must also work on rows that no index covers. The brute-force version defines the operation, and an index is a faster way to run it. If an index is missing or declines, the query gets slower, not wrong.
+- **An index describes what it can answer, and never rewrites a plan.** Lance offers it a whole expression, including `AND`, `OR` and `NOT`, in a small language that belongs to the contract. There are [no custom optimizers](#why-no-custom-optimizers), not even as an escape hatch.
 
 The proposal needs no table format change.
 
 ## Where this challenges the plan
 
-1. **Lance splits the query, not the index.** In the plan, an index receives the query plan and returns a rewritten one, and the row-filtering code (`PreFilter`) moves out of `lance`. Every optimizer would then need to know about coverage, deleted rows and changed rows. Lance's scanner already handles all three, so I would leave them there. The cost is that `lance` calls the query traits directly and depends on the crate that defines them.
-2. **The traits avoid DataFusion types.** The plan puts them in `lance-index-datafusion`. If they use `Expr` or DataFusion streams, a plugin can't implement them over a stable C ABI, which the plan wants eventually.
+1. **Lance splits the query, and indices don't rewrite plans.** In the plan, an index receives the query plan and returns a rewritten one, and the row-filtering code (`PreFilter`) moves out of `lance`. Every optimizer would then need to know about coverage, deleted rows and changed rows. Lance's scanner already handles all three, so I would leave them there. The cost is that `lance` depends on the crate that defines the query traits.
+2. **The contract has its own expression language.** The plan puts the traits in `lance-index-datafusion`. If they use `Expr` or DataFusion streams, a plugin can't implement them over a stable C ABI, which the plan wants eventually. A small language that we own can stay stable. The plan already lists one as [an open prerequisite](https://github.com/westonpace/lance-index-plugins/blob/main/ROADMAP.md).
 3. **The traits have their own versions, and older ones stay supported.** Otherwise every plugin needs an update for every Lance release. They need their own crate, because `lance-index-core` depends on other Lance crates.
-4. **Builds are made of stages.** The plan doesn't mention distributed builds. One `train` step followed by `build` is too rigid for them.
+4. **Builds belong in the shared traits, as stages.** Otherwise `lance` has to name an index type to create, merge or optimize it. Custom build code still fits, because a plugin runs its own code inside each stage. The plan has a later training trait, but doesn't mention distributed builds.
 5. **Lance passes file access with each call.** In the plan, a plugin gets an index UUID and finds the files through a factory. How it finds the directory is [still open](https://github.com/westonpace/lance-index-plugins/issues/14). Passing access in avoids the question and suits a C ABI, but reopens [a decision already made](https://github.com/westonpace/lance-index-plugins/issues/10).
 6. **Brute force and indexed search go to different places.** The plan moves full-text and vector execution out of `lance` as one thing. I would put brute force in a query crate, and only the indexed path in plugins. Otherwise `lance` can't score a new row without naming the inverted index crate.
 
@@ -48,14 +51,18 @@ pub trait IndexPlugin: IndexStorage {
 
 pub trait QueryIndex: Send + Sync {
     // Planning: synchronous, no I/O. `None` means "I can't help".
-    fn operators(&self, seg: &SegmentMeta) -> Result<Vec<OperatorPattern>>;
-    fn plan_filter(&self, seg: &SegmentMeta, clauses: &[Clause]) -> Result<Option<FilterPlan>>;
+    fn functions(&self, seg: &SegmentMeta) -> Result<Vec<String>>;
+    fn plan_filter(&self, seg: &SegmentMeta, predicate: &Predicate)
+        -> Result<Option<FilterPlan>>;
     fn plan_ordered(&self, seg: &SegmentMeta) -> Result<bool>;
-    fn plan_rank(&self, seg: &SegmentMeta, clause: &Clause, hints: &Hints)
+    fn plan_rank(&self, segs: &[ColumnSegment], query: &RankQuery, hints: &Hints)
         -> Result<Option<RankPlan>>;
 
     /// `context` holds this segment's files, and cache space lent by Lance.
     async fn open(&self, seg: &SegmentMeta, context: OpenContext)
+        -> Result<Arc<dyn IndexSegment>>;
+    /// Several segments, possibly on different columns, searched as one.
+    async fn open_group(&self, segs: &[ColumnSegment], contexts: Vec<OpenContext>)
         -> Result<Arc<dyn IndexSegment>>;
 }
 
@@ -77,13 +84,24 @@ pub trait BuildIndex: Send + Sync {
 
 The planning and segment methods default to "not supported". (`#[async_trait]` is omitted here.)
 
-A `Clause` is a function name, the position of the indexed column, and the constant arguments. `SegmentMeta` is the type URL, details, version and flags from the manifest. Plans are plain data, so they can be sent to another machine. Each carries an opaque `query` that comes back at execution. `Hints` are tuning settings such as the number of partitions to probe. They may change speed or recall, never the meaning of the query, so a plugin ignores the ones it doesn't know.
+`SegmentMeta` is the type URL, details, version and flags from the manifest. Plans are plain data, so they can be sent to another machine. Each carries an opaque `query` that comes back at execution. `Hints` are tuning settings such as the number of partitions to probe. They may change speed or recall, never the meaning of the query, so a plugin ignores the ones it doesn't know.
+
+The expression language is this small:
+
+```rust
+struct Call { function: String, args: Vec<Arg> }   // an Arg is a column or an Arrow constant
+enum Predicate { Call(Call), And(Vec<Predicate>), Or(Vec<Predicate>), Not(Box<Predicate>) }
+enum Score { Call(Call), Sum(Vec<Score>), Max(Vec<Score>), Scale(Box<Score>, f32) }
+struct RankQuery { score: Score, highest_first: bool, filter: Option<Predicate> }
+```
+
+New functions are new names. New kinds of node can be added later, because a plugin declines what it doesn't recognise.
 
 | | BTREE | RTREE | IVF_RQ | FTS |
 |---|---|---|---|---|
 | Questions | filter, ordered | filter | ranked | ranked, filter |
 | Result | exact | superset, needs recheck | approximate, needs rescoring | exact |
-| Accelerates | `=`, `<`, `IN`, `IS NULL` | `st_*` | vector distance | `bm25`, `contains_tokens` |
+| Accelerates | `=`, `<`, `IN`, `IS NULL`, and ranges and lists made of them | `st_*` | vector distance | `bm25` and sums of it, `contains_tokens` |
 | Brute-force version | DataFusion comparison | `st_*` functions | exact distance | flat BM25 |
 | Shared build stages | none | none | centroids and rotation | none |
 | Build input | sorted by value | any order | any order | by row address |
@@ -104,15 +122,55 @@ A `Clause` is a function name, the position of the indexed column, and the const
 
 "Everything else" is more than unindexed fragments. It also includes rows changed since the index was built, segments Lance can't read, and segments whose plugin declined. The scanner already splits vector search, FTS and filters this way.
 
-For the covered part, Lance offers each segment the clauses it declared in `operators`, and the plugin returns a plan or declines. Lance then runs a generic node for that kind of question, which rechecks or rescores results if the plan asks for it.
+### Pushing down whole expressions
+
+For the covered part, Lance offers the largest piece first:
+
+1. It takes the largest part of the filter or score that uses only one index and only functions the plugin declared.
+2. The plugin returns a plan for all of it, or declines.
+3. If it declines, Lance offers the smaller pieces and combines their answers itself.
+
+A plugin that only handles single calls is therefore correct, and one that handles more is faster. Lance then runs a generic node for that kind of question, which rechecks or rescores results if the plan asks for it.
+
+This matters for speed. These timings are for Lance's own indices in release 15.0.0, on one 4-core machine. The split range was measured by putting each bound on its own copy of the column.
+
+| Query | One search | Split, then combined |
+|---|---|---|
+| `x >= a AND x < b`, 1,000 matches in 10 million rows | 0.75 ms | 216 ms |
+| Text in two columns, both required, 1 million rows | 73 ms | 131 ms |
+| The same, with one rare word | 16 ms | 120 ms |
+
+Today, Lance merges ranges in its planner, with code specific to these indices. Here, that code moves into the index. Lance also splits a text query over two columns as soon as any rows are unindexed. With the whole expression as data, the index and brute force can each answer all of it for their own rows.
+
+**Several columns.** A score that adds up `bm25` over two columns can't be split by column, because neither one knows which rows are best. So Lance offers the plugin the segments of every column together, and the plugin searches them as a group. Lance does this only for rows that are indexed in every column.
+
+### What crosses the split
 
 Three things have to cross the split:
 
-- **Lance gives the index a row mask.** It covers deleted rows, changed rows and any filter. Filtering after a top-k search could return fewer than k rows.
+- **Lance gives the index a row mask for each segment.** It covers deleted rows, changed rows and any filter. Filtering after a top-k search could return fewer than k rows. Masks differ by segment, because one can hold old entries for rows that another now covers.
 - **The index gives back its settings.** If the query names no metric, the index's metric applies to scanned rows too, as it does today. The tokenizer works the same way. Otherwise the two sets of scores can't be compared.
 - **Statistics go both ways.** BM25 depends on counts over the whole table. Lance collects `rank_state` from each segment, computes the same for scanned rows, merges them, and passes the total to `rank`. FTS already does a version of this in `SharedFtsScorerExec`. The encoding of those counts is therefore part of the contract, not private to the plugin.
 
-**Escape hatch.** Some queries won't fit, such as FTS across several columns. For these, a plugin can supply its own optimizer, as in the plan, but it receives only the covered part. It uses DataFusion types, so it must be compiled with the same Lance version and isn't available over FFI.
+### Why no custom optimizers
+
+An escape hatch would make the abstraction leaky: Lance would support two ways to query an index, and one of them could never work over FFI.
+
+I looked for queries in Lance that need one and found none. Some do need additions to the contract:
+
+| Query | Addition |
+|---|---|
+| Phrase, fuzzy and prefix search | More functions |
+| Terms scored across fields (`combined_fields`), multivector | More kinds of score, on the group search |
+| Index joins, key checks | `lookup(keys)`, returning which key matched which row |
+| Many vectors in one search | Several constants, and a query number in the result |
+| Pages of results, distance ranges | A point to resume from, and score limits |
+| Counts, min and max, values per term | An aggregate answer, marked exact or not |
+| Reading stored columns from the index | A list of columns to return |
+
+Finding all pairs of similar vectors doesn't fit the three questions. Lance already has a separate API for that.
+
+Other systems are mixed. Core Postgres, SQLite, Cassandra and Lucene manage without. ParadeDB, DuckDB's vector extension and PrestoDB's connectors do rewrite plans. Mostly they do it because their index interface lacks something this one has: a limit, a score, a filter applied during the search, or a search over several indices. The rest is work above a single table scan, such as ParadeDB's facets and joins. If Lance wants an index to answer those, this design will need to grow.
 
 ### Where brute force lives
 
@@ -216,7 +274,7 @@ Changes to the plan's layout are marked with `+`.
 + lance-query             brute force: exact distance, flat BM25, st_*; no index and no Dataset
 lance-index-core          what lance needs to manage tables
 lance-index-utils         helpers shared between indices
-lance-index-datafusion    interface and helpers for custom optimizers
+lance-index-datafusion    translates DataFusion expressions to and from the contract's language
 ├── lance-index-btree
 ├── lance-index-vector    IVF_RQ and the other vector types, which share a details message
 ├── lance-index-inverted  FTS
@@ -244,10 +302,13 @@ It follows the conventions in `lance-io-ffi`: versioned headers, optional functi
 |---|---|
 | Postgres | One table of functions can serve B-tree, GiST, GIN and extensions, with operators declared separately and a recheck flag. But its layout changes between major versions, so pgvector needs `#if` blocks for each. **Ours is append-only.** |
 | pgvector | It can't decline a plan, so it reports an infinite cost. It also filtered after searching and had to add iterative scans. **Ours can decline, and takes the mask.** |
-| ParadeDB | Full-text search outgrew the Postgres index interface and needed custom scan nodes. **Ranked search is built in, with an escape hatch.** |
+| ParadeDB | A Postgres index isn't told the limit and can't apply another column's filter during a ranked search, so ParadeDB replaces parts of the plan. **Ours gets both.** |
 | SQLite | `xBestIndex` returns an opaque plan that SQLite hands back to `xFilter`. **Our `query` works the same way.** |
-| Lucene | Segments name their codec, and old codecs are kept for reading. **A new layout gets a new type URL.** |
-| DuckDB | Its vector extension matches and rewrites plan shapes. Its main branch is adding a way for indices to declare the functions they support. **We start with declarations.** |
+| Lucene | Segments name their codec, and old codecs are kept for reading. **A new layout gets a new type URL.** Queries are trees of `AND`, `OR` and `NOT`. |
+| Spark | It [removed](https://github.com/apache/spark/commit/0295ad40def41b9a8ccefaaa1a7658899fb632a4) an interface that exposed its internal expressions, and defined a public `Predicate` with `And`, `Or` and `Not`. **We own our language too.** |
+| Cassandra | One plan can span several indices of a group. **So can ours.** |
+| DuckDB | Its vector extension rewrites plan shapes with four optimizer rules. Its main branch is [adding declarations](https://github.com/duckdb/duckdb/pull/30182), so that index authors don't have to rewrite plans. Ranked search isn't covered yet. **We start with declarations, and include ranked search.** |
+| Trino, PrestoDB | The counter-example. Trino's connectors accept parts of a query through methods much like these, and its developers call that [a short-term solution](https://github.com/trinodb/trino/wiki/Pushdown-of-complex-operations). PrestoDB moved to connector rules because each new combination needed another method. **An expression tree avoids most of that, but it is the main risk.** |
 
 ## Next steps
 
@@ -263,9 +324,12 @@ It follows the conventions in `lance-io-ffi`: versioned headers, optional functi
 | Tested | Result |
 |---|---|
 | BTREE and RTREE filters, BTREE ordered reads | Same rows as a scan |
+| BTREE ranges and lists joined by `AND` or `OR` | One search. If the plugin declines a term, the others still merge |
 | IVF_RQ search, with filters and refine | Same rows and distances as Lance's parallel search mode |
 | FTS `match` queries | Same rows as the built-in index. Scores match a table where every row is indexed |
-| FTS queries the plugin declines (phrase, fuzzy, some boolean) | Lance answers them as it does today |
+| FTS boolean and boosting queries, over one column or two | Same rows and scores as the built-in index. One search per segment, or one in total for two columns. Lance still splits a plain multi-column match by column |
+| Vectors and text replaced in place, then indexed in a second segment | No outdated entries |
+| FTS queries the plugin declines (phrase, fuzzy) | Lance answers them as it does today |
 | Staged builds of all four, with a separate session per task and one lost attempt per stage | Queries give the expected rows. Lance without the plugin reads the BTREE, RTREE and IVF_RQ files and gets the same answers |
 | Centroids supplied by the caller | That stage is skipped |
 
@@ -278,14 +342,16 @@ What putting it in Lance taught us:
 - **Filters and ordered reads were easy.** Two small hooks were enough. The boolean, coverage and merge logic didn't change.
 - **FTS was the hardest.** Its execution nodes open the inverted index directly, and score sharing is tied to specific node types. The prototype needed hooks in two planner paths and the scan node.
 - **Opening and building an IVF_RQ segment doesn't need a dataset**, although that code is in `lance` today. It could move to an index crate.
+- **Tracking rows is easy to get wrong.** At first, vector search returned outdated entries after an in-place update, because of one wrong setting on Lance's side. With the split in Lance, that was one fix. In the plan, each optimizer could make the same mistake.
 - **Lance's choice of how many partitions to probe belongs with the index.** It lives in an execution node, but uses only the index's centroids and the row mask. The plugin had to call it to match Lance's recall.
 - **An index needs cache space from Lance.** Otherwise each plugin would have its own memory budget. The toy version missed this.
 
 Still open:
 
-- **Performance.** Nothing was benchmarked. Segments search independently, so sharing the current k-th best score between them would need an addition to `RankRequest`.
+- **Performance.** The plugins weren't benchmarked. The timings above are for Lance's built-in indices. Segments search independently, so sharing the current k-th best score between them would need an addition to `RankRequest`.
 - **Row identity.** A segment stores either row addresses or stable row IDs, and Lance works out which from a list of known index types. A plugin's type isn't on the list, so the segment's metadata should record it.
-- **Brute force.** It hasn't been moved. The prototype uses it where it is.
+- **Brute force.** It hasn't been moved, and it can't answer a whole boolean text query yet. So the prototype pushes one down only when every row is indexed. Otherwise Lance splits it, as it does today.
+- **The additions listed under [no custom optimizers](#why-no-custom-optimizers).** That list comes from reading the code. None of them has been built.
 - **Tokenizers.** Lance still reads the tokenizer from its own FTS details message. For a full-text index from another vendor, the plugin has to report its tokenizer settings through the contract.
 - **Large builds.** `finish` still writes the whole segment on one machine. Fixed tasks aren't balanced by size. Shared files add I/O to local builds.
 - **BM25 statistics.** Deleting or changing rows after building shifts scores slightly compared with a scan, and the function's contract has to allow this. Fuzzy and prefix queries also draw terms from fragments outside the search, which I haven't modelled.

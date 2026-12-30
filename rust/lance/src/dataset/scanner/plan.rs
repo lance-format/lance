@@ -64,6 +64,7 @@ use tracing::instrument;
 use crate::dataset::fragment_slice::has_repeated_fragment_ids;
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
+use crate::index::plugin::push_down;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
 use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_index_field};
 use crate::io::exec::{
@@ -1035,12 +1036,15 @@ impl Scanner {
                 create_filter_plan(early_expr.clone(), &index_info, use_scalar_index)?;
 
             // Scalar index execution requires physical row counts for the scan scope.
-            let filter_plan = if filter_plan.index_query.is_some() && self.has_missing_row_counts()
-            {
-                create_filter_plan(early_expr, &index_info, false)?
-            } else {
-                filter_plan
-            };
+            let mut filter_plan =
+                if filter_plan.index_query.is_some() && self.has_missing_row_counts() {
+                    create_filter_plan(early_expr, &index_info, false)?
+                } else {
+                    filter_plan
+                };
+            if self.dataset.session().index_plugins().is_some() {
+                filter_plan.index_query = filter_plan.index_query.map(push_down);
+            }
             FilterPlan::new(query_filter.clone(), filter_plan).with_post_materialization(late_expr)
         } else {
             FilterPlan::new(query_filter, ExprFilterPlan::default())

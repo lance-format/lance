@@ -20,16 +20,20 @@ use geoarrow_array::builder::PointBuilder;
 use geoarrow_schema::{Dimension, PointType};
 use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
-use lance::dataset::{UpdateBuilder, WriteMode, WriteParams};
+use lance::dataset::{
+    MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WhenMatched, WhenNotMatched,
+    WriteMode, WriteParams,
+};
 use lance::index::DatasetIndexExt;
 use lance::index::plugin::IndexPluginRegistry;
 use lance::session::Session;
+use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::{IndexParams, IndexType};
 use lance_index_api::{
-    BatchStream, BuildIndex, Clause, FilterPlan, FilterResult, Hints, IndexDescriptor, IndexPlugin,
-    IndexSegment, IndexStorage, OpenContext, OperatorPattern, OrderedRequest, QueryIndex, RankPlan,
-    RankRequest, Result, SegmentMeta,
+    BatchStream, BuildIndex, ColumnSegment, FilterPlan, FilterResult, Hints, IndexDescriptor,
+    IndexPlugin, IndexSegment, IndexStorage, OpenContext, OrderedRequest, Predicate, QueryIndex,
+    RankPlan, RankQuery, RankRequest, Result, SegmentMeta,
 };
 use lance_linalg::distance::DistanceType;
 use rand::rngs::SmallRng;
@@ -81,12 +85,16 @@ impl IndexPlugin for Counted {
 
 #[async_trait]
 impl QueryIndex for Counted {
-    fn operators(&self, segment: &SegmentMeta) -> Result<Vec<OperatorPattern>> {
-        self.query().operators(segment)
+    fn functions(&self, segment: &SegmentMeta) -> Result<Vec<String>> {
+        self.query().functions(segment)
     }
 
-    fn plan_filter(&self, segment: &SegmentMeta, clauses: &[Clause]) -> Result<Option<FilterPlan>> {
-        self.query().plan_filter(segment, clauses)
+    fn plan_filter(
+        &self,
+        segment: &SegmentMeta,
+        predicate: &Predicate,
+    ) -> Result<Option<FilterPlan>> {
+        self.query().plan_filter(segment, predicate)
     }
 
     fn plan_ordered(&self, segment: &SegmentMeta) -> Result<bool> {
@@ -95,11 +103,11 @@ impl QueryIndex for Counted {
 
     fn plan_rank(
         &self,
-        segment: &SegmentMeta,
-        clause: &Clause,
+        segments: &[ColumnSegment],
+        query: &RankQuery,
         hints: &Hints,
     ) -> Result<Option<RankPlan>> {
-        self.query().plan_rank(segment, clause, hints)
+        self.query().plan_rank(segments, query, hints)
     }
 
     async fn open(
@@ -109,6 +117,17 @@ impl QueryIndex for Counted {
     ) -> Result<Arc<dyn IndexSegment>> {
         Ok(Arc::new(CountedSegment {
             inner: self.query().open(segment, context).await?,
+            searches: self.searches.clone(),
+        }))
+    }
+
+    async fn open_group(
+        &self,
+        segments: &[ColumnSegment],
+        contexts: Vec<OpenContext>,
+    ) -> Result<Arc<dyn IndexSegment>> {
+        Ok(Arc::new(CountedSegment {
+            inner: self.query().open_group(segments, contexts).await?,
             searches: self.searches.clone(),
         }))
     }
@@ -260,6 +279,29 @@ pub async fn delete_and_update(mut dataset: Dataset) {
         .unwrap();
 }
 
+/// Give the rows named by `id` new values in some columns without moving them, then
+/// index the new values in a second segment. The first keeps its old entries.
+pub async fn rewrite_and_append(uri: &str, columns: RecordBatch) -> Dataset {
+    let dataset = Arc::new(Dataset::open(uri).await.unwrap());
+    let schema = columns.schema();
+    let (dataset, _) = MergeInsertBuilder::try_new(dataset, vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new([Ok(columns)], schema))
+        .await
+        .unwrap();
+    let mut dataset = Arc::unwrap_or_clone(dataset);
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    dataset
+}
+
 /// Indexed rows, then unindexed ones, with deletions and updates across both.
 pub async fn table(
     uri: &str,
@@ -292,16 +334,16 @@ async fn matching(dataset: &Dataset, filter: &str, use_index: bool) -> Vec<i64> 
     ids
 }
 
-/// Check that `plugin` answers `filter` as a scan does.
-pub async fn assert_filter(dataset: &Dataset, plugin: &Counted, filter: &str) {
+/// Check that `plugin` answers `filter` as a scan does, and return how many
+/// searches that took.
+pub async fn assert_filter(dataset: &Dataset, plugin: &Counted, filter: &str) -> usize {
     let expected = matching(dataset, filter, false).await;
     assert!(!expected.is_empty(), "{filter} selects nothing");
     assert_eq!(plugin.take_searches(), 0);
     assert_eq!(matching(dataset, filter, true).await, expected, "{filter}");
-    assert!(
-        plugin.take_searches() > 0,
-        "{filter} did not use the plugin"
-    );
+    let searches = plugin.take_searches();
+    assert!(searches > 0, "{filter} did not use the plugin");
+    searches
 }
 
 /// `id` and score, best first, with ties in order of `id`.

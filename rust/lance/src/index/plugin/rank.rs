@@ -3,11 +3,12 @@
 
 //! Connects plugins to top-k searches: nearest vectors and full text search.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt64Type};
-use arrow_array::{ArrayRef, Float32Array, RecordBatch, StringArray, UInt64Array};
+use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt64Array};
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -23,20 +24,21 @@ use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, Result};
 use lance_index::prefilter::PreFilter;
-use lance_index::scalar::inverted::query::{FtsSearchParams, MatchQuery, Operator};
+use lance_index::scalar::inverted::query::{FtsQuery, FtsSearchParams, MatchQuery};
 use lance_index::scalar::inverted::{
     DocumentGranularity, FtsIdentityDomain, MemBM25Scorer, fts_schema,
 };
 use lance_index::vector::{ApproxMode, Query, VECTOR_RESULT_SCHEMA};
 use lance_index_api::{
-    Clause, Hints, IndexSegment, Literal, ROW, RankPlan, RankRequest, RowMask, SCORE, bm25,
-    function, hint,
+    Arg, Call, ColumnSegment, Hints, IndexPlugin, IndexSegment, Literal, ROW, RankPlan, RankQuery,
+    RankRequest, RowMask, SCORE, Score, bm25, function, hint,
 };
 use lance_linalg::distance::DistanceType;
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
-use super::{PluginIndex, plugin_error, to_row_mask};
+use super::fts::rank_query;
+use super::{PluginIndex, open_context, plugin_error, to_row_mask};
 use crate::Dataset;
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 use crate::index::vector::vector_segments_are_address_domain;
@@ -45,17 +47,28 @@ use crate::io::exec::fts::SharedFtsScorer;
 use crate::io::exec::fts::segments::fts_segments_are_address_domain;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 
-/// A top-k search that a plugin agreed to run over some segments of an index.
+/// What one search covers, and the plugin's plan for it.
+///
+/// One segment, unless the score spans several columns. Then no segment can tell
+/// which rows are best, and the plugin ranks those of all columns as one.
+#[derive(Clone)]
+struct Search {
+    segments: Vec<(IndexMetadata, ColumnSegment)>,
+    plan: RankPlan,
+}
+
+/// A top-k search that a plugin agreed to run over some segments of an index,
+/// or of several indices.
 ///
 /// Emits at most k rows, best first. Rows no segment covers, and rows changed
 /// since, are for other nodes to find.
 #[derive(Clone)]
 pub struct PluginRankExec {
     dataset: Arc<Dataset>,
-    index: PluginIndex,
-    /// One for each segment, which can differ in format version.
-    plans: Vec<RankPlan>,
-    clause: Clause,
+    /// The index on each column of the query, all of one plugin.
+    columns: Vec<PluginIndex>,
+    searches: Vec<Search>,
+    query: RankQuery,
     k: Option<usize>,
     boost: f32,
     /// Whether the segments identify rows by address rather than by stable ID.
@@ -88,10 +101,11 @@ impl PluginRankExec {
         if address_domain && dataset.manifest.uses_stable_row_ids() {
             return Ok(None);
         }
-        let clause = Clause {
-            function: function.to_string(),
-            key_arg: 0,
-            args: vec![Literal::new(query.key.clone())],
+        let vector = Arg::Literal(Literal::new(query.key.clone()));
+        let nearest = RankQuery {
+            score: Score::Call(Call::new(function, [Arg::Column(0), vector])),
+            highest_first: false,
+            filter: None,
         };
         let approx_mode = match query.approx_mode {
             ApproxMode::Fast => "fast",
@@ -114,7 +128,8 @@ impl PluginRankExec {
         }
         let k = query.k * query.refine_factor.unwrap_or(1) as usize;
         let schema = VECTOR_RESULT_SCHEMA.clone();
-        Self::try_new(dataset, &query.column, segments, clause, &hints, schema)
+        let columns = [(query.column.as_str(), segments)];
+        Self::try_new(dataset, &columns, nearest, &hints, schema)
             .await
             .map(|exec| {
                 exec.map(|exec| Self {
@@ -132,40 +147,49 @@ impl PluginRankExec {
         query: &MatchQuery,
         params: &FtsSearchParams,
     ) -> Result<Option<Self>> {
-        let Some(column) = query.column.as_deref() else {
+        let Some(column) = query.column.clone() else {
             return Ok(None);
         };
-        if dataset.session.index_plugins().is_none()
-            || params.phrase_slop.is_some()
-            || query
-                .document_granularity
-                .is_some_and(|granularity| granularity.is_list_element())
-        {
+        // Lance applies the boost, so that a plugin only needs plain calls.
+        let boost = query.boost;
+        let query = FtsQuery::Match(query.clone().with_boost(1.0));
+        Self::try_fts(dataset, &[(column, segments.to_vec())], &query, params)
+            .await
+            .map(|exec| exec.map(|exec| Self { boost, ..exec }))
+    }
+
+    /// Offer the whole of a full text query, with the segments of each column.
+    pub async fn try_fts(
+        dataset: &Arc<Dataset>,
+        columns: &[(String, Vec<IndexMetadata>)],
+        query: &FtsQuery,
+        params: &FtsSearchParams,
+    ) -> Result<Option<Self>> {
+        if dataset.session.index_plugins().is_none() || params.phrase_slop.is_some() {
             return Ok(None);
         }
-        if query.expands_vocabulary() || !fts_segments_are_address_domain(dataset, segments)? {
-            return Ok(None);
+        for (_, segments) in columns {
+            if !fts_segments_are_address_domain(dataset, segments)? {
+                return Ok(None);
+            }
         }
-        let operator = match query.operator {
-            Operator::And => "and",
-            Operator::Or => "or",
+        let names = columns
+            .iter()
+            .map(|(column, _)| column.as_str())
+            .collect::<Vec<_>>();
+        let Some(query) = rank_query(query, &names) else {
+            return Ok(None);
         };
-        let text = |value: &str| {
-            Literal::new(Arc::new(StringArray::from(vec![value.to_string()])) as ArrayRef)
-        };
-        let clause = Clause {
-            function: function::BM25.to_string(),
-            key_arg: 0,
-            args: vec![text(&query.terms), text(operator)],
-        };
+        let columns = columns
+            .iter()
+            .map(|(column, segments)| (column.as_str(), segments.as_slice()))
+            .collect::<Vec<_>>();
         let schema = fts_schema(DocumentGranularity::Row, FtsIdentityDomain::RowAddr);
-        let hints = Hints::default();
-        Self::try_new(dataset, column, segments, clause, &hints, schema)
+        Self::try_new(dataset, &columns, query, &Hints::default(), schema)
             .await
             .map(|exec| {
                 exec.map(|exec| Self {
                     k: params.limit,
-                    boost: query.boost,
                     address_domain: true,
                     ..exec
                 })
@@ -174,44 +198,79 @@ impl PluginRankExec {
 
     async fn try_new(
         dataset: &Arc<Dataset>,
-        column: &str,
-        segments: &[IndexMetadata],
-        clause: Clause,
+        columns: &[(&str, &[IndexMetadata])],
+        query: RankQuery,
         hints: &Hints,
         schema: SchemaRef,
     ) -> Result<Option<Self>> {
-        let Some(first) = segments.first() else {
-            return Ok(None);
-        };
-        let Some(mut index) = PluginIndex::resolve(dataset, column, &first.name).await? else {
-            return Ok(None);
-        };
-        index
-            .segments
-            .retain(|(index, _)| segments.iter().any(|segment| segment.uuid == index.uuid));
-        let query = index.query()?;
-        let mut plans = Vec::with_capacity(index.segments.len());
-        for (_, meta) in &index.segments {
-            let plan = query
-                .plan_rank(meta, &clause, hints)
-                .map_err(plugin_error)?;
-            let Some(plan) = plan else {
+        let mut indices: Vec<PluginIndex> = Vec::with_capacity(columns.len());
+        let mut all_segments = Vec::new();
+        for (column, (name, selected)) in columns.iter().enumerate() {
+            let Some(first) = selected.first() else {
                 return Ok(None);
             };
-            if plan.needs_state && clause.function != function::BM25 {
+            let Some(index) = PluginIndex::resolve(dataset, name, &first.name).await? else {
+                return Ok(None);
+            };
+            if !indices
+                .iter()
+                .all(|other| Arc::ptr_eq(&other.plugin, &index.plugin))
+            {
+                return Ok(None);
+            }
+            for (metadata, segment) in &index.segments {
+                if selected.iter().any(|other| other.uuid == metadata.uuid) {
+                    let segment = segment.clone();
+                    all_segments.push((metadata.clone(), ColumnSegment { column, segment }));
+                }
+            }
+            indices.push(index);
+        }
+        let Some(index) = indices.first() else {
+            return Ok(None);
+        };
+        let functions = |segment: &ColumnSegment| {
+            let functions = index.query()?.functions(&segment.segment);
+            functions.map_err(plugin_error)
+        };
+        for (_, segment) in &all_segments {
+            let functions = functions(segment)?;
+            if !query.all_calls(&mut |call| functions.contains(&call.function)) {
+                return Ok(None);
+            }
+        }
+
+        let groups = if columns.len() > 1 {
+            vec![all_segments]
+        } else {
+            all_segments.into_iter().map(|one| vec![one]).collect()
+        };
+        let has_counts = query.all_calls(&mut |call| {
+            [function::BM25, function::MATCHES].contains(&call.function.as_str())
+        });
+        let mut searches = Vec::with_capacity(groups.len());
+        for segments in groups {
+            let offered = segments
+                .iter()
+                .map(|(_, segment)| segment.clone())
+                .collect::<Vec<_>>();
+            let plan = index.query()?.plan_rank(&offered, &query, hints);
+            let Some(plan) = plan.map_err(plugin_error)? else {
+                return Ok(None);
+            };
+            if plan.needs_state && !has_counts {
                 return Err(Error::not_supported(format!(
-                    "index plugin '{}' asked for table-wide counts for '{}', which has none",
+                    "index plugin '{}' asked for table-wide counts for a search that has none",
                     index.plugin.descriptor().name,
-                    clause.function
                 )));
             }
-            plans.push(plan);
+            searches.push(Search { segments, plan });
         }
         Ok(Some(Self {
             dataset: dataset.clone(),
-            index,
-            plans,
-            clause,
+            columns: indices,
+            searches,
+            query,
             k: None,
             boost: 1.0,
             address_domain: false,
@@ -226,6 +285,12 @@ impl PluginRankExec {
             )),
             metrics: ExecutionPlanMetricsSet::new(),
         }))
+    }
+
+    /// The plugin that every column's index belongs to.
+    fn plugin(&self) -> &dyn IndexPlugin {
+        // `try_new` rejects a query without columns.
+        self.columns[0].plugin.as_ref()
     }
 
     /// Restrict the search to rows that pass the filter and are up to date.
@@ -251,46 +316,82 @@ impl PluginRankExec {
     }
 
     /// The counts that scores depend on, over indexed and unindexed rows.
-    async fn state(&self, segments: &[Arc<dyn IndexSegment>]) -> Result<Option<Bytes>> {
-        if !self.plans.iter().any(|plan| plan.needs_state) {
+    async fn state(&self, opened: &[Arc<dyn IndexSegment>]) -> Result<Option<Bytes>> {
+        if !self.searches.iter().any(|search| search.plan.needs_state) {
             return Ok(None);
         }
         let statistics = match &self.shared_scorer {
             // The node that scores unindexed rows counted the indexed ones too.
             Some(scorer) => {
                 let (scorer, _) = scorer.wait_with_prepared().await?;
-                to_statistics(&scorer)
+                vec![to_statistics(&scorer)]
             }
-            None => self.indexed_statistics(segments).await?,
+            None => self.indexed_statistics(opened).await?,
         };
-        statistics.encode().map(Some).map_err(plugin_error)
+        bm25::encode(&statistics).map(Some).map_err(plugin_error)
     }
 
+    /// The counts of the indexed rows, for each column.
     async fn indexed_statistics(
         &self,
-        segments: &[Arc<dyn IndexSegment>],
-    ) -> Result<bm25::Statistics> {
-        let states = segments
+        opened: &[Arc<dyn IndexSegment>],
+    ) -> Result<Vec<bm25::Statistics>> {
+        let states = opened
             .iter()
-            .zip(&self.plans)
-            .map(|(segment, plan)| segment.rank_state(plan.query.clone()));
-        let mut total = bm25::Statistics::default();
+            .zip(&self.searches)
+            .map(|(segment, search)| segment.rank_state(search.plan.query.clone()));
+        let mut total = vec![bm25::Statistics::default(); self.columns.len()];
         for state in try_join_all(states).await.map_err(plugin_error)? {
-            total.merge(&bm25::Statistics::decode(&state).map_err(plugin_error)?);
+            let columns = bm25::decode(&state).map_err(plugin_error)?;
+            if columns.len() != total.len() {
+                return Err(Error::internal(format!(
+                    "index plugin '{}' returned counts for {} columns of {}",
+                    self.plugin().descriptor().name,
+                    columns.len(),
+                    total.len()
+                )));
+            }
+            for (total, column) in total.iter_mut().zip(&columns) {
+                total.merge(column);
+            }
         }
         Ok(total)
     }
 
-    async fn open_segments(&self) -> Result<Vec<Arc<dyn IndexSegment>>> {
-        let segments = self.index.segments.iter();
-        try_join_all(segments.map(|(index, meta)| self.index.open(&self.dataset, index, meta)))
-            .await
+    async fn open(&self, search: &Search) -> Result<Arc<dyn IndexSegment>> {
+        if let [(metadata, segment)] = search.segments.as_slice() {
+            let index = &self.columns[segment.column];
+            return index.open(&self.dataset, metadata, &segment.segment).await;
+        }
+        // Not cached as a group. What is worth keeping is in the cache of each
+        // of its segments.
+        let contexts = search
+            .segments
+            .iter()
+            .map(|(metadata, _)| open_context(&self.dataset, metadata));
+        let contexts = try_join_all(contexts).await?;
+        let segments = search
+            .segments
+            .iter()
+            .map(|(_, segment)| segment.clone())
+            .collect::<Vec<_>>();
+        let query = self.columns[0].query()?;
+        let opened = query.open_group(&segments, contexts).await;
+        opened.map_err(plugin_error)
+    }
+
+    async fn open_all(&self) -> Result<Vec<Arc<dyn IndexSegment>>> {
+        try_join_all(self.searches.iter().map(|search| self.open(search))).await
     }
 
     /// The counts of the indexed rows, for the node that scores the others.
     pub(crate) async fn indexed_scorer(&self) -> Result<MemBM25Scorer> {
-        let segments = self.open_segments().await?;
-        let statistics = self.indexed_statistics(&segments).await?;
+        let mut statistics = self.indexed_statistics(&self.open_all().await?).await?;
+        let (Some(statistics), true) = (statistics.pop(), statistics.is_empty()) else {
+            return Err(Error::internal(
+                "rows outside an index are only scored for one column at a time",
+            ));
+        };
         let documents_with_term = statistics.documents_with_term.into_iter();
         Ok(MemBM25Scorer::new(
             statistics.total_terms,
@@ -301,46 +402,57 @@ impl PluginRankExec {
         ))
     }
 
-    /// The rows each segment may return.
+    /// The rows each segment may return, by search.
     ///
     /// The prefilter spans every segment. An update can move a row out of the
     /// fragments of one segment and into those of another, and only the second
     /// may then return it.
-    async fn segment_masks(
-        &self,
-        indices: &[IndexMetadata],
-        prefilter: &RowAddrMask,
-    ) -> Result<Vec<RowMask>> {
-        let domain = if self.address_domain {
+    async fn segment_masks(&self, prefilter: &RowAddrMask) -> Result<Vec<Vec<RowMask>>> {
+        // Without stable row IDs, a row's ID is its address.
+        let domain = if self.address_domain || !self.dataset.manifest.uses_stable_row_ids() {
             SegmentRowDomain::RowAddress
         } else {
             SegmentRowDomain::RowId
         };
-        let refs = indices.iter().collect::<Vec<_>>();
-        let Some(coverage) = SegmentCoverage::resolve(&self.dataset, &refs, domain).await? else {
-            return Ok(vec![to_row_mask(prefilter); indices.len()]);
-        };
-        try_join_all((0..indices.len()).map(|segment| {
-            let coverage = &coverage;
-            async move {
-                let covered = coverage.allowed_row_mask(segment).await?;
-                Ok(to_row_mask(&(prefilter.clone() & covered.as_ref().clone())))
+        let mut by_segment = HashMap::new();
+        for column in 0..self.columns.len() {
+            let segments = self.searches.iter().flat_map(|search| &search.segments);
+            let indices = segments
+                .filter(|(_, segment)| segment.column == column)
+                .map(|(metadata, _)| metadata)
+                .collect::<Vec<_>>();
+            let coverage = SegmentCoverage::resolve(&self.dataset, &indices, domain).await?;
+            for (position, metadata) in indices.iter().enumerate() {
+                let mask = match &coverage {
+                    None => to_row_mask(prefilter),
+                    Some(coverage) => {
+                        let covered = coverage.allowed_row_mask(position).await?;
+                        to_row_mask(&(prefilter.clone() & covered.as_ref().clone()))
+                    }
+                };
+                by_segment.insert(metadata.uuid, mask);
             }
-        }))
-        .await
+        }
+        let masks = |search: &Search| {
+            let segments = search.segments.iter();
+            segments
+                .map(|(metadata, _)| by_segment[&metadata.uuid].clone())
+                .collect()
+        };
+        Ok(self.searches.iter().map(masks).collect())
     }
 
-    fn hits(&self, batches: &[RecordBatch], mask: &RowMask) -> Result<Vec<(f32, u64)>> {
+    fn hits(&self, batches: &[RecordBatch], masks: &[RowMask]) -> Result<Vec<(f32, u64)>> {
         let mut hits = Vec::new();
         for batch in batches {
             let (rows, scores) = rows_and_scores(batch)?;
             for (row, score) in rows.values().iter().zip(scores.values()) {
                 // Lance alone answers for deleted and changed rows, so a plugin
                 // that ignores the mask must not go unnoticed.
-                if !mask.selects(*row) {
+                if !masks.iter().any(|mask| mask.selects(*row)) {
                     return Err(Error::internal(format!(
                         "index plugin '{}' returned row {row}, which its search excluded",
-                        self.index.plugin.descriptor().name
+                        self.plugin().descriptor().name
                     )));
                 }
                 hits.push((*score, *row));
@@ -350,10 +462,11 @@ impl PluginRankExec {
     }
 
     async fn search(&self, partition: usize, context: Arc<TaskContext>) -> Result<RecordBatch> {
-        let (metas, plans) = (&self.index.segments, &self.plans);
-        let indices = metas
+        let indices = self
+            .searches
             .iter()
-            .map(|(index, _)| index.clone())
+            .flat_map(|search| &search.segments)
+            .map(|(metadata, _)| metadata.clone())
             .collect::<Vec<_>>();
         let prefilter = build_prefilter(
             context,
@@ -365,25 +478,23 @@ impl PluginRankExec {
             &self.metrics,
             self.address_domain,
         )?;
-        let segments = self.open_segments().await?;
-        let state = self.state(&segments).await?;
+        let opened = self.open_all().await?;
+        let state = self.state(&opened).await?;
         prefilter.wait_for_ready().await?;
-        let masks = self
-            .segment_masks(&indices, prefilter.mask().as_ref())
-            .await?;
+        let masks = self.segment_masks(prefilter.mask().as_ref()).await?;
 
-        let mut searches = Vec::with_capacity(segments.len());
-        for ((segment, plan), mask) in segments.iter().zip(plans).zip(masks) {
+        let mut searches = Vec::with_capacity(opened.len());
+        for ((segment, search), masks) in opened.iter().zip(&self.searches).zip(masks) {
             let request = RankRequest {
-                query: plan.query.clone(),
+                query: search.plan.query.clone(),
                 k: self.k,
-                mask: mask.clone(),
-                state: state.clone().filter(|_| plan.needs_state),
+                masks: masks.clone(),
+                state: state.clone().filter(|_| search.plan.needs_state),
             };
             let search = async move {
                 let batches = segment.rank(request).await.map_err(plugin_error)?;
                 let batches: Vec<_> = batches.try_collect().await.map_err(plugin_error)?;
-                self.hits(&batches, &mask)
+                self.hits(&batches, &masks)
             };
             searches.push(search.boxed());
         }
@@ -391,9 +502,8 @@ impl PluginRankExec {
             .buffer_unordered(get_num_compute_intensive_cpus())
             .try_concat()
             .await?;
-        let highest_first = self.clause.function == function::BM25;
         hits.sort_unstable_by(|(a, a_row), (b, b_row)| {
-            let by_score = if highest_first {
+            let by_score = if self.query.highest_first {
                 b.total_cmp(a)
             } else {
                 a.total_cmp(b)
@@ -467,12 +577,21 @@ impl DisplayAs for PluginRankExec {
         _format: DisplayFormatType,
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
+        let mut functions = Vec::new();
+        self.query.all_calls(&mut |call| {
+            if !functions.contains(&call.function) {
+                functions.push(call.function.clone());
+            }
+            true
+        });
+        let segments = self.searches.iter().map(|search| search.segments.len());
         write!(
             f,
-            "PluginRank: plugin={}, function={}, segments={}, k={:?}",
-            self.index.plugin.descriptor().name,
-            self.clause.function,
-            self.index.segments.len(),
+            "PluginRank: plugin={}, functions=[{}], columns={}, segments={}, k={:?}",
+            self.plugin().descriptor().name,
+            functions.join(", "),
+            self.columns.len(),
+            segments.sum::<usize>(),
             self.k
         )
     }

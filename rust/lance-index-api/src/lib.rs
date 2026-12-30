@@ -11,7 +11,7 @@
 //! ```text
 //! IndexStorage          identity and supported format versions
 //! └── IndexPlugin
-//!     ├── QueryIndex    plan (no I/O), then open a segment
+//!     ├── QueryIndex    plan (no I/O), then open a segment, or several to rank as one
 //!     │   └── IndexSegment    filter | ordered | rank
 //!     └── BuildIndex    next_stage, then run_task on any machine
 //! ```
@@ -21,6 +21,7 @@
 
 mod build;
 mod error;
+mod expr;
 mod literal;
 mod plan;
 mod read;
@@ -40,8 +41,9 @@ pub use build::{
     Stage, Task, TaskInput, Writes,
 };
 pub use error::{Error, Result};
+pub use expr::{Arg, Call, Predicate, RankQuery, Score, function};
 pub use literal::Literal;
-pub use plan::{Clause, FilterPlan, Guarantee, Hints, OperatorPattern, RankPlan, function, hint};
+pub use plan::{FilterPlan, Guarantee, Hints, RankPlan, hint};
 pub use read::{
     BatchStream, FilterResult, IndexSegment, OpenContext, OrderedRequest, RankRequest,
     SegmentCache, SegmentReader,
@@ -151,20 +153,33 @@ pub trait IndexPlugin: IndexStorage {
     }
 }
 
+/// One segment of a search, and the position of its column in the query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnSegment {
+    pub column: usize,
+    pub segment: SegmentMeta,
+}
+
 /// The query half of a plugin.
 ///
-/// Planning is synchronous and does no I/O. Returning `None` declines, and
-/// Lance then answers another way.
+/// Planning is synchronous and does no I/O. A plan answers all it was offered.
+/// Returning `None` declines, and Lance then answers another way.
+///
+/// Lance offers the largest piece first: everything in a query that this
+/// plugin's indices have a function for, `AND`, `OR` and `NOT` included. If that
+/// is declined it offers the parts and combines their answers itself. So a
+/// plugin that plans only single calls is correct, and one that plans more is
+/// faster.
 #[async_trait]
 pub trait QueryIndex: Send + Sync {
     /// The functions worth offering to [`Self::plan_filter`] or [`Self::plan_rank`].
-    fn operators(&self, segment: &SegmentMeta) -> Result<Vec<OperatorPattern>>;
+    fn functions(&self, segment: &SegmentMeta) -> Result<Vec<String>>;
 
-    /// Plan a conjunction of clauses on the indexed column.
+    /// Plan a filter on the indexed column.
     fn plan_filter(
         &self,
         _segment: &SegmentMeta,
-        _clauses: &[Clause],
+        _predicate: &Predicate,
     ) -> Result<Option<FilterPlan>> {
         Ok(None)
     }
@@ -174,11 +189,14 @@ pub trait QueryIndex: Send + Sync {
         Ok(false)
     }
 
-    /// Plan a top-k search.
+    /// Plan a top-k search of some segments as one.
+    ///
+    /// With more than one segment this promises [`Self::open_group`]. A plugin
+    /// that declines is asked again for each segment, or for each column.
     fn plan_rank(
         &self,
-        _segment: &SegmentMeta,
-        _clause: &Clause,
+        _segments: &[ColumnSegment],
+        _query: &RankQuery,
         _hints: &Hints,
     ) -> Result<Option<RankPlan>> {
         Ok(None)
@@ -194,4 +212,20 @@ pub trait QueryIndex: Send + Sync {
         segment: &SegmentMeta,
         context: OpenContext,
     ) -> Result<Arc<dyn IndexSegment>>;
+
+    /// Open several segments to rank them as one, with a context for each.
+    ///
+    /// A score over several columns needs this, because no single index can
+    /// tell which rows are best. Every row the search may return is covered in
+    /// every column.
+    async fn open_group(
+        &self,
+        segments: &[ColumnSegment],
+        _contexts: Vec<OpenContext>,
+    ) -> Result<Arc<dyn IndexSegment>> {
+        Err(Error::NotSupported(format!(
+            "ranking {} segments as one",
+            segments.len()
+        )))
+    }
 }

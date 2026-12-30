@@ -45,6 +45,28 @@ async fn btree_filters(
     }
 }
 
+/// The table has one index segment, so the number of searches is the number of
+/// pieces the filter was split into.
+#[rstest]
+#[case::range("key >= 10 AND key < 20", 1)]
+#[case::redundant_bounds("key > 5 AND key >= 10 AND key < 30 AND key < 20", 1)]
+#[case::points("key = 3 OR key = 12 OR key IN (4, 49)", 1)]
+#[case::not_a_range("key < 5 OR key > 45", 2)]
+// The bounds still meet, although the plugin declines the condition between.
+#[case::declined_term("key >= 10 AND key != 12 AND key < 20", 2)]
+#[case::nested("(key >= 10 AND key < 20) OR (key > 30 AND key <= 40)", 2)]
+#[case::negated("NOT (key >= 10 AND key < 20)", 2)]
+#[case::another_column("key >= 10 AND id > 20 AND key < 20", 1)]
+#[tokio::test]
+async fn btree_combines_terms(#[case] filter: &str, #[case] searches: usize) {
+    let dir = TempStrDir::default();
+    let params = ScalarIndexParams::new("btree".to_string());
+    table(&dir, "key", IndexType::BTree, &params, false).await;
+    let plugin = Counted::new(BTreePlugin::default());
+    let dataset = open_with(&dir, plugin.clone()).await;
+    assert_eq!(assert_filter(&dataset, &plugin, filter).await, searches);
+}
+
 #[rstest]
 #[tokio::test]
 async fn rtree_filters(#[values(false, true)] stable_row_ids: bool) {

@@ -26,7 +26,9 @@ use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_derive::async_trait;
 use lance_index::metrics::MetricsCollector;
-use lance_index::scalar::expression::{IndexedExpression, ScalarQueryParser};
+use lance_index::scalar::expression::{
+    IndexedExpression, ScalarIndexExpr, ScalarIndexSearch, ScalarQueryParser,
+};
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 use lance_index::scalar::{
     AnyQuery, CreatedIndex, IndexStore, OldIndexDataFilter, OrderedScalarIndex, ScalarIndex,
@@ -34,8 +36,8 @@ use lance_index::scalar::{
 };
 use lance_index::{Index, IndexType};
 use lance_index_api::{
-    Clause, FilterPlan, Guarantee, IndexPlugin, IndexSegment, Literal, OrderedRequest, SegmentMeta,
-    function,
+    Arg, Call, FilterPlan, Guarantee, IndexPlugin, IndexSegment, Literal, OrderedRequest,
+    Predicate, SegmentMeta, function,
 };
 use lance_select::NullableRowAddrSet;
 use lance_table::format::IndexMetadata;
@@ -46,13 +48,28 @@ use crate::Dataset;
 
 /// A predicate a plugin agreed to answer.
 ///
-/// Carries the clauses, not the plugin's plan, because each segment plans them
+/// Carries the predicate, not the plugin's plan, because each segment plans it
 /// again: segments of one index can differ in format version.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 struct PluginQuery {
-    clauses: Vec<Clause>,
+    index: Arc<PluginIndex>,
+    predicate: Predicate,
     /// The same predicate, for `EXPLAIN` and for rows the index does not cover.
-    predicate: Expr,
+    expr: Expr,
+}
+
+impl std::fmt::Debug for PluginQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PluginQuery({})", self.expr)
+    }
+}
+
+impl PartialEq for PluginQuery {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.index, &other.index)
+            && self.predicate == other.predicate
+            && self.expr == other.expr
+    }
 }
 
 impl AnyQuery for PluginQuery {
@@ -61,11 +78,11 @@ impl AnyQuery for PluginQuery {
     }
 
     fn format(&self, _col: &str) -> String {
-        self.predicate.to_string()
+        self.expr.to_string()
     }
 
     fn to_expr(&self, _col: String) -> Expr {
-        self.predicate.clone()
+        self.expr.clone()
     }
 
     fn dyn_eq(&self, other: &dyn AnyQuery) -> bool {
@@ -76,7 +93,7 @@ impl AnyQuery for PluginQuery {
 /// Offers predicates on one column to a plugin.
 pub struct PluginQueryParser {
     index_name: String,
-    index: PluginIndex,
+    index: Arc<PluginIndex>,
     column_type: DataType,
 }
 
@@ -93,56 +110,40 @@ impl PluginQueryParser {
     pub fn new(index_name: String, index: PluginIndex, column_type: DataType) -> Self {
         Self {
             index_name,
-            index,
+            index: Arc::new(index),
             column_type,
         }
     }
 
-    /// Every segment must answer the whole predicate, and one that answers it
-    /// loosely makes Lance evaluate it again for all of them.
-    fn plan(
-        &self,
-        column: &str,
-        clauses: Vec<Clause>,
-        predicate: Expr,
-    ) -> Option<IndexedExpression> {
-        let mut needs_recheck = false;
-        for (_, segment) in &self.index.segments {
-            match plan_segment(self.index.plugin.as_ref(), segment, &clauses) {
-                Ok(Some(plan)) => needs_recheck |= plan.guarantee != Guarantee::Exact,
-                Ok(None) => return None,
-                Err(error) => {
-                    log::warn!(
-                        "Index '{}' failed to plan a query and will not be used: {error}",
-                        self.index_name
-                    );
-                    return None;
-                }
-            }
-        }
+    fn plan(&self, column: &str, predicate: Predicate, expr: Expr) -> Option<IndexedExpression> {
+        let guarantee = plan_index(&self.index, &self.index_name, &predicate)?;
+        let query = PluginQuery {
+            index: self.index.clone(),
+            predicate,
+            expr,
+        };
         Some(IndexedExpression::index_query_with_recheck(
             column.to_string(),
             self.index_name.clone(),
             self.index.plugin.descriptor().name,
-            Arc::new(PluginQuery { clauses, predicate }),
-            needs_recheck,
+            Arc::new(query),
+            guarantee != Guarantee::Exact,
         ))
     }
 
-    fn clause(&self, function: &str, value: ArrayRef) -> Option<Clause> {
+    fn call(&self, function: &str, value: ArrayRef) -> Option<Predicate> {
         // A constant in another type would compare by that type's rules.
-        (value.data_type() == &self.column_type).then(|| Clause {
-            function: function.to_string(),
-            key_arg: 0,
-            args: vec![Literal::new(value)],
+        (value.data_type() == &self.column_type).then(|| {
+            let args = [Arg::Column(0), Arg::Literal(Literal::new(value))];
+            Predicate::Call(Call::new(function, args))
         })
     }
 
-    fn compare(&self, function: &str, value: &ScalarValue) -> Option<Clause> {
+    fn compare(&self, function: &str, value: &ScalarValue) -> Option<Predicate> {
         if value.is_null() {
             return None;
         }
-        self.clause(function, stored_type(value).to_array().ok()?)
+        self.call(function, stored_type(value).to_array().ok()?)
     }
 }
 
@@ -155,24 +156,229 @@ fn stored_type(value: &ScalarValue) -> ScalarValue {
     }
 }
 
-/// The plan for one segment, if it answers all of `clauses`.
+/// What `index` promises about `predicate`, or `None` if it declines.
+///
+/// Every segment must plan it, and one that answers loosely makes Lance check
+/// the rows of all of them.
+fn plan_index(index: &PluginIndex, name: &str, predicate: &Predicate) -> Option<Guarantee> {
+    let mut guarantee = Guarantee::Exact;
+    for (_, segment) in &index.segments {
+        match plan_segment(index.plugin.as_ref(), segment, predicate) {
+            Ok(Some(plan)) if plan.guarantee == Guarantee::Exact => {}
+            Ok(Some(_)) => guarantee = Guarantee::Superset,
+            Ok(None) => return None,
+            Err(error) => {
+                log::warn!("Index '{name}' failed to plan a query and will not be used: {error}");
+                return None;
+            }
+        }
+    }
+    Some(guarantee)
+}
+
 fn plan_segment(
     plugin: &dyn IndexPlugin,
     segment: &SegmentMeta,
-    clauses: &[Clause],
+    predicate: &Predicate,
 ) -> Result<Option<FilterPlan>> {
     let Some(query) = plugin.as_query() else {
         return Ok(None);
     };
-    let operators = query.operators(segment).map_err(plugin_error)?;
-    let offered = clauses
-        .iter()
-        .all(|clause| operators.iter().any(|operator| operator.matches(clause)));
-    if !offered {
+    let functions = query.functions(segment).map_err(plugin_error)?;
+    if !predicate.all_calls(&mut |call| functions.contains(&call.function)) {
         return Ok(None);
     }
-    let plan = query.plan_filter(segment, clauses).map_err(plugin_error)?;
-    Ok(plan.filter(|plan| (0..clauses.len()).all(|clause| plan.consumed.contains(&clause))))
+    query.plan_filter(segment, predicate).map_err(plugin_error)
+}
+
+/// Combine searches of one index where its plugin can answer them as one.
+///
+/// Offers the largest piece first. What a plugin declines stays as separate
+/// searches, whose results Lance combines.
+pub fn push_down(expr: ScalarIndexExpr) -> ScalarIndexExpr {
+    if let Some(search) = as_one_search(&expr) {
+        return ScalarIndexExpr::Query(search);
+    }
+    match expr {
+        ScalarIndexExpr::Not(term) => ScalarIndexExpr::Not(Box::new(push_down(*term))),
+        ScalarIndexExpr::And(..) | ScalarIndexExpr::Or(..) => {
+            let connective = if matches!(expr, ScalarIndexExpr::And(..)) {
+                Connective::And
+            } else {
+                Connective::Or
+            };
+            let mut terms = Vec::new();
+            connective.flatten(expr, &mut terms);
+            let terms = connective.push_down(terms);
+            connective.join(terms)
+        }
+        query @ ScalarIndexExpr::Query(_) => query,
+    }
+}
+
+/// The whole of `expr` as one search, if it concerns one index whose plugin
+/// agrees.
+fn as_one_search(expr: &ScalarIndexExpr) -> Option<ScalarIndexSearch> {
+    if let ScalarIndexExpr::Query(search) = expr {
+        return Some(search.clone());
+    }
+    let (first, query) = as_one_query(expr)?;
+    let guarantee = plan_index(&query.index, &first.index_name, &query.predicate)?;
+    // Lance has already decided which predicates to check again.
+    if guarantee != Guarantee::Exact && !expr.needs_recheck() {
+        return None;
+    }
+    Some(ScalarIndexSearch {
+        query: Arc::new(query),
+        needs_recheck: guarantee != Guarantee::Exact,
+        ..first.clone()
+    })
+}
+
+/// The predicate of all of `expr`, with one of the searches it is made of.
+fn as_one_query(expr: &ScalarIndexExpr) -> Option<(&ScalarIndexSearch, PluginQuery)> {
+    let both = |a, b, connective: Connective| {
+        let ((first, a), (_, b)) = (as_one_query(a)?, as_one_query(b)?);
+        if !Arc::ptr_eq(&a.index, &b.index) {
+            return None;
+        }
+        let query = PluginQuery {
+            index: a.index,
+            predicate: connective.predicate(a.predicate, b.predicate),
+            expr: connective.expr(a.expr, b.expr),
+        };
+        Some((first, query))
+    };
+    match expr {
+        ScalarIndexExpr::Query(search) => {
+            let query = search.query.as_any().downcast_ref::<PluginQuery>()?;
+            Some((search, query.clone()))
+        }
+        ScalarIndexExpr::Not(term) => {
+            let (first, query) = as_one_query(term)?;
+            let query = PluginQuery {
+                index: query.index,
+                predicate: Predicate::Not(Box::new(query.predicate)),
+                expr: Expr::Not(Box::new(query.expr)),
+            };
+            Some((first, query))
+        }
+        ScalarIndexExpr::And(a, b) => both(a, b, Connective::And),
+        ScalarIndexExpr::Or(a, b) => both(a, b, Connective::Or),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Connective {
+    And,
+    Or,
+}
+
+/// Merging terms one by one asks the plugin about each pair of them.
+const MAX_TERMS_TO_MERGE: usize = 16;
+
+impl Connective {
+    fn predicate(self, a: Predicate, b: Predicate) -> Predicate {
+        let mut terms = Vec::new();
+        for term in [a, b] {
+            match (self, term) {
+                (Self::And, Predicate::And(inner)) | (Self::Or, Predicate::Or(inner)) => {
+                    terms.extend(inner)
+                }
+                (_, term) => terms.push(term),
+            }
+        }
+        match self {
+            Self::And => Predicate::And(terms),
+            Self::Or => Predicate::Or(terms),
+        }
+    }
+
+    fn expr(self, a: Expr, b: Expr) -> Expr {
+        match self {
+            Self::And => a.and(b),
+            Self::Or => a.or(b),
+        }
+    }
+
+    fn pair(self, a: ScalarIndexExpr, b: ScalarIndexExpr) -> ScalarIndexExpr {
+        match self {
+            Self::And => ScalarIndexExpr::And(Box::new(a), Box::new(b)),
+            Self::Or => ScalarIndexExpr::Or(Box::new(a), Box::new(b)),
+        }
+    }
+
+    fn flatten(self, expr: ScalarIndexExpr, terms: &mut Vec<ScalarIndexExpr>) {
+        match (self, expr) {
+            (Self::And, ScalarIndexExpr::And(a, b)) | (Self::Or, ScalarIndexExpr::Or(a, b)) => {
+                self.flatten(*a, terms);
+                self.flatten(*b, terms);
+            }
+            (_, term) => terms.push(term),
+        }
+    }
+
+    /// Joins as a balanced tree, because Lance limits how deep one may be.
+    fn join(self, mut terms: Vec<ScalarIndexExpr>) -> ScalarIndexExpr {
+        while terms.len() > 1 {
+            let mut rest = terms.into_iter();
+            terms = Vec::new();
+            while let Some(a) = rest.next() {
+                terms.push(match rest.next() {
+                    Some(b) => self.pair(a, b),
+                    None => a,
+                });
+            }
+        }
+        // Only called with the terms of a pair.
+        terms.remove(0)
+    }
+
+    fn push_down(self, terms: Vec<ScalarIndexExpr>) -> Vec<ScalarIndexExpr> {
+        // By index, in order of appearance. A term over several stands alone.
+        let mut groups: Vec<(Option<Arc<PluginIndex>>, Vec<ScalarIndexExpr>)> = Vec::new();
+        for term in terms {
+            let index = as_one_query(&term).map(|(_, query)| query.index);
+            let same = groups.iter_mut().find(|(group, _)| match (group, &index) {
+                (Some(group), Some(index)) => Arc::ptr_eq(group, index),
+                _ => false,
+            });
+            match same {
+                Some((_, group)) => group.push(term),
+                None => groups.push((index, vec![term])),
+            }
+        }
+        groups
+            .into_iter()
+            .flat_map(|(_, group)| self.merge(group))
+            .collect()
+    }
+
+    /// Merge the terms on one index into as few searches as its plugin allows.
+    fn merge(self, terms: Vec<ScalarIndexExpr>) -> Vec<ScalarIndexExpr> {
+        if terms.len() > 1
+            && let Some(search) = as_one_search(&self.join(terms.clone()))
+        {
+            return vec![ScalarIndexExpr::Query(search)];
+        }
+        let few = terms.len() <= MAX_TERMS_TO_MERGE;
+        let mut merged: Vec<ScalarIndexExpr> = Vec::with_capacity(terms.len());
+        for term in terms {
+            let term = push_down(term);
+            let together = merged
+                .iter()
+                .enumerate()
+                .filter(|_| few)
+                .find_map(|(i, other)| {
+                    as_one_search(&self.pair(other.clone(), term.clone())).map(|search| (i, search))
+                });
+            match together {
+                Some((i, search)) => merged[i] = ScalarIndexExpr::Query(search),
+                None => merged.push(term),
+            }
+        }
+        merged
+    }
 }
 
 fn column_expr(column: &str) -> Expr {
@@ -194,8 +400,8 @@ impl ScalarQueryParser for PluginQueryParser {
         low: &Bound<ScalarValue>,
         high: &Bound<ScalarValue>,
     ) -> Option<IndexedExpression> {
-        let mut clauses = Vec::with_capacity(2);
-        let mut predicates = Vec::with_capacity(2);
+        let mut calls = Vec::with_capacity(2);
+        let mut exprs = Vec::with_capacity(2);
         let (low_op, high_op) = (
             [
                 (function::GT_EQ, Operator::GtEq),
@@ -212,19 +418,24 @@ impl ScalarQueryParser for PluginQueryParser {
                 Bound::Excluded(value) => (exclusive, value),
                 Bound::Unbounded => continue,
             };
-            clauses.push(self.compare(function, value)?);
-            predicates.push(binary(column, op, value));
+            calls.push(self.compare(function, value)?);
+            exprs.push(binary(column, op, value));
         }
-        let predicate = match (low, high) {
+        let predicate = if calls.len() == 1 {
+            calls.remove(0)
+        } else {
+            Predicate::And(calls)
+        };
+        let expr = match (low, high) {
             (Bound::Included(low), Bound::Included(high)) => Expr::Between(Between::new(
                 Box::new(column_expr(column)),
                 false,
                 Box::new(Expr::Literal(low.clone(), None)),
                 Box::new(Expr::Literal(high.clone(), None)),
             )),
-            _ => predicates.into_iter().reduce(Expr::and)?,
+            _ => exprs.into_iter().reduce(Expr::and)?,
         };
-        self.plan(column, clauses, predicate)
+        self.plan(column, predicate, expr)
     }
 
     fn visit_in_list(&self, column: &str, in_list: &[ScalarValue]) -> Option<IndexedExpression> {
@@ -232,7 +443,7 @@ impl ScalarQueryParser for PluginQueryParser {
             return None;
         }
         let values = ScalarValue::iter_to_array(in_list.iter().map(stored_type)).ok()?;
-        let predicate = Expr::InList(InList::new(
+        let expr = Expr::InList(InList::new(
             Box::new(column_expr(column)),
             in_list
                 .iter()
@@ -240,7 +451,7 @@ impl ScalarQueryParser for PluginQueryParser {
                 .collect(),
             false,
         ));
-        self.plan(column, vec![self.clause(function::IN, values)?], predicate)
+        self.plan(column, self.call(function::IN, values)?, expr)
     }
 
     fn visit_is_bool(&self, column: &str, value: bool) -> Option<IndexedExpression> {
@@ -248,13 +459,9 @@ impl ScalarQueryParser for PluginQueryParser {
     }
 
     fn visit_is_null(&self, column: &str) -> Option<IndexedExpression> {
-        let clause = Clause {
-            function: function::IS_NULL.to_string(),
-            key_arg: 0,
-            args: vec![],
-        };
-        let predicate = Expr::IsNull(Box::new(column_expr(column)));
-        self.plan(column, vec![clause], predicate)
+        let call = Call::new(function::IS_NULL, [Arg::Column(0)]);
+        let expr = Expr::IsNull(Box::new(column_expr(column)));
+        self.plan(column, Predicate::Call(call), expr)
     }
 
     fn visit_comparison(
@@ -272,8 +479,8 @@ impl ScalarQueryParser for PluginQueryParser {
             Operator::GtEq => (function::GT_EQ, Operator::GtEq),
             _ => return None,
         };
-        let clause = self.compare(function, value)?;
-        self.plan(column, vec![clause], binary(column, op, value))
+        let predicate = self.compare(function, value)?;
+        self.plan(column, predicate, binary(column, op, value))
     }
 
     fn visit_scalar_function(
@@ -283,9 +490,9 @@ impl ScalarQueryParser for PluginQueryParser {
         func: &ScalarUDF,
         args: &[Expr],
     ) -> Option<IndexedExpression> {
-        let mut key_arg = None;
-        let mut literals = Vec::with_capacity(args.len());
-        for (position, arg) in args.iter().enumerate() {
+        let mut has_column = false;
+        let mut arguments = Vec::with_capacity(args.len());
+        for arg in args {
             match arg {
                 Expr::Literal(value, metadata) => {
                     let value = stored_type(value);
@@ -298,25 +505,27 @@ impl ScalarQueryParser for PluginQueryParser {
                                 .map(|metadata| metadata.to_hashmap())
                                 .unwrap_or_default(),
                         );
-                    literals.push(Literal {
+                    arguments.push(Arg::Literal(Literal {
                         field,
                         value: value.to_array().ok()?,
-                    });
+                    }));
                 }
-                _ if key_arg.is_none() => key_arg = Some(position),
+                _ if !has_column => {
+                    has_column = true;
+                    arguments.push(Arg::Column(0));
+                }
                 _ => return None,
             }
         }
-        let clause = Clause {
-            function: func.name().to_string(),
-            key_arg: key_arg?,
-            args: literals,
-        };
-        let predicate = Expr::ScalarFunction(ScalarFunction::new_udf(
+        if !has_column {
+            return None;
+        }
+        let call = Call::new(func.name(), arguments);
+        let expr = Expr::ScalarFunction(ScalarFunction::new_udf(
             Arc::new(func.clone()),
             args.to_vec(),
         ));
-        self.plan(column, vec![clause], predicate)
+        self.plan(column, Predicate::Call(call), expr)
     }
 }
 
@@ -366,11 +575,15 @@ impl PluginScalarIndex {
         };
         // Ranked searches do not come through here. What does is Lance's own
         // reader, wanted for a search the plugin declined.
-        let operators = resolved.query()?.operators(meta).map_err(plugin_error)?;
-        if operators.iter().all(|operator| {
+        let functions = resolved.query()?.functions(meta).map_err(plugin_error)?;
+        if functions.iter().all(|function| {
             matches!(
-                operator.function.as_str(),
-                function::BM25 | function::L2 | function::COSINE | function::DOT
+                function.as_str(),
+                function::BM25
+                    | function::MATCHES
+                    | function::L2
+                    | function::COSINE
+                    | function::DOT
             )
         }) {
             return Ok(None);
@@ -400,10 +613,10 @@ impl PluginScalarIndex {
                     "index plugin '{name}' was sent a query it did not plan: {query:?}"
                 ))
             })?;
-        plan_segment(self.plugin.as_ref(), &self.meta, &query.clauses)?.ok_or_else(|| {
+        plan_segment(self.plugin.as_ref(), &self.meta, &query.predicate)?.ok_or_else(|| {
             Error::internal(format!(
                 "index plugin '{name}' declined a query it had agreed to answer: {}",
-                query.predicate
+                query.expr
             ))
         })
     }

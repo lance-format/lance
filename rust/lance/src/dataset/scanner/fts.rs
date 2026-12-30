@@ -1752,6 +1752,14 @@ impl Scanner {
                 }
                 return Ok(Some(Arc::new(exec)));
             }
+            let columns = [(column, segments)];
+            if let Some(plugin) = self
+                .plugin_compound_query(query, params, &columns, prefilter_source)
+                .await?
+            {
+                return Ok(Some(plugin));
+            }
+            let [(_, segments)] = columns;
             let mut exec = CompoundQueryExec::new_with_segments(
                 self.dataset.clone(),
                 query.clone(),
@@ -1791,7 +1799,13 @@ impl Scanner {
         let segment_groups = segment_groups
             .into_iter()
             .map(|(column, segments, _)| (column, segments))
-            .collect();
+            .collect::<Vec<_>>();
+        if let Some(plugin) = self
+            .plugin_compound_query(query, params, &segment_groups, prefilter_source)
+            .await?
+        {
+            return Ok(Some(plugin));
+        }
         let exec = CrossColumnCompoundQueryExec::new_with_segments(
             self.dataset.clone(),
             query.clone(),
@@ -2687,6 +2701,22 @@ impl Scanner {
             Some(shared_scorer) => Arc::new(SharedFtsScorerExec::new(plan, shared_scorer)),
             None => plan,
         })
+    }
+
+    /// Offer the whole of a compound query to the plugin that reads the segments
+    /// of all its columns.
+    async fn plugin_compound_query(
+        &self,
+        query: &FtsQuery,
+        params: &FtsSearchParams,
+        columns: &[(String, Vec<IndexMetadata>)],
+        prefilter_source: &PreFilterSource,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let plugin = PluginRankExec::try_fts(&self.dataset, columns, query, params).await?;
+        Ok(plugin.map(|plugin| {
+            let masks = PreFilterMasks::row_ids(None, self.external_row_mask.clone());
+            Arc::new(plugin.with_prefilter(prefilter_source.clone(), masks)) as _
+        }))
     }
 
     /// Offer a match query to the index plugin that reads the column's segments.
