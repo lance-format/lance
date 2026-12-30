@@ -6,8 +6,8 @@ import pickle
 import random
 import re
 import shutil
-import threading
 import uuid
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Optional
@@ -1190,44 +1190,42 @@ def create_table(min, max, nvec, ndim=8):
     return tbl
 
 
+def _append_during_compaction(path):
+    writer = lance.write_dataset(pa.table({"id": [2]}), path, mode="append")
+    # The rewrite hasn't replaced the two source fragments yet.
+    _, _, appended = writer.get_fragments()
+    return appended.fragment_id
+
+
 def test_compact_with_write(tmp_path: Path):
-    # This test creates a dataset with a manifest containing fragments
-    # that are not in sorted order (by id)
-    #
-    # We do this by running compaction concurrently with append
-    #
-    # This is because compaction first reserves a fragment id.  Then the
-    # concurrent writes grab later ids and commit them.  Then the compaction
-    # commits with its earlier id.
-    #
-    # In the next compaction we should detect this, and reorder the fragments
-    # when writing the compacted file.
-    base_dir = tmp_path / "dataset"
-    NUM_FRAGS = 5
-    ROWS_PER_FRAG = 300
+    base = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path, max_rows_per_file=1)
+    reservation_version = base.version + 1
+    appended_id = None
 
-    # First, create some data
-    data = create_table(min=0, max=1, nvec=ROWS_PER_FRAG)
-    dataset = lance.write_dataset(data, base_dir)
-    for _ in range(NUM_FRAGS):
-        lance.write_dataset(data, base_dir, mode="append")
+    @contextmanager
+    def commit_lock(version):
+        nonlocal appended_id
+        yield
+        # The first commit reserves the output ID. Append before the rewrite
+        # publishes it, using a separate process to avoid re-entering Lance.
+        if version == reservation_version:
+            appended_id = pool.apply_async(_append_during_compaction, (tmp_path,)).get(
+                timeout=30
+            )
 
-    # Now, run compaction at the same time as creating new data
-    def do_compaction():
-        dataset = lance.dataset(base_dir)
+    with multiprocessing.get_context("spawn").Pool(1) as pool:
+        dataset = lance.dataset(tmp_path, commit_lock=commit_lock)
         dataset.optimize.compact_files()
 
-    compact_thread = threading.Thread(target=do_compaction)
-    compact_thread.start()
-    for _ in range(NUM_FRAGS):
-        lance.write_dataset(data, base_dir, mode="append")
-    compact_thread.join()
+    dataset = lance.dataset(tmp_path)
+    compacted, appended = dataset.get_fragments()
+    assert compacted.fragment_id < appended.fragment_id == appended_id
+    expected = pa.table({"id": [0, 1, 2]})
+    assert dataset.to_table() == expected
 
-    # Now, run compaction again, this should succeed
-    dataset = lance.dataset(base_dir)
     dataset.optimize.compact_files()
-
-    assert dataset.to_table().num_rows == ROWS_PER_FRAG * (NUM_FRAGS * 2 + 1)
+    assert len(dataset.get_fragments()) == 1
+    assert dataset.to_table() == expected
 
 
 def test_index_remapping(tmp_path: Path):
