@@ -26,11 +26,9 @@ row_address = (fragment_id << 32) | local_row_offset
 This addressing scheme enables efficient random access: given a row address, the fragment and offset are extracted with bit operations.
 Row addresses change when data is reorganized through compaction or updates.
 
-Row address is currently the primary form of identifier used for indexing purposes.
-Secondary indices (vector indices, scalar indices, full-text search indices) reference rows by their row addresses.
-
-!!! note
-      Work to support stable row IDs in indices is in progress.
+The identifier stored in a secondary index segment depends on its format and
+version. For example, [vector index segments](../index/vector/index.md#versioning)
+store row IDs below `index_version` 4 and row addresses from version 4 onward.
 
 ### Row ID
 
@@ -326,26 +324,21 @@ row ID `2` to `(1, 1)`.
 
 #### Fragment Bitmaps for Index Masking
 
-Secondary indices use fragment bitmaps to track which row IDs remain valid:
+Suppose the update above changes an indexed value from `red` to `blue`.
+Segment A covers only fragment 1. After the update, a new segment B covers
+fragment 2. A reader must
+[check each segment's coverage](../index/index.md#handling-deleted-and-invalidated-rows)
+in the selected snapshot.
 
-**Without Row Updates:**
+- If A stores row addresses, the deletion vector excludes its entry for `red`
+  at `(1, 1)`.
+- If A stores stable row IDs, its entry for `red` still names row ID `2`.
+  That ID resolves to `(2, 0)`. Fragment 2 is outside A's `fragment_bitmap`,
+  so A must exclude the entry even though B covers fragment 2.
 
-```
-String Index on column "str":
-  Fragment Bitmap: {1, 2}  (covers fragments 1 and 2)
-  All indexed row addresses are valid
-```
-
-**With Row Updates:**
-
-```
-Vector Index on column "vec":
-  Fragment Bitmap: {1}  (only fragment 1)
-  The row with _rowid = 2 was updated, so the index entry that points to its old physical address is stale
-  Index queries filter out the stale address using deletion vectors while returning the row at its new address
-```
-
-This bitmap-based approach allows indices to remain immutable while accounting for row modifications.
+Only B can return this row for `blue`. Before B is built, a scan of fragment 2
+can find the new value. In both cases, the old entry cannot match `red` in
+the updated snapshot.
 
 ## Row Version Tracking
 
