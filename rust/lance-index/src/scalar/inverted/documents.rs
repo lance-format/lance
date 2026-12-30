@@ -547,7 +547,8 @@ pub(super) struct CachedDocRowIds {
 
 impl DeepSizeOf for CachedDocRowIds {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        std::mem::size_of::<CompactRowAddresses>() + self.row_ids.deep_size_of_children(context)
+        // `Arc<T>::deep_size_of_children` already accounts for `size_of::<T>()`.
+        self.row_ids.deep_size_of_children(context)
     }
 }
 
@@ -1221,103 +1222,300 @@ impl DeepSizeOf for AddressValues {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         match self {
             Self::Shared { .. } => 0,
-            Self::Owned(values) => {
-                std::mem::size_of::<CompactRowAddresses>() + values.deep_size_of_children(context)
-            }
+            // `Arc<T>::deep_size_of_children` already accounts for `size_of::<T>()`.
+            Self::Owned(values) => values.deep_size_of_children(context),
         }
     }
+}
+
+#[inline]
+fn next_live_doc(live: &RoaringBitmap, from: u32, end_excl: u32) -> Option<u32> {
+    if from >= end_excl {
+        return None;
+    }
+    if live.contains(from) {
+        return Some(from);
+    }
+    let mut iter = live.iter();
+    iter.advance_to(from);
+    iter.next().filter(|&doc_id| doc_id < end_excl)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AddressLookupRun {
     start_doc_id: u32,
     end_doc_id: u32,
-    live_start: u32,
-    live_end: u32,
     min_addr: u64,
     max_addr: u64,
+    all_live: bool,
+    all_slots_monotonic: bool,
 }
 
 impl AddressLookupRun {
-    fn live_positions_in_range(
+    fn check_slots_monotonic(
+        projection: &ResidentAddressProjection,
+        start_doc_id: u32,
+        end_doc_id: u32,
+        all_live: bool,
+    ) -> bool {
+        if all_live || end_doc_id <= start_doc_id.saturating_add(1) {
+            return true;
+        }
+        if matches!(
+            &projection.addresses,
+            ResidentAddressValues::Shared { values, .. } | ResidentAddressValues::Owned(values)
+                if matches!(values.as_ref(), CompactRowAddresses::SingleRun { .. })
+        ) {
+            return true;
+        }
+        let mut prev = projection.stored_address(start_doc_id as usize);
+        for doc_id in (start_doc_id + 1)..end_doc_id {
+            let cur = projection.stored_address(doc_id as usize);
+            if cur < prev {
+                return false;
+            }
+            prev = cur;
+        }
+        true
+    }
+
+    fn doc_id_range_for_addresses(
         &self,
         projection: &ResidentAddressProjection,
         start: u64,
         end: u64,
-    ) -> Range<usize> {
-        if end < self.min_addr || start > self.max_addr {
+    ) -> Range<u32> {
+        if end < self.min_addr || start > self.max_addr || self.start_doc_id >= self.end_doc_id {
             return 0..0;
         }
-        let lo = self.live_start as usize;
-        let hi = self.live_end as usize;
-        let sparse_live = projection
+        if self.all_live || self.all_slots_monotonic {
+            let first = if start <= self.min_addr {
+                self.start_doc_id
+            } else {
+                let mut l = self.start_doc_id;
+                let mut r = self.end_doc_id;
+                while l < r {
+                    let m = l + (r - l) / 2;
+                    if projection.stored_address(m as usize) < start {
+                        l = m + 1;
+                    } else {
+                        r = m;
+                    }
+                }
+                l
+            };
+            if first >= self.end_doc_id {
+                return 0..0;
+            }
+            if start == end {
+                if projection.stored_address(first as usize) != start {
+                    return 0..0;
+                }
+                let mut last = first + 1;
+                while last < self.end_doc_id && projection.stored_address(last as usize) == start {
+                    last += 1;
+                }
+                return first..last;
+            }
+            let after_last = if end >= self.max_addr {
+                self.end_doc_id
+            } else {
+                let mut l = first;
+                let mut r = self.end_doc_id;
+                while l < r {
+                    let m = l + (r - l) / 2;
+                    if projection.stored_address(m as usize) <= end {
+                        l = m + 1;
+                    } else {
+                        r = m;
+                    }
+                }
+                l
+            };
+            return first..after_last;
+        }
+
+        // Sparse run with non-monotonic dead-slot fills: binary-search over
+        // `doc_id` using `contains`/`advance_to` (O(log N * log containers),
+        // zero `RoaringBitmap::select()` or `len()` scans).
+        let live = projection
             .projection
             .live_docs
-            .as_ref()
-            .filter(|live| live.len() as usize != projection.len());
-        let doc_at = |pos: usize| -> u32 {
-            match sparse_live {
-                Some(live) => live.select(pos as u32).expect("live_pos < live_len"),
-                None => pos as u32,
-            }
-        };
+            .as_deref()
+            .expect("sparse AddressLookupRun requires live_docs");
         let first = if start <= self.min_addr {
-            lo
+            self.start_doc_id
         } else {
-            let mut l = lo;
-            let mut r = hi;
+            let mut l = self.start_doc_id;
+            let mut r = self.end_doc_id;
+            let mut ans = self.end_doc_id;
             while l < r {
                 let m = l + (r - l) / 2;
-                if projection.stored_address(doc_at(m) as usize) < start {
-                    l = m + 1;
-                } else {
-                    r = m;
+                match next_live_doc(live, m, r) {
+                    Some(d) => {
+                        if projection.stored_address(d as usize) < start {
+                            l = d + 1;
+                        } else {
+                            ans = d;
+                            r = m;
+                        }
+                    }
+                    None => {
+                        r = m;
+                    }
                 }
             }
-            l
+            ans
         };
-        if first >= hi {
-            return first..first;
+        if first >= self.end_doc_id {
+            return 0..0;
         }
         if start == end {
-            if projection.stored_address(doc_at(first) as usize) != start {
-                return first..first;
+            if projection.stored_address(first as usize) != start {
+                return 0..0;
             }
             let mut last = first + 1;
-            while last < hi && projection.stored_address(doc_at(last) as usize) == start {
-                last += 1;
+            if last < self.end_doc_id {
+                let mut iter = live.iter();
+                iter.advance_to(last);
+                for doc_id in iter {
+                    if doc_id >= self.end_doc_id
+                        || projection.stored_address(doc_id as usize) != start
+                    {
+                        break;
+                    }
+                    last = doc_id + 1;
+                }
             }
             return first..last;
         }
         let after_last = if end >= self.max_addr {
-            hi
+            self.end_doc_id
         } else {
             let mut l = first;
-            let mut r = hi;
+            let mut r = self.end_doc_id;
+            let mut ans = self.end_doc_id;
             while l < r {
                 let m = l + (r - l) / 2;
-                if projection.stored_address(doc_at(m) as usize) <= end {
-                    l = m + 1;
-                } else {
-                    r = m;
+                match next_live_doc(live, m, r) {
+                    Some(d) => {
+                        if projection.stored_address(d as usize) <= end {
+                            l = d + 1;
+                        } else {
+                            ans = d;
+                            r = m;
+                        }
+                    }
+                    None => {
+                        r = m;
+                    }
                 }
             }
-            l
+            ans
         };
         first..after_last
+    }
+
+    fn for_each_live_in_range(
+        &self,
+        projection: &ResidentAddressProjection,
+        start: u64,
+        end: u64,
+        mut visit: impl FnMut(u32),
+    ) {
+        let range = self.doc_id_range_for_addresses(projection, start, end);
+        if range.is_empty() {
+            return;
+        }
+        if self.all_live {
+            for doc_id in range {
+                visit(doc_id);
+            }
+        } else {
+            let live = projection
+                .projection
+                .live_docs
+                .as_deref()
+                .expect("sparse AddressLookupRun requires live_docs");
+            if range.end - range.start == 1 {
+                if live.contains(range.start) {
+                    visit(range.start);
+                }
+            } else {
+                for doc_id in live.range(range) {
+                    visit(doc_id);
+                }
+            }
+        }
+    }
+
+    fn insert_live_in_range(
+        &self,
+        projection: &ResidentAddressProjection,
+        start: u64,
+        end: u64,
+        selected: &mut RoaringBitmap,
+    ) {
+        let range = self.doc_id_range_for_addresses(projection, start, end);
+        if range.is_empty() {
+            return;
+        }
+        if self.all_live {
+            selected.insert_range(range);
+        } else {
+            let live = projection
+                .projection
+                .live_docs
+                .as_deref()
+                .expect("sparse AddressLookupRun requires live_docs");
+            if range.end - range.start == 1 {
+                if live.contains(range.start) {
+                    selected.insert(range.start);
+                }
+            } else {
+                for doc_id in live.range(range) {
+                    selected.insert(doc_id);
+                }
+            }
+        }
+    }
+
+    fn iter_live_at<'a>(
+        &self,
+        projection: &'a ResidentAddressProjection,
+        address: u64,
+    ) -> AddressDocIdsIter<'a> {
+        let range = self.doc_id_range_for_addresses(projection, address, address);
+        if range.is_empty() {
+            return AddressDocIdsIter::Empty;
+        }
+        if self.all_live {
+            AddressDocIdsIter::DenseRange(range)
+        } else {
+            let live = projection
+                .projection
+                .live_docs
+                .as_deref()
+                .expect("sparse AddressLookupRun requires live_docs");
+            if range.end - range.start == 1 {
+                if live.contains(range.start) {
+                    AddressDocIdsIter::DenseRange(range)
+                } else {
+                    AddressDocIdsIter::Empty
+                }
+            } else {
+                AddressDocIdsIter::SparseRange(live.range(range))
+            }
+        }
     }
 }
 
 /// Iterator over live `DocId`s matching a single row address.
 pub(super) enum AddressDocIdsIter<'a> {
-    LiveRange {
-        projection: &'a ResidentAddressProjection,
-        positions: Range<usize>,
-    },
-    Slice {
-        slice: &'a [u32],
-        index: usize,
-    },
+    Empty,
+    DenseRange(Range<u32>),
+    SparseRange(roaring::bitmap::Iter<'a>),
+    Slice { slice: &'a [u32], index: usize },
     Collected(std::vec::IntoIter<u32>),
 }
 
@@ -1326,12 +1524,9 @@ impl Iterator for AddressDocIdsIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::LiveRange {
-                projection,
-                positions,
-            } => positions
-                .next()
-                .map(|pos| AddressDocIdLookup::live_doc_id_at(projection, pos)),
+            Self::Empty => None,
+            Self::DenseRange(range) => range.next(),
+            Self::SparseRange(iter) => iter.next(),
             Self::Slice { slice, index } => {
                 if *index < slice.len() {
                     let doc_id = slice[*index];
@@ -1354,7 +1549,7 @@ impl Iterator for AddressDocIdsIter<'_> {
 #[derive(Debug)]
 pub(super) enum AddressDocIdLookup {
     Identity,
-    MonotonicLive,
+    MonotonicLive(Option<AddressLookupRun>),
     DisjointRuns(Box<[AddressLookupRun]>),
     OverlappingRuns(Box<[AddressLookupRun]>),
     Sorted(Box<[u32]>),
@@ -1363,7 +1558,7 @@ pub(super) enum AddressDocIdLookup {
 impl DeepSizeOf for AddressDocIdLookup {
     fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
         match self {
-            Self::Identity | Self::MonotonicLive => 0,
+            Self::Identity | Self::MonotonicLive(_) => 0,
             Self::DisjointRuns(runs) | Self::OverlappingRuns(runs) => {
                 std::mem::size_of_val(runs.as_ref())
             }
@@ -1373,21 +1568,6 @@ impl DeepSizeOf for AddressDocIdLookup {
 }
 
 impl AddressDocIdLookup {
-    #[inline]
-    fn live_doc_id_at(projection: &ResidentAddressProjection, live_pos: usize) -> u32 {
-        match projection
-            .projection
-            .live_docs
-            .as_ref()
-            .filter(|live| live.len() as usize != projection.len())
-        {
-            Some(live) => live
-                .select(live_pos as u32)
-                .expect("live_pos must be < live_len"),
-            None => live_pos as u32,
-        }
-    }
-
     fn build(projection: &ResidentAddressProjection) -> Self {
         let live_len = projection.live_len();
         let sparse_live = projection
@@ -1397,7 +1577,7 @@ impl AddressDocIdLookup {
             .filter(|live| live.len() as usize != projection.len());
         if live_len == 0 {
             return if sparse_live.is_some() {
-                Self::MonotonicLive
+                Self::MonotonicLive(None)
             } else {
                 Self::Identity
             };
@@ -1408,27 +1588,24 @@ impl AddressDocIdLookup {
         let max_runs = (live_len / 16).min(MAX_COMPACT_RUNS);
         let mut runs: Vec<AddressLookupRun> = Vec::new();
         let mut run_start_doc_id = 0u32;
-        let mut run_live_start = 0u32;
+        let mut run_live_count = 0u32;
         let mut run_min_addr = 0u64;
         let mut prev: Option<(u32, u64)> = None;
         let mut exceeded = false;
 
-        let mut visit = |live_pos: usize, doc_id: u32| -> bool {
-            let Ok(live_pos_u32) = u32::try_from(live_pos) else {
-                exceeded = true;
-                return false;
-            };
+        let mut visit = |doc_id: u32| -> bool {
             let addr = projection.stored_address(doc_id as usize);
             match prev {
                 None => {
                     run_start_doc_id = doc_id;
-                    run_live_start = live_pos_u32;
+                    run_live_count = 1;
                     run_min_addr = addr;
                     prev = Some((doc_id, addr));
                     true
                 }
                 Some((prev_doc_id, prev_addr)) => {
                     if addr >= prev_addr {
+                        run_live_count = run_live_count.saturating_add(1);
                         prev = Some((doc_id, addr));
                         true
                     } else {
@@ -1440,16 +1617,24 @@ impl AddressDocIdLookup {
                             exceeded = true;
                             return false;
                         };
+                        let all_live = sparse_live.is_none()
+                            || run_live_count == end_doc_id - run_start_doc_id;
+                        let all_slots_monotonic = AddressLookupRun::check_slots_monotonic(
+                            projection,
+                            run_start_doc_id,
+                            end_doc_id,
+                            all_live,
+                        );
                         runs.push(AddressLookupRun {
                             start_doc_id: run_start_doc_id,
                             end_doc_id,
-                            live_start: run_live_start,
-                            live_end: live_pos_u32,
                             min_addr: run_min_addr,
                             max_addr: prev_addr,
+                            all_live,
+                            all_slots_monotonic,
                         });
                         run_start_doc_id = doc_id;
-                        run_live_start = live_pos_u32;
+                        run_live_count = 1;
                         run_min_addr = addr;
                         prev = Some((doc_id, addr));
                         true
@@ -1460,15 +1645,15 @@ impl AddressDocIdLookup {
 
         match sparse_live {
             Some(live) => {
-                for (live_pos, doc_id) in live.iter().enumerate() {
-                    if !visit(live_pos, doc_id) {
+                for doc_id in live.iter() {
+                    if !visit(doc_id) {
                         break;
                     }
                 }
             }
             None => {
                 for doc_id in 0..projection.len() {
-                    if !visit(doc_id, doc_id as u32) {
+                    if !visit(doc_id as u32) {
                         break;
                     }
                 }
@@ -1476,25 +1661,48 @@ impl AddressDocIdLookup {
         }
 
         if !exceeded && runs.is_empty() {
-            return if sparse_live.is_some() {
-                Self::MonotonicLive
-            } else {
-                Self::Identity
-            };
+            if sparse_live.is_none() {
+                return Self::Identity;
+            }
+            if let Some((last_doc_id, last_addr)) = prev
+                && let Some(end_doc_id) = last_doc_id.checked_add(1)
+            {
+                let all_live = run_live_count == end_doc_id - run_start_doc_id;
+                let all_slots_monotonic = AddressLookupRun::check_slots_monotonic(
+                    projection,
+                    run_start_doc_id,
+                    end_doc_id,
+                    all_live,
+                );
+                return Self::MonotonicLive(Some(AddressLookupRun {
+                    start_doc_id: run_start_doc_id,
+                    end_doc_id,
+                    min_addr: run_min_addr,
+                    max_addr: last_addr,
+                    all_live,
+                    all_slots_monotonic,
+                }));
+            }
         }
 
         if !exceeded
             && let Some((last_doc_id, last_addr)) = prev
-            && let (Some(end_doc_id), Ok(live_end)) =
-                (last_doc_id.checked_add(1), u32::try_from(live_len))
+            && let Some(end_doc_id) = last_doc_id.checked_add(1)
         {
+            let all_live = sparse_live.is_none() || run_live_count == end_doc_id - run_start_doc_id;
+            let all_slots_monotonic = AddressLookupRun::check_slots_monotonic(
+                projection,
+                run_start_doc_id,
+                end_doc_id,
+                all_live,
+            );
             runs.push(AddressLookupRun {
                 start_doc_id: run_start_doc_id,
                 end_doc_id,
-                live_start: run_live_start,
-                live_end,
                 min_addr: run_min_addr,
                 max_addr: last_addr,
+                all_live,
+                all_slots_monotonic,
             });
             runs.sort_unstable_by_key(|run| (run.min_addr, run.max_addr, run.start_doc_id));
             let disjoint = runs
@@ -1562,7 +1770,7 @@ impl AddressDocIdLookup {
     }
 
     /// The positions of every live DocId whose address falls in `start..=end`.
-    /// Only valid for linear views (`Identity`, `MonotonicLive`, `Sorted`).
+    /// Only valid for dense linear views (`Identity`, `Sorted`).
     fn positions_in_address_range(
         &self,
         projection: &ResidentAddressProjection,
@@ -1573,45 +1781,44 @@ impl AddressDocIdLookup {
             Self::Identity => {
                 Self::range_linear(projection, projection.len(), |pos| pos as u32, start, end)
             }
-            Self::MonotonicLive => Self::range_linear(
-                projection,
-                projection.live_len(),
-                |pos| Self::live_doc_id_at(projection, pos),
-                start,
-                end,
-            ),
             Self::Sorted(doc_ids) => {
                 Self::range_linear(projection, doc_ids.len(), |pos| doc_ids[pos], start, end)
             }
-            Self::DisjointRuns(_) | Self::OverlappingRuns(_) => {
-                unreachable!("positions_in_address_range is only valid on linear views")
+            Self::MonotonicLive(_) | Self::DisjointRuns(_) | Self::OverlappingRuns(_) => {
+                unreachable!("positions_in_address_range is only valid on dense linear views")
             }
         }
     }
 
     fn address_bounds(&self, projection: &ResidentAddressProjection) -> (u64, u64) {
-        let live_len = projection.live_len();
-        if live_len == 0 {
-            return (1, 0);
-        }
         match self {
-            Self::Identity => (
-                projection.stored_address(0),
-                projection.stored_address(projection.len() - 1),
-            ),
-            Self::MonotonicLive => (
-                projection.stored_address(Self::live_doc_id_at(projection, 0) as usize),
-                projection.stored_address(Self::live_doc_id_at(projection, live_len - 1) as usize),
-            ),
+            Self::Identity => {
+                if projection.len() == 0 {
+                    (1, 0)
+                } else {
+                    (
+                        projection.stored_address(0),
+                        projection.stored_address(projection.len() - 1),
+                    )
+                }
+            }
+            Self::MonotonicLive(None) => (1, 0),
+            Self::MonotonicLive(Some(run)) => (run.min_addr, run.max_addr),
             Self::DisjointRuns(runs) => (runs[0].min_addr, runs[runs.len() - 1].max_addr),
             Self::OverlappingRuns(runs) => (
                 runs[0].min_addr,
                 runs.iter().map(|run| run.max_addr).max().unwrap_or(0),
             ),
-            Self::Sorted(doc_ids) => (
-                projection.stored_address(doc_ids[0] as usize),
-                projection.stored_address(doc_ids[doc_ids.len() - 1] as usize),
-            ),
+            Self::Sorted(doc_ids) => {
+                if doc_ids.is_empty() {
+                    (1, 0)
+                } else {
+                    (
+                        projection.stored_address(doc_ids[0] as usize),
+                        projection.stored_address(doc_ids[doc_ids.len() - 1] as usize),
+                    )
+                }
+            }
         }
     }
 
@@ -1627,17 +1834,14 @@ impl AddressDocIdLookup {
                     visit(pos as u32);
                 }
             }
-            Self::MonotonicLive => {
-                for pos in self.positions_in_address_range(projection, address, address) {
-                    visit(Self::live_doc_id_at(projection, pos));
-                }
+            Self::MonotonicLive(None) => {}
+            Self::MonotonicLive(Some(run)) => {
+                run.for_each_live_in_range(projection, address, address, visit);
             }
             Self::DisjointRuns(runs) => {
                 let idx = runs.partition_point(|run| run.max_addr < address);
                 if idx < runs.len() && runs[idx].min_addr <= address {
-                    for pos in runs[idx].live_positions_in_range(projection, address, address) {
-                        visit(Self::live_doc_id_at(projection, pos));
-                    }
+                    runs[idx].for_each_live_in_range(projection, address, address, visit);
                 }
             }
             Self::OverlappingRuns(runs) => {
@@ -1648,9 +1852,7 @@ impl AddressDocIdLookup {
                     if run.max_addr < address {
                         continue;
                     }
-                    for pos in run.live_positions_in_range(projection, address, address) {
-                        visit(Self::live_doc_id_at(projection, pos));
-                    }
+                    run.for_each_live_in_range(projection, address, address, &mut visit);
                 }
             }
             Self::Sorted(doc_ids) => {
@@ -1667,20 +1869,18 @@ impl AddressDocIdLookup {
         address: u64,
     ) -> AddressDocIdsIter<'a> {
         match self {
-            Self::Identity | Self::MonotonicLive => AddressDocIdsIter::LiveRange {
-                projection,
-                positions: self.positions_in_address_range(projection, address, address),
-            },
+            Self::Identity => {
+                let range = self.positions_in_address_range(projection, address, address);
+                AddressDocIdsIter::DenseRange(range.start as u32..range.end as u32)
+            }
+            Self::MonotonicLive(None) => AddressDocIdsIter::Empty,
+            Self::MonotonicLive(Some(run)) => run.iter_live_at(projection, address),
             Self::DisjointRuns(runs) => {
                 let idx = runs.partition_point(|run| run.max_addr < address);
-                let positions = if idx < runs.len() && runs[idx].min_addr <= address {
-                    runs[idx].live_positions_in_range(projection, address, address)
+                if idx < runs.len() && runs[idx].min_addr <= address {
+                    runs[idx].iter_live_at(projection, address)
                 } else {
-                    0..0
-                };
-                AddressDocIdsIter::LiveRange {
-                    projection,
-                    positions,
+                    AddressDocIdsIter::Empty
                 }
             }
             Self::OverlappingRuns(runs) => {
@@ -1692,9 +1892,9 @@ impl AddressDocIdLookup {
                     if run.max_addr < address {
                         continue;
                     }
-                    for pos in run.live_positions_in_range(projection, address, address) {
-                        matched.push(Self::live_doc_id_at(projection, pos));
-                    }
+                    run.for_each_live_in_range(projection, address, address, |doc_id| {
+                        matched.push(doc_id);
+                    });
                 }
                 if matched.len() > 1 {
                     matched.sort_unstable();
@@ -1712,38 +1912,48 @@ impl AddressDocIdLookup {
     }
 
     fn num_distinct_rows(&self, projection: &ResidentAddressProjection) -> usize {
-        let live_len = projection.live_len();
-        if live_len == 0 {
-            return 0;
-        }
-        let sparse_live = projection
-            .projection
-            .live_docs
-            .as_ref()
-            .filter(|live| live.len() as usize != projection.len());
         match self {
             Self::Identity => {
                 count_row_id_runs((0..projection.len()).map(|i| projection.stored_address(i)))
             }
-            Self::MonotonicLive => match sparse_live {
-                Some(live) => {
-                    count_row_id_runs(live.iter().map(|d| projection.stored_address(d as usize)))
-                }
-                None => {
-                    count_row_id_runs((0..projection.len()).map(|i| projection.stored_address(i)))
-                }
-            },
-            Self::DisjointRuns(runs) => runs
-                .iter()
-                .map(|run| match sparse_live {
-                    Some(live) => count_row_id_runs(
-                        live.range(run.start_doc_id..run.end_doc_id)
-                            .map(|d| projection.stored_address(d as usize)),
-                    ),
-                    None => count_row_id_runs(
+            Self::MonotonicLive(None) => 0,
+            Self::MonotonicLive(Some(run)) => {
+                if run.all_live {
+                    count_row_id_runs(
                         (run.start_doc_id..run.end_doc_id)
                             .map(|d| projection.stored_address(d as usize)),
-                    ),
+                    )
+                } else {
+                    let live = projection
+                        .projection
+                        .live_docs
+                        .as_deref()
+                        .expect("sparse MonotonicLive requires live_docs");
+                    count_row_id_runs(
+                        live.range(run.start_doc_id..run.end_doc_id)
+                            .map(|d| projection.stored_address(d as usize)),
+                    )
+                }
+            }
+            Self::DisjointRuns(runs) => runs
+                .iter()
+                .map(|run| {
+                    if run.all_live {
+                        count_row_id_runs(
+                            (run.start_doc_id..run.end_doc_id)
+                                .map(|d| projection.stored_address(d as usize)),
+                        )
+                    } else {
+                        let live = projection
+                            .projection
+                            .live_docs
+                            .as_deref()
+                            .expect("sparse DisjointRuns requires live_docs");
+                        count_row_id_runs(
+                            live.range(run.start_doc_id..run.end_doc_id)
+                                .map(|d| projection.stored_address(d as usize)),
+                        )
+                    }
                 })
                 .sum(),
             Self::OverlappingRuns(runs) => {
@@ -1762,9 +1972,17 @@ impl AddressDocIdLookup {
                 }
                 let mut iters: Vec<RunIter<'_>> = runs
                     .iter()
-                    .map(|run| match sparse_live {
-                        Some(live) => RunIter::Sparse(live.range(run.start_doc_id..run.end_doc_id)),
-                        None => RunIter::Dense(run.start_doc_id..run.end_doc_id),
+                    .map(|run| {
+                        if run.all_live {
+                            RunIter::Dense(run.start_doc_id..run.end_doc_id)
+                        } else {
+                            let live = projection
+                                .projection
+                                .live_docs
+                                .as_deref()
+                                .expect("sparse OverlappingRuns requires live_docs");
+                            RunIter::Sparse(live.range(run.start_doc_id..run.end_doc_id))
+                        }
                     })
                     .collect();
                 let mut heap: BinaryHeap<Reverse<(u64, usize)>> =
@@ -1810,21 +2028,19 @@ impl AddressDocIdLookup {
     ) {
         match self {
             Self::Identity => {
-                for position in self.positions_in_address_range(projection, start, end) {
-                    selected.insert(position as u32);
+                let range = self.positions_in_address_range(projection, start, end);
+                if !range.is_empty() {
+                    selected.insert_range(range.start as u32..range.end as u32);
                 }
             }
-            Self::MonotonicLive => {
-                for position in self.positions_in_address_range(projection, start, end) {
-                    selected.insert(Self::live_doc_id_at(projection, position));
-                }
+            Self::MonotonicLive(None) => {}
+            Self::MonotonicLive(Some(run)) => {
+                run.insert_live_in_range(projection, start, end, selected);
             }
             Self::DisjointRuns(runs) => {
                 let mut idx = runs.partition_point(|run| run.max_addr < start);
                 while idx < runs.len() && runs[idx].min_addr <= end {
-                    for position in runs[idx].live_positions_in_range(projection, start, end) {
-                        selected.insert(Self::live_doc_id_at(projection, position));
-                    }
+                    runs[idx].insert_live_in_range(projection, start, end, selected);
                     idx += 1;
                 }
             }
@@ -1836,9 +2052,7 @@ impl AddressDocIdLookup {
                     if run.max_addr < start {
                         continue;
                     }
-                    for position in run.live_positions_in_range(projection, start, end) {
-                        selected.insert(Self::live_doc_id_at(projection, position));
-                    }
+                    run.insert_live_in_range(projection, start, end, selected);
                 }
             }
             Self::Sorted(doc_ids) => {
@@ -2916,10 +3130,23 @@ impl RemappedProjectionBuilder {
         raw: &CompactRowAddresses,
         remapping: &dyn BatchRowIdRemapper,
     ) -> Result<()> {
+        if let CompactRowAddresses::Raw(arr) = raw {
+            return self.push_batch_slice(arr.values(), remapping).await;
+        }
         let len = raw.len();
-        let mut chunk = Vec::with_capacity(len.min(BATCH_REMAP_CHUNK_SIZE));
-        for start in (0..len).step_by(BATCH_REMAP_CHUNK_SIZE) {
-            let end = (start + BATCH_REMAP_CHUNK_SIZE).min(len);
+        if len == 0 {
+            return Ok(());
+        }
+        // Any non-Raw compact representation uses at most `5N` backing bytes
+        // (`FragmentOffsets`: `4N + 16 * (N/16)`), leaving `>= 3N` bytes unused
+        // within the `8N` raw-input allowance of `address_projection_decode_bytes`.
+        // Capping the chunk buffer to `<= 3N / 8` u64s keeps
+        // `raw.backing_bytes() + chunk_bytes <= 8N` for all `N` without adding
+        // unaccounted scratch under cold pooled reservations.
+        let chunk_cap = BATCH_REMAP_CHUNK_SIZE.min((len.saturating_mul(3) / 8).max(1));
+        let mut chunk = Vec::with_capacity(chunk_cap);
+        for start in (0..len).step_by(chunk_cap) {
+            let end = (start + chunk_cap).min(len);
             chunk.clear();
             chunk.extend((start..end).map(|i| raw.value(i)));
             for address in remap_row_ids_async(remapping, &chunk).await? {
@@ -5486,6 +5713,7 @@ impl PartitionDocuments {
                     partition_id: self.partition_id,
                 })
                 .await
+                .filter(|cached| cached.row_ids.len() == self.num_docs)
                 .map(|cached| cached.row_ids.clone())
         } else {
             None
@@ -6396,28 +6624,44 @@ impl PartitionDocuments {
             .get_or_try_init(|| async {
                 let mut need_combined_read =
                     !self.has_cached_lengths() && self.current_projection().is_none();
-                if need_combined_read && cache_backed {
-                    let existing_lengths =
-                        fetch_active_warm_ram_entry(&warm_cache, &lengths_key).await;
-                    let existing_row_ids =
-                        fetch_active_warm_ram_entry(&warm_cache, &row_ids_key).await;
-                    if let Some(lengths) = existing_lengths {
-                        self.shared_lengths.store(Arc::downgrade(&lengths));
-                        need_combined_read = false;
-                    }
-                    if let Some(row_ids) = existing_row_ids {
+                // Keep any pre-existing resident `DocRowIdsKey` pinned across the
+                // single-column lengths load so direct-loader (`use_physical_cache=false`)
+                // and physical-cache FRI prewarms reuse resident addresses with 0 I/O.
+                let mut _pinned_existing_row_ids = None;
+                if need_combined_read && warm_cache.is_enabled() {
+                    // In physically-prefixed caches (`cache_backed`), probe all
+                    // document cache keys. In unprefixed direct-loader caches
+                    // (`use_physical_cache=false`, as in `InvertedIndex::load`),
+                    // only remapped FRI prewarm probes resident `DocRowIdsKey`
+                    // (matching `num_docs`) so distinct unremapped files sharing
+                    // an unprefixed test cache do not collide on `partition_id`.
+                    if (cache_backed || self.is_remapped())
+                        && let Some(row_ids) =
+                            fetch_active_warm_ram_entry(&warm_cache, &row_ids_key)
+                                .await
+                                .filter(|cached| cached.row_ids.len() == self.num_docs)
+                    {
                         if !self.is_remapped() {
                             self.shared_addresses
                                 .store(Arc::downgrade(&row_ids.row_ids));
                         }
+                        _pinned_existing_row_ids = Some(row_ids);
                         need_combined_read = false;
                     }
-                    if self.is_remapped()
-                        && let Some(existing_proj) =
-                            fetch_active_warm_ram_entry(&warm_cache, &proj_key).await
-                    {
-                        self.shared_projection.store(Arc::downgrade(&existing_proj));
-                        need_combined_read = false;
+                    if cache_backed {
+                        if let Some(lengths) =
+                            fetch_active_warm_ram_entry(&warm_cache, &lengths_key).await
+                        {
+                            self.shared_lengths.store(Arc::downgrade(&lengths));
+                            need_combined_read = false;
+                        }
+                        if self.is_remapped()
+                            && let Some(existing_proj) =
+                                fetch_active_warm_ram_entry(&warm_cache, &proj_key).await
+                        {
+                            self.shared_projection.store(Arc::downgrade(&existing_proj));
+                            need_combined_read = false;
+                        }
                     }
                 }
                 if need_combined_read {
@@ -9503,23 +9747,52 @@ mod tests {
         );
         verify_against_oracle(&proj, &lookup, &lens);
 
-        // 2. MonotonicLive (sparse live_docs, non-decreasing) & all-dead
+        // 2. MonotonicLive (sparse live_docs, both monotonic and non-monotonic dead-slot fills) & all-dead
         let live: RoaringBitmap = (0..n as u32).filter(|i| i % 5 != 0).collect();
         let proj = make_proj(
             (0..n as u64).map(|i| (2u64 << 32) | (i * 3)).collect(),
             Some(live),
         );
         let lookup = AddressDocIdLookup::build(&proj);
-        assert!(matches!(lookup, AddressDocIdLookup::MonotonicLive));
+        assert!(matches!(
+            lookup,
+            AddressDocIdLookup::MonotonicLive(Some(run)) if run.all_slots_monotonic && !run.all_live
+        ));
         assert_eq!(
             lookup.deep_size_of() - std::mem::size_of::<AddressDocIdLookup>(),
             0
         );
         verify_against_oracle(&proj, &lookup, &lens);
 
+        // Non-monotonic dead slots (simulating dense FRI compaction with 2+ consecutive dead slots):
+        // live slots stay ascending while dead slots have higher fill addresses.
+        let mut non_mono_dead: Vec<u64> = (0..n as u64).map(|i| (2u64 << 32) | (i * 3)).collect();
+        let live_dense_gap: RoaringBitmap = (0..n as u32)
+            .filter(|i| !(i % 20 == 5 || i % 20 == 6))
+            .collect();
+        for (i, slot) in non_mono_dead.iter_mut().enumerate() {
+            if !live_dense_gap.contains(i as u32) {
+                *slot = (2u64 << 32) | ((i as u64) * 3 + 10_000);
+            }
+        }
+        // Include a live duplicate across a dead gap to exercise duplicate scanning in Branch B.
+        non_mono_dead[14] = non_mono_dead[12];
+        let mut live_with_dup = live_dense_gap;
+        live_with_dup.remove(13);
+        let proj_non_mono = make_proj(non_mono_dead, Some(live_with_dup));
+        let lookup_non_mono = AddressDocIdLookup::build(&proj_non_mono);
+        assert!(matches!(
+            lookup_non_mono,
+            AddressDocIdLookup::MonotonicLive(Some(run)) if !run.all_slots_monotonic && !run.all_live
+        ));
+        verify_against_oracle(&proj_non_mono, &lookup_non_mono, &lens);
+
         let all_dead = make_proj(vec![10; n], Some(RoaringBitmap::new()));
         let dead_lookup = AddressDocIdLookup::build(&all_dead);
-        assert!(matches!(dead_lookup, AddressDocIdLookup::MonotonicLive));
+        assert!(matches!(
+            dead_lookup,
+            AddressDocIdLookup::MonotonicLive(None)
+        ));
         verify_against_oracle(&all_dead, &dead_lookup, &lens);
 
         // 3. DisjointRuns (4 out-of-order disjoint runs)
@@ -9630,9 +9903,18 @@ mod tests {
                     CompactRowAddresses::SingleRun { .. }
                 ));
                 assert_eq!(addrs.backing_bytes(), 0);
+                // Verify exact DeepSizeOf without double-counting CompactRowAddresses header.
+                assert_eq!(
+                    proj.addresses.deep_size_of(),
+                    std::mem::size_of::<AddressValues>()
+                        + std::mem::size_of::<CompactRowAddresses>()
+                );
             }
             other => panic!("expected Owned SingleRun, got {other:?}"),
         }
+        // Drop strong handle BEFORE clearing cache so partial-residency recovery
+        // below genuinely evicts and reconstructs the projection.
+        drop(proj);
 
         // Also check slot-0-dead FRI stays tiny (ContiguousRuns <= 32 B) and omits DocRowIdsKey.
         let dead_zero_remapper = Arc::new(TestRemapper {
@@ -9656,13 +9938,17 @@ mod tests {
                 .is_none()
         );
 
-        // (b) Partial-residency recovery: lengths resident, projection evicted -> prewarm recovers
-        //     without inserting DocRowIdsKey!
+        // (b) Partial-residency recovery: lengths resident, projection genuinely evicted
+        //     -> prewarm reconstructs projection without inserting DocRowIdsKey!
         let saved_lengths = cache
             .get_resident_with_key(&DocLengthsKey { partition_id: 0 })
             .await
             .unwrap();
         cache.clear().await;
+        assert!(
+            docs_sync.current_projection().is_none(),
+            "projection must be genuinely evicted before testing recovery"
+        );
         cache
             .insert_with_key(&DocLengthsKey { partition_id: 0 }, saved_lengths)
             .await;
@@ -9695,23 +9981,32 @@ mod tests {
         );
 
         // (d) Pre-existing DocRowIdsKey belonging to an unremapped mapping is reused with 0 I/O
-        //     and preserved in cache.
+        //     and preserved in cache (both physical-cache and direct-loader `use_physical_cache=false`).
         cache.clear().await;
         let unremapped = make_phys(None, store.clone());
         unremapped.prewarm().await.unwrap();
-        assert!(
-            cache
-                .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
-                .await
-                .is_some()
+        let cached_raw = cache
+            .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+            .await
+            .unwrap();
+        // Verify CachedDocRowIds exact Moka DeepSizeOf without double-counting CompactRowAddresses header.
+        assert_eq!(
+            cached_raw.as_ref().deep_size_of(),
+            std::mem::size_of::<CachedDocRowIds>()
+                + std::mem::size_of::<CompactRowAddresses>()
+                + cached_raw.row_ids.backing_bytes()
+        );
+        assert_eq!(
+            AddressValues::Shared { len: n }.deep_size_of(),
+            std::mem::size_of::<AddressValues>()
         );
         let (counting, counts) = counted_store(store.clone(), path);
-        let remapped_reuse = make_phys(Some(DocumentRemapping::Sync(remapper)), counting);
+        let remapped_reuse = make_phys(Some(DocumentRemapping::Sync(remapper.clone())), counting);
         remapped_reuse.prewarm().await.unwrap();
         assert_eq!(
             counts.address_rows.load(Ordering::Relaxed),
             0,
-            "remapped prewarm should reuse already-resident DocRowIdsKey with 0 address reads"
+            "physical-cache remapped prewarm should reuse already-resident DocRowIdsKey with 0 address reads"
         );
         assert!(
             cache
@@ -9720,6 +10015,122 @@ mod tests {
                 .is_some(),
             "unremapped mapping's DocRowIdsKey must be preserved"
         );
+
+        // (e) Direct-loader (`use_physical_cache=false`, as in `InvertedIndex::load`) FRI prewarm
+        //     also reuses resident `DocRowIdsKey` with 0 address reads while reading lengths only.
+        let (direct_counting, direct_counts) = counted_store(store.clone(), path);
+        let direct_remapped = open_documents(
+            direct_counting,
+            path,
+            cache.as_ref(),
+            Some(remapper.clone()),
+        )
+        .await
+        .unwrap();
+        direct_remapped.prewarm().await.unwrap();
+        assert!(direct_remapped.query_ready());
+        assert_eq!(
+            direct_counts.address_rows.load(Ordering::Relaxed),
+            0,
+            "direct-loader remapped prewarm must reuse resident DocRowIdsKey with 0 address reads"
+        );
+        assert_eq!(
+            direct_counts.length_rows.load(Ordering::Relaxed),
+            n,
+            "direct-loader remapped prewarm should read only NUM_TOKEN_COL"
+        );
+        let direct_proj = direct_remapped.address_projection().await.unwrap();
+        assert_eq!(direct_proj.address(DocId::new(0)), Some(1u64 << 32));
+        assert_eq!(direct_proj.address(DocId::new(1)), None);
+        assert_eq!(direct_proj.address(DocId::new(2)), Some((1u64 << 32) | 2));
+        assert!(
+            cache
+                .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+                .await
+                .is_some(),
+            "direct-loader remapped prewarm must preserve resident DocRowIdsKey"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_window_prewarm_falls_back_in_memory_without_rereading() {
+        let (_dir, store, _small_cache) = eviction_test_store();
+        let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
+        let store: Arc<dyn IndexStore> = store;
+        let path = "multi_window_fallback.lance";
+        let n = DOC_READ_WINDOW_ROWS + 256;
+        // First window fits in FragmentOffsets (single fragment, non-contiguous offsets);
+        // second window triggers >MAX_COMPACT_RUNS fragment switches forcing FragmentOffsets -> Raw
+        // in-memory fallback with zero second read!
+        let mut addrs = Vec::with_capacity(n);
+        for i in 0..DOC_READ_WINDOW_ROWS {
+            addrs.push((1u64 << 32) | ((i as u64) * 2));
+        }
+        // Alternate fragments in the tail so total fragment spans exceed MAX_COMPACT_RUNS?
+        // Put 5,000 alternating fragment switches right across the window boundary so
+        // Window 1 already holds FragmentOffsets and Window 2 overflows MAX_COMPACT_RUNS.
+        let switch_start = DOC_READ_WINDOW_ROWS - 4_000;
+        for (k, slot) in addrs.iter_mut().enumerate().skip(switch_start) {
+            let frag = if k % 2 == 0 { 2u64 } else { 3u64 };
+            *slot = (frag << 32) | (k as u64);
+        }
+        for i in DOC_READ_WINDOW_ROWS..n {
+            let frag = if i % 2 == 0 { 2u64 } else { 3u64 };
+            addrs.push((frag << 32) | (i as u64));
+        }
+        let lens = vec![12u32; n];
+        let total_tokens = 12 * n as u64;
+        write_documents(
+            store.as_ref(),
+            path,
+            UInt64Array::from(addrs.clone()),
+            UInt32Array::from(lens),
+            Some(&total_tokens.to_string()),
+        )
+        .await;
+
+        let (counting, counts) = counted_store(store, path);
+        let docs = PartitionDocuments::from_physical(
+            counting,
+            path.to_owned(),
+            0,
+            WeakLanceCache::from(cache.as_ref()),
+            Uuid::new_v4(),
+            n,
+            0,
+            Some(total_tokens),
+            true,
+            ROW_ID,
+            None,
+            None,
+        );
+        docs.prewarm().await.unwrap();
+        assert_eq!(
+            counts.range_calls.load(Ordering::Relaxed),
+            2,
+            "multi-window prewarm should read exactly two windows"
+        );
+        assert_eq!(
+            counts.address_rows.load(Ordering::Relaxed),
+            n,
+            "multi-window FragmentOffsets -> Raw fallback must read each row exactly once"
+        );
+        assert_eq!(counts.length_rows.load(Ordering::Relaxed), n);
+        let resident = docs.address_projection().await.unwrap();
+        assert!(matches!(
+            docs.address_buffer_handle().upgrade().unwrap().as_ref(),
+            CompactRowAddresses::Raw(_)
+        ));
+        for &idx in &[
+            0usize,
+            1,
+            switch_start,
+            DOC_READ_WINDOW_ROWS - 1,
+            DOC_READ_WINDOW_ROWS,
+            n - 1,
+        ] {
+            assert_eq!(resident.address(DocId::new(idx as u32)), Some(addrs[idx]));
+        }
     }
 
     #[tokio::test]
@@ -9815,9 +10226,14 @@ mod tests {
         let remapper = Arc::new(TestRemapper {
             mapping: HashMap::new(),
         });
-        let owned_docs = open_documents(store, "single.lance", cache.as_ref(), Some(remapper))
-            .await
-            .unwrap();
+        let owned_docs = open_documents(
+            store.clone(),
+            "single.lance",
+            cache.as_ref(),
+            Some(remapper.clone()),
+        )
+        .await
+        .unwrap();
         owned_docs.prewarm().await.unwrap();
         let (owned_proj, owned_res) = owned_docs
             .acquire_resident_address_projection(Some(&pool_a))
@@ -9826,5 +10242,72 @@ mod tests {
         assert!(owned_res.is_none());
         assert!(owned_proj.has_query_reservation());
         assert_eq!(pool_a.reserved(), 0);
+
+        // 4. Cold pooled batch remapping reusing cached `Raw` and cached `FragmentOffsets`
+        //    `DocRowIdsKey` fits within `address_projection_decode_bytes()` with 0 address I/O.
+        let raw_arr = Arc::new(UInt64Array::from(
+            (0..n as u64)
+                .map(|i| (5u64 << 32) | (i * 3))
+                .collect::<Vec<_>>(),
+        ));
+        let compact_frag = CompactRowAddresses::from_array_compact(raw_arr.clone());
+        assert!(matches!(
+            compact_frag,
+            CompactRowAddresses::FragmentOffsets { .. }
+        ));
+        let compact_chunk_cap = BATCH_REMAP_CHUNK_SIZE.min((n * 3 / 8).max(1));
+        assert!(
+            compact_frag.backing_bytes() + compact_chunk_cap * std::mem::size_of::<u64>()
+                <= n * std::mem::size_of::<u64>(),
+            "compact input + batch chunk scratch must fit inside the 8N raw allowance"
+        );
+        for (label, cached_addrs) in [
+            ("raw", CompactRowAddresses::from_raw_array(raw_arr)),
+            ("fragment_offsets", compact_frag),
+        ] {
+            cache.clear().await;
+            cache
+                .insert_with_key(
+                    &DocRowIdsKey { partition_id: 0 },
+                    Arc::new(CachedDocRowIds {
+                        row_ids: Arc::new(cached_addrs),
+                    }),
+                )
+                .await;
+            let (counting, counts) = counted_store(store.clone(), "frags.lance");
+            let batch_docs = PartitionDocuments::from_physical(
+                counting,
+                "frags.lance".to_owned(),
+                0,
+                WeakLanceCache::from(cache.as_ref()),
+                Uuid::new_v4(),
+                n,
+                0,
+                Some(10 * n as u64),
+                true,
+                ROW_ID,
+                Some(DocumentRemapping::Batch(remapper.clone())),
+                None,
+            );
+            let exact_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
+                batch_docs.address_projection_decode_bytes(),
+            ));
+            let (proj, res) = batch_docs
+                .address_projection_for_search(Some(&exact_pool), None)
+                .await
+                .unwrap();
+            assert!(
+                res.is_none(),
+                "{label}: Owned projection releases reservation"
+            );
+            assert_eq!(exact_pool.reserved(), 0);
+            assert_eq!(
+                counts.address_rows.load(Ordering::Relaxed),
+                0,
+                "{label}: cold pooled batch remap should reuse resident DocRowIdsKey with 0 I/O"
+            );
+            assert_eq!(proj.address(DocId::new(0)), Some(5u64 << 32));
+            assert_eq!(proj.address(DocId::new(1)), Some((5u64 << 32) | 3));
+        }
     }
 }
