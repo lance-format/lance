@@ -124,18 +124,37 @@ pub fn export_vec<'a, 'b, T>(env: &mut JNIEnv<'a>, vec: &'b [T]) -> Result<JObje
 where
     &'b T: IntoJava,
 {
-    let array_list_class = env.find_class("java/util/ArrayList")?;
-    let array_list = env.new_object(array_list_class, "()V", &[])?;
-    for e in vec {
-        let obj = &e.into_java(env)?;
-        env.call_method(
-            &array_list,
-            "add",
-            "(Ljava/lang/Object;)Z",
-            &[JValueGen::Object(obj)],
-        )?;
+    use jni::objects::JMethodID;
+    use jni::signature::{Primitive, ReturnType};
+    use std::sync::OnceLock;
+    let capacity = i32::try_from(vec.len())
+        .map_err(|_| crate::error::Error::runtime_error("List exceeds Java capacity".into()))?;
+    let list = cached_object!(env, "java/util/ArrayList", "(I)V", &[JValue::Int(capacity)])?;
+    static ADD: OnceLock<JMethodID> = OnceLock::new();
+    let add = match ADD.get() {
+        Some(id) => id,
+        None => {
+            let id = env.get_method_id("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z")?;
+            ADD.get_or_init(|| id)
+        }
+    };
+    for item in vec {
+        // Release all temporary references, including nested collections, after insertion.
+        env.with_local_frame(16, |env| -> Result<()> {
+            let obj = item.into_java(env)?;
+            // SAFETY: ArrayList is a bootstrap class. add takes one Object and returns boolean.
+            unsafe {
+                env.call_method_unchecked(
+                    &list,
+                    *add,
+                    ReturnType::Primitive(Primitive::Boolean),
+                    &[JValue::Object(&obj).as_jni()],
+                )?;
+            }
+            Ok(())
+        })?;
     }
-    Ok(array_list)
+    Ok(list)
 }
 
 pub fn import_vec<'local>(env: &mut JNIEnv<'local>, obj: &JObject) -> Result<Vec<JObject<'local>>> {
@@ -212,25 +231,45 @@ impl IntoJava for JLance<Vec<i64>> {
 
 impl IntoJava for JLance<usize> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        Ok(env.new_object("java/lang/Long", "(J)V", &[JValueGen::Long(self.0 as i64)])?)
+        Ok(cached_object!(
+            env,
+            "java/lang/Long",
+            "(J)V",
+            &[JValueGen::Long(self.0 as i64)]
+        )?)
     }
 }
 
 impl IntoJava for JLance<i64> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        Ok(env.new_object("java/lang/Long", "(J)V", &[JValueGen::Long(self.0)])?)
+        Ok(cached_object!(
+            env,
+            "java/lang/Long",
+            "(J)V",
+            &[JValueGen::Long(self.0)]
+        )?)
     }
 }
 
 impl IntoJava for &JLance<i64> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        Ok(env.new_object("java/lang/Long", "(J)V", &[JValueGen::Long(self.0)])?)
+        Ok(cached_object!(
+            env,
+            "java/lang/Long",
+            "(J)V",
+            &[JValueGen::Long(self.0)]
+        )?)
     }
 }
 
 impl IntoJava for &JLance<i32> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        Ok(env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(self.0)])?)
+        Ok(cached_object!(
+            env,
+            "java/lang/Integer",
+            "(I)V",
+            &[JValue::Int(self.0)]
+        )?)
     }
 }
 
@@ -242,28 +281,14 @@ impl IntoJava for &String {
 
 impl IntoJava for HashMap<String, String> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let hash_map = env.new_object("java/util/HashMap", "()V", &[])?;
-        for (key, value) in self {
-            let java_key = env.new_string(&key)?;
-            let java_value = env.new_string(&value)?;
-            env.call_method(
-                &hash_map,
-                "put",
-                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-                &[
-                    JValueGen::Object(&java_key.into()),
-                    JValueGen::Object(&java_value.into()),
-                ],
-            )?;
-        }
-        Ok(hash_map)
+        crate::utils::to_java_map(env, &self)
     }
 }
 
 impl IntoJava for JLance<Option<usize>> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
         let obj = match self.0 {
-            Some(v) => env.new_object("java/lang/Long", "(J)V", &[JValueGen::Long(v as i64)])?,
+            Some(v) => cached_object!(env, "java/lang/Long", "(J)V", &[JValueGen::Long(v as i64)])?,
             None => JObject::null(),
         };
         Ok(obj)
