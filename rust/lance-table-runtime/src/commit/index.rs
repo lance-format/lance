@@ -26,7 +26,7 @@ use crate::io::deletion::{read_table_deletion_file, revives_rows};
 use crate::{Table, TableState, TableView};
 
 use super::CommitIndexHook;
-use super::migration::migrate_indices;
+use super::migration::{IndexFileSizeBackfill, migrate_indices};
 
 impl TableState {
     /// Read raw index entries from the physical manifest selected by this handle.
@@ -124,6 +124,11 @@ impl Table {
     /// This listing retains the stored coverage. A legacy fragment-reuse
     /// history can translate that coverage to different fragment IDs.
     pub async fn load_index_metadata(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+        if let Some(indices) = self.state.admitted_index_metadata.as_ref()
+            && self.state.is_same_manifest(&self.manifest)
+        {
+            return Ok(indices.clone());
+        }
         if let Some(snapshot) = self.state.catch_up_snapshot(&self.manifest) {
             return Ok(snapshot.indices.clone().unwrap_or_default());
         }
@@ -433,6 +438,7 @@ pub(super) async fn finalize_index_coverage(
     operation: &Operation,
     indices: &mut [IndexMetadata],
     hook: Option<&dyn CommitIndexHook>,
+    file_size_backfill: IndexFileSizeBackfill,
 ) -> Result<Vec<String>> {
     let raw = table.load_index_metadata().await?;
     let mut restore = HashMap::new();
@@ -499,7 +505,7 @@ pub(super) async fn finalize_index_coverage(
         }
     }
 
-    let recovered = migrate_indices(table, indices, hook).await?;
+    let recovered = migrate_indices(table, indices, hook, file_size_backfill).await?;
     for index in indices.iter_mut() {
         if let Some((original, allowed)) = restore.get(&index.uuid) {
             // Migration may recover coverage from the files, but cannot undo

@@ -52,6 +52,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 mod page_expansion;
 use page_expansion::{PageExpansion, workspace_overflow};
 
+mod resources;
+
 /// Cache key for the decoded metadata (footer, schema, column metadata) of an
 /// index file.
 ///
@@ -3814,6 +3816,16 @@ impl IndexStore for LanceIndexStore {
             write_buffer_size: Some(bytes),
             ..self.clone()
         }))
+    }
+
+    async fn new_index_file_with_resources(
+        &self,
+        name: &str,
+        schema: Arc<Schema>,
+        resources: Arc<crate::resources::IndexBuildResources>,
+    ) -> Result<Box<dyn IndexWriter>> {
+        self.create_file_with_resources(name, schema, resources)
+            .await
     }
 
     fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {

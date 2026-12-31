@@ -11,7 +11,7 @@ use crate::utils::temporal::utc_now;
 use chrono::{DateTime, TimeDelta, Utc};
 use humantime::parse_duration;
 use lance_core::{Error, Result};
-use lance_table::feature_flags::validate_auto_cleanup_config;
+use lance_table::feature_flags::{auto_cleanup_interval, validate_auto_cleanup_config};
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 
@@ -186,15 +186,7 @@ pub(super) async fn build_cleanup_operation_at<'a>(
     captured: Option<&[ManifestLocation]>,
 ) -> Result<Option<CleanupOperation<'a>>> {
     validate_auto_cleanup_config(manifest)?;
-    let interval_key = if manifest
-        .config
-        .contains_key("lance.auto_cleanup.policy_interval")
-    {
-        "lance.auto_cleanup.policy_interval"
-    } else {
-        "lance.auto_cleanup.interval"
-    };
-    if let Some(interval) = manifest.config.get(interval_key) {
+    if let Some((interval_key, interval)) = auto_cleanup_interval(manifest) {
         let interval: u64 = match interval.parse() {
             Ok(i) => i,
             Err(e) => {

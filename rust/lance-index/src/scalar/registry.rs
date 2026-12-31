@@ -26,7 +26,9 @@ use crate::scalar::{
     CreatedIndex, IndexStore, ScalarIndex,
     expression::{ScalarIndexPlanner, ScalarQueryParser},
 };
+use lance_encoding::utils::batch::ResourceBatchStream;
 use lance_index_core::remapping::BatchRowIdRemapper;
+use lance_index_core::resources::IndexBuildResources;
 // Re-export training types that were previously defined here
 pub use crate::scalar::{TrainingCriteria, TrainingOrdering};
 
@@ -97,6 +99,31 @@ pub trait BasicTrainer: Send + Sync {
     fn new_training_request(&self, params: &str, field: &Field)
     -> Result<Box<dyn TrainingRequest>>;
 
+    /// Create and validate an owned-build request before preparing its source.
+    /// Nested trainers must use this entry with the same resources. Plugins
+    /// whose request construction allocates native state must prepay it here.
+    /// The caller accounts the raw parameter text and field schema beforehand.
+    ///
+    /// ```
+    /// # use arrow_schema::Field;
+    /// # use lance_core::Result;
+    /// # use lance_index::{resources::IndexBuildResources, scalar::registry::BasicTrainer};
+    /// # fn example(trainer: &dyn BasicTrainer, field: &Field, resources: &IndexBuildResources) -> Result<()> {
+    /// let request = trainer.new_training_request_with_resources("{}", field, resources)?;
+    /// # let _ = request;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn new_training_request_with_resources(
+        &self,
+        params: &str,
+        field: &Field,
+        resources: &IndexBuildResources,
+    ) -> Result<Box<dyn TrainingRequest>> {
+        self.check_owned_build_resources(resources)?;
+        self.new_training_request(params, field)
+    }
+
     /// Train a new index from a prepared data stream.
     ///
     /// The provided data must fulfill all the criteria returned by
@@ -114,6 +141,71 @@ pub trait BasicTrainer: Send + Sync {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex>;
+
+    /// Validate resource support before polling the source or creating output.
+    /// Existing plugins retain unrestricted behavior and explicitly decline
+    /// bounded execution until they implement the shared accounting contract.
+    fn check_build_resources(&self, resources: &IndexBuildResources) -> Result<()> {
+        resources.require_unbounded("scalar trainer")
+    }
+
+    /// Validate the owned-batch training entry before preparing or polling its
+    /// input. This capability is separate from accepting ordinary, unowned
+    /// DataFusion streams through [`Self::train_index_with_resources`].
+    fn check_owned_build_resources(&self, _resources: &IndexBuildResources) -> Result<()> {
+        Err(lance_core::Error::not_supported(
+            "scalar trainer has no owned-batch resource implementation",
+        ))
+    }
+
+    /// Train using the operation's shared resources. Implementations must retain
+    /// reservations with all task and buffer owners until their work completes.
+    async fn train_index_with_resources(
+        &self,
+        data: SendableRecordBatchStream,
+        index_store: &dyn IndexStore,
+        request: Box<dyn TrainingRequest>,
+        fragment_ids: Option<Vec<u32>>,
+        progress: Arc<dyn IndexBuildProgress>,
+        resources: Arc<IndexBuildResources>,
+    ) -> Result<CreatedIndex> {
+        resources.require_unbounded("scalar trainer with unowned input")?;
+        self.check_build_resources(&resources)?;
+        self.train_index(data, index_store, request, fragment_ids, progress)
+            .await
+    }
+
+    /// Train from already-accounted, sorted batches using the same operation
+    /// pool. The input must satisfy the request's criteria. Implementations must
+    /// preserve owners through CPU work, pending I/O, and final output encoding.
+    /// Validate support with [`Self::check_owned_build_resources`] before preparing
+    /// input. Plugins without an owned-batch implementation reject this entry.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::Result;
+    /// # use lance_encoding::utils::batch::ResourceBatchStream;
+    /// # use lance_index::{resources::IndexBuildResources, scalar::{IndexStore, registry::{BasicTrainer, TrainingRequest}}, progress::noop_progress};
+    /// # async fn train(trainer: &dyn BasicTrainer, data: ResourceBatchStream,
+    /// # store: &dyn IndexStore, request: Box<dyn TrainingRequest>, resources: Arc<IndexBuildResources>) -> Result<()> {
+    /// trainer.train_owned_batches_with_resources(data, store, request, None,
+    ///     noop_progress(), resources).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn train_owned_batches_with_resources(
+        &self,
+        _data: ResourceBatchStream,
+        _index_store: &dyn IndexStore,
+        _request: Box<dyn TrainingRequest>,
+        _fragment_ids: Option<Vec<u32>>,
+        _progress: Arc<dyn IndexBuildProgress>,
+        _resources: Arc<IndexBuildResources>,
+    ) -> Result<CreatedIndex> {
+        Err(lance_core::Error::not_supported(
+            "scalar trainer has no owned-batch resource implementation",
+        ))
+    }
 }
 
 /// Whether a plugin's indices serve ordered search through

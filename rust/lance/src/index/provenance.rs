@@ -64,8 +64,8 @@ use receipt::{
 };
 pub(crate) use receipt::{STAGED_COVERAGE_FILE, record_written_coverage};
 pub(super) use receipt::{
-    in_local_optimize_scope, record_built_coverage, record_built_segment_coverage,
-    with_local_optimize_coverage,
+    in_local_optimize_scope, record_built_coverage, record_built_coverage_with_resources,
+    record_built_segment_coverage, with_local_optimize_coverage,
 };
 
 use row_id_moves::{

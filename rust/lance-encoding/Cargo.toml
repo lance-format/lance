@@ -20,6 +20,7 @@ arrow-data.workspace = true
 arrow-buffer.workspace = true
 arrow-cast.workspace = true
 arrow-schema.workspace = true
+arrow-ord.workspace = true
 arrow-select.workspace = true
 lance-bitpacking = { workspace = true, optional = true }
 bytes.workspace = true
@@ -45,7 +46,6 @@ pco = { version = "~1.0.4", optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["time"] }
 lance-datagen.workspace = true
-arrow-ord.workspace = true
 rand.workspace = true
 rstest.workspace = true
 test-log.workspace = true

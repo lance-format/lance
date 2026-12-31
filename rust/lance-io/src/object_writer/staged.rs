@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -33,20 +33,39 @@ struct StagingFile {
     cleanup: Arc<LocalCleanupWorker>,
 }
 
-impl Drop for StagingFile {
-    fn drop(&mut self) {
+impl StagingFile {
+    fn artifact_mut(staging: &mut Arc<Self>) -> Result<&mut StagingArtifact> {
+        Arc::get_mut(staging)
+            .and_then(|staging| staging.artifact.as_deref_mut())
+            .ok_or_else(|| Error::internal("staged output still has a writer"))
+    }
+
+    fn reclaim(&mut self) -> io::Result<()> {
         if let Some(artifact) = self.artifact.take()
             && let Err(error) = artifact.unlink()
         {
             artifact.cleanup_failed(&error);
             self.cleanup.retry(artifact);
+            return Err(error);
         }
+        Ok(())
+    }
+}
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        let _ = self.reclaim();
     }
 }
 
 struct StagingArtifact {
     path: PathBuf,
     rollback: Option<PathBuf>,
+    temporary_manifest: Option<PathBuf>,
+    #[cfg(unix)]
+    cleanup_sync: Option<Arc<AtomicBool>>,
+    #[cfg(feature = "test-util")]
+    final_observer: Option<FinalManifestObserver>,
     _reservation: Box<dyn Send + Sync>,
 }
 
@@ -56,9 +75,33 @@ impl LocalArtifact for StagingArtifact {
     }
 
     fn unlink(&self) -> io::Result<()> {
+        #[cfg(feature = "test-util")]
+        if let (Some(observer), Some(path)) = (&self.final_observer, &self.temporary_manifest) {
+            observer(FinalManifestPhase::BeforeUnlink, path)?;
+        }
         remove_owned_file(self.path())?;
         if let Some(path) = &self.rollback {
             remove_owned_file(path)?;
+        }
+        if let Some(path) = &self.temporary_manifest {
+            remove_owned_file(path)?;
+            #[cfg(unix)]
+            if let Some(synced) = &self.cleanup_sync {
+                #[cfg(feature = "test-util")]
+                if let Some(observer) = &self.final_observer {
+                    observer(FinalManifestPhase::BeforeCleanupSync, path)?;
+                }
+                // The namespace may have removed the entire manifest
+                // directory while the final worker still owned its staging files.
+                match std::fs::File::open(parent_dir(path)?) {
+                    Ok(directory) => {
+                        directory.sync_all()?;
+                        synced.store(true, Ordering::Release);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Ok(())
     }
@@ -71,6 +114,273 @@ impl LocalArtifact for StagingArtifact {
     }
 
     fn reclaimed(self: Box<Self>) {}
+}
+
+#[cfg(feature = "test-util")]
+type WriteObserver = Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(feature = "test-util")]
+tokio::task_local! {
+    static STAGED_WRITE_OBSERVER: WriteObserver;
+}
+
+/// Run a test with an observer called by the staged file's blocking write worker.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub async fn with_staged_write_observer<F: Future>(
+    observer: WriteObserver,
+    future: F,
+) -> F::Output {
+    STAGED_WRITE_OBSERVER.scope(observer, future).await
+}
+
+/// Worker checkpoints for fault injection in final manifest publication.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FinalManifestPhase {
+    BeforeLink,
+    BeforeUnlink,
+    BeforeFinalSync,
+    BeforeCleanupSync,
+}
+
+#[cfg(feature = "test-util")]
+type FinalManifestObserver = Arc<dyn Fn(FinalManifestPhase, &Path) -> io::Result<()> + Send + Sync>;
+
+#[cfg(feature = "test-util")]
+tokio::task_local! {
+    static FINAL_MANIFEST_OBSERVER: FinalManifestObserver;
+}
+
+/// Run a test with an observer on the native final link and cleanup.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub async fn with_final_manifest_observer<F: Future>(
+    observer: FinalManifestObserver,
+    future: F,
+) -> F::Output {
+    FINAL_MANIFEST_OBSERVER.scope(observer, future).await
+}
+
+#[derive(Debug)]
+enum FinalManifestPhaseError {
+    Link,
+    #[cfg(unix)]
+    DirectorySync {
+        cleanup_sync: Arc<AtomicBool>,
+    },
+    TemporaryCleanup,
+}
+
+#[derive(Debug)]
+struct FinalManifestError {
+    manifest: PathBuf,
+    phase: FinalManifestPhaseError,
+    source: io::Error,
+}
+
+impl std::fmt::Display for FinalManifestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let operation = match self.phase {
+            FinalManifestPhaseError::Link => "final manifest link failed",
+            #[cfg(unix)]
+            FinalManifestPhaseError::DirectorySync { .. } => "final directory sync failed",
+            FinalManifestPhaseError::TemporaryCleanup => "temporary manifest cleanup failed",
+        };
+        write!(
+            formatter,
+            "{operation} for {}: {}",
+            self.manifest.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for FinalManifestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Readback can prove visibility after a sync failure. Only a successful sync
+/// of the same directory, including one performed by cleanup, proves durability.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn manifest_durability_unconfirmed(error: &Error) -> bool {
+    if let Error::Wrapped { error, .. } = error.find_root()
+        && let Some(FinalManifestError {
+            phase: FinalManifestPhaseError::DirectorySync { cleanup_sync },
+            ..
+        }) = error.downcast_ref()
+    {
+        !cleanup_sync.load(Ordering::Acquire)
+    } else {
+        false
+    }
+}
+
+#[cfg(not(unix))]
+#[doc(hidden)]
+pub fn manifest_durability_unconfirmed(_: &Error) -> bool {
+    false
+}
+
+/// The grant and temporary file for one local manifest publication attempt.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct StagedManifestWrite {
+    pub resources: Arc<dyn SpillResources>,
+    before_publish: Arc<dyn Fn() + Send + Sync>,
+    dispatched: Arc<AtomicBool>,
+    temporary: Arc<Mutex<Option<StagedLocalOutput>>>,
+    #[cfg(feature = "test-util")]
+    observer: Option<FinalManifestObserver>,
+}
+
+impl StagedManifestWrite {
+    pub fn new(
+        resources: Arc<dyn SpillResources>,
+        before_publish: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            resources,
+            before_publish,
+            dispatched: Arc::new(AtomicBool::new(false)),
+            temporary: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "test-util")]
+            observer: FINAL_MANIFEST_OBSERVER.try_with(Clone::clone).ok(),
+        }
+    }
+
+    /// Expose the sealed temporary name to the handler under an owned cleanup token.
+    pub fn stage(&self, mut output: StagedLocalOutput) -> Result<()> {
+        let mut temporary = self
+            .temporary
+            .lock()
+            .map_err(|_| Error::internal("staged manifest lock poisoned"))?;
+        if temporary.is_some() {
+            return Err(Error::invalid_input(
+                "the manifest attempt already has a staged file",
+            ));
+        }
+        output.link(true)?;
+        #[cfg(feature = "test-util")]
+        {
+            StagingFile::artifact_mut(&mut output.staging)?.final_observer = self.observer.clone();
+        }
+        *temporary = Some(output);
+        Ok(())
+    }
+
+    /// Whether this attempt submitted its final link to the native worker.
+    pub fn is_dispatched(&self) -> bool {
+        self.dispatched.load(Ordering::Acquire)
+    }
+
+    /// Dispatch the create-only final link and cleanup. False means the
+    /// destination already exists. The worker keeps the temporary manifest
+    /// and its grant even if the caller drops the await.
+    pub async fn publish_final(
+        &self,
+        temporary: &crate::storage::Path,
+        destination: &crate::storage::Path,
+    ) -> Result<bool> {
+        let temporary = crate::local::path_to_filesystem(temporary)?;
+        let destination = crate::local::path_to_filesystem(destination)?;
+        let mut output = self
+            .temporary
+            .lock()
+            .map_err(|_| Error::internal("staged manifest lock poisoned"))?
+            .take()
+            .ok_or_else(|| Error::invalid_input("the manifest attempt has no staged file"))?;
+        if output.destination != temporary
+            || temporary.parent() != destination.parent()
+            || temporary == destination
+        {
+            return Err(Error::invalid_input(
+                "the final manifest must use the owned staging file in the same directory",
+            ));
+        }
+        #[cfg(unix)]
+        let cleanup_sync = StagingFile::artifact_mut(&mut output.staging)?
+            .cleanup_sync
+            .clone();
+        let job = self.resources.start_io("publish final manifest")?;
+        #[cfg(feature = "test-util")]
+        let observer = self.observer.clone();
+        (self.before_publish)();
+        self.dispatched.store(true, Ordering::Release);
+        tokio::task::spawn_blocking(move || {
+            let _job = job;
+            #[cfg(feature = "test-util")]
+            if let Some(observer) = &observer {
+                observer(FinalManifestPhase::BeforeLink, &destination)?;
+            }
+            let linked = match std::fs::hard_link(&temporary, &destination) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(error),
+            };
+            #[cfg(unix)]
+            let final_sync = if matches!(linked, Ok(true)) && cleanup_sync.is_some() {
+                (|| {
+                    #[cfg(feature = "test-util")]
+                    if let Some(observer) = &observer {
+                        observer(FinalManifestPhase::BeforeFinalSync, &destination)?;
+                    }
+                    sync_parent(&destination)
+                })()
+            } else {
+                Ok(())
+            };
+            // Only temporary paths belong to this cleanup token, even when
+            // linking succeeded and a subsequent durability check failed.
+            let cleanup = Arc::get_mut(&mut output.staging)
+                .ok_or_else(|| Error::internal("staged manifest still has a writer"))?
+                .reclaim();
+            match linked {
+                Ok(false) => Ok(false),
+                Err(source) => Err(Error::wrapped(Box::new(FinalManifestError {
+                    manifest: destination,
+                    phase: FinalManifestPhaseError::Link,
+                    source,
+                }))),
+                Ok(true) => {
+                    #[cfg(unix)]
+                    if let Err(source) = final_sync
+                        && let Some(cleanup_sync) = cleanup_sync
+                        && !cleanup_sync.load(Ordering::Acquire)
+                    {
+                        return Err(Error::wrapped(Box::new(FinalManifestError {
+                            manifest: destination,
+                            phase: FinalManifestPhaseError::DirectorySync { cleanup_sync },
+                            source,
+                        })));
+                    }
+                    cleanup.map(|()| true).map_err(|source| {
+                        Error::wrapped(Box::new(FinalManifestError {
+                            manifest: destination,
+                            phase: FinalManifestPhaseError::TemporaryCleanup,
+                            source,
+                        }))
+                    })
+                }
+            }
+        })
+        .await?
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent(path: &Path) -> io::Result<()> {
+    std::fs::File::open(parent_dir(path)?)?.sync_all()
+}
+
+#[cfg(unix)]
+fn parent_dir(path: &Path) -> io::Result<&Path> {
+    path.parent()
+        .ok_or_else(|| io::Error::other("staged output has no parent"))
 }
 
 /// Publication right for a charged native writer. Dropping it abandons the
@@ -103,6 +413,8 @@ impl StagedLocalOutput {
         )?;
         let job = resources.start_io("create staged file")?;
         let cleanup = LocalCleanupWorker::get()?;
+        #[cfg(feature = "test-util")]
+        let observer = STAGED_WRITE_OBSERVER.try_with(Clone::clone).ok();
         tokio::task::spawn_blocking(move || {
             let _job = job;
             let parent = destination.parent().ok_or_else(|| {
@@ -130,18 +442,27 @@ impl StagedLocalOutput {
                 artifact: Some(Box::new(StagingArtifact {
                     path: path.clone(),
                     rollback: None,
+                    temporary_manifest: None,
+                    #[cfg(unix)]
+                    cleanup_sync: None,
+                    #[cfg(feature = "test-util")]
+                    final_observer: None,
                     _reservation: reservation,
                 })),
                 cleanup,
             });
             let sealed = Arc::new(AtomicBool::new(false));
+            let writer =
+                LocalSpillWriter::new(file, staging.clone(), Some(resources.clone()), None);
+            #[cfg(feature = "test-util")]
+            let writer = {
+                let destination = destination.clone();
+                writer.with_write_observer(observer.map(|observer| {
+                    Arc::new(move || observer(&destination)) as Arc<dyn Fn() + Send + Sync>
+                }))
+            };
             let writer: Box<dyn Writer> = Box::new(StagedWriter {
-                state: WriteState::Writing(LocalSpillWriter::new(
-                    file,
-                    staging.clone(),
-                    Some(resources.clone()),
-                    None,
-                )),
+                state: WriteState::Writing(writer),
                 staging: staging.clone(),
                 destination: destination.clone(),
                 fsync,
@@ -167,36 +488,40 @@ impl StagedLocalOutput {
     /// Commit a sealed file at a synchronous, create-only publication point.
     /// No publication can be queued by a dropped shutdown future.
     pub fn publish(mut self) -> Result<()> {
+        self.link(false)
+    }
+
+    fn link(&mut self, temporary_manifest: bool) -> Result<()> {
         self.resources.check_open("publish staged file")?;
         if !self.sealed.load(Ordering::Acquire) {
             return Err(Error::invalid_input(
                 "cannot publish an unsealed staged file",
             ));
         }
-        let artifact = Arc::get_mut(&mut self.staging)
-            .and_then(|staging| staging.artifact.as_mut())
-            .ok_or_else(|| Error::internal("staged output still has a writer"))?;
-        std::fs::hard_link(&self.source, &self.destination).map_err(|error| {
+        let destination = &self.destination;
+        #[cfg(unix)]
+        let fsync = self.fsync;
+        let artifact = StagingFile::artifact_mut(&mut self.staging)?;
+        std::fs::hard_link(&self.source, destination).map_err(|error| {
             Error::io(format!(
                 "publish staged output {}: {error}",
-                self.destination.display()
+                destination.display()
             ))
         })?;
-        #[cfg(unix)]
-        if self.fsync {
-            let sync = self
-                .destination
-                .parent()
-                .ok_or_else(|| io::Error::other("staged output has no parent"))
-                .and_then(std::fs::File::open)
-                .and_then(|parent| parent.sync_all());
-            if let Err(error) = sync {
-                artifact.rollback = Some(self.destination);
-                return Err(error.into());
+        if temporary_manifest {
+            artifact.temporary_manifest = Some(destination.clone());
+            #[cfg(unix)]
+            {
+                artifact.cleanup_sync = fsync.then(|| Arc::new(AtomicBool::new(false)));
             }
         }
-        #[cfg(not(unix))]
-        let _ = artifact;
+        #[cfg(unix)]
+        if fsync && let Err(error) = sync_parent(destination) {
+            if !temporary_manifest {
+                artifact.rollback = Some(destination.clone());
+            }
+            return Err(error.into());
+        }
         Ok(())
     }
 }

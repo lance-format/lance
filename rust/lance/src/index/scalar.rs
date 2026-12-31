@@ -929,6 +929,60 @@ impl BuiltScalarIndex {
     }
 }
 
+mod training_resources;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn build_scalar_index_with_resources(
+    dataset: &Dataset,
+    column: &str,
+    uuid: Uuid,
+    params: &ScalarIndexParams,
+    train: bool,
+    fragments: Option<&[u32]>,
+    progress: Arc<dyn IndexBuildProgress>,
+    resources: Arc<lance_index::resources::IndexBuildResources>,
+) -> Result<BuiltScalarIndex> {
+    let field = dataset
+        .schema()
+        .field(column)
+        .ok_or_else(|| Error::invalid_input(format!("No column with name {column}")))?;
+    let params_json = params.params.as_deref().unwrap_or("{}");
+    let _configuration = resources.scratch_memory_pool().reserve(
+        "scalar trainer configuration",
+        training_resources::configuration_bytes(field, params_json.len())?,
+    )?;
+    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_name(&params.index_type)?;
+    let trainer = plugin.basic_trainer().ok_or_else(|| {
+        Error::not_supported(format!(
+            "{} does not support scalar training",
+            params.index_type
+        ))
+    })?;
+    let request =
+        trainer.new_training_request_with_resources(params_json, &field.into(), &resources)?;
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    progress.stage_start("load_data", None, "rows").await?;
+    let batches = training_resources::load_training_data(
+        dataset,
+        column,
+        request.criteria(),
+        fragments,
+        train,
+        resources.clone(),
+    )
+    .await?;
+    progress.stage_complete("load_data").await?;
+    let mut created = trainer
+        .train_owned_batches_with_resources(batches, &store, request, None, progress, resources)
+        .await?;
+    if !dataset.manifest.uses_stable_row_ids()
+        && let Some(version) = row_id_domain_version(&params.index_type)
+    {
+        created.index_version = version;
+    }
+    Ok(BuiltScalarIndex::from_created(created, &store))
+}
+
 /// Build a Scalar Index (returns details to store in the manifest)
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip_all)]

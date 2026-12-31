@@ -684,6 +684,9 @@ fn validate_partition_rebalancing_options(options: &OptimizeOptions) -> Result<(
     Ok(())
 }
 
+mod resources;
+pub(super) use resources::optimize_indices as optimize_indices_with_resources;
+
 pub(super) fn check_build_resources(options: &OptimizeOptions) -> Result<()> {
     options.index_build_options.validate()?;
     let coordinator = lance_index::resources::admission::process_index_build_coordinator();

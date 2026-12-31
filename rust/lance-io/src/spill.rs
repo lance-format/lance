@@ -884,6 +884,8 @@ pub(crate) struct LocalSpillWriter {
     /// Bytes accepted into `buffer` or dispatched to `pending`.
     position: usize,
     prepared_write: Option<Box<dyn PreparedSpillIo>>,
+    #[cfg(feature = "test-util")]
+    write_observer: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -912,7 +914,18 @@ impl LocalSpillWriter {
             pending: None,
             position: 0,
             prepared_write: None,
+            #[cfg(feature = "test-util")]
+            write_observer: None,
         }
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn with_write_observer(
+        mut self,
+        observer: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        self.write_observer = observer;
+        self
     }
 
     pub(crate) fn position(&self) -> usize {
@@ -936,8 +949,14 @@ impl LocalSpillWriter {
             "spill writer must not dispatch an empty write"
         );
         let file = self.file.clone();
+        #[cfg(feature = "test-util")]
+        let observer = self.write_observer.clone();
         self.pending = Some(tokio::task::spawn_blocking(move || {
             let (_job, file, buffer) = (job, file, buffer);
+            #[cfg(feature = "test-util")]
+            if let Some(observer) = observer {
+                observer();
+            }
             let bytes = &buffer.bytes;
             let mut handle = &file.file;
             let start = Instant::now();

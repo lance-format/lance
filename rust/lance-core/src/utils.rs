@@ -15,6 +15,7 @@ pub mod fragment_reuse;
 pub mod futures;
 pub mod hash;
 pub mod io_stats;
+pub mod memory;
 pub mod parse;
 pub mod path;
 pub mod request_planner;

@@ -81,6 +81,9 @@ use crate::{
 };
 use crate::{scalar::IndexReader, scalar::expression::ScalarQueryParser};
 
+pub(in crate::scalar) mod resources;
+pub use resources::train_bitmap_index_with_resources;
+
 pub const BITMAP_LOOKUP_NAME: &str = "bitmap_page_lookup.lance";
 
 /// The first column of [`BITMAP_LOOKUP_NAME`]: the key each bitmap is
@@ -3644,6 +3647,47 @@ pub async fn merge_bitmap_indices(
 
 #[async_trait]
 impl BasicTrainer for BitmapIndexPlugin {
+    fn check_owned_build_resources(
+        &self,
+        _resources: &crate::resources::IndexBuildResources,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn new_training_request_with_resources(
+        &self,
+        params: &str,
+        field: &Field,
+        _resources: &crate::resources::IndexBuildResources,
+    ) -> Result<Box<dyn TrainingRequest>> {
+        let request = self.new_training_request(params, field)?;
+        if field.data_type() == &DataType::Boolean {
+            // The owned writer groups sorted values for every key type.
+            Ok(Box::new(DefaultTrainingRequest::new(
+                TrainingCriteria::new(TrainingOrdering::Values).with_row_addr(),
+            )))
+        } else {
+            Ok(request)
+        }
+    }
+
+    async fn train_owned_batches_with_resources(
+        &self,
+        data: lance_encoding::utils::batch::ResourceBatchStream,
+        index_store: &dyn IndexStore,
+        _request: Box<dyn TrainingRequest>,
+        _fragment_ids: Option<Vec<u32>>,
+        _progress: Arc<dyn crate::progress::IndexBuildProgress>,
+        resources: Arc<crate::resources::IndexBuildResources>,
+    ) -> Result<CreatedIndex> {
+        let file = train_bitmap_index_with_resources(data, index_store, resources).await?;
+        Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&pbold::BitmapIndexDetails::default())?,
+            index_version: BITMAP_INDEX_VERSION,
+            files: vec![file],
+        })
+    }
+
     fn new_training_request(
         &self,
         params: &str,

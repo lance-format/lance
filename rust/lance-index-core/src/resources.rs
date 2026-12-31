@@ -38,7 +38,10 @@ use datafusion_execution::{
     },
     runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
 };
-use lance_core::{Error, Result};
+use lance_core::{
+    Error, Result,
+    utils::memory::{MemoryLease, MemoryReserver},
+};
 use lance_io::spill::{PreparedSpillIo, SpillResources, SpillStore};
 use tokio::sync::Notify;
 
@@ -152,7 +155,7 @@ pub struct IndexBuildResources {
     options: IndexBuildOptions,
     pool: Arc<dyn MemoryPool>,
     scratch: Arc<dyn SpillStore>,
-    writer_resources: Arc<dyn SpillResources>,
+    writer_resources: Arc<IndexSpillMemoryPool>,
     runtime: Arc<RuntimeEnv>,
     grant: Option<Arc<IndexBuildGrant>>,
 }
@@ -404,6 +407,13 @@ impl IndexBuildResources {
         self.outputs.publishing();
     }
 
+    /// Permit cleanup after a write-once publication was verified to belong
+    /// to another invocation.
+    #[doc(hidden)]
+    pub fn mark_publication_conflicted(&self) {
+        self.outputs.publication_conflicted();
+    }
+
     /// Resolved limits, including the full grant rather than only operator bytes.
     pub fn options(&self) -> &IndexBuildOptions {
         &self.options
@@ -436,6 +446,18 @@ impl IndexBuildResources {
     /// same owner installed on this invocation's bounded scratch scope.
     #[doc(hidden)]
     pub fn writer_resources(&self) -> Arc<dyn SpillResources> {
+        self.writer_resources.clone()
+    }
+
+    /// Admit file reads from the same pool as build workspace.
+    #[doc(hidden)]
+    pub fn payload_read_budget(&self) -> Arc<dyn lance_io::scheduler::PayloadReadBudget> {
+        self.writer_resources.clone()
+    }
+
+    /// The operation pool used for scalar workspaces and retained batches.
+    #[doc(hidden)]
+    pub fn scratch_memory_pool(&self) -> Arc<dyn MemoryReserver> {
         self.writer_resources.clone()
     }
 
@@ -488,6 +510,62 @@ struct IndexSpillMemoryPool {
     tasks: Arc<SpillJobs>,
 }
 
+struct BuildMemoryLease(MemoryReservation);
+
+impl MemoryLease for BuildMemoryLease {
+    fn try_shrink(&mut self, bytes: usize) -> Result<bool> {
+        let released = self
+            .0
+            .size()
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::invalid_input("cannot grow a workspace by shrinking it"))?;
+        self.0.shrink(released);
+        Ok(true)
+    }
+}
+
+impl MemoryReserver for IndexSpillMemoryPool {
+    fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
+        SpillResources::reserve(self, stage, bytes)
+    }
+
+    fn reserve_lease(&self, stage: &str, bytes: usize) -> Result<Box<dyn MemoryLease>> {
+        let reservation = MemoryConsumer::new(stage).register(&self.pool);
+        reservation
+            .try_grow(bytes)
+            .map_err(|error| Error::External {
+                source: Box::new(error),
+            })?;
+        Ok(Box::new(BuildMemoryLease(reservation)))
+    }
+
+    fn memory_limit_bytes(&self) -> Option<usize> {
+        match self.pool.memory_limit() {
+            MemoryLimit::Finite(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn is_capacity_error(&self, error: &Error) -> bool {
+        matches!(error, Error::External { source }
+            if matches!(source.downcast_ref::<DataFusionError>(), Some(DataFusionError::ResourcesExhausted(_))))
+    }
+}
+
+impl lance_io::scheduler::PayloadReadBudget for IndexSpillMemoryPool {
+    fn reserve(&self, bytes: u64) -> Result<Box<dyn Send + Sync>> {
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::invalid_input("index payload reservation exceeds usize"))?;
+        SpillResources::reserve(self, "index file payload", bytes).map_err(|error| {
+            if self.is_capacity_error(&error) {
+                Error::backpressure(error.to_string())
+            } else {
+                error
+            }
+        })
+    }
+}
+
 impl SpillResources for IndexSpillMemoryPool {
     fn check_open(&self, stage: &str) -> Result<()> {
         self.tasks.check_open(stage)
@@ -504,7 +582,7 @@ impl SpillResources for IndexSpillMemoryPool {
     }
 
     fn prepare_io(&self, stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
-        let reservation = self.reserve(stage, SPILL_JOB_BYTES)?;
+        let reservation = SpillResources::reserve(self, stage, SPILL_JOB_BYTES)?;
         Ok(Box::new(SpillDispatch {
             tasks: self.tasks.clone(),
             reservation,

@@ -549,6 +549,7 @@ pub struct Storage {
     local_fsync: bool,
     // Whether local writers hand buffers to a dedicated thread (`local_writer_thread` option).
     local_writer_thread: bool,
+    staged_manifest_write: Option<crate::object_writer::StagedManifestWrite>,
     direct_local_io: bool,
     local_io: LocalIo,
     is_local: bool,
@@ -2432,6 +2433,22 @@ impl Storage {
         };
         crate::object_writer::StagedLocalOutput::create(destination, self.local_fsync, resources)
             .await
+    }
+
+    /// Bind one commit handler's storage view to its admitted manifest writer.
+    #[doc(hidden)]
+    pub fn with_staged_manifest_write(
+        &self,
+        write: crate::object_writer::StagedManifestWrite,
+    ) -> Self {
+        let mut storage = self.clone();
+        storage.staged_manifest_write = Some(write);
+        storage
+    }
+
+    #[doc(hidden)]
+    pub fn staged_manifest_write(&self) -> Option<&crate::object_writer::StagedManifestWrite> {
+        self.staged_manifest_write.as_ref()
     }
 
     /// Create a new file.

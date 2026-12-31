@@ -9,7 +9,7 @@ use futures::{Stream, TryStreamExt, pin_mut};
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
-    utils::tokio::with_cpu_work_owner,
+    utils::tokio::{cpu_work_owner, with_cpu_work_owner},
 };
 use lance_encoding::encoder::{bounded_array_workspace, validate_bounded_field};
 use lance_io::{
@@ -238,6 +238,29 @@ impl FileWriter {
 }
 
 impl ResourceFileWriter {
+    /// Return the current file offset.
+    #[doc(hidden)]
+    pub async fn tell(&mut self) -> Result<u64> {
+        let active = self
+            .active
+            .as_mut()
+            .ok_or_else(|| Error::io("resource-aware file writer is no longer usable"))?;
+        active.writer.tell().await
+    }
+
+    /// Attach schema metadata admitted by the caller through finalization.
+    #[doc(hidden)]
+    pub fn add_schema_metadata(&mut self, metadata: HashMap<String, String>) -> Result<()> {
+        let active = self
+            .active
+            .as_mut()
+            .ok_or_else(|| Error::io("resource-aware file writer is no longer usable"))?;
+        for (key, value) in metadata {
+            active.writer.add_schema_metadata(key, value);
+        }
+        Ok(())
+    }
+
     fn take(&mut self) -> Result<ActiveWriter> {
         self.active
             .take()
@@ -294,7 +317,7 @@ impl ResourceFileWriter {
         let lease = state.owner.reserve(stage, bytes)?;
         let job = state.owner.start_io(stage)?;
         let workspace: Arc<dyn Send + Sync> = Arc::new((lease, state.schema_lease.clone()));
-        let work_owner = Arc::new((workspace.clone(), job));
+        let work_owner = Arc::new((workspace.clone(), job, cpu_work_owner()));
         with_cpu_work_owner(work_owner, async {
             match max_pending {
                 Some(max_pending) => {

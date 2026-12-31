@@ -116,6 +116,8 @@ use cache_state::{BTreeIndexState, BTreeIndexStateKey, PageKeySlots, compute_reg
 use lookup::LookupPage;
 use page_reader::LazyIndexReader;
 use result_cache::{CachedResult, MIN_MATCHED_PAGES, QueryResultKey, ResultCacheState};
+mod resources;
+pub use resources::train_btree_index_with_resources;
 
 pub const BTREE_LOOKUP_NAME: &str = "page_lookup.lance";
 /// The first column of [`BTREE_LOOKUP_NAME`]: each page's minimum key. Its type
@@ -4040,6 +4042,64 @@ pub struct BTreeIndexPlugin;
 
 #[async_trait]
 impl BasicTrainer for BTreeIndexPlugin {
+    fn check_owned_build_resources(
+        &self,
+        _resources: &crate::resources::IndexBuildResources,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn train_owned_batches_with_resources(
+        &self,
+        data: lance_encoding::utils::batch::ResourceBatchStream,
+        index_store: &dyn IndexStore,
+        request: Box<dyn TrainingRequest>,
+        _fragment_ids: Option<Vec<u32>>,
+        _progress: Arc<dyn crate::progress::IndexBuildProgress>,
+        resources: Arc<crate::resources::IndexBuildResources>,
+    ) -> Result<CreatedIndex> {
+        let request = request
+            .as_any()
+            .downcast_ref::<BTreeTrainingRequest>()
+            .ok_or_else(|| {
+                Error::invalid_input("owned B-tree training requires BTreeTrainingRequest")
+            })?;
+        let zone_rows = usize::try_from(
+            request
+                .parameters
+                .zone_size
+                .unwrap_or(DEFAULT_BTREE_BATCH_SIZE),
+        )
+        .map_err(|_| Error::invalid_input("B-tree zone_size does not fit usize"))?;
+        #[allow(deprecated)]
+        if request.parameters.range_id.is_some() {
+            warn!("BTree range_id is deprecated and ignored by canonical index builds");
+        }
+        let data = if data.target_rows() == zone_rows {
+            data
+        } else {
+            let schema = data.schema_owner().clone();
+            let pool = data.memory_reserver().clone();
+            let control = pool.reserve("B-tree rechunk adapter", 4096)?;
+            let source =
+                futures::stream::try_unfold((data, control), |(mut data, control)| async move {
+                    data.next_batch()
+                        .await
+                        .map(|batch| batch.map(|batch| (batch, (data, control))))
+                })
+                .boxed();
+            lance_encoding::utils::batch::ResourceBatchStream::try_new(
+                source, schema, pool, zone_rows,
+            )?
+        };
+        let files = train_btree_index_with_resources(data, index_store, resources).await?;
+        Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&pbold::BTreeIndexDetails::default())?,
+            index_version: BTREE_INDEX_VERSION,
+            files,
+        })
+    }
+
     fn new_training_request(
         &self,
         params: &str,

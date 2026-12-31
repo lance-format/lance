@@ -35,7 +35,7 @@ use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::resources::{
-    FtsMemoryLimit, IndexBuildOptions,
+    FtsMemoryLimit, IndexBuildOptions, IndexBuildResources,
     admission::{process_index_build_coordinator, resolve_index_build_options},
 };
 use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url};
@@ -104,6 +104,7 @@ struct IndexBuildRequest<'a> {
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
     resource_options: IndexBuildOptions,
+    resources: Option<Arc<IndexBuildResources>>,
     /// `None` when the build is part of an operation it would misreport.
     memory_operation: Option<ObservedOperation>,
     /// Skips checks that only new indexes must pass (see [`InvertedIndexParams::validate_for_creation`]).
@@ -126,6 +127,7 @@ impl<'a> IndexBuildRequest<'a> {
             preprocessed_data: None,
             progress: Arc::new(NoopIndexBuildProgress),
             resource_options: IndexBuildOptions::default(),
+            resources: None,
             memory_operation: Some(ObservedOperation::CreateIndex),
             is_copy_of_existing: false,
             vector_address_domain: None,
@@ -135,7 +137,8 @@ impl<'a> IndexBuildRequest<'a> {
     fn check_build_resources(&self) -> Result<()> {
         self.resource_options.validate()?;
         let coordinator = process_index_build_coordinator();
-        if !self.resource_options.is_bounded() && coordinator.is_none() {
+        if self.resources.is_none() && !self.resource_options.is_bounded() && coordinator.is_none()
+        {
             return Ok(());
         }
         let params = self.params.as_any();
@@ -165,8 +168,95 @@ impl<'a> IndexBuildRequest<'a> {
             .resource_options
             .clone()
             .with_fts_memory_limit_mb(memory_limit_mb)?;
-        resolve_index_build_options(options, coordinator.as_deref())?
-            .require_unbounded(&format!("{} create", self.index_type))
+        let options = resolve_index_build_options(options, coordinator.as_deref())?;
+        if options.is_bounded() && self.bounded_scalar_name().is_none() {
+            options.require_unbounded(&format!("{} create", self.index_type))?;
+        }
+        if options.is_bounded() && self.preprocessed_data.is_some() {
+            return Err(Error::not_supported(
+                "bounded scalar builds require dataset-owned training inputs",
+            ));
+        }
+        Ok(())
+    }
+
+    fn bounded_scalar_name(&self) -> Option<&'static str> {
+        if self.params.index_name() != LANCE_SCALAR_INDEX {
+            return None;
+        }
+        match self.index_type {
+            IndexType::BTree => Some("btree"),
+            IndexType::Bitmap => Some("bitmap"),
+            IndexType::Scalar => {
+                let name = &self
+                    .params
+                    .as_any()
+                    .downcast_ref::<ScalarIndexParams>()?
+                    .index_type;
+                ["btree", "bitmap"]
+                    .into_iter()
+                    .find(|valid| name.eq_ignore_ascii_case(valid))
+            }
+            _ => None,
+        }
+    }
+
+    fn acquire<'b>(
+        &self,
+        dataset: &'b Dataset,
+    ) -> impl Future<Output = Result<Option<Arc<IndexBuildResources>>>> + Send + 'b {
+        let checked = self.check_build_resources();
+        let options = self.resource_options.clone();
+        let prepared = self.resources.clone();
+        async move {
+            checked?;
+            super::resources::resolve_context(dataset, options, prepared.as_ref()).await
+        }
+    }
+
+    fn reserve_configuration(
+        &self,
+        dataset: &Dataset,
+        resources: &IndexBuildResources,
+        extra: usize,
+    ) -> Result<Box<dyn Send + Sync>> {
+        super::resources::check_build_target(dataset)?;
+        if let Some(fragments) = &self.fragments
+            && let Some(id) = fragments
+                .iter()
+                .find(|id| !dataset.table_state.fragment_bitmap.contains(**id))
+        {
+            return Err(Error::invalid_input(format!(
+                "index build fragment {id} is not in this snapshot"
+            )));
+        }
+        let params = self
+            .params
+            .as_any()
+            .downcast_ref::<ScalarIndexParams>()
+            .and_then(|params| params.params.as_deref())
+            .map_or(0, str::len);
+        let strings = self
+            .columns
+            .iter()
+            .try_fold(extra, |bytes, column| bytes.checked_add(column.len()));
+        let bytes = strings
+            .and_then(|bytes| bytes.checked_add(params))
+            .and_then(|bytes| bytes.checked_mul(16))
+            .and_then(|bytes| {
+                let count = self
+                    .fragments
+                    .as_ref()
+                    .map_or_else(|| dataset.manifest.fragments.len(), Vec::len);
+                count
+                    .checked_mul(256)
+                    .and_then(|count| bytes.checked_add(count))
+            })
+            .and_then(|bytes| bytes.checked_add(64 << 10))
+            .ok_or_else(|| Error::invalid_input("index build configuration size overflow"))?;
+        resources
+            .scratch_memory_pool()
+            .reserve("scalar build configuration", bytes)
     }
 
     fn with_preprocessed_data(self, reader: Box<dyn RecordBatchReader + Send + 'static>) -> Self {
@@ -431,7 +521,38 @@ impl<'a> IndexSegmentBuilder<'a> {
     /// committing to the dataset.
     #[instrument(skip_all)]
     pub async fn execute(mut self) -> Result<IndexSegment> {
-        self.options.check_build_resources()?;
+        if let Some(resources) = self.options.acquire(self.dataset).await? {
+            return resources
+                .run(async {
+                    let _configuration = self.options.reserve_configuration(
+                        self.dataset,
+                        &resources,
+                        self.name_hint.as_ref().map_or(0, String::len),
+                    )?;
+                    let (segment, observed) = execute_segment(
+                        &mut self.options,
+                        self.dataset,
+                        self.name_hint.as_deref(),
+                        &mut CommitArtifacts::new(),
+                        None,
+                        Some(&resources),
+                    )
+                    .await?;
+                    if self.options.can_record_build() {
+                        let _receipt =
+                            super::resources::reserve_publication(self.dataset, &[], &resources)?;
+                        super::provenance::record_built_segment_coverage(
+                            self.dataset,
+                            &segment,
+                            Some(&resources),
+                        )
+                        .await?;
+                    }
+                    observed.finish();
+                    Ok(segment)
+                })
+                .await;
+        }
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
@@ -442,10 +563,12 @@ impl<'a> IndexSegmentBuilder<'a> {
                 self.name_hint.as_deref(),
                 &mut artifacts,
                 Some(target),
+                None,
             )
             .await?;
             if can_record_build {
-                super::provenance::record_built_segment_coverage(self.dataset, &segment).await?;
+                super::provenance::record_built_segment_coverage(self.dataset, &segment, None)
+                    .await?;
             }
             Ok::<_, Error>((segment, observed))
         }
@@ -470,6 +593,7 @@ fn execute_segment<'a>(
     name_hint: Option<&'a str>,
     artifacts: &'a mut CommitArtifacts,
     pre_resolved: Option<ResolvedSegmentTarget>,
+    resources: Option<&'a Arc<IndexBuildResources>>,
 ) -> BoxFuture<'a, Result<(IndexSegment, ObservedBuild)>> {
     async move {
         let target = match pre_resolved {
@@ -510,14 +634,18 @@ fn execute_segment<'a>(
             }
             None => None,
         };
-        let train = should_train_index(
-            dataset,
-            options.train,
-            vector_fragments_for_validation.as_deref(),
-            vector_minimum_rows,
-            column,
-        )
-        .await?;
+        let train = if resources.is_some() {
+            super::resources::should_train(dataset, options.train)?
+        } else {
+            should_train_index(
+                dataset,
+                options.train,
+                vector_fragments_for_validation.as_deref(),
+                vector_minimum_rows,
+                column,
+            )
+            .await?
+        };
 
         // A definition does not record supplied centroids, so deferring would
         // silently train a different model later.
@@ -585,7 +713,32 @@ fn execute_segment<'a>(
             Some(params) => crate::index::fts_covering::resolve(dataset, &params.covering_columns)?,
             None => vec![],
         };
-        let created_index = match (options.index_type, options.params.index_name()) {
+        let created_index = match (options.index_type, options.params.index_name(), resources) {
+            (_, _, Some(resources)) => {
+                let index_type = options
+                    .bounded_scalar_name()
+                    .ok_or_else(|| Error::not_supported("scalar build has no bounded trainer"))?;
+                let params = ScalarIndexParams {
+                    index_type: index_type.to_owned(),
+                    params: options
+                        .params
+                        .as_any()
+                        .downcast_ref::<ScalarIndexParams>()
+                        .and_then(|params| params.params.clone()),
+                };
+                let created = super::scalar::build_scalar_index_with_resources(
+                    dataset,
+                    column,
+                    index_id,
+                    &params,
+                    train,
+                    options.fragments.as_deref(),
+                    progress.clone(),
+                    resources.clone(),
+                )
+                .await?;
+                (created.index_details, created.index_version, created.files)
+            }
             (
                 IndexType::Bitmap
                 | IndexType::BTree
@@ -598,6 +751,7 @@ fn execute_segment<'a>(
                 | IndexType::RTree
                 | IndexType::MinHashLsh,
                 LANCE_SCALAR_INDEX,
+                None,
             ) => {
                 let base_params = ScalarIndexParams::for_builtin(options.index_type.try_into()?);
 
@@ -637,7 +791,7 @@ fn execute_segment<'a>(
                 .await
                 .map(|created| (created.index_details, created.index_version, created.files))?
             }
-            (IndexType::Scalar, LANCE_SCALAR_INDEX) => {
+            (IndexType::Scalar, LANCE_SCALAR_INDEX, None) => {
                 let params = options
                     .params
                     .as_any()
@@ -664,7 +818,7 @@ fn execute_segment<'a>(
                 .await
                 .map(|created| (created.index_details, created.index_version, created.files))?
             }
-            (IndexType::Inverted, _) => {
+            (IndexType::Inverted, _, None) => {
                 let inverted_params = target
                     .inverted_params
                     .as_ref()
@@ -695,6 +849,7 @@ fn execute_segment<'a>(
                 | IndexType::IvfHnswSq
                 | IndexType::IvfHnswRq,
                 LANCE_VECTOR_INDEX,
+                None,
             ) => {
                 let vec_params = options
                     .params
@@ -762,7 +917,7 @@ fn execute_segment<'a>(
                     files,
                 )
             }
-            (IndexType::Vector, name)
+            (IndexType::Vector, name, None)
                 if dataset
                     .session
                     .index_extensions
@@ -796,12 +951,12 @@ fn execute_segment<'a>(
                     files,
                 )
             }
-            (IndexType::FragmentReuse, _) => {
+            (IndexType::FragmentReuse, _, None) => {
                 return Err(Error::index(
                     "Fragment reuse index can only be created through compaction".to_string(),
                 ));
             }
-            (index_type, index_name) => {
+            (index_type, index_name, None) => {
                 return Err(Error::index(format!(
                     "Index type {index_type} with name {index_name} is not supported"
                 )));
@@ -899,6 +1054,22 @@ impl<'a> CreateIndexBuilder<'a> {
         self
     }
 
+    /// Reuse a fresh context obtained from [Dataset::acquire_index_build_resources].
+    /// The context must match the resolved [IndexBuildOptions] and may be used once.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use lance::index::CreateIndexBuilder;
+    /// # use lance_index::resources::IndexBuildResources;
+    /// # fn example(builder: CreateIndexBuilder<'_>, resources: Arc<IndexBuildResources>) {
+    /// let builder = builder.with_index_build_resources(resources);
+    /// # }
+    /// ```
+    pub fn with_index_build_resources(mut self, resources: Arc<IndexBuildResources>) -> Self {
+        self.options.resources = Some(resources);
+        self
+    }
+
     /// Mark the parameters as copied from an existing index, skipping the checks
     /// only new indexes must pass.
     pub(crate) fn copy_of_existing(mut self) -> Self {
@@ -982,11 +1153,40 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
-        self.options.check_build_resources()?;
+        if let Some(resources) = self.options.acquire(self.dataset).await? {
+            return resources
+                .run(async {
+                    let _configuration = self.options.reserve_configuration(
+                        self.dataset,
+                        &resources,
+                        self.name.as_ref().map_or(0, String::len),
+                    )?;
+                    let indices = super::resources::read_indices(self.dataset, &resources).await?;
+                    let (index, observed) = self
+                        .execute_uncommitted_impl(
+                            &mut CommitArtifacts::new(),
+                            Some((&resources, indices.value())),
+                        )
+                        .await?;
+                    if self.options.can_record_build() {
+                        let _receipt =
+                            super::resources::reserve_publication(self.dataset, &[], &resources)?;
+                        super::provenance::record_built_coverage_with_resources(
+                            self.dataset,
+                            &index,
+                            Some(&resources),
+                        )
+                        .await?;
+                    }
+                    observed.finish();
+                    Ok(index)
+                })
+                .await;
+        }
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
-            let (index, observed) = self.execute_uncommitted_impl(&mut artifacts).await?;
+            let (index, observed) = self.execute_uncommitted_impl(&mut artifacts, None).await?;
             if can_record_build {
                 super::provenance::record_built_coverage(self.dataset, &index).await?;
             }
@@ -1012,6 +1212,7 @@ impl<'a> CreateIndexBuilder<'a> {
     fn execute_uncommitted_impl<'b>(
         &'b mut self,
         artifacts: &'b mut CommitArtifacts,
+        admitted: Option<(&'b Arc<IndexBuildResources>, &'b [IndexMetadata])>,
     ) -> BoxFuture<'b, Result<(IndexMetadata, ObservedBuild)>> {
         async move {
             let target = self.options.resolve_target(self.dataset.schema())?;
@@ -1019,7 +1220,27 @@ impl<'a> CreateIndexBuilder<'a> {
             // Load indices from the disk. Names are reserved against every index the
             // manifest carries: one this build cannot read still owns its name, and
             // handing that name out again commits two indices under it.
-            let indices = load_all_indices(self.dataset).await?;
+            let shared_indices;
+            let indices = if let Some((_, indices)) = admitted {
+                indices
+            } else {
+                shared_indices = load_all_indices(self.dataset).await?;
+                shared_indices.as_slice()
+            };
+            if let Some(params) = self
+                .options
+                .params
+                .as_any()
+                .downcast_ref::<VectorIndexParams>()
+            {
+                ensure_vector_build_allowed_with_frag_reuse(
+                    self.dataset,
+                    indices,
+                    params,
+                    &self.options.columns[0],
+                )?;
+            }
+
             // Read without consuming: a failed build must leave the requested name in
             // place so a retry commits under it instead of an auto-generated one.
             let index_name = if let Some(name) = self.name.as_deref() {
@@ -1077,15 +1298,12 @@ impl<'a> CreateIndexBuilder<'a> {
                 Some(&index_name),
                 artifacts,
                 Some(target),
+                admitted.map(|(resources, _)| resources),
             )
             .await?;
             let index_metadata = segment.into_metadata(&index_name);
             // A generic scalar request only resolves to an implementation here.
-            ensure_index_allowed_with_frag_reuse(
-                &self.dataset.manifest,
-                &indices,
-                &index_metadata,
-            )?;
+            ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, indices, &index_metadata)?;
             Ok((index_metadata, observed))
         }
         .boxed()
@@ -1093,7 +1311,23 @@ impl<'a> CreateIndexBuilder<'a> {
 
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
-        self.options.check_build_resources()?;
+        if let Some(resources) = self.options.acquire(self.dataset).await? {
+            let invocation = async {
+                let _configuration = self.options.reserve_configuration(
+                    self.dataset,
+                    &resources,
+                    self.name.as_ref().map_or(0, String::len),
+                )?;
+                self.execute_bounded(&resources).await
+            };
+            let driver_bytes = size_of_val(&invocation)
+                .checked_add(4096)
+                .ok_or_else(|| Error::invalid_input("index create driver workspace overflow"))?;
+            let _driver = resources
+                .scratch_memory_pool()
+                .reserve("index create driver", driver_bytes)?;
+            return resources.run(Box::pin(invocation)).await;
+        }
         self.dataset.ensure_published()?;
         let mut artifacts = CommitArtifacts::new();
         let result = self.execute_impl(&mut artifacts).await;
@@ -1106,6 +1340,47 @@ impl<'a> CreateIndexBuilder<'a> {
                 .await;
         }
         result
+    }
+
+    async fn execute_bounded(
+        &mut self,
+        resources: &Arc<IndexBuildResources>,
+    ) -> Result<IndexMetadata> {
+        super::resources::check_publication_target(self.dataset)?;
+        let indices = super::resources::read_indices(self.dataset, resources).await?;
+        let publication =
+            super::resources::reserve_publication(self.dataset, indices.value(), resources)?;
+        let (index, observed) = self
+            .execute_uncommitted_impl(
+                &mut CommitArtifacts::new(),
+                Some((resources, indices.value())),
+            )
+            .await?;
+        let removed_indices = indices
+            .value()
+            .iter()
+            .filter(|old| self.replace && old.name == index.name)
+            .cloned()
+            .collect();
+        let transaction = TransactionBuilder::new(
+            index.dataset_version,
+            Operation::CreateIndex {
+                new_indices: vec![index.clone()],
+                removed_indices,
+            },
+        )
+        .transaction_properties(self.transaction_properties.clone())
+        .build();
+        super::resources::commit(
+            self.dataset,
+            transaction,
+            indices.value(),
+            resources,
+            publication,
+        )
+        .await?;
+        observed.finish();
+        Ok(index)
     }
 
     async fn commit_built_indices(
@@ -1156,7 +1431,7 @@ impl<'a> CreateIndexBuilder<'a> {
         let caller_named_index_dir = self.options.index_uuid.is_some();
         let can_record_build = self.options.can_record_build();
         let (new_idx, observed) = self
-            .execute_uncommitted_impl(artifacts)
+            .execute_uncommitted_impl(artifacts, None)
             .instrument(tracing::info_span!("execute_uncommitted"))
             .await?;
         let index_uuid = new_idx.uuid;
