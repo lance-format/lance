@@ -202,16 +202,15 @@ impl LogicalScalarIndex {
             .map(|(metadata, _)| metadata)
             .collect::<Vec<_>>();
         let coverage = SegmentCoverage::resolve(dataset, &metadata, row_domain).await?;
-        let all_physical_rows: u64 = dataset
-            .fragments()
+        let all_fragments = dataset.load_all_fragments().await?;
+        let all_physical_rows: u64 = all_fragments
             .iter()
             .map(|frag| frag.physical_rows.unwrap_or(0) as u64)
             .sum();
         let segment_rows = metadata
             .iter()
             .map(|meta| match meta.fragment_bitmap.as_ref() {
-                Some(bitmap) => dataset
-                    .fragments()
+                Some(bitmap) => all_fragments
                     .iter()
                     .filter(|frag| bitmap.contains(frag.id as u32))
                     .map(|frag| frag.physical_rows.unwrap_or(0) as u64)
@@ -824,16 +823,15 @@ pub async fn open_scalar_index_segments_with_physical_rows(
                 .collect::<Vec<_>>(),
         );
     }
-    let all_physical_rows: u64 = dataset
-        .fragments()
+    let all_fragments = dataset.load_all_fragments().await?;
+    let all_physical_rows: u64 = all_fragments
         .iter()
         .map(|frag| frag.physical_rows.unwrap_or(0) as u64)
         .sum();
     let segment_physical_rows: u64 = indices
         .iter()
         .map(|meta| match meta.fragment_bitmap.as_ref() {
-            Some(bitmap) => dataset
-                .fragments()
+            Some(bitmap) => all_fragments
                 .iter()
                 .filter(|frag| bitmap.contains(frag.id as u32))
                 .map(|frag| frag.physical_rows.unwrap_or(0) as u64)

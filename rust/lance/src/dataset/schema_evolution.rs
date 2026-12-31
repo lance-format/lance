@@ -232,7 +232,7 @@ async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &
     }
 
     // An overlay only shadows a base value on read; the base file keeps it.
-    if let Some(base) = overlaid_fragments_without_overlays(dataset) {
+    if let Some(base) = overlaid_fragments_without_overlays(dataset).await? {
         scan_unmasked_nulls(&base, field, path, |_| {
             Err(Error::invalid_input(format!(
                 "Column \"{}\" cannot be made non-nullable: data overlays hide NULL values \
@@ -249,10 +249,10 @@ async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &
 
 /// A view of `dataset` holding only its fragments that carry overlays, with the
 /// overlays removed, or `None` when no fragment carries one.
-fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Option<Dataset> {
+async fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Result<Option<Dataset>> {
     let fragments: Vec<Fragment> = dataset
-        .manifest
-        .fragments
+        .load_all_fragments()
+        .await?
         .iter()
         .filter(|fragment| !fragment.overlays.is_empty())
         .map(|fragment| Fragment {
@@ -261,11 +261,11 @@ fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Option<Dataset> {
         })
         .collect();
     if fragments.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut manifest = dataset.manifest.as_ref().clone();
     manifest.fragments = Arc::new(fragments);
-    Some(dataset.with_manifest_view(Arc::new(manifest)))
+    Ok(Some(dataset.with_manifest_view(Arc::new(manifest))))
 }
 
 /// Visit NULLs in a field that are not masked by a NULL ancestor struct.
@@ -796,12 +796,13 @@ pub(super) async fn add_columns(
     batch_size: Option<u32>,
     transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
+    let source_fragments = dataset.load_file_fragments().await?;
     let (fragments, schema, _fragments_to_cleanup, preserves_nullability) =
         add_columns_to_fragments(
             dataset,
             transforms,
             read_columns,
-            &dataset.get_fragments(),
+            &source_fragments,
             batch_size,
         )
         .await?;
@@ -2004,7 +2005,7 @@ pub(super) async fn alter_columns(
         };
         let mapper = Box::new(mapper);
 
-        let source_fragments = dataset.get_fragments();
+        let source_fragments = dataset.load_file_fragments().await?;
         let original_file_counts = source_fragments
             .iter()
             .map(|fragment| (fragment.id() as u64, fragment.metadata().files.len()))
