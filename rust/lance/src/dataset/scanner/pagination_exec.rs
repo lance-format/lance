@@ -1257,7 +1257,8 @@ impl<'n> TreeNodeVisitor<'n> for CanonicalExprEncoder<'_> {
     }
 }
 
-fn encode_expr_canonical(expr: &Expr) -> Vec<u8> {
+#[doc(hidden)]
+pub fn encode_expr_canonical(expr: &Expr) -> Vec<u8> {
     let mut out = Vec::new();
     let mut visitor = CanonicalExprEncoder { out: &mut out };
     let _ = expr.visit(&mut visitor);

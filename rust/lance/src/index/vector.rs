@@ -18,6 +18,8 @@ pub(crate) mod bounded_partition_stream;
 pub mod builder;
 pub mod dedup;
 pub(crate) mod details;
+#[doc(hidden)]
+pub use details::{is_vector_details_type, metric_type_from_index_metadata};
 pub mod hamming;
 pub(super) mod hnsw_statistics;
 pub mod ivf;
