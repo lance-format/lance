@@ -635,7 +635,8 @@ impl Dataset {
             &sources,
             None,
             remap.rescan_fragments,
-        )?;
+        )
+        .await?;
         // Copied document files retain their original snapshot binding. Refresh
         // postings and stored columns together so publication can verify both.
         let covered_fts = all_inverted && !expected_covering_fields.is_empty();
@@ -751,12 +752,12 @@ impl Dataset {
             }
             let plan = if let Some(kind) = row_merge {
                 if kind == RowMergeKind::Fm && refresh.is_empty() {
-                    ScalarMergePlan::staged_fm_merge(self, &merge)?
+                    ScalarMergePlan::staged_fm_merge(self, &merge).await?
                 } else {
                     ScalarMergePlan::rows(self, &merge, &refresh, None, &[], kind).await?
                 }
             } else {
-                ScalarMergePlan::summary(self, &merge, &refresh, &[])?
+                ScalarMergePlan::summary(self, &merge, &refresh, &[]).await?
             };
             let uuid = Uuid::new_v4();
             let output = plan.execute(self, staged, uuid, progress).await?;

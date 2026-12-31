@@ -1073,7 +1073,8 @@ async fn merge_scalar_indices<'a>(
         &selected_old_indices,
         tagged_coverage.as_ref(),
         RoaringBitmap::new(),
-    )?;
+    )
+    .await?;
     let row_merge = RowMergeKind::for_segment(reference_idx);
     let summary = matches!(index_type, IndexType::ZoneMap | IndexType::BloomFilter);
     let has_reusable_fragments = if summary {
@@ -1290,7 +1291,7 @@ async fn merge_scalar_indices<'a>(
             )
             .await?
         } else {
-            ScalarMergePlan::summary(&dataset, &sources, &overlay, unindexed)?
+            ScalarMergePlan::summary(&dataset, &sources, &overlay, unindexed).await?
         };
         match plan
             .execute(&dataset, None, new_uuid, options.progress.clone())
@@ -1343,7 +1344,7 @@ async fn merge_scalar_indices<'a>(
             let (stale_rows, scan_selection) = if summary {
                 (
                     RowAddrTreeMap::new(),
-                    TrainingRows::Fragments(overlay.fragments_to_scan(&dataset, unindexed)?),
+                    TrainingRows::Fragments(overlay.fragments_to_scan(&dataset, unindexed).await?),
                 )
             } else {
                 overlay
@@ -1416,7 +1417,7 @@ async fn merge_scalar_indices<'a>(
                     .update(
                         new_data_stream,
                         &new_store,
-                        exclude_stale_rows(&dataset, filter, &stale_rows),
+                        exclude_stale_rows(&dataset, filter, &stale_rows).await?,
                     )
                     .await?
             }
@@ -1904,7 +1905,8 @@ async fn merge_indices_impl<'a>(
                 old_indices,
                 Some(&verified.copyable),
                 RoaringBitmap::new(),
-            )?;
+            )
+            .await?;
             let stale = refresh.affected_fragments();
             // An overlay-only owner must participate even when append would otherwise
             // create a delta. A new segment cannot share its fragment with that owner.
@@ -1957,7 +1959,7 @@ async fn merge_indices_impl<'a>(
         {
             Vec::new()
         } else {
-            super::scalar::merge::overlay_owners(&dataset, old_indices, None)?
+            super::scalar::merge::overlay_owners(&dataset, old_indices, None).await?
         }
     } else {
         Vec::new()
@@ -2732,7 +2734,8 @@ async fn merge_indices_impl<'a>(
                                 &selected_old_indices,
                                 coverage.as_ref(),
                                 RoaringBitmap::new(),
-                            )?;
+                            )
+                            .await?;
                             (coverage, refresh)
                         };
                         let sources = MergeSources::new(&dataset, &selected_old_indices)?;

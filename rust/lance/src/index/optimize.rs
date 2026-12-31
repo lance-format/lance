@@ -926,7 +926,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // Only the group with declared scalar segments can claim overlay owners.
         let mut refresh =
             if can_refresh && !segments.iter().any(|s| segment_may_be_vector(s)) && *covered {
-                scalar::merge::overlay_owners(dataset, &segments, Some(&overlays))?
+                scalar::merge::overlay_owners(dataset, &segments, Some(&overlays)).await?
             } else {
                 Vec::new()
             };
@@ -1029,7 +1029,8 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 &segments,
                 &coverage.copyable,
                 coverage.missing,
-            )?
+            )
+            .await?
         } else if let Some(covered) = &verified_coverage {
             // Reading the index files again could fail this time, and would then
             // make a healthy index look stale.
@@ -2080,7 +2081,9 @@ impl OptimizeIndexMerge {
                 let dataset = dataset_at_version(dataset, self.read_version).await?;
                 if let [source] = inputs.as_slice()
                     && !may_hold_stale_postings(&dataset, source)
-                    && scalar::merge::overlay_owners(&dataset, &[source], None)?.is_empty()
+                    && scalar::merge::overlay_owners(&dataset, &[source], None)
+                        .await?
+                        .is_empty()
                 {
                     return Ok(None);
                 }

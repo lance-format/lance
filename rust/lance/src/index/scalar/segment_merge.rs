@@ -169,11 +169,12 @@ impl<'a> MergeSources<'a> {
 }
 
 /// The live fragments of each segment's coverage, the zones a merge keeps.
-pub(in crate::index) fn effective_coverage(
+pub(in crate::index) async fn effective_coverage(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
 ) -> Result<Vec<RoaringBitmap>> {
-    let dataset_fragments = dataset.fragment_bitmap().as_ref();
+    let dataset_fragments = dataset.load_fragment_bitmap().await?;
+    let dataset_fragments = dataset_fragments.as_ref();
     segments
         .iter()
         .map(|segment| {

@@ -414,11 +414,11 @@ fn combine_search_results(results: Vec<SearchResult>) -> Result<SearchResult> {
     })
 }
 
-fn index_intersects_dataset(index: &IndexMetadata, dataset: &Dataset) -> bool {
+fn index_intersects_dataset(index: &IndexMetadata, live_fragments: &RoaringBitmap) -> bool {
     index
         .fragment_bitmap
         .as_ref()
-        .is_some_and(|index_bitmap| index_bitmap.intersection_len(dataset.fragment_bitmap()) > 0)
+        .is_some_and(|index_bitmap| index_bitmap.intersection_len(live_fragments) > 0)
 }
 
 /// List the committed, dataset-intersecting segments of a named scalar index.
@@ -433,11 +433,12 @@ pub async fn load_named_scalar_segments(
     column: &str,
     index_name: &str,
 ) -> Result<Vec<IndexMetadata>> {
+    let live_fragments = dataset.load_fragment_bitmap().await?;
     let usable_indices = dataset
         .load_indices_with_verified_legacy_json_coverage(index_name)
         .await?
         .into_iter()
-        .filter(|index| index_intersects_dataset(index, dataset))
+        .filter(|index| index_intersects_dataset(index, &live_fragments))
         .collect::<Vec<_>>();
 
     let mut index_type_url = None::<String>;
