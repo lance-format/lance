@@ -21,8 +21,6 @@ impl<'a> TransactionRebase<'a> {
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
-                // Rewrite is only compatible with operations that don't touch
-                // existing fragments or update fragments we don't touch.
                 Operation::Append { .. }
                 | Operation::ReserveFragments { .. }
                 | Operation::Project { .. }
@@ -38,12 +36,42 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Update {
                     updated_fragments,
                     removed_fragment_ids: deleted_fragment_ids,
+                    update_mode: Some(UpdateMode::RewriteRows),
                     ..
                 } => {
+                    if deleted_fragment_ids
+                        .iter()
+                        .any(|id| self.modified_fragment_ids.contains(id))
+                    {
+                        return Err(self.retryable_conflict_err(other_transaction, other_version));
+                    }
+                    let overlapping: HashSet<_> = updated_fragments
+                        .iter()
+                        .map(|fragment| fragment.id)
+                        .filter(|id| self.modified_fragment_ids.contains(id))
+                        .collect();
+                    if !overlapping.is_empty() {
+                        if !self.can_fold_rewrite_deletions_for(&overlapping) {
+                            return Err(
+                                self.retryable_conflict_err(other_transaction, other_version)
+                            );
+                        }
+                        self.reuse
+                            .concurrent_source_deletion_fragments
+                            .extend(overlapping);
+                    }
+                    Ok(())
+                }
+                Operation::Update {
+                    updated_fragments,
+                    removed_fragment_ids,
+                    ..
+                } => {
+                    // A column rewrite or an unknown update mode may change live values.
                     if updated_fragments
                         .iter()
                         .map(|f| f.id)
-                        .chain(deleted_fragment_ids.iter().copied())
+                        .chain(removed_fragment_ids.iter().copied())
                         .any(|id| self.modified_fragment_ids.contains(&id))
                     {
                         Err(self.retryable_conflict_err(other_transaction, other_version))

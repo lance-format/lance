@@ -38,7 +38,7 @@ impl<'a> TransactionRebase<'a> {
         } else {
             Cow::Borrowed(dataset)
         };
-        Self::for_commit_attempt(
+        let mut rebase = Self::for_commit_attempt(
             &read,
             &read,
             transaction,
@@ -46,7 +46,16 @@ impl<'a> TransactionRebase<'a> {
             Some(&read),
             inserted_row_count,
         )
-        .await
+        .await?;
+        // Bind standalone Rewrite rebases to the same authoritative read
+        // manifest snapshot that the commit loop uses.
+        if matches!(rebase.transaction.operation, Operation::Rewrite { .. }) {
+            let had_initial = rewrite_has_dest_deletions(&rebase.transaction.operation);
+            rebase = rebase
+                .with_read_version_dataset(&read)
+                .with_rewrite_had_initial_dest_deletions(had_initial);
+        }
+        Ok(rebase)
     }
 
     /// `previous` is the version the last attempt of this commit loaded, or
@@ -213,15 +222,12 @@ impl<'a> TransactionRebase<'a> {
                     None
                 };
 
-                let initial_fragments =
-                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
-                        .await?;
-                let reuse = rewrite_reuse_state(dataset, &transaction).await?;
+                let reuse = Box::new(rewrite_reuse_state(dataset, &transaction).await?);
                 Ok(Self {
                     transaction,
                     row_history: None,
                     affected_rows,
-                    initial_fragments,
+                    initial_fragments: HashMap::new(),
                     modified_fragment_ids,
                     frag_reuse_base,
                     conflicting_mem_wal_compacted_sstables: Vec::new(),
@@ -337,12 +343,32 @@ impl<'a> TransactionRebase<'a> {
         self
     }
 
-    /// Use the transaction's read snapshot for CreateIndex and Merge schema
+    pub(crate) fn with_rewrite_row_mapping(mut self, mapping: RewriteRowMapping) -> Self {
+        self.reuse.rewrite_row_mapping = Some(mapping);
+        self
+    }
+
+    pub(crate) fn with_rewrite_had_initial_dest_deletions(mut self, had_deletions: bool) -> Self {
+        self.reuse.rewrite_had_initial_dest_deletions = had_deletions;
+        self
+    }
+
+    /// Use the transaction's read snapshot for Rewrite sources, CreateIndex and Merge schema
     /// checks, and to name the fields an action set's conflict message
     /// mentions. The submitting handle may already be newer, hiding rewritten
     /// columns or removed fields when compared with the latest version.
     pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {
         match self.transaction.operation {
+            Operation::Rewrite { .. } => {
+                // A retry carries the previous attempt's refreshed source deletion files.
+                // Missing read-version sources must stay missing so folding fails closed.
+                self.reuse.rewrite_scan_fragments = self
+                    .modified_fragment_ids
+                    .iter()
+                    .filter_map(|&id| dataset.manifest.find_present_fragment(id))
+                    .map(|fragment| (fragment.id, fragment.clone()))
+                    .collect();
+            }
             Operation::CreateIndex { .. } => {
                 self.read_fragments = Some(ReadFragments {
                     fragments: dataset.fragments().clone(),
@@ -772,6 +798,7 @@ async fn rewrite_reuse_state(
     Ok(RewriteReuseState {
         read_entry,
         added_transitions,
+        ..Default::default()
     })
 }
 

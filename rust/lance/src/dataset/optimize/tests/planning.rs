@@ -2088,11 +2088,10 @@ async fn grouped_compaction_records_moves_for_non_adjacent_sources() {
     );
     assert_eq!(rows_by_id(&dataset).await, expected);
 }
-/// Between planning and commit, an unrelated append lands alongside grouped
-/// results and keeps its own fragment, while a change to one of the
-/// group's own sources is refused and no deleted row comes back.
+/// An unrelated append keeps its own fragment, and a partial delete on
+/// one of the group's non-adjacent sources follows its rows into the output.
 #[tokio::test]
-async fn grouped_compaction_commit_lands_with_an_append_and_refuses_a_source_change() {
+async fn grouped_compaction_commit_rebases_over_an_append_or_partial_delete() {
     async fn four_fragments(uri: &str) -> Dataset {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let batch = RecordBatch::try_new(
@@ -2177,27 +2176,21 @@ async fn grouped_compaction_commit_lands_with_an_append_and_refuses_a_source_cha
     assert_eq!(after[3].physical_rows, Some(200));
     assert_eq!(committer.count_rows(None).await.unwrap(), 450);
 
-    // A delete on one of the group's sources between plan and commit: the
-    // commit is refused and the deleted rows stay deleted.
+    // A delete on one of the group's sources between plan and commit.
     let dir = TempStrDir::default();
     let planned = four_fragments(&dir).await;
     let (plan, results) = plan_and_execute(&planned).await;
     let mut other = Dataset::open(&dir).await.unwrap();
     other.delete("a < 10").await.unwrap();
     let mut committer = Dataset::open(&dir).await.unwrap();
-    let error = commit_compaction(
+    commit_compaction(
         &mut committer,
         results,
         Arc::new(DatasetIndexRemapperOptions::default()),
         &plan.options,
     )
     .await
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("retryable") || error.contains("conflict") || error.contains("preempted"),
-        "{error}"
-    );
+    .unwrap();
     let latest = Dataset::open(&dir).await.unwrap();
     assert_eq!(
         latest
@@ -2206,9 +2199,9 @@ async fn grouped_compaction_commit_lands_with_an_append_and_refuses_a_source_cha
             .iter()
             .map(|f| f.id)
             .collect::<Vec<_>>(),
-        vec![0, 1, 2, 3],
-        "no rewrite landed"
+        vec![1, 3, 4]
     );
+    assert_eq!(latest.manifest.fragments[2].num_rows(), Some(190));
     assert_eq!(
         latest.count_rows(Some("a < 10".to_string())).await.unwrap(),
         0

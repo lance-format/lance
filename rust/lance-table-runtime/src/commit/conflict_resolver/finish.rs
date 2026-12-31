@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::io::deletion::{inline_deletions_max_bytes, revives_rows};
+use lance_table::format::DeletionFile;
 
 impl<'a> TransactionRebase<'a> {
     /// Finish the rebase, writing merged deletion vectors when required.
@@ -257,29 +258,8 @@ impl<'a> TransactionRebase<'a> {
                     }
 
                     let dv = DeletionVector::from(offsets.clone());
-                    let new_deletion_file = write_deletion_file(
-                        &dataset.state.base,
-                        *fragment_id,
-                        dataset.manifest.version,
-                        &dv,
-                        dataset.state.storage.as_ref(),
-                        inline_deletions_max_bytes(&dataset.manifest)?,
-                    )
-                    .await?;
-
-                    // Make sure this is available in the cache for future conflict resolution.
-                    if let Some(deletion_file) = &new_deletion_file {
-                        let key = crate::caches::DeletionFileKey::try_new(
-                            *fragment_id,
-                            deletion_file,
-                            &dataset.manifest.base_paths,
-                        )?;
-                        dataset
-                            .state
-                            .metadata_cache
-                            .insert_with_key(&key, Arc::new(dv))
-                            .await;
-                    }
+                    let new_deletion_file =
+                        write_cached_deletion_file(dataset, *fragment_id, dv).await?;
 
                     // TODO: also cleanup the old deletion file.
                     new_deletion_files.insert(*fragment_id, new_deletion_file);
@@ -824,9 +804,6 @@ impl<'a> TransactionRebase<'a> {
             ..
         } = &mut self.transaction.operation
         {
-            let Some(proposed) = frag_reuse_index else {
-                return Ok((self.transaction, None));
-            };
             // A compaction that shaped itself for a v0 table can lose the
             // race to a concurrent commit that made the table tagged (a
             // stable-partition lift, or a tagged compaction). The two record
@@ -850,7 +827,10 @@ impl<'a> TransactionRebase<'a> {
             // there), keeping pure v0 behavior untouched; writers predating
             // tagged support are fenced off by the writer feature flag
             // before this point.
-            if self.reuse.added_transitions.is_none() && proposed.index_version == 0 {
+            if let Some(proposed) = frag_reuse_index.as_ref()
+                && self.reuse.added_transitions.is_none()
+                && proposed.index_version == 0
+            {
                 let stored = load_all_indices(dataset, index_hook).await?;
                 let current_uses_tagged =
                     lance_table::system_index::frag_reuse::metadata::uses_tagged_fri(
@@ -886,6 +866,13 @@ impl<'a> TransactionRebase<'a> {
                     );
                 }
             }
+
+            if !self.reuse.concurrent_source_deletion_fragments.is_empty() {
+                Box::pin(self.reuse.fold_concurrent_source_deletions(dataset, groups)).await?;
+            }
+            let Some(proposed) = frag_reuse_index else {
+                return Ok((self.transaction, None));
+            };
 
             if let Some(transitions) = self.reuse.added_transitions.as_ref() {
                 // Assembled (and re-assembled after a conflict) against the
@@ -1029,9 +1016,39 @@ impl<'a> TransactionRebase<'a> {
     }
 }
 
+/// Make rebased deletions available to subsequent validation and commit attempts.
+pub(super) async fn write_cached_deletion_file(
+    dataset: &Table,
+    fragment_id: u64,
+    dv: DeletionVector,
+) -> Result<Option<DeletionFile>> {
+    let file = write_deletion_file(
+        &dataset.state.base,
+        fragment_id,
+        dataset.manifest.version,
+        &dv,
+        dataset.state.storage.as_ref(),
+        inline_deletions_max_bytes(&dataset.manifest)?,
+    )
+    .await?;
+    if let Some(deletion_file) = &file {
+        let key = crate::caches::DeletionFileKey::try_new(
+            fragment_id,
+            deletion_file,
+            &dataset.manifest.base_paths,
+        )?;
+        dataset
+            .state
+            .metadata_cache
+            .insert_with_key(&key, Arc::new(dv))
+            .await;
+    }
+    Ok(file)
+}
+
 /// Read a fragment's deletion vector as a bitmap of physical offsets, or an
 /// empty bitmap when the fragment has no deletion file.
-async fn read_fragment_deletion_bitmap(
+pub(super) async fn read_fragment_deletion_bitmap(
     dataset: &Table,
     fragment: &Fragment,
 ) -> Result<RoaringBitmap> {

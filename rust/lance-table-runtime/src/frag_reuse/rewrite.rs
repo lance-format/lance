@@ -147,16 +147,21 @@ pub fn legacy_version_transitions(version: &pb_fri::Version) -> Vec<pb_fri::Tran
     version
         .groups
         .iter()
-        .map(|group| pb_fri::Transition {
-            sources: group.old_fragments.clone(),
-            destinations: group.new_fragments.clone(),
-            mapping: Some(pb_fri::transition::Mapping::OrderedCompaction(
-                pb_fri::OrderedCompaction {
-                    changed_row_addrs: group.changed_row_addrs.clone(),
-                },
-            )),
-        })
+        .cloned()
+        .map(legacy_group_transition)
         .collect()
+}
+
+pub(super) fn legacy_group_transition(group: pb_fri::Group) -> pb_fri::Transition {
+    pb_fri::Transition {
+        sources: group.old_fragments,
+        destinations: group.new_fragments,
+        mapping: Some(pb_fri::transition::Mapping::OrderedCompaction(
+            pb_fri::OrderedCompaction {
+                changed_row_addrs: group.changed_row_addrs,
+            },
+        )),
+    }
 }
 
 /// Refuse a bare group of a transition-carrying rewrite by the bare-rewrite

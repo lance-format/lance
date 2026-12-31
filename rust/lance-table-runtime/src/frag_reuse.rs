@@ -20,6 +20,7 @@ pub use clone::{
     relocate_tagged_entry_for_clone,
 };
 pub use coverage::{undeferrable_rewrite_segments, undeferrable_segments_covering};
+pub(crate) use deletions::{FOLDING_BATCH_ROWS, build_transition_mapping_reader};
 pub use deletions::{live_source_row_addrs, normalize_source_fragments};
 pub use rewrite::{
     AddedRecords, build_frag_reuse_rewrite_entry, legacy_version_transitions, records_added_since,

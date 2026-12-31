@@ -34,7 +34,7 @@ use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::manifest::etags_match;
 
-use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
+use super::conflict_resolver::{self, AppendIdempotencyKey, RewriteRowMapping, TransactionRebase};
 use super::index::{
     finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
 };
@@ -564,6 +564,7 @@ pub struct CommitTransactionOptions<'a> {
     pub retry_timeout: Duration,
     pub manifest_naming_scheme: ManifestNamingScheme,
     pub affected_rows: Option<&'a RowAddrTreeMap>,
+    pub(super) rewrite_row_mapping: Option<&'a RewriteRowMapping>,
     inserted_row_count: Option<u64>,
     append_idempotency_key: Option<AppendIdempotencyKey<'a>>,
     pub expected_latest_version: Option<u64>,
@@ -590,6 +591,7 @@ impl<'a> CommitTransactionOptions<'a> {
             retry_timeout: default_commit_retry_timeout(),
             manifest_naming_scheme,
             affected_rows: None,
+            rewrite_row_mapping: None,
             inserted_row_count: None,
             append_idempotency_key: None,
             expected_latest_version: None,
@@ -818,6 +820,8 @@ async fn check_commit_window<'a>(
     read_version: u64,
     transaction: Transaction,
     affected_rows: Option<&'a RowAddrTreeMap>,
+    rewrite_row_mapping: Option<&RewriteRowMapping>,
+    rewrite_had_initial_dest_deletions: bool,
     inserted_row_count: Option<u64>,
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
     identity_fence: Option<&ClusteringIdentityFence>,
@@ -872,7 +876,11 @@ async fn check_commit_window<'a>(
         inserted_row_count,
     )
     .await?
-    .with_read_version_dataset(read_version_dataset);
+    .with_read_version_dataset(read_version_dataset)
+    .with_rewrite_had_initial_dest_deletions(rewrite_had_initial_dest_deletions);
+    if let Some(mapping) = rewrite_row_mapping {
+        rebase = rebase.with_rewrite_row_mapping(mapping.clone());
+    }
     rebase.load_current_lineage(&dataset).await?;
     let seen = other_transactions
         .iter()
@@ -1017,6 +1025,8 @@ pub async fn check_versions_since_read(
         transaction.clone(),
         None,
         None,
+        conflict_resolver::rewrite_has_dest_deletions(&transaction.operation),
+        None,
         None,
         identity_fence.as_ref(),
         history,
@@ -1158,6 +1168,7 @@ async fn commit_transaction_inner(
         retry_timeout,
         mut manifest_naming_scheme,
         affected_rows,
+        rewrite_row_mapping,
         inserted_row_count,
         append_idempotency_key,
         expected_latest_version,
@@ -1267,6 +1278,10 @@ async fn commit_transaction_inner(
     }
 
     let submitted_transaction = transaction;
+    // The next attempt carries any deletion files that this attempt produced.
+    // Only files already present at submission preclude folding.
+    let rewrite_had_initial_dest_deletions =
+        conflict_resolver::rewrite_has_dest_deletions(&submitted_transaction.operation);
     let row_write = affected_rows.is_some()
         && matches!(
             &transaction.operation,
@@ -1349,6 +1364,8 @@ async fn commit_transaction_inner(
                 read_version,
                 transaction,
                 affected_rows,
+                rewrite_row_mapping,
+                rewrite_had_initial_dest_deletions,
                 inserted_row_count,
                 append_idempotency_key,
                 identity_fence.as_ref(),
@@ -1902,6 +1919,8 @@ mod tests {
             pending.clone(),
             None,
             None,
+            false,
+            None,
             None,
             fence.as_ref(),
             None,
@@ -1932,6 +1951,8 @@ mod tests {
             read.version_id(),
             pending,
             None,
+            None,
+            false,
             None,
             None,
             fence.as_ref(),

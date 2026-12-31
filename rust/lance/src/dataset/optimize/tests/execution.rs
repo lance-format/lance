@@ -50,18 +50,11 @@ async fn saved_plan_preserves_concurrent_delete(#[case] is_custom_planner: bool)
         )
         .await
     };
-    let error = result.unwrap_err();
-    assert!(
-        matches!(error, Error::RetryableCommitConflict { .. }),
-        "{error}"
-    );
-    assert!(
-        error
-            .to_string()
-            .contains("preempted by concurrent transaction"),
-        "{error}"
-    );
+    let metrics = result.unwrap();
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(metrics.fragments_added, 1);
     dataset.checkout_latest().await.unwrap();
+    assert_eq!(dataset.fragments().len(), 1);
     assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
     assert_eq!(dataset.count_rows(Some("id = 0".into())).await.unwrap(), 0);
 }

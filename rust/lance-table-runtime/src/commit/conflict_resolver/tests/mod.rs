@@ -23,6 +23,7 @@ mod conflicts;
 mod index_and_config;
 mod messages;
 mod rebase;
+mod rewrite_rebase;
 
 /// Helper function for tests to create UpdateConfig operations using old-style parameters
 #[cfg(test)]

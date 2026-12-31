@@ -5367,10 +5367,9 @@ mod tests {
         assert_eq!(fragments_after, fragments_before);
     }
 
-    /// Post-scan-deletion folding harness: fixture, reserved ids, a prepared
-    /// transition, then an optional delta delete AFTER the row map was
-    /// built. `old_fragments` carries the CURRENT metadata, as the folding
-    /// regime requires.
+    /// The transition keeps the scan-time mapping. The source metadata
+    /// matches the snapshot the job submits, which may already include
+    /// deletions the job folded into the destinations.
     struct FoldingHarness {
         dataset: Dataset,
         read_version: u64,
@@ -5434,61 +5433,23 @@ mod tests {
             .await
     }
 
-    /// Round 10 (1): the genuine concurrency sequence. The job snapshots
-    /// at V and builds its row map; a concurrent delete commits V+1; the
-    /// job's commit from V is rejected by the conflict resolver; the job
-    /// refolds the delta into destination deletion vectors (the recompute
-    /// that lives job-side) and re-commits from V+1, passing exact
-    /// accounting. Scans and translated index queries both exclude the
-    /// folded rows; the ledger digests keep the scan-time counts.
+    /// A stable partition can fold a concurrent delete during rebase or
+    /// submit the same translated offsets from a refreshed snapshot.
+    #[rstest::rstest]
+    #[case::automatic(false)]
+    #[case::manual(true)]
     #[tokio::test]
-    async fn folded_delta_deletions_commit_and_read_correctly() {
-        // Fixture values 0..8; fragment 0 holds 0..4. Parity partition:
-        // destination 0 takes evens, destination 1 takes odds, in scan
-        // order. Deleting values 1 and 2 after the scan translates to
-        // destination 1 offset 0 and destination 0 offset 1.
-        let mut dataset = reader_tests::fixture().await;
-        reserve_fragments(&mut dataset, 30).await;
-        let job_read_version = dataset.manifest.version;
-        let scan_time_fragments: Vec<Fragment> = dataset.fragments().iter().cloned().collect();
-        let (transition, destinations) = reader_tests::prepare(&dataset).await;
-        // The job's complete entry is built from its own snapshot.
-        let job_entry = entry_appending(&dataset, vec![transition.clone()]).await;
-        dataset.delete("i = 1 OR i = 2").await.unwrap();
-
-        // Committing from the job's snapshot is a conflict: the delete
-        // touched a rewritten fragment.
-        let error = crate::dataset::write::CommitBuilder::new(Arc::new(dataset.clone()))
-            .execute(Transaction::new(
-                job_read_version,
-                Operation::Rewrite {
-                    groups: vec![RewriteGroup {
-                        old_fragments: scan_time_fragments,
-                        new_fragments: destinations.clone(),
-                    }],
-                    rewritten_indices: vec![],
-                    frag_reuse_index: Some(job_entry),
-                },
-                None,
-            ))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, Error::RetryableCommitConflict { .. }),
-            "{error}"
-        );
-
-        // Job-side retry: fold the delta and re-commit from the current
-        // version.
-        let mut harness = FoldingHarness {
-            read_version: dataset.manifest.version,
-            old_fragments: dataset.fragments().iter().cloned().collect(),
-            destinations,
-            transition,
-            dataset,
-        };
-        fold_destination(&mut harness, 1, &[0]).await;
-        fold_destination(&mut harness, 0, &[1]).await;
+    async fn folded_delta_deletions_commit_and_read_correctly(#[case] is_manual: bool) {
+        let predicate = "i = 1 OR i = 2";
+        let mut harness = folding_harness(is_manual.then_some(predicate)).await;
+        if is_manual {
+            // Odd rows go to destination 1 and even rows to destination 0.
+            fold_destination(&mut harness, 1, &[0]).await;
+            fold_destination(&mut harness, 0, &[1]).await;
+        } else {
+            let mut writer = harness.dataset.clone();
+            writer.delete(predicate).await.unwrap();
+        }
         let dataset = commit_fold(harness).await.unwrap();
 
         assert_eq!(sorted_values(&dataset).await, vec![0, 3, 4, 5, 6, 7]);
@@ -5507,6 +5468,7 @@ mod tests {
         let ledger = decode_entry(&dataset, &entry).await;
         assert_eq!(ledger.transitions().len(), 1);
         let recorded = &ledger.transitions()[0];
+        assert!(matches!(recorded.mapping(), Mapping::StablePartition(_)));
         assert!(recorded.sources().iter().all(|d| d.num_deleted_rows == 0));
         assert!(
             recorded
@@ -5805,64 +5767,38 @@ mod tests {
         fragment.deletion_file = Some(file);
     }
 
-    /// Round 10b (1): ordered-compaction folding through the genuine
-    /// concurrency sequence. The compaction copies its sources at V, a
-    /// concurrent delete commits V+1, the commit from V is rejected by the
-    /// conflict resolver, and the job folds the delta into the destination
-    /// deletion vector at its compaction-translated offsets and re-commits
-    /// from V+1 -- exact accounting with no extra validation IO.
+    /// Both folding paths must use the ordered-compaction mapping when
+    /// the concurrent delete touches rows from two source fragments.
+    #[rstest::rstest]
+    #[case::automatic(false)]
+    #[case::manual(true)]
     #[tokio::test]
-    async fn oc_folded_delta_deletions_commit_and_read_correctly() {
+    async fn oc_folded_delta_deletions_commit_and_read_correctly(#[case] is_manual: bool) {
         let mut dataset = reader_tests::fixture().await;
         reserve_fragments(&mut dataset, 30).await;
-        let job_read_version = dataset.manifest.version;
-        let scan_time_fragments: Vec<Fragment> = dataset.fragments().iter().cloned().collect();
-        // Values 0..8 in fragments 0 and 1; the compaction output preserves
-        // scan order, so value v lands at destination offset v.
         let (transition, mut destination) = oc_job(&dataset, &[0, 1], 20).await;
-        // The job's complete entry is built from its own snapshot.
-        let job_entry = entry_appending(&dataset, vec![transition.clone()]).await;
-        dataset.delete("i = 1 OR i = 6").await.unwrap();
-
-        let error = crate::dataset::write::CommitBuilder::new(Arc::new(dataset.clone()))
-            .execute(Transaction::new(
-                job_read_version,
-                Operation::Rewrite {
-                    groups: vec![RewriteGroup {
-                        old_fragments: scan_time_fragments,
-                        new_fragments: vec![destination.clone()],
-                    }],
-                    rewritten_indices: vec![],
-                    frag_reuse_index: Some(job_entry),
-                },
-                None,
-            ))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, Error::RetryableCommitConflict { .. }),
-            "{error}"
-        );
-
-        let read_version = dataset.manifest.version;
-        write_dv(&dataset, &mut destination, read_version, &[1, 6]).await;
-        let old_fragments: Vec<Fragment> = dataset.fragments().iter().cloned().collect();
-        let frag_reuse_index = Some(entry_appending(&dataset, vec![transition]).await);
-        let dataset = crate::dataset::write::CommitBuilder::new(Arc::new(dataset))
-            .execute(Transaction::new(
-                read_version,
-                Operation::Rewrite {
-                    groups: vec![RewriteGroup {
-                        old_fragments,
-                        new_fragments: vec![destination],
-                    }],
-                    rewritten_indices: vec![],
-                    frag_reuse_index,
-                },
-                None,
-            ))
-            .await
-            .unwrap();
+        let mut writer = dataset.clone();
+        writer.delete("i = 1 OR i = 6").await.unwrap();
+        if is_manual {
+            dataset = writer;
+            // With no scan-time deletions, value v lands at offset v.
+            write_dv(
+                &dataset,
+                &mut destination,
+                dataset.manifest.version,
+                &[1, 6],
+            )
+            .await;
+        }
+        let dataset = commit_fold(FoldingHarness {
+            read_version: dataset.manifest.version,
+            old_fragments: dataset.fragments().as_ref().clone(),
+            destinations: vec![destination],
+            transition,
+            dataset,
+        })
+        .await
+        .unwrap();
 
         assert_eq!(sorted_values(&dataset).await, vec![0, 2, 3, 4, 5, 7]);
         assert_eq!(dataset.count_rows(None).await.unwrap(), 6);
@@ -5875,13 +5811,12 @@ mod tests {
         let entry = stored_fri(&stored);
         let ledger = decode_entry(&dataset, &entry).await;
         assert_eq!(ledger.transitions().len(), 1);
-        assert!(matches!(
-            ledger.transitions()[0].mapping(),
-            Mapping::OrderedCompaction(_)
-        ));
+        let recorded = &ledger.transitions()[0];
+        assert!(matches!(recorded.mapping(), Mapping::OrderedCompaction(_)));
+        assert!(recorded.sources().iter().all(|d| d.num_deleted_rows == 0));
         assert!(
-            ledger.transitions()[0]
-                .sources()
+            recorded
+                .destinations()
                 .iter()
                 .all(|d| d.num_deleted_rows == 0)
         );

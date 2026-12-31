@@ -2200,14 +2200,7 @@ mod tests {
                 }
                 Step::CompactionAcrossAppend => self.compact_across(Step::Append).await?,
                 Step::CompactionAcrossDelete => {
-                    let error = self
-                        .compact_across(Step::Delete("i % 11 = 0"))
-                        .await
-                        .expect_err("a compaction must not commit over a delete in its fragments");
-                    assert!(
-                        matches!(error, Error::RetryableCommitConflict { .. }),
-                        "{error}"
-                    );
+                    self.compact_across(Step::Delete("i % 11 = 0")).await?;
                 }
             }
             Ok(())

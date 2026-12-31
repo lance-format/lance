@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tracing::{DATASET_COMMITTED_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
@@ -27,7 +29,7 @@ use crate::branch_location::BranchLocation;
 use crate::refs::Refs;
 use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
 
-use super::conflict_resolver::AppendIdempotencyKey;
+use super::conflict_resolver::{AppendIdempotencyKey, RewriteRowMapping};
 use super::create::commit_new_dataset_with_publication;
 use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
@@ -162,6 +164,7 @@ pub struct CommitBuilder<'a> {
     allow_overwrite_rebase: bool,
     retry_timeout: Duration,
     affected_rows: Option<RowAddrTreeMap>,
+    rewrite_row_mapping: Option<RewriteRowMapping>,
     inserted_row_count: Option<u64>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
     append_idempotency_property: Option<String>,
@@ -205,6 +208,7 @@ impl<'a> CommitBuilder<'a> {
             allow_overwrite_rebase: false,
             retry_timeout: default_commit_retry_timeout(),
             affected_rows: None,
+            rewrite_row_mapping: None,
             inserted_row_count: None,
             transaction_properties: None,
             append_idempotency_property: None,
@@ -504,6 +508,20 @@ impl<'a> CommitBuilder<'a> {
     /// used to perform fast conflict resolution.
     pub fn with_affected_rows(mut self, affected_rows: RowAddrTreeMap) -> Self {
         self.affected_rows = Some(affected_rows);
+        self
+    }
+
+    /// Supply the physical row addresses produced by a rewrite so that concurrent
+    /// deletions can follow the rows into their new fragments. Map every source
+    /// row to its reserved destination address, or to `None` for a row already
+    /// deleted at scan time. A tagged transition takes precedence for its group.
+    #[cfg(test)]
+    pub(crate) fn with_change_of_address(self, remap: Arc<RowAddrRemap>) -> Self {
+        self.with_rewrite_row_mapping(RewriteRowMapping::Explicit(remap))
+    }
+
+    pub(crate) fn with_rewrite_row_mapping(mut self, mapping: RewriteRowMapping) -> Self {
+        self.rewrite_row_mapping = Some(mapping);
         self
     }
 
@@ -1353,6 +1371,7 @@ impl<'a> CommitBuilder<'a> {
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key)
                 .with_read_snapshot(self.read_snapshot.as_ref());
+                options.rewrite_row_mapping = self.rewrite_row_mapping.as_ref();
                 options.publication = Some(publication);
                 // Catalog binding and read-snapshot checkout can replace the
                 // caller's handle with the predecessor of the new commit.

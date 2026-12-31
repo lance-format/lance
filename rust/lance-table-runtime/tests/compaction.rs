@@ -375,8 +375,11 @@ async fn distributed_repack_keeps_fragment_addresses_deletions_and_overlays() {
     assert_eq!(system_values(&batch, ROW_ADDR), addresses);
 }
 
+#[rstest]
+#[case::partial(false)]
+#[case::whole_fragment(true)]
 #[tokio::test]
-async fn fresh_coordinator_rejects_rewrite_over_concurrent_delete() {
+async fn fresh_coordinator_handles_concurrent_delete(#[case] whole_fragment: bool) {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let table = write(
@@ -394,23 +397,43 @@ async fn fresh_coordinator_rejects_rewrite_over_concurrent_delete() {
     let task = plan.compaction_tasks().next().unwrap();
     let result = task.execute(&table).await.unwrap();
 
-    delete_offset(&table, 0, 1).await;
+    if whole_fragment {
+        commit(
+            &table,
+            Operation::Delete {
+                updated_fragments: vec![],
+                deleted_fragment_ids: vec![0],
+                predicate: "whole fragment".into(),
+            },
+        )
+        .await;
+    } else {
+        delete_offset(&table, 0, 1).await;
+    }
     let mut latest = Table::open(uri).await.unwrap();
     assert!(latest.version_id() > result.read_version);
-    let error = commit_compaction(&mut latest, vec![result], plan.options())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, Error::RetryableCommitConflict { .. }),
-        "{error}"
-    );
-    assert!(error.to_string().contains("Delete"), "{error}");
+    let outcome = commit_compaction(&mut latest, vec![result], plan.options()).await;
     let reopened = Table::open(uri).await.unwrap();
-    let batch = reopened
-        .take(&[0, 1, 2, 3, 4], reopened.schema())
-        .await
-        .unwrap();
-    assert_eq!(values(&batch), &[0, 2, 3, 4, 5]);
+    if whole_fragment {
+        let error = outcome.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("Delete"), "{error}");
+        let batch = reopened.take(&[0, 1, 2], reopened.schema()).await.unwrap();
+        assert_eq!(values(&batch), &[3, 4, 5]);
+    } else {
+        let metrics = outcome.unwrap();
+        assert_eq!(metrics.fragments_removed, 2);
+        assert_eq!(metrics.fragments_added, 1);
+        assert_eq!(reopened.count_fragments(), 1);
+        let batch = reopened
+            .take(&[0, 1, 2, 3, 4], reopened.schema())
+            .await
+            .unwrap();
+        assert_eq!(values(&batch), &[0, 2, 3, 4, 5]);
+    }
 }
 
 #[rstest]

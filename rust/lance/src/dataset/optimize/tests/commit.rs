@@ -1569,7 +1569,7 @@ async fn assert_indexed_query_matches(uri: &str, filter: &str) {
     assert!(indexed.num_rows() > 0, "the filter must match some rows");
 }
 
-/// The shape reported in #7207: a concurrent DELETE lands before the rewrite
+/// The shape reported in #7207: a concurrent DELETE removes a source before the rewrite
 /// publishes, the retry's conflict check rejects the rewrite, and the index
 /// directory the remap minted is reclaimed while the original index survives.
 #[tokio::test]
@@ -1582,7 +1582,7 @@ async fn test_delete_conflict_reclaims_remapped_index_dir() {
     assert_eq!(before.len(), 1);
     let files_before = list_data_files(uri);
 
-    handler.arm(&dataset, vec![Race::Delete]);
+    handler.arm(&dataset, vec![Race::DeleteWholeFragment]);
     let error = compact_files(&mut dataset, reclaim_options(), None)
         .await
         .expect_err("the DELETE must preempt the rewrite commit");
@@ -1649,7 +1649,7 @@ async fn grouped_compaction_reclaims_output_base_after_commit_conflict() {
         plan_compaction_into_external_base(uri, target.as_str(), handler.clone()).await;
     let files_before = list_data_files(target.as_str());
 
-    handler.arm(&dataset, vec![Race::Delete]);
+    handler.arm(&dataset, vec![Race::DeleteWholeFragment]);
     let error = execute_compaction_plan_with_output_bases(&mut dataset, plan, None)
         .await
         .expect_err("the DELETE must preempt the targeted rewrite commit");
@@ -1835,7 +1835,7 @@ async fn test_custom_remapper_index_dir_survives_preemption() {
     let before = index_dir_names(&dataset).await;
     assert!(before.contains(&owned_uuid.to_string()));
 
-    handler.arm(&dataset, vec![Race::Delete]);
+    handler.arm(&dataset, vec![Race::DeleteWholeFragment]);
     let error = compact_files(&mut dataset, reclaim_options(), Some(remapper))
         .await
         .expect_err("the DELETE must preempt the rewrite commit");
@@ -2363,7 +2363,7 @@ async fn test_v0_rebase_reclaims_restamped_details_dir() {
     let before = reuse_details_dirs(uri);
     assert_eq!(before, HashSet::from([history.uuid.to_string()]));
 
-    handler.arm(&dataset, vec![Race::Append, Race::Delete]);
+    handler.arm(&dataset, vec![Race::Append, Race::DeleteWholeFragment]);
     let error = compact_files(
         &mut dataset,
         CompactionOptions {
@@ -2393,7 +2393,10 @@ async fn test_foreign_rewrite_retry_preserves_dirs_after_absent_conflict() {
     let before = index_dir_names(&dataset).await;
     let files_before = list_data_files(uri);
 
-    handler.arm(&dataset, vec![Race::ConflictWithoutWrite, Race::Delete]);
+    handler.arm(
+        &dataset,
+        vec![Race::ConflictWithoutWrite, Race::DeleteWholeFragment],
+    );
     let error = compact_files(&mut dataset, reclaim_options(), None)
         .await
         .expect_err("the Delete must preempt the retry");

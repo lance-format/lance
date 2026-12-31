@@ -5563,6 +5563,7 @@ dependencies = [
  "log",
  "metrics",
  "metrics-util",
+ "proptest",
  "prost",
  "prost-types",
  "rand 0.9.5",
