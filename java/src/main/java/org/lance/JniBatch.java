@@ -27,9 +27,6 @@ import org.lance.operation.RewriteGroup;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
-import java.lang.reflect.Constructor;
-import java.lang.reflect.ParameterizedType;
-import java.lang.reflect.Type;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -46,58 +43,82 @@ import static java.util.Map.entry;
  * wire order. Record graphs must be acyclic.
  */
 final class JniBatch {
-  // Keep each signature in the field order written by its Rust JavaRecord. The
-  // same entry binds a type at the root and inside other records. New Java
-  // overloads must never change how existing bytes are interpreted.
-  private static final Map<Class<?>, Class<?>[]> SIGNATURES =
+  // The constructor uses the erased type. The decoder also needs the element
+  // types, even when a packager has stripped the class file's Signature attributes.
+  private static final class Field {
+    final Class<?> type;
+    final Class<?>[] arguments;
+
+    Field(Class<?> type, Class<?>... arguments) {
+      this.type = type;
+      this.arguments = arguments;
+    }
+  }
+
+  // Keep each signature in the field order written by its Rust JavaRecord.
+  // Root and nested records share the same binding.
+  private static final Map<Class<?>, Field[]> SIGNATURES =
       Map.ofEntries(
           entry(
               DataFile.class,
-              new Class<?>[] {
-                String.class,
-                int[].class,
-                int[].class,
-                int.class,
-                int.class,
-                Long.class,
-                Integer.class,
-                Long.class
+              new Field[] {
+                new Field(String.class),
+                new Field(int[].class),
+                new Field(int[].class),
+                new Field(int.class),
+                new Field(int.class),
+                new Field(Long.class),
+                new Field(Integer.class),
+                new Field(Long.class)
               }),
           entry(
               DeletionFile.class,
-              new Class<?>[] {
-                long.class,
-                long.class,
-                Long.class,
-                DeletionFileType.class,
-                Integer.class,
-                byte[].class,
-                String.class
+              new Field[] {
+                new Field(long.class),
+                new Field(long.class),
+                new Field(Long.class),
+                new Field(DeletionFileType.class),
+                new Field(Integer.class),
+                new Field(byte[].class),
+                new Field(String.class)
               }),
-          entry(RowIdMeta.class, new Class<?>[] {String.class}),
-          entry(VersionMeta.class, new Class<?>[] {String.class}),
+          entry(RowIdMeta.class, new Field[] {new Field(String.class)}),
+          entry(VersionMeta.class, new Field[] {new Field(String.class)}),
           entry(
               FragmentMetadata.class,
-              new Class<?>[] {
-                int.class,
-                List.class,
-                Long.class,
-                DeletionFile.class,
-                RowIdMeta.class,
-                VersionMeta.class,
-                VersionMeta.class,
-                List.class,
-                Long.class,
-                Map.class,
-                List.class
+              new Field[] {
+                new Field(int.class),
+                new Field(List.class, DataFile.class),
+                new Field(Long.class),
+                new Field(DeletionFile.class),
+                new Field(RowIdMeta.class),
+                new Field(VersionMeta.class),
+                new Field(VersionMeta.class),
+                new Field(List.class, DataFile.class),
+                new Field(Long.class),
+                new Field(Map.class, String.class, String.class),
+                new Field(List.class, DataOverlayFile.class)
               }),
-          entry(IndexFile.class, new Class<?>[] {String.class, long.class, Long.class}),
-          entry(RewriteGroup.class, new Class<?>[] {List.class, List.class}),
-          entry(DataReplacementGroup.class, new Class<?>[] {long.class, DataFile.class}),
+          entry(
+              IndexFile.class,
+              new Field[] {new Field(String.class), new Field(long.class), new Field(Long.class)}),
+          entry(
+              RewriteGroup.class,
+              new Field[] {
+                new Field(List.class, FragmentMetadata.class),
+                new Field(List.class, FragmentMetadata.class)
+              }),
+          entry(
+              DataReplacementGroup.class,
+              new Field[] {new Field(long.class), new Field(DataFile.class)}),
           entry(
               DataOverlayFile.class,
-              new Class<?>[] {DataFile.class, OverlayCoverage.class, long.class}),
-          entry(OverlayCoverage.class, new Class<?>[] {boolean.class, List.class}));
+              new Field[] {
+                new Field(DataFile.class), new Field(OverlayCoverage.class), new Field(long.class)
+              }),
+          entry(
+              OverlayCoverage.class,
+              new Field[] {new Field(boolean.class), new Field(List.class, byte[].class)}));
 
   private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
   private static final MethodType READER = MethodType.methodType(Object.class, JniBatch.class);
@@ -141,44 +162,48 @@ final class JniBatch {
   // Build (cursor) -> new T(readA(cursor), readB(cursor), ...) once per class.
   // Wrap the last parameter first so the outermost reader consumes field zero.
   private static MethodHandle compile(Class<?> type) throws ReflectiveOperationException {
-    Class<?>[] signature = SIGNATURES.get(type);
-    if (signature == null) {
+    Field[] fields = SIGNATURES.get(type);
+    if (fields == null) {
       throw new IllegalArgumentException("No JNI constructor registered for " + type.getName());
     }
-    Constructor<?> ctor = type.getDeclaredConstructor(signature);
-    MethodHandle target = MethodHandles.privateLookupIn(type, LOOKUP).unreflectConstructor(ctor);
-    Type[] params = ctor.getGenericParameterTypes();
-    for (int i = params.length - 1; i >= 0; --i) {
-      MethodHandle field = fieldReader(params[i]);
-      Class<?> result = target.type().parameterType(i);
+    Class<?>[] params = new Class<?>[fields.length];
+    for (int i = 0; i < fields.length; i++) {
+      params[i] = fields[i].type;
+    }
+    MethodHandle target =
+        MethodHandles.privateLookupIn(type, LOOKUP)
+            .findConstructor(type, MethodType.methodType(void.class, params));
+    for (int i = fields.length - 1; i >= 0; --i) {
+      MethodHandle field = fieldReader(fields[i]);
       target =
-          MethodHandles.collectArguments(target, i, field.asType(READER.changeReturnType(result)));
+          MethodHandles.collectArguments(
+              target, i, field.asType(READER.changeReturnType(params[i])));
     }
     // All field readers share the same cursor. No per-row reflection or Object[].
     return MethodHandles.permuteArguments(
-            target, READER.changeReturnType(type), new int[params.length])
+            target, READER.changeReturnType(type), new int[fields.length])
         .asType(READER);
   }
 
-  private static MethodHandle fieldReader(Type type) throws ReflectiveOperationException {
-    if (type instanceof ParameterizedType) {
-      ParameterizedType param = (ParameterizedType) type;
-      if (param.getRawType() == List.class) {
-        Class<?> element = (Class<?>) param.getActualTypeArguments()[0];
-        MethodHandle item =
-            element == byte[].class
-                ? reader("bytes", byte[].class).asType(READER)
-                : READERS.get(element);
-        return bind("list", List.class, MethodHandle.class, item);
-      }
-      if (param.getRawType() == Map.class
-          && param.getActualTypeArguments()[0] == String.class
-          && param.getActualTypeArguments()[1] == String.class) {
-        return reader("metadata", Map.class);
-      }
-      throw new IllegalArgumentException("Unsupported JNI field " + type);
+  private static MethodHandle fieldReader(Field field) throws ReflectiveOperationException {
+    Class<?> cls = field.type;
+    if (cls == List.class && field.arguments.length == 1) {
+      Class<?> element = field.arguments[0];
+      MethodHandle item =
+          element == byte[].class
+              ? reader("bytes", byte[].class).asType(READER)
+              : READERS.get(element);
+      return bind("list", List.class, MethodHandle.class, item);
     }
-    Class<?> cls = (Class<?>) type;
+    if (cls == Map.class
+        && field.arguments.length == 2
+        && field.arguments[0] == String.class
+        && field.arguments[1] == String.class) {
+      return reader("metadata", Map.class);
+    }
+    if (cls == List.class || cls == Map.class || field.arguments.length != 0) {
+      throw new IllegalArgumentException("Unsupported JNI field " + cls.getName());
+    }
     if (cls == int.class) return reader("integer", int.class);
     if (cls == long.class) return reader("number", long.class);
     if (cls == Integer.class) return reader("boxedInt", Integer.class);

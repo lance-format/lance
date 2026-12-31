@@ -15,16 +15,26 @@ package org.lance;
 
 import org.lance.index.IndexFile;
 
+import com.google.common.primitives.Bytes;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.InputStream;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class JniBatchTest {
   private static final class Unregistered {
@@ -47,6 +57,44 @@ class JniBatchTest {
     List<Object> results = new ArrayList<>();
     JniBatch.append(IndexFile.class, bytes.array(), 2, results);
     assertEquals(List.of(new IndexFile(path, Long.MAX_VALUE, 42L), new IndexFile("", 0)), results);
+  }
+
+  @Test
+  void testCollectionsWithoutGenericSignatures(@TempDir Path dir) throws Exception {
+    // Simulate a packager stripping Signature by renaming the class file attribute.
+    String resource = "org/lance/FragmentMetadata.class";
+    byte[] bytes;
+    try (InputStream in = FragmentMetadata.class.getResourceAsStream("/" + resource)) {
+      bytes = in.readAllBytes();
+    }
+    int offset = Bytes.indexOf(bytes, "Signature".getBytes(StandardCharsets.US_ASCII));
+    assertTrue(offset >= 0);
+    bytes[offset] = 'X';
+    Path file = dir.resolve(resource);
+    Files.createDirectories(file.getParent());
+    Files.write(file, bytes);
+
+    URL classes = JniBatch.class.getProtectionDomain().getCodeSource().getLocation();
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {dir.toUri().toURL(), classes}, null)) {
+      Class<?> fragment = loader.loadClass(FragmentMetadata.class.getName());
+      assertEquals(List.class, fragment.getMethod("getFiles").getGenericReturnType());
+      Method read =
+          loader
+              .loadClass(JniBatch.class.getName())
+              .getDeclaredMethod("read", Class.class, byte[].class);
+      read.setAccessible(true);
+      ByteBuffer data = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+      data.putInt(42).putInt(0).put((byte) 1).putLong(32); // id, files, physical rows
+      data.putInt(0)
+          .putInt(0)
+          .put((byte) 0); // four absent records, referenced files, clustering id
+      data.putInt(1).putInt(1).put((byte) 'k').putInt(1).put((byte) 'v');
+      data.putInt(0); // overlays
+      Object result = read.invoke(null, fragment, data.array());
+      assertEquals(Map.of("k", "v"), fragment.getMethod("getMetadata").invoke(result));
+      assertEquals(List.of(), fragment.getMethod("getFiles").invoke(result));
+    }
   }
 
   @Test
