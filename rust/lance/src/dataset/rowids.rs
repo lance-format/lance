@@ -2155,8 +2155,8 @@ mod test {
             "fragments with 300 contiguous holes each should fold into Ranges"
         );
         assert_eq!(
-            dataset.manifest().reader_feature_flags,
-            lance_table::feature_flags::FLAG_STABLE_ROW_IDS,
+            dataset.manifest().reader_feature_word(),
+            lance_table::feature_flags::Feature::StableRowIds.test_mask(),
             "the wire format did not change, so no new reader flag"
         );
 

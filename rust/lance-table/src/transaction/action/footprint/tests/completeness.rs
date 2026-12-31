@@ -20,7 +20,7 @@
 //! - A listed part is now declared, or no longer changes: remove it.
 
 use super::*;
-use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+use crate::feature_flags::Feature;
 
 const WHEN_IT_FAILS: &str = "left: parts changed but not declared; right: those the case \
      lists. See \"When a case fails\" in footprint/tests/completeness.rs";
@@ -48,7 +48,7 @@ fn stable_fixture() -> Manifest {
     for fragment in Arc::make_mut(&mut manifest.fragments) {
         fragment.row_id_meta = Some(inline_row_ids(fragment.id * 3));
     }
-    manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+    *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
     manifest.next_row_id = 6;
     manifest
 }

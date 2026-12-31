@@ -119,7 +119,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
-    use lance_table::feature_flags::FLAG_INLINE_DELETIONS;
+    use lance_table::feature_flags::Feature;
 
     use crate::dataset::WriteParams;
     use crate::index::DatasetIndexExt;
@@ -205,11 +205,11 @@ mod tests {
                 .all(|file| file.is_inline())
         );
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_INLINE_DELETIONS,
+            dataset.manifest.reader_feature_word() & Feature::InlineDeletions.test_mask(),
             0
         );
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_INLINE_DELETIONS,
+            dataset.manifest.writer_feature_word() & Feature::InlineDeletions.test_mask(),
             0
         );
         assert!(
@@ -244,7 +244,7 @@ mod tests {
                     .all(|file| !file.is_inline())
             );
             assert_eq!(
-                dataset.manifest.reader_feature_flags & FLAG_INLINE_DELETIONS,
+                dataset.manifest.reader_feature_word() & Feature::InlineDeletions.test_mask(),
                 0
             );
         }
@@ -318,7 +318,7 @@ mod tests {
             );
         }
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_INLINE_DELETIONS,
+            dataset.manifest.reader_feature_word() & Feature::InlineDeletions.test_mask(),
             0
         );
         assert_eq!(
@@ -413,7 +413,7 @@ mod tests {
         assert!(file.path.is_none());
         assert!(file.is_inline());
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_INLINE_DELETIONS,
+            dataset.manifest.reader_feature_word() & Feature::InlineDeletions.test_mask(),
             0
         );
 

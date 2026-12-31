@@ -1455,8 +1455,8 @@ async fn tagged_table_accepts_overwrite() {
             .is_empty()
     );
     assert_ne!(
-        dataset.manifest.reader_feature_flags
-            & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX,
+        dataset.manifest.reader_feature_word()
+            & lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask(),
         0,
         "the tagged record form is sticky"
     );

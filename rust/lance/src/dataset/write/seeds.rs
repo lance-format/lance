@@ -459,7 +459,7 @@ mod tests {
     use arrow_schema::DataType;
     use bytes::Bytes;
     use lance_index::scalar::zonemap::{ZoneMapSeedVersion, ZoneMapSeedWriter};
-    use lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS;
+    use lance_table::feature_flags::Feature;
 
     /// A seed format that needs no reader support.
     #[derive(Debug)]
@@ -557,16 +557,16 @@ mod tests {
 
     #[test]
     fn test_required_flags_follow_the_seed_format() {
-        assert_eq!(PlainSeedWriter.required_feature_flags(), 0);
+        assert!(PlainSeedWriter.required_features().is_empty());
         let v0 = ZoneMapSeedWriter::new("val", 8, DataType::Int32)
             .unwrap()
             .with_version(ZoneMapSeedVersion::V0);
-        assert_eq!(v0.required_feature_flags(), 0);
+        assert!(v0.required_features().is_empty());
 
         let v1 = ZoneMapSeedWriter::new("val", 8, DataType::Int32)
             .unwrap()
             .with_version(ZoneMapSeedVersion::V1);
-        assert_eq!(v1.required_feature_flags(), FLAG_ZONE_WRITE_SEEDS);
+        assert_eq!(v1.required_features(), &[Feature::ZoneWriteSeeds]);
     }
 
     use std::fmt::{Display, Formatter};

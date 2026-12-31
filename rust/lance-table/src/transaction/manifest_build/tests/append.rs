@@ -2,9 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::feature_flags::{
-    FLAG_LOCAL_FRAGMENT_ALIASES, FLAG_OBJECT_METADATA, FLAG_ROW_ADDR_INDICES, FLAG_STABLE_ROW_IDS,
-};
+use crate::feature_flags::Feature;
 
 #[test]
 fn append_pre_reserved_existing_id_and_legacy_unsorted_or_duplicate_manifests() {
@@ -303,7 +301,7 @@ fn append_row_id_error_precedence_and_manual_feature_flags_parity() {
         write_row_ids(&RowIdSequence::from(0u64..2)).into(),
     ));
     let mut stable_base = make_stable_row_id_manifest(vec![f0]);
-    stable_base.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+    *stable_base.writer_feature_word_mut() = Feature::StableRowIds.mask();
     stable_base.update_max_fragment_id();
 
     let mut row_addr_idx = sample_index_metadata("row_addr_idx");
@@ -328,19 +326,19 @@ fn append_row_id_error_precedence_and_manual_feature_flags_parity() {
     )
     .unwrap();
     assert_eq!(
-        manual_manifest.reader_feature_flags & FLAG_STABLE_ROW_IDS,
+        manual_manifest.reader_feature_word() & Feature::StableRowIds.mask(),
         0
     );
     assert_eq!(
-        manual_manifest.writer_feature_flags & FLAG_ROW_ADDR_INDICES,
+        manual_manifest.writer_feature_word() & Feature::RowAddrIndices.mask(),
         0
     );
     assert_ne!(
-        manual_manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES,
+        manual_manifest.reader_feature_word() & Feature::LocalFragmentAliases.mask(),
         0
     );
     assert_ne!(
-        manual_manifest.writer_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES,
+        manual_manifest.writer_feature_word() & Feature::LocalFragmentAliases.mask(),
         0
     );
 }
@@ -392,9 +390,11 @@ async fn append_combined_indices_blob_v2_range_segments_clustering_and_cache() {
         DataStorageFormat::new(ConcreteFileVersion::V2_0),
         HashMap::new(),
     );
-    base.reader_feature_flags = FLAG_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX;
-    base.writer_feature_flags =
-        FLAG_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX | FLAG_OBJECT_METADATA;
+    *base.reader_feature_word_mut() =
+        Feature::StableRowIds.mask() | Feature::FragmentReuseIndex.mask();
+    *base.writer_feature_word_mut() = Feature::StableRowIds.mask()
+        | Feature::FragmentReuseIndex.mask()
+        | Feature::ObjectMetadata.mask();
     base.next_row_id = 12;
     base.clustering = vec![crate::format::ClusteringDefinition {
         id: 2,
@@ -472,13 +472,27 @@ async fn append_combined_indices_blob_v2_range_segments_clustering_and_cache() {
     assert_eq!(LAST_CLUSTERING_VISITS.with(|cell| cell.get()), 1);
     assert!(out_indices.iter().all(|idx| idx.minor_version == 0));
     for flag in [
-        FLAG_STABLE_ROW_IDS,
-        FLAG_COVERED_INDEX_METADATA,
-        FLAG_FRAGMENT_REUSE_INDEX,
+        Feature::StableRowIds.mask(),
+        Feature::CoveredIndexMetadata.mask(),
+        Feature::FragmentReuseIndex.mask(),
     ] {
-        assert_ne!(next.reader_feature_flags & flag, 0, "reader flag {flag:#x}");
-        assert_ne!(next.writer_feature_flags & flag, 0, "writer flag {flag:#x}");
+        assert_ne!(
+            next.reader_feature_word() & flag,
+            0,
+            "reader flag {flag:#x}"
+        );
+        assert_ne!(
+            next.writer_feature_word() & flag,
+            0,
+            "writer flag {flag:#x}"
+        );
     }
-    assert_ne!(next.writer_feature_flags & FLAG_ROW_ADDR_INDICES, 0);
-    assert_ne!(next.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+    assert_ne!(
+        next.writer_feature_word() & Feature::RowAddrIndices.mask(),
+        0
+    );
+    assert_ne!(
+        next.writer_feature_word() & Feature::ObjectMetadata.mask(),
+        0
+    );
 }

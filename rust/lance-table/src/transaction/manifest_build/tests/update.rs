@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::feature_flags::{FLAG_DELETION_FILES, FLAG_STABLE_ROW_IDS};
+use crate::feature_flags::Feature;
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 
 fn base_update_manifest(stable_row_ids: bool) -> Manifest {
@@ -47,8 +47,8 @@ fn base_update_manifest(stable_row_ids: bool) -> Manifest {
     manifest.version = 2;
     manifest.update_max_fragment_id();
     if stable_row_ids {
-        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
-        manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+        *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
         manifest.next_row_id = 40;
     }
     manifest
@@ -125,7 +125,7 @@ async fn test_update_build_manifest_modes_and_encoded_reuse(
     );
     assert_eq!(cached_fragment_ids(&v3), vec![2, 3]);
     assert_eq!(v3.max_fragment_id, Some(5));
-    assert_ne!(v3.reader_feature_flags & FLAG_DELETION_FILES, 0);
+    assert_ne!(v3.reader_feature_word() & Feature::DeletionFiles.mask(), 0);
     if stable_row_ids {
         assert_eq!(v3.next_row_id, 42);
         assert_eq!(created_at_versions(&v3, 4), vec![1, 1]);

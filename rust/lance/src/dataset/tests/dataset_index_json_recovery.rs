@@ -3056,7 +3056,7 @@ mod zone_coverage_verification {
     use lance_index::scalar::BuiltinIndexType;
     use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
     use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
-    use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    use lance_table::feature_flags::Feature;
     use lance_table::io::deletion::write_deletion_file;
     use roaring::RoaringBitmap;
 
@@ -3445,8 +3445,8 @@ mod zone_coverage_verification {
                         .filter(|i| i.name == name)
                         .for_each(|i| i.fragment_bitmap = compacted.clone());
                     let manifest = Arc::make_mut(&mut ds.manifest);
-                    manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-                    manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+                    *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
+                    *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
                     persist_fixture(&mut ds, all).await;
                 }
             }

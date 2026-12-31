@@ -14,11 +14,7 @@ use lance_core::datatypes::Schema;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_io::storage::Storage;
 use lance_io::utils::tracking_store::IoStats;
-use lance_table::feature_flags::{
-    FLAG_BASE_PATHS, FLAG_DELETION_FILES, FLAG_DISABLE_TRANSACTION_FILE, FLAG_INDEX_MINOR_VERSIONS,
-    FLAG_STABLE_ROW_IDS, FLAG_TABLE_CONFIG, FLAG_ZONE_WRITE_SEEDS, INDEX_MINOR_VERSIONS_KEY,
-    ZONE_WRITE_SEEDS_VERSION_KEY,
-};
+use lance_table::feature_flags::{Feature, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_VERSION_KEY};
 use lance_table::format::{IndexMetadata, Manifest, Transaction as TableTransaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
@@ -303,7 +299,7 @@ async fn published_flags(dataset: &Dataset) -> Result<(u64, u64)> {
 
 #[rstest::rstest]
 #[case::plain(false, 0)]
-#[case::stable_row_ids(true, FLAG_STABLE_ROW_IDS)]
+#[case::stable_row_ids(true, Feature::StableRowIds.test_mask())]
 #[tokio::test]
 async fn published_flags_on_clone_and_restore(
     #[case] enable_stable_row_ids: bool,
@@ -323,11 +319,14 @@ async fn published_flags_on_clone_and_restore(
     assert_eq!(ds.get_fragments().len(), 2);
     assert_eq!(
         published_flags(&ds).await?,
-        (row_id_flag, row_id_flag | FLAG_DISABLE_TRANSACTION_FILE)
+        (
+            row_id_flag,
+            row_id_flag | Feature::DisableTransactionFile.test_mask()
+        )
     );
 
     ds.delete("id = 1").await?;
-    let deleted = row_id_flag | FLAG_DELETION_FILES;
+    let deleted = row_id_flag | Feature::DeletionFiles.test_mask();
     assert_eq!(published_flags(&ds).await?, (deleted, deleted));
     let deleted_version = ds.version_id();
     ds.update_config([
@@ -335,13 +334,13 @@ async fn published_flags_on_clone_and_restore(
         (INDEX_MINOR_VERSIONS_KEY, "true"),
     ])
     .await?;
-    let reader = row_id_flag | FLAG_ZONE_WRITE_SEEDS;
-    let writer = reader | FLAG_INDEX_MINOR_VERSIONS;
+    let reader = row_id_flag | Feature::ZoneWriteSeeds.test_mask();
+    let writer = reader | Feature::IndexMinorVersions.test_mask();
     assert_eq!(
         published_flags(&ds).await?,
         (
-            reader | FLAG_DELETION_FILES,
-            writer | FLAG_TABLE_CONFIG | FLAG_DELETION_FILES
+            reader | Feature::DeletionFiles.test_mask(),
+            writer | Feature::TableConfig.test_mask() | Feature::DeletionFiles.test_mask()
         )
     );
 
@@ -350,7 +349,7 @@ async fn published_flags_on_clone_and_restore(
     assert!(ds.get_fragments().is_empty());
     assert_eq!(
         published_flags(&ds).await?,
-        (reader, writer | FLAG_TABLE_CONFIG)
+        (reader, writer | Feature::TableConfig.test_mask())
     );
     let clone = ds
         .shallow_clone(target.as_str(), ds.version_id(), None)
@@ -358,8 +357,8 @@ async fn published_flags_on_clone_and_restore(
     assert_eq!(
         published_flags(&clone).await?,
         (
-            reader | FLAG_BASE_PATHS,
-            writer | FLAG_TABLE_CONFIG | FLAG_BASE_PATHS
+            reader | Feature::BasePaths.test_mask(),
+            writer | Feature::TableConfig.test_mask() | Feature::BasePaths.test_mask()
         )
     );
 
@@ -369,7 +368,10 @@ async fn published_flags_on_clone_and_restore(
     restored.restore().await?;
     assert_eq!(
         published_flags(&restored).await?,
-        (reader | FLAG_DELETION_FILES, writer | FLAG_DELETION_FILES)
+        (
+            reader | Feature::DeletionFiles.test_mask(),
+            writer | Feature::DeletionFiles.test_mask()
+        )
     );
     Ok(())
 }
@@ -378,14 +380,14 @@ async fn published_flags_on_clone_and_restore(
 #[case::zone_seeds(
     ZONE_WRITE_SEEDS_VERSION_KEY,
     "1",
-    FLAG_ZONE_WRITE_SEEDS,
-    FLAG_TABLE_CONFIG | FLAG_ZONE_WRITE_SEEDS
+    Feature::ZoneWriteSeeds.test_mask(),
+    Feature::TableConfig.test_mask() | Feature::ZoneWriteSeeds.test_mask()
 )]
 #[case::index_minor_versions(
     INDEX_MINOR_VERSIONS_KEY,
     "true",
     0,
-    FLAG_TABLE_CONFIG | FLAG_INDEX_MINOR_VERSIONS
+    Feature::TableConfig.test_mask() | Feature::IndexMinorVersions.test_mask()
 )]
 #[tokio::test]
 async fn published_flags_distinguish_written_and_inherited_config(
@@ -409,7 +411,7 @@ async fn published_flags_distinguish_written_and_inherited_config(
         (INDEX_MINOR_VERSIONS_KEY.into(), "true".into()),
     ]
     .into();
-    manifest.writer_feature_flags = FLAG_TABLE_CONFIG;
+    *manifest.writer_feature_word_mut() = Feature::TableConfig.test_mask();
     let path = ManifestNamingScheme::V2.manifest_path(&root, manifest.version);
     write_manifest_file_to_path(&store, &mut manifest, None, &path, None).await?;
 
@@ -422,7 +424,10 @@ async fn published_flags_distinguish_written_and_inherited_config(
         .execute(vec![batch])
         .await?;
     assert_eq!(ds.get_fragments().len(), 2);
-    assert_eq!(published_flags(&ds).await?, (0, FLAG_TABLE_CONFIG));
+    assert_eq!(
+        published_flags(&ds).await?,
+        (0, Feature::TableConfig.test_mask())
+    );
 
     let target = TempStrDir::default();
     let clone = ds
@@ -431,7 +436,10 @@ async fn published_flags_distinguish_written_and_inherited_config(
     assert_eq!(clone.manifest().config, manifest.config);
     assert_eq!(
         published_flags(&clone).await?,
-        (FLAG_BASE_PATHS, FLAG_BASE_PATHS | FLAG_TABLE_CONFIG)
+        (
+            Feature::BasePaths.test_mask(),
+            Feature::BasePaths.test_mask() | Feature::TableConfig.test_mask()
+        )
     );
 
     // Rewriting just one key opts in to that feature even though neither value changes.

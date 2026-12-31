@@ -11,16 +11,14 @@
 //! metadata it stamps, the validation that runs before it.
 
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
-    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
-    INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY,
-    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
-    apply_local_fragment_alias_flag, apply_row_addr_index_feature_flag,
-    apply_zone_write_seeds_version_config, enable_managed_blobs_for_new_table,
-    ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
-    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
-    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
-    validate_zone_write_seeds_config,
+    AUTO_CLEANUP_INTERVAL_KEY, Feature, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
+    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
+    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
+    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
+    enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
+    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
+    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -334,7 +332,7 @@ fn parent_header_from_files<'a, 'b>(
         next_row_id: manifest.next_row_id,
         field_high_water,
         uses_stable_row_ids: manifest.uses_stable_row_ids(),
-        uses_tagged_frag_reuse: manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX != 0,
+        uses_tagged_frag_reuse: manifest.feature_set().contains(Feature::FragmentReuseIndex),
         clustering: &manifest.clustering,
         max_clustering_id: manifest.max_clustering_id,
         range_segments_enabled: range_segments_enabled(manifest),
@@ -625,7 +623,7 @@ impl Transaction {
             target.max_allocated_field_id = target
                 .max_allocated_field_id
                 .max(current.max_allocated_field_id);
-            target.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+            target.feature_set = target.feature_set.with(&[Feature::NonReusableFieldIds])?;
         }
         // Keep the target's definitions and labels, including labels whose
         // definition has since been dropped. Only the counters move forward.
@@ -1207,8 +1205,7 @@ impl Transaction {
         check_build_preconditions(
             &self.operation,
             current_manifest.map(|manifest| manifest.version),
-            current_manifest
-                .is_some_and(|m| m.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX != 0),
+            current_manifest.is_some_and(|m| m.feature_set().contains(Feature::FragmentReuseIndex)),
             &prepared,
             config,
         )?;
@@ -2193,8 +2190,7 @@ impl Transaction {
         }
 
         if final_indices.iter().any(is_tagged) {
-            manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-            manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+            manifest.feature_set = manifest.feature_set.with(&[Feature::FragmentReuseIndex])?;
         }
 
         if current_manifest.is_none() {
@@ -2203,8 +2199,7 @@ impl Transaction {
         }
 
         if managed_blobs_enabled(&manifest.schema)? {
-            manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
-            manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
+            manifest.feature_set = manifest.feature_set.with(&[Feature::ManagedBlobs])?;
         }
 
         apply_zone_write_seeds_version_config(
@@ -2212,12 +2207,12 @@ impl Transaction {
             writes_zone_write_seeds_version_config(&self.operation),
         )?;
 
-        apply_index_object_metadata_flag(&mut manifest, &final_indices);
+        apply_index_object_metadata_flag(&mut manifest, &final_indices)?;
         apply_index_minor_versions(
             &mut manifest,
             &mut final_indices,
             writes_config_key(&self.operation, INDEX_MINOR_VERSIONS_KEY),
-        );
+        )?;
         if let FinalizationScope::Full(changed_clustering_references) = &scope {
             #[cfg(test)]
             record_clustering_visits(changed_clustering_references.visits());
@@ -2249,7 +2244,7 @@ impl Transaction {
             )));
         }
         manifest.activate_non_reusable_field_ids();
-        manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        manifest.feature_set = manifest.feature_set.with(&[Feature::NonReusableFieldIds])?;
         Ok(())
     }
 
@@ -2468,7 +2463,8 @@ impl Transaction {
                 .unwrap_or(false);
             if !already_active {
                 manifest.activate_non_reusable_field_ids();
-                manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+                manifest.feature_set =
+                    manifest.feature_set.with(&[Feature::NonReusableFieldIds])?;
             }
         }
 
@@ -2507,8 +2503,9 @@ impl Transaction {
             .iter()
             .any(|index| !index.covering_fields.is_empty())
         {
-            manifest.reader_feature_flags |= FLAG_COVERED_INDEX_METADATA;
-            manifest.writer_feature_flags |= FLAG_COVERED_INDEX_METADATA;
+            manifest.feature_set = manifest
+                .feature_set
+                .with(&[Feature::CoveredIndexMetadata])?;
         }
         // Derived the same way. Leaving it unset is the atomic reverse
         // conversion the format asks for: every entry left is in the suffix
@@ -2519,15 +2516,16 @@ impl Transaction {
             .iter()
             .any(IndexMetadata::requires_independent_contract)
         {
-            manifest.reader_feature_flags |= FLAG_INDEPENDENT_COVERING_FIELDS;
-            manifest.writer_feature_flags |= FLAG_INDEPENDENT_COVERING_FIELDS;
+            manifest.feature_set = manifest
+                .feature_set
+                .with(&[Feature::IndependentCoveringFields])?;
         }
         let uses_stable_row_ids = manifest.uses_stable_row_ids();
         for index in indices {
             index.validate_local_fragment_aliases_for_manifest(uses_stable_row_ids)?;
         }
-        apply_row_addr_index_feature_flag(&mut manifest, indices);
-        apply_local_fragment_alias_flag(&mut manifest, indices);
+        apply_row_addr_index_feature_flag(&mut manifest, indices)?;
+        apply_local_fragment_alias_flag(&mut manifest, indices)?;
 
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
 

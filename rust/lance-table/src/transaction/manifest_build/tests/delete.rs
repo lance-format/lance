@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::feature_flags::{FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS, FLAG_STABLE_ROW_IDS};
+use crate::feature_flags::Feature;
 
 fn uniform_ver(rows: u64, version: u64) -> Option<RowDatasetVersionMeta> {
     Some(
@@ -17,8 +17,8 @@ fn uniform_ver(rows: u64, version: u64) -> Option<RowDatasetVersionMeta> {
 fn test_delete_build_manifest_applies_deletion_to_current_fragment() {
     let mut manifest = sample_manifest_with_fragments(0..5);
     manifest.version = 2;
-    manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
-    manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+    *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+    *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
     manifest.next_row_id = 500;
     manifest.clustering = vec![crate::format::ClusteringDefinition {
         id: 7,
@@ -247,7 +247,8 @@ async fn test_delete_build_manifest_reuse_encoded_fragments_flags_and_multi_segm
         (vec![0], 1, Some(3))
     );
     assert_ne!(
-        v2.reader_feature_flags & (FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS),
+        v2.reader_feature_word()
+            & (Feature::DeletionFiles.mask() | Feature::InlineDeletions.mask()),
         0
     );
     assert_eq!(
@@ -281,7 +282,8 @@ async fn test_delete_build_manifest_reuse_encoded_fragments_flags_and_multi_segm
         (vec![0, 2], Some(3), 1)
     );
     assert_eq!(
-        v3.reader_feature_flags & (FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS),
+        v3.reader_feature_word()
+            & (Feature::DeletionFiles.mask() | Feature::InlineDeletions.mask()),
         0
     );
 }

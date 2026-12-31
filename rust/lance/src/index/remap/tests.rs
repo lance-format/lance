@@ -10,7 +10,7 @@ use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_index::scalar::BuiltinIndexType;
 use lance_linalg::distance::DistanceType;
-use lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS;
+use lance_table::feature_flags::Feature;
 use rstest::rstest;
 
 use crate::dataset::transaction::{Operation, Transaction};
@@ -311,7 +311,7 @@ async fn test_remap_index_drops_a_covered_index(#[case] keys_only: bool) {
         .await
         .unwrap();
     assert_eq!(
-        covering_bits(&dataset).0 & FLAG_INDEPENDENT_COVERING_FIELDS != 0,
+        covering_bits(&dataset).0 & Feature::IndependentCoveringFields.test_mask() != 0,
         keys_only,
         "precondition: the committed layout"
     );

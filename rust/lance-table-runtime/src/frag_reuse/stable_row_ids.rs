@@ -2,29 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_core::{Error, Result};
-use lance_table::feature_flags::FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
+pub use lance_table::feature_flags::apply_frag_reuse_with_stable_row_ids_flag;
 use lance_table::format::{IndexMetadata, Manifest};
+pub use lance_table::system_index::frag_reuse::metadata::has_frag_reuse_with_stable_row_ids;
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME, is_frag_reuse_index_entry, metadata::uses_tagged_fri,
 };
-
-/// An empty fragment reuse index counts.
-pub fn has_frag_reuse_with_stable_row_ids(manifest: &Manifest, indices: &[IndexMetadata]) -> bool {
-    manifest.uses_stable_row_ids() && indices.iter().any(is_frag_reuse_index_entry)
-}
-
-pub fn apply_frag_reuse_with_stable_row_ids_flag(
-    manifest: &mut Manifest,
-    indices: &[IndexMetadata],
-) {
-    if has_frag_reuse_with_stable_row_ids(manifest, indices) {
-        manifest.reader_feature_flags |= FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-        manifest.writer_feature_flags |= FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-    } else {
-        manifest.reader_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-        manifest.writer_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-    }
-}
 
 /// Verify the table-format boundary for fragment reuse with stable row ids.
 /// Returns whether the user index implementations must also be checked.

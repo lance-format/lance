@@ -327,7 +327,7 @@ impl TryFrom<pb_actions::AddFragment> for AddFragment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::FLAG_OBJECT_METADATA;
+    use crate::feature_flags::Feature;
     use crate::format::{ClusteringDefinition, IndexMetadata};
     use crate::rowids::version::RowDatasetVersionSequence;
     use crate::rowids::write_row_ids;
@@ -419,10 +419,13 @@ mod tests {
         assert_eq!(minted.metadata, metadata);
         assert_eq!(next.fragments[0], manifest.fragments[0]);
         assert_eq!(
-            next.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            next.writer_feature_word() & Feature::ObjectMetadata.mask() != 0,
             clustering_id.is_some() || has_metadata
         );
-        assert_eq!(next.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+        assert_eq!(
+            next.reader_feature_word() & Feature::ObjectMetadata.mask(),
+            0
+        );
     }
 
     #[test]
