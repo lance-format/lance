@@ -6,16 +6,20 @@
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index::scalar::RowAddrTranslator;
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_derive::async_trait;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::metrics::MetricsCollector;
 use lance_index::scalar::{
     AnyQuery, CreatedIndex, InternalScalarIndexCostEstimate, ScalarIndex, SearchOptions,
@@ -23,13 +27,16 @@ use lance_index::scalar::{
 };
 use lance_index::{Index, IndexType};
 use lance_select::NullableRowAddrSet;
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexDetailsType, IndexMetadata, Manifest};
 use roaring::RoaringBitmap;
 use serde_json::json;
+use tokio::runtime::{Handle, Id as RuntimeId};
 
 use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::scalar::{fetch_index_details, index_details_type_matches};
+use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, open_v0_fri};
+use crate::index::scalar::{
+    fetch_index_details, index_details_type_matches, open_scalar_index_from_metadata,
+};
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 
 /// Query-time view that exposes several physical scalar index segments as a single [`ScalarIndex`].
@@ -62,6 +69,60 @@ pub struct LogicalScalarIndex {
     segment_rows: Vec<u64>,
     coverage: Option<SegmentCoverage>,
     fanout: SegmentFanout,
+}
+
+pub fn next_cache_snapshot() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy)]
+struct BloomQueryCacheKey<'a> {
+    // The deferred I/O scheduler is driven by the runtime that opens the view.
+    runtime: RuntimeId,
+    snapshot: u64,
+    manifest: usize,
+    column: &'a str,
+    name: &'a str,
+}
+
+struct CachedBloomQueryView {
+    // Preserve the allocation identity without retaining the manifest contents.
+    _manifest: Weak<Manifest>,
+    view: Arc<LogicalScalarIndex>,
+}
+
+impl DeepSizeOf for CachedBloomQueryView {
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        self.view.deep_size_of_children(context)
+    }
+}
+
+impl CacheKey for BloomQueryCacheKey<'_> {
+    type ValueType = CachedBloomQueryView;
+
+    fn key(&self) -> Cow<'_, str> {
+        Cow::Owned(format!(
+            "{}:{}:{}:{}:{}",
+            self.runtime, self.snapshot, self.manifest, self.column, self.name
+        ))
+    }
+
+    fn type_name() -> &'static str {
+        "BloomQueryView"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.dataset.bloom-query-view", 2)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_str(&self.runtime.to_string());
+        builder.write_u64(self.snapshot);
+        builder.write_u64(self.manifest as u64);
+        builder.write_str(self.column);
+        builder.write_str(self.name);
+    }
 }
 
 // Keep original ordinals for coverage and metadata. All local bases share a
@@ -852,44 +913,194 @@ pub async fn open_scalar_index_segments_with_physical_rows(
                 .await?
         }
         _ => {
-            let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
-            let mut opened: Vec<_> = fanout
-                .run(|i| {
-                    let index = &indices[i];
-                    async move {
-                        Ok::<_, Error>((
-                            i,
-                            open_or_reuse_scalar_segment(
-                                dataset,
-                                column,
-                                &index.uuid,
-                                metrics,
-                                opened_cache,
-                            )
-                            .await?,
-                        ))
-                    }
-                })
-                .try_collect()
-                .await?;
-            opened.sort_unstable_by_key(|(i, _)| *i);
-            let segments = indices
-                .into_iter()
-                .zip(opened.into_iter().map(|(_, s)| s))
-                .collect();
-            Arc::new(
-                LogicalScalarIndex::with_fanout(
+            if let Some(opened_cache) = opened_cache {
+                // Keep handles from the execution cache within that execution.
+                let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
+                let view = open_logical_segments(
                     dataset,
-                    index_name.to_string(),
-                    column.to_string(),
-                    segments,
+                    column,
+                    index_name,
+                    indices,
+                    LogicalSegmentOpen::ByUuid(Some(opened_cache)),
                     fanout,
+                    metrics,
+                )
+                .await?;
+                return Ok((Arc::new(view), segment_physical_rows));
+            }
+            // Bloom filters already have verified query metadata here.
+            // Reusing it avoids rediscovering every segment by UUID and
+            // opening the stored index listing once per segment.
+            let bloom = indices.iter().all(|segment| {
+                segment.index_details.as_ref().is_some_and(|details| {
+                    IndexDetailsType::from_url(&details.type_url)
+                        == Some(IndexDetailsType::BloomFilter)
+                })
+            });
+            let cache_key = if bloom
+                && segment_uuids.is_none()
+                && fragments.is_none_or(|scope| scope == dataset.fragment_bitmap().as_ref())
+                && dataset.staged_indices.is_none()
+                && dataset.index_cache.capacity_bytes() != Some(0)
+                && !WeakLanceCache::from(&dataset.index_cache)
+                    .shares_backend_with(&dataset.table_state.metadata_cache)
+                && indices.iter().all(|segment| {
+                    segment.fragment_bitmap.is_some() && segment.local_fragment_aliases.is_empty()
+                }) {
+                Handle::try_current()
+                    .ok()
+                    .map(|runtime| BloomQueryCacheKey {
+                        runtime: runtime.id(),
+                        snapshot: dataset.scalar_index_cache_snapshot,
+                        manifest: Arc::as_ptr(&dataset.manifest) as usize,
+                        column,
+                        name: index_name,
+                    })
+            } else {
+                None
+            };
+            if let Some(key) = cache_key
+                && let Some(opened) = dataset.index_cache.get_with_key(&key).await
+            {
+                return Ok((
+                    opened.view.clone() as Arc<dyn ScalarIndex>,
+                    segment_physical_rows,
+                ));
+            }
+            let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
+            let stored = if bloom {
+                Some(load_all_indices(dataset).await?)
+            } else {
+                None
+            };
+            if let Some(key) = cache_key
+                && fanout.local.is_empty()
+                && let Some(stored) = stored.as_deref()
+                && bloom_query_reads_physical_addresses(dataset, stored, metrics).await?
+            {
+                let opened = futures::FutureExt::boxed(dataset.index_cache.get_or_insert_with_key(
+                    key,
+                    || async {
+                        let view = open_logical_segments(
+                            dataset,
+                            column,
+                            index_name,
+                            indices,
+                            LogicalSegmentOpen::FromMetadata(stored),
+                            fanout,
+                            metrics,
+                        )
+                        .await?;
+                        Ok(CachedBloomQueryView {
+                            _manifest: Arc::downgrade(&dataset.manifest),
+                            view: Arc::new(view),
+                        })
+                    },
+                ))
+                .await?;
+                return Ok((
+                    opened.view.clone() as Arc<dyn ScalarIndex>,
+                    segment_physical_rows,
+                ));
+            }
+            Arc::new(
+                open_logical_segments(
+                    dataset,
+                    column,
+                    index_name,
+                    indices,
+                    stored
+                        .as_deref()
+                        .map_or(LogicalSegmentOpen::ByUuid(None), |stored| {
+                            LogicalSegmentOpen::FromMetadata(stored)
+                        }),
+                    fanout,
+                    metrics,
                 )
                 .await?,
             ) as Arc<dyn ScalarIndex>
         }
     };
     Ok((index, segment_physical_rows))
+}
+
+// The budgeted view holds remote lazy handles. Fragment-reuse remappers and
+// local readers keep their existing request lifetime.
+async fn bloom_query_reads_physical_addresses(
+    dataset: &Dataset,
+    stored: &[IndexMetadata],
+    metrics: &dyn MetricsCollector,
+) -> Result<bool> {
+    let Some(fri) = stored
+        .iter()
+        .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
+    else {
+        return Ok(true);
+    };
+    if fri.index_version != 0 {
+        return Ok(false);
+    }
+    let history = open_v0_fri(dataset, fri, metrics).await?;
+    Ok(history.details.versions.is_empty() && history.is_empty())
+}
+
+enum LogicalSegmentOpen<'a> {
+    ByUuid(Option<&'a OpenedScalarIndexCache>),
+    FromMetadata(&'a [IndexMetadata]),
+}
+
+fn open_logical_segments<'a>(
+    dataset: &'a Dataset,
+    column: &'a str,
+    index_name: &'a str,
+    indices: Vec<IndexMetadata>,
+    source: LogicalSegmentOpen<'a>,
+    fanout: SegmentFanout,
+    metrics: &'a dyn MetricsCollector,
+) -> futures::future::BoxFuture<'a, Result<LogicalScalarIndex>> {
+    Box::pin(async move {
+        let mut opened: Vec<_> = fanout
+            .run(|i| {
+                let index = &indices[i];
+                let source = &source;
+                async move {
+                    let opened = match source {
+                        LogicalSegmentOpen::ByUuid(opened_cache) => {
+                            open_or_reuse_scalar_segment(
+                                dataset,
+                                column,
+                                &index.uuid,
+                                metrics,
+                                *opened_cache,
+                            )
+                            .await?
+                        }
+                        LogicalSegmentOpen::FromMetadata(stored) => {
+                            open_scalar_index_from_metadata(
+                                dataset, column, index, stored, None, None, metrics,
+                            )
+                            .await?
+                        }
+                    };
+                    Ok::<_, Error>((i, opened))
+                }
+            })
+            .try_collect()
+            .await?;
+        opened.sort_unstable_by_key(|(i, _)| *i);
+        let segments = indices
+            .into_iter()
+            .zip(opened.into_iter().map(|(_, s)| s))
+            .collect();
+        LogicalScalarIndex::with_fanout(
+            dataset,
+            index_name.to_string(),
+            column.to_string(),
+            segments,
+            fanout,
+        )
+        .await
+    })
 }
 
 #[cfg(test)]
@@ -1210,39 +1421,65 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_open_named_scalar_index_uses_all_zonemap_segments() {
-        let dataset = lance_datagen::gen_batch()
+    async fn segmented_zoned_dataset_with_session(
+        builtin: BuiltinIndexType,
+        index_type: IndexType,
+        session: Option<Arc<crate::session::Session>>,
+    ) -> Dataset {
+        let mut dataset = lance_datagen::gen_batch()
             .col("value", array::step::<Int32Type>())
-            .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(16))
+            .into_ram_dataset_with_params(
+                FragmentCount::from(4),
+                FragmentRowCount::from(16),
+                Some(WriteParams {
+                    max_rows_per_file: 16,
+                    session,
+                    ..Default::default()
+                }),
+            )
             .await
             .unwrap();
-        let mut dataset = dataset;
         let fragments = dataset.get_fragments();
-        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap);
+        let params = ScalarIndexParams::for_builtin(builtin);
         let mut segments = Vec::new();
 
         for fragment in &fragments {
-            let segment =
-                CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::ZoneMap, &params)
-                    .name("value_zonemap".to_string())
-                    .fragments(vec![fragment.id() as u32])
-                    .execute_uncommitted()
-                    .await
-                    .unwrap();
+            let segment = CreateIndexBuilder::new(&mut dataset, &["value"], index_type, &params)
+                .name("value_idx".to_string())
+                .fragments(vec![fragment.id() as u32])
+                .execute_uncommitted()
+                .await
+                .unwrap();
             segments.push(segment);
         }
 
         dataset
-            .commit_existing_index_segments("value_zonemap", "value", segments)
+            .commit_existing_index_segments("value_idx", "value", segments)
             .await
             .unwrap();
+        dataset
+    }
 
-        let committed = dataset.load_indices_by_name("value_zonemap").await.unwrap();
+    async fn segmented_zoned_dataset(builtin: BuiltinIndexType, index_type: IndexType) -> Dataset {
+        segmented_zoned_dataset_with_session(builtin, index_type, None).await
+    }
+
+    #[rstest]
+    #[case::zonemap(BuiltinIndexType::ZoneMap, IndexType::ZoneMap)]
+    #[case::bloom(BuiltinIndexType::BloomFilter, IndexType::BloomFilter)]
+    #[tokio::test]
+    async fn test_open_named_scalar_index_uses_all_zoned_segments(
+        #[case] builtin: BuiltinIndexType,
+        #[case] index_type: IndexType,
+    ) {
+        let mut dataset = segmented_zoned_dataset(builtin, index_type).await;
+        let fragments = dataset.get_fragments();
+
+        let committed = dataset.load_indices_by_name("value_idx").await.unwrap();
         assert_eq!(committed.len(), fragments.len());
 
         let logical =
-            open_named_scalar_index(&dataset, "value", "value_zonemap", &NoOpMetricsCollector)
+            open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
                 .await
                 .unwrap();
         assert_eq!(
@@ -1250,11 +1487,226 @@ mod tests {
             dataset.fragment_bitmap().as_ref().clone()
         );
 
-        let combined_bitmap = scalar_index_fragment_bitmap(&dataset, "value", "value_zonemap")
+        let combined_bitmap = scalar_index_fragment_bitmap(&dataset, "value", "value_idx")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(combined_bitmap, dataset.fragment_bitmap().as_ref().clone());
+
+        let mut scan = dataset.scan();
+        scan.filter("value IN (0, 17, 49)").unwrap();
+        let indexed = scan.try_into_batch().await.unwrap();
+        let flat = scan.use_scalar_index(false).try_into_batch().await.unwrap();
+        let values = |batch: RecordBatch| {
+            let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+            values.sort_unstable();
+            values
+        };
+        let expected = values(flat);
+        assert!(!expected.is_empty());
+        assert_eq!(values(indexed), expected);
+
+        if index_type == IndexType::BloomFilter {
+            let pinned = dataset.clone();
+            let again =
+                open_named_scalar_index(&pinned, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            assert!(Arc::ptr_eq(&logical, &again));
+
+            let rebound = pinned
+                .reconfigure(crate::dataset::DatasetRuntimeConfig {
+                    block_size: Some(128 * 1024),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let reopened =
+                open_named_scalar_index(&rebound, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            assert!(!Arc::ptr_eq(&logical, &reopened));
+
+            let scope = RoaringBitmap::from_iter([fragments[0].id() as u32]);
+            let scoped = open_scalar_index_segments(
+                &dataset,
+                "value",
+                "value_idx",
+                Some(&scope),
+                None,
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+            assert_eq!(scoped.calculate_included_frags().await.unwrap(), scope);
+
+            let extra = arrow_array::record_batch!(("value", Int32, [128])).unwrap();
+            dataset
+                .append(
+                    arrow_array::RecordBatchIterator::new(vec![Ok(extra.clone())], extra.schema()),
+                    None,
+                )
+                .await
+                .unwrap();
+            let latest =
+                open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            assert!(!Arc::ptr_eq(&logical, &latest));
+            let original =
+                open_named_scalar_index(&pinned, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            assert!(Arc::ptr_eq(&logical, &original));
+        }
+    }
+
+    #[test]
+    fn bloom_query_can_read_after_the_opening_runtime_shuts_down() {
+        use lance_index::scalar::{BloomFilterQuery, bloomfilter::BLOOMFILTER_FILENAME};
+        use std::time::Duration;
+        use tokio::runtime::Builder;
+
+        let first = Builder::new_current_thread().enable_all().build().unwrap();
+        let (dataset, first_view) = first.block_on(async {
+            let dataset =
+                segmented_zoned_dataset(BuiltinIndexType::BloomFilter, IndexType::BloomFilter)
+                    .await;
+            let view =
+                open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            let cached =
+                open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            assert!(Arc::ptr_eq(&view, &cached));
+            // Leave the Bloom payload cold so a later probe needs the scheduler.
+            (dataset, view)
+        });
+        drop(first);
+
+        let second = Builder::new_current_thread().enable_all().build().unwrap();
+        second.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let view =
+                    open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                        .await
+                        .unwrap();
+                let store = &dataset.table_state.storage;
+                store.io_stats_incremental();
+                let result = view
+                    .search(
+                        &BloomFilterQuery::Equals(ScalarValue::Int32(Some(0))),
+                        &NoOpMetricsCollector,
+                    )
+                    .await
+                    .unwrap();
+                assert!(result.row_addrs().selected_rows().len().unwrap() > 0);
+                assert!(
+                    store
+                        .io_stats_incremental()
+                        .requests
+                        .iter()
+                        .any(|request| request.path.as_ref().ends_with(BLOOMFILTER_FILENAME))
+                );
+                assert!(!Arc::ptr_eq(&view, &first_view));
+            })
+            .await
+            .expect("a deferred Bloom read should complete on the second runtime");
+        });
+    }
+
+    #[tokio::test]
+    async fn bloom_query_cache_skips_shared_backend_without_leaking() {
+        use crate::session::{CacheSpec, Session};
+        use lance_core::cache::{CacheBackend, QuickCacheBackend};
+        use lance_index::scalar::{BloomFilterQuery, bloomfilter::BLOOMFILTER_FILENAME};
+
+        let weak_backend: Weak<dyn CacheBackend>;
+        {
+            let shared_backend: Arc<dyn CacheBackend> =
+                Arc::new(QuickCacheBackend::with_capacity(16 * 1024 * 1024));
+            weak_backend = Arc::downgrade(&shared_backend);
+            let session = Arc::new(Session::with_cache_backends(
+                CacheSpec::Backend(shared_backend.clone()),
+                CacheSpec::Backend(shared_backend),
+                Default::default(),
+            ));
+            let dataset = segmented_zoned_dataset_with_session(
+                BuiltinIndexType::BloomFilter,
+                IndexType::BloomFilter,
+                Some(session.clone()),
+            )
+            .await;
+
+            // Warm every physical Bloom segment and its cached payload first.
+            let first =
+                open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            let first_result = first
+                .search(
+                    &BloomFilterQuery::Equals(ScalarValue::Int32(Some(17))),
+                    &NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+            assert!(first_result.row_addrs().selected_rows().len().unwrap() > 0);
+            drop(first);
+
+            // Confirm physical segment snapshots remain resident and warm hits
+            // serve subsequent reopens without re-reading bloomfilter.lance.
+            let before = dataset.index_cache.stats().await;
+            assert!(
+                before.num_entries > 0,
+                "physical Bloom snapshots should remain resident in the shared backend"
+            );
+            dataset.table_state.storage.io_stats_incremental();
+
+            // Reopen with all physical segments already warm in the shared backend.
+            let second =
+                open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            let third =
+                open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            assert!(
+                !Arc::ptr_eq(&second, &third),
+                "shared index/metadata cache backends must not cache logical Bloom views"
+            );
+            let warm_result = second
+                .search(
+                    &BloomFilterQuery::Equals(ScalarValue::Int32(Some(49))),
+                    &NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+            assert!(warm_result.row_addrs().selected_rows().len().unwrap() > 0);
+
+            let after = dataset.index_cache.stats().await;
+            assert!(
+                after.hits > before.hits,
+                "warm physical Bloom segments should hit in the shared backend"
+            );
+            assert!(
+                dataset
+                    .table_state
+                    .storage
+                    .io_stats_incremental()
+                    .requests
+                    .iter()
+                    .all(|request| !request.path.as_ref().ends_with(BLOOMFILTER_FILENAME)),
+                "warm physical Bloom reopen and search should not re-read bloomfilter.lance"
+            );
+        }
+
+        assert!(
+            weak_backend.upgrade().is_none(),
+            "shared CacheBackend must be reclaimed once dataset, session, and query handles drop"
+        );
     }
 
     #[rstest]

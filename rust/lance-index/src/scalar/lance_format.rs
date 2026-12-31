@@ -420,7 +420,7 @@ pub struct LanceIndexStore {
     index_dir: Path,
     caller_metadata_cache: Arc<LanceCache>,
     scoped_metadata_cache: Arc<LanceCache>,
-    scheduler: Arc<ScanScheduler>,
+    scheduler: Arc<OnceLock<Arc<ScanScheduler>>>,
     /// Cached file sizes (filename -> size in bytes)
     /// When set, used to avoid HEAD calls when opening files
     // Partition priority views share this immutable map. Cloning all file names
@@ -717,7 +717,7 @@ pub(crate) async fn check_index_file_variable_read_budget(
                     } else {
                         let path = store.index_file_path(doc_path)?;
                         let file_sched = store
-                            .scheduler
+                            .scheduler()
                             .open_file_with_priority(
                                 &path,
                                 store.io_priority,
@@ -1674,15 +1674,13 @@ impl LanceIndexStore {
         metadata_cache: Arc<LanceCache>,
         format_version: ConcreteFileVersion,
     ) -> Self {
-        let scheduler =
-            ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
         let scoped_metadata_cache = Self::scope_metadata_cache(&storage, &metadata_cache);
         Self {
             storage,
             index_dir,
             caller_metadata_cache: metadata_cache,
             scoped_metadata_cache,
-            scheduler,
+            scheduler: Arc::default(),
             file_sizes: Arc::default(),
             file_metadata_sizes: Arc::default(),
             written_metadata_sizes: Arc::default(),
@@ -1698,6 +1696,17 @@ impl LanceIndexStore {
             fts_document_batch_bytes: None,
             upload_memory_cap_bytes: None,
         }
+    }
+
+    fn scheduler(&self) -> &Arc<ScanScheduler> {
+        // Cache hits can bind a store without opening a file. Start the
+        // request's scheduler only when an operation actually needs it.
+        self.scheduler.get_or_init(|| {
+            ScanScheduler::new(
+                self.storage.clone(),
+                SchedulerConfig::max_bandwidth(&self.storage),
+            )
+        })
     }
 
     /// Return whether this store has the default request-free binding for
@@ -1786,7 +1795,7 @@ impl LanceIndexStore {
     /// so index reads share the caller's request concurrency and read-ahead budgets.
     #[doc(hidden)]
     pub fn with_scheduler(mut self, scheduler: Arc<ScanScheduler>) -> Self {
-        self.scheduler = scheduler;
+        self.scheduler = Arc::new(OnceLock::from(scheduler));
         self.has_custom_io_budget = true;
         self
     }
@@ -1796,17 +1805,18 @@ impl LanceIndexStore {
     /// admission by the caller.
     #[doc(hidden)]
     pub fn with_payload_read_budget(mut self, budget: Arc<dyn PayloadReadBudget>) -> Self {
-        if self.scheduler.uses_lite_scheduler() {
+        let scheduler = self.scheduler();
+        if scheduler.uses_lite_scheduler() {
             // Only the standard queue admits payload reads, so a store whose
             // backend prefers the lite queue reads budgeted payloads through
             // a standard one with the same read-ahead budget.
-            self.scheduler = ScanScheduler::new(
+            self.scheduler = Arc::new(OnceLock::from(ScanScheduler::new(
                 self.storage.clone(),
                 SchedulerConfig {
                     use_lite_scheduler: Some(false),
-                    ..SchedulerConfig::new(self.scheduler.io_buffer_size())
+                    ..SchedulerConfig::new(scheduler.io_buffer_size())
                 },
-            );
+            )));
         }
         self.payload_read_budget = Some(budget);
         let no_cache = Arc::new(LanceCache::no_cache());
@@ -1927,7 +1937,7 @@ impl LanceIndexStore {
             path,
             file,
             metadata,
-            scheduler: self.scheduler.clone(),
+            scheduler: self.scheduler().clone(),
         })
     }
 
@@ -1959,7 +1969,7 @@ impl LanceIndexStore {
             return Ok(None);
         };
         let file = self
-            .scheduler
+            .scheduler()
             .open_file_for_ranges(&path)
             .await?
             .with_priority(self.io_priority);
@@ -1979,7 +1989,7 @@ impl LanceIndexStore {
             path,
             file,
             metadata,
-            scheduler: self.scheduler.clone(),
+            scheduler: self.scheduler().clone(),
         }))
     }
 
@@ -1999,7 +2009,7 @@ impl LanceIndexStore {
         };
         let actual_size = reader.size_u64().await?;
         let file = self
-            .scheduler
+            .scheduler()
             .open_reader(reader.into())
             .with_priority(self.io_priority);
         let metadata_file = if let Some(read_size) = self.validated_metadata_read_size(
@@ -3621,7 +3631,7 @@ impl LanceIndexStore {
 
     #[cfg(test)]
     pub(crate) fn scheduler_stats(&self) -> lance_io::scheduler::ScanStats {
-        self.scheduler.stats()
+        self.scheduler().stats()
     }
 
     pub(super) async fn open_bitmap_postings(&self, name: &str) -> Result<OpenedIndexFile> {
@@ -3652,7 +3662,7 @@ impl LanceIndexStore {
             self.storage.open(&path).await?
         };
         let file = self
-            .scheduler
+            .scheduler()
             .open_reader(reader.into())
             .with_priority(self.io_priority);
         let file = match active_index_io_stats() {
@@ -3732,7 +3742,7 @@ impl LanceIndexStore {
             self.record_opened_file_metadata(name, summarize_file_metadata(&metadata));
             let known_size = CachedFileSize::new(metadata.file_size());
             let base_file_scheduler = self
-                .scheduler
+                .scheduler()
                 .open_file_with_priority(&path, self.io_priority, &known_size)
                 .await?;
             let reader = self
@@ -3807,7 +3817,7 @@ impl LanceIndexStore {
                 drop(reader);
                 drop(prefetch_scheduler);
                 let base_file_scheduler = self
-                    .scheduler
+                    .scheduler()
                     .open_reader(inner)
                     .with_priority(self.io_priority);
                 let rebound = self
@@ -3840,7 +3850,7 @@ impl LanceIndexStore {
             .unwrap_or_else(CachedFileSize::unknown);
         let base_file_scheduler = match &self.payload_read_budget {
             Some(budget) => self
-                .scheduler
+                .scheduler()
                 .open_file_with_payload_read_budget(
                     &path,
                     self.io_priority,
@@ -3850,7 +3860,7 @@ impl LanceIndexStore {
                 .await?
                 .with_metadata_read_size(FOOTER_LEN)?,
             None => {
-                self.scheduler
+                self.scheduler()
                     .open_file_with_priority(&path, self.io_priority, &cached_size)
                     .await?
             }
@@ -4170,16 +4180,16 @@ impl IndexStore for LanceIndexStore {
     fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
         // Unlike `with_io_priority`, this cannot share `scheduler`: the budget belongs to the
         // scheduler. The object store underneath is still shared.
+        let mut config = SchedulerConfig::new(bytes);
+        if let Some(scheduler) = self.scheduler.get() {
+            // Preserve a budgeted store's standard queue without opening an unused scheduler.
+            config.use_lite_scheduler = Some(scheduler.uses_lite_scheduler());
+        }
         Arc::new(Self {
-            scheduler: ScanScheduler::new(
+            scheduler: Arc::new(OnceLock::from(ScanScheduler::new(
                 self.storage.clone(),
-                SchedulerConfig {
-                    io_buffer_size_bytes: bytes,
-                    // Keep the queue type: a store with a payload budget must stay on the
-                    // standard queue even if its backend prefers the lite one.
-                    use_lite_scheduler: Some(self.scheduler.uses_lite_scheduler()),
-                },
-            ),
+                config,
+            ))),
             has_custom_io_budget: true,
             ..self.clone()
         })
@@ -4359,6 +4369,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_scheduler_is_shared_and_starts_on_first_read() -> Result<()> {
+        let tempdir = TempDir::default();
+        let (_, store) = concrete_test_store(&tempdir);
+        let view =
+            store.for_index_dir(store.index_dir.clone(), store.caller_metadata_cache.clone());
+        let batch = arrow_array::record_batch!(("values", UInt64, [1, 2, 3]))?;
+        let mut writer = store.new_index_file("values.lance", batch.schema()).await?;
+        writer.write_record_batch(batch.clone()).await?;
+        writer.finish().await?;
+        assert!(store.scheduler.get().is_none());
+        assert!(view.scheduler.get().is_none());
+
+        let reader = view.open_index_file("values.lance").await?;
+        assert_eq!(reader.read_range(0..batch.num_rows(), None).await?, batch);
+        assert!(Arc::ptr_eq(
+            store.scheduler.get().unwrap(),
+            view.scheduler.get().unwrap(),
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cold_index_open_admits_the_footer_even_when_an_ordinary_reader_is_cached() {
         let store = LanceIndexStore::new(
             Arc::new(Storage::memory()),
@@ -4379,13 +4411,13 @@ mod tests {
         let memory = FtsSearchMemory::for_pool(&pool).unwrap();
         let admitted = store.clone().with_payload_read_budget(memory);
         assert!(!store.is_same_storage_binding(&admitted));
-        let before = admitted.scheduler.stats();
+        let before = admitted.scheduler_stats();
         let Err(err) = admitted.open_index_file("docs.lance").await else {
             panic!("the footer read bypassed the request budget");
         };
         assert!(matches!(err, Error::External { .. }), "{err}");
         assert!(err.to_string().contains("FTS search"), "{err}");
-        assert_eq!(admitted.scheduler.stats().iops, before.iops);
+        assert_eq!(admitted.scheduler_stats().iops, before.iops);
         assert_eq!(pool.reserved(), 0);
     }
 
@@ -5242,12 +5274,12 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(250 << 10));
         let budget = FtsSearchMemory::for_pool(&pool).unwrap();
         let store = store.with_payload_read_budget(budget);
-        let before = store.scheduler.stats();
+        let before = store.scheduler_stats();
         let Err(error) = store.open_index_file("docs.lance").await else {
             panic!("the schema parser bypassed the request budget");
         };
         assert!(matches!(error, Error::External { .. }), "{error}");
-        let after = store.scheduler.stats();
+        let after = store.scheduler_stats();
         assert_eq!(after.iops - before.iops, 3, "footer, GBO table, and schema");
         assert!(after.bytes_read - before.bytes_read >= 64 << 10);
         assert_eq!(pool.reserved(), 0);
@@ -6093,14 +6125,14 @@ mod tests {
         let fallback_stats = lance_io::scheduler::IoStats::new();
         let cached_reader = shared.with_io_stats(cached_stats.recorder()).unwrap();
         let fallback_reader = shared.with_io_stats(fallback_stats.recorder()).unwrap();
-        let before = store.scheduler.stats();
+        let before = store.scheduler_stats();
         let (tag, id) = tokio::try_join!(
             cached_reader.read_range(0..1, Some(&["tag"])),
             fallback_reader.read_range(0..1, Some(&["id"])),
         )?;
         assert_eq!(tag.column(0).to_data(), Int32Array::from(vec![7]).to_data());
         assert_eq!(id.column(0).to_data(), ids.slice(0, 1).to_data());
-        let delta = store.scheduler.stats().bytes_read - before.bytes_read;
+        let delta = store.scheduler_stats().bytes_read - before.bytes_read;
         assert!(delta > 0);
         assert_eq!(cached_stats.snapshot().bytes_read, 0);
         assert_eq!(fallback_stats.snapshot().bytes_read, delta);
@@ -6130,7 +6162,7 @@ mod tests {
                     batch.slice(5, 3)
                 );
             }
-            let before = store.scheduler.stats();
+            let before = store.scheduler_stats();
             for wrong_size in [1, size - 1, size + 1, usize::MAX] {
                 let error = store
                     .open_covering_file(name, wrong_size as u64)
@@ -6142,7 +6174,7 @@ mod tests {
                     "{error}"
                 );
             }
-            assert_eq!(store.scheduler.stats().requests, before.requests);
+            assert_eq!(store.scheduler_stats().requests, before.requests);
         }
 
         // A missing size can still serve winners from the actual file on demand.
@@ -6184,10 +6216,10 @@ mod tests {
 
         // Cold open: the footer/schema/column metadata must be read from storage.
         let _ = storage.io_stats_incremental();
-        let sched_before = store.scheduler.stats();
+        let sched_before = store.scheduler_stats();
         let first = store.open_index_file(FILE_NAME).await.unwrap();
         let cold_stats = storage.io_stats_incremental();
-        let sched_after = store.scheduler.stats();
+        let sched_after = store.scheduler_stats();
         assert!(
             cold_stats.read_iops > 0,
             "cold open should read the file tail, got {:?}",
@@ -6198,10 +6230,10 @@ mod tests {
 
         // Warm open through the same store: the cached metadata must be reused
         // and no bytes fetched at all.
-        let sched_before = store.scheduler.stats();
+        let sched_before = store.scheduler_stats();
         let second = store.open_index_file(FILE_NAME).await.unwrap();
         let warm_stats = storage.io_stats_incremental();
-        let sched_after = store.scheduler.stats();
+        let sched_after = store.scheduler_stats();
         assert_eq!(
             warm_stats.read_iops, 0,
             "warm open must not issue reads, got {:?}",
@@ -7764,7 +7796,7 @@ mod tests {
         let file = writer.finish().await?;
         let reader: Arc<dyn IndexReader> = if let Some(bytes) = byte_budget {
             let scheduler = store
-                .scheduler
+                .scheduler()
                 .open_file_with_priority(
                     &store.index_file_path(&file.path)?,
                     store.io_priority,
