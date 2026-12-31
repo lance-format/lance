@@ -3486,7 +3486,7 @@ impl LanceIndexStore {
     }
 
     pub(super) async fn open_bitmap_postings(&self, name: &str) -> Result<OpenedIndexFile> {
-        self.open_index_file_inner(name, None, false).await
+        self.open_index_file_inner(name, None, false, None).await
     }
 
     pub(crate) fn might_have_file(&self, name: &str) -> bool {
@@ -3650,18 +3650,36 @@ impl LanceIndexStore {
         name: &str,
         open_io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
         bind_returned_reader: bool,
+        cached_metadata_source: Option<&LanceCache>,
     ) -> Result<OpenedIndexFile> {
         let (open_io_stats, bind_returned_reader) = match open_io_stats {
             Some(stats) => (Some(stats), bind_returned_reader),
             None => (active_index_io_stats(), false),
         };
         let path = self.index_file_path(name)?;
-        // Use cached file size if available, otherwise unknown (requires HEAD call)
-        let cached_size = self
-            .file_sizes
-            .get(name)
-            .map(|&size| CachedFileSize::new(size))
-            .unwrap_or_else(CachedFileSize::unknown);
+        let metadata_key = IndexFileMetadataKey { path: &path };
+        let unbudgeted_cached_metadata = if self.payload_read_budget.is_none() {
+            self.scoped_metadata_cache.get_with_key(&metadata_key).await
+        } else {
+            None
+        };
+        // Use cached file size if available, otherwise unknown (requires HEAD call).
+        // Under a `PayloadReadBudget`, extract only the `Copy` file size and drop
+        // any `Arc<CachedFileMetadata>` immediately so no uncharged metadata
+        // reference is retained across the asynchronous scheduler open.
+        let cached_size = if let Some(metadata) = &unbudgeted_cached_metadata {
+            CachedFileSize::new(metadata.file_size())
+        } else if let Some(&size) = self.file_sizes.get(name) {
+            CachedFileSize::new(size)
+        } else if let Some(cache) = cached_metadata_source {
+            cache
+                .get_with_key(&metadata_key)
+                .await
+                .map(|metadata| CachedFileSize::new(metadata.file_size()))
+                .unwrap_or_else(CachedFileSize::unknown)
+        } else {
+            CachedFileSize::unknown()
+        };
         let base_file_scheduler = match &self.payload_read_budget {
             Some(budget) => self
                 .scheduler
@@ -3687,15 +3705,38 @@ impl LanceIndexStore {
             batch_size_bytes: self.read_batch_size_bytes,
             ..Default::default()
         };
-        let metadata_key = IndexFileMetadataKey { path: &path };
+
+        // Acquire budgeted cached metadata only AFTER the scheduler open await
+        // has completed so the returned `Arc<CachedFileMetadata>` flows directly
+        // into `try_open_with_file_metadata`'s synchronous budget reservation
+        // without crossing any `.await` point uncharged.
+        let cached_metadata = match unbudgeted_cached_metadata {
+            Some(metadata) => Some(metadata),
+            None => match cached_metadata_source {
+                Some(cache) => cache.get_with_key(&metadata_key).await,
+                None => None,
+            },
+        };
 
         // Fast path: the file's metadata was decoded by an earlier open of this
         // same (immutable) file. Build the reader from it directly so that no
-        // footer/schema/column-metadata bytes are fetched again.
-        if self.payload_read_budget.is_none()
-            && let Some(metadata) = self.scoped_metadata_cache.get_with_key(&metadata_key).await
-        {
-            self.record_opened_file_metadata(name, summarize_file_metadata(&metadata));
+        // footer/schema/column-metadata bytes are fetched again. Under a
+        // `PayloadReadBudget`, `try_open_with_file_metadata` admits and retains
+        // the full cached metadata backing + base-projection schema workspace
+        // before allocation.
+        if let Some(metadata) = cached_metadata {
+            if self.payload_read_budget.is_some() {
+                if metadata.version == ConcreteFileVersion::V1 {
+                    return Err(Error::not_supported(
+                        "legacy index files cannot use admitted payload reads",
+                    ));
+                }
+                if metadata.version != ConcreteFileVersion::V2_2 {
+                    return Err(Error::backpressure(
+                        "admitted index metadata requires the Lance v2.2 layout",
+                    ));
+                }
+            }
             let (reader_scheduler, has_explicit_io_stats) =
                 if bind_returned_reader && open_io_stats.is_some() {
                     (open_file_scheduler, true)
@@ -3711,6 +3752,7 @@ impl LanceIndexStore {
                     has_explicit_io_stats,
                 )
                 .await?;
+            self.record_opened_file_metadata(name, summarize_file_metadata(reader.0.metadata()));
             return Ok(OpenedIndexFile::Current(reader));
         }
 
@@ -3807,7 +3849,7 @@ impl LanceIndexStore {
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<OpenedIndexFile> {
         let bind_returned_reader = io_stats.is_some();
-        self.open_index_file_inner(name, io_stats, bind_returned_reader)
+        self.open_index_file_inner(name, io_stats, bind_returned_reader, None)
             .await
     }
 }
@@ -3821,10 +3863,23 @@ pub(crate) async fn open_index_file_with_io_stats_and_budget_opened(
     if let Some(lance_store) = store.as_any().downcast_ref::<LanceIndexStore>() {
         return match payload_read_budget {
             Some(budget) => {
+                // Reuse already-resident immutable file metadata from an
+                // ordinary cached `LanceIndexStore` while preserving strict
+                // uncached opens for stores that are already budget-isolated.
+                let cached_metadata_source = lance_store
+                    .payload_read_budget
+                    .is_none()
+                    .then_some(lance_store.scoped_metadata_cache.as_ref());
+                let bind_returned_reader = io_stats.is_some();
                 lance_store
                     .clone()
                     .with_payload_read_budget(budget)
-                    .open_index_file_opened(name, io_stats)
+                    .open_index_file_inner(
+                        name,
+                        io_stats,
+                        bind_returned_reader,
+                        cached_metadata_source,
+                    )
                     .await
             }
             None => lance_store.open_index_file_opened(name, io_stats).await,
@@ -3971,7 +4026,7 @@ impl IndexStore for LanceIndexStore {
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        self.open_index_file_inner(name, None, false)
+        self.open_index_file_inner(name, None, false, None)
             .await
             .map(OpenedIndexFile::into_reader)
     }
@@ -3981,7 +4036,7 @@ impl IndexStore for LanceIndexStore {
         name: &str,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
     ) -> Result<Arc<dyn IndexReader>> {
-        self.open_index_file_inner(name, Some(stats), true)
+        self.open_index_file_inner(name, Some(stats), true, None)
             .await
             .map(OpenedIndexFile::into_reader)
     }
@@ -3991,7 +4046,7 @@ impl IndexStore for LanceIndexStore {
         name: &str,
         open_stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
     ) -> Result<Arc<dyn IndexReader>> {
-        self.open_index_file_inner(name, Some(open_stats), false)
+        self.open_index_file_inner(name, Some(open_stats), false, None)
             .await
             .map(OpenedIndexFile::into_reader)
     }
@@ -4172,6 +4227,675 @@ mod tests {
         assert!(err.to_string().contains("FTS search"), "{err}");
         assert_eq!(admitted.scheduler.stats().iops, before.iops);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_sparse_open_reuses_cached_metadata_while_admitting_schema_and_payloads() {
+        let tempdir = TempDir::default();
+        let (storage, base_store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            storage.clone(),
+            base_store.index_dir.clone(),
+            Arc::new(LanceCache::with_capacity(1024 * 1024)),
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(("value", UInt64, [11, 22])).unwrap();
+        let mut writer = store
+            .new_index_file("docs.lance", batch.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(batch.clone()).await.unwrap();
+        writer.finish().await.unwrap();
+
+        // Warm `store.scoped_metadata_cache` through an ordinary open and
+        // establish a positive cold-read IOPS control on the tracked backend.
+        let _ = storage.io_stats_incremental();
+        let ordinary = store.open_index_file("docs.lance").await.unwrap();
+        assert_eq!(ordinary.num_rows(), 2);
+        assert!(
+            storage.io_stats_incremental().read_iops > 0,
+            "cold open must record positive read IOPS on tracked storage"
+        );
+
+        // 1. A zero-byte pool fails closed at open before cloning the cached
+        //    schema projection, with zero storage IOPS and zero leaked bytes.
+        let zero_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
+        let zero_budget = FtsSearchMemory::for_pool(&zero_pool).unwrap();
+        let Err(err) = open_index_file_with_io_stats_and_budget_opened(
+            &store,
+            "docs.lance",
+            None,
+            Some(zero_budget),
+        )
+        .await
+        else {
+            panic!("cached open bypassed the schema projection reservation");
+        };
+        assert!(matches!(err, Error::External { .. }), "{err}");
+        assert!(err.to_string().contains("FTS search"), "{err}");
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
+        assert_eq!(zero_pool.reserved(), 0);
+
+        // 2. Warm, wide-schema `docs.lance` (128 covering columns + 32 KiB
+        //    schema metadata) refuses a cached open when remaining pool
+        //    capacity cannot hold the cloned base-projection schema.
+        let mut wide_fields = vec![Field::new("value", DataType::UInt64, false)];
+        let mut wide_columns: Vec<arrow_array::ArrayRef> =
+            vec![Arc::new(UInt64Array::from(vec![11, 22]))];
+        for i in 0..128 {
+            wide_fields.push(Field::new(format!("cover_{i:03}"), DataType::UInt64, false));
+            wide_columns.push(Arc::new(UInt64Array::from(vec![i as u64, i as u64 + 1])));
+        }
+        let wide_schema = Arc::new(ArrowSchema::new_with_metadata(
+            wide_fields,
+            HashMap::from([("wide_meta".to_string(), "m".repeat(32 << 10))]),
+        ));
+        let wide_batch = RecordBatch::try_new(wide_schema.clone(), wide_columns).unwrap();
+        let mut wide_writer = store
+            .new_index_file("wide_docs.lance", wide_schema)
+            .await
+            .unwrap();
+        wide_writer.write_record_batch(wide_batch).await.unwrap();
+        wide_writer.finish().await.unwrap();
+        let _ = storage.io_stats_incremental();
+        let wide_ordinary = store.open_index_file("wide_docs.lance").await.unwrap();
+        let wide_schema_bytes = wide_ordinary.schema().deep_size_of();
+        assert!(wide_schema_bytes >= 32 << 10);
+        assert!(
+            storage.io_stats_incremental().read_iops > 0,
+            "cold wide open must record positive read IOPS on tracked storage"
+        );
+
+        let tight_wide_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(wide_schema_bytes));
+        let tight_wide_budget = FtsSearchMemory::for_pool(&tight_wide_pool).unwrap();
+        let Err(err) = open_index_file_with_io_stats_and_budget_opened(
+            &store,
+            "wide_docs.lance",
+            None,
+            Some(tight_wide_budget),
+        )
+        .await
+        else {
+            panic!("wide cached open bypassed base-projection budget");
+        };
+        assert!(matches!(err, Error::External { .. }), "{err}");
+        assert!(err.to_string().contains("FTS search"), "{err}");
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
+        assert_eq!(tight_wide_pool.reserved(), 0);
+
+        // 3. Under an ample pool, cached open performs zero metadata I/O,
+        //    retains the base-projection reservation across reader lifetime,
+        //    admits payload reads, and releases all reservations on drop.
+        let ample_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let ample_budget = FtsSearchMemory::for_pool(&ample_pool).unwrap();
+        let ample_opened = open_index_file_with_io_stats_and_budget_opened(
+            &store,
+            "wide_docs.lance",
+            None,
+            Some(ample_budget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
+        let open_reserved = ample_pool.reserved();
+        assert!(open_reserved >= wide_schema_bytes);
+        let read = ample_opened
+            .as_reader()
+            .read_range(0..2, Some(&["value"]))
+            .await
+            .unwrap();
+        assert!(
+            storage.io_stats_incremental().read_iops > 0,
+            "successful payload read must record positive read IOPS and drain stats"
+        );
+        assert_eq!(read.num_columns(), 1);
+        assert_eq!(
+            read.column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[11, 22]
+        );
+        assert!(ample_pool.reserved() > open_reserved);
+        drop(read);
+        assert_eq!(ample_pool.reserved(), open_reserved);
+        drop(ample_opened);
+        assert_eq!(ample_pool.reserved(), 0);
+
+        // 4. A pool sized only for the base-projection open admits the cached
+        //    open with zero IOPS, refuses the subsequent payload read with
+        //    zero payload IOPS, and releases cleanly on drop.
+        let open_only_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(open_reserved));
+        let open_only_budget = FtsSearchMemory::for_pool(&open_only_pool).unwrap();
+        let open_only_reader = open_index_file_with_io_stats_and_budget_opened(
+            &store,
+            "wide_docs.lance",
+            None,
+            Some(open_only_budget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
+        assert_eq!(open_only_pool.reserved(), open_reserved);
+        let err = open_only_reader
+            .as_reader()
+            .read_range(0..2, Some(&["value"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::External { .. }), "{err}");
+        assert!(err.to_string().contains("FTS search"), "{err}");
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
+        drop(open_only_reader);
+        assert_eq!(open_only_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_sparse_open_pins_cached_metadata_across_eviction_and_detached_decode() {
+        let tempdir = TempDir::default();
+        let (storage, base_store) = concrete_test_store(&tempdir);
+        let mut store = LanceIndexStore::with_format_version(
+            storage.clone(),
+            base_store.index_dir.clone(),
+            Arc::new(LanceCache::with_capacity(4 << 20)),
+            ConcreteFileVersion::V2_2,
+        );
+        store.write_buffer_size = Some(1024);
+
+        // Build a narrow-schema V2.2 file with many pages so decoded column /
+        // page metadata dominates the tiny 1-column schema.
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "value",
+            DataType::UInt64,
+            false,
+        )]));
+        let mut writer = store
+            .new_index_file("many_pages.lance", schema.clone())
+            .await
+            .unwrap();
+        for page_idx in 0..64u64 {
+            let values: Vec<u64> = (0..256u64).map(|i| page_idx * 1000 + i).collect();
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(UInt64Array::from(values))])
+                    .unwrap();
+            writer.write_record_batch(batch).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+
+        let _ = storage.io_stats_incremental();
+        let ordinary = store.open_index_file("many_pages.lance").await.unwrap();
+        assert_eq!(ordinary.num_rows(), 64 * 256);
+        assert!(
+            storage.io_stats_incremental().read_iops > 0,
+            "cold many-page open must record positive read IOPS on tracked storage"
+        );
+        let metadata_key = IndexFileMetadataKey {
+            path: &store.index_file_path("many_pages.lance").unwrap(),
+        };
+        let cached_meta = store
+            .scoped_metadata_cache
+            .get_with_key(&metadata_key)
+            .await
+            .expect("ordinary open warms scoped_metadata_cache");
+        assert!(
+            cached_meta.column_infos[0].page_infos.len() >= 32,
+            "expected many pages, got {}",
+            cached_meta.column_infos[0].page_infos.len()
+        );
+        let schema_bytes = cached_meta.file_schema.deep_size_of();
+        let metadata_bytes = cached_meta.deep_size_of();
+        assert!(
+            metadata_bytes > schema_bytes * 6,
+            "expected many-page metadata ({metadata_bytes}) to dominate narrow schema ({schema_bytes})"
+        );
+
+        // A pool that fits the narrow schema copies (4x schema) but cannot pin
+        // the many-page CachedFileMetadata backing must refuse at open with 0 IOPS.
+        let schema_only_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(schema_bytes * 4));
+        let schema_only_budget = FtsSearchMemory::for_pool(&schema_only_pool).unwrap();
+        let Err(err) = open_index_file_with_io_stats_and_budget_opened(
+            &store,
+            "many_pages.lance",
+            None,
+            Some(schema_only_budget),
+        )
+        .await
+        else {
+            panic!("cached open did not reserve full CachedFileMetadata backing");
+        };
+        assert!(matches!(err, Error::External { .. }), "{err}");
+        assert!(err.to_string().contains("FTS search"), "{err}");
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
+        assert_eq!(schema_only_pool.reserved(), 0);
+
+        // Under an ample pool, cached open pins full metadata backing with zero
+        // metadata I/O. Evicting the cache entry and dropping both the reader
+        // and original batch still keeps the metadata reservation alive while
+        // a detached decoded slice lives, then releases cleanly to 0 on drop.
+        let ample_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let ample_budget = FtsSearchMemory::for_pool(&ample_pool).unwrap();
+        let opened = open_index_file_with_io_stats_and_budget_opened(
+            &store,
+            "many_pages.lance",
+            None,
+            Some(ample_budget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
+        let open_reserved = ample_pool.reserved();
+        assert!(
+            open_reserved >= metadata_bytes,
+            "expected open reservation ({open_reserved}) >= CachedFileMetadata size ({metadata_bytes})"
+        );
+
+        // Evict the metadata cache while the budgeted reader is active.
+        drop(cached_meta);
+        drop(ordinary);
+        store.scoped_metadata_cache.clear().await;
+        assert!(
+            store
+                .scoped_metadata_cache
+                .get_with_key(&metadata_key)
+                .await
+                .is_none()
+        );
+        assert_eq!(ample_pool.reserved(), open_reserved);
+
+        let batch = opened
+            .as_reader()
+            .read_range(10..14, Some(&["value"]))
+            .await
+            .unwrap();
+        let detached = batch.column(0).slice(1, 2);
+        assert_eq!(
+            detached.as_primitive::<UInt64Type>().values().as_ref(),
+            &[11, 12]
+        );
+        let with_decode = ample_pool.reserved();
+        assert!(with_decode > open_reserved);
+
+        // Drop the reader and source batch; the detached slice must keep both
+        // the decode reservation and the pinned metadata reservation alive.
+        drop(batch);
+        drop(opened);
+        assert!(
+            ample_pool.reserved() >= open_reserved,
+            "detached decode lease dropped metadata reservation after eviction: {} < {}",
+            ample_pool.reserved(),
+            open_reserved
+        );
+
+        drop(detached);
+        assert_eq!(ample_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_sparse_open_accounts_for_compact_all_null_page_vec_capacity() {
+        let tempdir = TempDir::default();
+        let (storage, base_store) = concrete_test_store(&tempdir);
+        let mut store = LanceIndexStore::with_format_version(
+            storage.clone(),
+            base_store.index_dir.clone(),
+            Arc::new(LanceCache::with_capacity(8 << 20)),
+            ConcreteFileVersion::V2_2,
+        );
+        store.write_buffer_size = Some(1);
+
+        // Write 513 pages of 64 rows each (immediately above the 512 Vec growth
+        // boundary) across three covering columns:
+        // - `cover_nulls`: compact all-null ConstantLayout pages with empty
+        //   per-page `Arc<[(u64, u64)]>` slices and `cm.pages.capacity() >= 1024`.
+        // - `cover_rle`: repetitive wide UInt64 runs that encode as V2.2 RLE
+        //   MiniBlock pages (boxed `Rle` + two boxed child encodings).
+        // - `cover_const`: constant inline UInt64 pages promoted via an
+        //   ordinary read so `Bytes` allocates its 3-word `Shared` header.
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("cover_nulls", DataType::UInt64, true),
+            Field::new("cover_rle", DataType::UInt64, false),
+            Field::new("cover_const", DataType::UInt64, false),
+        ]));
+        let mut rle_values = Vec::with_capacity(64);
+        rle_values.extend(std::iter::repeat_n(0x1111_2222_3333_4444_u64, 32));
+        rle_values.extend(std::iter::repeat_n(0x5555_6666_7777_8888_u64, 32));
+        let mixed_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::new_null(64)),
+                Arc::new(UInt64Array::from(rle_values)),
+                Arc::new(UInt64Array::from(vec![0xDEAD_BEEF_CAFE_BABE_u64; 64])),
+            ],
+        )
+        .unwrap();
+        let mut writer = store
+            .new_index_file("compact_null_pages.lance", schema)
+            .await
+            .unwrap();
+        for _ in 0..513 {
+            writer
+                .write_record_batch(mixed_batch.clone())
+                .await
+                .unwrap();
+        }
+        writer.finish().await.unwrap();
+
+        let _ = storage.io_stats_incremental();
+        let ordinary = store
+            .open_index_file("compact_null_pages.lance")
+            .await
+            .unwrap();
+        assert_eq!(ordinary.num_rows(), 513 * 64);
+        assert!(
+            storage.io_stats_incremental().read_iops > 0,
+            "cold mixed open must record positive read IOPS on tracked storage"
+        );
+        // Perform an ordinary read across the inline constant pages so
+        // `Bytes::clone` promotes their buffers to 3-word `Shared` headers.
+        let const_warmup = ordinary
+            .read_range(0..(513 * 64), Some(&["cover_const"]))
+            .await
+            .unwrap();
+        assert_eq!(const_warmup.num_rows(), 513 * 64);
+        drop(const_warmup);
+        let _ = storage.io_stats_incremental();
+
+        let metadata_key = IndexFileMetadataKey {
+            path: &store.index_file_path("compact_null_pages.lance").unwrap(),
+        };
+        let cached_meta = store
+            .scoped_metadata_cache
+            .get_with_key(&metadata_key)
+            .await
+            .expect("ordinary open warms scoped_metadata_cache");
+
+        // Verify the real V2.2 fixture produces compact all-null pages above
+        // the 512 capacity growth boundary, RLE MiniBlock pages, and inline constants.
+        let null_cm = &cached_meta.column_metadatas[0];
+        assert_eq!(null_cm.pages.len(), 513);
+        assert!(
+            null_cm.pages.capacity() >= 1024,
+            "expected prost repeated page decode capacity >= 1024, got {}",
+            null_cm.pages.capacity()
+        );
+        assert!(
+            null_cm
+                .pages
+                .iter()
+                .all(|page| page.buffer_offsets.is_empty() && page.buffer_sizes.is_empty()),
+            "expected compact constant all-null pages with zero payload buffers"
+        );
+
+        use lance_encoding::decoder::{ColumnInfo, PageEncoding, PageInfo};
+        use lance_encoding::format::metadata as enc_meta;
+        use lance_file::format::pbfile;
+        use prost::Message;
+
+        let mut saw_rle_page = false;
+        let mut saw_inline_const_page = false;
+        fn compressive_boxes_lower_bound(enc: &enc_meta::CompressiveEncoding) -> usize {
+            use enc_meta::compressive_encoding::Compression;
+            let opt_boxed = |child: &Option<Box<enc_meta::CompressiveEncoding>>| {
+                child.as_deref().map_or(0, |inner| {
+                    size_of::<enc_meta::CompressiveEncoding>()
+                        + compressive_boxes_lower_bound(inner)
+                })
+            };
+            match &enc.compression {
+                Some(Compression::Rle(v)) => {
+                    size_of::<enc_meta::Rle>() + opt_boxed(&v.values) + opt_boxed(&v.run_lengths)
+                }
+                Some(Compression::Dictionary(v)) => {
+                    size_of::<enc_meta::Dictionary>() + opt_boxed(&v.indices) + opt_boxed(&v.items)
+                }
+                Some(Compression::Fsst(v)) => {
+                    size_of::<enc_meta::Fsst>() + v.symbol_table.len() + opt_boxed(&v.values)
+                }
+                Some(Compression::Variable(v)) => {
+                    size_of::<enc_meta::Variable>() + opt_boxed(&v.offsets)
+                }
+                Some(Compression::General(v)) => {
+                    size_of::<enc_meta::General>() + opt_boxed(&v.values)
+                }
+                Some(Compression::FixedSizeList(v)) => {
+                    size_of::<enc_meta::FixedSizeList>() + opt_boxed(&v.values)
+                }
+                Some(Compression::PackedStruct(v)) => {
+                    size_of::<enc_meta::PackedStruct>()
+                        + v.bits_per_value.capacity() * size_of::<u64>()
+                        + opt_boxed(&v.values)
+                }
+                Some(Compression::MonotonicDelta(v)) => {
+                    size_of::<enc_meta::MonotonicDelta>() + opt_boxed(&v.deltas)
+                }
+                Some(Compression::AxisDelta(v)) => {
+                    size_of::<enc_meta::AxisDelta>() + opt_boxed(&v.values)
+                }
+                Some(Compression::Pcodec(v)) => {
+                    size_of::<enc_meta::Pcodec>() + opt_boxed(&v.values)
+                }
+                _ => 0,
+            }
+        }
+
+        // Compute an independent backing-size lower bound directly from live
+        // Vec capacities, per-slice Arc headers, 3-word Bytes Shared headers,
+        // and nested Box allocations (without `CachedFileMetadata::deep_size_of()`).
+        let arc_hdr = 2 * size_of::<usize>();
+        let bytes_shared_hdr = 3 * size_of::<usize>();
+        let null_pb_backing: usize = null_cm.pages.capacity()
+            * size_of::<pbfile::column_metadata::Page>()
+            + null_cm
+                .pages
+                .iter()
+                .map(
+                    |page| match page.encoding.as_ref().and_then(|e| e.location.as_ref()) {
+                        Some(pbfile::encoding::Location::Direct(direct)) => {
+                            direct.encoding.capacity()
+                        }
+                        _ => 0,
+                    },
+                )
+                .sum::<usize>();
+        assert!(
+            null_pb_backing > null_cm.encoded_len() * 4,
+            "compact all-null page backing ({null_pb_backing}) must exceed 4x wire proxy ({})",
+            null_cm.encoded_len() * 4
+        );
+
+        let total_pb_backing: usize = cached_meta.column_metadatas.capacity()
+            * size_of::<pbfile::ColumnMetadata>()
+            + cached_meta
+                .column_metadatas
+                .iter()
+                .map(|cm| {
+                    let col_enc = cm.encoding.as_ref().map_or(0, |e| match &e.location {
+                        Some(pbfile::encoding::Location::Direct(d)) => d.encoding.capacity(),
+                        _ => 0,
+                    });
+                    let pages_children: usize = cm
+                        .pages
+                        .iter()
+                        .map(|page| {
+                            let enc = page.encoding.as_ref().map_or(0, |e| match &e.location {
+                                Some(pbfile::encoding::Location::Direct(d)) => {
+                                    d.encoding.capacity()
+                                }
+                                _ => 0,
+                            });
+                            page.buffer_offsets.capacity() * size_of::<u64>()
+                                + page.buffer_sizes.capacity() * size_of::<u64>()
+                                + enc
+                        })
+                        .sum();
+                    col_enc
+                        + cm.buffer_offsets.capacity() * size_of::<u64>()
+                        + cm.buffer_sizes.capacity() * size_of::<u64>()
+                        + cm.pages.capacity() * size_of::<pbfile::column_metadata::Page>()
+                        + pages_children
+                })
+                .sum::<usize>();
+
+        let total_col_infos_backing: usize = cached_meta.column_infos.capacity()
+            * size_of::<Arc<ColumnInfo>>()
+            + cached_meta
+                .column_infos
+                .iter()
+                .map(|col| {
+                    let pages_bytes: usize = col
+                        .page_infos
+                        .iter()
+                        .map(|page| {
+                            let enc_bytes = match &page.encoding {
+                                PageEncoding::Structural(layout) => {
+                                    let nested = match &layout.layout {
+                                        Some(enc_meta::page_layout::Layout::MiniBlockLayout(v)) => {
+                                            if matches!(
+                                                v.value_compression
+                                                    .as_ref()
+                                                    .and_then(|c| c.compression.as_ref()),
+                                                Some(
+                                                    enc_meta::compressive_encoding::Compression::Rle(_)
+                                                )
+                                            ) {
+                                                saw_rle_page = true;
+                                            }
+                                            v.layers.capacity() * size_of::<i32>()
+                                                + v.rep_compression
+                                                    .as_ref()
+                                                    .map_or(0, compressive_boxes_lower_bound)
+                                                + v.def_compression
+                                                    .as_ref()
+                                                    .map_or(0, compressive_boxes_lower_bound)
+                                                + v.value_compression
+                                                    .as_ref()
+                                                    .map_or(0, compressive_boxes_lower_bound)
+                                                + v.dictionary
+                                                    .as_ref()
+                                                    .map_or(0, compressive_boxes_lower_bound)
+                                        }
+                                        Some(enc_meta::page_layout::Layout::FullZipLayout(v)) => {
+                                            v.layers.capacity() * size_of::<i32>()
+                                                + v.value_compression
+                                                    .as_ref()
+                                                    .map_or(0, compressive_boxes_lower_bound)
+                                        }
+                                        Some(enc_meta::page_layout::Layout::ConstantLayout(v)) => {
+                                            let inline = v.inline_value.as_ref().map_or(0, |b| {
+                                                if b.is_empty() {
+                                                    0
+                                                } else {
+                                                    saw_inline_const_page = true;
+                                                    bytes_shared_hdr + b.len()
+                                                }
+                                            });
+                                            v.layers.capacity() * size_of::<i32>() + inline
+                                        }
+                                        _ => 0,
+                                    };
+                                    size_of::<enc_meta::PageLayout>() + nested
+                                }
+                                _ => 0,
+                            };
+                            arc_hdr
+                                + page.buffer_offsets_and_sizes.len() * size_of::<(u64, u64)>()
+                                + enc_bytes
+                        })
+                        .sum();
+                    arc_hdr
+                        + size_of::<ColumnInfo>()
+                        + arc_hdr
+                        + col.page_infos.len() * size_of::<PageInfo>()
+                        + arc_hdr
+                        + col.buffer_offsets_and_sizes.len() * size_of::<(u64, u64)>()
+                        + pages_bytes
+                })
+                .sum::<usize>();
+        assert!(
+            saw_rle_page,
+            "expected repetitive UInt64 fixture to emit V2.2 RLE pages"
+        );
+        assert!(
+            saw_inline_const_page,
+            "expected constant UInt64 fixture to emit inline ConstantLayout pages"
+        );
+
+        let independent_lower_bound = arc_hdr
+            + size_of::<lance_file::reader::CachedFileMetadata>()
+            + arc_hdr
+            + size_of::<lance_core::datatypes::Schema>()
+            + total_pb_backing
+            + total_col_infos_backing;
+        let _ = storage.io_stats_incremental();
+
+        // A pool one byte shy of the independent backing lower bound must
+        // refuse the cached open with zero storage IOPS and zero leaked bytes.
+        let undersized_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(independent_lower_bound - 1));
+        let undersized_budget = FtsSearchMemory::for_pool(&undersized_pool).unwrap();
+        let Err(err) = open_index_file_with_io_stats_and_budget_opened(
+            &store,
+            "compact_null_pages.lance",
+            None,
+            Some(undersized_budget),
+        )
+        .await
+        else {
+            panic!("cached open undercounted compact/RLE/inline-const page backing");
+        };
+        assert!(matches!(err, Error::External { .. }), "{err}");
+        assert!(err.to_string().contains("FTS search"), "{err}");
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
+        assert_eq!(undersized_pool.reserved(), 0);
+
+        // Under an ample pool, cached open reserves at least the independent
+        // lower bound with 0 IOPS and holds it across cache eviction until drop.
+        let ample_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let ample_budget = FtsSearchMemory::for_pool(&ample_pool).unwrap();
+        let opened = open_index_file_with_io_stats_and_budget_opened(
+            &store,
+            "compact_null_pages.lance",
+            None,
+            Some(ample_budget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
+        let open_reserved = ample_pool.reserved();
+        assert!(
+            open_reserved >= independent_lower_bound,
+            "open reservation ({open_reserved}) fell below independent backing lower bound ({independent_lower_bound})"
+        );
+
+        drop(cached_meta);
+        drop(ordinary);
+        store.scoped_metadata_cache.clear().await;
+        assert_eq!(ample_pool.reserved(), open_reserved);
+        let read = opened
+            .as_reader()
+            .read_range(0..4, Some(&["cover_nulls", "cover_rle", "cover_const"]))
+            .await
+            .unwrap();
+        assert_eq!(read.num_rows(), 4);
+        assert_eq!(read.column(0).null_count(), 4);
+        assert_eq!(
+            read.column(1)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[0x1111_2222_3333_4444_u64; 4]
+        );
+        assert_eq!(
+            read.column(2)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[0xDEAD_BEEF_CAFE_BABE_u64; 4]
+        );
+        drop(read);
+        assert_eq!(ample_pool.reserved(), open_reserved);
+        drop(opened);
+        assert_eq!(ample_pool.reserved(), 0);
     }
 
     #[tokio::test]

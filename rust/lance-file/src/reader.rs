@@ -612,6 +612,507 @@ struct AdmittedFlatControl {
     inflight_ranges: index_decode_budget::AdmittedInflightRangeCache,
 }
 
+struct MetadataReservedIo {
+    inner: Arc<dyn EncodingsIo>,
+    metadata_reservation: Arc<dyn Send + Sync>,
+}
+
+impl Debug for MetadataReservedIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetadataReservedIo")
+            .field("inner", &self.inner)
+            .field("has_metadata_reservation", &true)
+            .finish()
+    }
+}
+
+impl MetadataReservedIo {
+    fn rewrap(&self, inner: Arc<dyn EncodingsIo>) -> Arc<dyn EncodingsIo> {
+        Arc::new(Self {
+            inner,
+            metadata_reservation: self.metadata_reservation.clone(),
+        })
+    }
+}
+
+impl EncodingsIo for MetadataReservedIo {
+    fn has_payload_read_budget(&self) -> bool {
+        self.inner.has_payload_read_budget()
+    }
+
+    fn supports_whole_page_reads(&self) -> bool {
+        self.inner.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.inner.max_iop_size()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.inner.decode_reservation().map(|decode| {
+            Arc::new((decode, self.metadata_reservation.clone())) as Arc<dyn Send + Sync>
+        })
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        Ok(self
+            .inner
+            .with_decode_budget(bytes)?
+            .map(|inner| self.rewrap(inner)))
+    }
+
+    fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.inner.reserve_payload_workspace(bytes)
+    }
+
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.inner.scoped_io_stats()
+    }
+
+    fn submit_request(
+        &self,
+        ranges: Vec<Range<u64>>,
+        priority: u64,
+    ) -> futures::future::BoxFuture<'static, Result<Vec<Bytes>>> {
+        self.inner.submit_request(ranges, priority)
+    }
+
+    fn submit_request_or_sync(
+        &self,
+        ranges: Vec<Range<u64>>,
+        priority: u64,
+    ) -> lance_encoding::SubmittedIoRequest {
+        match self.inner.submit_request_or_sync(ranges, priority) {
+            lance_encoding::SubmittedIoRequest::Ready(result, lease) => {
+                lance_encoding::SubmittedIoRequest::Ready(
+                    result,
+                    lease.map(|lease| {
+                        Arc::new((lease, self.metadata_reservation.clone())) as Arc<dyn Send + Sync>
+                    }),
+                )
+            }
+            pending @ lance_encoding::SubmittedIoRequest::Pending(_) => pending,
+        }
+    }
+
+    fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_bypass_backpressure()
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_io_stats(stats)
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_coalesce_gap(gap)
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_request_planner(planner)
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_cloud_burst_coalescing()
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn io_buffer_size(&self) -> Option<u64> {
+        self.inner.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.inner.max_single_prefetch_size()
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.inner.coalesce_gap()
+    }
+}
+
+fn hashmap_string_bytes_no_alloc(map: &std::collections::HashMap<String, String>) -> u64 {
+    let table_bytes = (map.capacity() as u64).saturating_mul(
+        (std::mem::size_of::<(String, String)>() + std::mem::size_of::<usize>()) as u64,
+    );
+    map.iter().fold(table_bytes, |acc, (k, v)| {
+        acc.saturating_add(k.capacity() as u64)
+            .saturating_add(v.capacity() as u64)
+    })
+}
+
+const ARC_HEADER_BYTES: u64 = (2 * std::mem::size_of::<usize>()) as u64;
+/// `bytes::Bytes` promotes owned buffers to a 3-word `Shared { buf, cap, ref_cnt }`
+/// heap header on first clone (e.g., when an ordinary read clones an inline constant).
+const BYTES_SHARED_HEADER_BYTES: u64 = (3 * std::mem::size_of::<usize>()) as u64;
+
+fn fields_bytes_and_count_no_alloc(fields: &[Field], capacity: usize) -> (u64, u64) {
+    let vec_bytes = (capacity as u64).saturating_mul(std::mem::size_of::<Field>() as u64);
+    fields
+        .iter()
+        .fold((vec_bytes, 0u64), |(bytes, count), field| {
+            let dict_bytes = field.dictionary.as_ref().map_or(0u64, |dict| {
+                dict.values.as_ref().map_or(0u64, |values| {
+                    ARC_HEADER_BYTES.saturating_add(values.get_array_memory_size() as u64)
+                })
+            });
+            let self_bytes = (field.name.capacity() as u64)
+                .saturating_add((field.logical_type.as_str().len() as u64).saturating_mul(2))
+                .saturating_add(hashmap_string_bytes_no_alloc(&field.metadata))
+                .saturating_add(dict_bytes);
+            let (child_bytes, child_count) =
+                fields_bytes_and_count_no_alloc(&field.children, field.children.capacity());
+            (
+                bytes.saturating_add(self_bytes).saturating_add(child_bytes),
+                count.saturating_add(1).saturating_add(child_count),
+            )
+        })
+}
+
+fn pbfile_encoding_backing_bytes_no_alloc(encoding: &pbfile::Encoding) -> u64 {
+    match &encoding.location {
+        Some(pbfile::encoding::Location::Direct(direct)) => direct.encoding.capacity() as u64,
+        Some(pbfile::encoding::Location::Indirect(_))
+        | Some(pbfile::encoding::Location::None(()))
+        | None => 0,
+    }
+}
+
+fn pbfile_column_metadata_backing_bytes_no_alloc(cm: &pbfile::ColumnMetadata) -> Option<u64> {
+    let col_enc = cm
+        .encoding
+        .as_ref()
+        .map_or(0, pbfile_encoding_backing_bytes_no_alloc);
+    let col_offsets =
+        (cm.buffer_offsets.capacity() as u64).checked_mul(std::mem::size_of::<u64>() as u64)?;
+    let col_sizes =
+        (cm.buffer_sizes.capacity() as u64).checked_mul(std::mem::size_of::<u64>() as u64)?;
+    let pages_vec = (cm.pages.capacity() as u64)
+        .checked_mul(std::mem::size_of::<pbfile::column_metadata::Page>() as u64)?;
+    let pages_children = cm.pages.iter().try_fold(0u64, |acc, page| {
+        let offsets = (page.buffer_offsets.capacity() as u64)
+            .checked_mul(std::mem::size_of::<u64>() as u64)?;
+        let sizes =
+            (page.buffer_sizes.capacity() as u64).checked_mul(std::mem::size_of::<u64>() as u64)?;
+        let enc = page
+            .encoding
+            .as_ref()
+            .map_or(0, pbfile_encoding_backing_bytes_no_alloc);
+        acc.checked_add(offsets)?
+            .checked_add(sizes)?
+            .checked_add(enc)
+    })?;
+    let exact_backing = col_enc
+        .checked_add(col_offsets)?
+        .checked_add(col_sizes)?
+        .checked_add(pages_vec)?
+        .checked_add(pages_children)?;
+    let wire_scaled = (cm.encoded_len() as u64).checked_mul(4)?;
+    Some(exact_backing.max(wire_scaled))
+}
+
+fn pbenc_column_encoding_backing_bytes_no_alloc(encoding: &pbenc::ColumnEncoding) -> Option<u64> {
+    let boxed_inner = |inner: &Option<Box<pbenc::ColumnEncoding>>| -> Option<u64> {
+        match inner.as_deref() {
+            Some(child) => (std::mem::size_of::<pbenc::ColumnEncoding>() as u64)
+                .checked_add(pbenc_column_encoding_backing_bytes_no_alloc(child)?),
+            None => Some(0),
+        }
+    };
+    let exact = match &encoding.column_encoding {
+        Some(pbenc::column_encoding::ColumnEncoding::ZoneIndex(zone)) => {
+            (std::mem::size_of::<pbenc::ZoneIndex>() as u64)
+                .checked_add(boxed_inner(&zone.inner)?)?
+        }
+        Some(pbenc::column_encoding::ColumnEncoding::Blob(blob)) => {
+            (std::mem::size_of::<pbenc::Blob>() as u64).checked_add(boxed_inner(&blob.inner)?)?
+        }
+        Some(pbenc::column_encoding::ColumnEncoding::Values(())) | None => 0,
+    };
+    let wire_scaled = (encoding.encoded_len() as u64).checked_mul(4)?;
+    Some(exact.max(wire_scaled))
+}
+
+fn bytes_backing_no_alloc(buf: &Bytes) -> u64 {
+    if buf.is_empty() {
+        0
+    } else {
+        BYTES_SHARED_HEADER_BYTES.saturating_add(buf.len() as u64)
+    }
+}
+
+fn compressive_encoding_backing_bytes_no_alloc(
+    encoding: &lance_encoding::format::metadata::CompressiveEncoding,
+) -> Option<u64> {
+    use lance_encoding::format::metadata as enc_meta;
+    use lance_encoding::format::metadata::compressive_encoding::Compression;
+
+    let opt_boxed = |child: &Option<Box<enc_meta::CompressiveEncoding>>| -> Option<u64> {
+        match child.as_deref() {
+            Some(inner) => (std::mem::size_of::<enc_meta::CompressiveEncoding>() as u64)
+                .checked_add(compressive_encoding_backing_bytes_no_alloc(inner)?),
+            None => Some(0),
+        }
+    };
+    let exact = match &encoding.compression {
+        Some(Compression::Flat(_))
+        | Some(Compression::OutOfLineBitpacking(_))
+        | Some(Compression::InlineBitpacking(_))
+        | Some(Compression::ShiftedBitpacking(_))
+        | Some(Compression::ByteStreamSplit(_))
+        | Some(Compression::Range(_))
+        | Some(Compression::Alp(_))
+        | Some(Compression::IntegerBitpacking(_))
+        | None => 0,
+        Some(Compression::Constant(c)) => c.value.as_ref().map_or(0, bytes_backing_no_alloc),
+        Some(Compression::Variable(v)) => (std::mem::size_of::<enc_meta::Variable>() as u64)
+            .checked_add(opt_boxed(&v.offsets)?)?,
+        Some(Compression::Fsst(v)) => (std::mem::size_of::<enc_meta::Fsst>() as u64)
+            .checked_add(bytes_backing_no_alloc(&v.symbol_table))?
+            .checked_add(opt_boxed(&v.values)?)?,
+        Some(Compression::Dictionary(v)) => (std::mem::size_of::<enc_meta::Dictionary>() as u64)
+            .checked_add(opt_boxed(&v.indices)?)?
+            .checked_add(opt_boxed(&v.items)?)?,
+        Some(Compression::Rle(v)) => (std::mem::size_of::<enc_meta::Rle>() as u64)
+            .checked_add(opt_boxed(&v.values)?)?
+            .checked_add(opt_boxed(&v.run_lengths)?)?,
+        Some(Compression::General(v)) => {
+            (std::mem::size_of::<enc_meta::General>() as u64).checked_add(opt_boxed(&v.values)?)?
+        }
+        Some(Compression::FixedSizeList(v)) => (std::mem::size_of::<enc_meta::FixedSizeList>()
+            as u64)
+            .checked_add(opt_boxed(&v.values)?)?,
+        Some(Compression::PackedStruct(v)) => {
+            let widths = (v.bits_per_value.capacity() as u64)
+                .checked_mul(std::mem::size_of::<u64>() as u64)?;
+            (std::mem::size_of::<enc_meta::PackedStruct>() as u64)
+                .checked_add(widths)?
+                .checked_add(opt_boxed(&v.values)?)?
+        }
+        Some(Compression::VariablePackedStruct(v)) => {
+            let fields_vec = (v.fields.capacity() as u64).checked_mul(std::mem::size_of::<
+                enc_meta::variable_packed_struct::FieldEncoding,
+            >() as u64)?;
+            v.fields.iter().try_fold(fields_vec, |acc, field| {
+                let child = match field.value.as_ref() {
+                    Some(val) => compressive_encoding_backing_bytes_no_alloc(val)?,
+                    None => 0,
+                };
+                acc.checked_add(child)
+            })?
+        }
+        Some(Compression::MonotonicDelta(v)) => (std::mem::size_of::<enc_meta::MonotonicDelta>()
+            as u64)
+            .checked_add(opt_boxed(&v.deltas)?)?,
+        Some(Compression::AxisDelta(v)) => (std::mem::size_of::<enc_meta::AxisDelta>() as u64)
+            .checked_add(opt_boxed(&v.values)?)?,
+        Some(Compression::Pcodec(v)) => {
+            (std::mem::size_of::<enc_meta::Pcodec>() as u64).checked_add(opt_boxed(&v.values)?)?
+        }
+    };
+    let wire_scaled = (encoding.encoded_len() as u64).checked_mul(4)?;
+    Some(exact.max(wire_scaled))
+}
+
+fn structural_page_layout_backing_bytes_no_alloc(
+    layout: &lance_encoding::format::metadata::PageLayout,
+) -> Option<u64> {
+    use lance_encoding::format::metadata as enc_meta;
+
+    let opt_inline = |enc: &Option<enc_meta::CompressiveEncoding>| -> Option<u64> {
+        match enc.as_ref() {
+            Some(inner) => compressive_encoding_backing_bytes_no_alloc(inner),
+            None => Some(0),
+        }
+    };
+    let children = match &layout.layout {
+        Some(page_layout::Layout::MiniBlockLayout(v)) => {
+            let layers =
+                (v.layers.capacity() as u64).checked_mul(std::mem::size_of::<i32>() as u64)?;
+            let rep_index = match v.repetition_index.as_deref() {
+                Some(enc) => (std::mem::size_of::<enc_meta::CompressiveEncoding>() as u64)
+                    .checked_add(compressive_encoding_backing_bytes_no_alloc(enc)?)?,
+                None => 0,
+            };
+            layers
+                .checked_add(opt_inline(&v.rep_compression)?)?
+                .checked_add(opt_inline(&v.def_compression)?)?
+                .checked_add(opt_inline(&v.value_compression)?)?
+                .checked_add(opt_inline(&v.dictionary)?)?
+                .checked_add(rep_index)?
+        }
+        Some(page_layout::Layout::FullZipLayout(v)) => {
+            let layers =
+                (v.layers.capacity() as u64).checked_mul(std::mem::size_of::<i32>() as u64)?;
+            layers.checked_add(opt_inline(&v.value_compression)?)?
+        }
+        Some(page_layout::Layout::ConstantLayout(v)) => {
+            let layers =
+                (v.layers.capacity() as u64).checked_mul(std::mem::size_of::<i32>() as u64)?;
+            let inline = v.inline_value.as_ref().map_or(0, bytes_backing_no_alloc);
+            layers
+                .checked_add(inline)?
+                .checked_add(opt_inline(&v.rep_compression)?)?
+                .checked_add(opt_inline(&v.def_compression)?)?
+        }
+        Some(page_layout::Layout::BlobLayout(v)) => {
+            let layers =
+                (v.layers.capacity() as u64).checked_mul(std::mem::size_of::<i32>() as u64)?;
+            let inner = match v.inner_layout.as_deref() {
+                Some(inner_layout) => structural_page_layout_backing_bytes_no_alloc(inner_layout)?,
+                None => 0,
+            };
+            (std::mem::size_of::<enc_meta::BlobLayout>() as u64)
+                .checked_add(layers)?
+                .checked_add(inner)?
+        }
+        None => 0,
+    };
+    (std::mem::size_of::<enc_meta::PageLayout>() as u64).checked_add(children)
+}
+
+fn page_encoding_backing_bytes_no_alloc(
+    encoding: &PageEncoding,
+    empty_context: &mut Context,
+) -> Option<u64> {
+    let deep = encoding.deep_size_of_children(empty_context) as u64;
+    let exact = match encoding {
+        PageEncoding::Structural(layout) => structural_page_layout_backing_bytes_no_alloc(layout)?,
+        PageEncoding::Legacy(_) | PageEncoding::Planar(_) => deep,
+    };
+    Some(exact.max(deep))
+}
+
+/// Strictly allocation-free conservative bound for opening a budgeted
+/// `FileReader` from an already-resident `CachedFileMetadata`. Covers both:
+/// 1. The full `CachedFileMetadata` backing (schema, file buffers, protobuf
+///    column metadata, decoded column/page infos including per-slice `Arc`
+///    headers and nested boxed encoding trees, and retained global buffers)
+///    so metadata cache eviction while this reader or any detached decode
+///    lease is live never leaves uncharged backing in memory.
+/// 2. The whole-schema base projection clone (plus up to two transient field /
+///    schema clones during projected lookups and HashMap/Vec growth) when
+///    `charge_whole_schema_projection` is true.
+fn cached_file_metadata_open_workspace(
+    metadata: &CachedFileMetadata,
+    charge_whole_schema_projection: bool,
+) -> Result<u64> {
+    let overflow = || Error::backpressure("cached index metadata allocation bound overflow");
+    let (fields_bytes, field_count) = fields_bytes_and_count_no_alloc(
+        &metadata.file_schema.fields,
+        metadata.file_schema.fields.capacity(),
+    );
+    let schema_bytes = ARC_HEADER_BYTES
+        .checked_add(std::mem::size_of::<Schema>() as u64)
+        .and_then(|bytes| bytes.checked_add(fields_bytes))
+        .and_then(|bytes| {
+            bytes.checked_add(hashmap_string_bytes_no_alloc(
+                &metadata.file_schema.metadata,
+            ))
+        })
+        .ok_or_else(overflow)?;
+
+    let buffers_bytes = (metadata.file_buffers.capacity() as u64)
+        .checked_mul(std::mem::size_of::<BufferDescriptor>() as u64)
+        .ok_or_else(overflow)?;
+    let column_metadatas_bytes = (metadata.column_metadatas.capacity() as u64)
+        .checked_mul(std::mem::size_of::<pbfile::ColumnMetadata>() as u64)
+        .and_then(|bytes| {
+            metadata.column_metadatas.iter().try_fold(bytes, |acc, cm| {
+                acc.checked_add(pbfile_column_metadata_backing_bytes_no_alloc(cm)?)
+            })
+        })
+        .ok_or_else(overflow)?;
+    let mut empty_context = Context::new();
+    let column_infos_bytes = (metadata.column_infos.capacity() as u64)
+        .checked_mul(std::mem::size_of::<Arc<ColumnInfo>>() as u64)
+        .and_then(|bytes| {
+            metadata.column_infos.iter().try_fold(bytes, |acc, col| {
+                let col_fixed = ARC_HEADER_BYTES
+                    .checked_add(std::mem::size_of::<ColumnInfo>() as u64)?
+                    .checked_add(ARC_HEADER_BYTES)?
+                    .checked_add(
+                        (col.page_infos.len() as u64)
+                            .checked_mul(std::mem::size_of::<PageInfo>() as u64)?,
+                    )?
+                    .checked_add(ARC_HEADER_BYTES)?
+                    .checked_add(
+                        (col.buffer_offsets_and_sizes.len() as u64)
+                            .checked_mul(std::mem::size_of::<(u64, u64)>() as u64)?,
+                    )?
+                    .checked_add(pbenc_column_encoding_backing_bytes_no_alloc(&col.encoding)?)?;
+                let pages_bytes = col.page_infos.iter().try_fold(0u64, |p_acc, page| {
+                    let bufs = ARC_HEADER_BYTES.checked_add(
+                        (page.buffer_offsets_and_sizes.len() as u64)
+                            .checked_mul(std::mem::size_of::<(u64, u64)>() as u64)?,
+                    )?;
+                    let enc =
+                        page_encoding_backing_bytes_no_alloc(&page.encoding, &mut empty_context)?;
+                    p_acc.checked_add(bufs)?.checked_add(enc)
+                })?;
+                acc.checked_add(col_fixed)?.checked_add(pages_bytes)
+            })
+        })
+        .ok_or_else(overflow)?;
+    let retained_buffers_bytes = metadata
+        .retained_global_buffers
+        .values()
+        .try_fold(0u64, |acc, buf| {
+            acc.checked_add(bytes_backing_no_alloc(buf))?
+                .checked_add((std::mem::size_of::<(u32, Bytes)>() + 128) as u64)
+        })
+        .ok_or_else(overflow)?;
+    let cached_metadata_backing = ARC_HEADER_BYTES
+        .checked_add(std::mem::size_of::<CachedFileMetadata>() as u64)
+        .and_then(|bytes| bytes.checked_add(schema_bytes))
+        .and_then(|bytes| bytes.checked_add(buffers_bytes))
+        .and_then(|bytes| bytes.checked_add(column_metadatas_bytes))
+        .and_then(|bytes| bytes.checked_add(column_infos_bytes))
+        .and_then(|bytes| bytes.checked_add(retained_buffers_bytes))
+        .ok_or_else(overflow)?;
+
+    let projection_schema_bytes = if charge_whole_schema_projection {
+        schema_bytes
+            .checked_mul(3)
+            .and_then(|bytes| {
+                let cols = field_count.max(metadata.column_infos.len() as u64);
+                let indices = cols.checked_mul(2 * std::mem::size_of::<u32>() as u64)?;
+                bytes.checked_add(indices)
+            })
+            .ok_or_else(overflow)?
+    } else {
+        0
+    };
+    let fixed = (8 * ARC_HEADER_BYTES)
+        .checked_add(
+            (std::mem::size_of::<ReaderProjection>()
+                + std::mem::size_of::<DecodeEngine>()
+                + std::mem::size_of::<MetadataReservedIo>()
+                + std::mem::size_of::<StructuralPageSchedulerPool>()
+                + std::mem::size_of::<OnceLock<Arc<CachedProjectionPlan>>>()
+                + std::mem::size_of::<RwLock<Vec<Arc<CachedProjectionPlan>>>>()) as u64,
+        )
+        .ok_or_else(overflow)?;
+
+    cached_metadata_backing
+        .checked_add(projection_schema_bytes)
+        .and_then(|bytes| bytes.checked_add(fixed))
+        .ok_or_else(overflow)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DecodeEngine {
     path: Arc<Path>,
@@ -3357,7 +3858,7 @@ impl FileReader {
                 .with_read_chunk_size(options.read_chunk_size)
                 .with_metadata_reservation(metadata_reservation),
         );
-        Self::try_open_with_file_metadata(
+        Self::try_open_with_file_metadata_inner(
             io,
             path,
             base_projection,
@@ -3365,6 +3866,7 @@ impl FileReader {
             metadata,
             cache,
             options,
+            false,
         )
         .await
         .map(versions::OpenedFileReader::Current)
@@ -3379,6 +3881,30 @@ impl FileReader {
         cache: &LanceCache,
         options: FileReaderOptions,
     ) -> Result<Self> {
+        Self::try_open_with_file_metadata_inner(
+            scheduler,
+            path,
+            base_projection,
+            decoder_plugins,
+            metadata,
+            cache,
+            options,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_open_with_file_metadata_inner(
+        scheduler: Arc<dyn EncodingsIo>,
+        path: Path,
+        base_projection: Option<ReaderProjection>,
+        decoder_plugins: Arc<DecoderPlugins>,
+        metadata: Arc<CachedFileMetadata>,
+        cache: &LanceCache,
+        options: FileReaderOptions,
+        charge_base_projection: bool,
+    ) -> Result<Self> {
         if metadata.version == ConcreteFileVersion::V1 {
             return Err(Error::version_conflict(
                 "Attempt to use the Lance current-format reader with v1 metadata".to_string(),
@@ -3386,6 +3912,23 @@ impl FileReader {
                 metadata.minor_version,
             ));
         }
+        let scheduler = if charge_base_projection && scheduler.has_payload_read_budget() {
+            if metadata.version != ConcreteFileVersion::V2_2 {
+                return Err(Error::backpressure(
+                    "admitted index metadata requires the Lance v2.2 layout",
+                ));
+            }
+            let bytes = cached_file_metadata_open_workspace(&metadata, base_projection.is_none())?;
+            match scheduler.reserve_payload_workspace(bytes)? {
+                Some(metadata_reservation) => Arc::new(MetadataReservedIo {
+                    inner: scheduler,
+                    metadata_reservation,
+                }) as Arc<dyn EncodingsIo>,
+                None => scheduler,
+            }
+        } else {
+            scheduler
+        };
         let read_projection = versions::read_projection(metadata.version)?;
         let has_explicit_projection = base_projection.is_some();
         let base_projection = base_projection.unwrap_or_else(|| {
@@ -4200,3 +4743,433 @@ mod metadata_tests;
 mod projection_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cached_metadata_workspace_tests {
+    use super::*;
+
+    #[test]
+    fn cached_file_metadata_open_workspace_covers_compact_all_null_page_vec_capacity() {
+        let pb_layout = pbenc21::PageLayout {
+            layout: Some(pbenc21::page_layout::Layout::ConstantLayout(
+                pbenc21::ConstantLayout {
+                    layers: vec![pbenc21::RepDefLayer::RepdefNullableItem as i32],
+                    ..Default::default()
+                },
+            )),
+        };
+        let encoded_layout = prost_types::Any::from_msg(&pb_layout)
+            .unwrap()
+            .encode_to_vec();
+
+        // 513 compact all-null pages sit immediately above the 512 Vec growth
+        // boundary so prost::Message::decode allocates capacity >= 1024.
+        let col_encoding = prost_types::Any::from_msg(&pbenc::ColumnEncoding {
+            column_encoding: Some(pbenc::column_encoding::ColumnEncoding::Values(())),
+        })
+        .unwrap()
+        .encode_to_vec();
+        let mut wire_cm = pbfile::ColumnMetadata {
+            encoding: Some(pbfile::Encoding {
+                location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                    encoding: col_encoding,
+                })),
+            }),
+            ..Default::default()
+        };
+        for page_idx in 0..513u64 {
+            wire_cm.pages.push(pbfile::column_metadata::Page {
+                buffer_offsets: Vec::new(),
+                buffer_sizes: Vec::new(),
+                length: 64,
+                encoding: Some(pbfile::Encoding {
+                    location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                        encoding: encoded_layout.clone(),
+                    })),
+                }),
+                priority: page_idx * 64,
+            });
+        }
+        let wire_bytes = wire_cm.encode_to_vec();
+        let decoded_cm = pbfile::ColumnMetadata::decode(wire_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_cm.pages.len(), 513);
+        assert!(
+            decoded_cm.pages.capacity() >= 1024,
+            "expected prost repeated decode capacity >= 1024, got {}",
+            decoded_cm.pages.capacity()
+        );
+
+        let column_metadatas = vec![decoded_cm];
+        let column_infos =
+            versions::decode_column_metadata(ConcreteFileVersion::V2_2, &column_metadatas).unwrap();
+        let arrow_schema = ArrowSchema::new(vec![arrow_schema::Field::new(
+            "cover",
+            DataType::UInt64,
+            true,
+        )]);
+        let file_schema = Arc::new(Schema::try_from(&arrow_schema).unwrap());
+        let metadata = CachedFileMetadata {
+            file_schema,
+            column_metadatas,
+            column_infos,
+            num_rows: 513 * 64,
+            file_buffers: Vec::new(),
+            num_data_bytes: 0,
+            num_column_metadata_bytes: wire_bytes.len() as u64,
+            num_global_buffer_bytes: 0,
+            num_footer_bytes: 40,
+            major_version: 2,
+            minor_version: 2,
+            version: ConcreteFileVersion::V2_2,
+            file_size_bytes: wire_bytes.len() as u64 + 40,
+            retained_global_buffers: BTreeMap::new(),
+        };
+
+        let cm = &metadata.column_metadatas[0];
+        let direct_bytes: usize = cm
+            .pages
+            .iter()
+            .map(
+                |page| match page.encoding.as_ref().and_then(|e| e.location.as_ref()) {
+                    Some(pbfile::encoding::Location::Direct(direct)) => direct.encoding.capacity(),
+                    _ => 0,
+                },
+            )
+            .sum();
+        let pb_independent_lower_bound = cm.pages.capacity()
+            * std::mem::size_of::<pbfile::column_metadata::Page>()
+            + direct_bytes;
+        assert!(
+            pb_independent_lower_bound > cm.encoded_len() * 4,
+            "fixture must exceed the 4x encoded_len proxy: backing={pb_independent_lower_bound}, 4x_wire={}",
+            cm.encoded_len() * 4
+        );
+
+        let arc_hdr = 2 * std::mem::size_of::<usize>();
+        let col_info_independent_lower_bound = arc_hdr
+            + std::mem::size_of::<ColumnInfo>()
+            + arc_hdr
+            + metadata.column_infos[0].page_infos.len()
+                * (std::mem::size_of::<PageInfo>()
+                    + arc_hdr
+                    + std::mem::size_of::<lance_encoding::format::metadata::PageLayout>())
+            + arc_hdr;
+        let independent_lower_bound = (arc_hdr
+            + std::mem::size_of::<CachedFileMetadata>()
+            + pb_independent_lower_bound
+            + col_info_independent_lower_bound
+            + arc_hdr
+            + std::mem::size_of::<Schema>()) as u64;
+
+        let estimated_no_proj = cached_file_metadata_open_workspace(&metadata, false).unwrap();
+        assert!(
+            estimated_no_proj >= independent_lower_bound,
+            "workspace estimate ({estimated_no_proj}) fell below independent backing lower bound ({independent_lower_bound})"
+        );
+        assert!(
+            estimated_no_proj > metadata.deep_size_of() as u64,
+            "capacity-aware workspace estimate ({estimated_no_proj}) must exceed 4x-wire deep_size_of ({})",
+            metadata.deep_size_of()
+        );
+    }
+
+    #[test]
+    fn cached_file_metadata_open_workspace_covers_nested_rle_and_boxed_column_encoding() {
+        use lance_encoding::format::metadata as enc_meta;
+
+        // Build a mixed V2.2 file with:
+        // - Column 0: 513 compact all-null pages (empty per-page Arc slices + Vec growth boundary)
+        // - Column 1: 513 RLE MiniBlock pages (boxed Rle + two boxed Flat children)
+        //             wrapped in a nested ZoneIndex(Box<ZoneIndex { inner: Box<ColumnEncoding> }>).
+        // - Column 2: 513 inline UInt64 constant pages whose `Bytes` values are cloned
+        //             (promoting them to `bytes`'s 3-word `Shared` header).
+        let null_layout = pbenc21::PageLayout {
+            layout: Some(pbenc21::page_layout::Layout::ConstantLayout(
+                pbenc21::ConstantLayout {
+                    layers: vec![pbenc21::RepDefLayer::RepdefNullableItem as i32],
+                    ..Default::default()
+                },
+            )),
+        };
+        let encoded_null_layout = prost_types::Any::from_msg(&null_layout)
+            .unwrap()
+            .encode_to_vec();
+
+        let inline_const_layout = pbenc21::PageLayout {
+            layout: Some(pbenc21::page_layout::Layout::ConstantLayout(
+                pbenc21::ConstantLayout {
+                    layers: vec![pbenc21::RepDefLayer::RepdefAllValidItem as i32],
+                    inline_value: Some(Bytes::from(42u64.to_le_bytes().to_vec())),
+                    ..Default::default()
+                },
+            )),
+        };
+        let encoded_inline_const_layout = prost_types::Any::from_msg(&inline_const_layout)
+            .unwrap()
+            .encode_to_vec();
+
+        let rle_wire_enc = pbenc21::CompressiveEncoding {
+            compression: Some(pbenc21::compressive_encoding::Compression::Rle(Box::new(
+                pbenc21::Rle {
+                    values: Some(Box::new(pbenc21::CompressiveEncoding {
+                        compression: Some(pbenc21::compressive_encoding::Compression::Flat(
+                            pbenc21::Flat {
+                                bits_per_value: 64,
+                                ..Default::default()
+                            },
+                        )),
+                    })),
+                    run_lengths: Some(Box::new(pbenc21::CompressiveEncoding {
+                        compression: Some(pbenc21::compressive_encoding::Compression::Flat(
+                            pbenc21::Flat {
+                                bits_per_value: 8,
+                                ..Default::default()
+                            },
+                        )),
+                    })),
+                },
+            ))),
+        };
+        let rle_layout = pbenc21::PageLayout {
+            layout: Some(pbenc21::page_layout::Layout::MiniBlockLayout(
+                pbenc21::MiniBlockLayout {
+                    value_compression: Some(rle_wire_enc),
+                    layers: vec![pbenc21::RepDefLayer::RepdefAllValidItem as i32],
+                    num_buffers: 2,
+                    num_items: 64,
+                    has_large_chunk: true,
+                    ..Default::default()
+                },
+            )),
+        };
+        let encoded_rle_layout = prost_types::Any::from_msg(&rle_layout)
+            .unwrap()
+            .encode_to_vec();
+
+        let values_col_enc = prost_types::Any::from_msg(&pbenc::ColumnEncoding {
+            column_encoding: Some(pbenc::column_encoding::ColumnEncoding::Values(())),
+        })
+        .unwrap()
+        .encode_to_vec();
+        let nested_zone_col_enc = prost_types::Any::from_msg(&pbenc::ColumnEncoding {
+            column_encoding: Some(pbenc::column_encoding::ColumnEncoding::ZoneIndex(Box::new(
+                pbenc::ZoneIndex {
+                    rows_per_zone: 64,
+                    zone_map_buffer: None,
+                    inner: Some(Box::new(pbenc::ColumnEncoding {
+                        column_encoding: Some(pbenc::column_encoding::ColumnEncoding::Values(())),
+                    })),
+                },
+            ))),
+        })
+        .unwrap()
+        .encode_to_vec();
+
+        let mut wire_null_cm = pbfile::ColumnMetadata {
+            encoding: Some(pbfile::Encoding {
+                location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                    encoding: values_col_enc.clone(),
+                })),
+            }),
+            ..Default::default()
+        };
+        let mut wire_rle_cm = pbfile::ColumnMetadata {
+            encoding: Some(pbfile::Encoding {
+                location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                    encoding: nested_zone_col_enc,
+                })),
+            }),
+            ..Default::default()
+        };
+        let mut wire_const_cm = pbfile::ColumnMetadata {
+            encoding: Some(pbfile::Encoding {
+                location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                    encoding: values_col_enc,
+                })),
+            }),
+            ..Default::default()
+        };
+        for page_idx in 0..513u64 {
+            wire_null_cm.pages.push(pbfile::column_metadata::Page {
+                buffer_offsets: Vec::new(),
+                buffer_sizes: Vec::new(),
+                length: 64,
+                encoding: Some(pbfile::Encoding {
+                    location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                        encoding: encoded_null_layout.clone(),
+                    })),
+                }),
+                priority: page_idx * 64,
+            });
+            wire_rle_cm.pages.push(pbfile::column_metadata::Page {
+                buffer_offsets: vec![page_idx * 128, page_idx * 128 + 64],
+                buffer_sizes: vec![16, 16],
+                length: 64,
+                encoding: Some(pbfile::Encoding {
+                    location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                        encoding: encoded_rle_layout.clone(),
+                    })),
+                }),
+                priority: page_idx * 64,
+            });
+            wire_const_cm.pages.push(pbfile::column_metadata::Page {
+                buffer_offsets: Vec::new(),
+                buffer_sizes: Vec::new(),
+                length: 64,
+                encoding: Some(pbfile::Encoding {
+                    location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                        encoding: encoded_inline_const_layout.clone(),
+                    })),
+                }),
+                priority: page_idx * 64,
+            });
+        }
+        let null_wire = wire_null_cm.encode_to_vec();
+        let rle_wire = wire_rle_cm.encode_to_vec();
+        let const_wire = wire_const_cm.encode_to_vec();
+        let column_metadatas = vec![
+            pbfile::ColumnMetadata::decode(null_wire.as_slice()).unwrap(),
+            pbfile::ColumnMetadata::decode(rle_wire.as_slice()).unwrap(),
+            pbfile::ColumnMetadata::decode(const_wire.as_slice()).unwrap(),
+        ];
+        let column_infos =
+            versions::decode_column_metadata(ConcreteFileVersion::V2_2, &column_metadatas).unwrap();
+        // Simulate an ordinary read cloning every inline constant `Bytes` so
+        // `bytes::Bytes` promotes its backing to a 3-word `Shared` header.
+        for page in column_infos[2].page_infos.iter() {
+            if let PageEncoding::Structural(layout) = &page.encoding
+                && let Some(page_layout::Layout::ConstantLayout(c)) = &layout.layout
+                && let Some(val) = &c.inline_value
+            {
+                let cloned = val.clone();
+                assert_eq!(cloned.len(), 8);
+            }
+        }
+
+        // Confirm the decoded V2.2 RLE tree's actual boxed allocations exceed its 4x wire proxy.
+        let rle_page_enc = match &column_infos[1].page_infos[0].encoding {
+            PageEncoding::Structural(layout) => match &layout.layout {
+                Some(page_layout::Layout::MiniBlockLayout(mb)) => {
+                    mb.value_compression.as_ref().unwrap()
+                }
+                other => panic!("expected MiniBlockLayout, got {other:?}"),
+            },
+            other => panic!("expected Structural encoding, got {other:?}"),
+        };
+        let rle_exact_boxes = std::mem::size_of::<enc_meta::Rle>()
+            + 2 * std::mem::size_of::<enc_meta::CompressiveEncoding>();
+        assert!(
+            rle_exact_boxes > rle_page_enc.encoded_len() * 4,
+            "RLE boxed descriptor + children ({rle_exact_boxes}) must exceed 4x wire proxy ({})",
+            rle_page_enc.encoded_len() * 4
+        );
+
+        let arrow_schema = ArrowSchema::new(vec![
+            arrow_schema::Field::new("cover_nulls", DataType::UInt64, true),
+            arrow_schema::Field::new("cover_rle", DataType::UInt64, false),
+            arrow_schema::Field::new("cover_const", DataType::UInt64, false),
+        ]);
+        let file_schema = Arc::new(Schema::try_from(&arrow_schema).unwrap());
+        let metadata = CachedFileMetadata {
+            file_schema,
+            column_metadatas,
+            column_infos,
+            num_rows: 513 * 64,
+            file_buffers: Vec::new(),
+            num_data_bytes: 513 * 32,
+            num_column_metadata_bytes: (null_wire.len() + rle_wire.len() + const_wire.len()) as u64,
+            num_global_buffer_bytes: 0,
+            num_footer_bytes: 40,
+            major_version: 2,
+            minor_version: 2,
+            version: ConcreteFileVersion::V2_2,
+            file_size_bytes: (513 * 32 + null_wire.len() + rle_wire.len() + const_wire.len() + 40)
+                as u64,
+            retained_global_buffers: BTreeMap::new(),
+        };
+
+        let arc_hdr = 2 * std::mem::size_of::<usize>();
+        let pb_backing: usize = metadata.column_metadatas.capacity()
+            * std::mem::size_of::<pbfile::ColumnMetadata>()
+            + metadata
+                .column_metadatas
+                .iter()
+                .map(|cm| {
+                    let col_enc = cm.encoding.as_ref().map_or(0, |e| match &e.location {
+                        Some(pbfile::encoding::Location::Direct(d)) => d.encoding.capacity(),
+                        _ => 0,
+                    });
+                    let pages_children: usize = cm
+                        .pages
+                        .iter()
+                        .map(|page| {
+                            let enc = page.encoding.as_ref().map_or(0, |e| match &e.location {
+                                Some(pbfile::encoding::Location::Direct(d)) => {
+                                    d.encoding.capacity()
+                                }
+                                _ => 0,
+                            });
+                            page.buffer_offsets.capacity() * std::mem::size_of::<u64>()
+                                + page.buffer_sizes.capacity() * std::mem::size_of::<u64>()
+                                + enc
+                        })
+                        .sum();
+                    col_enc
+                        + cm.pages.capacity() * std::mem::size_of::<pbfile::column_metadata::Page>()
+                        + pages_children
+                })
+                .sum::<usize>();
+        let nested_zone_boxes =
+            std::mem::size_of::<pbenc::ZoneIndex>() + std::mem::size_of::<pbenc::ColumnEncoding>();
+        let col0_infos = arc_hdr
+            + std::mem::size_of::<ColumnInfo>()
+            + arc_hdr
+            + 513
+                * (std::mem::size_of::<PageInfo>()
+                    + arc_hdr
+                    + std::mem::size_of::<enc_meta::PageLayout>())
+            + arc_hdr;
+        let col1_infos = arc_hdr
+            + std::mem::size_of::<ColumnInfo>()
+            + nested_zone_boxes
+            + arc_hdr
+            + 513
+                * (std::mem::size_of::<PageInfo>()
+                    + arc_hdr
+                    + 2 * std::mem::size_of::<(u64, u64)>()
+                    + std::mem::size_of::<enc_meta::PageLayout>()
+                    + rle_exact_boxes)
+            + arc_hdr;
+        let bytes_shared_hdr = 3 * std::mem::size_of::<usize>();
+        let col2_infos = arc_hdr
+            + std::mem::size_of::<ColumnInfo>()
+            + arc_hdr
+            + 513
+                * (std::mem::size_of::<PageInfo>()
+                    + arc_hdr
+                    + std::mem::size_of::<enc_meta::PageLayout>()
+                    + bytes_shared_hdr
+                    + 8)
+            + arc_hdr;
+        let independent_lower_bound = (arc_hdr
+            + std::mem::size_of::<CachedFileMetadata>()
+            + arc_hdr
+            + std::mem::size_of::<Schema>()
+            + pb_backing
+            + metadata.column_infos.capacity() * std::mem::size_of::<Arc<ColumnInfo>>()
+            + col0_infos
+            + col1_infos
+            + col2_infos) as u64;
+
+        let estimated_no_proj = cached_file_metadata_open_workspace(&metadata, false).unwrap();
+        assert!(
+            estimated_no_proj >= independent_lower_bound,
+            "workspace estimate ({estimated_no_proj}) fell below mixed compact/RLE lower bound ({independent_lower_bound})"
+        );
+        assert!(
+            estimated_no_proj > metadata.deep_size_of() as u64,
+            "workspace estimate ({estimated_no_proj}) must exceed deep_size_of ({})",
+            metadata.deep_size_of()
+        );
+    }
+}
