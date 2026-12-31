@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Stream serialized fields directly into the batch or the destination JVM
-//! object. Serializing into an intermediate Vec would bypass the batch limit.
+//! Serialize directly into the bounded batch. Only the external path may
+//! materialize a single JSON field on the native side.
 
 use std::io::{self, Write};
 
 use super::{EncodeError, EncodeResult, Encoder, length};
-use crate::error::{Error, Result};
+use crate::error::Error;
 use jni::JNIEnv;
-use jni::objects::{JObject, JValue};
+use jni::objects::JByteArray;
 
 const BLOCK: usize = 64 * 1024;
 
@@ -26,12 +26,9 @@ impl Write for Encoder<'_, '_> {
 
 impl Encoder<'_, '_> {
     pub fn json(&mut self, value: &impl serde::Serialize) -> EncodeResult {
-        if let Some(ext) = &mut self.external {
-            let object = build_string(ext.env, BLOCK, |writer| {
-                serde_json::to_writer(writer, value)?;
-                Ok(())
-            })?;
-            return self.reference(object);
+        if self.external.is_some() {
+            let json = serde_json::to_string(value).map_err(Error::from)?;
+            return self.string(&json);
         }
         let start = self.data.len();
         self.int(0)?;
@@ -53,24 +50,21 @@ impl Encoder<'_, '_> {
     ) -> EncodeResult {
         let n = length(size)?;
         if let Some(ext) = &mut self.external {
-            let array = ext.env.new_byte_array(n)?;
-            let mut offset = 0;
-            let mut signed = Vec::with_capacity(BLOCK);
-            stream(write, |bytes| {
-                signed.clear();
-                signed.extend(bytes.iter().map(|&b| b as i8));
-                ext.env
-                    .set_byte_array_region(&array, offset, &signed)
-                    .map_err(io::Error::other)?;
-                offset += bytes.len() as i32;
-                Ok(bytes.len())
-            })?;
-            if offset != n {
+            let mut writer = ByteArrayWriter {
+                env: ext.env,
+                array: ext.env.new_byte_array(n)?,
+                offset: 0,
+                buffer: Vec::with_capacity(BLOCK.min(size)),
+            };
+            write(&mut writer).map_err(io_error)?;
+            writer.flush().map_err(io_error)?;
+            if writer.offset != n {
                 return Err(
                     Error::runtime_error("Incorrect serialized byte array length".into()).into(),
                 );
             }
-            return self.reference(array.into());
+            let array = writer.array.into();
+            return self.reference(array);
         }
         self.int(n)?;
         if size > super::CHUNK_BYTES - self.data.len() {
@@ -91,103 +85,32 @@ fn io_error(error: io::Error) -> Error {
     Error::io_error(format!("Failed to encode JNI field: {error}"))
 }
 
-pub(super) fn string<'local>(env: &mut JNIEnv<'local>, text: &str) -> Result<JObject<'local>> {
-    if text.len() <= BLOCK {
-        return Ok(env.new_string(text)?.into());
-    }
-    let chars = if text.is_ascii() {
-        text.len()
-    } else {
-        text.encode_utf16().count()
-    };
-    build_string(env, chars, |writer| writer.write_all(text.as_bytes()))
+// Coalesce the serializer's small writes directly into signed JNI blocks.
+struct ByteArrayWriter<'a, 'local> {
+    env: &'a JNIEnv<'local>,
+    array: JByteArray<'local>,
+    offset: i32,
+    buffer: Vec<i8>,
 }
 
-fn build_string<'local>(
-    env: &mut JNIEnv<'local>,
-    capacity: usize,
-    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-) -> Result<JObject<'local>> {
-    let builder = env.new_object(
-        "java/lang/StringBuilder",
-        "(I)V",
-        &[JValue::Int(length(capacity)?)],
-    )?;
-    let builder = env.auto_local(builder);
-    // Reuse one char[] across all blocks.
-    let part = env.auto_local(env.new_char_array(BLOCK as i32)?);
-    let mut chars = Vec::with_capacity(BLOCK);
-    stream(write, |bytes| {
-        // Leave a partial UTF-8 code point for the next block.
-        let text = match std::str::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(e) if e.error_len().is_none() => {
-                std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap()
-            }
-            Err(e) => return Err(io::Error::other(e)),
-        };
-        chars.clear();
-        chars.extend(text.encode_utf16());
-        env.set_char_array_region(&part, 0, &chars)
-            .map_err(io::Error::other)?;
-        let result = env
-            .call_method(
-                &builder,
-                "append",
-                "([CII)Ljava/lang/StringBuilder;",
-                &[
-                    JValue::Object(&part),
-                    JValue::Int(0),
-                    JValue::Int(chars.len() as i32),
-                ],
-            )
-            .and_then(|r| r.l())
-            .map_err(io::Error::other)?;
-        env.delete_local_ref(result).map_err(io::Error::other)?;
-        Ok(text.len())
-    })?;
-    Ok(env
-        .call_method(&builder, "toString", "()Ljava/lang/String;", &[])?
-        .l()?)
-}
+impl Write for ByteArrayWriter<'_, '_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.buffer.len() == BLOCK {
+            self.flush()?;
+        }
+        let n = bytes.len().min(BLOCK - self.buffer.len());
+        self.buffer.extend(bytes[..n].iter().map(|&b| b as i8));
+        Ok(n)
+    }
 
-// The sink returns the number of bytes consumed so a partial UTF-8 sequence
-// can remain buffered even when the serializer splits a code point.
-fn stream(
-    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-    consume: impl FnMut(&[u8]) -> io::Result<usize>,
-) -> Result<()> {
-    struct Blocks<F> {
-        buf: Vec<u8>,
-        consume: F,
-    }
-    impl<F: FnMut(&[u8]) -> io::Result<usize>> Write for Blocks<F> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.buf.len() == BLOCK {
-                self.flush()?;
-            }
-            let n = bytes.len().min(BLOCK - self.buf.len());
-            self.buf.extend_from_slice(&bytes[..n]);
-            Ok(n)
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            self.env
+                .set_byte_array_region(&self.array, self.offset, &self.buffer)
+                .map_err(io::Error::other)?;
+            self.offset += self.buffer.len() as i32;
+            self.buffer.clear();
         }
-        fn flush(&mut self) -> io::Result<()> {
-            if !self.buf.is_empty() {
-                let n = (self.consume)(&self.buf)?;
-                if n == 0 {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                self.buf.drain(..n);
-            }
-            Ok(())
-        }
+        Ok(())
     }
-    let mut blocks = Blocks {
-        buf: Vec::with_capacity(BLOCK),
-        consume,
-    };
-    write(&mut blocks).map_err(io_error)?;
-    while !blocks.buf.is_empty() {
-        blocks.flush().map_err(io_error)?;
-    }
-    Ok(())
 }

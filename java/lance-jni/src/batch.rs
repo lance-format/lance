@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::traits::IntoJava;
 use jni::JNIEnv;
 use jni::objects::{JObject, JValue};
+use jni::strings::JNIString;
 
 mod payload;
 
@@ -112,11 +113,15 @@ impl<'a, 'local> Encoder<'a, 'local> {
 
     pub fn string(&mut self, value: &str) -> EncodeResult {
         if let Some(ext) = &mut self.external {
-            let string = payload::string(ext.env, value)?;
+            // Use the original JNI conversion for an external field. Building
+            // a StringBuilder and then a String would duplicate it on the heap.
+            let encoded = JNIString::from(value);
+            // NewStringUTF takes modified UTF-8, which can expand NULs and
+            // supplementary characters beyond the original UTF-8 length.
+            length(encoded.to_bytes().len())?;
+            let string = ext.env.new_string(encoded)?.into();
             return self.reference(string);
         }
-        // The UTF-8 byte count can exceed Java's limit even when the
-        // destination UTF-16 length fits. Externalize before narrowing.
         if value.len() > CHUNK_BYTES {
             return Err(EncodeError::Full);
         }

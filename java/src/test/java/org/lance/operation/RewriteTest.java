@@ -18,6 +18,7 @@ import org.lance.Dataset;
 import org.lance.FragmentMetadata;
 import org.lance.TestUtils;
 import org.lance.Transaction;
+import org.lance.fragment.VersionMeta;
 
 import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.io.TempDir;
@@ -35,8 +36,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 public class RewriteTest extends OperationTestBase {
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void testRewrite(boolean oversized, @TempDir Path tempDir) {
+  @ValueSource(strings = {"inline", "largeString", "largeJson"})
+  void testRewrite(String scenario, @TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("testRewrite").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset testDataset =
@@ -69,22 +70,24 @@ public class RewriteTest extends OperationTestBase {
           // A completed record precedes the one that can exhaust the batch.
           newFragments.add(testDataset.createNewFragment(rowCount / 2));
           FragmentMetadata newFragmentMeta = testDataset.createNewFragment(rowCount / 2);
-          if (oversized) {
-            // Cross both the 4 MiB batch limit and a UTF-8 block boundary.
-            String value = "a".repeat(65535) + "🚀\0" + "x".repeat(4 * 1024 * 1024);
-            newFragmentMeta =
-                new FragmentMetadata(
-                    newFragmentMeta.getId(),
-                    newFragmentMeta.getFiles(),
-                    newFragmentMeta.getPhysicalRows(),
-                    null,
-                    null,
-                    null,
-                    null,
-                    newFragmentMeta.getReferencedLanceFiles(),
-                    null,
-                    Map.of("large", value));
-          }
+          // Use distinct values for adjacent parameters with the same erased type.
+          // The transaction carries the inline version bytes as opaque metadata.
+          String created = scenario.equals("largeJson") ? "255,".repeat(1024 * 1024) + "1" : "1";
+          // Exercise modified UTF-8 in an external string.
+          String value =
+              scenario.equals("largeString") ? "🚀\0" + "x".repeat(4 * 1024 * 1024) : "small";
+          newFragmentMeta =
+              new FragmentMetadata(
+                  newFragmentMeta.getId(),
+                  newFragmentMeta.getFiles(),
+                  newFragmentMeta.getPhysicalRows(),
+                  null,
+                  null,
+                  new VersionMeta("{\"inline\":[" + created + "]}"),
+                  new VersionMeta("{\"inline\":[2]}"),
+                  newFragmentMeta.getReferencedLanceFiles(),
+                  null,
+                  Map.of("key", value));
           newFragments.add(newFragmentMeta);
 
           RewriteGroup group =
@@ -108,6 +111,9 @@ public class RewriteTest extends OperationTestBase {
                 FragmentMetadata actual = result.newFragments().get(i);
                 assertEquals(expected.getFiles(), actual.getFiles());
                 assertEquals(expected.getMetadata(), actual.getMetadata());
+                assertEquals(expected.getCreatedAtVersionMeta(), actual.getCreatedAtVersionMeta());
+                assertEquals(
+                    expected.getLastUpdatedAtVersionMeta(), actual.getLastUpdatedAtVersionMeta());
               }
               assertEquals(3, rewrittenDataset.version());
               // The row count should remain the same since we're just rewriting

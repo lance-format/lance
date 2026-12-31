@@ -45,7 +45,7 @@ import static java.util.Map.entry;
 final class JniBatch {
   // The constructor uses the erased type. The decoder also needs the element
   // types, even when a packager has stripped the class file's Signature attributes.
-  private static final class Field {
+  static final class Field {
     final Class<?> type;
     final Class<?>[] arguments;
 

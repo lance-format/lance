@@ -20,7 +20,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
@@ -32,6 +35,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -39,6 +43,34 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class JniBatchTest {
   private static final class Unregistered {
     private Unregistered(int value) {}
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void testRegisteredConstructorsMatchDeclarations() throws Throwable {
+    // Only tests inspect generics. Production must work without Signature attributes.
+    Field registry = JniBatch.class.getDeclaredField("SIGNATURES");
+    registry.setAccessible(true);
+    Map<Class<?>, JniBatch.Field[]> signatures =
+        (Map<Class<?>, JniBatch.Field[]>) registry.get(null);
+    for (Map.Entry<Class<?>, JniBatch.Field[]> entry : signatures.entrySet()) {
+      Class<?> type = entry.getKey();
+      JniBatch.Field[] fields = entry.getValue();
+      Class<?>[] parameters = new Class<?>[fields.length];
+      for (int i = 0; i < fields.length; i++) {
+        parameters[i] = fields[i].type;
+      }
+      Type[] declared = type.getDeclaredConstructor(parameters).getGenericParameterTypes();
+      for (int i = 0; i < fields.length; i++) {
+        Type[] arguments =
+            declared[i] instanceof ParameterizedType
+                ? ((ParameterizedType) declared[i]).getActualTypeArguments()
+                : new Type[0];
+        assertArrayEquals(arguments, fields[i].arguments, type.getName() + " parameter " + i);
+      }
+      // Bind every reader, including records only used inside other records.
+      JniBatch.decode(type, new byte[0], 0, new ArrayList<>(), null);
+    }
   }
 
   @Test
