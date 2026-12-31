@@ -1180,11 +1180,13 @@ async fn test_batch_knn_flat_respects_distance_range() {
 }
 
 #[rstest]
-#[case::batch(false, "ANNIvfBatch:", &[4, 5, 6, 7], &[1, 2])]
-#[case::warp(true, "Warp:", &[4, 5], &[1])]
+#[case::single(false, 1, "ANNSubIndex:", &[4, 5], &[1])]
+#[case::batch(false, 2, "ANNIvfBatch:", &[4, 5, 6, 7], &[1, 2])]
+#[case::warp(true, 1, "Warp:", &[4, 5], &[1])]
 #[tokio::test]
 async fn top_k_loads_row_ids_only_for_hit_fragments(
     #[case] multivector: bool,
+    #[case] query_count: usize,
     #[case] node: &str,
     #[case] expected_ids: &[u64],
     #[case] expected_fragments: &[u64],
@@ -1240,12 +1242,12 @@ async fn top_k_loads_row_ids_only_for_hit_fragments(
         FixedSizeListArray::try_new_from_values(Float32Array::from(vec![1., 0., 0., 1.]), 2)
             .unwrap();
     let mut scan = dataset.scan();
-    let query = if multivector {
-        queries.slice(0, 1)
+    let query: ArrayRef = if !multivector && query_count == 1 {
+        queries.value(0)
     } else {
-        queries
+        Arc::new(queries.slice(0, query_count))
     };
-    scan.nearest("vec", &query, 2)
+    scan.nearest("vec", query.as_ref(), 2)
         .unwrap()
         .distance_metric(DistanceType::Cosine)
         .nprobes(1);

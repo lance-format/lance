@@ -23,6 +23,8 @@ use lance_table::{
         RowIdIndex, RowIdSequence, bitmap_builder, segment::U64Segment, version::SpilledRowLineage,
     },
 };
+use lance_table_runtime::fragment::FragmentReadContext;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 pub use lance_table_runtime::rowids::RowVersionKind;
@@ -876,6 +878,15 @@ pub(crate) struct FragmentRowIdLookup {
 impl FragmentRowIdLookup {
     const LINEAR_SEGMENT_LIMIT: usize = 8;
 
+    /// Borrow the snapshot metadata and reuse the same read context for
+    /// lineage and deletions across all candidate fragments.
+    pub(crate) async fn load(ctx: &FragmentReadContext, fragment: &Fragment) -> Result<Self> {
+        let sequence =
+            lance_table_runtime::rowids::load_row_id_sequence_from_context(ctx, fragment).await?;
+        let deletions = ctx.get_deletion_vector(fragment).await?;
+        Ok(Self::new(sequence, deletions))
+    }
+
     pub(crate) fn new(
         sequence: Arc<RowIdSequence>,
         deletion_vector: Option<Arc<DeletionVector>>,
@@ -951,30 +962,15 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
     dataset: &Dataset,
     fragment_ids: impl IntoIterator<Item = u32>,
 ) -> Result<impl Fn(u64) -> Option<u64> + Send + Sync + 'static> {
-    // Loaded concurrently (bounded by io_parallelism): on a dataset with many
-    // fragments, loading each one's row id sequence and deletion vector in
-    // turn serializes IO that has no reason to wait on the last one.
-    let to_load: Vec<_> = fragment_ids
-        .into_iter()
-        .filter_map(|fragment_id| {
-            dataset
-                .get_fragment(fragment_id as usize)
-                .map(|fragment| (fragment_id, fragment))
-        })
-        .collect();
-    let loaded: Vec<_> = futures::stream::iter(to_load)
-        .map(|(fragment_id, fragment)| async move {
-            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
-            let deletion_vector = fragment.get_deletion_vector().await?;
-            Result::Ok((fragment_id, sequence, deletion_vector))
-        })
+    let read_ctx = &dataset.table_view().read_context();
+    let loads = fragment_ids.into_iter().filter_map(|id| {
+        let fragment = dataset.find_fragment(u64::from(id))?;
+        Some(async move { Result::Ok((id, FragmentRowIdLookup::load(read_ctx, fragment).await?)) })
+    });
+    let fragments: HashMap<_, _> = futures::stream::iter(loads)
         .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_collect()
         .await?;
-    let fragments: std::collections::HashMap<_, _> = loaded
-        .into_iter()
-        .map(|(id, sequence, deletions)| (id, FragmentRowIdLookup::new(sequence, deletions)))
-        .collect();
     Ok(move |addr| {
         let address = RowAddress::from(addr);
         fragments
