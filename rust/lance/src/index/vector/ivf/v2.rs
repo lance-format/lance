@@ -18,7 +18,9 @@ use std::{
 };
 
 use crate::index::frag_reuse::ResolvedRemapping;
-use crate::index::vector::{IndexFileVersion, builder::index_type_string};
+use crate::index::vector::{
+    IndexFileVersion, builder::index_type_string, open_timings::OpenReadTimings,
+};
 use crate::index::{PreFilter, vector::VectorIndex};
 use arrow::compute::concat_batches;
 use arrow_arith::numeric::sub;
@@ -113,6 +115,7 @@ use super::{IvfIndexPartitionStatistics, IvfIndexStatistics, maybe_centroids_for
 
 mod partition_bytes;
 mod partition_search;
+mod resident_layout;
 #[cfg(test)]
 use partition_search::balanced_query_ranges;
 mod pq_cache;
@@ -2030,6 +2033,10 @@ pub(crate) struct IvfOpenContext {
     /// scheduler records the load with the rest of the open's I/O
     /// ([`VectorIndex::open_io_stats`]).
     pub(crate) io_stats: Option<IoStats>,
+    /// Times the reads of [`IVFIndex::try_new_with_readers`] for the opening
+    /// query. The caller attaches it to the readers and closes it once the
+    /// index is open; `None` when nothing times the open.
+    pub(crate) open_timings: Option<Arc<OpenReadTimings>>,
     /// Unconditionally suppress resident-column store checks and loads during
     /// compatibility-only or maintenance-inspection opens, even when
     /// `LANCE_RQ_RESIDENT_COLUMNS=on` is set in the environment.
@@ -2666,6 +2673,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .join(uuid_str.as_str())
             .join(INDEX_AUXILIARY_FILE_NAME);
         let index_file = aux_file_key(&storage, &index_dir, &uuid);
+        let block_size = storage.block_size();
         let raw_cache =
             context.bind_file_cache::<Q>(&index_cache, &storage.store_prefix, &aux_path);
         let row_address_cache = WeakLanceCache::from(
@@ -2755,8 +2763,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let ivf = IvfModel::try_from(pb::Ivf::decode(ivf_pb_bytes)?)?;
         finish_phase("model_decode_us", &mut checkpoint);
         let validate_quantizer_at_open = context.validate_quantizer_at_open;
-        let resident_columns = if context.disable_resident_columns {
-            false
+        let admission = if context.disable_resident_columns {
+            ResidentColumnsSetting::Off
         } else {
             Self::resident_columns_at_open(
                 &storage,
@@ -2774,6 +2782,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         } else {
             None
         };
+        let resident_columns = resident_layout::keep_resident::<S, Q>(
+            admission,
+            &storage,
+            ivf.num_partitions(),
+            origin_latency,
+            rabit_scan.as_deref(),
+            block_size,
+        );
+        let open_timings = context
+            .open_timings
+            .clone()
+            .map(|timings| IoStats::with_recorder(timings));
         let resident_store =
             Self::resident_store_at_open(resident_columns, &index_file, context).await?;
         let storage = storage
@@ -2784,8 +2804,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .with_entry_columns(Self::entry_columns_at_open()?);
         // Load the store before any read needs it. The scheduler records the
         // load's requests with the rest of the open's I/O, so the load adds
-        // them to no other stats.
-        storage.load_resident_store(None).await?;
+        // only its timings to the query.
+        storage.load_resident_store(open_timings.as_ref()).await?;
         finish_phase("resident_open_us", &mut checkpoint);
 
         // Cache file metadata so reconstructions from IvfIndexState can skip
@@ -3138,36 +3158,40 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         Ok(self)
     }
 
-    /// Whether an index keeps the small columns of `storage`'s file
-    /// resident in `file_cache`, whatever its origin latency class: when the
-    /// setting admits the store (see [`ResidentColumnsSetting::admits`]).
+    /// Apply the session's admission policy before constructing a scan
+    /// strategy (see [`ResidentColumnsSetting::admits`]).
     /// The setting is `LANCE_RQ_RESIDENT_COLUMNS` when it is `on` or `off`,
     /// and otherwise `session`, the opening session's
     /// ([`ResidentColumnsSetting::resolve_with_session`]). `off` keeps none
-    /// and sizes nothing. `auto` keeps one when its charged bytes fit the
+    /// and sizes nothing. `auto` admits one when its charged bytes fit the
     /// cache entry limit; without a cache, only `on` keeps one, shared and
     /// uncharged. A store that does not fit counts
     /// `resident_columns_oversize`. Only IVF_RQ
     /// indexes read (and validate) `LANCE_RQ_RESIDENT_COLUMNS` and
     /// `LANCE_RQ_RESIDENT_LIFETIME`: the resident columns are told apart
     /// from the RaBitQ code columns, so other storages keep none.
+    /// Preserve the admitted setting until the strategy is available. Only
+    /// Auto can subsequently defer reads based on the physical layout.
     fn resident_columns_at_open(
         storage: &IvfQuantizationStorage<Q>,
         file_cache: Option<&LanceCache>,
         session: ResidentColumnsSetting,
-    ) -> Result<bool> {
+    ) -> Result<ResidentColumnsSetting> {
         if S::name() == HNSW::name() || !storage.supports_rabit_planes() {
-            return Ok(false);
+            return Ok(ResidentColumnsSetting::Off);
         }
         resident_lifetime_setting()?;
         let setting =
             ResidentColumnsSetting::resolve_with_session(resident_columns_setting()?, session);
         if setting == ResidentColumnsSetting::Off {
-            return Ok(false);
+            return Ok(ResidentColumnsSetting::Off);
         }
         let store = storage.resident_store_size()?;
         let Some(cache) = file_cache else {
-            return Ok(setting == ResidentColumnsSetting::On && store.bytes > 0);
+            return Ok(match setting {
+                ResidentColumnsSetting::On if store.bytes > 0 => setting,
+                _ => ResidentColumnsSetting::Off,
+            });
         };
         let max_entry_bytes = cache.max_entry_bytes();
         if store.bytes > 0 && !resident_store_fits(store.charge, max_entry_bytes) {
@@ -3176,7 +3200,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 warn_resident_store_oversize(store.charge, max_entry_bytes);
             }
         }
-        Ok(setting.admits(store, max_entry_bytes))
+        Ok(if setting.admits(store, max_entry_bytes) {
+            setting
+        } else {
+            ResidentColumnsSetting::Off
+        })
     }
 
     /// The resident store handle of an index opening on index file `file`:
@@ -3292,7 +3320,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     /// Whether the index caches its partitions as code-only entries: a
     /// native IVF_RQ index with a flat sub-index, which holds nothing but
     /// the storage, and code-only entries (see [`Self::entry_columns`]).
-    fn caches_partition_codes(&self) -> bool {
+    pub(super) fn caches_partition_codes(&self) -> bool {
         Q::quantization_type() == QuantizationType::Rabit
             && S::name() == <FlatIndex as IvfSubIndex>::name()
             && self.storage.entry_columns() == EntryColumns::Codes
@@ -3367,19 +3395,35 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 .await;
         }
 
+        let (entry, charge) = self
+            .load_partition_with_reservation(partition_id, write_cache, metrics)
+            .await?;
+        hold_for_scoring(charge);
+        Ok(entry)
+    }
+
+    /// Load a whole partition entry via `IVFPartitionKey` and return any
+    /// uncached read reservation to the caller so direct scorers can hold the
+    /// charge until scanning finishes.
+    pub(super) async fn load_partition_with_reservation(
+        &self,
+        partition_id: usize,
+        write_cache: bool,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<(Arc<PartitionEntry<S, Q>>, Option<Reservation>)> {
         let cache_key = IVFPartitionKey::<S, Q>::new(partition_id);
         let estimate = || self.estimate_partition_load(partition_id);
         if write_cache {
             let result = get_or_load(&self.index_cache, cache_key, metrics, estimate, || async {
-                    info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_VECTOR_PART, index_type="ivf", part_id=partition_id);
-                    metrics.record_part_load();
-                    let entry = self
-                        .load_partition_entry(partition_id, metrics.io_stats())
-                        .await?;
-                    debug_assert!(
-                        !entry.shares_resident_store(),
-                        "partition {partition_id} would be cached with memory of a resident store"
-                    );
+                info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_VECTOR_PART, index_type="ivf", part_id=partition_id);
+                metrics.record_part_load();
+                let entry = self
+                    .load_partition_entry(partition_id, metrics.io_stats())
+                    .await?;
+                debug_assert!(
+                    !entry.shares_resident_store(),
+                    "partition {partition_id} would be cached with memory of a resident store"
+                );
                 Ok(entry)
             })
             .await;
@@ -3387,18 +3431,16 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 Ok((_, true)) => metrics.record_index_cache_hit(),
                 _ => metrics.record_index_cache_miss(),
             }
-            let (entry, charge) = result?.0.into_parts();
-            hold_for_scoring(charge);
-            Ok(entry)
+            Ok(result?.0.into_parts())
         } else {
             if let Some(entry) = get_cached(&self.index_cache, &cache_key, metrics).await {
                 metrics.record_index_cache_hit();
-                return Ok(entry);
+                return Ok((entry, None));
             }
             let reservation = reserve_index_load(metrics, estimate).await;
             if let Some(entry) = get_reserved(&self.index_cache, &cache_key, metrics).await {
                 metrics.record_index_cache_hit();
-                return Ok(entry);
+                return Ok((entry, None));
             }
             metrics.record_index_cache_miss();
             info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_VECTOR_PART, index_type="ivf", part_id=partition_id);
@@ -3406,8 +3448,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             let entry = self
                 .load_partition_entry(partition_id, metrics.io_stats())
                 .await?;
-            hold_for_scoring(reservation);
-            Ok(Arc::new(entry))
+            Ok((Arc::new(entry), reservation))
         }
     }
 
@@ -3541,9 +3582,62 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         ))
     }
 
+    /// Load Plane 0 (sign plane) for `partition_id` through `self.raw_cache`,
+    /// preserving `get_or_load`'s RAM-residency fast path, single-flight loader,
+    /// and read-budget reservation semantics.
+    ///
+    /// Records `part_load` only when the single-flight loader actually executes,
+    /// and returns any uncached read reservation for the caller to hold until
+    /// scoring completes.
+    pub(super) async fn load_sign_plane_with_reservation(
+        &self,
+        partition_id: usize,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<(Arc<PlaneBatch>, Option<Reservation>)> {
+        let key = self.storage.plane_key(partition_id, 0);
+        if metrics.read_budget().is_some()
+            && let Some(plane) = self.raw_cache.get_resident_with_key(&key).await
+        {
+            metrics.record_index_cache_hit();
+            return Ok((plane, None));
+        }
+        let reservation =
+            reserve_index_load(metrics, || self.storage.estimate_plane(partition_id, 0)).await;
+        let io_stats = metrics.io_stats();
+        let result = self
+            .raw_cache
+            .get_or_insert_with_key_hit(key, || async {
+                info!(
+                    target: TRACE_IO_EVENTS,
+                    r#type = IO_TYPE_LOAD_VECTOR_PART,
+                    index_type = "ivf",
+                    part_id = partition_id
+                );
+                metrics.record_part_load();
+                let batch = self
+                    .storage
+                    .read_plane_entry(partition_id, 0, io_stats.clone())
+                    .await?;
+                debug_assert!(
+                    !shares_resident_store(&batch),
+                    "plane 0 of partition {partition_id} would be cached with memory of a resident store"
+                );
+                Ok(PlaneBatch(batch))
+            })
+            .await;
+        match &result {
+            Ok((_, true)) => metrics.record_index_cache_hit(),
+            _ => metrics.record_index_cache_miss(),
+        }
+        let (plane, _) = result?;
+        let peek_key = self.storage.plane_key(partition_id, 0);
+        let reservation = unless_resident(&self.raw_cache, &peek_key, reservation).await;
+        Ok((plane, reservation))
+    }
+
     /// `reservation`, unless the cache keeps all of `planes` of partition
     /// `partition_id` in RAM; see [`unless_resident`].
-    pub(super) async fn unless_planes_resident(
+    async fn unless_planes_resident(
         &self,
         partition_id: usize,
         planes: &[u8],
@@ -3573,7 +3667,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     /// Reserves the query's read memory budget for loading `planes` of
     /// partition `partition_id` through the plane cache, but for those in RAM.
     /// The cache loads them itself, so residency is only peeked at.
-    pub(super) async fn reserve_planes(
+    async fn reserve_planes(
         &self,
         partition_id: usize,
         planes: &[u8],
@@ -4185,18 +4279,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
     }
 
     fn index_type(&self) -> IndexType {
-        match self.sub_index_type() {
-            (SubIndexType::Flat, QuantizationType::Flat)
-            | (SubIndexType::Flat, QuantizationType::FlatBin) => IndexType::IvfFlat,
-            (SubIndexType::Flat, QuantizationType::Product) => IndexType::IvfPq,
-            (SubIndexType::Flat, QuantizationType::Scalar) => IndexType::IvfSq,
-            (SubIndexType::Flat, QuantizationType::Rabit) => IndexType::IvfRq,
-            (SubIndexType::Hnsw, QuantizationType::Product) => IndexType::IvfHnswPq,
-            (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
-            (SubIndexType::Hnsw, QuantizationType::Flat)
-            | (SubIndexType::Hnsw, QuantizationType::FlatBin) => IndexType::IvfHnswFlat,
-            (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::IvfHnswRq,
-        }
+        let (sub, quant) = self.sub_index_type();
+        super::compatibility::index_type_from_ivf_state(sub, quant)
     }
 
     fn statistics(&self) -> Result<serde_json::Value> {
@@ -4816,11 +4900,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             && control.is_none()
             && self.rabit_scan.is_none()
             && !self.preloads_partitions()
-            && self.caches_partition_codes()
             && !self.uses_rabit_plane_cache()
             && !self.use_query_residual
             && self.storage.supports_rabit_planes()
-            && self.storage.resident_columns().loaded_store().is_some()
+            && (!self.caches_partition_codes()
+                || self.storage.resident_columns().loaded_store().is_some())
         {
             let any_arc: Arc<dyn Any + Send + Sync> = self.clone();
             if let Ok(rabit_index) = any_arc.downcast::<RabitIndex>()
@@ -4914,11 +4998,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             && search_memory().is_none()
             && self.rabit_scan.is_none()
             && !self.preloads_partitions()
-            && self.caches_partition_codes()
             && !self.uses_rabit_plane_cache()
             && !self.use_query_residual
             && self.storage.supports_rabit_planes()
-            && self.storage.resident_columns().loaded_store().is_some()
+            && (!self.caches_partition_codes()
+                || self.storage.resident_columns().loaded_store().is_some())
         {
             let any_arc: Arc<dyn Any + Send + Sync> = self.clone();
             if let Ok(rabit_index) = any_arc.downcast::<RabitIndex>()
@@ -6503,6 +6587,7 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     // shared across dataset opens. Reuse only portable file metadata and bind
     // fresh readers to the object store supplied for this reconstruction.
     let scheduler_config = SchedulerConfig::max_bandwidth(&storage);
+    let block_size = storage.block_size();
     let scheduler = ScanScheduler::new(storage, scheduler_config);
     let index_reader = open_reader_cached(
         &scheduler,
@@ -6540,8 +6625,8 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     // Bind the store as an open does: the state holds none, so a state read
     // back from a persistent tier binds to the one the index cache holds or
     // the file's live indexes share, and any state pins nothing.
-    let resident = if context.disable_resident_columns {
-        false
+    let admission = if context.disable_resident_columns {
+        ResidentColumnsSetting::Off
     } else {
         IVFIndex::<S, Q>::resident_columns_at_open(
             &storage,
@@ -6560,6 +6645,14 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         None
     };
     let validate_quantizer_at_open = context.validate_quantizer_at_open;
+    let resident = resident_layout::keep_resident::<S, Q>(
+        admission,
+        &storage,
+        state.ivf.num_partitions(),
+        origin_latency,
+        rabit_scan.as_deref(),
+        block_size,
+    );
     let resident_columns =
         IVFIndex::<S, Q>::resident_store_at_open(resident, &index_file, context).await?;
     let storage = storage

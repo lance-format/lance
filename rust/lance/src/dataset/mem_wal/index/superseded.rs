@@ -175,6 +175,103 @@ impl SupersededLog {
     pub fn resident_bytes(&self) -> usize {
         self.resident_bytes.load(Ordering::Relaxed)
     }
+
+    /// Estimate the worst-case heap growth (including transient SwissTable
+    /// rehash overlap on `overflow`) when inserting a batch of `rows` rows
+    /// starting at physical offset `total_rows_before`.
+    ///
+    /// Inspects `inline_chunks` and `overflow` independently so a populated
+    /// `overflow` map never masks an uninitialized `inline_chunks` directory
+    /// (and vice versa), and handles batches starting below `INLINE_ROW_LIMIT`
+    /// that cross `INLINE_ROW_LIMIT` (`4,194,304`) and supersede their own
+    /// earlier overflow rows.
+    pub(crate) fn estimate_growth_bytes(&self, total_rows_before: u64, rows: usize) -> usize {
+        if rows == 0 {
+            return 0;
+        }
+        let total_rows_after = total_rows_before.saturating_add(rows as u64);
+        let mut growth = 0usize;
+
+        // 1. Inline chunk directory + unallocated chunks for positions `< INLINE_ROW_LIMIT`.
+        let max_inline_rows = total_rows_after.min(INLINE_ROW_LIMIT) as usize;
+        if max_inline_rows > 0 && total_rows_before < (u32::MAX as u64) {
+            let eligible_chunks = max_inline_rows.div_ceil(CHUNK_ROWS).min(INLINE_CHUNKS);
+            match self.inline_chunks.get() {
+                None => {
+                    let dir_bytes = INLINE_CHUNKS
+                        .saturating_mul(std::mem::size_of::<OnceLock<SupersededChunk>>());
+                    let new_chunks = eligible_chunks.min(rows);
+                    growth = growth
+                        .saturating_add(dir_bytes)
+                        .saturating_add(new_chunks.saturating_mul(SupersededChunk::heap_bytes()));
+                }
+                Some(dir) => {
+                    let unallocated = dir[..eligible_chunks]
+                        .iter()
+                        .filter(|slot| slot.get().is_none())
+                        .count();
+                    let new_chunks = unallocated.min(rows);
+                    growth = growth
+                        .saturating_add(new_chunks.saturating_mul(SupersededChunk::heap_bytes()));
+                }
+            }
+        }
+
+        // 2. Overflow `HashMap<RowPosition, RowPosition>` for positions `>= INLINE_ROW_LIMIT`
+        // (or `new_pos >= u32::MAX`).
+        let overflow_candidates = if total_rows_after > INLINE_ROW_LIMIT {
+            (total_rows_after - INLINE_ROW_LIMIT).min(rows as u64) as usize
+        } else {
+            0
+        };
+        let large_new_pos_candidates = if total_rows_after >= (u32::MAX as u64) {
+            rows
+        } else {
+            0
+        };
+        let max_overflow_inserts = overflow_candidates.max(large_new_pos_candidates);
+        if max_overflow_inserts > 0 {
+            let map = self.overflow.read().unwrap_or_else(|e| e.into_inner());
+            let cur_len = map.len();
+            let cur_cap = map.capacity();
+            drop(map);
+
+            let new_len = cur_len.saturating_add(max_overflow_inserts);
+            if new_len > cur_cap {
+                // Hashbrown SwissTable bucket count is a power of two >= ceil(new_len * 8 / 7),
+                // min 4 (or 8 for small maps). Each bucket holds `(K, V)` (16 B) + 1 control byte.
+                let table_bytes = |cap: usize| -> usize {
+                    if cap == 0 {
+                        return 0;
+                    }
+                    let buckets = cap
+                        .saturating_mul(8)
+                        .div_ceil(7)
+                        .max(8)
+                        .checked_next_power_of_two()
+                        .unwrap_or(usize::MAX);
+                    buckets
+                        .saturating_mul(std::mem::size_of::<RowPosition>() * 2 + 1)
+                        .saturating_add(16)
+                };
+                let next_cap = new_len
+                    .saturating_mul(8)
+                    .div_ceil(7)
+                    .max(8)
+                    .checked_next_power_of_two()
+                    .unwrap_or(new_len);
+                // Rehash holds old table + new table simultaneously; also bound
+                // `SupersededLog::resident_bytes`'s reported delta.
+                let rehash_peak = table_bytes(cur_cap).saturating_add(table_bytes(next_cap));
+                let resident_delta = next_cap.saturating_sub(cur_cap).saturating_mul(
+                    std::mem::size_of::<RowPosition>() * 2 + std::mem::size_of::<usize>(),
+                );
+                growth = growth.saturating_add(rehash_peak.max(resident_delta));
+            }
+        }
+
+        growth
+    }
 }
 
 #[cfg(test)]

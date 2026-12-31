@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, SortOptions};
-use async_recursion::async_recursion;
 use datafusion::common::DFSchema;
 use datafusion::logical_expr::{Expr, Operator, col, lit};
 use datafusion::physical_expr::PhysicalSortExpr;
@@ -34,6 +33,7 @@ use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{LexOrdering, Partitioning, PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::projection::ProjectionExec;
+use futures::future::BoxFuture;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
@@ -190,8 +190,17 @@ impl Scanner {
     }
 
     // ANN/KNN search execution node with optional prefilter
-    #[async_recursion]
-    pub(super) async fn vector_search(
+    // Boxed by hand: the lifetime bounds `#[async_recursion]` adds stop rustc from caching
+    // the `Send` proof, which made this slow to compile. See `lance_derive::async_trait`.
+    pub(super) fn vector_search<'a>(
+        &'a self,
+        filter_plan: &'a VectorFilter<'a>,
+        q: &'a Query,
+    ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
+        Box::pin(self.vector_search_impl(filter_plan, q))
+    }
+
+    async fn vector_search_impl(
         &self,
         filter_plan: &VectorFilter<'_>,
         q: &Query,
@@ -385,11 +394,11 @@ impl Scanner {
                             self.dataset.load_indices_by_name(&index.name).await?;
                         let index_segments =
                             self.retain_relevant_index_segments(chosen_index_segments.clone());
-                        let index_frags = self.get_indexed_frags(&index_segments);
+                        let index_frags = self.get_indexed_frags(&index_segments).await?;
                         if !index_segments.is_empty()
                             && (!index_frags.is_empty()
                                 || (self.quantized_refine_factor.is_some()
-                                    && self.dataset.fragments().is_empty()))
+                                    && self.dataset.count_fragments() == 0))
                         {
                             Some((index.name.clone(), index_segments, index_metric))
                         } else {
@@ -408,10 +417,7 @@ impl Scanner {
                         } else if !self.fast_search {
                             // `fast_search` skips the flat scan. The estimate uses manifest row
                             // counts (no I/O) and ignores filters, so it is approximate.
-                            let searched_fragments = self
-                                .fragments
-                                .as_deref()
-                                .unwrap_or(self.dataset.fragments().as_slice());
+                            let searched_fragments = self.load_target_fragments().await?;
                             let num_rows: u64 = searched_fragments
                                 .iter()
                                 .filter_map(Fragment::num_rows)
@@ -450,7 +456,7 @@ impl Scanner {
             && let Some((name, segments, _)) = &index_and_segments
         {
             let selected: HashSet<_> = segments.iter().map(|segment| segment.uuid).collect();
-            let covered = self.get_indexed_frags(segments);
+            let covered = self.get_indexed_frags(segments).await?;
             let missing_contributor = indices.iter().any(|index| {
                 index.name == *name
                     && !selected.contains(&index.uuid)
@@ -479,7 +485,7 @@ impl Scanner {
             }
             // A definition-only index has no files or candidates, even on a populated table.
             if index_segments.iter().all(is_definition_only_segment)
-                || (self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty())
+                || (self.quantized_refine_factor.is_some() && self.dataset.count_fragments() == 0)
             {
                 return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(
                     self.is_batch_nearest,
@@ -510,7 +516,7 @@ impl Scanner {
             // These stale rows are blocked from ANN results via the prefilter and re-scored
             // on the targeted flat path below — only the specific stale rows, not the whole
             // fragment, so sparse overlays incur near-zero overhead.
-            let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
+            let stale_rows = self.overlay_stale_vector_rows(&index_segments).await?;
             if self.is_batch_nearest {
                 let mixed = !fallback_fragments.is_empty();
                 if self
@@ -712,7 +718,7 @@ impl Scanner {
             validate_distance_type_for(metric, &element_type)?;
             if let Some(hits) = &filter_plan.hits {
                 let mut scope = RowAddrTreeMap::new();
-                for fragment in self.get_fragments_as_bitmap() {
+                for fragment in self.get_fragments_as_bitmap().await? {
                     scope.insert_fragment(fragment);
                 }
                 let rows = ScopedFilteredRowsExec::new(
@@ -749,7 +755,7 @@ impl Scanner {
                     filter_plan,
                     vector_scan_projection,
                     /*include_deleted_rows=*/ true,
-                    self.fragments.clone().map(Arc::new),
+                    self.fragments.clone(),
                     None,
                     /*is_prefilter= */ true,
                     None,
@@ -957,7 +963,7 @@ impl Scanner {
         index_segments: &[IndexMetadata],
     ) -> Result<Vec<Fragment>> {
         if let Some(target_fragments) = &self.fragments {
-            let indexed_fragments = self.get_indexed_frags(index_segments);
+            let indexed_fragments = self.get_indexed_frags(index_segments).await?;
             Ok(target_fragments
                 .iter()
                 .filter(|fragment| !indexed_fragments.contains(fragment.id as u32))
@@ -1078,6 +1084,7 @@ impl Scanner {
         let quantized = if let Some(factor) = self.quantized_refine_factor {
             let cache = if matches!(prefilter_source, PreFilterSource::None) {
                 self.quantized_refinement_cache_options(index_segments, filter_plan.expr)
+                    .await?
             } else {
                 None
             };
@@ -1536,8 +1543,16 @@ impl Scanner {
         }
     }
 
-    #[async_recursion]
-    async fn fragments_covered_by_index_query(
+    // Boxed by hand: the lifetime bounds `#[async_recursion]` adds stop rustc from caching
+    // the `Send` proof, which made this slow to compile. See `lance_derive::async_trait`.
+    fn fragments_covered_by_index_query<'a>(
+        &'a self,
+        index_expr: &'a ScalarIndexExpr,
+    ) -> BoxFuture<'a, Result<RoaringBitmap>> {
+        Box::pin(self.fragments_covered_by_index_query_impl(index_expr))
+    }
+
+    async fn fragments_covered_by_index_query_impl(
         &self,
         index_expr: &ScalarIndexExpr,
     ) -> Result<RoaringBitmap> {
@@ -1781,12 +1796,11 @@ impl Scanner {
         )?))
     }
 
-    pub(super) fn get_fragments_as_bitmap(&self) -> RoaringBitmap {
-        if let Some(fragments) = &self.fragments {
-            RoaringBitmap::from_iter(fragments.iter().map(|f| f.id as u32))
-        } else {
-            self.dataset.fragment_bitmap().as_ref().clone()
-        }
+    pub(super) async fn get_fragments_as_bitmap(&self) -> Result<RoaringBitmap> {
+        Ok(match &self.fragments {
+            Some(fragments) => fragments.iter().map(|f| f.id as u32).collect(),
+            None => self.dataset.load_fragment_bitmap().await?.into_owned(),
+        })
     }
 
     /// Reject a quantized refinement that `segments` could not serve.
@@ -1887,8 +1901,8 @@ impl Scanner {
         fragments
     }
 
-    pub(super) fn get_indexed_frags(&self, index: &[IndexMetadata]) -> RoaringBitmap {
-        let all_fragments = self.get_fragments_as_bitmap();
+    pub(super) async fn get_indexed_frags(&self, index: &[IndexMetadata]) -> Result<RoaringBitmap> {
+        let all_fragments = self.get_fragments_as_bitmap().await?;
 
         let mut all_indexed_frags = RoaringBitmap::new();
         for idx in index {
@@ -1897,11 +1911,11 @@ impl Scanner {
             } else {
                 // If any index is missing the fragment bitmap it is safest to just assume we
                 // need all fragments
-                return all_fragments;
+                return Ok(all_fragments);
             }
         }
 
-        all_indexed_frags & all_fragments
+        Ok(all_indexed_frags & all_fragments)
     }
 
     /// Choose the prefilter source for an indexed ANN scan.
@@ -1927,8 +1941,8 @@ impl Scanner {
         }
         let filter_plan = filter_plan.expr;
         if filter_plan.is_empty() && !indices.is_empty() {
-            let excluded_fragments =
-                self.dataset.fragment_bitmap().as_ref() - &self.get_fragments_as_bitmap();
+            let live = self.dataset.load_fragment_bitmap().await?;
+            let excluded_fragments = live.as_ref() - &self.get_fragments_as_bitmap().await?;
             let has_full_index_coverage = indices.iter().all(|index| {
                 index
                     .fragment_bitmap
@@ -1946,16 +1960,20 @@ impl Scanner {
         } else {
             MaskDomain::RowId
         };
-        self.prefilter_source(filter_plan, self.get_indexed_frags(indices), domain)
+        let indexed_frags = self.get_indexed_frags(indices).await?;
+        self.prefilter_source(filter_plan, indexed_frags, domain)
             .await
     }
 
-    fn quantized_refinement_cache_options(
+    async fn quantized_refinement_cache_options(
         &self,
         index: &[IndexMetadata],
         filter_plan: &ExprFilterPlan,
-    ) -> Option<QuantizedRefinementOptions> {
-        self.nearest
+    ) -> Result<Option<QuantizedRefinementOptions>> {
+        let indexed_frags = self.get_indexed_frags(index).await?;
+        let live = self.dataset.load_fragment_bitmap().await?;
+        Ok(self
+            .nearest
             .as_ref()
             .filter(|_| {
                 self.quantized_refine_factor.is_some()
@@ -1964,12 +1982,12 @@ impl Scanner {
                     && self.fragments.is_none()
                     && self.index_segments.is_none()
                     && self.physical_row_addr_prefilter.is_none()
-                    && self.get_indexed_frags(index) == **self.dataset.fragment_bitmap()
+                    && indexed_frags == *live
             })
             .map(|query| QuantizedRefinementOptions {
                 result_count: query.k,
                 exact_factor: query.refine_factor,
-            })
+            }))
     }
 
     /// Create an Execution plan to do indexed ANN search
@@ -1989,7 +2007,8 @@ impl Scanner {
             prefilter_source,
             masks,
             self.quantized_refine_factor,
-            self.quantized_refinement_cache_options(index, filter_plan.expr),
+            self.quantized_refinement_cache_options(index, filter_plan.expr)
+                .await?,
         )?;
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(DIST_COL, inner_fanout_search.schema().as_ref())?,
@@ -2189,14 +2208,18 @@ impl Scanner {
         domain: MaskDomain,
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() {
-            let has_full_fragment_coverage = self.fragments.as_ref().is_none_or(|fragments| {
-                let all_fragments = self.dataset.fragments();
-                let selected: HashSet<_> = fragments.iter().map(|fragment| fragment.id).collect();
-                selected.len() == all_fragments.len()
-                    && all_fragments
-                        .iter()
-                        .all(|fragment| selected.contains(&fragment.id))
-            });
+            let has_full_fragment_coverage = match &self.fragments {
+                None => true,
+                Some(fragments) => {
+                    let all_fragments = self.dataset.load_all_fragments().await?;
+                    let selected: HashSet<_> =
+                        fragments.iter().map(|fragment| fragment.id).collect();
+                    selected.len() == all_fragments.len()
+                        && all_fragments
+                            .iter()
+                            .all(|fragment| selected.contains(&fragment.id))
+                }
+            };
             // A full-snapshot scope cannot reject any live row. Avoid materializing its row IDs,
             // but retain self.fragments for unindexed fallback and leave deletion/overlay masks
             // to DatasetPreFilter. Comparing IDs also prevents duplicate fragments hiding a gap.

@@ -186,8 +186,13 @@ async fn test_merge_budget_shares_the_job_pool() {
         .await
         .unwrap();
     // 1 MiB rows (plus a key): four fill a batch just over 4 MiB, never fewer than one.
-    assert_eq!(target_scan_batch_rows(&wide, 4 * MIB + 128 * 1024), Some(4));
-    assert_eq!(target_scan_batch_rows(&wide, 1024), Some(1));
+    assert_eq!(
+        target_scan_batch_rows(&wide, 4 * MIB + 128 * 1024)
+            .await
+            .unwrap(),
+        Some(4)
+    );
+    assert_eq!(target_scan_batch_rows(&wide, 1024).await.unwrap(), Some(1));
 
     let job = update_job(Arc::new(wide));
     let pool_bytes = job.spill_execution_options.mem_pool_size();
@@ -196,7 +201,9 @@ async fn test_merge_budget_shares_the_job_pool() {
         BuildPlan::Source {
             fallback_to_target: false,
         },
-    );
+    )
+    .await
+    .unwrap();
     assert_eq!(budget.build_side, BuildSide::Source);
     assert_eq!(
         budget.scan.io_bytes,
@@ -230,14 +237,18 @@ async fn test_merge_budget_shares_the_job_pool() {
         1
     );
     // Only a target build that is not pinned lets DataFusion swap the inputs.
-    let target_build = MergeBudget::new(&job, BuildPlan::Target { pinned: false });
+    let target_build = MergeBudget::new(&job, BuildPlan::Target { pinned: false })
+        .await
+        .unwrap();
     assert_eq!(target_build.build_side, BuildSide::Target);
     let target_config = target_build.session_ctx.state().config().clone();
     let optimizer = &target_config.options().optimizer;
     assert!(optimizer.join_reordering);
     assert!(!optimizer.repartition_joins);
     assert!(!optimizer.enable_round_robin_repartition);
-    let pinned = MergeBudget::new(&job, BuildPlan::Target { pinned: true });
+    let pinned = MergeBudget::new(&job, BuildPlan::Target { pinned: true })
+        .await
+        .unwrap();
     assert_eq!(pinned.build_side, BuildSide::Target);
     let pinned_config = pinned.session_ctx.state().config().clone();
     assert!(!pinned_config.options().optimizer.join_reordering);
@@ -248,7 +259,10 @@ async fn test_merge_budget_shares_the_job_pool() {
         .await
         .unwrap();
     assert_eq!(
-        TargetScanBudget::new(&update_job(Arc::new(narrow))).batch_rows,
+        TargetScanBudget::new(&update_job(Arc::new(narrow)))
+            .await
+            .unwrap()
+            .batch_rows,
         None
     );
 }
@@ -353,7 +367,7 @@ async fn test_variable_width_target_builds_on_replayable_source() {
       ProjectionExec: expr=[key@0 as key, value@1 as value, true as __merge_source_sentinel]
         StreamingTableExec: partition_sizes=1, projection=[key, value]
       CooperativeExec
-        LanceRead: uri=data, projection=[key, other], num_fragments=2, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--",
+        LanceRead: uri=data, projection=[key, other], num_fragments=2, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]",
     )
     .await
     .unwrap();
@@ -1324,7 +1338,7 @@ async fn test_read_memory_limit_replaces_the_io_cap() {
         .await
         .unwrap();
         let job = update_job(Arc::new(ds));
-        let scan = TargetScanBudget::new(&job);
+        let scan = TargetScanBudget::new(&job).await.unwrap();
         assert_eq!(scan.io_bytes.is_some(), limit.is_none());
         batch_rows.push(scan.batch_rows);
 

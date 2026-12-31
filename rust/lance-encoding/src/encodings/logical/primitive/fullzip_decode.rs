@@ -40,8 +40,7 @@ use crate::utils::bytepack::ByteUnpacker;
 use super::structure::{StructuralMetadataIo, StructuralProjection};
 use super::{
     CachedPageData, LARGE_PAGE_LOAD_BYTES, NoCachedPageData, PageInitialization,
-    PageInitializationBuffers, PageLoadTask, StructuralPageScheduler,
-    cached_cgroup_memory_limit_bytes, simple_page_load_policy,
+    PageInitializationBuffers, PageLoadTask, StructuralPageScheduler, simple_page_load_policy,
 };
 
 mod structure;
@@ -176,6 +175,16 @@ impl FullZipReadSource {
                 .boxed()
             }
         }
+    }
+}
+
+/// Aborts a spawned page load when the decoder future that awaits it is
+/// dropped, so a cancelled read stops its I/O and releases its I/O handle.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -805,7 +814,7 @@ impl FullZipScheduler {
         row_alignment: Option<u64>,
     ) -> Result<Vec<PageLoadTask>> {
         let memory_limit = allow_lazy_sharding
-            .then(cached_cgroup_memory_limit_bytes)
+            .then(lance_core::memory::cached_cgroup_memory_limit_bytes)
             .flatten();
         self.schedule_ranges_rep_with_memory_limit(
             ranges,
@@ -965,8 +974,27 @@ impl FullZipScheduler {
             Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
         }
         .boxed();
+        // A page whose index load was deferred for a sparse request (see
+        // `can_defer_initialization`) starts its value read as soon as the index
+        // entries arrive. The decoder awaits pages in order, so waiting for it to
+        // reach each page would read a sparse take's values one page at a time.
+        // Under a memory limit the value read still waits for the decoder.
+        let decoder_fut = if self.can_defer_initialization()
+            && !bypass_dependent_value_backpressure
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let load = lance_core::utils::tokio::spawn(load_task);
+            let abort_on_drop = AbortOnDrop(load.abort_handle());
+            async move {
+                let _abort_on_drop = abort_on_drop;
+                load.await.map_err(|err| Error::wrapped(err.into()))?
+            }
+            .boxed()
+        } else {
+            load_task
+        };
         Ok(PageLoadTask {
-            decoder_fut: load_task,
+            decoder_fut,
             num_rows,
         })
     }
@@ -1190,7 +1218,7 @@ impl FullZipScheduler {
         row_alignment: Option<u64>,
     ) -> Result<Vec<PageLoadTask>> {
         let (load_bytes, split_threshold_bytes) =
-            simple_page_load_policy(cached_cgroup_memory_limit_bytes());
+            simple_page_load_policy(lance_core::memory::cached_cgroup_memory_limit_bytes());
         self.schedule_ranges_simple_with_policy(
             ranges,
             io,
@@ -1485,6 +1513,16 @@ impl StructuralPageScheduler for FullZipScheduler {
     }
     fn needs_initialization(&self) -> bool {
         self.cache_policy.caches_rep_index() && self.rep_index.is_some()
+    }
+
+    fn can_defer_initialization(&self) -> bool {
+        // Without a cached repetition index, `schedule_load_rep` reads only the
+        // two index entries that bound each requested range. Value tiles and
+        // list structure projections keep their own cached state, so they are
+        // left out.
+        self.cache_policy == ZippedCachePolicy::RepIndexOnly
+            && self.rep_index.is_some()
+            && self.structural_projection.is_none()
     }
 
     fn init_layout(&self) -> Result<PageInitialization> {
@@ -6365,7 +6403,7 @@ pub(super) mod tests {
             (rows, reqs)
         };
 
-        let memory_limit = super::cached_cgroup_memory_limit_bytes();
+        let memory_limit = lance_core::memory::cached_cgroup_memory_limit_bytes();
         let (load_bytes, _) = super::simple_page_load_policy(memory_limit);
         // Check the first request even when the worker cannot fit a whole parent.
         let first_children = |width: u64, dimension: u64| (load_bytes / width).clamp(1, dimension);

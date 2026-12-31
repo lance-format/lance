@@ -31,7 +31,8 @@ pub async fn validate_stable_row_ids(table: &Table) -> Result<()> {
 
     let corrupt = |message: String| Error::corrupt_file(table.state.base.clone(), message);
 
-    for fragment in table.manifest.fragments.iter() {
+    let resolved_fragments = table.view().load_all_fragments().await?;
+    for fragment in resolved_fragments.iter() {
         if fragment.row_id_meta.is_none() {
             return Err(corrupt(format!(
                 "Fragment {} has no row id metadata, but dataset {:?} uses stable row ids",
@@ -42,7 +43,7 @@ pub async fn validate_stable_row_ids(table: &Table) -> Result<()> {
 
     // `buffered` preserves manifest order, which the uniqueness check below relies on to
     // report the earlier of the two fragments holding a duplicate id.
-    let fragments: Vec<FragmentRowIds> = futures::stream::iter(table.get_fragments())
+    let fragments: Vec<FragmentRowIds> = futures::stream::iter(table.load_file_fragments().await?)
         .map(|fragment| async move {
             let sequence = load_row_id_sequence(table, fragment.metadata()).await?;
             let deletion_vector = fragment.get_deletion_vector().await?;

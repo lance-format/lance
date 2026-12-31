@@ -27,6 +27,7 @@ use datafusion_physical_plan::{
 };
 use futures::{StreamExt, TryStream, TryStreamExt, future::Either, stream::BoxStream};
 use lance_arrow::deepcopy::deep_copy_array_sliced;
+use lance_arrow::memory::byte_view_descriptor_bytes;
 use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema,
     KeyBuilder, LanceCache,
@@ -206,6 +207,8 @@ impl LabelListIndex {
             index_cache,
             results_are_row_addresses,
         )
+        .await?
+        .into_eager_null_map()
         .await?;
         let list_nulls = read_list_nulls(store, frag_reuse_index).await?;
         Ok(Arc::new(Self::new(values_index, Arc::new(list_nulls))))
@@ -226,6 +229,8 @@ impl LabelListIndex {
             index_cache,
             results_are_row_addresses,
         )
+        .await?
+        .into_eager_null_map()
         .await?;
         let list_nulls = read_list_nulls_with_remapping(store, remapping).await?;
         Ok(Arc::new(Self::new(values_index, Arc::new(list_nulls))))
@@ -760,15 +765,14 @@ impl ScalarIndex for LabelListIndex {
 
 /// Return the byte size of an unnested label slice plus its paired row addresses.
 fn label_slice_bytes(slice: &dyn Array) -> Result<usize> {
-    let view_bytes = match slice.data_type() {
-        DataType::Utf8View => slice.as_string_view().total_buffer_bytes_used(),
-        DataType::BinaryView => slice.as_binary_view().total_buffer_bytes_used(),
-        _ => 0,
+    let bytes = match slice.data_type() {
+        DataType::Utf8View => byte_view_descriptor_bytes(slice)
+            .saturating_add(slice.as_string_view().total_buffer_bytes_used()),
+        DataType::BinaryView => byte_view_descriptor_bytes(slice)
+            .saturating_add(slice.as_binary_view().total_buffer_bytes_used()),
+        _ => slice.to_data().get_slice_memory_size()?,
     };
-    let bytes = slice.to_data().get_slice_memory_size()?;
-    Ok(bytes
-        .saturating_add(view_bytes)
-        .saturating_add(slice.len().saturating_mul(size_of::<u64>())))
+    Ok(bytes.saturating_add(slice.len().saturating_mul(size_of::<u64>())))
 }
 
 /// Return the largest prefix of this contiguous child window that fits `max_bytes`,
@@ -1408,11 +1412,11 @@ impl DeepSizeOf for LabelListIndexState {
 }
 
 impl LabelListIndexState {
-    fn from_index(index: &LabelListIndex) -> Self {
-        Self {
-            bitmap_state: BitmapIndexState::from_index(&index.values_index),
+    fn from_index(index: &LabelListIndex) -> Result<Self> {
+        Ok(Self {
+            bitmap_state: BitmapIndexState::from_index(&index.values_index)?,
             list_nulls: index.list_nulls.clone(),
-        }
+        })
     }
 
     fn from_scalar_index(index: &dyn ScalarIndex) -> Result<Self> {
@@ -1424,7 +1428,7 @@ impl LabelListIndexState {
                     "LabelListIndexState::from_scalar_index called with a non-label-list index",
                 )
             })?;
-        Ok(Self::from_index(label_list))
+        Self::from_index(label_list)
     }
 
     fn into_label_list_index(
@@ -1758,6 +1762,35 @@ mod tests {
     use crate::scalar::bitmap::test_util::{self, row_addrs};
     use crate::scalar::{IndexReader, budget_test_util::budgeted};
     use lance_core::utils::tempfile::TempObjDir;
+
+    #[rstest]
+    #[case::utf8_view(DataType::Utf8View)]
+    #[case::binary_view(DataType::BinaryView)]
+    fn test_label_slice_bytes_counts_only_used_view_payload(#[case] data_type: DataType) {
+        let long = ["x".repeat(100), "y".repeat(20), "z".repeat(30)];
+        // "short" is stored inline, so it adds no payload.
+        let labels = arrow_array::StringArray::from(vec![
+            Some(long[0].as_str()),
+            Some(long[1].as_str()),
+            None,
+            Some("short"),
+            Some(long[2].as_str()),
+        ]);
+        let labels = arrow::compute::cast(&labels, &data_type).unwrap();
+        // Each row costs a 16-byte view and an 8-byte row address.
+        for (offset, len, expected) in [
+            (1, 4, 4 * 24 + 1 + 50),
+            (0, 2, 2 * 24 + 120),
+            (3, 1, 24),
+            (0, 0, 0),
+        ] {
+            assert_eq!(
+                label_slice_bytes(labels.slice(offset, len).as_ref()).unwrap(),
+                expected,
+                "[{offset}, {len}]"
+            );
+        }
+    }
 
     #[rstest]
     #[case::list(DataType::List(Arc::new(Field::new(

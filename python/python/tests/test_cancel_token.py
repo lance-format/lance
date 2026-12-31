@@ -84,6 +84,15 @@ def test_cancelled_token_stops_every_call_kind(dataset, call):
     assert _bound_cancel_tokens() == 0
 
 
+@pytest.mark.parametrize("predicate", [None, "id > 5"])
+def test_cancelled_token_stops_fragment_count_rows(dataset, predicate):
+    fragment = dataset.get_fragments()[0]
+    token = lance.CancelToken()
+    token.cancel("stop")
+    with token, pytest.raises(lance.QueryCancelledError, match="stop"):
+        fragment.count_rows(filter=predicate)
+
+
 def test_binding_is_scoped_and_survives_exceptions(dataset):
     outer, inner = lance.CancelToken(), lance.CancelToken()
     with outer:

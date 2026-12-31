@@ -45,9 +45,9 @@ use crate::cache_pb::{
 
 use super::impact::ImpactSkipData;
 use super::index::{
-    CompressedPositionStorage, CompressedPostingList, PlainPostingList, PositionStreamCodec,
-    Positions, PostingList, PostingListGroup, PostingListGroupStorage, PostingTailCodec,
-    SharedPositionStream,
+    COMPACT_FLAG_IS_MIXED, CompactPostingListGroup, CompressedPositionStorage,
+    CompressedPostingList, PlainPostingList, PositionStreamCodec, Positions, PostingList,
+    PostingListGroup, PostingListGroupStorage, PostingTailCodec, SharedPositionStream,
 };
 use super::search_memory::CacheBacking;
 use super::tokenizer::{LEGACY_BLOCK_SIZE, validate_block_size};
@@ -60,6 +60,7 @@ const POSTING_VARIANT_PLAIN: u8 = 0;
 const POSTING_VARIANT_COMPRESSED: u8 = 1;
 const GROUP_VARIANT_MATERIALIZED: u8 = 0;
 const GROUP_VARIANT_PACKED: u8 = 1;
+const GROUP_VARIANT_COMPACT: u8 = 2;
 
 // ---------------------------------------------------------------------------
 // Section schemas
@@ -450,10 +451,11 @@ fn deserialize_compressed(r: &mut CacheEntryReader<'_>) -> Result<CompressedPost
 /// marks packed groups whose IPC schema can carry configurable posting block
 /// sizes while retaining the version-2 body framing. Version 4 adds optional
 /// impact data, either as an inline section for materialized members or as a
-/// column in the packed IPC batch.
+/// column in the packed IPC batch. Version 5 adds `GROUP_VARIANT_COMPACT = 2`
+/// for dense singleton (`df = 1`) posting groups with optional mixed fallback.
 impl CacheCodecImpl for PostingListGroup {
     const TYPE_ID: &'static str = "lance.fts.PostingListGroup";
-    const CURRENT_VERSION: u32 = 4;
+    const CURRENT_VERSION: u32 = 5;
 
     fn serialize(&self, w: &mut CacheEntryWriter<'_>) -> Result<()> {
         let count = u32::try_from(self.len())
@@ -472,6 +474,23 @@ impl CacheCodecImpl for PostingListGroup {
                 w.write_u8(posting_tail_codec_to_tag(group.posting_tail_codec))?;
                 w.write_ipc(&group.batch)?;
             }
+            PostingListGroupStorage::Compact(compact) => {
+                w.write_u8(GROUP_VARIANT_COMPACT)?;
+                let mut header = [0u8; 18];
+                header[0..4].copy_from_slice(&compact.num_slots.to_le_bytes());
+                header[4..8].copy_from_slice(&compact.num_singletons.to_le_bytes());
+                header[8..12].copy_from_slice(&compact.num_wide_freqs.to_le_bytes());
+                header[12..16].copy_from_slice(&compact.block_size.to_le_bytes());
+                header[16] = posting_tail_codec_to_tag(compact.posting_tail_codec);
+                header[17] = compact.flags;
+                for byte in header {
+                    w.write_u8(byte)?;
+                }
+                w.write_raw(&compact.data)?;
+                if let Some(fallback) = &compact.fallback {
+                    w.write_ipc(&fallback.batch)?;
+                }
+            }
         }
         Ok(())
     }
@@ -479,7 +498,7 @@ impl CacheCodecImpl for PostingListGroup {
     fn deserialize(r: &mut CacheEntryReader<'_>) -> Result<Self> {
         match r.version() {
             1 => return deserialize_materialized_group(r),
-            2 | 3 | Self::CURRENT_VERSION => {}
+            2 | 3 | 4 | Self::CURRENT_VERSION => {}
             other => {
                 return Err(Error::io(format!(
                     "unsupported PostingListGroup cache version: {other}"
@@ -506,6 +525,51 @@ impl CacheCodecImpl for PostingListGroup {
                     packed.cache_backing = CacheBacking::from_entry(r.encoded_entry());
                 }
                 Ok(group)
+            }
+            GROUP_VARIANT_COMPACT => {
+                if r.version() < 5 {
+                    return Err(Error::io(format!(
+                        "compact PostingListGroup variant requires cache version >= 5, got {}",
+                        r.version()
+                    )));
+                }
+                let mut header = [0u8; 18];
+                for byte in &mut header {
+                    *byte = r.read_u8()?;
+                }
+                let num_slots = u32::from_le_bytes(header[0..4].try_into().unwrap());
+                let num_singletons = u32::from_le_bytes(header[4..8].try_into().unwrap());
+                let num_wide_freqs = u32::from_le_bytes(header[8..12].try_into().unwrap());
+                let block_size = u32::from_le_bytes(header[12..16].try_into().unwrap());
+                let posting_tail_codec = posting_tail_codec_from_tag(header[16])?;
+                let flags = header[17];
+                let data = r.read_raw()?;
+                let fallback_batch = if (flags & COMPACT_FLAG_IS_MIXED) != 0 {
+                    Some(r.read_ipc()?)
+                } else {
+                    None
+                };
+                if !r.body().is_empty() {
+                    return Err(Error::io(format!(
+                        "compact PostingListGroup has {} trailing unconsumed bytes",
+                        r.body().len()
+                    )));
+                }
+                let cache_backing = CacheBacking::from_entry(r.encoded_entry());
+                let compact = CompactPostingListGroup::from_serialized(
+                    num_slots,
+                    num_singletons,
+                    num_wide_freqs,
+                    block_size,
+                    posting_tail_codec,
+                    flags,
+                    data,
+                    fallback_batch,
+                    cache_backing,
+                )?;
+                Ok(Self {
+                    storage: PostingListGroupStorage::Compact(compact),
+                })
             }
             other => Err(Error::io(format!(
                 "unknown PostingListGroup variant: {other}"
@@ -1752,6 +1816,459 @@ mod tests {
                 CacheDecode::Miss(reason) => assert_eq!(reason, CacheMissReason::BodyError),
                 CacheDecode::Hit(_) => panic!("expected a BodyError miss, got a hit"),
             }
+        }
+
+        /// Build a canonical v5 `CompactPostingListGroup` directly via
+        /// `PostingListGroup::new_compact_or_packed` from a real PostingListBuilder
+        /// batch (with both canonical singletons, wide TF >= 256, and optional
+        /// multi-doc fallback rows).
+        fn build_compact_group_for_codec_test(include_fallback: bool) -> PostingListGroup {
+            use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
+            use crate::scalar::inverted::index::{DocSet, PostingTailCodec};
+
+            let mut docs = DocSet::default();
+            for d in 0..300u32 {
+                docs.append(1000 + d as u64, (d % 17) + 1);
+            }
+
+            let mut rows: Vec<Vec<(u32, u32)>> = vec![
+                // Slot 0: canonical singleton, byte TF = 1
+                vec![(5, 1)],
+                // Slot 1: canonical singleton, wide TF = 300
+                vec![(42, 300)],
+            ];
+            if include_fallback {
+                // Slot 2: multi-doc (df = 2) -> stays in fallback
+                rows.push(vec![(10, 2), (20, 4)]);
+            }
+            // Last slot: canonical singleton, wide TF = u32::MAX
+            rows.push(vec![(200, u32::MAX)]);
+
+            let mut postings_builder = arrow_array::builder::ListBuilder::new(
+                arrow_array::builder::LargeBinaryBuilder::new(),
+            );
+            let mut impacts_builder = arrow_array::builder::ListBuilder::new(
+                arrow_array::builder::LargeBinaryBuilder::new(),
+            );
+            let mut max_scores = Vec::new();
+            let mut lengths = Vec::new();
+            for pairs in &rows {
+                let doc_ids: Vec<u32> = pairs.iter().map(|&(d, _)| d).collect();
+                let freqs: Vec<u32> = pairs.iter().map(|&(_, f)| f).collect();
+                let max_score = 1.5_f32;
+                let length = doc_ids.len() as u32;
+                max_scores.push(max_score);
+                lengths.push(length);
+                let compressed = crate::scalar::inverted::encoding::compress_posting_list_with_tail_codec_and_block_size(
+                    doc_ids.len(),
+                    doc_ids.iter(),
+                    freqs.iter(),
+                    std::iter::empty(),
+                    PostingTailCodec::VarintDelta,
+                    MAX_POSTING_BLOCK_SIZE,
+                )
+                .unwrap();
+                for idx in 0..compressed.len() {
+                    postings_builder
+                        .values()
+                        .append_value(compressed.value(idx));
+                }
+                postings_builder.append(true);
+
+                let block_triples: Vec<(u32, u32, u32)> = doc_ids
+                    .iter()
+                    .zip(freqs.iter())
+                    .map(|(&d, &f)| (d, f, docs.num_tokens(d)))
+                    .collect();
+                let impacts =
+                    crate::scalar::inverted::impact::build_impact_skip_data(&[block_triples])
+                        .unwrap();
+                for idx in 0..impacts.entries().len() {
+                    impacts_builder
+                        .values()
+                        .append_value(impacts.entries().value(idx));
+                }
+                impacts_builder.append(true);
+            }
+
+            let schema = Arc::new(
+                arrow_schema::Schema::new(vec![
+                    arrow_schema::Field::new(
+                        crate::scalar::inverted::POSTING_COL,
+                        arrow_schema::DataType::List(Arc::new(arrow_schema::Field::new(
+                            "item",
+                            arrow_schema::DataType::LargeBinary,
+                            true,
+                        ))),
+                        false,
+                    ),
+                    arrow_schema::Field::new(
+                        crate::scalar::inverted::IMPACT_COL,
+                        arrow_schema::DataType::List(Arc::new(arrow_schema::Field::new(
+                            "item",
+                            arrow_schema::DataType::LargeBinary,
+                            true,
+                        ))),
+                        false,
+                    ),
+                    arrow_schema::Field::new(
+                        crate::scalar::inverted::MAX_SCORE_COL,
+                        arrow_schema::DataType::Float32,
+                        false,
+                    ),
+                    arrow_schema::Field::new(
+                        crate::scalar::inverted::LENGTH_COL,
+                        arrow_schema::DataType::UInt32,
+                        false,
+                    ),
+                ])
+                .with_metadata(std::collections::HashMap::from([(
+                    crate::scalar::inverted::POSTING_BLOCK_SIZE_KEY.to_owned(),
+                    MAX_POSTING_BLOCK_SIZE.to_string(),
+                )])),
+            );
+            let batch = arrow_array::RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(postings_builder.finish()),
+                    Arc::new(impacts_builder.finish()),
+                    Arc::new(arrow_array::Float32Array::from(max_scores)),
+                    Arc::new(arrow_array::UInt32Array::from(lengths)),
+                ],
+            )
+            .unwrap();
+            PostingListGroup::new_compact_or_packed(
+                batch,
+                PostingTailCodec::VarintDelta,
+                MAX_POSTING_BLOCK_SIZE,
+                true,
+                None,
+                None,
+                Some((0, 300)),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn compact_group_v5_roundtrip_is_zero_copy_and_preserves_pin_lifetime() {
+            use crate::scalar::inverted::index::{PostingListGroupStorage, QueryPosting};
+            use crate::scalar::inverted::search_memory::FtsSearchMemory;
+            use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+            use lance_core::deepsize::DeepSizeOf;
+
+            for include_fallback in [false, true] {
+                let group = build_compact_group_for_codec_test(include_fallback);
+                assert!(group.is_compact());
+                let expected_size = group.deep_size_of();
+                let original_data_len = match &group.storage {
+                    PostingListGroupStorage::Compact(c) => c.data.len(),
+                    _ => unreachable!(),
+                };
+                let serialized = aligned_bytes(&serialize_typed_entry(group));
+                let input =
+                    serialized.as_ptr() as usize..serialized.as_ptr() as usize + serialized.len();
+                let backing_size = serialized.len();
+
+                let restored = CacheCodec::from_impl::<PostingListGroup>()
+                    .deserialize(&serialized)
+                    .hit()
+                    .unwrap()
+                    .downcast::<PostingListGroup>()
+                    .unwrap();
+                assert!(restored.is_compact());
+                let PostingListGroupStorage::Compact(compact) = &restored.storage else {
+                    panic!("expected compact group after v5 deserialize");
+                };
+                // Zero-copy check: compact.data must borrow directly from the serialized Bytes.
+                let data_ptr = compact.data.as_ptr() as usize;
+                assert!(
+                    input.contains(&data_ptr),
+                    "compact data buffer was copied instead of borrowing zero-copy"
+                );
+                assert_eq!(compact.data.len(), original_data_len);
+                if include_fallback {
+                    let fallback = compact.fallback.as_ref().expect("expected fallback");
+                    let blocks = fallback
+                        .batch
+                        .column_by_name(crate::scalar::inverted::POSTING_COL)
+                        .unwrap();
+                    for buf in blocks.to_data().buffers() {
+                        assert!(input.contains(&(buf.as_ptr() as usize)));
+                    }
+                } else {
+                    assert!(compact.fallback.is_none());
+                    // `restored` is `Box<PostingListGroup>`, so dereference before comparing.
+                    assert_eq!((*restored).deep_size_of(), expected_size);
+                }
+
+                // Verify decoded singleton values including wide TF = 300 and u32::MAX.
+                let QueryPosting::Singleton(s0) =
+                    restored.query_posting(0, None, None).unwrap().unwrap()
+                else {
+                    panic!("slot 0 must be singleton");
+                };
+                assert_eq!((s0.doc_id, s0.frequency), (5, 1));
+                let QueryPosting::Singleton(s1) =
+                    restored.query_posting(1, None, None).unwrap().unwrap()
+                else {
+                    panic!("slot 1 must be singleton");
+                };
+                assert_eq!((s1.doc_id, s1.frequency), (42, 300));
+                let last_slot = if include_fallback { 3 } else { 2 };
+                let QueryPosting::Singleton(s_last) = restored
+                    .query_posting(last_slot, None, None)
+                    .unwrap()
+                    .unwrap()
+                else {
+                    panic!("last slot must be singleton");
+                };
+                assert_eq!((s_last.doc_id, s_last.frequency), (200, u32::MAX));
+
+                // If fallback exists, verify pin lifetime on fallback member through CacheBacking.
+                if include_fallback {
+                    let QueryPosting::Compressed(mut fb_posting) =
+                        restored.query_posting(2, None, None).unwrap().unwrap()
+                    else {
+                        panic!("slot 2 must be fallback compressed");
+                    };
+                    assert_eq!(fb_posting.length, 2);
+                    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+                    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+                    let pins = memory
+                        .pin_postings(&[fb_posting.allocations()], false)
+                        .unwrap();
+                    assert!(pins[0].iter().any(|p| p.size() == backing_size));
+                    fb_posting.pin_for_query(pins.into_iter().next().unwrap());
+                    drop((restored, serialized));
+                    assert!(pool.reserved() >= backing_size);
+                    drop(fb_posting);
+                    assert_eq!(pool.reserved(), 0);
+                }
+            }
+        }
+
+        #[test]
+        fn compact_group_v5_rejects_corrupt_payloads() {
+            use lance_core::cache::{CacheDecode, CacheMissReason};
+
+            let group_codec = CacheCodec::from_impl::<PostingListGroup>();
+
+            // Helper to mutate a serialized v5 compact group body and assert BodyError miss.
+            let base_all_singleton =
+                serialize_typed_entry(build_compact_group_for_codec_test(false));
+            let base_mixed = serialize_typed_entry(build_compact_group_for_codec_test(true));
+            let type_id_len =
+                u16::from_le_bytes([base_all_singleton[5], base_all_singleton[6]]) as usize;
+            let body_off = 4 + 1 + 2 + type_id_len + 4;
+            let version_off = 4 + 1 + 2 + type_id_len;
+
+            // 1. Old v3 codec rejects v5 compact envelope as VersionTooNew.
+            match CacheCodec::from_impl::<PostingListGroupV3Codec>()
+                .deserialize(&Bytes::from(base_all_singleton.clone()))
+            {
+                CacheDecode::Miss(CacheMissReason::VersionTooNew) => {}
+                other => panic!("expected VersionTooNew, got {other:?}"),
+            }
+
+            // 2. Patch envelope version to 4 while keeping GROUP_VARIANT_COMPACT = 2 -> BodyError.
+            {
+                let mut buf = base_all_singleton.clone();
+                buf[version_off..version_off + 4].copy_from_slice(&4u32.to_le_bytes());
+                assert!(matches!(
+                    group_codec.deserialize(&Bytes::from(buf)),
+                    CacheDecode::Miss(CacheMissReason::BodyError)
+                ));
+            }
+
+            // 3. Reserved flags bit set in header byte 17 -> BodyError.
+            {
+                let mut buf = base_all_singleton.clone();
+                buf[body_off + 1 + 17] |= 0x80;
+                assert!(matches!(
+                    group_codec.deserialize(&Bytes::from(buf)),
+                    CacheDecode::Miss(CacheMissReason::BodyError)
+                ));
+            }
+
+            // 4. Trailing body bytes after compact group -> BodyError.
+            {
+                let mut buf = base_all_singleton;
+                buf.push(0xAA);
+                assert!(matches!(
+                    group_codec.deserialize(&Bytes::from(buf)),
+                    CacheDecode::Miss(CacheMissReason::BodyError)
+                ));
+            }
+
+            // 5. Trailing body bytes after mixed group fallback IPC -> BodyError.
+            {
+                let mut buf = base_mixed;
+                buf.push(0xBB);
+                assert!(matches!(
+                    group_codec.deserialize(&Bytes::from(buf)),
+                    CacheDecode::Miss(CacheMissReason::BodyError)
+                ));
+            }
+
+            // 6. Direct CompactPostingListGroup::from_serialized invariant checks:
+            //    (a) pure all-singleton (no bitmap/prefix_ranks): doc_id == u32::MAX, wide_freq < 256;
+            //    (b) mixed (bitmap + prefix_ranks + fallback): non-zero trailing bitmap padding,
+            //        bad prefix rank, missing fallback.
+            let mut pure_buf = Vec::new();
+            // Pure all-singleton (2 slots, 2 singletons, 1 wide freq, has_impacts):
+            // Section order: doc_ids (8B), wide_freqs (8B), freqs_u8 (2B), norms_u8 (2B).
+            pure_buf.extend_from_slice(&1u32.to_le_bytes()); // doc_id[0]
+            pure_buf.extend_from_slice(&2u32.to_le_bytes()); // doc_id[1]
+            pure_buf.extend_from_slice(&1u32.to_le_bytes()); // wide slot = 1
+            pure_buf.extend_from_slice(&300u32.to_le_bytes()); // wide freq = 300
+            pure_buf.push(5); // freq_u8[0]
+            pure_buf.push(0); // freq_u8[1] -> wide
+            pure_buf.push(1); // norm[0]
+            pure_buf.push(2); // norm[1]
+            let flags_with_impacts = 1u8; // COMPACT_FLAG_HAS_IMPACTS
+            assert!(
+                crate::scalar::inverted::index::CompactPostingListGroup::from_serialized(
+                    2,
+                    2,
+                    1,
+                    256,
+                    PostingTailCodec::VarintDelta,
+                    flags_with_impacts,
+                    Bytes::from(pure_buf.clone()),
+                    None,
+                    None,
+                )
+                .is_ok()
+            );
+
+            // 6a: doc_id == u32::MAX
+            let mut bad_doc = pure_buf.clone();
+            bad_doc[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(
+                crate::scalar::inverted::index::CompactPostingListGroup::from_serialized(
+                    2,
+                    2,
+                    1,
+                    256,
+                    PostingTailCodec::VarintDelta,
+                    flags_with_impacts,
+                    Bytes::from(bad_doc),
+                    None,
+                    None,
+                )
+                .is_err()
+            );
+
+            // 6b: wide_freq < 256 (wide_freqs starts at offset 8: slot @ 8..12, freq @ 12..16)
+            let mut bad_wide = pure_buf.clone();
+            bad_wide[12..16].copy_from_slice(&255u32.to_le_bytes());
+            assert!(
+                crate::scalar::inverted::index::CompactPostingListGroup::from_serialized(
+                    2,
+                    2,
+                    1,
+                    256,
+                    PostingTailCodec::VarintDelta,
+                    flags_with_impacts,
+                    Bytes::from(bad_wide),
+                    None,
+                    None,
+                )
+                .is_err()
+            );
+
+            // 6c..6e: Mixed group (3 slots, 2 singletons, 1 fallback, 1 wide freq):
+            // Extract valid fallback batch from build_compact_group_for_codec_test(true).
+            let sample_mixed = build_compact_group_for_codec_test(true);
+            let sample_fb_batch = match &sample_mixed.storage {
+                crate::scalar::inverted::index::PostingListGroupStorage::Compact(c) => {
+                    c.fallback.as_ref().unwrap().batch.clone()
+                }
+                _ => unreachable!(),
+            };
+            // Mixed buffer: bitmap (8B) + prefix_ranks (4B) + doc_ids (8B) + wide_freqs (8B)
+            // + max_scores (8B) + freqs_u8 (2B) + norms_u8 (2B).
+            // Note: sample_fb_batch has inline metadata so set flags = HAS_IMPACTS | HAS_INLINE_METADATA | IS_MIXED.
+            let flags_mixed_inline = 1u8 | 2u8 | 4u8; // HAS_IMPACTS | HAS_INLINE_METADATA | IS_MIXED
+            let mut mixed_buf = Vec::new();
+            mixed_buf.extend_from_slice(&0b011u64.to_le_bytes()); // bitmap: slots 0,1 singleton; slot 2 fallback
+            mixed_buf.extend_from_slice(&0u32.to_le_bytes()); // prefix_rank[0] = 0
+            mixed_buf.extend_from_slice(&1u32.to_le_bytes()); // doc_id[0]
+            mixed_buf.extend_from_slice(&2u32.to_le_bytes()); // doc_id[1]
+            mixed_buf.extend_from_slice(&1u32.to_le_bytes()); // wide slot = 1
+            mixed_buf.extend_from_slice(&300u32.to_le_bytes()); // wide freq = 300
+            mixed_buf.extend_from_slice(&1.5f32.to_le_bytes()); // max_score[0]
+            mixed_buf.extend_from_slice(&1.5f32.to_le_bytes()); // max_score[1]
+            mixed_buf.push(5); // freq_u8[0]
+            mixed_buf.push(0); // freq_u8[1] -> wide
+            mixed_buf.push(1); // norm[0]
+            mixed_buf.push(2); // norm[1]
+            assert!(
+                crate::scalar::inverted::index::CompactPostingListGroup::from_serialized(
+                    3,
+                    2,
+                    1,
+                    256,
+                    PostingTailCodec::VarintDelta,
+                    flags_mixed_inline,
+                    Bytes::from(mixed_buf.clone()),
+                    Some(sample_fb_batch.clone()),
+                    None,
+                )
+                .is_ok()
+            );
+
+            // 6c: non-zero trailing bitmap padding (bit 3 set when num_slots = 3)
+            let mut bad_pad = mixed_buf.clone();
+            bad_pad[0] = 0b1011;
+            assert!(
+                crate::scalar::inverted::index::CompactPostingListGroup::from_serialized(
+                    3,
+                    2,
+                    1,
+                    256,
+                    PostingTailCodec::VarintDelta,
+                    flags_mixed_inline,
+                    Bytes::from(bad_pad),
+                    Some(sample_fb_batch.clone()),
+                    None,
+                )
+                .is_err()
+            );
+
+            // 6d: bad prefix_rank[0] != 0
+            let mut bad_rank = mixed_buf.clone();
+            bad_rank[8..12].copy_from_slice(&1u32.to_le_bytes());
+            assert!(
+                crate::scalar::inverted::index::CompactPostingListGroup::from_serialized(
+                    3,
+                    2,
+                    1,
+                    256,
+                    PostingTailCodec::VarintDelta,
+                    flags_mixed_inline,
+                    Bytes::from(bad_rank),
+                    Some(sample_fb_batch),
+                    None,
+                )
+                .is_err()
+            );
+
+            // 6e: missing fallback when num_singletons < num_slots
+            assert!(
+                crate::scalar::inverted::index::CompactPostingListGroup::from_serialized(
+                    3,
+                    2,
+                    1,
+                    256,
+                    PostingTailCodec::VarintDelta,
+                    flags_mixed_inline,
+                    Bytes::from(mixed_buf),
+                    None,
+                    None,
+                )
+                .is_err()
+            );
         }
     }
 }

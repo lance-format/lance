@@ -7,6 +7,7 @@
 //! WAL files use bit-reversed naming to distribute files evenly across S3 keyspace.
 
 use std::io::Cursor;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::MutexGuard as StdMutexGuard;
@@ -15,7 +16,7 @@ use std::time::Instant;
 
 use std::time::Duration;
 
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
@@ -36,9 +37,11 @@ use super::util::{
 
 use super::index::IndexStore;
 use super::memtable::batch_store::{BatchStore, StoredBatch};
+use super::write::{BudgetLease, RecoveryBudgetController, schema_heap_bytes};
 
 mod prefetch;
-pub(super) use prefetch::WalReplayReader;
+use prefetch::{IpcFrame, read_ipc_message_at};
+pub(super) use prefetch::{VerifiedReplayPrefetch, WalReplayReader};
 
 pub(super) mod pipeline;
 
@@ -1260,6 +1263,29 @@ pub(super) enum BoundaryEpochAnchor {
 const MAX_APPEND_CREATE_CONFLICTS: usize = 1024;
 const APPEND_CONFLICT_REFRESH_INTERVAL: usize = 16;
 const MAX_CURSOR_PROBE: u64 = 4096;
+// Apart from the hint itself, try at most three point probes on startup.
+const MAX_STARTUP_CURSOR_PROBE: u64 = 3;
+// Abandon startup directory listing once total listed keys exceed this cap
+// (roughly two S3 ListObjectsV2 pages), so routine takeover never scans a
+// shard's lifetime retained WAL history.
+const MAX_STARTUP_LIST_ENTRIES: usize = 2000;
+// Bounded concurrent HEAD batch width when resuming point probes past
+// `MAX_STARTUP_CURSOR_PROBE` after hitting `MAX_STARTUP_LIST_ENTRIES`.
+const STARTUP_RESUME_PROBE_CONCURRENCY: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscoveryMode {
+    Standard,
+    StartupCappedList { max_list_entries: usize },
+    StartupProbingOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    FoundGap(u64),
+    HintMissing,
+    Exhausted { last_existing: u64 },
+}
 
 /// Retry policy for transient WAL persistence failures before the writer
 /// self-fences. On a non-conflict object-store error the appender retries the
@@ -1767,6 +1793,25 @@ impl WalAppender {
         Ok(self.write_fence_sentinel_with_tail().await?.fence_position)
     }
 
+    pub(super) async fn write_startup_fence_sentinel(&self) -> Result<FenceSentinelResult> {
+        // Use the cheap hint for shallow tails. For a deep native S3 tail,
+        // try a capped directory listing before resuming bounded point probes
+        // so takeover stays fast on deep tails without scanning large retained
+        // pre-watermark WAL history.
+        let mode = if self
+            .storage
+            .try_list_with_first_page_limit(self.wal_dir.clone(), NonZeroUsize::MIN)
+            .is_some()
+        {
+            DiscoveryMode::StartupCappedList {
+                max_list_entries: MAX_STARTUP_LIST_ENTRIES,
+            }
+        } else {
+            DiscoveryMode::Standard
+        };
+        self.write_fence_sentinel_with_mode(mode).await
+    }
+
     /// Drop a data-less primary sentinel at the first empty WAL gap `p_fence`
     /// (verifying fencing via uncached manifest refresh before every PUT), and
     /// if any pre-existing post-gap orphans already sit in
@@ -1775,13 +1820,27 @@ impl WalAppender {
     /// past the highest existing entry. On the normal path with no post-gap
     /// orphans, performs zero extra PUTs (`tail_position == fence_position`).
     pub(super) async fn write_fence_sentinel_with_tail(&self) -> Result<FenceSentinelResult> {
+        self.write_fence_sentinel_with_mode(DiscoveryMode::Standard)
+            .await
+    }
+
+    async fn write_fence_sentinel_with_mode(
+        &self,
+        mut mode: DiscoveryMode,
+    ) -> Result<FenceSentinelResult> {
         let sentinel = Bytes::from(serialize_fence_sentinel(self.writer_epoch)?);
         let mut next_pos = self.next_entry_position.lock().await;
         let position_overflow =
             || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
 
         let (mut pos, mut existing_positions) = match *next_pos {
-            WalAppendPosition::Undiscovered => self.discover_fence_position().await?,
+            WalAppendPosition::Undiscovered => {
+                let (discovered, listed, list_capped) = self.discover_fence_position(mode).await?;
+                if list_capped && matches!(mode, DiscoveryMode::StartupCappedList { .. }) {
+                    mode = DiscoveryMode::StartupProbingOnly;
+                }
+                (discovered, listed)
+            }
             WalAppendPosition::Next(p) => (p, None),
             WalAppendPosition::Unconfirmed(p) => {
                 self.manifest_store
@@ -1812,7 +1871,11 @@ impl WalAppender {
                             self.shard_id, conflicts
                         )));
                     }
-                    let (discovered, listed) = self.discover_fence_position().await?;
+                    let (discovered, listed, list_capped) =
+                        self.discover_fence_position(mode).await?;
+                    if list_capped && matches!(mode, DiscoveryMode::StartupCappedList { .. }) {
+                        mode = DiscoveryMode::StartupProbingOnly;
+                    }
                     pos = discovered;
                     existing_positions = listed;
                 }
@@ -1929,9 +1992,10 @@ impl WalAppender {
     /// aborting immediately if a higher epoch already claimed the shard.
     async fn discover_fence_position(
         &self,
-    ) -> Result<(u64, Option<std::collections::HashSet<u64>>)> {
+        mode: DiscoveryMode,
+    ) -> Result<(u64, Option<std::collections::HashSet<u64>>, bool)> {
         let manifest = self.manifest_store.refresh_latest().await?;
-        let start_position = if let Some(m) = manifest.as_ref() {
+        let (hint, start_position) = if let Some(m) = manifest.as_ref() {
             if m.writer_epoch > self.writer_epoch {
                 return Err(Error::fenced_by_peer(format!(
                     "WAL fence discovery aborted: manifest writer_epoch {} > our epoch {} for shard {}",
@@ -1941,28 +2005,24 @@ impl WalAppender {
             let hint = m
                 .wal_entry_position_last_seen
                 .max(m.replay_after_wal_entry_position);
-            if hint > 0
-                && let Some(first_gap) =
-                    probe_forward_from(self.storage.as_ref(), &self.wal_dir, self.shard_id, hint)
-                        .await?
-            {
-                return Ok((first_gap, None));
-            }
-            m.replay_after_wal_entry_position
+            let start_position = m
+                .replay_after_wal_entry_position
                 .saturating_add(1)
-                .max(FIRST_WAL_ENTRY_POSITION)
+                .max(FIRST_WAL_ENTRY_POSITION);
+            (hint, start_position)
         } else {
-            FIRST_WAL_ENTRY_POSITION
+            (0, FIRST_WAL_ENTRY_POSITION)
         };
 
-        let (first_gap, existing) = scan_first_gap_from(
+        discover_gap_from_hint(
             self.storage.as_ref(),
             &self.wal_dir,
             self.shard_id,
+            hint,
             start_position,
+            mode,
         )
-        .await?;
-        Ok((first_gap, Some(existing)))
+        .await
     }
 
     /// Find the next free WAL position: refresh manifest from storage, verify
@@ -1975,7 +2035,9 @@ impl WalAppender {
     /// a subsequent `ShardWriter` takeover would otherwise truncate at the hole).
     /// On a normal gap-free WAL, performs zero extra PUTs.
     async fn discover_next_position(&self) -> Result<u64> {
-        let (first_gap, existing) = self.discover_fence_position().await?;
+        let (first_gap, existing, _) = self
+            .discover_fence_position(DiscoveryMode::Standard)
+            .await?;
         let Some(highest) = self
             .find_highest_post_gap_entry(first_gap, existing.as_ref())
             .await?
@@ -2075,7 +2137,7 @@ impl WalTailer {
     /// On success, records the position as this tailer's cursor.
     pub async fn read_entry(&self, entry_position: u64) -> Result<Option<WalReadEntry>> {
         Ok(self
-            .read_entry_with_size(entry_position)
+            .read_entry_with_size(entry_position, None)
             .await?
             .map(|(entry, _)| entry))
     }
@@ -2083,7 +2145,194 @@ impl WalTailer {
     async fn read_entry_with_size(
         &self,
         entry_position: u64,
+        frontier_bytes: Option<usize>,
     ) -> Result<Option<(WalReadEntry, u64)>> {
+        let Some(bytes) = self.read_entry_bytes(entry_position).await? else {
+            return Ok(None);
+        };
+        let len = bytes.len() as u64;
+        if let Some(frontier_bytes) = frontier_bytes {
+            prefetch::check_ipc(
+                self.shard_id,
+                entry_position,
+                Cursor::new(&bytes),
+                bytes.len(),
+                frontier_bytes,
+            )?;
+        }
+        self.decode_entry(entry_position, Cursor::new(bytes))
+            .map(|entry| Some((entry, len)))
+    }
+
+    /// Budgeted WAL entry read for external [`RecoveryMemoryBudget`] callers:
+    /// 1. `stat()` to obtain object size (`NotFound` -> `Ok(None)`, 0 bytes reserved),
+    /// 2. pre-reserve `2 * meta.size + 16 KiB` before `GET`,
+    /// 3. decode incrementally via [`deserialize_appender_batches_budgeted`].
+    ///
+    /// On `Ok(Some(_))`, `lease` holds `retained_decoded_bytes + retained_schema_bytes`
+    /// (or `0` when the entry has no batches). On `Ok(None)` or `Err`, `lease`
+    /// is left at `0` (or released by the caller dropping it).
+    pub(super) async fn read_entry_budgeted(
+        &self,
+        entry_position: u64,
+        lease: &mut BudgetLease,
+    ) -> Result<Option<WalReadEntry>> {
+        let path = self
+            .wal_dir
+            .clone()
+            .join(wal_entry_filename(entry_position));
+        let meta = match self.storage.stat(&path).await {
+            Ok(meta) => meta,
+            Err(lance_io::storage::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => {
+                return Err(Error::io(format!(
+                    "failed to stat WAL entry {} for shard {}: {}",
+                    entry_position, self.shard_id, e
+                )));
+            }
+        };
+        self.read_entry_budgeted_with_known_size(entry_position, meta.size, lease)
+            .await
+    }
+
+    async fn read_entry_budgeted_with_known_size(
+        &self,
+        entry_position: u64,
+        known_size: u64,
+        lease: &mut BudgetLease,
+    ) -> Result<Option<WalReadEntry>> {
+        let path = self
+            .wal_dir
+            .clone()
+            .join(wal_entry_filename(entry_position));
+        let meta_size = usize::try_from(known_size).map_err(|_| {
+            Error::io(format!(
+                "WAL entry {} size {} overflows usize for shard {}",
+                entry_position, known_size, self.shard_id
+            ))
+        })?;
+        let raw_estimate = meta_size
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(16 * 1024))
+            .ok_or_else(|| {
+                Error::io(format!(
+                    "WAL entry {} pre-download size estimate overflow for shard {}",
+                    entry_position, self.shard_id
+                ))
+            })?;
+        lease.try_reserve(
+            raw_estimate,
+            self.shard_id,
+            "pre-downloading WAL entry bytes",
+        )?;
+
+        let data = match self.storage.read_object(&path).await {
+            Ok(data) => data,
+            Err(lance_io::storage::Error::NotFound { .. }) => {
+                lease.sync_to(0, self.shard_id, "releasing missing WAL entry lease")?;
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(Error::io(format!(
+                    "failed to read WAL entry {} for shard {}: {}",
+                    entry_position, self.shard_id, e
+                )));
+            }
+        };
+        let bytes = data.bytes().await.map_err(|e| {
+            Error::io(format!(
+                "failed to read WAL entry bytes at {} for shard {}: {}",
+                path, self.shard_id, e
+            ))
+        })?;
+        if bytes.len() > meta_size {
+            let extra = bytes
+                .len()
+                .saturating_sub(meta_size)
+                .checked_mul(2)
+                .ok_or_else(|| {
+                    Error::io(format!(
+                        "WAL entry {} actual size estimate overflow for shard {}",
+                        entry_position, self.shard_id
+                    ))
+                })?;
+            lease.try_reserve(extra, self.shard_id, "growing WAL entry download lease")?;
+        }
+
+        let DecodedEntry {
+            writer_epoch,
+            pipelined,
+            generation,
+            oldest_write_millis,
+            batches,
+        } = deserialize_appender_batches_budgeted(bytes, self.shard_id, entry_position, lease)?;
+
+        self.highest_read
+            .fetch_max(entry_position, Ordering::Relaxed);
+
+        Ok(Some(WalReadEntry {
+            shard_id: self.shard_id,
+            entry_position,
+            writer_epoch,
+            pipelined,
+            generation,
+            oldest_write_millis,
+            batches,
+        }))
+    }
+
+    pub(super) async fn find_highest_epoch_at_or_below_budgeted(
+        &self,
+        replay_after: u64,
+        fence_position: Option<u64>,
+        controller: &Arc<RecoveryBudgetController>,
+    ) -> Result<BoundaryEpochAnchor> {
+        let mut at_or_below: Vec<(u64, u64)> = Vec::new();
+        let mut has_higher_excluding_fence = false;
+        let mut stream = self.storage.list(Some(&self.wal_dir));
+        while let Some(item) = stream.next().await {
+            let meta = item.map_err(|e| {
+                Error::io(format!(
+                    "failed to list WAL directory for boundary epoch anchor on shard {}: {}",
+                    self.shard_id, e
+                ))
+            })?;
+            if let Some(filename) = meta.location.filename()
+                && let Some(pos) = parse_bit_reversed_filename(filename)
+            {
+                if pos <= replay_after {
+                    at_or_below.push((pos, meta.size));
+                } else if fence_position != Some(pos) {
+                    has_higher_excluding_fence = true;
+                }
+            }
+        }
+
+        at_or_below.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let mut max_epoch: Option<u64> = None;
+        for (pos, known_size) in at_or_below {
+            let mut transient_lease = BudgetLease::new(Arc::clone(controller));
+            let entry = self
+                .read_entry_budgeted_with_known_size(pos, known_size, &mut transient_lease)
+                .await?;
+            if let Some(entry) = entry {
+                max_epoch =
+                    Some(max_epoch.map_or(entry.writer_epoch, |m| m.max(entry.writer_epoch)));
+            }
+            drop(transient_lease);
+        }
+        if let Some(epoch) = max_epoch {
+            return Ok(BoundaryEpochAnchor::Found(epoch));
+        }
+
+        if has_higher_excluding_fence {
+            Ok(BoundaryEpochAnchor::MissingAnchorWithHigherEntries)
+        } else {
+            Ok(BoundaryEpochAnchor::EmptyPostGc)
+        }
+    }
+
+    async fn read_entry_bytes(&self, entry_position: u64) -> Result<Option<Bytes>> {
         let path = self
             .wal_dir
             .clone()
@@ -2104,9 +2353,7 @@ impl WalTailer {
                 path, self.shard_id, e
             ))
         })?;
-        let len = bytes.len() as u64;
-        self.decode_entry(entry_position, Cursor::new(bytes))
-            .map(|entry| Some((entry, len)))
+        Ok(Some(bytes))
     }
 
     fn decode_entry(
@@ -2173,6 +2420,7 @@ impl WalTailer {
         &self,
         replay_after: u64,
         fence_position: Option<u64>,
+        frontier_bytes: Option<usize>,
     ) -> Result<BoundaryEpochAnchor> {
         let mut at_or_below = Vec::new();
         let mut has_higher_excluding_fence = false;
@@ -2198,7 +2446,7 @@ impl WalTailer {
         at_or_below.sort_unstable_by(|a, b| b.cmp(a));
         let mut max_epoch: Option<u64> = None;
         for pos in at_or_below {
-            if let Some(entry) = self.read_entry(pos).await? {
+            if let Some((entry, _)) = self.read_entry_with_size(pos, frontier_bytes).await? {
                 max_epoch =
                     Some(max_epoch.map_or(entry.writer_epoch, |m| m.max(entry.writer_epoch)));
             }
@@ -2215,7 +2463,14 @@ impl WalTailer {
     }
 
     async fn probe_forward(&self, hint: u64) -> Result<Option<u64>> {
-        probe_forward_from(self.storage.as_ref(), &self.wal_dir, self.shard_id, hint).await
+        probe_forward_from(
+            self.storage.as_ref(),
+            &self.wal_dir,
+            self.shard_id,
+            hint,
+            MAX_CURSOR_PROBE,
+        )
+        .await
     }
 }
 
@@ -2538,10 +2793,591 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
     for batch in reader {
         let batch =
             batch.map_err(|e| Error::io(format!("failed to read WAL IPC stream batch: {}", e)))?;
-        let clean = RecordBatch::try_new(logical_schema.clone(), batch.columns().to_vec())
-            .map_err(|e| Error::io(format!("failed to strip WAL metadata: {}", e)))?;
+        let row_count = batch.num_rows();
+        let (_schema, columns, _) = batch.into_parts();
+        let clean = RecordBatch::try_new_with_options(
+            logical_schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(row_count)),
+        )
+        .map_err(|e| Error::io(format!("failed to strip WAL metadata: {}", e)))?;
         batches.push(clean);
     }
+    Ok(DecodedEntry {
+        writer_epoch,
+        pipelined,
+        generation,
+        oldest_write_millis,
+        batches,
+    })
+}
+
+#[inline]
+fn align_64(n: usize) -> usize {
+    (n.saturating_add(63)) & !63
+}
+
+/// Inspect LZ4 frame header(s) starting at `payload` (the bytes immediately
+/// after Arrow IPC's 8-byte little-endian uncompressed length prefix) and
+/// return the exact `lz4_flex 0.14.0` `FrameDecoder` scratch footprint
+/// (`src_cap + dst_cap`).
+///
+/// Walks skippable frames (`0x184D2A50..=0x184D2A5F`) and concatenated standard
+/// frames (`0x184D2204`) by block length, returning conservative fallbacks for
+/// legacy frames (`0x184C2102` -> `3 * 8 MiB + 64 KiB`) or truncated/unknown
+/// headers (`3 * 4 MiB + 64 KiB`).
+fn lz4_frame_scratch_bytes(payload: &[u8]) -> usize {
+    const LZ4_STANDARD_MAGIC: u32 = 0x184D_2204;
+    const LZ4_LEGACY_MAGIC: u32 = 0x184C_2102;
+    const LZ4_SKIPPABLE_MAGIC_MIN: u32 = 0x184D_2A50;
+    const LZ4_SKIPPABLE_MAGIC_MAX: u32 = 0x184D_2A5F;
+    const LEGACY_FALLBACK_SCRATCH: usize = 3 * 8 * 1024 * 1024 + 64 * 1024;
+    const UNKNOWN_FALLBACK_SCRATCH: usize = 3 * 4 * 1024 * 1024 + 64 * 1024;
+
+    if payload.is_empty() {
+        return 0;
+    }
+
+    let mut offset = 0usize;
+    let mut max_scratch = 0usize;
+    while offset < payload.len() {
+        let Some(magic_bytes) = payload.get(offset..offset.saturating_add(4)) else {
+            return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+        };
+        let magic = u32::from_le_bytes(magic_bytes.try_into().unwrap());
+        if (LZ4_SKIPPABLE_MAGIC_MIN..=LZ4_SKIPPABLE_MAGIC_MAX).contains(&magic) {
+            let Some(len_bytes) = payload.get(offset + 4..offset + 8) else {
+                return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+            };
+            let skip_len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+            let Some(next) = offset.checked_add(8).and_then(|n| n.checked_add(skip_len)) else {
+                return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+            };
+            if next > payload.len() {
+                return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+            }
+            offset = next;
+            continue;
+        }
+        if magic == LZ4_LEGACY_MAGIC {
+            return max_scratch.max(LEGACY_FALLBACK_SCRATCH);
+        }
+        if magic != LZ4_STANDARD_MAGIC {
+            return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+        }
+
+        // Standard LZ4 frame: magic (4) + FLG (1) + BD (1) + optional fields + HC (1).
+        let Some(hdr) = payload.get(offset..offset + 6) else {
+            return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+        };
+        let flg = hdr[4];
+        let bd = hdr[5];
+        let independent = (flg & 0x20) != 0;
+        let has_block_checksum = (flg & 0x10) != 0;
+        let has_content_size = (flg & 0x08) != 0;
+        let has_content_checksum = (flg & 0x04) != 0;
+        let has_dict_id = (flg & 0x01) != 0;
+
+        let block_size: usize = match (bd & 0x70) >> 4 {
+            4 => 64 * 1024,
+            5 => 256 * 1024,
+            6 => 1024 * 1024,
+            7 => 4 * 1024 * 1024,
+            _ => return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH),
+        };
+        // Matches `lz4_flex 0.14.0` `src/frame/decompress.rs`:
+        // `src = Vec::with_capacity(max_block_size)`,
+        // `dst = Vec::with_capacity(if independent { max_block_size } else { 2 * max_block_size + 64 KiB })`.
+        let frame_scratch = if independent {
+            block_size.saturating_mul(2)
+        } else {
+            block_size.saturating_mul(3).saturating_add(64 * 1024)
+        };
+        max_scratch = max_scratch.max(frame_scratch);
+
+        let extra_hdr =
+            (if has_content_size { 8 } else { 0 }) + (if has_dict_id { 4 } else { 0 }) + 1; // header checksum byte
+        let Some(mut pos) = offset.checked_add(6 + extra_hdr) else {
+            return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+        };
+        if pos > payload.len() {
+            return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+        }
+
+        // Walk blocks until EndMark (0u32) so concatenated frames are inspected too.
+        loop {
+            let Some(blk_bytes) = payload.get(pos..pos + 4) else {
+                return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+            };
+            pos += 4;
+            let blk_hdr = u32::from_le_bytes(blk_bytes.try_into().unwrap());
+            if blk_hdr == 0 {
+                if has_content_checksum {
+                    let Some(after_ck) = pos.checked_add(4) else {
+                        return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+                    };
+                    if after_ck > payload.len() {
+                        return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+                    }
+                    pos = after_ck;
+                }
+                offset = pos;
+                break;
+            }
+            let blk_len = (blk_hdr & 0x7FFF_FFFF) as usize;
+            let step = blk_len.saturating_add(if has_block_checksum { 4 } else { 0 });
+            let Some(next_pos) = pos.checked_add(step) else {
+                return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+            };
+            if next_pos > payload.len() {
+                return max_scratch.max(UNKNOWN_FALLBACK_SCRATCH);
+            }
+            pos = next_pos;
+        }
+    }
+    max_scratch
+}
+
+struct InspectedIpcBatch {
+    body_len: usize,
+    compressed: bool,
+    decoded_buffer_bytes: usize,
+    lz4_frame_scratch: usize,
+    zstd_scratch: usize,
+    node_overhead_bytes: usize,
+}
+
+fn inspect_ipc_batch_message(
+    batch: arrow_ipc::RecordBatch<'_>,
+    body: &[u8],
+    shard_id: Uuid,
+    entry_position: u64,
+) -> Result<InspectedIpcBatch> {
+    const PER_FIELD_NODE_OVERHEAD_BYTES: usize = 160;
+    const BUFFER_OWNER_BYTES: usize = 64;
+    const ZSTD_TRANSIENT_SCRATCH_BYTES: usize = 256 * 1024;
+
+    let framing_err = || {
+        Error::io(format!(
+            "WAL entry at position {entry_position} for shard {shard_id} has invalid IPC framing"
+        ))
+    };
+
+    let compression = batch.compression();
+    let mut decoded_buffer_bytes = 0usize;
+    let mut lz4_frame_scratch = 0usize;
+    let mut zstd_scratch = 0usize;
+
+    if let Some(buffers) = batch.buffers() {
+        for buffer in buffers {
+            let start = usize::try_from(buffer.offset()).map_err(|_| framing_err())?;
+            let len = usize::try_from(buffer.length()).map_err(|_| framing_err())?;
+            let end = start.checked_add(len).ok_or_else(framing_err)?;
+            if end > body.len() {
+                return Err(framing_err());
+            }
+            if len == 0 {
+                continue;
+            }
+            match compression {
+                None => {
+                    let b = align_64(len)
+                        .checked_add(BUFFER_OWNER_BYTES)
+                        .ok_or_else(framing_err)?;
+                    decoded_buffer_bytes = decoded_buffer_bytes
+                        .checked_add(b)
+                        .ok_or_else(framing_err)?;
+                }
+                Some(comp) => {
+                    if len < 8 {
+                        return Err(framing_err());
+                    }
+                    let uncompressed_len =
+                        i64::from_le_bytes(body[start..start + 8].try_into().unwrap());
+                    let decompressed = if uncompressed_len == -1 {
+                        len - 8
+                    } else if uncompressed_len == 0 {
+                        0
+                    } else if uncompressed_len > 0 {
+                        let u = usize::try_from(uncompressed_len).map_err(|_| framing_err())?;
+                        if comp.codec() == arrow_ipc::CompressionType::LZ4_FRAME {
+                            let scratch = lz4_frame_scratch_bytes(&body[start + 8..end]);
+                            lz4_frame_scratch = lz4_frame_scratch.max(scratch);
+                        } else if comp.codec() == arrow_ipc::CompressionType::ZSTD {
+                            zstd_scratch = zstd_scratch.max(ZSTD_TRANSIENT_SCRATCH_BYTES);
+                        }
+                        u
+                    } else {
+                        return Err(framing_err());
+                    };
+                    if decompressed > 0 {
+                        let b = align_64(decompressed)
+                            .checked_add(BUFFER_OWNER_BYTES)
+                            .ok_or_else(framing_err)?;
+                        decoded_buffer_bytes = decoded_buffer_bytes
+                            .checked_add(b)
+                            .ok_or_else(framing_err)?;
+                    }
+                }
+            }
+        }
+    }
+
+    let node_count = batch.nodes().map_or(0, |n| n.len());
+    let node_overhead_bytes = node_count
+        .checked_mul(PER_FIELD_NODE_OVERHEAD_BYTES)
+        .ok_or_else(framing_err)?;
+
+    Ok(InspectedIpcBatch {
+        body_len: body.len(),
+        compressed: compression.is_some(),
+        decoded_buffer_bytes,
+        lz4_frame_scratch,
+        zstd_scratch,
+        node_overhead_bytes,
+    })
+}
+
+/// Incrementally decode an Arrow IPC WAL entry one `RecordBatch` step at a
+/// time, pre-admitting Message 0 (`Schema`), per-step `DictionaryBatch`
+/// replacement/delta `concat` peaks, codec scratch (exact LZ4 frame header
+/// scratch and `256 KiB` ZSTD transient scratch), and live deduplicated
+/// historical dictionary retention on `lease` BEFORE `StreamReader` allocates.
+///
+/// On EOS, drops `StreamReader` and `bytes` immediately. When `batches` is
+/// non-empty, keeps `retained_decoded_bytes + schema_heap_bytes(&logical_schema)`
+/// charged on `lease` until conformation rebinds every batch to `storage_schema`
+/// and drops `logical_schema`.
+fn deserialize_appender_batches_budgeted(
+    bytes: Bytes,
+    shard_id: Uuid,
+    entry_position: u64,
+    lease: &mut BudgetLease,
+) -> Result<DecodedEntry> {
+    let framing_err = || {
+        Error::io(format!(
+            "WAL entry at position {entry_position} for shard {shard_id} has invalid IPC framing"
+        ))
+    };
+    let overflow_err = || {
+        Error::io(format!(
+            "WAL entry at position {entry_position} for shard {shard_id} decode size estimate overflowed"
+        ))
+    };
+
+    let raw_len = bytes.len();
+
+    // 1. Peek Message 0 (Schema) before `StreamReader::try_new` allocates.
+    let (schema_msg_len, mut peek_offset, schema_dict_ids) = match read_ipc_message_at(&bytes, 0) {
+        Some(IpcFrame::Message {
+            metadata_len,
+            message,
+            body,
+            next_offset,
+        }) if message.header_as_schema().is_some() && body.is_empty() => {
+            let mut dict_ids = rustc_hash::FxHashSet::default();
+            fn collect_fb_field_dict_ids(
+                field: arrow_ipc::Field<'_>,
+                out: &mut rustc_hash::FxHashSet<i64>,
+            ) {
+                if let Some(dict) = field.dictionary() {
+                    out.insert(dict.id());
+                }
+                if let Some(children) = field.children() {
+                    for child in children {
+                        collect_fb_field_dict_ids(child, out);
+                    }
+                }
+            }
+            if let Some(fb_schema) = message.header_as_schema()
+                && let Some(fields) = fb_schema.fields()
+            {
+                for f in fields {
+                    collect_fb_field_dict_ids(f, &mut dict_ids);
+                }
+            }
+            (metadata_len, next_offset, dict_ids)
+        }
+        _ => return Err(framing_err()),
+    };
+
+    let mut schema_overhead = schema_msg_len
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(16 * 1024))
+        .ok_or_else(overflow_err)?;
+    let initial_target = raw_len
+        .checked_add(schema_overhead)
+        .ok_or_else(overflow_err)?;
+    lease.sync_to(
+        initial_target.max(lease.held()),
+        shard_id,
+        "decoding WAL IPC schema header",
+    )?;
+
+    let mut reader = StreamReader::try_new(Cursor::new(bytes.as_ref()), None)
+        .map_err(|e| Error::io(format!("failed to open WAL IPC stream reader: {}", e)))?;
+    let schema = reader.schema();
+    let raw_writer_epoch = schema
+        .metadata()
+        .get(WRITER_EPOCH_KEY)
+        .ok_or_else(|| Error::io(format!("WAL entry missing {} metadata", WRITER_EPOCH_KEY)))?;
+    let writer_epoch = raw_writer_epoch.parse::<u64>().map_err(|e| {
+        Error::io(format!(
+            "WAL entry has malformed {} metadata: {}",
+            WRITER_EPOCH_KEY, e
+        ))
+    })?;
+    let pipelined = raw_writer_epoch.starts_with('0') && raw_writer_epoch.len() > 1;
+    let generation = schema
+        .metadata()
+        .get(GENERATION_KEY)
+        .map(|value| {
+            value.parse::<u64>().map_err(|e| {
+                Error::io(format!(
+                    "WAL entry has malformed {} metadata: {}",
+                    GENERATION_KEY, e
+                ))
+            })
+        })
+        .transpose()?;
+    let oldest_write_millis = entry_oldest_write_millis(schema.metadata())?;
+    let mut clean_metadata = schema.metadata().clone();
+    for reserved in RESERVED_ENTRY_KEYS {
+        clean_metadata.remove(*reserved);
+    }
+    let logical_schema = Arc::new(ArrowSchema::new_with_metadata(
+        schema.fields().to_vec(),
+        clean_metadata,
+    ));
+    let retained_schema_bytes = schema_heap_bytes(&logical_schema);
+    schema_overhead = schema_overhead.max(retained_schema_bytes.saturating_mul(2));
+    let col_vec_bytes = logical_schema
+        .fields()
+        .len()
+        .saturating_mul(std::mem::size_of::<arrow_array::ArrayRef>());
+    let post_schema_target = raw_len
+        .checked_add(schema_overhead)
+        .ok_or_else(overflow_err)?;
+    lease.sync_to(
+        post_schema_target,
+        shard_id,
+        "reconciling decoded WAL IPC schema",
+    )?;
+
+    // 2. Incremental per-batch decode loop.
+    let mut batches = Vec::new();
+    let mut seen_buffers = rustc_hash::FxHashSet::default();
+    let mut retained_decoded_bytes = 0usize;
+    // dict_id -> (current active dictionary decoded bytes, whether already pinned in `seen_buffers`)
+    let mut active_dicts: std::collections::HashMap<i64, (usize, bool)> =
+        std::collections::HashMap::new();
+    let mut unpinned_active_dict_bytes = 0usize;
+
+    while peek_offset < bytes.len() {
+        let mut step_peak_delta = 0usize;
+        let mut step_running_unpinned_delta = 0usize;
+        let mut step_dict_updates: Vec<(i64, usize)> = Vec::new();
+        let mut step_dict_preview = active_dicts.clone();
+        let mut saw_record_batch = false;
+        let mut saw_any_message = false;
+
+        loop {
+            if peek_offset >= bytes.len() {
+                break;
+            }
+            match read_ipc_message_at(&bytes, peek_offset) {
+                Some(IpcFrame::EndOfStream { next_offset }) => {
+                    peek_offset = next_offset;
+                    break;
+                }
+                Some(IpcFrame::Message {
+                    metadata_len,
+                    message,
+                    body,
+                    next_offset,
+                }) => {
+                    peek_offset = next_offset;
+                    saw_any_message = true;
+                    if let Some(dict) = message.header_as_dictionary_batch() {
+                        let Some(dict_data) = dict.data() else {
+                            return Err(framing_err());
+                        };
+                        let inspected =
+                            inspect_ipc_batch_message(dict_data, body, shard_id, entry_position)?;
+                        let dict_id = dict.id();
+                        let delta_payload = if inspected.compressed {
+                            inspected.decoded_buffer_bytes
+                        } else {
+                            align_64(inspected.body_len).saturating_add(64)
+                        };
+                        let body_alloc = align_64(inspected.body_len)
+                            .saturating_add(64)
+                            .checked_add(metadata_len)
+                            .ok_or_else(overflow_err)?;
+                        let decode_transient = if inspected.compressed {
+                            body_alloc
+                                .checked_add(inspected.decoded_buffer_bytes)
+                                .and_then(|n| n.checked_add(inspected.lz4_frame_scratch))
+                                .and_then(|n| n.checked_add(inspected.zstd_scratch))
+                                .and_then(|n| n.checked_add(inspected.node_overhead_bytes))
+                                .ok_or_else(overflow_err)?
+                        } else {
+                            body_alloc
+                                .checked_add(inspected.node_overhead_bytes)
+                                .ok_or_else(overflow_err)?
+                        };
+
+                        let (prev_bytes, _prev_pinned) = step_dict_preview
+                            .get(&dict_id)
+                            .copied()
+                            .unwrap_or((0, false));
+                        let (msg_peak, new_active_bytes) = if dict.isDelta() && prev_bytes > 0 {
+                            let concat_out = prev_bytes
+                                .checked_add(delta_payload)
+                                .ok_or_else(overflow_err)?;
+                            let peak = decode_transient
+                                .checked_add(concat_out)
+                                .ok_or_else(overflow_err)?;
+                            (peak, concat_out)
+                        } else {
+                            (decode_transient, delta_payload)
+                        };
+
+                        let candidate_peak = step_running_unpinned_delta
+                            .checked_add(msg_peak)
+                            .ok_or_else(overflow_err)?;
+                        step_peak_delta = step_peak_delta.max(candidate_peak);
+
+                        step_running_unpinned_delta = step_running_unpinned_delta
+                            .checked_add(new_active_bytes)
+                            .ok_or_else(overflow_err)?;
+                        step_dict_preview.insert(dict_id, (new_active_bytes, false));
+                        step_dict_updates.push((dict_id, new_active_bytes));
+                    } else if let Some(rb) = message.header_as_record_batch() {
+                        let inspected =
+                            inspect_ipc_batch_message(rb, body, shard_id, entry_position)?;
+                        let body_alloc = align_64(inspected.body_len)
+                            .saturating_add(64)
+                            .checked_add(metadata_len)
+                            .ok_or_else(overflow_err)?;
+                        let rb_peak = if inspected.compressed {
+                            body_alloc
+                                .checked_add(inspected.decoded_buffer_bytes)
+                                .and_then(|n| n.checked_add(inspected.lz4_frame_scratch))
+                                .and_then(|n| n.checked_add(inspected.zstd_scratch))
+                                .and_then(|n| n.checked_add(inspected.node_overhead_bytes))
+                                .and_then(|n| n.checked_add(col_vec_bytes))
+                                .ok_or_else(overflow_err)?
+                        } else {
+                            body_alloc
+                                .checked_add(inspected.node_overhead_bytes)
+                                .and_then(|n| n.checked_add(col_vec_bytes))
+                                .ok_or_else(overflow_err)?
+                        };
+                        let candidate_peak = step_running_unpinned_delta
+                            .checked_add(rb_peak)
+                            .ok_or_else(overflow_err)?;
+                        step_peak_delta = step_peak_delta.max(candidate_peak);
+                        saw_record_batch = true;
+                        break;
+                    } else {
+                        return Err(framing_err());
+                    }
+                }
+                None => return Err(framing_err()),
+            }
+        }
+
+        if !saw_any_message {
+            break;
+        }
+
+        let base_live = raw_len
+            .checked_add(schema_overhead)
+            .and_then(|n| n.checked_add(retained_decoded_bytes))
+            .and_then(|n| n.checked_add(unpinned_active_dict_bytes))
+            .ok_or_else(overflow_err)?;
+        let step_target = base_live
+            .checked_add(step_peak_delta)
+            .ok_or_else(overflow_err)?;
+        lease.sync_to(
+            step_target,
+            shard_id,
+            "pre-admitting WAL IPC RecordBatch decode step",
+        )?;
+
+        if !saw_record_batch {
+            // Trailing DictionaryBatch(es) before EOS with no RecordBatch:
+            // let reader drain them cleanly to EOS, then exit.
+            if let Some(res) = reader.next() {
+                res.map_err(|e| Error::io(format!("failed to read WAL IPC stream batch: {}", e)))?;
+            }
+            break;
+        }
+
+        let Some(next_res) = reader.next() else {
+            return Err(framing_err());
+        };
+        let batch = next_res
+            .map_err(|e| Error::io(format!("failed to read WAL IPC stream batch: {}", e)))?;
+        let row_count = batch.num_rows();
+        let (_schema, columns, _) = batch.into_parts();
+        let clean = RecordBatch::try_new_with_options(
+            logical_schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(row_count)),
+        )
+        .map_err(|e| Error::io(format!("failed to strip WAL metadata: {}", e)))?;
+
+        let (newly_retained, overhead, _new_bufs) =
+            BatchStore::collect_batch_retained_and_overhead(&clean, &mut seen_buffers);
+        retained_decoded_bytes = retained_decoded_bytes
+            .saturating_add(newly_retained)
+            .saturating_add(overhead);
+        batches.push(clean);
+
+        // Update active dictionary tracking: any dictionary updated in this
+        // step that is referenced by the schema is now pinned by `clean` in
+        // `seen_buffers` (counted directly inside `retained_decoded_bytes`).
+        // Dictionaries for unreferenced IDs stay in `unpinned_active_dict_bytes`
+        // until `reader` drops at EOS.
+        for (dict_id, new_bytes) in step_dict_updates {
+            let pinned = schema_dict_ids.contains(&dict_id);
+            active_dicts.insert(dict_id, (new_bytes, pinned));
+        }
+        unpinned_active_dict_bytes = active_dicts
+            .values()
+            .filter_map(|&(sz, pinned)| (!pinned).then_some(sz))
+            .fold(0usize, usize::saturating_add);
+
+        let post_step_live = raw_len
+            .saturating_add(schema_overhead)
+            .saturating_add(retained_decoded_bytes)
+            .saturating_add(unpinned_active_dict_bytes);
+        lease.sync_to(
+            post_step_live,
+            shard_id,
+            "reconciling decoded WAL IPC RecordBatch",
+        )?;
+    }
+
+    // 3. EOS reconciliation: drop `reader` and raw `bytes` immediately,
+    // preserving `retained_schema_bytes` on `lease` whenever `batches` holds
+    // live references to `logical_schema`.
+    drop(reader);
+    drop(bytes);
+
+    if batches.is_empty() {
+        drop(logical_schema);
+        lease.sync_to(0, shard_id, "releasing empty WAL entry decode lease")?;
+    } else {
+        lease.sync_to(
+            retained_decoded_bytes.saturating_add(retained_schema_bytes),
+            shard_id,
+            "reconciling decoded WAL entry retained bytes",
+        )?;
+    }
+
     Ok(DecodedEntry {
         writer_epoch,
         pipelined,
@@ -2611,17 +3447,31 @@ async fn atomic_put(
 }
 
 /// Probe forward from a hint position to find the next unwritten position.
-/// Returns `None` if the hint position itself doesn't exist (stale hint).
+/// Returns `None` if the hint is stale or no gap was found within the probe limit.
 async fn probe_forward_from(
     storage: &Storage,
     wal_dir: &Path,
     shard_id: Uuid,
     hint: u64,
+    max_probe_distance: u64,
 ) -> Result<Option<u64>> {
+    match probe_forward_from_outcome(storage, wal_dir, shard_id, hint, max_probe_distance).await? {
+        ProbeOutcome::FoundGap(pos) => Ok(Some(pos)),
+        ProbeOutcome::HintMissing | ProbeOutcome::Exhausted { .. } => Ok(None),
+    }
+}
+
+async fn probe_forward_from_outcome(
+    storage: &Storage,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    hint: u64,
+    max_probe_distance: u64,
+) -> Result<ProbeOutcome> {
     let path = wal_dir.clone().join(wal_entry_filename(hint));
     match storage.stat(&path).await {
         Ok(_) => {}
-        Err(lance_io::storage::Error::NotFound { .. }) => return Ok(None),
+        Err(lance_io::storage::Error::NotFound { .. }) => return Ok(ProbeOutcome::HintMissing),
         Err(e) => {
             return Err(Error::io(format!(
                 "failed to check WAL entry {} for shard {}: {}",
@@ -2629,12 +3479,17 @@ async fn probe_forward_from(
             )));
         }
     }
-    let mut pos = hint + 1;
-    while pos - hint <= MAX_CURSOR_PROBE {
+    let mut last_existing = hint;
+    for offset in 1..=max_probe_distance {
+        let pos = hint
+            .checked_add(offset)
+            .ok_or_else(|| Error::io(format!("WAL position overflow for shard {shard_id}")))?;
         let p = wal_dir.clone().join(wal_entry_filename(pos));
         match storage.stat(&p).await {
-            Ok(_) => pos += 1,
-            Err(lance_io::storage::Error::NotFound { .. }) => return Ok(Some(pos)),
+            Ok(_) => last_existing = pos,
+            Err(lance_io::storage::Error::NotFound { .. }) => {
+                return Ok(ProbeOutcome::FoundGap(pos));
+            }
             Err(e) => {
                 return Err(Error::io(format!(
                     "failed to check WAL entry {} for shard {}: {}",
@@ -2643,18 +3498,151 @@ async fn probe_forward_from(
             }
         }
     }
+    Ok(ProbeOutcome::Exhausted { last_existing })
+}
+
+/// Probe `after_pos + 1 ..= after_pos + max_probe_distance` in bounded concurrent
+/// batches while preserving exact lowest-missing-position and error ordering.
+async fn probe_forward_batched(
+    storage: &Storage,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    after_pos: u64,
+    max_probe_distance: u64,
+    concurrency: usize,
+) -> Result<Option<u64>> {
+    let width = concurrency.max(1) as u64;
+    let mut cursor = after_pos;
+    let mut remaining = max_probe_distance;
+    while remaining > 0 {
+        let first = cursor
+            .checked_add(1)
+            .ok_or_else(|| Error::io(format!("WAL position overflow for shard {shard_id}")))?;
+        let max_in_batch = remaining.min(width);
+        let mut positions = Vec::with_capacity(max_in_batch as usize);
+        positions.push(first);
+        for step in 1..max_in_batch {
+            let Some(pos) = first.checked_add(step) else {
+                break;
+            };
+            positions.push(pos);
+        }
+        let batch_len = positions.len() as u64;
+        let results = futures::future::join_all(positions.into_iter().map(|pos| async move {
+            let p = wal_dir.clone().join(wal_entry_filename(pos));
+            (pos, storage.stat(&p).await)
+        }))
+        .await;
+        for (pos, res) in results {
+            match res {
+                Ok(_) => cursor = pos,
+                Err(lance_io::storage::Error::NotFound { .. }) => return Ok(Some(pos)),
+                Err(e) => {
+                    return Err(Error::io(format!(
+                        "failed to check WAL entry {} for shard {}: {}",
+                        pos, shard_id, e
+                    )));
+                }
+            }
+        }
+        remaining -= batch_len;
+    }
     Ok(None)
 }
 
+/// Discover the first missing WAL position from a manifest hint and replay floor.
+///
+/// Only a completed directory listing is ever returned as `Some(existing)`.
+/// When `mode == DiscoveryMode::StartupCappedList` and total listed objects exceed
+/// `max_startup_list_entries`, listing is aborted immediately and forward probing
+/// resumes in bounded concurrent batches so takeover cost follows the live tail
+/// rather than lifetime retained WAL history.
+async fn discover_gap_from_hint(
+    storage: &Storage,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    hint: u64,
+    start_position: u64,
+    mode: DiscoveryMode,
+) -> Result<(u64, Option<std::collections::HashSet<u64>>, bool)> {
+    let mut list_capped = false;
+    if hint > 0 {
+        let initial_limit = match mode {
+            DiscoveryMode::Standard => MAX_CURSOR_PROBE,
+            DiscoveryMode::StartupCappedList { .. } | DiscoveryMode::StartupProbingOnly => {
+                MAX_STARTUP_CURSOR_PROBE
+            }
+        };
+        match probe_forward_from_outcome(storage, wal_dir, shard_id, hint, initial_limit).await? {
+            ProbeOutcome::FoundGap(first_gap) => return Ok((first_gap, None, false)),
+            ProbeOutcome::HintMissing => {}
+            ProbeOutcome::Exhausted { last_existing } => {
+                if let DiscoveryMode::StartupCappedList { max_list_entries } = mode {
+                    if let Some((first_gap, existing)) = scan_first_gap_from_capped(
+                        storage,
+                        wal_dir,
+                        shard_id,
+                        start_position,
+                        Some(max_list_entries),
+                    )
+                    .await?
+                    {
+                        return Ok((first_gap, Some(existing), false));
+                    }
+                    list_capped = true;
+                }
+                if mode != DiscoveryMode::Standard {
+                    let remaining = MAX_CURSOR_PROBE.saturating_sub(initial_limit);
+                    if remaining > 0
+                        && let Some(first_gap) = probe_forward_batched(
+                            storage,
+                            wal_dir,
+                            shard_id,
+                            last_existing,
+                            remaining,
+                            STARTUP_RESUME_PROBE_CONCURRENCY,
+                        )
+                        .await?
+                    {
+                        return Ok((first_gap, None, list_capped));
+                    }
+                }
+            }
+        }
+    }
+
+    let (first_gap, existing) =
+        scan_first_gap_from(storage, wal_dir, shard_id, start_position).await?;
+    Ok((first_gap, Some(existing), list_capped))
+}
+
 /// Scan `wal_dir` and return the smallest missing WAL position `>= start_position`
-/// together with the full set of existing WAL positions observed.
+/// together with the observed positions at or above the replay floor.
 async fn scan_first_gap_from(
     storage: &Storage,
     wal_dir: &Path,
     shard_id: Uuid,
     start_position: u64,
 ) -> Result<(u64, std::collections::HashSet<u64>)> {
+    scan_first_gap_from_capped(storage, wal_dir, shard_id, start_position, None)
+        .await?
+        .ok_or_else(|| {
+            Error::io(format!(
+                "unbounded WAL directory scan ended without result for shard {shard_id}"
+            ))
+        })
+}
+
+async fn scan_first_gap_from_capped(
+    storage: &Storage,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    start_position: u64,
+    max_entries: Option<usize>,
+) -> Result<Option<(u64, std::collections::HashSet<u64>)>> {
+    let floor = start_position.max(FIRST_WAL_ENTRY_POSITION);
     let mut existing = std::collections::HashSet::new();
+    let mut seen = 0usize;
     let mut stream = storage.list(Some(wal_dir));
     while let Some(item) = stream.next().await {
         let meta = item.map_err(|e| {
@@ -2663,20 +3651,27 @@ async fn scan_first_gap_from(
                 shard_id, e
             ))
         })?;
+        seen += 1;
+        if let Some(limit) = max_entries
+            && seen > limit
+        {
+            return Ok(None);
+        }
         if let Some(filename) = meta.location.filename()
             && let Some(position) = parse_bit_reversed_filename(filename)
+            && position >= floor
         {
             existing.insert(position);
         }
     }
 
-    let mut pos = start_position.max(FIRST_WAL_ENTRY_POSITION);
+    let mut pos = floor;
     while existing.contains(&pos) {
         pos = pos
             .checked_add(1)
             .ok_or_else(|| Error::io(format!("WAL position overflow for shard {}", shard_id)))?;
     }
-    Ok((pos, existing))
+    Ok(Some((pos, existing)))
 }
 
 async fn scan_next_position(storage: &Storage, wal_dir: &Path, shard_id: Uuid) -> Result<u64> {
@@ -2737,6 +3732,115 @@ mod tests {
         let uri = format!("file://{}", temp_dir.path().display());
         let (store, path) = Storage::from_uri(&uri).await.unwrap();
         (store, path, temp_dir)
+    }
+
+    #[tokio::test]
+    async fn startup_probe_limit_preserves_gap_and_post_gap_positions() {
+        let store = Storage::memory();
+        let dir = Path::from("wal");
+        for position in [1, 2, 8, 9, 10, 11, 13, 16] {
+            store
+                .put_payload(
+                    &dir.clone().join(wal_entry_filename(position)),
+                    Bytes::new().into(),
+                )
+                .await
+                .unwrap();
+        }
+        let shard = Uuid::nil();
+        assert_eq!(
+            probe_forward_from(&store, &dir, shard, 8, MAX_STARTUP_CURSOR_PROBE)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            probe_forward_from(&store, &dir, shard, 9, MAX_STARTUP_CURSOR_PROBE)
+                .await
+                .unwrap(),
+            Some(12)
+        );
+        let (gap, positions) = scan_first_gap_from(&store, &dir, shard, 8).await.unwrap();
+        assert_eq!(gap, 12);
+        assert_eq!(
+            positions,
+            std::collections::HashSet::from([8, 9, 10, 11, 13, 16])
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_capped_list_discards_partial_listing_and_preserves_first_gap() {
+        let store = Storage::memory();
+        let dir = Path::from("wal");
+        // Retained pre-watermark history 1..=50, live tail 51..=55, gap at 56, orphan at 57.
+        for position in (1..=55).chain(std::iter::once(57)) {
+            store
+                .put_payload(
+                    &dir.clone().join(wal_entry_filename(position)),
+                    Bytes::new().into(),
+                )
+                .await
+                .unwrap();
+        }
+        let shard = Uuid::nil();
+
+        // Cap below total entries (10 < 56): listing aborts, discards partial set,
+        // and resumed batched probing returns the exact first gap (56), not 58.
+        let (gap, listed, list_capped) = discover_gap_from_hint(
+            &store,
+            &dir,
+            shard,
+            50,
+            51,
+            DiscoveryMode::StartupCappedList {
+                max_list_entries: 10,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(gap, 56);
+        assert!(listed.is_none());
+        assert!(list_capped);
+
+        // Cap above total entries (100 >= 56): completed listing returns filtered positions.
+        let (gap, listed, list_capped) = discover_gap_from_hint(
+            &store,
+            &dir,
+            shard,
+            50,
+            51,
+            DiscoveryMode::StartupCappedList {
+                max_list_entries: 100,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(gap, 56);
+        assert_eq!(
+            listed.unwrap(),
+            std::collections::HashSet::from([51, 52, 53, 54, 55, 57])
+        );
+        assert!(!list_capped);
+
+        // Missing hint still falls back to a completed full listing from the replay floor.
+        let (gap, listed, list_capped) = discover_gap_from_hint(
+            &store,
+            &dir,
+            shard,
+            999,
+            51,
+            DiscoveryMode::StartupCappedList {
+                max_list_entries: 10,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(gap, 56);
+        assert_eq!(
+            listed.unwrap(),
+            std::collections::HashSet::from([51, 52, 53, 54, 55, 57])
+        );
+        assert!(!list_capped);
     }
 
     fn create_test_schema() -> Arc<Schema> {

@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, atomic::AtomicUsize};
+use std::sync::{Arc, atomic::AtomicUsize};
 
 use datafusion::execution::context::SessionContext;
 
@@ -97,8 +97,6 @@ pub struct Session {
 
     pub(crate) table_session: Arc<TableSession>,
 
-    pub(crate) row_id_fragment_registry: Arc<crate::dataset::rowids::cache::RowIdFragmentRegistry>,
-
     pub(crate) index_extensions: HashMap<(IndexType, String), Arc<dyn IndexExtension>>,
 
     /// The origin latency class the process declares for the IVF_RQ indexes
@@ -129,8 +127,7 @@ pub struct Session {
     /// when this session has an explicit `read_budget()`. Lazily initialized so
     /// concurrent statistics calls share one dedicated `ReadMemoryBudget` and
     /// `BudgetReader` without ever waiting on a paused scan's session overdraft.
-    pub(crate) zonemap_stats_limiter:
-        Arc<OnceLock<Arc<crate::dataset::statistics::ZoneMapStatsLimiter>>>,
+    pub(crate) zonemap_stats_limiter: Arc<crate::dataset::statistics::CachedZoneMapStatsLimiter>,
 }
 
 impl DeepSizeOf for Session {
@@ -139,7 +136,10 @@ impl DeepSizeOf for Session {
         // Measure the actual cache contents through the wrapper types
         size += self.index_cache.deep_size_of_children(context);
         size += self.metadata_cache().deep_size_of_children(context);
-        size += self.row_id_fragment_registry.deep_size_of_children(context);
+        size += self
+            .table_session
+            .row_id_fragment_registry()
+            .deep_size_of_children(context);
         for ext in self.index_extensions.values() {
             size += ext.deep_size_of_children(context);
         }
@@ -326,8 +326,10 @@ impl Session {
     /// columns of their storage files (row ids and factors) resident in a
     /// store charged in the index cache, so that reads fetch only the code
     /// columns from the files. [`ResidentColumnsSetting::Auto`] (the default)
-    /// keeps them when the store's charge fits the cache entry limit,
-    /// whatever the origin;
+    /// requires the store's charge to fit the cache entry limit. For remote
+    /// native plane scans, Auto may instead read the small columns with
+    /// each partition when the file groups its pages by partition and
+    /// loading just the small columns would require many separate reads.
     /// [`ResidentColumnsSetting::On`] keeps them always and
     /// [`ResidentColumnsSetting::Off`] never. Each index resolves the setting
     /// when it opens; results do not depend on it. Other index types ignore
@@ -512,7 +514,8 @@ impl Session {
                 .clone()
                 .with_read_budget(budget.into()),
         );
-        self.zonemap_stats_limiter = Arc::new(OnceLock::new());
+        self.zonemap_stats_limiter =
+            Arc::new(crate::dataset::statistics::CachedZoneMapStatsLimiter::new());
         self
     }
 
@@ -602,7 +605,6 @@ impl Session {
             vector_index_opens: Default::default(),
             fts_covering_fill_bytes: Arc::default(),
             table_session: Arc::new(table_session),
-            row_id_fragment_registry: Default::default(),
             index_extensions: HashMap::new(),
             index_origin_latency: None,
             index_resident_columns: ResidentColumnsSetting::Auto,
@@ -610,7 +612,9 @@ impl Session {
             rabit_scan_factory: None,
             datafusion_session: None,
             zone_map_maintenance: None,
-            zonemap_stats_limiter: Arc::new(OnceLock::new()),
+            zonemap_stats_limiter: Arc::new(
+                crate::dataset::statistics::CachedZoneMapStatsLimiter::new(),
+            ),
         }
     }
 
@@ -724,10 +728,6 @@ impl Session {
         let mut session = self.clone();
         session.index_cache = GlobalIndexCache(table_session.index_cache().clone());
         session.table_session = Arc::new(table_session);
-        if identity.is_none() {
-            // Disabled caches start at the root namespace on a fresh backend.
-            session.row_id_fragment_registry = Arc::default();
-        }
         session
     }
 

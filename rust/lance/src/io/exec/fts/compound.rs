@@ -58,9 +58,8 @@ use uuid::Uuid;
 
 use super::match_query::MatchQueryExec;
 use super::matches::{
-    PreparedMatch, build_scored_documents_batch, compound_leaf_columns,
-    compound_query_uses_fuzzy_expansion, count_fts_leaves, native_search_error,
-    scored_documents_batch, stable_row_id_lookup, stable_row_id_rank_order,
+    PreparedMatch, build_scored_documents_batch, compound_leaf_columns, count_fts_leaves,
+    native_search_error, scored_documents_batch, stable_row_id_lookup, stable_row_id_rank_order,
 };
 use super::query_tokens::{
     TokenizedCompoundQuery, fmt_tokenized_compound_query, tokenize_compound_query,
@@ -1402,7 +1401,7 @@ impl ExecutionPlan for CompoundQueryExec {
                 None => None,
             };
             let scorer_only_fuzzy = preset_prepared_leaves.is_none()
-                && compound_query_uses_fuzzy_expansion(&query)
+                && query.expands_vocabulary(&params)
                 && preset_base_scorer.is_some();
             let scorer_override_covers_all = if scorer_only_fuzzy {
                 segment_selection

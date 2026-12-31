@@ -84,6 +84,9 @@ use datafusion::physical_plan::PhysicalExpr;
 use datafusion::prelude::Expr;
 use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue, exec_err, plan_err};
 use lance_core::{Error, Result};
+use lance_datafusion_exec::udf::element::{
+    ANY_ELEMENT, AnyElementImpl, AnyElementUdf, predicate_str,
+};
 
 use crate::planner::Planner;
 
@@ -95,9 +98,6 @@ pub use projection::read_columns_in_expr;
 
 pub use lambda::rewrite_element_lambdas;
 pub(super) use transform::transform_elements_udf;
-
-/// The name `any_element` is registered under.
-pub const ANY_ELEMENT: &str = "any_element";
 
 const FILTER_ELEMENTS: &str = "filter_elements";
 
@@ -173,38 +173,6 @@ fn first_non_immutable_function(expr: &Expr) -> Result<Option<String>> {
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(found)
-}
-
-/// The predicate of an `any_element` call, given its second argument: the
-/// string literal, or `None` when the argument is anything else.
-pub fn any_element_predicate(arg: &Expr) -> Option<&str> {
-    match arg {
-        Expr::Literal(value, _) => predicate_str(value),
-        _ => None,
-    }
-}
-
-/// Parse and optimize `predicate` over the elements of `list_type` exactly as
-/// `any_element` does before evaluating it, so an index can plan the same
-/// expression the scan evaluates.
-///
-/// Fails, with the error `any_element` reports, when `list_type` is not a list
-/// of structs or the predicate does not plan over the element fields.
-pub fn plan_element_predicate(list_type: &DataType, predicate: &str) -> Result<Expr> {
-    parse_element_predicate(
-        &Planner::new(element_schema(list_type, ANY_ELEMENT)?),
-        predicate,
-        ANY_ELEMENT,
-    )
-}
-
-fn predicate_str(value: &ScalarValue) -> Option<&str> {
-    match value {
-        ScalarValue::Utf8(Some(predicate))
-        | ScalarValue::LargeUtf8(Some(predicate))
-        | ScalarValue::Utf8View(Some(predicate)) => Some(predicate),
-        _ => None,
-    }
 }
 
 type Compiled = (SchemaRef, Arc<dyn PhysicalExpr>);
@@ -524,26 +492,16 @@ fn any_element<O: OffsetSizeTrait>(
 }
 
 /// `any_element(list, predicate)`; see the [module documentation](self).
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct AnyElement {
-    signature: Signature,
-}
+#[derive(Debug)]
+struct AnyElement;
 
-impl Default for AnyElement {
-    fn default() -> Self {
-        Self {
-            signature: Signature::any(2, Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for AnyElement {
-    fn name(&self) -> &str {
-        ANY_ELEMENT
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
+impl AnyElementImpl for AnyElement {
+    fn plan_predicate(&self, list_type: &DataType, predicate: &str) -> Result<Expr> {
+        parse_element_predicate(
+            &Planner::new(element_schema(list_type, ANY_ELEMENT)?),
+            predicate,
+            ANY_ELEMENT,
+        )
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
@@ -606,7 +564,7 @@ impl ScalarUDFImpl for AnyElement {
 
 /// The `any_element` function, registered by [`super::register_functions`].
 pub fn any_element_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(AnyElement::default())
+    ScalarUDF::new_from_impl(AnyElementUdf::new(Arc::new(AnyElement)))
 }
 
 /// Evaluate `predicate` on every element of `list` and fold the element
@@ -1261,7 +1219,11 @@ mod tests {
     use arrow_array::{Float32Array, Int32Array, ListArray, StringArray};
     use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer};
     use arrow_schema::Fields;
+    use datafusion::prelude::SessionContext;
     use rstest::rstest;
+
+    use crate::exec::{LanceExecutionOptions, get_session_context};
+    use crate::udf::{is_builtin_scalar_udf, register_functions};
 
     /// label, confidence, area
     type Det = (Option<&'static str>, Option<f32>, Option<f32>);
@@ -2476,6 +2438,56 @@ mod tests {
                 .slice(0, 2)
                 .as_ref()
         );
+    }
+
+    fn registered_any_element(session: &SessionContext) -> ScalarUDF {
+        session.state().scalar_functions()[ANY_ELEMENT]
+            .as_ref()
+            .clone()
+    }
+
+    fn user_session() -> SessionContext {
+        let session = SessionContext::new();
+        register_functions(&session);
+        session
+    }
+
+    fn planned_any_element() -> ScalarUDF {
+        let planner = Planner::new(schema(false));
+        let expr = planner
+            .parse_filter("any_element(detections, 'label = ''car''')")
+            .and_then(|expr| planner.optimize_expr(expr))
+            .unwrap();
+        let Expr::ScalarFunction(call) = expr else {
+            panic!("planned as {expr}");
+        };
+        call.func.as_ref().clone()
+    }
+
+    /// An index recognizes `any_element` by its type. If a session registered
+    /// anything else, such as an aliased copy, queries would silently scan.
+    #[rstest]
+    #[case::cached_session(registered_any_element(&get_session_context(
+        &LanceExecutionOptions::default(),
+    )))]
+    #[case::user_session(registered_any_element(&user_session()))]
+    #[case::planned_filter(planned_any_element())]
+    fn test_index_can_plan_any_element_predicates(#[case] func: ScalarUDF) {
+        let any_element = func
+            .inner()
+            .downcast_ref::<AnyElementUdf>()
+            .expect("any_element should be an AnyElementUdf");
+        let predicate = "label = 'car' AND confidence > 0.9";
+        let planned = any_element
+            .plan_predicate(&list_type(false), predicate)
+            .unwrap();
+        let elements = Planner::new(element_schema(&list_type(false), ANY_ELEMENT).unwrap());
+        let evaluated = elements
+            .optimize_expr(elements.parse_filter(predicate).unwrap())
+            .unwrap();
+        assert_eq!(planned, evaluated);
+        // Sessions hold separate instances, which must compare equal.
+        assert!(is_builtin_scalar_udf(&func));
     }
 
     #[test]

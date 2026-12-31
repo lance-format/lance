@@ -170,6 +170,7 @@ pub fn vector_index_details(
         hnsw_index_config,
         compression,
         runtime_hints,
+        coarse_routing_identity: None,
     };
     prost_types::Any::from_msg(&details).unwrap()
 }
@@ -354,7 +355,8 @@ pub(in crate::index) fn recorded_vector_metric(
         .map(DistanceType::from)
 }
 
-pub(in crate::index) fn is_vector_details_type(type_url: &str) -> bool {
+#[doc(hidden)]
+pub fn is_vector_details_type(type_url: &str) -> bool {
     type_url.rsplit_once('/').is_some_and(|(_, name)| {
         name.eq_ignore_ascii_case("lance.index.pb.VectorIndexDetails")
             // MemWAL flush briefly used this pre-pb package name.
@@ -671,6 +673,7 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
         hnsw_index_config: None,
         compression,
         runtime_hints: Default::default(),
+        coarse_routing_identity: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
@@ -811,6 +814,7 @@ async fn convert_v3_metadata_to_details(
         hnsw_index_config,
         compression,
         runtime_hints: Default::default(),
+        coarse_routing_identity: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
@@ -860,6 +864,7 @@ mod tests {
             hnsw_index_config: hnsw,
             compression,
             runtime_hints: Default::default(),
+            coarse_routing_identity: None,
         };
         prost_types::Any::from_msg(&details).unwrap()
     }
@@ -1009,6 +1014,7 @@ mod tests {
                 hnsw_index_config: None,
                 compression: None,
                 runtime_hints: Default::default(),
+                coarse_routing_identity: None,
             };
             prost_types::Any::from_msg(&d).unwrap()
         };

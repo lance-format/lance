@@ -77,6 +77,25 @@ pub trait IoStatsRecorder: std::fmt::Debug + Send + Sync {
     /// inside a provider SDK are not observable here. The default is a no-op.
     fn record_cloud_reader_attempt(&self, _body_bytes: u64, _failed: bool) {}
 
+    /// Record where the time of one cloud-reader attempt went.
+    ///
+    /// `response_time` runs from sending the request until the response started,
+    /// including retries of the initial request. `body_time` runs from there
+    /// until the body was read, failed or was abandoned. `longest_gap` is the
+    /// longest the attempt went without receiving anything, before or after the
+    /// response started: close to the whole attempt if the download froze, and
+    /// a fraction of it if data kept trickling in.
+    ///
+    /// Reported once per attempt whose response started, to recorders for which
+    /// [`Self::records_cloud_reader_attempts`] is true. The default is a no-op.
+    fn record_cloud_read_timing(
+        &self,
+        _response_time: Duration,
+        _body_time: Duration,
+        _longest_gap: Duration,
+    ) {
+    }
+
     /// Whether this recorder needs transport-attempt and response-body accounting.
     ///
     /// The default preserves the reader's ordinary body collection path for

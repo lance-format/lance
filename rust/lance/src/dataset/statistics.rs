@@ -10,8 +10,8 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     future::Future,
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
 };
 
@@ -23,7 +23,7 @@ use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
+use lance_core::memory::{cached_cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
@@ -259,7 +259,8 @@ impl<'a> DatasetStatistics<'a> {
             };
             covered |= bitmap.clone();
         }
-        if !dataset.fragment_bitmap().as_ref().is_subset(&covered) {
+        let live_bitmap = dataset.load_fragment_bitmap().await?;
+        if !live_bitmap.as_ref().is_subset(&covered) {
             return Ok(None);
         }
 
@@ -267,13 +268,14 @@ impl<'a> DatasetStatistics<'a> {
         // outside that segment's summaries without the ZoneMap ever seeing it, so the fold
         // would no longer bound the live values. There is no way to widen the range without
         // reading the overlay, so report "unknown" instead.
-        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
+        let all_frags = dataset.load_all_fragments().await?;
+        let overlaid = overlaid_fragments(&all_frags);
         if !overlaid.is_empty() {
             let mut stale = RoaringBitmap::new();
             for idx in &segments {
                 collect_overlay_stale_frags(idx, &overlaid, &mut stale, dataset.schema())?;
             }
-            if !stale.is_disjoint(dataset.fragment_bitmap().as_ref()) {
+            if !stale.is_disjoint(live_bitmap.as_ref()) {
                 return Ok(None);
             }
         }
@@ -499,7 +501,9 @@ impl<'a> DatasetStatistics<'a> {
         // unioning them first would treat provisional or compacted addresses as
         // current dataset rows.
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
-        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
+        let live_bitmap = dataset.load_fragment_bitmap().await?;
+        let all_frags = dataset.load_all_fragments().await?;
+        let overlaid = overlaid_fragments(&all_frags);
         let mut values = Vec::new();
         let mut stored_rows = Vec::new();
         let mut stale_fragments = RoaringBitmap::new();
@@ -527,7 +531,7 @@ impl<'a> DatasetStatistics<'a> {
             };
             let stale = overlay_stale_fragments(dataset, idx, &overlaid)?;
             let withdrawn = withdrawn_fragments(
-                dataset,
+                live_bitmap.as_ref(),
                 idx.fragment_bitmap.as_ref(),
                 stored_nulls.as_ref(),
                 &idx.local_fragment_aliases,
@@ -554,7 +558,7 @@ impl<'a> DatasetStatistics<'a> {
                     return Ok(None);
                 };
                 let segment_nulls = without_fragments(&segment_nulls, &withdrawn);
-                values.extend(expand_null_row_addrs(dataset, &segment_nulls)?);
+                values.extend(expand_null_row_addrs(dataset, &segment_nulls).await?);
             }
         }
 
@@ -613,7 +617,8 @@ impl<'a> DatasetStatistics<'a> {
         index_name: &str,
         fragment_ids: Option<&[u32]>,
     ) -> Result<RecordBatch> {
-        let limiter = zonemap_stats_limiter_for_dataset(self.dataset);
+        let lease = zonemap_stats_limiter_for_dataset(self.dataset).await;
+        let limiter = lease.limiter();
         self.bitmap_value_counts_with_limiter(index_name, fragment_ids, limiter)
             .await
     }
@@ -647,8 +652,10 @@ impl<'a> DatasetStatistics<'a> {
         }
 
         let fragment_filter = fragment_ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
-        let physical_rows = fragment_physical_rows(dataset);
-        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
+        let resolved_fragments = dataset.load_all_fragments().await?;
+        let live_bitmap = dataset.load_fragment_bitmap().await?;
+        let physical_rows = fragment_physical_rows(&resolved_fragments);
+        let overlaid = overlaid_fragments(&resolved_fragments);
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
         let row_id_index = if stable_row_ids {
             get_row_id_index_with(dataset, false).await?
@@ -694,6 +701,7 @@ impl<'a> DatasetStatistics<'a> {
                     stable_row_ids,
                     None,
                     fragment_filter.as_ref(),
+                    &live_bitmap,
                     &overlaid,
                     &physical_rows,
                     row_id_index.as_deref(),
@@ -714,6 +722,7 @@ impl<'a> DatasetStatistics<'a> {
             let limit = limiter.budget.limit();
             let is_constrained = limiter.is_constrained();
             let fragment_filter = fragment_filter.as_ref();
+            let live_bitmap = live_bitmap.as_ref();
             let overlaid = &overlaid;
             let physical_rows = &physical_rows;
             let row_id_index = row_id_index.as_deref();
@@ -753,6 +762,7 @@ impl<'a> DatasetStatistics<'a> {
                         stable_row_ids,
                         Some((stored, schedulers)),
                         fragment_filter,
+                        live_bitmap,
                         overlaid,
                         physical_rows,
                         row_id_index,
@@ -818,12 +828,13 @@ async fn newest_fragments_listing(
     row_ids: &RoaringTreemap,
     fragments: &RoaringBitmap,
 ) -> Result<HashMap<u64, u32>> {
+    let ids: Vec<u64> = fragments.iter().map(u64::from).collect();
     let fragments: Vec<Fragment> = dataset
-        .manifest
-        .fragments
-        .iter()
-        .filter(|fragment| fragments.contains(fragment.id as u32))
-        .cloned()
+        .load_fragments(&ids)
+        .await?
+        .into_iter()
+        .flatten()
+        .map(Cow::into_owned)
         .collect();
     let mut sequences = std::pin::pin!(load_row_id_sequences(dataset, &fragments));
     let mut newest: HashMap<u64, u32> = HashMap::new();
@@ -845,7 +856,7 @@ async fn newest_fragments_listing(
 /// fragment that is no longer in the table is never listed: deletion and
 /// compaction do not remove stored positions.
 fn withdrawn_fragments(
-    dataset: &Dataset,
+    live: &RoaringBitmap,
     segment_coverage: Option<&RoaringBitmap>,
     stored_nulls: &RowAddrTreeMap,
     aliases: &BTreeMap<u32, u32>,
@@ -853,7 +864,6 @@ fn withdrawn_fragments(
     let Some(coverage) = segment_coverage else {
         return RoaringBitmap::new();
     };
-    let live = dataset.fragment_bitmap().as_ref();
     stored_nulls
         .iter()
         .map(|(fragment_id, _)| aliases.get(fragment_id).copied().unwrap_or(*fragment_id))
@@ -883,10 +893,11 @@ fn without_fragments<'a>(
     Cow::Owned(kept)
 }
 
-fn segment_fragments_present(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> bool {
-    null_addrs
+async fn segment_fragments_present(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<bool> {
+    let live = dataset.load_fragment_bitmap().await?;
+    Ok(null_addrs
         .iter()
-        .all(|(fragment_id, _)| dataset.get_fragment(*fragment_id as usize).is_some())
+        .all(|(fragment_id, _)| live.contains(*fragment_id)))
 }
 
 async fn lineage_snapshot<'a>(
@@ -922,8 +933,8 @@ async fn stable_row_ids_for_segment(
     // Live fragments still hold the stored addresses, including after cleanup
     // removes the training snapshot. Resolve IDs from the current snapshot and
     // skip retained-history reconstruction.
-    if segment_fragments_present(dataset, aliased_nulls) {
-        let addresses = expand_null_row_addrs(dataset, aliased_nulls)?;
+    if segment_fragments_present(dataset, aliased_nulls).await? {
+        let addresses = expand_null_row_addrs(dataset, aliased_nulls).await?;
         return row_addrs_to_stable_row_ids(dataset, &addresses).await;
     }
 
@@ -933,9 +944,9 @@ async fn stable_row_ids_for_segment(
     // from the current snapshot, so looking them up on the live dataset would
     // either miss the fragment or read IDs from an unrelated replacement.
     if let Ok(lineage) = lineage_snapshot(dataset, dataset_version, lineage_snapshots).await
-        && segment_fragments_present(lineage, aliased_nulls)
+        && segment_fragments_present(lineage, aliased_nulls).await?
     {
-        let addresses = expand_null_row_addrs(lineage, aliased_nulls)?;
+        let addresses = expand_null_row_addrs(lineage, aliased_nulls).await?;
         return row_addrs_to_stable_row_ids(lineage, &addresses).await;
     }
 
@@ -962,8 +973,8 @@ async fn stable_row_ids_for_segment(
     };
     if stored_count.is_some() && count_null_row_addrs(&remapped) == stored_count {
         let remapped = without_fragments(&remapped, withdrawn);
-        if segment_fragments_present(dataset, &remapped) {
-            let addresses = expand_null_row_addrs(dataset, &remapped)?;
+        if segment_fragments_present(dataset, &remapped).await? {
+            let addresses = expand_null_row_addrs(dataset, &remapped).await?;
             return row_addrs_to_stable_row_ids(dataset, &addresses).await;
         }
     }
@@ -1177,14 +1188,34 @@ async fn stable_row_ids_from_remaining_fragments(
     Ok(Some(row_ids))
 }
 
-fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<Vec<u64>> {
+async fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<Vec<u64>> {
+    let full_ids: Vec<u64> = null_addrs
+        .iter()
+        .filter_map(|(fragment_id, sel)| {
+            matches!(sel, RowAddrSelection::Full).then_some(u64::from(*fragment_id))
+        })
+        .collect();
+    let full_frags: HashMap<u32, Fragment> = if full_ids.is_empty() {
+        HashMap::new()
+    } else {
+        dataset
+            .load_fragments(&full_ids)
+            .await?
+            .into_iter()
+            .flatten()
+            .map(|f| {
+                let frag = f.into_owned();
+                (frag.id as u32, frag)
+            })
+            .collect()
+    };
     let mut values = Vec::new();
     for (fragment_id, selection) in null_addrs.iter() {
         match selection {
             RowAddrSelection::Full => {
-                let physical_rows = dataset
-                    .get_fragment(*fragment_id as usize)
-                    .and_then(|fragment| fragment.metadata().physical_rows)
+                let physical_rows = full_frags
+                    .get(fragment_id)
+                    .and_then(|fragment| fragment.physical_rows)
                     .ok_or_else(|| {
                         Error::invalid_input(format!(
                             "zone_null_rows: fragment {fragment_id} is fully selected but has no physical row count"
@@ -1218,15 +1249,15 @@ async fn row_addrs_to_stable_row_ids(
         let sequence = if let Some(sequence) = sequences.get(&fragment_id) {
             sequence
         } else {
-            let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "zone_null_rows: fragment {fragment_id} is missing from the dataset"
-                ))
-            })?;
-            sequences.insert(
-                fragment_id,
-                load_row_id_sequence(dataset, fragment.metadata()).await?,
-            );
+            let fragment = dataset
+                .load_fragment(u64::from(fragment_id))
+                .await?
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "zone_null_rows: fragment {fragment_id} is missing from the dataset"
+                    ))
+                })?;
+            sequences.insert(fragment_id, load_row_id_sequence(dataset, &fragment).await?);
             sequences.get(&fragment_id).expect("sequence just inserted")
         };
         let Some(row_id) = sequence.get(address.row_offset() as usize) else {
@@ -1295,19 +1326,28 @@ pub(crate) struct ZoneMapStatsLimiter {
     pub(crate) constrained_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
+fn effective_zonemap_decode_budget(session_limit: Option<u64>, cgroup_limit: Option<u64>) -> u64 {
+    let cgroup_budget = match constrained_cgroup_limit_bytes(cgroup_limit) {
+        Some(c) => (c / CONSTRAINED_CGROUP_BUDGET_DIVISOR).clamp(
+            MIN_CGROUP_ZONEMAP_DECODE_BUDGET_BYTES,
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES,
+        ),
+        None => DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES,
+    };
+    match session_limit {
+        Some(s) => s.min(cgroup_budget).max(1),
+        None => cgroup_budget,
+    }
+}
+
 impl ZoneMapStatsLimiter {
+    #[cfg(test)]
     pub(crate) fn for_limits(session_limit: Option<u64>, cgroup_limit: Option<u64>) -> Self {
-        let cgroup_budget = match constrained_cgroup_limit_bytes(cgroup_limit) {
-            Some(c) => (c / CONSTRAINED_CGROUP_BUDGET_DIVISOR).clamp(
-                MIN_CGROUP_ZONEMAP_DECODE_BUDGET_BYTES,
-                DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES,
-            ),
-            None => DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES,
-        };
-        let limit = match session_limit {
-            Some(s) => s.min(cgroup_budget).max(1),
-            None => cgroup_budget,
-        };
+        Self::for_effective_limit(effective_zonemap_decode_budget(session_limit, cgroup_limit))
+    }
+
+    pub(crate) fn for_effective_limit(limit: u64) -> Self {
+        let limit = limit.max(1);
         let is_constrained = limit < DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES;
         let budget = Arc::new(ReadMemoryBudget::new(limit));
         let reader = budget.reader(QueryId::unique());
@@ -1325,31 +1365,175 @@ impl ZoneMapStatsLimiter {
     }
 }
 
-fn process_cgroup_memory_limit() -> Option<u64> {
-    static CGROUP_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
-    *CGROUP_LIMIT.get_or_init(cgroup_memory_limit_bytes)
+type StatsLimiterDomain = Arc<tokio::sync::RwLock<Option<Arc<ZoneMapStatsLimiter>>>>;
+
+struct PidStatsLimiterDomain {
+    pid: u32,
+    domain: StatsLimiterDomain,
 }
 
-fn process_zonemap_stats_limiter() -> Arc<ZoneMapStatsLimiter> {
-    static PROCESS_LIMITER: OnceLock<Arc<ZoneMapStatsLimiter>> = OnceLock::new();
-    Arc::clone(PROCESS_LIMITER.get_or_init(|| {
-        Arc::new(ZoneMapStatsLimiter::for_limits(
-            None,
-            process_cgroup_memory_limit(),
-        ))
-    }))
+/// Shared read lease holding a [`ZoneMapStatsLimiter`] generation active for
+/// the duration of one statistics operation.
+///
+/// While any lease is alive, an effective-limit resize transition blocks on
+/// the domain's fair write-preferring `RwLock`, preventing overlapping
+/// overdrafts across limiter generations.
+struct StatsLimiterLease {
+    _guard: tokio::sync::OwnedRwLockReadGuard<Option<Arc<ZoneMapStatsLimiter>>>,
+    limiter: Arc<ZoneMapStatsLimiter>,
 }
 
-fn zonemap_stats_limiter_for_dataset(dataset: &Dataset) -> Arc<ZoneMapStatsLimiter> {
+impl StatsLimiterLease {
+    fn limiter(&self) -> Arc<ZoneMapStatsLimiter> {
+        Arc::clone(&self.limiter)
+    }
+}
+
+/// Resize-aware, PID-isolated holder for a shared [`ZoneMapStatsLimiter`].
+///
+/// Stores the active `tokio::sync::RwLock` domain behind an `AtomicPtr` keyed
+/// by `std::process::id()`. If a process forks while another thread holds an
+/// internal lock, the child observes a different PID and installs a fresh
+/// domain rather than touching inherited synchronization state.
+pub(crate) struct CachedZoneMapStatsLimiter {
+    slot: AtomicPtr<PidStatsLimiterDomain>,
+}
+
+impl std::fmt::Debug for CachedZoneMapStatsLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedZoneMapStatsLimiter")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for CachedZoneMapStatsLimiter {
+    fn drop(&mut self) {
+        let ptr = *self.slot.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: `self` is uniquely owned in `Drop`, and non-null pointers
+            // come from `Box::into_raw` in `domain_for_pid`. Only reclaim
+            // domains created in this process; a pointer inherited across
+            // `fork()` may contain locked parent synchronization state and is
+            // intentionally leaked.
+            let pid = unsafe { (*ptr).pid };
+            if pid == std::process::id() {
+                // SAFETY: `self` is uniquely owned in `Drop`, `ptr` came from
+                // `Box::into_raw` in `domain_for_pid`, and `pid == std::process::id()`
+                // guarantees this domain was created in the current process (not
+                // inherited across `fork()`), so reclaiming it is sound.
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
+        }
+    }
+}
+
+impl CachedZoneMapStatsLimiter {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slot: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
+    fn domain_for_pid(&self, pid: u32) -> StatsLimiterDomain {
+        loop {
+            let current = self.slot.load(Ordering::Acquire);
+            // SAFETY: non-null values of `slot` come from `Box::into_raw` below
+            // and remain valid until `Drop` (when no concurrent callers exist).
+            if let Some(installed) = unsafe { current.as_ref() }
+                && installed.pid == pid
+            {
+                return Arc::clone(&installed.domain);
+            }
+            let fresh = Box::into_raw(Box::new(PidStatsLimiterDomain {
+                pid,
+                domain: Arc::new(tokio::sync::RwLock::new(None)),
+            }));
+            match self
+                .slot
+                .compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire)
+            {
+                // SAFETY: `fresh` came from `Box::into_raw` above and `slot`
+                // now owns it. Any superseded non-null `current` belonged to a
+                // parent PID and is intentionally leaked so concurrent readers
+                // in the child never observe a freed pointer.
+                Ok(_) => return Arc::clone(&unsafe { &*fresh }.domain),
+                // SAFETY: another thread installed its domain first, so `fresh`
+                // was never shared and can be freed here.
+                Err(_) => drop(unsafe { Box::from_raw(fresh) }),
+            }
+        }
+    }
+
+    async fn acquire(&self, session_limit: Option<u64>) -> StatsLimiterLease {
+        self.acquire_with(
+            std::process::id(),
+            session_limit,
+            cached_cgroup_memory_limit_bytes,
+        )
+        .await
+    }
+
+    async fn acquire_with<F>(
+        &self,
+        pid: u32,
+        session_limit: Option<u64>,
+        read_cgroup_limit: F,
+    ) -> StatsLimiterLease
+    where
+        F: Fn() -> Option<u64>,
+    {
+        let domain = self.domain_for_pid(pid);
+        {
+            let guard = Arc::clone(&domain).read_owned().await;
+            if let Some(limiter) = guard.as_ref() {
+                let target_limit =
+                    effective_zonemap_decode_budget(session_limit, read_cgroup_limit());
+                if limiter.budget.limit() == target_limit {
+                    let limiter = Arc::clone(limiter);
+                    return StatsLimiterLease {
+                        _guard: guard,
+                        limiter,
+                    };
+                }
+            }
+        }
+
+        // Uninitialized or effective budget changed: drain all active leases on
+        // the prior generation via Tokio's fair write-preferring RwLock before
+        // installing a new limiter, then re-sample under write lock so a
+        // delayed stale sample can never reinstall an older generation.
+        let mut write_guard = Arc::clone(&domain).write_owned().await;
+        let fresh_limit = effective_zonemap_decode_budget(session_limit, read_cgroup_limit());
+        let limiter = match write_guard.as_ref() {
+            Some(existing) if existing.budget.limit() == fresh_limit => Arc::clone(existing),
+            _ => {
+                let fresh = Arc::new(ZoneMapStatsLimiter::for_effective_limit(fresh_limit));
+                *write_guard = Some(Arc::clone(&fresh));
+                fresh
+            }
+        };
+        let read_guard = write_guard.downgrade();
+        StatsLimiterLease {
+            _guard: read_guard,
+            limiter,
+        }
+    }
+}
+
+async fn process_zonemap_stats_limiter() -> StatsLimiterLease {
+    static PROCESS_LIMITER: CachedZoneMapStatsLimiter = CachedZoneMapStatsLimiter::new();
+    PROCESS_LIMITER.acquire(None).await
+}
+
+async fn zonemap_stats_limiter_for_dataset(dataset: &Dataset) -> StatsLimiterLease {
     if let Some(session_budget) = dataset.session.read_budget() {
-        Arc::clone(dataset.session.zonemap_stats_limiter.get_or_init(|| {
-            Arc::new(ZoneMapStatsLimiter::for_limits(
-                Some(session_budget.limit()),
-                process_cgroup_memory_limit(),
-            ))
-        }))
+        dataset
+            .session
+            .zonemap_stats_limiter
+            .acquire(Some(session_budget.limit()))
+            .await
     } else {
-        process_zonemap_stats_limiter()
+        process_zonemap_stats_limiter().await
     }
 }
 
@@ -1515,7 +1699,8 @@ where
     P: Fn(&IndexMetadata, &dyn ScalarIndex) -> Result<T> + Sync,
     Fold: FnMut(Acc, Result<T>) -> Result<Acc>,
 {
-    let limiter = zonemap_stats_limiter_for_dataset(dataset);
+    let lease = zonemap_stats_limiter_for_dataset(dataset).await;
+    let limiter = lease.limiter();
     try_fold_zonemap_segments_with_limiter(
         dataset,
         segments,
@@ -1717,6 +1902,7 @@ async fn load_and_fold_bitmap_segment(
     stable_row_ids: bool,
     shared: Option<(&[IndexMetadata], &IndexReadSchedulers)>,
     fragment_filter: Option<&HashSet<u32>>,
+    live_bitmap: &RoaringBitmap,
     overlaid: &HashMap<u32, &Fragment>,
     physical_rows: &HashMap<u32, u64>,
     row_id_index: Option<&lance_table::rowids::RowIdIndex>,
@@ -1731,7 +1917,7 @@ async fn load_and_fold_bitmap_segment(
     } else {
         // A segment without a bitmap covers every fragment.
         let recorded = idx.fragment_bitmap.as_ref();
-        Some(recorded.unwrap_or(dataset.fragment_bitmap().as_ref()) - &stale)
+        Some(recorded.unwrap_or(live_bitmap) - &stale)
     };
     let segment_filter = segment_fragment_filter(fragment_filter, coverage.as_ref());
     let mut segment_counts: HashMap<(u32, CountKey), u64> = HashMap::new();
@@ -1781,9 +1967,8 @@ async fn load_segment_value_bitmaps(
     ))
 }
 
-fn fragment_physical_rows(dataset: &Dataset) -> HashMap<u32, u64> {
-    dataset
-        .fragments()
+fn fragment_physical_rows(fragments: &[Fragment]) -> HashMap<u32, u64> {
+    fragments
         .iter()
         .filter_map(|fragment| {
             fragment
@@ -5023,6 +5208,351 @@ mod tests {
             DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
         );
         assert!(!at_2g.is_constrained());
+    }
+
+    #[tokio::test]
+    async fn test_cached_zonemap_stats_limiter_reuses_effective_limit_and_session() {
+        let cache = CachedZoneMapStatsLimiter::new();
+        let pid = std::process::id();
+        let session_limit = Some(16 * 1024 * 1024);
+
+        // Changing raw cgroup from 192 MiB (32 MiB cgroup budget) to 96 MiB
+        // (16 MiB cgroup budget) leaves effective limit at 16 MiB -> zero transition.
+        let lease_a = cache
+            .acquire_with(pid, session_limit, || Some(192 * 1024 * 1024))
+            .await;
+        let lease_b = cache
+            .acquire_with(pid, session_limit, || Some(96 * 1024 * 1024))
+            .await;
+        assert!(Arc::ptr_eq(&lease_a.limiter(), &lease_b.limiter()));
+        assert_eq!(lease_a.limiter().budget.limit(), 16 * 1024 * 1024);
+        drop(lease_b);
+        drop(lease_a);
+
+        // Verify Session::clone() shares the same limiter cache while
+        // with_read_memory_budget() installs a fresh one.
+        let base_session =
+            crate::session::Session::default().with_read_memory_limit(16 * 1024 * 1024);
+        let cloned_session = base_session.clone();
+        assert!(Arc::ptr_eq(
+            &base_session.zonemap_stats_limiter,
+            &cloned_session.zonemap_stats_limiter
+        ));
+        let rebudgeted_session = cloned_session.with_read_memory_limit(32 * 1024 * 1024);
+        assert!(!Arc::ptr_eq(
+            &base_session.zonemap_stats_limiter,
+            &rebudgeted_session.zonemap_stats_limiter
+        ));
+    }
+
+    async fn wait_for_queued_writer(domain: &StatsLimiterDomain) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while domain.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("expected resize writer to enter the domain write queue");
+    }
+
+    #[tokio::test]
+    async fn test_cached_zonemap_stats_limiter_serializes_shrink_growth_and_rejects_stale_sample() {
+        let cache = Arc::new(CachedZoneMapStatsLimiter::new());
+        let pid = std::process::id();
+        let current_cgroup = Arc::new(AtomicU64::new(0)); // 0 => None (uncapped / 256 MiB)
+        let read_cgroup = |slot: &AtomicU64| {
+            let v = slot.load(Ordering::SeqCst);
+            (v > 0).then_some(v)
+        };
+
+        // 1. Hold an active generation-1 lease with an oversized overdraft reservation.
+        let lease1 = cache
+            .acquire_with(pid, None, || read_cgroup(&current_cgroup))
+            .await;
+        let domain = cache.domain_for_pid(pid);
+        let limiter1 = lease1.limiter();
+        assert_eq!(
+            limiter1.budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        let oversized_res = limiter1
+            .reader
+            .admission()
+            .reserve_when(|| Some(DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES + 64 * 1024 * 1024))
+            .await;
+        assert!(limiter1.budget.reserved_bytes() > DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES);
+
+        // 2. Shrink cgroup to 96 MiB (effective 16 MiB) and launch a resizing caller.
+        // It must wait until the oversized reservation and lease1 are dropped.
+        current_cgroup.store(96 * 1024 * 1024, Ordering::SeqCst);
+        let shrink_task = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let current_cgroup = Arc::clone(&current_cgroup);
+            async move {
+                cache
+                    .acquire_with(pid, None, || read_cgroup(&current_cgroup))
+                    .await
+            }
+        });
+        wait_for_queued_writer(&domain).await;
+
+        // 3. A subsequent reader arriving while the writer is queued must queue
+        // behind the writer (fair write-preferring lock prevents writer starvation).
+        let follower_started = Arc::new(tokio::sync::Notify::new());
+        let follower_task = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let current_cgroup = Arc::clone(&current_cgroup);
+            let follower_started = Arc::clone(&follower_started);
+            async move {
+                follower_started.notify_one();
+                cache
+                    .acquire_with(pid, None, || read_cgroup(&current_cgroup))
+                    .await
+            }
+        });
+        follower_started.notified().await;
+        tokio::task::yield_now().await;
+        assert!(
+            !shrink_task.is_finished(),
+            "resize must wait until active oversized reservation and lease release"
+        );
+        assert!(
+            !follower_task.is_finished(),
+            "arriving readers must queue behind pending resize writer"
+        );
+
+        // Release generation-1 reservation and lease -> generation-2 installs cleanly.
+        drop(oversized_res);
+        assert_eq!(limiter1.budget.reserved_bytes(), 0);
+        drop(lease1);
+
+        let lease2 = tokio::time::timeout(std::time::Duration::from_secs(5), shrink_task)
+            .await
+            .expect("shrink task must complete once generation 1 drains")
+            .unwrap();
+        let follower_lease = tokio::time::timeout(std::time::Duration::from_secs(5), follower_task)
+            .await
+            .expect("follower must complete after writer downgrades")
+            .unwrap();
+        let limiter2 = lease2.limiter();
+        assert_eq!(limiter2.budget.limit(), 16 * 1024 * 1024);
+        assert!(limiter2.is_constrained());
+        assert!(Arc::ptr_eq(&limiter2, &follower_lease.limiter()));
+        drop(follower_lease);
+
+        // 4. Stale sample arriving at write lock must re-sample under the write
+        // lock (not before) and must NOT reinstall 256 MiB.
+        let calls = Arc::new(AtomicU64::new(0));
+        let stale_sample_source = Arc::new(AtomicU64::new(0)); // 0 => stale None (256 MiB)
+        let first_sample_done = Arc::new(tokio::sync::Notify::new());
+        let stale_task = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let calls = Arc::clone(&calls);
+            let stale_sample_source = Arc::clone(&stale_sample_source);
+            let first_sample_done = Arc::clone(&first_sample_done);
+            async move {
+                cache
+                    .acquire_with(pid, None, || {
+                        let call_idx = calls.fetch_add(1, Ordering::SeqCst);
+                        let sampled = read_cgroup(&stale_sample_source);
+                        if call_idx == 0 {
+                            first_sample_done.notify_one();
+                        }
+                        sampled
+                    })
+                    .await
+            }
+        });
+        first_sample_done.notified().await;
+        wait_for_queued_writer(&domain).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "second sample must not run before write lock acquisition"
+        );
+        assert!(!stale_task.is_finished());
+
+        // Advance the simulated cgroup reading to the current 96 MiB while the
+        // writer is blocked waiting for lease2 to drop.
+        stale_sample_source.store(96 * 1024 * 1024, Ordering::SeqCst);
+        drop(lease2);
+        let stale_lease = tokio::time::timeout(std::time::Duration::from_secs(5), stale_task)
+            .await
+            .expect("stale task must complete once lease2 drops")
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            Arc::ptr_eq(&limiter2, &stale_lease.limiter()),
+            "re-sampling under write lock must preserve generation 2 instead of reinstalling old limit"
+        );
+
+        // 5. Growth back to uncapped (256 MiB) also serializes against active lease.
+        current_cgroup.store(0, Ordering::SeqCst);
+        let growth_task = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let current_cgroup = Arc::clone(&current_cgroup);
+            async move {
+                cache
+                    .acquire_with(pid, None, || read_cgroup(&current_cgroup))
+                    .await
+            }
+        });
+        wait_for_queued_writer(&domain).await;
+        assert!(!growth_task.is_finished());
+        drop(stale_lease);
+        let lease3 = tokio::time::timeout(std::time::Duration::from_secs(5), growth_task)
+            .await
+            .expect("growth task must complete once generation 2 drains")
+            .unwrap();
+        assert_eq!(
+            lease3.limiter().budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        assert!(!lease3.limiter().is_constrained());
+    }
+
+    #[tokio::test]
+    async fn test_cached_zonemap_stats_limiter_cancellation_of_waiter_and_active_lease() {
+        let cache = Arc::new(CachedZoneMapStatsLimiter::new());
+        let pid = std::process::id();
+
+        // Part A: Cancelling a queued writer wakes readers queued behind it while
+        // generation 1 is still active.
+        let lease1 = cache.acquire_with(pid, None, || None).await;
+        let domain = cache.domain_for_pid(pid);
+        let limiter1 = lease1.limiter();
+
+        let cancelled_writer = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            async move {
+                cache
+                    .acquire_with(pid, None, || Some(96 * 1024 * 1024))
+                    .await
+            }
+        });
+        wait_for_queued_writer(&domain).await;
+        assert!(!cancelled_writer.is_finished());
+
+        let reader_started = Arc::new(tokio::sync::Notify::new());
+        let queued_reader = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let reader_started = Arc::clone(&reader_started);
+            async move {
+                reader_started.notify_one();
+                cache.acquire_with(pid, None, || None).await
+            }
+        });
+        reader_started.notified().await;
+        tokio::task::yield_now().await;
+        assert!(!queued_reader.is_finished());
+
+        cancelled_writer.abort();
+        let _ = cancelled_writer.await;
+        let reader_lease = tokio::time::timeout(std::time::Duration::from_secs(5), queued_reader)
+            .await
+            .expect("cancelling queued writer must wake queued readers")
+            .unwrap();
+        assert!(Arc::ptr_eq(&limiter1, &reader_lease.limiter()));
+        drop(reader_lease);
+        drop(lease1);
+
+        // Part B: Cancelling an active lease holder holding a constrained slot
+        // and oversized reservation releases both before the queued writer
+        // installs and admits on the next generation.
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let active_holder = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            async move {
+                let lease = cache
+                    .acquire_with(pid, None, || Some(96 * 1024 * 1024))
+                    .await;
+                let limiter = lease.limiter();
+                let slot = Arc::clone(limiter.constrained_slots.as_ref().unwrap())
+                    .acquire_owned()
+                    .await
+                    .unwrap();
+                let reservation = limiter
+                    .reader
+                    .admission()
+                    .reserve_when(|| Some(24 * 1024 * 1024))
+                    .await;
+                let _ = held_tx.send(Arc::clone(&limiter));
+                futures::future::pending::<()>().await;
+                drop(reservation);
+                drop(slot);
+                drop(lease);
+            }
+        });
+        let held_limiter = held_rx.await.unwrap();
+        assert_eq!(held_limiter.budget.reserved_bytes(), 24 * 1024 * 1024);
+        assert_eq!(
+            held_limiter
+                .constrained_slots
+                .as_ref()
+                .unwrap()
+                .available_permits(),
+            CONSTRAINED_MAX_IN_FLIGHT_OPENS - 1
+        );
+
+        let next_gen_writer = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            async move { cache.acquire_with(pid, None, || None).await }
+        });
+        wait_for_queued_writer(&domain).await;
+        assert!(!next_gen_writer.is_finished());
+
+        active_holder.abort();
+        let _ = active_holder.await;
+        assert_eq!(held_limiter.budget.reserved_bytes(), 0);
+        assert_eq!(
+            held_limiter
+                .constrained_slots
+                .as_ref()
+                .unwrap()
+                .available_permits(),
+            CONSTRAINED_MAX_IN_FLIGHT_OPENS
+        );
+
+        let next_lease = tokio::time::timeout(std::time::Duration::from_secs(5), next_gen_writer)
+            .await
+            .expect("aborting active lease holder must unblock queued resize writer")
+            .unwrap();
+        assert_eq!(
+            next_lease.limiter().budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        let admitted = next_lease
+            .limiter()
+            .reader
+            .admission()
+            .reserve_when(|| Some(1024 * 1024))
+            .await;
+        assert_eq!(admitted.bytes(), 1024 * 1024);
+        drop(admitted);
+        drop(next_lease);
+    }
+
+    #[tokio::test]
+    async fn test_cached_zonemap_stats_limiter_replaces_domain_on_pid_change_while_locked() {
+        let cache = CachedZoneMapStatsLimiter::new();
+        let parent_pid = std::process::id().wrapping_add(1);
+        let child_pid = std::process::id();
+        let parent_domain = cache.domain_for_pid(parent_pid);
+        let _parent_write_lock = parent_domain.write().await;
+
+        // Simulating a child forked while a parent thread held the domain lock:
+        // the new PID must install a fresh domain and proceed without blocking.
+        let child_lease = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cache.acquire_with(child_pid, None, || Some(96 * 1024 * 1024)),
+        )
+        .await
+        .expect("new PID must not block on parent domain lock");
+        assert_eq!(child_lease.limiter().budget.limit(), 16 * 1024 * 1024);
+        let child_domain = cache.domain_for_pid(child_pid);
+        assert!(!Arc::ptr_eq(&parent_domain, &child_domain));
+        drop(child_lease);
+        drop(_parent_write_lock);
     }
 
     #[test]

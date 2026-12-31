@@ -754,12 +754,11 @@ def test_compression(tmp_path):
 
 
 def test_blob(tmp_path):
-    # 100 1MiB values.  If we store as regular large_binary we end up
+    # 100 distinct 1MiB values.  If we store as regular large_binary we end up
     # with several pages of values.  If we store as a blob we get a
     # single page
-    expected = pa.table(
-        {"val": pa.array([b"0" * (1024 * 1024)] * 100, pa.large_binary())}
-    )
+    values = [bytes([i]) * (1024 * 1024) for i in range(100)]
+    expected = pa.table({"val": pa.array(values, pa.large_binary())})
     schema_no_blob = pa.schema([pa.field("val", pa.large_binary())])
     schema_blob = pa.schema(
         [pa.field("val", pa.large_binary(), metadata={"lance-encoding:blob": "true"})]
@@ -767,8 +766,8 @@ def test_blob(tmp_path):
 
     path = tmp_path / "no_blob.lance"
     with LanceFileWriter(str(path), schema_no_blob) as writer:
-        for _ in range(100):
-            vals = pa.array([b"0" * (1024 * 1024)], pa.large_binary())
+        for val in values:
+            vals = pa.array([val], pa.large_binary())
             writer.write_batch(pa.table({"val": vals}))
 
     reader = LanceFileReader(str(path))
@@ -777,8 +776,8 @@ def test_blob(tmp_path):
 
     path = tmp_path / "blob.lance"
     with LanceFileWriter(str(path), schema_blob) as writer:
-        for _ in range(100):
-            vals = pa.array([b"0" * (1024 * 1024)], pa.large_binary())
+        for val in values:
+            vals = pa.array([val], pa.large_binary())
             writer.write_batch(pa.table({"val": vals}))
 
     reader = LanceFileReader(str(path))

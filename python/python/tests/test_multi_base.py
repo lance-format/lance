@@ -1459,14 +1459,10 @@ class TestWriteFragmentsWithTargetBases:
         assert "base1" in base_names
         assert "base2" in base_names
 
-        # Verify data files are in base1 (not in dataset root)
-        data_files_base1 = list(base1_path.glob("**/*.lance"))
-        assert len(data_files_base1) > 0, "Expected data files in base1"
-
-        # Dataset root should not have data files (only manifest)
-        dataset_root = Path(dataset_uri)
-        data_files_root = list(dataset_root.glob("*.lance"))
-        assert len(data_files_root) == 0, "Should not have data files in root"
+        # Only the targeted base should contain data files.
+        assert list(base1_path.rglob("*.lance"))
+        assert not list(base2_path.rglob("*.lance"))
+        assert not list(dataset_uri.rglob("*.lance"))
 
 
 class TestDataReplacementWithBases:

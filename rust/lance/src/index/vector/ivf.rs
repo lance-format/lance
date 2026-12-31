@@ -750,37 +750,6 @@ pub(super) fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> boo
     }
 }
 
-/// Pair every segment with the coverage that decides which of its rows this optimize
-/// pass may still copy into the new index.
-///
-/// A segment that predates fragment bitmaps has unknown coverage, so it keeps every
-/// row it holds. Turning coverage into a filter is deferred to the first partition
-/// that actually reads the segment, because under stable row ids it costs a row-id
-/// sequence load per covered fragment and most passes only append a delta.
-fn existing_index_sources(
-    dataset: &Dataset,
-    logical_index: &LogicalIvfView<'_>,
-) -> Vec<ExistingIndex> {
-    logical_index
-        .segments()
-        .map(|(metadata, index)| {
-            let (Some(effective), Some(deleted)) = (
-                metadata.effective_fragment_bitmap(dataset.fragment_bitmap()),
-                metadata.deleted_fragment_bitmap(dataset.fragment_bitmap()),
-            ) else {
-                return ExistingIndex::unfiltered(index.clone(), metadata.results_are_row_addrs());
-            };
-            ExistingIndex::from_dataset(
-                index.clone(),
-                dataset.clone(),
-                effective,
-                deleted,
-                metadata.results_are_row_addrs(),
-            )
-        })
-        .collect()
-}
-
 /// One maintenance write, including the snapshot used by an overlay refresh.
 pub(crate) struct VectorIndexOptimizeResult {
     pub uuid: Uuid,
@@ -817,18 +786,18 @@ pub(crate) async fn optimize_vector_indices(
     // try cast to v1 IVFIndex,
     // fallback to v2 IVFIndex if it's not v1 IVFIndex
     if !existing_indices[0].as_any().is::<IVFIndex>() {
-        let sources = existing_index_sources(&dataset, logical_index);
+        let sources = builder::existing_index_sources(&dataset, logical_index).await?;
         let target_partition_size = logical_index
             .segments()
             .next()
             .and_then(|(metadata, _)| metadata.index_details.as_deref())
             .and_then(target_partition_size_from_details);
-        let source_metadata = if dataset
-            .manifest
-            .fragments
+        let has_overlays = dataset
+            .load_all_fragments()
+            .await?
             .iter()
-            .any(|fragment| !fragment.overlays.is_empty())
-        {
+            .any(|fragment| !fragment.overlays.is_empty());
+        let source_metadata = if has_overlays {
             logical_index
                 .segments()
                 .map(|(metadata, _)| metadata.clone())
@@ -971,7 +940,6 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
         progress: options.progress.clone(),
         optimize_options: Some(options.clone()),
         target_partition_size,
-        address_domain,
         ..BuildOptions::new(
             dataset.clone(),
             column.to_owned(),
@@ -982,6 +950,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
             None,
             sub_index_params,
             frag_reuse_index,
+            address_domain,
         )
     };
     let mut input = BuildInput {
@@ -1006,14 +975,15 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
             )));
         }
         let merged_metadata = &source_metadata[source_metadata.len() - merged_count..];
+        let live = dataset.load_fragment_bitmap().await?;
         let coverage = merged_metadata
             .iter()
-            .filter_map(|metadata| metadata.effective_fragment_bitmap(dataset.fragment_bitmap()))
+            .filter_map(|metadata| metadata.effective_fragment_bitmap(&live))
             .fold(RoaringBitmap::new(), |coverage, fragments| {
                 coverage | fragments
             });
         let output_coverage = &coverage | &new_coverage;
-        if super::merge::needs_overlay_refresh(dataset, merged_metadata, &output_coverage) {
+        if super::merge::needs_overlay_refresh(dataset, merged_metadata, &output_coverage).await? {
             // Refresh only sources the normal policy actually merges. Resolve
             // partitions again from current values: an overlay can move a row
             // between kept and removed partitions of the first join plan.
@@ -2776,6 +2746,8 @@ pub(crate) async fn merge_segments(
         let segment = segments.into_iter().next().unwrap();
         return pack_row_major_rq_shard(dataset, segment, coverage_withdrawn).await;
     }
+    // This merge reads the stored shard identities without applying FRI.
+    // Use the shard's domain and its original ownership bitmap.
     let mut row_filters = Vec::with_capacity(segments.len());
     let no_deleted_fragments = RoaringBitmap::new();
     for segment in &segments {
@@ -2790,7 +2762,7 @@ pub(crate) async fn merge_segments(
                 dataset,
                 owned_fragments,
                 &no_deleted_fragments,
-                false,
+                segment.results_are_row_addrs(),
             )
             .await?
             .ok_or_else(|| {
@@ -2806,6 +2778,7 @@ pub(crate) async fn merge_segments(
         Some(row_filters),
         lance_index::progress::noop_progress(),
         merge_lone_segment,
+        Some(dataset.session().shared_spill_store()),
     )
     .await
 }
@@ -2839,6 +2812,7 @@ pub(crate) async fn merge_segments_with_dirs(
         row_filters,
         lance_index::progress::noop_progress(),
         merge_lone_segment,
+        Some(dataset.session().shared_spill_store()),
     )
     .await
 }
@@ -2857,6 +2831,7 @@ pub(crate) async fn merge_remapped_segments(
         None,
         lance_index::progress::noop_progress(),
         false,
+        Some(dataset.session().shared_spill_store()),
     )
     .await
 }
@@ -2893,10 +2868,12 @@ pub(crate) async fn merge_segments_with_progress(
         Some(row_filters),
         progress,
         false,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn merge_segments_inner(
     storage: &Storage,
     indices_dir: &Path,
@@ -2905,6 +2882,7 @@ async fn merge_segments_inner(
     row_filters: Option<Vec<lance_index::scalar::OldIndexDataFilter>>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     merge_lone_segment: bool,
+    spill_store: Option<Arc<dyn lance_io::spill::SpillStore>>,
 ) -> Result<TableIndexMetadata> {
     if segments.is_empty() {
         return Err(Error::index("No segment metadata was provided".to_string()));
@@ -2965,6 +2943,7 @@ async fn merge_segments_inner(
         row_filters.as_deref(),
         None,
         progress,
+        spill_store,
     )
     .await?;
     merged_segment = TableIndexMetadata {
@@ -3075,6 +3054,7 @@ async fn merge_segments_to_dir(
     row_filters: Option<&[lance_index::scalar::OldIndexDataFilter]>,
     _requested_index_type: Option<IndexType>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    spill_store: Option<Arc<dyn lance_io::spill::SpillStore>>,
 ) -> Result<Vec<IndexFile>> {
     reset_final_segment_dir(storage, final_dir).await?;
 
@@ -3098,24 +3078,16 @@ async fn merge_segments_to_dir(
         .enumerate()
         .map(|(index, segment)| source_dir_for(index, segment).join(INDEX_FILE_NAME))
         .collect::<Vec<_>>();
-    let auxiliary_file = if let Some(row_filters) = row_filters {
-        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files_with_row_filters(
+    let auxiliary_file =
+        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files_with_spill_store(
             storage,
             &aux_paths,
             final_dir,
             row_filters,
             progress.clone(),
+            spill_store,
         )
-        .await?
-    } else {
-        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files(
-            storage,
-            &aux_paths,
-            final_dir,
-            progress.clone(),
-        )
-        .await?
-    };
+        .await?;
     let index_file = write_root_vector_index_from_auxiliary(
         storage,
         final_dir,
@@ -10530,9 +10502,8 @@ mod tests {
                 [dataset.schema().field("vector").unwrap().id],
                 Arc::new(vector_index_details(&params, None)),
                 crate::index::vector::vector_index_version_for(
-                    &dataset,
                     params.index_type(),
-                    &params,
+                    crate::index::vector::vector_build_stores_row_addrs(&dataset, &params),
                 ) as i32,
                 dataset.version().version,
                 [],

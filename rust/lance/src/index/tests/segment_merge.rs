@@ -8,6 +8,8 @@ use crate::index::frag_reuse::{OpenPurpose, SegmentRemappingPlan};
 use crate::index::merge::{resolve_merge_sources, resolve_vector_source_dirs};
 use lance_core::storage::Path;
 
+mod row_address;
+
 async fn write_vector_segment_metadata(
     dataset: &mut Dataset,
     index_name: &str,

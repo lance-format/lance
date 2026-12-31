@@ -32,6 +32,8 @@ impl MemoryStoreProvider {
         config.is_remote = false;
         config.prefers_lite_scheduler = true;
         config.mutation_backend = Some(MutationBackend::Memory);
+        config.physical_store_id = Some(crate::storage::physical_id::memory_physical_store_id());
+        config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::Memory);
         config
     }
 
@@ -57,12 +59,18 @@ impl MemoryStoreProvider {
         config.is_remote = false;
         config.prefers_lite_scheduler = true;
         config.mutation_backend = Some(MutationBackend::Memory);
+        config.physical_store_id = Some(crate::storage::physical_id::memory_physical_store_id());
+        config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::Memory);
         Ok(config)
     }
 }
 
 #[lance_derive::async_trait]
 impl StorageProvider for MemoryStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::memory())
+    }
+
     async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
         self.new_backend_with_in_memory(&base_path, params, Arc::new(InMemory::new()))
     }

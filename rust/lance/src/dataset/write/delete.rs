@@ -306,7 +306,7 @@ impl RetryExecutor<Dataset> for DeleteJob {
                 Expr::Literal(ScalarValue::Boolean(Some(true)), _)
             ) {
                 // Predicate evaluated to true - delete all fragments
-                let fragments = self.dataset.get_fragments();
+                let fragments = self.dataset.load_file_fragments().await?;
                 let trust_metadata = self.dataset.manifest.writer_version.is_some();
                 let mut deleted_fragment_ids = Vec::with_capacity(fragments.len());
                 let mut num_deleted_rows = 0_u64;

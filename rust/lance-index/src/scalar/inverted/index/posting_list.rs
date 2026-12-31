@@ -14,14 +14,6 @@ pub enum PostingList {
 }
 
 impl PostingList {
-    /// Keeps the read charge for this query view's bytes while it is held.
-    /// Legacy plain lists are read without an estimate, so carry none.
-    pub(in super::super) fn hold_read(&mut self, charge: Option<Reservation>) {
-        if let (Self::Compressed(posting), Some(charge)) = (self, charge) {
-            posting.read_charges.push(Arc::new(charge));
-        }
-    }
-
     pub fn from_batch(
         batch: &RecordBatch,
         max_score: Option<f32>,
@@ -125,13 +117,6 @@ impl PostingList {
         }
     }
 
-    pub(super) fn set_cached_positions(&mut self, positions: &Positions) {
-        self.set_positions(positions.0.clone());
-        if let Self::Compressed(posting) = self {
-            posting.position_backing = positions.1;
-        }
-    }
-
     pub fn take_positions(&mut self) -> Option<CompressedPositionStorage> {
         match self {
             Self::Plain(posting) => posting
@@ -158,6 +143,74 @@ impl PostingList {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Estimate peak decoded heap bytes required by [`Self::into_builder`]
+    /// without decoding position streams.
+    pub(crate) fn estimated_builder_bytes(&self) -> usize {
+        let positional_overflow = if self.has_position() {
+            std::mem::size_of::<super::posting_builder::PostingListOverflow>().saturating_add(64)
+        } else {
+            0
+        };
+        match self {
+            Self::Plain(posting) => {
+                let base = posting.len().saturating_mul(16);
+                let pos_bytes = posting
+                    .positions
+                    .as_ref()
+                    .map_or(0, |p| p.values().len().saturating_mul(8));
+                base.saturating_add(pos_bytes)
+                    .saturating_add(positional_overflow)
+            }
+            Self::Compressed(posting) => {
+                let base = (posting.length as usize).saturating_mul(16);
+                if posting.positions.is_none() {
+                    return base;
+                }
+                let mut total_positions = 0usize;
+                let mut max_doc_positions = 0usize;
+                let mut max_block_positions = 0usize;
+                let mut cur_block_positions = 0usize;
+                let mut docs_in_block = 0usize;
+                let block_size = posting.block_size.max(1);
+                for (_, freq, _) in CompressedPostingListIterator::new(
+                    posting.length as usize,
+                    posting.blocks.clone(),
+                    posting.posting_tail_codec,
+                    None,
+                    posting.block_size,
+                ) {
+                    let f = freq as usize;
+                    total_positions = total_positions.saturating_add(f);
+                    max_doc_positions = max_doc_positions.max(f);
+                    cur_block_positions = cur_block_positions.saturating_add(f);
+                    docs_in_block += 1;
+                    if docs_in_block == block_size {
+                        max_block_positions = max_block_positions.max(cur_block_positions);
+                        cur_block_positions = 0;
+                        docs_in_block = 0;
+                    }
+                }
+                max_block_positions = max_block_positions.max(cur_block_positions);
+                // `CompressedPostingListIterator` holds one decoded block
+                // (`decoded_positions`, up to `2 * max_block_positions` u32s
+                // under `VarintDocDelta` geometric `Vec` growth) plus a per-doc
+                // buffer (`OwnedPositionsIter` / `decompress_positions`, up to
+                // `2 * max_doc_positions` u32s); `into_builder` copies into
+                // `positions_buf` (`max_doc_positions` u32s via `reserve_exact`)
+                // while building `PostingListBuilder` (up to
+                // `2 * total_positions` u32s including `Vec` growth slack) +
+                // `Box<PostingListOverflow>`.
+                base.saturating_add(positional_overflow).saturating_add(
+                    total_positions
+                        .saturating_mul(2)
+                        .saturating_add(max_block_positions.saturating_mul(2))
+                        .saturating_add(max_doc_positions.saturating_mul(3))
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                )
+            }
+        }
     }
 
     pub fn into_builder(self, docs: &DocSet) -> PostingListBuilder {
@@ -213,6 +266,9 @@ impl PostingList {
                 for (doc_id, freq, positions) in posting.iter() {
                     if let Some(positions) = positions {
                         positions_buf.clear();
+                        if positions_buf.capacity() < freq as usize {
+                            positions_buf.reserve_exact(freq as usize);
+                        }
                         positions_buf.extend(positions);
                         builder.add_slice(doc_id, positions_buf.len() as u32, Some(&positions_buf));
                     } else {
@@ -377,6 +433,12 @@ impl FirstDocsState {
         } else {
             Self::InlineSingle(OnceLock::new())
         }
+    }
+
+    pub(super) fn inline_single_initialized(doc_id: u32) -> Self {
+        let state = OnceLock::new();
+        let _ = state.set([doc_id]);
+        Self::InlineSingle(state)
     }
 
     pub(super) fn packed(states: Arc<[OnceLock<Box<[u32]>>]>, slot: usize, bytes: usize) -> Self {
@@ -805,6 +867,309 @@ impl CompressedPostingList {
     }
 }
 
+/// Crate-private zero-Arrow representation of a canonical single-document
+/// (`df = 1`) compressed posting list used on internal query hot paths.
+///
+/// Public boundaries materialize byte-identical [`PostingList::Compressed`]
+/// via [`Self::into_compressed_posting_list`].
+#[derive(Debug, Clone)]
+pub(in crate::scalar::inverted) struct SingletonPostingList {
+    // Only a query view carries pins. Declare pins and read charges BEFORE
+    // `positions` and `position_backing` (matching `CompressedPostingList` and
+    // `search_memory.rs`) so pins drop before allocation identities can be
+    // reused by a later read.
+    query_pins: Option<Arc<[Arc<MemoryReservation>]>>,
+    read_charges: Vec<Arc<Reservation>>,
+    pub(in crate::scalar::inverted) doc_id: u32,
+    pub(in crate::scalar::inverted) frequency: u32,
+    pub(in crate::scalar::inverted) max_score: f32,
+    pub(in crate::scalar::inverted) block_size: usize,
+    pub(in crate::scalar::inverted) posting_tail_codec: PostingTailCodec,
+    pub(in crate::scalar::inverted) impact_norm: Option<u8>,
+    pub(in crate::scalar::inverted) positions: Option<CompressedPositionStorage>,
+    position_backing: Option<CacheBacking>,
+}
+
+impl SingletonPostingList {
+    pub(in crate::scalar::inverted) fn new(
+        doc_id: u32,
+        frequency: u32,
+        max_score: f32,
+        block_size: usize,
+        posting_tail_codec: PostingTailCodec,
+        impact_norm: Option<u8>,
+    ) -> Self {
+        debug_assert!(doc_id != u32::MAX);
+        debug_assert!(frequency >= 1);
+        debug_assert!(block_size.is_power_of_two());
+        Self {
+            query_pins: None,
+            read_charges: Vec::new(),
+            doc_id,
+            frequency,
+            max_score,
+            block_size,
+            posting_tail_codec,
+            impact_norm,
+            positions: None,
+            position_backing: None,
+        }
+    }
+
+    #[inline]
+    pub(in crate::scalar::inverted) fn block_shift(&self) -> u32 {
+        self.block_size.trailing_zeros()
+    }
+
+    /// Scorer-specific upper bound on document weight, matching
+    /// `ImpactSkipData::compute_bounds` bit-for-bit (`0.0_f32.max(...)`).
+    #[inline]
+    pub(in crate::scalar::inverted) fn impact_doc_weight_upper_bound<S: Scorer + ?Sized>(
+        &self,
+        scorer: &S,
+    ) -> Option<f32> {
+        self.impact_norm.map(|norm| {
+            0.0_f32.max(
+                scorer.impact_doc_weight_upper_bound(self.frequency, dequantize_doc_length(norm)),
+            )
+        })
+    }
+
+    /// Scorer-specific impact score bound, matching `ImpactScoreCache::entry_score`
+    /// bit-for-bit (including `query_weight <= 0.0 -> 0.0`).
+    #[inline]
+    pub(in crate::scalar::inverted) fn impact_score<S: Scorer + ?Sized>(
+        &self,
+        query_weight: f32,
+        scorer: &S,
+    ) -> Option<f32> {
+        self.impact_doc_weight_upper_bound(scorer).map(|weight| {
+            if query_weight <= 0.0 {
+                0.0
+            } else {
+                query_weight * weight
+            }
+        })
+    }
+
+    pub(in crate::scalar::inverted) fn has_position(&self) -> bool {
+        self.positions.is_some()
+    }
+
+    pub(in crate::scalar::inverted) fn hold_read(&mut self, charge: Option<Reservation>) {
+        if let Some(charge) = charge {
+            self.read_charges.push(Arc::new(charge));
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn set_cached_positions(&mut self, positions: &Positions) {
+        self.positions = Some(positions.0.clone());
+        self.position_backing = positions.1;
+    }
+
+    pub(in crate::scalar::inverted) fn allocations(&self) -> PostingAllocations {
+        let mut allocations = PostingAllocations::default();
+        match &self.positions {
+            Some(CompressedPositionStorage::SharedStream(stream)) => {
+                stream.add_allocations(&mut allocations, self.position_backing);
+            }
+            Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
+                allocations.add_array(positions, self.position_backing);
+            }
+            None => {}
+        }
+        allocations
+    }
+
+    pub(in crate::scalar::inverted) fn pin_for_query(&mut self, pins: Vec<Arc<MemoryReservation>>) {
+        self.query_pins = Some(pins.into());
+        // The pins now account for the bytes.
+        self.read_charges.clear();
+    }
+
+    pub(in crate::scalar::inverted) fn shares_immutable_payload_with(&self, other: &Self) -> bool {
+        self.doc_id == other.doc_id
+            && self.frequency == other.frequency
+            && self.max_score.to_bits() == other.max_score.to_bits()
+            && self.block_size == other.block_size
+            && self.posting_tail_codec == other.posting_tail_codec
+            && self.impact_norm == other.impact_norm
+            && positions_same_view(self.positions.as_ref(), other.positions.as_ref())
+    }
+
+    /// Reconstruct a byte-identical [`CompressedPostingList`] for public
+    /// [`PostingList`] API boundaries, preserving V2 block score prefixes,
+    /// canonical 2-entry `[entry, entry]` impacts, positions, and query pins.
+    pub(in crate::scalar::inverted) fn into_compressed_posting_list(self) -> CompressedPostingList {
+        let mut block_buf = [0u8; super::super::encoding::MAX_SINGLETON_POSTING_BLOCK_BYTES];
+        let block_len = super::super::encoding::encode_singleton_posting_block_into(
+            self.doc_id,
+            self.frequency,
+            self.max_score,
+            self.posting_tail_codec,
+            self.block_size,
+            &mut block_buf,
+        );
+        let mut block_builder = LargeBinaryBuilder::with_capacity(1, block_len);
+        block_builder.append_value(&block_buf[..block_len]);
+        let blocks = block_builder.finish();
+
+        let impacts = self.impact_norm.map(|norm| {
+            let mut impact_buf = [0u8; super::super::impact::MAX_SINGLETON_IMPACT_ENTRY_BYTES];
+            let impact_len = super::super::impact::encode_singleton_impact_entry_into(
+                self.doc_id,
+                self.frequency,
+                norm,
+                &mut impact_buf,
+            );
+            let mut impact_builder = LargeBinaryBuilder::with_capacity(2, impact_len * 2);
+            impact_builder.append_value(&impact_buf[..impact_len]);
+            impact_builder.append_value(&impact_buf[..impact_len]);
+            ImpactSkipData::new(impact_builder.finish(), 1)
+                .expect("canonical singleton impact entries are always valid")
+        });
+
+        CompressedPostingList {
+            query_pins: self.query_pins,
+            read_charges: self.read_charges,
+            max_score: self.max_score,
+            length: 1,
+            blocks,
+            posting_tail_codec: self.posting_tail_codec,
+            block_size: self.block_size,
+            positions: self.positions,
+            impacts,
+            first_docs: FirstDocsState::inline_single_initialized(self.doc_id),
+            cache_backing: None,
+            position_backing: self.position_backing,
+        }
+    }
+}
+
+/// Crate-private query posting representation avoiding Arrow `LargeBinaryArray`
+/// and `ImpactSkipData` materialization for canonical singleton postings while
+/// keeping public [`PostingList`] untouched.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub(in crate::scalar::inverted) enum QueryPosting {
+    Plain(PlainPostingList),
+    Compressed(CompressedPostingList),
+    Singleton(SingletonPostingList),
+}
+
+impl From<PostingList> for QueryPosting {
+    fn from(posting: PostingList) -> Self {
+        match posting {
+            PostingList::Plain(plain) => Self::Plain(plain),
+            PostingList::Compressed(compressed) => Self::Compressed(compressed),
+        }
+    }
+}
+
+impl QueryPosting {
+    pub(in crate::scalar::inverted) fn into_posting_list(self) -> PostingList {
+        match self {
+            Self::Plain(plain) => PostingList::Plain(plain),
+            Self::Compressed(compressed) => PostingList::Compressed(compressed),
+            Self::Singleton(singleton) => {
+                PostingList::Compressed(singleton.into_compressed_posting_list())
+            }
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn hold_read(&mut self, charge: Option<Reservation>) {
+        match self {
+            Self::Plain(_) => {}
+            Self::Compressed(posting) => {
+                if let Some(charge) = charge {
+                    posting.read_charges.push(Arc::new(charge));
+                }
+            }
+            Self::Singleton(posting) => posting.hold_read(charge),
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn has_position(&self) -> bool {
+        match self {
+            Self::Plain(posting) => posting.positions.is_some(),
+            Self::Compressed(posting) => posting.positions.is_some(),
+            Self::Singleton(posting) => posting.has_position(),
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn has_impacts(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Compressed(posting) => posting.impacts.is_some(),
+            Self::Singleton(posting) => posting.impact_norm.is_some(),
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn set_cached_positions(&mut self, positions: &Positions) {
+        match self {
+            Self::Plain(posting) => match &positions.0 {
+                CompressedPositionStorage::LegacyPerDoc(pos) => {
+                    posting.positions = Some(pos.clone())
+                }
+                CompressedPositionStorage::SharedStream(_) => {
+                    unreachable!("shared position stream is not supported for plain postings")
+                }
+            },
+            Self::Compressed(posting) => {
+                posting.positions = Some(positions.0.clone());
+                posting.position_backing = positions.1;
+            }
+            Self::Singleton(posting) => posting.set_cached_positions(positions),
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn max_score(&self) -> Option<f32> {
+        match self {
+            Self::Plain(posting) => posting.max_score,
+            Self::Compressed(posting) => Some(posting.max_score),
+            Self::Singleton(posting) => Some(posting.max_score),
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn len(&self) -> usize {
+        match self {
+            Self::Plain(posting) => posting.len(),
+            Self::Compressed(posting) => posting.length as usize,
+            Self::Singleton(_) => 1,
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(in crate::scalar::inverted) fn allocations(&self) -> PostingAllocations {
+        match self {
+            Self::Plain(_) => PostingAllocations::default(),
+            Self::Compressed(posting) => posting.allocations(),
+            Self::Singleton(posting) => posting.allocations(),
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn pin_for_query(&mut self, pins: Vec<Arc<MemoryReservation>>) {
+        match self {
+            Self::Plain(_) => {}
+            Self::Compressed(posting) => posting.pin_for_query(pins),
+            Self::Singleton(posting) => posting.pin_for_query(pins),
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn shares_immutable_payload_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Compressed(lhs), Self::Compressed(rhs)) => {
+                lhs.shares_immutable_payload_with(rhs)
+            }
+            (Self::Singleton(lhs), Self::Singleton(rhs)) => lhs.shares_immutable_payload_with(rhs),
+            _ => false,
+        }
+    }
+}
+
 fn large_binary_same_view(left: &LargeBinaryArray, right: &LargeBinaryArray) -> bool {
     left.len() == right.len()
         && left.offset() == right.offset()
@@ -887,6 +1252,27 @@ impl EncodedBlocks {
         self.offsets.capacity() * std::mem::size_of::<u32>() + self.bytes.capacity()
     }
 
+    pub(super) fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(super) fn push_growth_bound(&self, added_blocks: usize, added_bytes: usize) -> usize {
+        if added_blocks == 0 && added_bytes == 0 {
+            return 0;
+        }
+        let offsets_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+            self.offsets.len(),
+            self.offsets.capacity(),
+            added_blocks,
+        );
+        let bytes_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+            self.bytes.len(),
+            self.bytes.capacity(),
+            added_bytes,
+        );
+        offsets_growth.saturating_add(bytes_growth)
+    }
+
     pub(super) fn push_full_block(
         &mut self,
         doc_ids: &[u32],
@@ -948,6 +1334,52 @@ impl EncodedBlocks {
         let first_offset = start + prefix_len;
         self.bytes[first_offset..first_offset + 4].copy_from_slice(&shifted.to_le_bytes());
         Ok(())
+    }
+
+    pub(super) fn push_raw_block(&mut self, block: &[u8]) {
+        self.offsets.push(self.bytes.len() as u32);
+        self.bytes.extend_from_slice(block);
+    }
+
+    /// A constant downward shift during remap changes only the first doc id of
+    /// a full block. The sorted doc-id deltas and frequency payload are copied
+    /// verbatim without decoding or re-encoding.
+    pub(super) fn push_shifted_full_block_sub(
+        &mut self,
+        block: &[u8],
+        doc_id_shift: u32,
+        block_size: usize,
+    ) -> Result<()> {
+        let prefix_len = super::super::encoding::posting_block_score_prefix_len(block_size);
+        let first = block
+            .get(prefix_len..)
+            .and_then(|payload| payload.first_chunk::<4>())
+            .copied()
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "compressed posting block too short ({} bytes) for header shift",
+                    block.len()
+                ))
+            })?;
+        let shifted = first.checked_sub(doc_id_shift).ok_or_else(|| {
+            Error::index(format!(
+                "posting block first doc id {first} - shift {doc_id_shift} underflows u32"
+            ))
+        })?;
+        let start = self.bytes.len();
+        self.offsets.push(start as u32);
+        self.bytes.extend_from_slice(block);
+        if doc_id_shift > 0 {
+            let first_offset = start + prefix_len;
+            self.bytes[first_offset..first_offset + 4].copy_from_slice(&shifted.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.offsets.clear();
+        self.bytes.clear();
     }
 
     pub(super) fn set_block_score(&mut self, index: usize, score: f32) {

@@ -294,7 +294,7 @@ impl QuantizedBatchSearch {
         let indices = exec.indices();
         let mut segments = Vec::with_capacity(indices.len());
         let mut contract = None;
-        let segment_efs = delta_segment_efs(dataset, indices, query)?;
+        let segment_efs = delta_segment_efs(dataset, indices, query).await?;
         let opened_indices =
             open_vector_segments_for_batch(dataset, &query.column, indices, &metrics.index_metrics)
                 .await?;

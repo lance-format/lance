@@ -64,6 +64,7 @@ mod minimum_should_match;
 #[cfg(test)]
 mod partition_scope_tests;
 mod phrase;
+mod phrase_text;
 mod query_tokens;
 pub(crate) use query_tokens::default_text_tokenizer;
 pub(crate) mod search_after;
@@ -81,10 +82,15 @@ pub use corpus::{FtsCorpusBinding, SharedFtsScorerExec};
 pub(crate) use covering::{FTS_DOC_LOCATION, fts_doc_location, with_fts_doc_locations};
 pub use document::FtsDocumentExec;
 pub use flat_combined_fields::{FlatCombinedFieldsExec, FlatStatsCoverage, FlatStatsScope};
+pub(crate) use flat_match::SharedRerankInputExec;
 pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentBinding};
 pub use match_query::MatchQueryExec;
 pub(crate) use minimum_should_match::MinimumShouldMatchExec;
 pub use phrase::PhraseQueryExec;
+#[doc(hidden)]
+pub use search_after::FtsCursorHeap;
+#[doc(hidden)]
+pub use segments::fts_segments_are_address_domain;
 pub use selection::{FTS_SEGMENT_BIND_DURATION_METRIC, FtsIndexMetrics};
 
 #[cfg(test)]
@@ -3015,6 +3021,29 @@ mod tests {
                 .unwrap_err(),
             "fuzzy CompoundQueryExec cannot use a scorer-only override over a segment subset",
         );
+
+        let phrase_query: FtsQuery = PhraseQuery::new("lancx".to_string())
+            .with_column(Some("text".to_string()))
+            .into();
+        for expanding_params in [
+            search_params.clone().with_fuzziness(Some(1)),
+            search_params.clone().with_last_as_prefix(true),
+        ] {
+            let phrase_scorer_only_subset = CompoundQueryExec::new_with_segments(
+                dataset.clone(),
+                phrase_query.clone(),
+                expanding_params,
+                PreFilterSource::None,
+                vec![preset_segments[0].clone()],
+            )
+            .with_base_scorer(prepared.scorer().clone());
+            assert_execution_error(
+                execute_row_ids(&phrase_scorer_only_subset)
+                    .await
+                    .unwrap_err(),
+                "fuzzy CompoundQueryExec cannot use a scorer-only override over a segment subset",
+            );
+        }
 
         let compound_full_scorer = CompoundQueryExec::new_with_segments(
             dataset.clone(),

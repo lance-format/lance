@@ -724,7 +724,7 @@ pub struct Scanner {
     ordered_results: bool,
 
     /// If set, this scanner serves only these fragments.
-    fragments: Option<Vec<Fragment>>,
+    fragments: Option<Arc<Vec<Fragment>>>,
 
     /// If set, scalar-index planning is restricted to this logical index and optional segment set.
     scalar_index_selection: Option<ScalarIndexSelection>,
@@ -826,6 +826,7 @@ impl Dataset {
             return Err(Error::invalid_input("filter must not be empty"));
         }
 
+        let live_fragments = self.load_fragment_bitmap().await?;
         let requested_fragments = fragment_ids
             .map(|fragment_ids| {
                 let fragment_set = fragment_ids.iter().copied().collect::<RoaringBitmap>();
@@ -834,7 +835,7 @@ impl Dataset {
                         "fragment_ids contains duplicate fragment IDs: {fragment_ids:?}"
                     )));
                 }
-                let unknown = &fragment_set - self.fragment_bitmap().as_ref();
+                let unknown = &fragment_set - live_fragments.as_ref();
                 if !unknown.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "fragment_ids contains unknown fragment IDs: {:?}",
@@ -924,7 +925,7 @@ impl Dataset {
                             "Scalar index '{index_name}' segment {segment_uuid} is missing fragment coverage"
                         ))
                     })?;
-                let current_coverage = coverage & self.fragment_bitmap().as_ref();
+                let current_coverage = coverage & live_fragments.as_ref();
                 if current_coverage.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "Scalar index '{index_name}' segment {segment_uuid} does not cover any current dataset fragments"
@@ -983,7 +984,8 @@ impl Dataset {
         );
         if let Some(fragment_scope) = fragment_scope {
             let fragments = self
-                .fragments()
+                .load_all_fragments()
+                .await?
                 .iter()
                 .filter(|fragment| fragment_scope.contains(fragment.id as u32))
                 .cloned()

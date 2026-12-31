@@ -39,7 +39,7 @@ pub(super) struct ShuffleFile {
 }
 
 impl ShuffleFile {
-    fn new(path: Path) -> Self {
+    pub(super) fn new(path: Path) -> Self {
         Self { path, spill: None }
     }
 

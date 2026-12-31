@@ -170,6 +170,201 @@ async fn assert_merged_index_recall(dataset: &Dataset, column: &str, min_recall:
     );
 }
 
+#[rstest]
+#[case::legacy_flat(IndexType::IvfFlat, false, false)]
+#[case::flat(IndexType::IvfFlat, true, false)]
+#[case::sq(IndexType::IvfSq, true, false)]
+#[case::pq(IndexType::IvfPq, true, false)]
+#[case::rq(IndexType::IvfRq, true, false)]
+#[case::lone_rq(IndexType::IvfRq, true, true)]
+#[tokio::test]
+async fn test_staged_merge_filters_ivf_shards_in_their_stored_domain(
+    #[case] subtype: IndexType,
+    #[case] address_domain: bool,
+    #[case] lone: bool,
+) {
+    const ROWS_PER_FRAGMENT: usize = 32;
+    const ROWS: usize = 4 * ROWS_PER_FRAGMENT;
+    const INDEX_NAME: &str = "vector_idx";
+    let dir = TempStrDir::default();
+    let (fragment, schema) = make_seeded_vector_batch(ROWS_PER_FRAGMENT);
+    let batches = (0..4).map(|i| {
+        let ids = (i * ROWS_PER_FRAGMENT..(i + 1) * ROWS_PER_FRAGMENT).map(|id| id as u64);
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from_iter_values(ids)),
+                fragment["vector"].clone(),
+            ],
+        )
+    });
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(batches.collect::<Vec<_>>(), schema),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT,
+            max_rows_per_group: ROWS_PER_FRAGMENT,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if address_domain {
+        dataset
+            .update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                "true",
+            )])
+            .await
+            .unwrap();
+    }
+    let vectors = fragment["vector"].as_fixed_size_list();
+    let centroids = Arc::new(vectors.slice(0, 1));
+    let ivf = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    // Identical vector batches yield matching SQ bounds. PQ and RQ explicitly
+    // share the codebook and rotation across shards.
+    let mut params = match subtype {
+        IndexType::IvfFlat => VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf),
+        IndexType::IvfSq => {
+            VectorIndexParams::with_ivf_sq_params(DistanceType::L2, ivf, SQBuildParams::default())
+        }
+        IndexType::IvfPq => VectorIndexParams::with_ivf_pq_params(
+            DistanceType::L2,
+            ivf,
+            PQBuildParams::with_codebook(
+                8,
+                4,
+                Arc::new(generate_random_array_with_seed::<Float32Type>(
+                    DIM * 16,
+                    [7; 32],
+                )),
+            ),
+        ),
+        IndexType::IvfRq => ivf_rq_params(ivf, 1),
+        _ => unreachable!(),
+    };
+    let groups = if lone {
+        // Full coverage selects the table writer, which packs RQ by default.
+        params.skip_transpose(true);
+        vec![vec![0, 1, 2, 3]]
+    } else {
+        vec![vec![0, 1, 2], vec![2, 3]]
+    };
+    let mut shards =
+        build_segments_for_fragment_groups(&mut dataset, groups, &params, INDEX_NAME).await;
+    assert!(
+        shards
+            .iter()
+            .all(|shard| shard.results_are_row_addrs() == address_domain)
+    );
+    if !lone {
+        // The first file physically contains fragment 2, but only the second
+        // shard owns it. The merged file must contain each row once.
+        assert!(shards[0].fragment_bitmap.as_mut().unwrap().remove(2));
+    }
+    if subtype == IndexType::IvfRq {
+        assert!(!read_rq_segment_packed(&dataset, &shards[0].uuid).await);
+    }
+    dataset.delete("id = 33").await.unwrap();
+    let merged = dataset.merge_existing_index_segments(shards).await.unwrap();
+    assert_eq!(merged.results_are_row_addrs(), address_domain);
+    assert_eq!(merged.fragment_bitmap.as_ref().unwrap().len(), 4);
+    if subtype == IndexType::IvfRq {
+        assert!(read_rq_segment_packed(&dataset, &merged.uuid).await);
+    }
+    let merged_uuid = merged.uuid;
+    dataset
+        .commit_existing_index_segments(INDEX_NAME, "vector", vec![merged])
+        .await
+        .unwrap();
+
+    let query = vectors.value(0);
+    let indexed = dataset
+        .scan()
+        .fast_search()
+        .with_row_id()
+        .nearest("vector", query.as_ref(), ROWS)
+        .unwrap()
+        .nprobes(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let exhaustive = dataset
+        .scan()
+        .with_row_id()
+        .nearest("vector", query.as_ref(), ROWS)
+        .unwrap()
+        .use_index(false)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let sorted_ids = |batch: &RecordBatch| {
+        let mut rows = batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+        rows.sort_unstable();
+        rows
+    };
+    assert_eq!(
+        sorted_ids(&indexed),
+        sorted_ids(&exhaustive),
+        "indexed={} exhaustive={}",
+        indexed.num_rows(),
+        exhaustive.num_rows(),
+    );
+    assert_eq!(indexed.num_rows(), ROWS - 1);
+
+    let index = dataset
+        .open_vector_index("vector", &merged_uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let mut stored = Vec::new();
+    for batch in index.partition_storage_batches(0).await.unwrap() {
+        stored.extend_from_slice(batch[ROW_ID].as_primitive::<UInt64Type>().values());
+    }
+    assert_eq!(stored.len(), ROWS - 1);
+    let row_ids = row_ids_matching(&dataset, "id >= 0").await;
+    let row_addrs = row_addrs_matching(&dataset, "id >= 0").await;
+    assert_ne!(row_ids, row_addrs);
+    assert_eq!(
+        stored.into_iter().collect::<HashSet<_>>(),
+        if address_domain { row_addrs } else { row_ids },
+    );
+}
+
+#[tokio::test]
+async fn test_staged_merge_rejects_mixed_vector_identity_domains() {
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), 64).await;
+    let centroids = Arc::new(batch["vector"].as_fixed_size_list().slice(0, 1));
+    let ivf = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf);
+    let mut shards =
+        build_segments_for_fragment_groups(&mut dataset, vec![vec![0]], &params, "vector_idx")
+            .await;
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            None,
+        )])
+        .await
+        .unwrap();
+    shards.extend(
+        build_segments_for_fragment_groups(&mut dataset, vec![vec![1]], &params, "vector_idx")
+            .await,
+    );
+    assert!(shards[0].results_are_row_addrs());
+    assert!(!shards[1].results_are_row_addrs());
+    let err = dataset
+        .merge_existing_index_segments(shards)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("must all have the same index version"),
+        "{err}"
+    );
+}
+
 fn ivf_rq_params(ivf_params: IvfBuildParams, num_bits: u8) -> VectorIndexParams {
     // Pin one shared RaBitQ rotation so every segment's binary codes are
     // comparable when merged. Without it each segment trains an independent
@@ -1074,4 +1269,268 @@ async fn test_commit_rejects_changed_storage_metadata_rq_rotation() {
         outcome.is_err(),
         "an output with changed storage_metadata rotation signs must be rejected: {outcome:?}"
     );
+}
+
+async fn read_segment_ivf_lengths(dataset: &Dataset, uuid: &Uuid) -> Vec<u32> {
+    use prost::Message;
+
+    let aux_path = dataset
+        .indices_dir()
+        .join(uuid.to_string().as_str())
+        .join(INDEX_AUXILIARY_FILE_NAME);
+    let object_store = dataset.storage(None).await.unwrap();
+    let scheduler = ScanScheduler::new(
+        object_store.clone(),
+        SchedulerConfig::max_bandwidth(object_store.as_ref()),
+    );
+    let reader = FileReader::try_open(
+        scheduler
+            .open_file(&aux_path, &CachedFileSize::unknown())
+            .await
+            .unwrap(),
+        None,
+        Arc::<DecoderPlugins>::default(),
+        &LanceCache::no_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let ivf_pos: usize = reader
+        .schema()
+        .metadata
+        .get(lance_index::vector::ivf::storage::IVF_METADATA_KEY)
+        .expect("PQ auxiliary file must carry IVF metadata")
+        .parse()
+        .unwrap();
+    let buf = reader.read_global_buffer(ivf_pos as u32).await.unwrap();
+    let ivf = lance_index::pb::Ivf::decode(buf).unwrap();
+    ivf.lengths
+}
+
+#[tokio::test]
+async fn test_ivf_pq_distributed_merge_with_deletions_reclaims_session_spills() {
+    use lance_index::vector::distributed::index_merger::with_merge_window_byte_budget_for_test;
+    use lance_io::spill::LocalSpillStore;
+
+    const INDEX_NAME: &str = "vector_pq_spill_idx";
+    const NUM_ROWS: usize = 1024;
+    const ROWS_PER_FRAG: usize = 256;
+    const DIM: usize = 32;
+
+    let test_dir = TempStrDir::default();
+    let spill_parent = tempfile::tempdir().unwrap();
+    let spill_store = Arc::new(
+        LocalSpillStore::new()
+            .unwrap()
+            .with_parent_dir(spill_parent.path()),
+    );
+    let metrics = spill_store.metrics();
+
+    // Build a skewed 4-fragment dataset: 80% of rows (id % 5 != 0) cluster around +10.0
+    // (oversized hotspot partition 1) and 20% (id % 5 == 0) around -10.0 (partition 0).
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x1D24_9055);
+    let ids = Arc::new(UInt64Array::from_iter_values(0..NUM_ROWS as u64));
+    let mut values = Vec::with_capacity(NUM_ROWS * DIM);
+    for row_id in 0..NUM_ROWS {
+        let center = if row_id % 5 == 0 { -10.0f32 } else { 10.0f32 };
+        for _ in 0..DIM {
+            values.push(center + rng.random_range(-0.4f32..0.4f32));
+        }
+    }
+    let vectors = Arc::new(
+        FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32).unwrap(),
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("vector", vectors.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, vectors]).unwrap();
+
+    let session = Arc::new(Session::default().with_spill_store(spill_store));
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        test_dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAG,
+            enable_stable_row_ids: true,
+            session: Some(session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut centroid_vals = Vec::with_capacity(2 * DIM);
+    centroid_vals.extend(std::iter::repeat_n(-10.0f32, DIM));
+    centroid_vals.extend(std::iter::repeat_n(10.0f32, DIM));
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centroid_vals), DIM as i32)
+            .unwrap(),
+    );
+    let ivf_params = IvfBuildParams::try_with_centroids(2, centroids).unwrap();
+    let (_, pq_params) = prepare_ivf_pq(&dataset, "vector", DIM, 2, 8, 8, 4, 7).await;
+    let params = VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params);
+
+    let fragment_groups = dataset
+        .get_fragments()
+        .iter()
+        .map(|f| vec![f.id() as u32])
+        .collect::<Vec<_>>();
+    assert_eq!(fragment_groups.len(), 4);
+    let shards =
+        build_segments_for_fragment_groups(&mut dataset, fragment_groups, &params, INDEX_NAME)
+            .await;
+    dataset
+        .commit_existing_index_segments(INDEX_NAME, "vector", shards)
+        .await
+        .unwrap();
+
+    // Round 1: merge 4 row-major shards into two already-transposed PQ segments.
+    let plan1 = dataset
+        .plan_index_segment_merge(INDEX_NAME, 2, None)
+        .await
+        .unwrap();
+    let mut results1 = Vec::new();
+    for task in &plan1.tasks {
+        results1.push(
+            dataset
+                .execute_index_merge_task(&plan1, task.task_id)
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_index_merge_results(&plan1, results1)
+        .await
+        .unwrap();
+    let round1_indices = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+    assert_eq!(round1_indices.len(), 2);
+    let mut pre_hot_rows = 0u32;
+    let mut pre_total_rows = 0u32;
+    for idx in &round1_indices {
+        assert!(read_pq_segment_transposed(&dataset, &idx.uuid).await);
+        let lengths = read_segment_ivf_lengths(&dataset, &idx.uuid).await;
+        assert_eq!(lengths.len(), 2);
+        pre_hot_rows += lengths[1];
+        pre_total_rows += lengths.iter().sum::<u32>();
+    }
+    assert_eq!(pre_total_rows as usize, NUM_ROWS);
+    assert!(
+        pre_hot_rows > 700,
+        "expected oversized hotspot partition 1, got {pre_hot_rows}"
+    );
+
+    // Delete noncontiguous rows across BOTH partitions (including inside the oversized
+    // hotspot partition 1, since 7 is coprime to 5).
+    dataset.delete("id % 7 = 0").await.unwrap();
+    let expected_surviving_total = (0..NUM_ROWS).filter(|id| id % 7 != 0).count();
+    let expected_surviving_hot = (0..NUM_ROWS)
+        .filter(|id| id % 5 != 0 && id % 7 != 0)
+        .count();
+
+    let plan2 = dataset
+        .plan_index_segment_merge(INDEX_NAME, 2, None)
+        .await
+        .unwrap();
+    assert_eq!(plan2.tasks.len(), 1);
+
+    // Force an oversized-partition budget (512 bytes) so the distributed worker MUST
+    // take `PartitionWork::StreamDirect`, exercising both SpillPqPartitionUntransposer
+    // and SpillPqPartitionTransposer through the dataset session's SpillStore.
+    let before_worker = metrics.snapshot();
+    assert_eq!(before_worker.live_files, 0);
+    let result2 = with_merge_window_byte_budget_for_test(512, async {
+        dataset.execute_index_merge_task(&plan2, 0).await.unwrap()
+    })
+    .await;
+    let after_worker = metrics.snapshot();
+    // 2 oversized partitions across 2 transposed source shards:
+    // - source SpillPqPartitionUntransposer allocates 2 files * 2 shards * 2 partitions = 8 files
+    // - output SpillPqPartitionTransposer allocates 2 files * 2 partitions = 4 files
+    // Total = 12 files (strictly > 4 output-only max and > 8 source-only max), proving both
+    // source untranspose and output transpose spilled through the dataset session SpillStore.
+    let worker_files = after_worker
+        .files_created
+        .saturating_sub(before_worker.files_created);
+    assert_eq!(
+        worker_files, 12,
+        "distributed worker StreamDirect must spill both source untranspose (8 files) and \
+         output transpose (4 files) through session SpillStore \
+         (before={before_worker:?}, after={after_worker:?})"
+    );
+    assert!(
+        after_worker.bytes_written > before_worker.bytes_written,
+        "distributed worker must write spilled bytes through session SpillStore \
+         (before={before_worker:?}, after={after_worker:?})"
+    );
+    assert_eq!(
+        after_worker.live_files, 0,
+        "worker spills must be reclaimed before returning: {after_worker:?}"
+    );
+    assert_eq!(
+        after_worker.charged_bytes, 0,
+        "worker charged bytes must return to 0: {after_worker:?}"
+    );
+
+    // Coordinator commit validation must separately spill through the session SpillStore
+    // when digesting output + transposed source segments.
+    with_merge_window_byte_budget_for_test(512, async {
+        dataset
+            .commit_index_merge_results(&plan2, vec![result2])
+            .await
+            .unwrap()
+    })
+    .await;
+    let after_commit = metrics.snapshot();
+    assert!(
+        after_commit.files_created > after_worker.files_created,
+        "coordinator commit validation must spill through session SpillStore \
+         (after_worker={after_worker:?}, after_commit={after_commit:?})"
+    );
+    assert!(
+        after_commit.bytes_written > after_worker.bytes_written,
+        "coordinator commit validation must write spilled bytes through session SpillStore \
+         (after_worker={after_worker:?}, after_commit={after_commit:?})"
+    );
+    assert_eq!(
+        after_commit.live_files, 0,
+        "all coordinator spills must be reclaimed: {after_commit:?}"
+    );
+    assert_eq!(
+        after_commit.charged_bytes, 0,
+        "charged bytes must return to 0 after commit: {after_commit:?}"
+    );
+
+    let final_indices = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+    assert_eq!(final_indices.len(), 1);
+    assert!(read_pq_segment_transposed(&dataset, &final_indices[0].uuid).await);
+    let final_lengths = read_segment_ivf_lengths(&dataset, &final_indices[0].uuid).await;
+    assert_eq!(final_lengths.len(), 2);
+    assert_eq!(
+        final_lengths.iter().sum::<u32>() as usize,
+        expected_surviving_total
+    );
+    assert_eq!(
+        final_lengths[1] as usize, expected_surviving_hot,
+        "deletions inside oversized hotspot partition 1 must be reflected accurately"
+    );
+    assert!(final_lengths[1] < pre_hot_rows);
+    assert_merged_index_recall(&dataset, "vector", 0.15).await;
+
+    let spill_dir_entries: Vec<_> = std::fs::read_dir(spill_parent.path())
+        .unwrap()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    for entry in &spill_dir_entries {
+        if entry.path().is_dir() {
+            let nested = std::fs::read_dir(entry.path()).unwrap().count();
+            assert_eq!(
+                nested,
+                0,
+                "expected no leaked spill files inside {:?}",
+                entry.path()
+            );
+        }
+    }
 }

@@ -59,6 +59,7 @@ use lance_index::scalar::inverted::{
 use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
 use lance_select::MaskDomain;
+use lance_table::format::Fragment;
 use tracing::instrument;
 
 use crate::dataset::blob::BlobV2BatchRewritePlan;
@@ -923,7 +924,7 @@ impl Scanner {
         }
     }
 
-    fn validate_full_scalar_index_options(&self) -> Result<()> {
+    async fn validate_full_scalar_index_options(&self) -> Result<()> {
         let incompatible = [
             ("use_scalar_index=false", !self.use_scalar_index),
             ("fast_search", self.fast_search),
@@ -950,20 +951,24 @@ impl Scanner {
                 "scalar_index_policy=require_full is incompatible with {option}"
             )));
         }
-        if let Some(fragments) = &self.fragments
-            && (has_repeated_fragment_ids(fragments)
+        if let Some(fragments) = &self.fragments {
+            let ids: Vec<u64> = fragments.iter().map(|f| f.id).collect();
+            let current = self.dataset.load_fragments(&ids).await?;
+            if has_repeated_fragment_ids(fragments)
                 || fragments
                     .iter()
-                    .any(|f| self.dataset.find_fragment(f.id) != Some(f)))
-        {
-            return Err(Error::invalid_input(
-                "scalar_index_policy=require_full requires unique fragments from the scan snapshot",
-            ));
+                    .zip(&current)
+                    .any(|(f, current)| current.as_deref() != Some(f))
+            {
+                return Err(Error::invalid_input(
+                    "scalar_index_policy=require_full requires unique fragments from the scan snapshot",
+                ));
+            }
         }
         Ok(())
     }
 
-    pub(super) fn validate_options(&self) -> Result<()> {
+    pub(super) async fn validate_options(&self) -> Result<()> {
         if let Some(minimum) = self.minimum_should_match {
             let Some(lance_index::scalar::inverted::query::FtsQuery::Boolean(query)) =
                 self.full_text_query.as_ref().map(|q| &q.query)
@@ -989,7 +994,7 @@ impl Scanner {
             }
         }
         if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
-            self.validate_full_scalar_index_options()?;
+            self.validate_full_scalar_index_options().await?;
         }
         if let Some(index_name) = self.fts_index_name()
             && self.full_text_query.is_none()
@@ -1139,6 +1144,14 @@ impl Scanner {
         (early_expr, conjunction(late))
     }
 
+    /// The fragments this scan covers: the ones it was given, or every fragment.
+    pub(super) async fn load_target_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        match &self.fragments {
+            Some(fragments) => Ok(fragments.clone()),
+            None => self.dataset.load_all_fragments().await,
+        }
+    }
+
     pub(super) fn has_missing_row_counts(&self) -> bool {
         self.fragments
             .as_ref()
@@ -1165,9 +1178,13 @@ impl Scanner {
                 &derived_columns,
             )?)?;
             let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
-            let fragment_scope = (self.scalar_index_policy == ScalarIndexPolicy::RequireFull
-                && self.fragments.is_some())
-            .then(|| self.get_fragments_as_bitmap());
+            let fragment_scope = if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && self.fragments.is_some()
+            {
+                Some(self.get_fragments_as_bitmap().await?)
+            } else {
+                None
+            };
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(
@@ -1239,13 +1256,9 @@ impl Scanner {
         Some(start..end)
     }
 
-    fn plan_metadata_scan_range(&self) -> Option<ScanRangePlan> {
+    fn plan_metadata_scan_range(&self, fragments: &[Fragment]) -> Option<ScanRangePlan> {
         self.dataset.manifest().writer_version.as_ref()?;
 
-        let fragments = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
         let mut visible_prefix = Vec::with_capacity(fragments.len() + 1);
         visible_prefix.push(0_u64);
 
@@ -1303,10 +1316,7 @@ impl Scanner {
             // FilteredReadOptions does not support scan ranges when deleted rows are included.
             Ok(None)
         } else {
-            let fragments = self
-                .fragments
-                .as_deref()
-                .unwrap_or_else(|| self.dataset.fragments());
+            let fragments = self.load_target_fragments().await?;
             let has_deletions = fragments
                 .iter()
                 .any(|fragment| fragment.deletion_file.is_some());
@@ -1319,14 +1329,14 @@ impl Scanner {
 
             // The V2 reader stores one range set per fragment ID. A page that
             // covers several occurrences can need a different range for each.
-            if !is_v1 && self.fragments.is_some() && has_repeated_fragment_ids(fragments) {
+            if !is_v1 && self.fragments.is_some() && has_repeated_fragment_ids(&fragments) {
                 return Ok(None);
             }
 
             // V2 range planning is independent of row-ID encoding. Manifest live-row counts
             // remove whole fragments first; filtered read loads deletion vectors only for the
             // retained fragments and trims the residual logical range inside them.
-            if !is_v1 && let Some(plan) = self.plan_metadata_scan_range() {
+            if !is_v1 && let Some(plan) = self.plan_metadata_scan_range(&fragments) {
                 return Ok(Some(plan));
             }
 
@@ -1343,7 +1353,7 @@ impl Scanner {
             Ok(self
                 .requested_scan_range(total_rows)
                 .map(|range| ScanRangePlan {
-                    fragments: self.fragments.clone().map(Arc::new),
+                    fragments: self.fragments.clone(),
                     range,
                 }))
         }
@@ -1438,7 +1448,7 @@ impl Scanner {
             ));
         }
         log::trace!("creating scanner plan");
-        self.validate_options()?;
+        self.validate_options().await?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
             crate::dataset::fragment_slice::validate_physical_rows(&self.dataset, rows).await?;
         }
@@ -1473,11 +1483,7 @@ impl Scanner {
         let require_full = self.scalar_index_policy == ScalarIndexPolicy::RequireFull;
         let empty_scope = require_full
             && self.filter.expr_filter.is_some()
-            && self
-                .fragments
-                .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments())
-                .is_empty();
+            && self.load_target_fragments().await?.is_empty();
         let use_scalar_index = self.use_scalar_index
             && !empty_scope
             && !scan_deleted_storage_rows
@@ -2706,11 +2712,11 @@ mod tests {
         assert!(error.to_string().contains("must be finite"));
         assert_eq!(scan.nearest.as_ref().unwrap().search_effort, 0.75);
         scan.nprobes(2);
-        scan.validate_options().unwrap();
+        scan.validate_options().await.unwrap();
         assert_eq!(scan.nearest.as_ref().unwrap().minimum_nprobes, 1);
         assert_eq!(scan.nearest.as_ref().unwrap().maximum_nprobes, None);
         scan.search_effort(0.5).unwrap();
-        scan.validate_options().unwrap();
+        scan.validate_options().await.unwrap();
         scan.search_effort(1.0).unwrap();
         assert_eq!(scan.nearest.as_ref().unwrap().search_effort, 1.0);
     }

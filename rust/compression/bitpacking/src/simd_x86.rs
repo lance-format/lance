@@ -56,11 +56,14 @@ const fn row_base(row: usize) -> usize {
     (crate::FL_ORDER[row / 8] * 16) + ((row % 8) * 128)
 }
 
+// Kernels are generic over the packed width `W` rather than macro-expanded per width: type-checking
+// every per-width copy, with its per-row `const` items, is very slow. Shift counts are ordinary
+// arguments because stable Rust cannot derive an immediate from `W`, but they are constant for each
+// `W`, so LLVM still emits immediate shifts.
 macro_rules! impl_x86_backend {
     (
         mod_name: $mod_name:ident,
         feature: $feat:literal,
-        imm_ty: $imm_ty:ty,
         load_fn: $load_fn:ident,
         store_fn: $store_fn:ident,
         and_fn: $and_fn:ident,
@@ -107,92 +110,90 @@ macro_rules! impl_x86_backend {
                 });
             }
 
-            seq_macro::seq!(W in 1..8 {
-                #[allow(unused_assignments)]
-                #[target_feature(enable = $feat)]
-                unsafe fn pack_8_~W(input: *const u8, output: *mut MaybeUninit<u8>) {
-                    let mask_w = core::hint::black_box($splat8((1u8 << W) - 1));
-                    // SAFETY: `input` points to 1024 bytes.
-                    let mut tmp = $and_fn(unsafe { $load_fn(input, 0) }, mask_w);
+            #[allow(unused_assignments)]
+            #[target_feature(enable = $feat)]
+            unsafe fn pack_8_partial<const W: usize>(input: *const u8, output: *mut MaybeUninit<u8>) {
+                const { assert!(W > 0 && W < 8) };
+                let mask_w = core::hint::black_box($splat8((1u8 << W) - 1));
+                // SAFETY: `input` points to 1024 bytes.
+                let mut tmp = $and_fn(unsafe { $load_fn(input, 0) }, mask_w);
 
-                    seq_macro::seq!(row in 1..8 {
-                        {
-                            const CURR_WORD: usize = (row * W) / 8;
-                            const NEXT_WORD: usize = ((row + 1) * W) / 8;
-                            const SHIFT: $imm_ty = ((row * W) % 8) as $imm_ty;
-                            const REM_BITS: usize = ((row + 1) * W) % 8;
-                            const LOW_BITS: usize = (W as usize).saturating_sub(REM_BITS);
-                            const LOW_SHIFT: $imm_ty = LOW_BITS as $imm_ty;
+                seq_macro::seq!(row in 1..8 {
+                    {
+                        let curr_word = (row * W) / 8;
+                        let next_word = ((row + 1) * W) / 8;
+                        let shift = (row * W) % 8;
+                        let rem_bits = ((row + 1) * W) % 8;
+                        let low_bits = W.saturating_sub(rem_bits);
 
-                            // SAFETY: `input` points to 1024 bytes and `row * 128 + 128 <= 1024`.
-                            let raw = unsafe { $load_fn(input, row * 128) };
-                            if SHIFT == 0 {
-                                tmp = $and_fn(raw, mask_w);
-                            } else if NEXT_WORD == CURR_WORD {
-                                let src = $and_fn(raw, mask_w);
-                                tmp = $or_fn(tmp, $shl16::<SHIFT>(src));
-                            } else if REM_BITS == 0 {
-                                let src = $and_fn(raw, mask_w);
-                                let packed_word = $or_fn(tmp, $shl16::<SHIFT>(src));
-                                // SAFETY: `output` holds `128 * W` bytes and `CURR_WORD < W`.
-                                unsafe { $store_fn(output, 128 * CURR_WORD, packed_word) };
-                            } else {
-                                let low_src = $and_fn(raw, $splat8(((1u16 << LOW_BITS) - 1) as u8));
-                                let packed_word = $or_fn(tmp, $shl16::<SHIFT>(low_src));
-                                // SAFETY: `output` holds `128 * W` bytes and `CURR_WORD < W`.
-                                unsafe { $store_fn(output, 128 * CURR_WORD, packed_word) };
-                                tmp = $and_fn($shr16::<LOW_SHIFT>(raw), $splat8(((1u16 << REM_BITS) - 1) as u8));
-                            }
+                        // SAFETY: `input` points to 1024 bytes and `row * 128 + 128 <= 1024`.
+                        let raw = unsafe { $load_fn(input, row * 128) };
+                        if shift == 0 {
+                            tmp = $and_fn(raw, mask_w);
+                        } else if next_word == curr_word {
+                            let src = $and_fn(raw, mask_w);
+                            tmp = $or_fn(tmp, $shl16(src, shift));
+                        } else if rem_bits == 0 {
+                            let src = $and_fn(raw, mask_w);
+                            let packed_word = $or_fn(tmp, $shl16(src, shift));
+                            // SAFETY: `output` holds `128 * W` bytes and `curr_word < W`.
+                            unsafe { $store_fn(output, 128 * curr_word, packed_word) };
+                        } else {
+                            let low_src = $and_fn(raw, $splat8(((1u16 << low_bits) - 1) as u8));
+                            let packed_word = $or_fn(tmp, $shl16(low_src, shift));
+                            // SAFETY: `output` holds `128 * W` bytes and `curr_word < W`.
+                            unsafe { $store_fn(output, 128 * curr_word, packed_word) };
+                            tmp = $and_fn($shr16(raw, low_bits), $splat8(((1u16 << rem_bits) - 1) as u8));
                         }
-                    });
-                }
+                    }
+                });
+            }
 
-                #[allow(unused_assignments)]
-                #[target_feature(enable = $feat)]
-                unsafe fn unpack_8_~W(input: *const u8, output: *mut MaybeUninit<u8>) {
-                    let mask_w = core::hint::black_box($splat8((1u8 << W) - 1));
-                    // SAFETY: `input` holds `128 * W` bytes (`W >= 1`) and `output` holds 1024 bytes.
-                    let mut src = unsafe { $load_fn(input, 0) };
-                    // SAFETY: `output` holds 1024 bytes.
-                    unsafe { $store_fn(output, 0, $and_fn(src, mask_w)) };
+            #[allow(unused_assignments)]
+            #[target_feature(enable = $feat)]
+            unsafe fn unpack_8_partial<const W: usize>(input: *const u8, output: *mut MaybeUninit<u8>) {
+                const { assert!(W > 0 && W < 8) };
+                let mask_w = core::hint::black_box($splat8((1u8 << W) - 1));
+                // SAFETY: `input` holds `128 * W` bytes (`W >= 1`) and `output` holds 1024 bytes.
+                let mut src = unsafe { $load_fn(input, 0) };
+                // SAFETY: `output` holds 1024 bytes.
+                unsafe { $store_fn(output, 0, $and_fn(src, mask_w)) };
 
-                    seq_macro::seq!(row in 1..8 {
-                        {
-                            const CURR_WORD: usize = (row * W) / 8;
-                            const NEXT_WORD: usize = ((row + 1) * W) / 8;
-                            const SHIFT: $imm_ty = ((row * W) % 8) as $imm_ty;
-                            const REM_BITS: usize = ((row + 1) * W) % 8;
-                            const CURRENT_BITS: usize = (W as usize).saturating_sub(REM_BITS);
-                            const CUR_SHIFT: $imm_ty = CURRENT_BITS as $imm_ty;
+                seq_macro::seq!(row in 1..8 {
+                    {
+                        let curr_word = (row * W) / 8;
+                        let next_word = ((row + 1) * W) / 8;
+                        let shift = (row * W) % 8;
+                        let rem_bits = ((row + 1) * W) % 8;
+                        let current_bits = W.saturating_sub(rem_bits);
 
-                            if NEXT_WORD == CURR_WORD {
-                                let elem = if SHIFT == 0 {
-                                    $and_fn(src, mask_w)
-                                } else {
-                                    $and_fn($shr16::<SHIFT>(src), mask_w)
-                                };
-                                // SAFETY: `output` holds 1024 bytes and `row * 128 + 128 <= 1024`.
-                                unsafe { $store_fn(output, row * 128, elem) };
-                            } else if REM_BITS == 0 {
-                                let elem = $and_fn($shr16::<SHIFT>(src), mask_w);
-                                // SAFETY: `output` holds 1024 bytes and `row * 128 + 128 <= 1024`.
-                                unsafe { $store_fn(output, row * 128, elem) };
-                                if NEXT_WORD < W {
-                                    // SAFETY: `input` holds `128 * W` bytes and `NEXT_WORD < W`.
-                                    src = unsafe { $load_fn(input, 128 * NEXT_WORD) };
-                                }
+                        if next_word == curr_word {
+                            let elem = if shift == 0 {
+                                $and_fn(src, mask_w)
                             } else {
-                                let low = $and_fn($shr16::<SHIFT>(src), $splat8(((1u16 << CURRENT_BITS) - 1) as u8));
-                                // SAFETY: `input` holds `128 * W` bytes and `NEXT_WORD < W` when `REM_BITS > 0`.
-                                src = unsafe { $load_fn(input, 128 * NEXT_WORD) };
-                                let high = $shl16::<CUR_SHIFT>($and_fn(src, $splat8(((1u16 << REM_BITS) - 1) as u8)));
-                                // SAFETY: `output` holds 1024 bytes and `row * 128 + 128 <= 1024`.
-                                unsafe { $store_fn(output, row * 128, $or_fn(low, high)) };
+                                $and_fn($shr16(src, shift), mask_w)
+                            };
+                            // SAFETY: `output` holds 1024 bytes and `row * 128 + 128 <= 1024`.
+                            unsafe { $store_fn(output, row * 128, elem) };
+                        } else if rem_bits == 0 {
+                            let elem = $and_fn($shr16(src, shift), mask_w);
+                            // SAFETY: `output` holds 1024 bytes and `row * 128 + 128 <= 1024`.
+                            unsafe { $store_fn(output, row * 128, elem) };
+                            if next_word < W {
+                                // SAFETY: `input` holds `128 * W` bytes and `next_word < W`.
+                                src = unsafe { $load_fn(input, 128 * next_word) };
                             }
+                        } else {
+                            let low = $and_fn($shr16(src, shift), $splat8(((1u16 << current_bits) - 1) as u8));
+                            // SAFETY: `input` holds `128 * W` bytes and `next_word < W` when `rem_bits > 0`.
+                            src = unsafe { $load_fn(input, 128 * next_word) };
+                            let high = $shl16($and_fn(src, $splat8(((1u16 << rem_bits) - 1) as u8)), current_bits);
+                            // SAFETY: `output` holds 1024 bytes and `row * 128 + 128 <= 1024`.
+                            unsafe { $store_fn(output, row * 128, $or_fn(low, high)) };
                         }
-                    });
-                }
-            });
+                    }
+                });
+            }
 
             #[target_feature(enable = $feat)]
             pub unsafe fn pack_u8(
@@ -206,7 +207,7 @@ macro_rules! impl_x86_backend {
                         #(
                             // SAFETY: Caller verified `input.len() == 1024`, `output.len() == 128 * W`,
                             // and target features match `$feat`.
-                            W => unsafe { pack_8_~W(input.as_ptr(), output.as_mut_ptr()) },
+                            W => unsafe { pack_8_partial::<W>(input.as_ptr(), output.as_mut_ptr()) },
                         )*
                         // SAFETY: Caller verified `input.len() == 1024` and `output.len() == 1024`.
                         8 => unsafe { pack_8_full(input.as_ptr(), output.as_mut_ptr()) },
@@ -227,7 +228,7 @@ macro_rules! impl_x86_backend {
                         #(
                             // SAFETY: Caller verified `input.len() == 128 * W`, `output.len() == 1024`,
                             // and target features match `$feat`.
-                            W => unsafe { unpack_8_~W(input.as_ptr(), output.as_mut_ptr()) },
+                            W => unsafe { unpack_8_partial::<W>(input.as_ptr(), output.as_mut_ptr()) },
                         )*
                         // SAFETY: Caller verified `input.len() == 1024` and `output.len() == 1024`.
                         8 => unsafe { unpack_8_full(input.as_ptr(), output.as_mut_ptr()) },
@@ -250,8 +251,8 @@ macro_rules! impl_x86_backend {
                     $unpack_fn:ident,
                     $pack_full:ident,
                     $unpack_full:ident,
-                    $pack_prefix:ident,
-                    $unpack_prefix:ident
+                    $pack_partial:ident,
+                    $unpack_partial:ident
                 ) => {
                     #[target_feature(enable = $feat)]
                     unsafe fn $pack_full(input: *const $ty, output: *mut MaybeUninit<$ty>) {
@@ -277,93 +278,91 @@ macro_rules! impl_x86_backend {
                         });
                     }
 
-                    seq_macro::seq!(W in 1..$bits {
-                        #[allow(unused_assignments)]
-                        #[target_feature(enable = $feat)]
-                        unsafe fn $pack_prefix~W(input: *const $ty, output: *mut MaybeUninit<$ty>) {
-                            let mask_w = core::hint::black_box($splat(((1 as $ty) << W) - 1));
-                            // SAFETY: `input` holds 1024 elements.
-                            let mut tmp = $and_fn(unsafe { $load_fn(input, 0) }, mask_w);
+                    #[allow(unused_assignments)]
+                    #[target_feature(enable = $feat)]
+                    unsafe fn $pack_partial<const W: usize>(input: *const $ty, output: *mut MaybeUninit<$ty>) {
+                        const { assert!(W > 0 && W < $bits) };
+                        let mask_w = core::hint::black_box($splat(((1 as $ty) << W) - 1));
+                        // SAFETY: `input` holds 1024 elements.
+                        let mut tmp = $and_fn(unsafe { $load_fn(input, 0) }, mask_w);
 
-                            seq_macro::seq!(row in 1..$bits {
-                                {
-                                    const CURR_WORD: usize = (row * W) / $bits;
-                                    const NEXT_WORD: usize = ((row + 1) * W) / $bits;
-                                    const SHIFT: $imm_ty = ((row * W) % $bits) as $imm_ty;
-                                    const REM_BITS: usize = ((row + 1) * W) % $bits;
-                                    const LOW_SHIFT: $imm_ty =
-                                        (W as usize).saturating_sub(REM_BITS) as $imm_ty;
+                        seq_macro::seq!(row in 1..$bits {
+                            {
+                                let curr_word = (row * W) / $bits;
+                                let next_word = ((row + 1) * W) / $bits;
+                                let shift = (row * W) % $bits;
+                                let rem_bits = ((row + 1) * W) % $bits;
+                                let low_shift = W.saturating_sub(rem_bits);
 
-                                    // SAFETY: `input` holds 1024 elements and `row_base(row) + $lanes <= 1024`.
-                                    let raw = unsafe { $load_fn(input, row_base(row)) };
-                                    if SHIFT == 0 {
-                                        tmp = $and_fn(raw, mask_w);
-                                    } else if NEXT_WORD == CURR_WORD {
-                                        let src = $and_fn(raw, mask_w);
-                                        tmp = $or_fn(tmp, $shl::<SHIFT>(src));
-                                    } else if REM_BITS == 0 {
-                                        // `SHIFT + W == $bits`: left shift naturally discards any bits `>= W`.
-                                        let packed_word = $or_fn(tmp, $shl::<SHIFT>(raw));
-                                        // SAFETY: `output` holds `$lanes * W` elements and `CURR_WORD < W`.
-                                        unsafe { $store_fn(output, $lanes * CURR_WORD, packed_word) };
-                                    } else {
-                                        let src = $and_fn(raw, mask_w);
-                                        let packed_word = $or_fn(tmp, $shl::<SHIFT>(src));
-                                        // SAFETY: `output` holds `$lanes * W` elements and `CURR_WORD < W`.
-                                        unsafe { $store_fn(output, $lanes * CURR_WORD, packed_word) };
-                                        tmp = $shr::<LOW_SHIFT>(src);
-                                    }
+                                // SAFETY: `input` holds 1024 elements and `row_base(row) + $lanes <= 1024`.
+                                let raw = unsafe { $load_fn(input, row_base(row)) };
+                                if shift == 0 {
+                                    tmp = $and_fn(raw, mask_w);
+                                } else if next_word == curr_word {
+                                    let src = $and_fn(raw, mask_w);
+                                    tmp = $or_fn(tmp, $shl(src, shift));
+                                } else if rem_bits == 0 {
+                                    // `shift + W == $bits`: left shift naturally discards any bits `>= W`.
+                                    let packed_word = $or_fn(tmp, $shl(raw, shift));
+                                    // SAFETY: `output` holds `$lanes * W` elements and `curr_word < W`.
+                                    unsafe { $store_fn(output, $lanes * curr_word, packed_word) };
+                                } else {
+                                    let src = $and_fn(raw, mask_w);
+                                    let packed_word = $or_fn(tmp, $shl(src, shift));
+                                    // SAFETY: `output` holds `$lanes * W` elements and `curr_word < W`.
+                                    unsafe { $store_fn(output, $lanes * curr_word, packed_word) };
+                                    tmp = $shr(src, low_shift);
                                 }
-                            });
-                        }
+                            }
+                        });
+                    }
 
-                        #[allow(unused_assignments)]
-                        #[target_feature(enable = $feat)]
-                        unsafe fn $unpack_prefix~W(input: *const $ty, output: *mut MaybeUninit<$ty>) {
-                            let mask_w = core::hint::black_box($splat(((1 as $ty) << W) - 1));
-                            // SAFETY: `input` holds `$lanes * W` elements (`W >= 1`) and `output` holds 1024.
-                            let mut src = unsafe { $load_fn(input, 0) };
-                            // SAFETY: `output` holds 1024 elements.
-                            unsafe { $store_fn(output, 0, $and_fn(src, mask_w)) };
+                    #[allow(unused_assignments)]
+                    #[target_feature(enable = $feat)]
+                    unsafe fn $unpack_partial<const W: usize>(input: *const $ty, output: *mut MaybeUninit<$ty>) {
+                        const { assert!(W > 0 && W < $bits) };
+                        let mask_w = core::hint::black_box($splat(((1 as $ty) << W) - 1));
+                        // SAFETY: `input` holds `$lanes * W` elements (`W >= 1`) and `output` holds 1024.
+                        let mut src = unsafe { $load_fn(input, 0) };
+                        // SAFETY: `output` holds 1024 elements.
+                        unsafe { $store_fn(output, 0, $and_fn(src, mask_w)) };
 
-                            seq_macro::seq!(row in 1..$bits {
-                                {
-                                    const CURR_WORD: usize = (row * W) / $bits;
-                                    const NEXT_WORD: usize = ((row + 1) * W) / $bits;
-                                    const SHIFT: $imm_ty = ((row * W) % $bits) as $imm_ty;
-                                    const REM_BITS: usize = ((row + 1) * W) % $bits;
-                                    const CUR_SHIFT: $imm_ty =
-                                        (W as usize).saturating_sub(REM_BITS) as $imm_ty;
+                        seq_macro::seq!(row in 1..$bits {
+                            {
+                                let curr_word = (row * W) / $bits;
+                                let next_word = ((row + 1) * W) / $bits;
+                                let shift = (row * W) % $bits;
+                                let rem_bits = ((row + 1) * W) % $bits;
+                                let cur_shift = W.saturating_sub(rem_bits);
 
-                                    if NEXT_WORD == CURR_WORD {
-                                        let elem = if SHIFT == 0 {
-                                            $and_fn(src, mask_w)
-                                        } else {
-                                            $and_fn($shr::<SHIFT>(src), mask_w)
-                                        };
-                                        // SAFETY: `output` holds 1024 elements and `row_base(row) + $lanes <= 1024`.
-                                        unsafe { $store_fn(output, row_base(row), elem) };
-                                    } else if REM_BITS == 0 {
-                                        // `SHIFT + W == $bits`: logical right shift leaves exact `W` low bits.
-                                        let elem = $shr::<SHIFT>(src);
-                                        // SAFETY: `output` holds 1024 elements and `row_base(row) + $lanes <= 1024`.
-                                        unsafe { $store_fn(output, row_base(row), elem) };
-                                        if NEXT_WORD < W {
-                                            // SAFETY: `input` holds `$lanes * W` elements and `NEXT_WORD < W`.
-                                            src = unsafe { $load_fn(input, $lanes * NEXT_WORD) };
-                                        }
+                                if next_word == curr_word {
+                                    let elem = if shift == 0 {
+                                        $and_fn(src, mask_w)
                                     } else {
-                                        let low = $shr::<SHIFT>(src);
-                                        // SAFETY: `input` holds `$lanes * W` elements and `NEXT_WORD < W` when `REM_BITS > 0`.
-                                        src = unsafe { $load_fn(input, $lanes * NEXT_WORD) };
-                                        let high = $and_fn($shl::<CUR_SHIFT>(src), mask_w);
-                                        // SAFETY: `output` holds 1024 elements and `row_base(row) + $lanes <= 1024`.
-                                        unsafe { $store_fn(output, row_base(row), $or_fn(low, high)) };
+                                        $and_fn($shr(src, shift), mask_w)
+                                    };
+                                    // SAFETY: `output` holds 1024 elements and `row_base(row) + $lanes <= 1024`.
+                                    unsafe { $store_fn(output, row_base(row), elem) };
+                                } else if rem_bits == 0 {
+                                    // `shift + W == $bits`: logical right shift leaves exact `W` low bits.
+                                    let elem = $shr(src, shift);
+                                    // SAFETY: `output` holds 1024 elements and `row_base(row) + $lanes <= 1024`.
+                                    unsafe { $store_fn(output, row_base(row), elem) };
+                                    if next_word < W {
+                                        // SAFETY: `input` holds `$lanes * W` elements and `next_word < W`.
+                                        src = unsafe { $load_fn(input, $lanes * next_word) };
                                     }
+                                } else {
+                                    let low = $shr(src, shift);
+                                    // SAFETY: `input` holds `$lanes * W` elements and `next_word < W` when `rem_bits > 0`.
+                                    src = unsafe { $load_fn(input, $lanes * next_word) };
+                                    let high = $and_fn($shl(src, cur_shift), mask_w);
+                                    // SAFETY: `output` holds 1024 elements and `row_base(row) + $lanes <= 1024`.
+                                    unsafe { $store_fn(output, row_base(row), $or_fn(low, high)) };
                                 }
-                            });
-                        }
-                    });
+                            }
+                        });
+                    }
 
                     #[target_feature(enable = $feat)]
                     pub unsafe fn $pack_fn(
@@ -377,7 +376,7 @@ macro_rules! impl_x86_backend {
                                 #(
                                     // SAFETY: Caller verified `input.len() == 1024`, `output.len() == $lanes * W`,
                                     // and target features match `$feat`.
-                                    W => unsafe { $pack_prefix~W(input.as_ptr(), output.as_mut_ptr()) },
+                                    W => unsafe { $pack_partial::<W>(input.as_ptr(), output.as_mut_ptr()) },
                                 )*
                                 // SAFETY: Caller verified `input.len() == 1024` and `output.len() == 1024`.
                                 $bits => unsafe { $pack_full(input.as_ptr(), output.as_mut_ptr()) },
@@ -398,7 +397,7 @@ macro_rules! impl_x86_backend {
                                 #(
                                     // SAFETY: Caller verified `input.len() == $lanes * W`, `output.len() == 1024`,
                                     // and target features match `$feat`.
-                                    W => unsafe { $unpack_prefix~W(input.as_ptr(), output.as_mut_ptr()) },
+                                    W => unsafe { $unpack_partial::<W>(input.as_ptr(), output.as_mut_ptr()) },
                                 )*
                                 // SAFETY: Caller verified `input.len() == 1024` and `output.len() == 1024`.
                                 $bits => unsafe { $unpack_full(input.as_ptr(), output.as_mut_ptr()) },
@@ -420,8 +419,8 @@ macro_rules! impl_x86_backend {
                 unpack_u16,
                 pack_16_full,
                 unpack_16_full,
-                pack_16_,
-                unpack_16_
+                pack_16_partial,
+                unpack_16_partial
             );
             impl_word_type!(
                 u32,
@@ -434,8 +433,8 @@ macro_rules! impl_x86_backend {
                 unpack_u32,
                 pack_32_full,
                 unpack_32_full,
-                pack_32_,
-                unpack_32_
+                pack_32_partial,
+                unpack_32_partial
             );
             impl_word_type!(
                 u64,
@@ -448,8 +447,8 @@ macro_rules! impl_x86_backend {
                 unpack_u64,
                 pack_64_full,
                 unpack_64_full,
-                pack_64_,
-                unpack_64_
+                pack_64_partial,
+                unpack_64_partial
             );
         }
     };
@@ -527,56 +526,44 @@ fn splat64_512(m: u64) -> Row512 {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
-fn shl16_512<const IMM: u32>(a: Row512) -> Row512 {
-    [
-        _mm512_slli_epi16::<IMM>(a[0]),
-        _mm512_slli_epi16::<IMM>(a[1]),
-    ]
+fn shl16_512(a: Row512, count: usize) -> Row512 {
+    let count = _mm_cvtsi64_si128(count as i64);
+    [_mm512_sll_epi16(a[0], count), _mm512_sll_epi16(a[1], count)]
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
-fn shr16_512<const IMM: u32>(a: Row512) -> Row512 {
-    [
-        _mm512_srli_epi16::<IMM>(a[0]),
-        _mm512_srli_epi16::<IMM>(a[1]),
-    ]
+fn shr16_512(a: Row512, count: usize) -> Row512 {
+    let count = _mm_cvtsi64_si128(count as i64);
+    [_mm512_srl_epi16(a[0], count), _mm512_srl_epi16(a[1], count)]
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
-fn shl32_512<const IMM: u32>(a: Row512) -> Row512 {
-    [
-        _mm512_slli_epi32::<IMM>(a[0]),
-        _mm512_slli_epi32::<IMM>(a[1]),
-    ]
+fn shl32_512(a: Row512, count: usize) -> Row512 {
+    let count = _mm_cvtsi64_si128(count as i64);
+    [_mm512_sll_epi32(a[0], count), _mm512_sll_epi32(a[1], count)]
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
-fn shr32_512<const IMM: u32>(a: Row512) -> Row512 {
-    [
-        _mm512_srli_epi32::<IMM>(a[0]),
-        _mm512_srli_epi32::<IMM>(a[1]),
-    ]
+fn shr32_512(a: Row512, count: usize) -> Row512 {
+    let count = _mm_cvtsi64_si128(count as i64);
+    [_mm512_srl_epi32(a[0], count), _mm512_srl_epi32(a[1], count)]
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
-fn shl64_512<const IMM: u32>(a: Row512) -> Row512 {
-    [
-        _mm512_slli_epi64::<IMM>(a[0]),
-        _mm512_slli_epi64::<IMM>(a[1]),
-    ]
+fn shl64_512(a: Row512, count: usize) -> Row512 {
+    let count = _mm_cvtsi64_si128(count as i64);
+    [_mm512_sll_epi64(a[0], count), _mm512_sll_epi64(a[1], count)]
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
-fn shr64_512<const IMM: u32>(a: Row512) -> Row512 {
-    [
-        _mm512_srli_epi64::<IMM>(a[0]),
-        _mm512_srli_epi64::<IMM>(a[1]),
-    ]
+fn shr64_512(a: Row512, count: usize) -> Row512 {
+    let count = _mm_cvtsi64_si128(count as i64);
+    [_mm512_srl_epi64(a[0], count), _mm512_srl_epi64(a[1], count)]
 }
 
 // --- AVX2 row primitives (`[__m256i; 4]` = 128 bytes) ---
@@ -663,74 +650,79 @@ fn splat64_256(m: u64) -> Row256 {
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn shl16_256<const IMM: i32>(a: Row256) -> Row256 {
+fn shl16_256(a: Row256, count: usize) -> Row256 {
+    let count = _mm_cvtsi64_si128(count as i64);
     [
-        _mm256_slli_epi16::<IMM>(a[0]),
-        _mm256_slli_epi16::<IMM>(a[1]),
-        _mm256_slli_epi16::<IMM>(a[2]),
-        _mm256_slli_epi16::<IMM>(a[3]),
+        _mm256_sll_epi16(a[0], count),
+        _mm256_sll_epi16(a[1], count),
+        _mm256_sll_epi16(a[2], count),
+        _mm256_sll_epi16(a[3], count),
     ]
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn shr16_256<const IMM: i32>(a: Row256) -> Row256 {
+fn shr16_256(a: Row256, count: usize) -> Row256 {
+    let count = _mm_cvtsi64_si128(count as i64);
     [
-        _mm256_srli_epi16::<IMM>(a[0]),
-        _mm256_srli_epi16::<IMM>(a[1]),
-        _mm256_srli_epi16::<IMM>(a[2]),
-        _mm256_srli_epi16::<IMM>(a[3]),
+        _mm256_srl_epi16(a[0], count),
+        _mm256_srl_epi16(a[1], count),
+        _mm256_srl_epi16(a[2], count),
+        _mm256_srl_epi16(a[3], count),
     ]
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn shl32_256<const IMM: i32>(a: Row256) -> Row256 {
+fn shl32_256(a: Row256, count: usize) -> Row256 {
+    let count = _mm_cvtsi64_si128(count as i64);
     [
-        _mm256_slli_epi32::<IMM>(a[0]),
-        _mm256_slli_epi32::<IMM>(a[1]),
-        _mm256_slli_epi32::<IMM>(a[2]),
-        _mm256_slli_epi32::<IMM>(a[3]),
+        _mm256_sll_epi32(a[0], count),
+        _mm256_sll_epi32(a[1], count),
+        _mm256_sll_epi32(a[2], count),
+        _mm256_sll_epi32(a[3], count),
     ]
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn shr32_256<const IMM: i32>(a: Row256) -> Row256 {
+fn shr32_256(a: Row256, count: usize) -> Row256 {
+    let count = _mm_cvtsi64_si128(count as i64);
     [
-        _mm256_srli_epi32::<IMM>(a[0]),
-        _mm256_srli_epi32::<IMM>(a[1]),
-        _mm256_srli_epi32::<IMM>(a[2]),
-        _mm256_srli_epi32::<IMM>(a[3]),
+        _mm256_srl_epi32(a[0], count),
+        _mm256_srl_epi32(a[1], count),
+        _mm256_srl_epi32(a[2], count),
+        _mm256_srl_epi32(a[3], count),
     ]
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn shl64_256<const IMM: i32>(a: Row256) -> Row256 {
+fn shl64_256(a: Row256, count: usize) -> Row256 {
+    let count = _mm_cvtsi64_si128(count as i64);
     [
-        _mm256_slli_epi64::<IMM>(a[0]),
-        _mm256_slli_epi64::<IMM>(a[1]),
-        _mm256_slli_epi64::<IMM>(a[2]),
-        _mm256_slli_epi64::<IMM>(a[3]),
+        _mm256_sll_epi64(a[0], count),
+        _mm256_sll_epi64(a[1], count),
+        _mm256_sll_epi64(a[2], count),
+        _mm256_sll_epi64(a[3], count),
     ]
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn shr64_256<const IMM: i32>(a: Row256) -> Row256 {
+fn shr64_256(a: Row256, count: usize) -> Row256 {
+    let count = _mm_cvtsi64_si128(count as i64);
     [
-        _mm256_srli_epi64::<IMM>(a[0]),
-        _mm256_srli_epi64::<IMM>(a[1]),
-        _mm256_srli_epi64::<IMM>(a[2]),
-        _mm256_srli_epi64::<IMM>(a[3]),
+        _mm256_srl_epi64(a[0], count),
+        _mm256_srl_epi64(a[1], count),
+        _mm256_srl_epi64(a[2], count),
+        _mm256_srl_epi64(a[3], count),
     ]
 }
 
 impl_x86_backend!(
     mod_name: avx512,
     feature: "avx512f,avx512bw,avx512vl",
-    imm_ty: u32,
     load_fn: load512,
     store_fn: store512,
     and_fn: and512,
@@ -750,7 +742,6 @@ impl_x86_backend!(
 impl_x86_backend!(
     mod_name: avx2,
     feature: "avx2",
-    imm_ty: i32,
     load_fn: load256,
     store_fn: store256,
     and_fn: and256,

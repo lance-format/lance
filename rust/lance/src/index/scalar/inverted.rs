@@ -86,9 +86,13 @@ pub(crate) fn covering_training_params(
             .map(|&id| {
                 dataset
                     .schema()
-                    .field_by_id(id)
+                    .fields
+                    .iter()
+                    .find(|field| field.id == id)
                     .map(|field| &field.name)
-                    .ok_or_else(|| Error::invalid_input(format!("no covering field {id}")))
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!("no top-level covering field {id}"))
+                    })
             })
             .collect::<Result<Vec<_>>>()?;
         let mut json: serde_json::Value =
@@ -1678,22 +1682,15 @@ async fn uncached_index_store_for_existing(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<Arc<dyn IndexStore>> {
-    let index_dir = dataset
-        .indice_files_dir(segment)?
-        .join(segment.uuid.to_string());
-    let format_version = crate::dataset::index::dataset_format_version(dataset);
-    let storage = dataset.storage_for_index(segment).await?;
-    let store = LanceIndexStore::with_format_version(
-        storage,
-        index_dir,
-        Arc::new(LanceCache::no_cache()),
-        format_version,
-    );
-    Ok(Arc::new(
-        store
-            .with_file_sizes(segment.file_size_map())
-            .with_file_metadata_sizes(segment.file_metadata_size_map()),
-    ))
+    Ok(Arc::new(uncached_fts_store(dataset, segment, None).await?))
+}
+
+pub(super) async fn uncached_fts_store(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    shared: Option<&crate::dataset::index::IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    crate::dataset::index::open_uncached_index_store(dataset, segment, shared).await
 }
 
 /// Open an FTS segment solely to read reference training parameters and update
@@ -2804,12 +2801,20 @@ mod tests {
             std::fs::rename(dir.std_path().join("data"), dir.std_path().join("offline")).unwrap();
         }
         let coordinator = Dataset::open(&uri).await.unwrap();
+        let first_uuid = sources[0].uuid;
         let progress = Arc::new(RecordingProgress::default());
         let merged = coordinator
-            .merge_existing_index_segments_with_fts_progress(sources, progress.clone())
+            .merge_existing_index_segments_with_options(
+                sources,
+                &crate::index::MergeIndexSegmentsOptions::default().with_progress(progress.clone()),
+            )
             .await
             .unwrap();
         let events = progress.recorded_events();
+        if input_count == 1 && !delete_after_build && !missing_population {
+            assert_eq!(merged.uuid, first_uuid);
+            assert!(events.is_empty());
+        }
         let completed = |expected: &str| {
             events
                 .iter()
@@ -3108,8 +3113,10 @@ mod tests {
             RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(texts)]).unwrap()
         };
 
-        // Write fragment 0 with enough unique tokens to force >= 2 partitions at 1 MiB.
-        let batch0 = make_batch(0, 600);
+        // 200 documents of unique tokens force at least two partitions at
+        // 1 MiB, the smallest public limit; byte-sized limits are unit-tested
+        // in lance-index.
+        let batch0 = make_batch(0, 200);
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch0.clone())], batch0.schema()),
             dir.as_str(),
@@ -3146,7 +3153,7 @@ mod tests {
         );
 
         // Append fragment 1 and create a second segment via optimize append.
-        let batch1 = make_batch(600, 100);
+        let batch1 = make_batch(200, 20);
         dataset
             .append(
                 RecordBatchIterator::new(vec![Ok(batch1.clone())], batch1.schema()),
@@ -3186,7 +3193,7 @@ mod tests {
 
         // 2. Test `optimize_indices` merging both segments + a newly appended fragment
         //    also leaves `index_cache` free of FTS segment/partition entries.
-        let batch2 = make_batch(700, 50);
+        let batch2 = make_batch(220, 10);
         dataset
             .append(
                 RecordBatchIterator::new(vec![Ok(batch2.clone())], batch2.schema()),
@@ -3241,7 +3248,7 @@ mod tests {
         }
 
         let hits = fts_hits_by_id(&dataset, "text", "sharedanchor").await;
-        assert_eq!(hits.len(), 750);
+        assert_eq!(hits.len(), 230);
     }
 
     #[derive(Debug, Clone)]

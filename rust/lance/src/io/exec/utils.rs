@@ -7,7 +7,9 @@ use crate::datatypes::Schema as LanceSchema;
 use lance_datafusion::utils::{
     BYTES_READ_METRIC, ExecutionPlanMetricsSetExt, INDEX_CACHE_HITS_METRIC,
     INDEX_CACHE_MISSES_METRIC, INDEX_COMPARISONS_METRIC, INDICES_LOADED_METRIC, IOPS_METRIC,
-    PARTS_LOADED_METRIC, REQUESTS_METRIC, SCALAR_INDEX_EVALUATIONS_METRIC,
+    PARTS_LOADED_METRIC, READ_BODY_TIME_METRIC, READ_MAX_GAP_TIME_NS_METRIC,
+    READ_MAX_TIME_NS_METRIC, READ_RESPONSE_TIME_METRIC, REQUESTS_METRIC,
+    SCALAR_INDEX_EVALUATIONS_METRIC,
 };
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_index::metrics::{IndexTiming, MetricsCollector};
@@ -18,9 +20,11 @@ use pin_project::pin_project;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Schema, SchemaRef};
@@ -44,6 +48,7 @@ use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance_arrow::DataTypeExt as _;
 use lance_core::error::{CloneableResult, Error};
 use lance_core::utils::futures::{Capacity, SharedStreamExt};
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{ROW_ADDR, ROW_ID, Result};
 use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
 use tracing::Instrument;
@@ -1101,14 +1106,13 @@ impl SelectionVectorToPrefilter {
         let (result, covered) =
             IndexExprResult::deserialize_with_legacy_domain(&batch, legacy_domain)?;
         let is_exact = result.is_exact();
+        let live = self.dataset.load_fragment_bitmap().await?;
         let upper = match result.domain {
             MaskDomain::RowAddress => prefilter_upper_in_coverage(result.upper, &covered),
             // Match prefilter_upper_in_coverage: restrict only allow lists.
             // Block lists keep all exclusions, even outside the covered fragments.
             MaskDomain::RowId
-                if !self.is_union
-                    && result.upper.allow_list().is_some()
-                    && covered != **self.dataset.fragment_bitmap() =>
+                if !self.is_union && result.upper.allow_list().is_some() && covered != *live =>
             {
                 let selection =
                     PrefilterUnionExec::selection(self.dataset, covered, MaskDomain::RowId).await?;
@@ -1531,6 +1535,55 @@ impl IoMetrics {
     }
 }
 
+/// Where the reads of one index search operator spent their time in a cloud store.
+///
+/// These are the reads `iops` counts: of index files, and of data files for the
+/// operators that take rows from them. The exception is an index join's scan of
+/// uncovered rows, which adds its counts but not its timings.
+///
+/// Recorded as each download ends, so they survive a search that is cancelled.
+#[derive(Debug)]
+struct ReadTimings {
+    response_time: Time,
+    body_time: Time,
+    max_time_ns: Gauge,
+    max_gap_time_ns: Gauge,
+}
+
+impl ReadTimings {
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        Self {
+            response_time: metrics.new_time(READ_RESPONSE_TIME_METRIC, partition),
+            body_time: metrics.new_time(READ_BODY_TIME_METRIC, partition),
+            max_time_ns: metrics.new_gauge(READ_MAX_TIME_NS_METRIC, partition),
+            max_gap_time_ns: metrics.new_gauge(READ_MAX_GAP_TIME_NS_METRIC, partition),
+        }
+    }
+}
+
+impl IoStatsRecorder for ReadTimings {
+    /// Requests are counted by the `IoStats` that forwards to this recorder.
+    fn record_request(&self, _ranges: &[Range<u64>]) {}
+
+    fn records_cloud_reader_attempts(&self) -> bool {
+        true
+    }
+
+    fn record_cloud_read_timing(
+        &self,
+        response_time: Duration,
+        body_time: Duration,
+        longest_gap: Duration,
+    ) {
+        let as_ns = |time: Duration| usize::try_from(time.as_nanos()).unwrap_or(usize::MAX);
+        self.response_time.add_duration(response_time);
+        self.body_time.add_duration(body_time);
+        self.max_time_ns
+            .set_max(as_ns(response_time.saturating_add(body_time)));
+        self.max_gap_time_ns.set_max(as_ns(longest_gap));
+    }
+}
+
 #[derive(Clone)]
 pub struct IndexMetrics {
     selected_segments: Option<Arc<Mutex<BTreeSet<String>>>>,
@@ -1570,7 +1623,7 @@ impl IndexMetrics {
             index_comparisons: metrics.new_count(INDEX_COMPARISONS_METRIC, partition),
             index_cache_hits: metrics.new_count(INDEX_CACHE_HITS_METRIC, partition),
             index_cache_misses: metrics.new_count(INDEX_CACHE_MISSES_METRIC, partition),
-            io_stats: IoStats::new(),
+            io_stats: IoStats::with_recorder(Arc::new(ReadTimings::new(metrics, partition))),
             io_metrics: IoMetrics::new(metrics, partition),
             read_budget: None,
         }
@@ -1685,7 +1738,7 @@ fn carries_blob_payload(emitted: &arrow_schema::Fields, dataset: &[LanceField]) 
 }
 
 /// Whether `lance` or any of its children is a blob field.
-fn holds_a_blob(lance: &LanceField) -> bool {
+pub(crate) fn holds_a_blob(lance: &LanceField) -> bool {
     lance.is_blob() || lance.children.iter().any(holds_a_blob)
 }
 

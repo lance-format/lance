@@ -20,13 +20,14 @@ use crate::index::remap::remap_index;
 use crate::index::scalar::{IndexDetails, infer_scalar_index_details};
 use arrow_schema::DataType;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::cache::LanceCache;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, is_system_index};
-use lance_io::storage::Storage;
+use lance_io::storage::{Path, Storage};
 use lance_table::format::IndexMetadata;
 use lance_table::transaction::RewriteGroup;
 use serde::{Deserialize, Serialize};
@@ -550,6 +551,34 @@ pub(crate) async fn open_index_store(
             .metadata_cache
             .file_metadata_cache(&index_dir),
     );
+    open_index_store_with_cache(dataset, index, index_dir, cache, shared).await
+}
+
+pub(crate) async fn open_uncached_index_store(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    let index_dir = dataset
+        .indice_files_dir(index)?
+        .join(index.uuid.to_string());
+    open_index_store_with_cache(
+        dataset,
+        index,
+        index_dir,
+        Arc::new(LanceCache::no_cache()),
+        shared,
+    )
+    .await
+}
+
+async fn open_index_store_with_cache(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    index_dir: Path,
+    cache: Arc<LanceCache>,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
     let format_version = dataset_format_version(dataset);
     let storage = dataset.storage_for_index(index).await?;
     let store = if let Some(shared) = shared {

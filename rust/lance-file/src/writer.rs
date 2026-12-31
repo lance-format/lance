@@ -7,6 +7,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
+use lance_io::spill::SpillStore;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use prost::Message;
@@ -238,6 +239,21 @@ impl FileWriter {
             Self::V2_3(writer) => {
                 Self::V2_3(Box::new((*writer).with_page_metadata_spill(storage, path)))
             }
+        }
+    }
+
+    /// Flush buffered page metadata into `spill_store` once in-memory page
+    /// metadata reaches the spill threshold (256 KiB).
+    #[doc(hidden)]
+    pub async fn spill_page_metadata_if_needed(
+        &mut self,
+        spill_store: &dyn SpillStore,
+    ) -> Result<()> {
+        match self {
+            Self::V2_0(writer) => writer.spill_page_metadata_if_needed(spill_store).await,
+            Self::V2_1(writer) => writer.spill_page_metadata_if_needed(spill_store).await,
+            Self::V2_2(writer) => writer.spill_page_metadata_if_needed(spill_store).await,
+            Self::V2_3(writer) => writer.spill_page_metadata_if_needed(spill_store).await,
         }
     }
 

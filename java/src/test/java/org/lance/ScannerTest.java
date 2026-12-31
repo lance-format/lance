@@ -208,6 +208,26 @@ public class ScannerTest {
     }
   }
 
+  private static void assertProjectedIds(Scanner scanner, int totalRows, int batchRows)
+      throws IOException {
+    try (ArrowReader reader = scanner.scanBatches()) {
+      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+      assertEquals(
+          List.of(Field.nullable("id", new ArrowType.Int(32, true))), root.getSchema().getFields());
+      IntVector ids = (IntVector) root.getVector("id");
+      int index = 0;
+      while (reader.loadNextBatch()) {
+        assertEquals(batchRows, root.getRowCount());
+        assertEquals(root.getRowCount(), ids.getValueCount());
+        for (int i = 0; i < root.getRowCount(); i++) {
+          assertEquals(index, ids.get(i));
+          index++;
+        }
+      }
+      assertEquals(totalRows, index);
+    }
+  }
+
   @Test
   void testDatasetScannerColumns(@TempDir Path tempDir) throws Exception {
     String datasetPath = tempDir.resolve("dataset_scanner_columns").toString();
@@ -224,22 +244,7 @@ public class ScannerTest {
                     .batchSize(batchRows)
                     .columns(Arrays.asList("id"))
                     .build())) {
-          try (ArrowReader reader = scanner.scanBatches()) {
-            VectorSchemaRoot root = reader.getVectorSchemaRoot();
-            int index = 0;
-            while (reader.loadNextBatch()) {
-              List<FieldVector> fieldVectors = root.getFieldVectors();
-              assertEquals(1, fieldVectors.size());
-              FieldVector fieldVector = fieldVectors.get(0);
-              assertEquals(ArrowType.ArrowTypeID.Int, fieldVector.getField().getType().getTypeID());
-              assertEquals(batchRows, fieldVector.getValueCount());
-              IntVector vector = (IntVector) fieldVector;
-              for (int i = 0; i < batchRows; i++) {
-                assertEquals(index, vector.get(i));
-                index++;
-              }
-            }
-          }
+          assertProjectedIds(scanner, totalRows, batchRows);
         }
       }
     }
@@ -836,22 +841,7 @@ public class ScannerTest {
                     .batchSize(batchRows)
                     .columns(Arrays.asList("id"))
                     .build())) {
-          try (ArrowReader reader = scanner.scanBatches()) {
-            VectorSchemaRoot root = reader.getVectorSchemaRoot();
-            int index = 0;
-            while (reader.loadNextBatch()) {
-              List<FieldVector> fieldVectors = root.getFieldVectors();
-              assertEquals(1, fieldVectors.size());
-              FieldVector fieldVector = fieldVectors.get(0);
-              assertEquals(ArrowType.ArrowTypeID.Int, fieldVector.getField().getType().getTypeID());
-              assertEquals(batchRows, fieldVector.getValueCount());
-              IntVector vector = (IntVector) fieldVector;
-              for (int i = 0; i < batchRows; i++) {
-                assertEquals(index, vector.get(i));
-                index++;
-              }
-            }
-          }
+          assertProjectedIds(scanner, totalRows, batchRows);
         }
       }
     }
@@ -1104,51 +1094,26 @@ public class ScannerTest {
         ScanOptions.Builder scanOptionBuilder = new ScanOptions.Builder();
         scanOptionBuilder
             .columns(Arrays.asList("name", "id"))
+            .batchSize(3)
             .limit(10)
             .setColumnOrderings(columnOrderings);
         ScanOptions scanOptions = scanOptionBuilder.build();
-        try (Scanner scanner = dataset.newScan(scanOptions)) {
-          try (ArrowReader reader = scanner.scanBatches()) {
-            while (reader.loadNextBatch()) {
-              List<FieldVector> fieldVectors = reader.getVectorSchemaRoot().getFieldVectors();
-              VarCharVector nameVector = (VarCharVector) fieldVectors.get(0);
-              /* dataset context
-               * i: |  id   | name | :i
-               * 1: |  1    |  P0  | :0
-               * 2: | null  |  P1  | :1
-               * 3: |  2    |  P2  | :2
-               * 5: | null  |  P3  | :3
-               * 4: |  2    |  P3  | :4
-               * 7: |  4    |  P4  | :5
-               * 9: |  5    |  P5  | :6
-               * 8: |  4    |  P5  | :7
-               * 6: |  3    | null | :8
-               * 0: |  0    | null | :9
-               */
-              assertEquals("P0", new String(nameVector.get(0)));
-              assertEquals("P1", new String(nameVector.get(1)));
-              assertEquals("P2", new String(nameVector.get(2)));
-              assertEquals("P3", new String(nameVector.get(3)));
-              assertEquals("P3", new String(nameVector.get(4)));
-              assertEquals("P4", new String(nameVector.get(5)));
-              assertEquals("P5", new String(nameVector.get(6)));
-              assertEquals("P5", new String(nameVector.get(7)));
-              assertTrue(nameVector.isNull(8));
-              assertTrue(nameVector.isNull(9));
-
-              IntVector idVector = (IntVector) fieldVectors.get(1);
-              assertEquals(1, idVector.get(0));
-              assertTrue(idVector.isNull(1));
-              assertEquals(2, idVector.get(2));
-              assertTrue(idVector.isNull(3));
-              assertEquals(2, idVector.get(4));
-              assertEquals(4, idVector.get(5));
-              assertEquals(5, idVector.get(6));
-              assertEquals(4, idVector.get(7));
-              assertEquals(3, idVector.get(8));
-              assertEquals(0, idVector.get(9));
+        try (Scanner scanner = dataset.newScan(scanOptions);
+            ArrowReader reader = scanner.scanBatches()) {
+          List<String> names = new ArrayList<>();
+          List<Integer> ids = new ArrayList<>();
+          while (reader.loadNextBatch()) {
+            VectorSchemaRoot root = reader.getVectorSchemaRoot();
+            VarCharVector nameVector = (VarCharVector) root.getVector(0);
+            IntVector idVector = (IntVector) root.getVector(1);
+            for (int i = 0; i < root.getRowCount(); i++) {
+              names.add(nameVector.isNull(i) ? null : nameVector.getObject(i).toString());
+              ids.add(idVector.getObject(i));
             }
           }
+          assertEquals(
+              Arrays.asList("P0", "P1", "P2", "P3", "P3", "P4", "P5", "P5", null, null), names);
+          assertEquals(Arrays.asList(1, null, 2, null, 2, 4, 5, 4, 3, 0), ids);
         }
       }
     }
