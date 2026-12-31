@@ -73,6 +73,7 @@ use crate::datatypes::Schema;
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::FilteredReadThreadingMode;
+use crate::session::Session;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, ThrottledStoreWrapper};
 use crate::{Error, Result};
 
@@ -1706,6 +1707,118 @@ async fn late_read_splits_batches_whose_dictionaries_exceed_the_key_type(
     let expected = (10..NUM_FRAGMENTS * ROWS_PER_FRAGMENT)
         .filter(|id| *id != 150)
         .map(|id| (id, tag(id)))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+/// Small filtered batches are merged across fragments. When the fragments' dictionaries
+/// hold more values together than the key type addresses, the rows have to come back in
+/// several batches instead of failing the query.
+#[rstest]
+#[case::v2_0(LanceFileVersion::V2_0)]
+#[case::v2_1(LanceFileVersion::V2_1)]
+#[case::v2_2(LanceFileVersion::V2_2)]
+#[tokio::test]
+async fn merged_filter_batches_split_when_dictionaries_exceed_the_key_type(
+    #[case] version: LanceFileVersion,
+    #[values(None, Some(64 * 1024 * 1024))] read_memory_limit: Option<u64>,
+    #[values(false, true)] indexed: bool,
+) {
+    // An indexed read merges the batches of 8 or more fragments.
+    const NUM_FRAGMENTS: i32 = 10;
+    const ROWS_PER_FRAGMENT: i32 = 100;
+    // An int8 key addresses 128 values: 3 fragments of 40 values fit, 4 do not.
+    let tag = |id: i32| format!("tag-{}-{}", id / ROWS_PER_FRAGMENT, id % 40);
+    let batches = (0..NUM_FRAGMENTS)
+        .map(|fragment| {
+            let ids = fragment * ROWS_PER_FRAGMENT..(fragment + 1) * ROWS_PER_FRAGMENT;
+            let tags = ids.clone().map(tag).collect::<Vec<_>>();
+            let tags = tags
+                .iter()
+                .map(|tag| Some(tag.as_str()))
+                .collect::<DictionaryArray<arrow_array::types::Int8Type>>();
+            RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int32Array::from_iter_values(ids)) as ArrayRef,
+                ),
+                ("tag", Arc::new(tags) as ArrayRef),
+            ])
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let schema = batches[0].schema();
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+            max_rows_per_group: ROWS_PER_FRAGMENT as usize,
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), NUM_FRAGMENTS as usize);
+    if indexed {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let mut session = Session::default();
+    if let Some(limit) = read_memory_limit {
+        session = session.with_read_memory_limit(limit);
+    }
+    let dataset = DatasetBuilder::from_uri(dir.as_str())
+        .with_session(Arc::new(session))
+        .load()
+        .await
+        .unwrap();
+
+    let mut scan = dataset.scan();
+    if indexed {
+        scan.filter("id >= 10 AND id != 150").unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+    } else {
+        // The filter reads `tag`, and `id` is read afterwards for the merged rows.
+        scan.filter("tag != 'tag-1-30'").unwrap();
+        scan.materialization_style(MaterializationStyle::AllLate);
+    }
+    let batches = scan
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let mut actual = Vec::new();
+    for batch in &batches {
+        let tags = arrow_cast::cast(&batch["tag"], &DataType::Utf8).unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        for (id, tag) in ids.values().iter().zip(tags.as_string::<i32>()) {
+            actual.push((*id, tag.unwrap().to_string()));
+        }
+    }
+    let expected = (0..NUM_FRAGMENTS * ROWS_PER_FRAGMENT)
+        .map(|id| (id, tag(id)))
+        .filter(|(id, tag)| {
+            if indexed {
+                *id >= 10 && *id != 150
+            } else {
+                tag != "tag-1-30"
+            }
+        })
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
 }
