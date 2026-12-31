@@ -751,7 +751,7 @@ async fn visit_managed_references(
                     } => {
                         // Ordinary sidecars may live on nested data bases. Validate
                         // Managed references before merging the two sets.
-                        let id = locator.managed_base(base_id, addr)?;
+                        let id = locator.managed_base(base_id, addr).await?;
                         validate_payload_path(
                             &mut checked,
                             &storage,
@@ -765,7 +765,7 @@ async fn visit_managed_references(
                     StoredBlob::Packed { blob_id, .. } | StoredBlob::Dedicated { blob_id, .. }
                         if include_registered_sidecars =>
                     {
-                        if let (Some(base_id), uri) = locator.sidecar(addr, blob_id)? {
+                        if let (Some(base_id), uri) = locator.sidecar(addr, blob_id).await? {
                             visit((Some(base_id), uri.to_string()), true);
                         }
                     }
@@ -1376,7 +1376,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
             continue;
         };
         if let Some(slots) = slots
-            && let Some(replacement) = slots.replacement(&mut locator, row_addr, blob)?
+            && let Some(replacement) = slots.replacement(&mut locator, row_addr, blob).await?
         {
             builder.push(replacement)?;
             continue;
@@ -1391,7 +1391,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
                 // Reject descriptors whose base cannot be resolved before
                 // making their base explicit.
                 locator.locate(&blob, row_addr).await?;
-                let source_base_id = locator.managed_base(base_id, row_addr)?;
+                let source_base_id = locator.managed_base(base_id, row_addr).await?;
                 builder.push(BlobDescriptor::Managed {
                     base_id: preserver.preserve_managed(source_base_id).await?,
                     uri: uri.to_string(),
@@ -1404,7 +1404,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
                 position,
                 size,
             } => {
-                let (base_id, uri) = locator.sidecar(row_addr, blob_id)?;
+                let (base_id, uri) = locator.sidecar(row_addr, blob_id).await?;
                 builder.push(BlobDescriptor::Managed {
                     base_id: preserver.preserve_managed(base_id).await?,
                     uri: uri.to_string(),
@@ -1413,7 +1413,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
                 })?;
             }
             StoredBlob::Dedicated { blob_id, size } => {
-                let (base_id, uri) = locator.sidecar(row_addr, blob_id)?;
+                let (base_id, uri) = locator.sidecar(row_addr, blob_id).await?;
                 builder.push(BlobDescriptor::Managed {
                     base_id: preserver.preserve_managed(base_id).await?,
                     uri: uri.to_string(),
