@@ -416,6 +416,57 @@ impl FtsQuery {
         }
     }
 
+    /// Whether any leaf in this query expands query terms against the index
+    /// dictionary (via fuzzy edit distance or `last_as_prefix`).
+    ///
+    /// [`MatchQuery`] leaves carry their own fuzziness and `last_as_prefix`
+    /// settings and override `params`, whereas [`PhraseQuery`] leaves inherit
+    /// `params`. [`CombinedFieldsQuery`] matches terms exactly.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::query::{
+    ///     FtsQuery, FtsSearchParams, MatchQuery, PhraseQuery,
+    /// };
+    ///
+    /// let exact_params = FtsSearchParams::new();
+    /// let fuzzy_params = FtsSearchParams::new().with_fuzziness(Some(1));
+    ///
+    /// let exact_match: FtsQuery = MatchQuery::new("lance".to_string()).into();
+    /// assert!(!exact_match.expands_vocabulary(&fuzzy_params));
+    ///
+    /// let fuzzy_match: FtsQuery = MatchQuery::new("lance".to_string())
+    ///     .with_fuzziness(Some(1))
+    ///     .into();
+    /// assert!(fuzzy_match.expands_vocabulary(&exact_params));
+    ///
+    /// let phrase: FtsQuery = PhraseQuery::new("lance db".to_string()).into();
+    /// assert!(!phrase.expands_vocabulary(&exact_params));
+    /// assert!(phrase.expands_vocabulary(&fuzzy_params));
+    /// ```
+    pub fn expands_vocabulary(&self, params: &FtsSearchParams) -> bool {
+        match self {
+            Self::Match(query) => query.expands_vocabulary(),
+            Self::Phrase(_) => params.expands_vocabulary(),
+            Self::CombinedFields(_) => false,
+            Self::Boost(query) => {
+                query.positive.expands_vocabulary(params)
+                    || query.negative.expands_vocabulary(params)
+            }
+            Self::MultiMatch(query) => query
+                .match_queries
+                .iter()
+                .any(MatchQuery::expands_vocabulary),
+            Self::Boolean(query) => query
+                .should
+                .iter()
+                .chain(&query.must)
+                .chain(&query.must_not)
+                .any(|child| child.expands_vocabulary(params)),
+        }
+    }
+
     pub fn query(&self) -> String {
         match self {
             Self::Match(query) => query.terms.clone(),
@@ -732,6 +783,16 @@ pub struct PhraseQuery {
     pub terms: String,
     #[serde(default = "u32::default")]
     pub slop: u32,
+    /// Confirm the phrase on the text of each candidate row if the index
+    /// stores no positions, instead of failing.
+    ///
+    /// The rows and scores are those of an index with positions, but reading
+    /// and tokenizing the text is much slower. The flag has no effect when the
+    /// index has positions. A phrase inside a Boolean or Boost query always
+    /// needs positions, and so do list-element documents and the ngram and JSON
+    /// tokenizers. Defaults to false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_text_fallback: bool,
     /// The requested logical document unit.
     ///
     /// When absent, query planning uses the granularity stored by the unique
@@ -748,6 +809,7 @@ impl PhraseQuery {
             column: None,
             terms,
             slop: 0,
+            allow_text_fallback: false,
             document_granularity: None,
         }
     }
@@ -759,6 +821,12 @@ impl PhraseQuery {
 
     pub fn with_slop(mut self, slop: u32) -> Self {
         self.slop = slop;
+        self
+    }
+
+    /// See [`Self::allow_text_fallback`].
+    pub fn with_allow_text_fallback(mut self, allow_text_fallback: bool) -> Self {
+        self.allow_text_fallback = allow_text_fallback;
         self
     }
 
@@ -1995,6 +2063,17 @@ mod tests {
         let query: PhraseQuery = serde_json::from_value(query).unwrap();
         assert_eq!(query, expected);
 
+        assert!(!query.allow_text_fallback);
+        let serialized = serde_json::to_value(&query).unwrap();
+        assert!(serialized.get("allow_text_fallback").is_none());
+        let fallback = query.clone().with_allow_text_fallback(true);
+        let serialized = serde_json::to_value(&fallback).unwrap();
+        assert_eq!(serialized["allow_text_fallback"], true);
+        assert_eq!(
+            serde_json::from_value::<PhraseQuery>(serialized).unwrap(),
+            fallback
+        );
+
         let query = query.with_document_granularity(DocumentGranularity::ListElement);
         let serialized = serde_json::to_value(&query).unwrap();
         assert_eq!(serialized["document_granularity"], "list_element");
@@ -2415,5 +2494,105 @@ mod tests {
         let debug = format!("{:?}", query);
         assert!(debug.contains("title"), "unexpected Debug output: {debug}");
         assert!(debug.contains("2.5"), "unexpected Debug output: {debug}");
+    }
+
+    #[test]
+    fn test_fts_query_expands_vocabulary() {
+        use super::*;
+
+        let exact_params = FtsSearchParams::new();
+        let fuzzy_params = FtsSearchParams::new().with_fuzziness(Some(1));
+        let auto_params = FtsSearchParams::new().with_fuzziness(None);
+        let prefix_params = FtsSearchParams::new().with_last_as_prefix(true);
+
+        // Match leaves own their fuzziness and prefix settings and override params.
+        let exact_match: FtsQuery = MatchQuery::new("lance".to_string()).into();
+        assert!(!exact_match.expands_vocabulary(&exact_params));
+        assert!(!exact_match.expands_vocabulary(&fuzzy_params));
+        assert!(!exact_match.expands_vocabulary(&prefix_params));
+
+        let fuzzy_match: FtsQuery = MatchQuery::new("lance".to_string())
+            .with_fuzziness(Some(1))
+            .into();
+        let auto_match: FtsQuery = MatchQuery::new("lance".to_string())
+            .with_fuzziness(None)
+            .into();
+        let prefix_match: FtsQuery = MatchQuery::new("lance".to_string())
+            .with_last_as_prefix(true)
+            .into();
+        assert!(fuzzy_match.expands_vocabulary(&exact_params));
+        assert!(auto_match.expands_vocabulary(&exact_params));
+        assert!(prefix_match.expands_vocabulary(&exact_params));
+
+        // Phrase leaves inherit top-level params.
+        let phrase: FtsQuery = PhraseQuery::new("lance db".to_string()).into();
+        assert!(!phrase.expands_vocabulary(&exact_params));
+        assert!(phrase.expands_vocabulary(&fuzzy_params));
+        assert!(phrase.expands_vocabulary(&auto_params));
+        assert!(phrase.expands_vocabulary(&prefix_params));
+
+        // CombinedFields matches terms exactly regardless of params.
+        let combined: FtsQuery = CombinedFieldsQuery::try_new(
+            "lance".to_string(),
+            vec!["title".to_string(), "body".to_string()],
+        )
+        .unwrap()
+        .into();
+        assert!(!combined.expands_vocabulary(&exact_params));
+        assert!(!combined.expands_vocabulary(&fuzzy_params));
+        assert!(!combined.expands_vocabulary(&prefix_params));
+
+        // Boost checks both positive and negative branches.
+        let boost_exact: FtsQuery =
+            BoostQuery::new(exact_match.clone(), exact_match.clone(), Some(0.5)).into();
+        assert!(!boost_exact.expands_vocabulary(&fuzzy_params));
+        let boost_pos: FtsQuery =
+            BoostQuery::new(fuzzy_match.clone(), exact_match.clone(), Some(0.5)).into();
+        assert!(boost_pos.expands_vocabulary(&exact_params));
+        let boost_neg: FtsQuery =
+            BoostQuery::new(exact_match.clone(), prefix_match, Some(0.5)).into();
+        assert!(boost_neg.expands_vocabulary(&exact_params));
+        let boost_phrase: FtsQuery =
+            BoostQuery::new(exact_match.clone(), phrase.clone(), Some(0.5)).into();
+        assert!(!boost_phrase.expands_vocabulary(&exact_params));
+        assert!(boost_phrase.expands_vocabulary(&fuzzy_params));
+
+        // MultiMatch checks every child MatchQuery.
+        let multi_exact: FtsQuery = MultiMatchQuery::try_new(
+            "lance".to_string(),
+            vec!["title".to_string(), "body".to_string()],
+        )
+        .unwrap()
+        .into();
+        assert!(!multi_exact.expands_vocabulary(&fuzzy_params));
+        let multi_expanding: FtsQuery = MultiMatchQuery {
+            match_queries: vec![
+                MatchQuery::new("lance".to_string()).with_column(Some("title".to_string())),
+                MatchQuery::new("lance".to_string())
+                    .with_column(Some("body".to_string()))
+                    .with_last_as_prefix(true),
+            ],
+        }
+        .into();
+        assert!(multi_expanding.expands_vocabulary(&exact_params));
+
+        // Boolean checks empty, must, should, and must_not clauses.
+        let bool_empty: FtsQuery = BooleanQuery::new(std::iter::empty()).into();
+        assert!(!bool_empty.expands_vocabulary(&fuzzy_params));
+        let occur_makers: [fn() -> Occur; 3] =
+            [|| Occur::Must, || Occur::Should, || Occur::MustNot];
+        for make_occur in occur_makers {
+            let exact_bool: FtsQuery =
+                BooleanQuery::new([(make_occur(), exact_match.clone())]).into();
+            assert!(!exact_bool.expands_vocabulary(&fuzzy_params));
+
+            let fuzzy_bool: FtsQuery =
+                BooleanQuery::new([(make_occur(), fuzzy_match.clone())]).into();
+            assert!(fuzzy_bool.expands_vocabulary(&exact_params));
+
+            let phrase_bool: FtsQuery = BooleanQuery::new([(make_occur(), phrase.clone())]).into();
+            assert!(!phrase_bool.expands_vocabulary(&exact_params));
+            assert!(phrase_bool.expands_vocabulary(&prefix_params));
+        }
     }
 }

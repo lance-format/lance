@@ -77,6 +77,7 @@ use crate::index::segment::{
     segment_has_vector_details, unsupported_index_version,
 };
 use crate::index::vector;
+use crate::index::vector::open_timings::OpenReadTimings;
 use crate::index::vector::{
     LogicalVectorIndex,
     ivf::v2::{IVFIndex, IvfOpenContext, IvfStateEntryBox, aux_file_key},
@@ -2051,6 +2052,11 @@ impl Dataset {
             segment: lance_core::cache::InternalCacheKey::from_bytes(*uuid.as_bytes()),
             version: self.version_id(),
         };
+        // An inspection adds no I/O to the query, so it reports no timings either.
+        let open_timings = metrics
+            .io_stats()
+            .filter(|_| !inspection_only)
+            .map(|io_stats| Arc::new(OpenReadTimings::new(io_stats.recorder())));
         let open_context = IvfOpenContext {
             rabit_scan_factory: self.session.rabit_scan_factory.clone(),
             origin_latency_hint: self.session.index_origin_latency(),
@@ -2064,6 +2070,7 @@ impl Dataset {
             file_owner: (admit_to_cache && index_meta.base_id.is_none()).then_some(owner),
             resident_columns_handle,
             io_stats: metrics.io_stats(),
+            open_timings: open_timings.clone(),
             disable_resident_columns: compatibility_mode || !admit_to_cache,
             validate_quantizer_at_open: compatibility_mode || inspection_only,
         };
@@ -2304,6 +2311,7 @@ impl Dataset {
             let scheduler = scheduler.clone();
             let aux_file = aux_file.clone();
             let read_size = aux_meta_read_size(known_size);
+            let open_timings = open_timings.clone();
             let cached_size = known_size
                 .map(CachedFileSize::new)
                 .unwrap_or_else(CachedFileSize::unknown);
@@ -2311,6 +2319,9 @@ impl Dataset {
                 let mut file_scheduler = scheduler.open_file(&aux_file, &cached_size).await?;
                 if let Some(bytes) = read_size {
                     file_scheduler = file_scheduler.with_metadata_read_size(bytes)?;
+                }
+                if let Some(open_timings) = open_timings {
+                    file_scheduler = file_scheduler.with_io_stats(open_timings);
                 }
                 FileReader::try_open(
                     file_scheduler,
@@ -2330,6 +2341,9 @@ impl Dataset {
                 .await?;
             if let Some(bytes) = index_meta_read_size {
                 file_scheduler = file_scheduler.with_metadata_read_size(bytes)?;
+            }
+            if let Some(open_timings) = &open_timings {
+                file_scheduler = file_scheduler.with_io_stats(open_timings.clone());
             }
             FileReader::try_open_for_dispatch(
                 file_scheduler,
@@ -2404,6 +2418,7 @@ impl Dataset {
             }
         };
 
+        let mut opened_file_type: Option<lance_index::IndexType> = None;
         let result: Result<(Arc<dyn VectorIndex>, Option<IvfStateEntryBox>)> =
             match dispatch_outcome? {
                 OpenedFileReader::V1 {
@@ -2522,6 +2537,9 @@ impl Dataset {
                             .get(INDEX_METADATA_SCHEMA_KEY)
                             .ok_or(Error::index("Index Metadata not found".to_owned()))?,
                     )?;
+                    opened_file_type = Some(
+                        vector::ivf::compatibility::index_type_from_file_metadata(&index_metadata)?,
+                    );
 
                     // Resolve the column name and field
                     let (field_path, field) =
@@ -2729,8 +2747,16 @@ impl Dataset {
                 }
             };
         let (index, ivf_entry) = result?;
+        // Before the index is cached below, where other queries can read it.
+        if let Some(open_timings) = &open_timings {
+            open_timings.close();
+        }
         if inspection_only {
             return Ok(index);
+        }
+        if admit_to_cache && !compatibility_mode {
+            self.cache_vector_file_type(&storage, &index_file, opened_file_type)
+                .await;
         }
         metrics.record_index_load();
         // Attribute the one-time index-open I/O (file footers, IVF centroids,

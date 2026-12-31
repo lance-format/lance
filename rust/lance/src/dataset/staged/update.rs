@@ -77,7 +77,7 @@ impl<'a> StagedUpdateBuilder<'a> {
         let write_version = base_job.write_version();
         let (passes, local_committed_ids) = build_update_passes(
             base_job,
-            &target.manifest.fragments,
+            &target.load_all_fragments().await?,
             &self.tx.state.changes.local_fragment_ids(),
             self.tx.base.manifest.next_row_id,
             self.tx

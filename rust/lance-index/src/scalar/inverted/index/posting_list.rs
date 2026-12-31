@@ -1252,6 +1252,27 @@ impl EncodedBlocks {
         self.offsets.capacity() * std::mem::size_of::<u32>() + self.bytes.capacity()
     }
 
+    pub(super) fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(super) fn push_growth_bound(&self, added_blocks: usize, added_bytes: usize) -> usize {
+        if added_blocks == 0 && added_bytes == 0 {
+            return 0;
+        }
+        let offsets_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+            self.offsets.len(),
+            self.offsets.capacity(),
+            added_blocks,
+        );
+        let bytes_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+            self.bytes.len(),
+            self.bytes.capacity(),
+            added_bytes,
+        );
+        offsets_growth.saturating_add(bytes_growth)
+    }
+
     pub(super) fn push_full_block(
         &mut self,
         doc_ids: &[u32],

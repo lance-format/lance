@@ -54,12 +54,6 @@ pub use spill::{
     read_spilled_row_ids, read_spilled_row_ids_from_context, read_spilled_versions,
     read_spilled_versions_from_context,
 };
-pub(crate) use take::resolve_take_row_ids;
-#[doc(hidden)]
-pub use take::{
-    INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS, InlineRowIdSpanEntry, cached_inline_row_id_spans,
-    try_resolve_point_take_row_id,
-};
 pub use validate::validate_stable_row_ids;
 
 fn row_id_sequence_key<'a>(
@@ -475,7 +469,8 @@ pub async fn get_row_id_index_with_cache(
 /// The index is keyed by manifest generation. Only sequences identified by
 /// fragment content can be reused across versions; visibility is rebuilt.
 async fn load_row_id_index(table: &Table, with_deletions: bool) -> Result<RowIdIndex> {
-    load_row_id_index_for_fragments(table, &table.manifest.fragments, with_deletions).await
+    let fragments = table.view().load_all_fragments().await?;
+    load_row_id_index_for_fragments(table, &fragments, with_deletions).await
 }
 
 /// Build a row id index covering only `fragments`, not the whole table.

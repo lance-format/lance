@@ -2,9 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Dataset;
+#[doc(hidden)]
+pub use crate::index::append::fragment_reuse_details_affect_segment;
 use crate::index::frag_reuse_reader::{CoverageMembership, SegmentOwnership, SegmentPlanParts};
 use crate::index::frag_reuse_v0_cache::{
     V0HistoryDigests, V0HistoryDigestsKey, v0_segment_cache_id,
+};
+#[doc(hidden)]
+pub use crate::index::frag_reuse_with_stable_row_ids::{
+    ensure_frag_reuse_recording_allowed, is_hidden_by_frag_reuse,
 };
 use lance_core::Error;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};

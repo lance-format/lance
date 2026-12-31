@@ -89,8 +89,11 @@ class PqVectorIndex(UpgradeDowngradeTest):
             indices = ds.list_indices()
             assert len(indices) >= 1
             name = indices[0]["name"]
-            stats = ds.stats.index_stats(name)
-            assert stats["num_indexed_rows"] > 0
+        else:
+            return
+
+        stats = ds.stats.index_stats(name)
+        assert stats["num_indexed_rows"] > 0
 
     def check_write(self):
         """Verify can insert vectors and rebuild index."""

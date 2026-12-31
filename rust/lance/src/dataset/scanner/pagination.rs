@@ -29,6 +29,11 @@ use snafu::Snafu;
 
 use crate::dataset::SnapshotIdentity;
 
+#[doc(hidden)]
+pub use super::pagination_exec::encode_expr_canonical;
+#[doc(hidden)]
+pub use super::pagination_fts::encode_fts_query_canonical;
+
 /// Wire prefix for version-1 opaque Lance page tokens.
 const TOKEN_PREFIX: &str = "lpt1.";
 

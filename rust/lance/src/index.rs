@@ -67,6 +67,14 @@ pub use scan_statistics::{
 pub use segment::{current_minor_version, segment_is_behind};
 pub use vector::hnsw_statistics::{IndexScanHnswPartitionStatistics, IndexScanHnswStatistics};
 
+#[doc(hidden)]
+pub use append::is_definition_only_segment;
+#[doc(hidden)]
+pub use segment::{
+    index_details_have_reader, index_type_is_known, segment_has_vector_details,
+    segment_may_be_vector,
+};
+
 /// Register a statically linked scalar index plugin before using any datasets.
 ///
 /// See [`lance_index::registry::register_scalar_index_plugin`] for the startup

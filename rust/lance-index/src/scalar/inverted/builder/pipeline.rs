@@ -30,6 +30,7 @@ use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use async_channel::{Receiver, Sender};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use futures::TryStreamExt;
 use lance_core::utils::tokio::{
     capture_compute_concurrency, limit_compute_concurrency, spawn, spawn_cpu,
@@ -40,10 +41,11 @@ use tokio::task::JoinSet;
 
 mod merge;
 
+use super::memory_pool::{FtsMemoryBroker, SegmentLease};
 use super::{
     IndexFile, IndexStore, IndexWorker, IndexWorkerConfig, InnerBuilder, InvertedIndexBuilder,
-    InvertedListFormatVersion, SendableRecordBatchStream, TailPartition, WorkerOutput,
-    document_coordinate_rank, resolve_num_workers,
+    InvertedListFormatVersion, SendableRecordBatchStream, TailPartition, TokenizerExpansionBounds,
+    WorkerOutput, document_coordinate_rank, resolve_num_workers,
 };
 
 const QUEUE_UNIT_BYTES: u64 = 1024;
@@ -67,7 +69,7 @@ impl Stop {
         let _ = receiver.wait_for(|stopped| *stopped).await;
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(super) fn is_cancelled(&self) -> bool {
         *self.0.borrow()
     }
 }
@@ -107,16 +109,35 @@ pub(super) async fn build(
         resolved_final_target_bytes,
     );
     let tokenizer = builder.params.build()?;
+    let pool: Arc<dyn MemoryPool> = builder
+        .memory_pool
+        .clone()
+        .unwrap_or_else(|| FtsMemoryBroker::default_pool(config.total_memory_bytes));
+    let merge_working_set_bytes = usize::try_from(
+        config
+            .merge_memory_limit_bytes
+            .saturating_mul(config.merge_workers as u64),
+    )
+    .unwrap_or(usize::MAX);
+    let merge_reservation = MemoryConsumer::new("FTSPipelineMerge").register(&pool);
+    merge_reservation.try_grow(merge_working_set_bytes)?;
+    let broker = FtsMemoryBroker::new(
+        pool,
+        workers,
+        false,
+        Some(usize::try_from(config.run_memory_limit_bytes).unwrap_or(usize::MAX)),
+        builder.memory_stats.clone(),
+    );
     let worker_config = IndexWorkerConfig {
         with_position: builder.params.with_position,
         format_version: builder.format_version,
         token_set_format: builder.token_set_format,
-        worker_memory_limit_bytes: config.run_memory_limit_bytes,
         single_doc_memory_limit_bytes: Some(config.run_memory_limit_bytes),
         write_options: super::PartitionWriteOptions::default(),
         block_size: builder.params.block_size,
         coordinate_rank: document_coordinate_rank(&stream.schema()),
         identity_column: builder.identity_column(),
+        tokenizer_bounds: TokenizerExpansionBounds::from_params(&builder.params),
     };
     let ids = builder.partition_id_allocator();
     let tokenized = Arc::new(AtomicU64::new(0));
@@ -137,9 +158,11 @@ pub(super) async fn build(
     // aborting it. It must retain and join workers that own CPU work or writes:
     // dropping a spawn_cpu future cannot stop an already running CPU closure.
     let supervisor = spawn(async move {
+        let mut merge_reservation = merge_reservation;
         let (sender, receiver) = async_channel::bounded::<RecordBatch>(workers);
         let mut tasks = JoinSet::new();
-        for _ in 0..workers {
+        for worker_idx in 0..workers {
+            let worker_id = (worker_idx + 1) as u64;
             let tokenizer = tokenizer.clone();
             let store = store.clone();
             let ids = ids.clone();
@@ -148,13 +171,37 @@ pub(super) async fn build(
             let stop = stop.clone();
             let progress = progress.clone();
             let tokenized = tokenized.clone();
+            let broker = broker.clone();
+            let ingest_guard = broker.new_ingest_guard();
+            let mut drain_rx = broker.subscribe_drain();
+            let mut ingesting_rx = broker.subscribe_ingesting();
             tasks.spawn(capture_compute_concurrency(async move {
-                let mut worker = IndexWorker::new(tokenizer, store, ids, worker_config).await?;
+                let mut worker = IndexWorker::new_with_broker(
+                    worker_id,
+                    tokenizer,
+                    store,
+                    ids,
+                    worker_config,
+                    broker.clone(),
+                    stop.clone(),
+                )
+                .await?;
                 worker.run_sender = Some(runs);
                 loop {
+                    if broker.is_drain_active_for_other(worker_id) {
+                        let _ = drain_rx.borrow_and_update();
+                        worker.handle_sibling_drain().await?;
+                        continue;
+                    }
                     let batch = tokio::select! {
                         biased;
                         _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                        changed = drain_rx.changed() => {
+                            if changed.is_ok() && broker.is_drain_active_for_other(worker_id) {
+                                worker.handle_sibling_drain().await?;
+                            }
+                            continue;
+                        }
                         batch = receiver.recv() => match batch {
                             Ok(batch) => batch,
                             Err(_) => break,
@@ -171,7 +218,9 @@ pub(super) async fn build(
                     }
                     tokio::task::yield_now().await;
                 }
-                worker.finish().await
+                worker
+                    .finish_with_coordination(ingest_guard, &mut drain_rx, &mut ingesting_rx)
+                    .await
             }));
         }
         drop(receiver);
@@ -207,7 +256,16 @@ pub(super) async fn build(
         }));
 
         let (output, tails) = finish_workers(tasks, &stop).await?;
-        let output = finish_tails(output, tails, store, config, &stop).await?;
+        let output = finish_tails(
+            output,
+            tails,
+            store,
+            config,
+            Some(&mut merge_reservation),
+            &stop,
+        )
+        .await?;
+        drop(merge_reservation);
         final_merge.finish(output).await
     });
     let output = supervisor.await?;
@@ -443,6 +501,7 @@ fn optional_mib(name: &str) -> Result<Option<u64>> {
 
 pub(super) struct Run {
     builder: InnerBuilder,
+    lease: Option<Arc<SegmentLease>>,
     permit: OwnedSemaphorePermit,
 }
 
@@ -471,7 +530,11 @@ impl RunSender {
         )
     }
 
-    pub(super) async fn send(&self, builder: InnerBuilder) -> Result<()> {
+    pub(super) async fn send(
+        &self,
+        builder: InnerBuilder,
+        lease: Option<Arc<SegmentLease>>,
+    ) -> Result<()> {
         let size = builder.memory_size();
         if size > self.max_run_bytes {
             return Err(Error::invalid_input(format!(
@@ -497,7 +560,7 @@ impl RunSender {
         tokio::select! {
             biased;
             _ = self.stop.cancelled() => Err(Error::prerequisite_failed("FTS pipeline cancelled")),
-            result = self.sender.send(Run { builder, permit }) => result
+            result = self.sender.send(Run { builder, lease, permit }) => result
                 .map_err(|_| Error::prerequisite_failed("FTS pipeline merge consumer closed")),
         }
     }
@@ -533,13 +596,19 @@ fn merge_runs(
                 .merge_scratch_bytes()
                 .map(|bytes| maximum.max(bytes))
         })?;
-    // Both compressed inputs, allocation growth, and block positions scratch
-    // must fit. Frequencies determine scratch size; compressed position bytes
-    // do not.
+    let (retained_growth, transient_scratch) =
+        previous.estimate_merge_admission_bytes(&incoming)?;
+    let exact_admission = combined
+        .checked_add(retained_growth as u64)
+        .and_then(|bytes| bytes.checked_add(transient_scratch as u64))
+        .ok_or_else(|| Error::invalid_input("FTS merge admission working set overflow"))?;
+    // Both compressed inputs, exact retained + transient scratch growth, and
+    // block positions scratch must fit within `budget`.
     let working_set = combined
         .checked_mul(2)
         .and_then(|bytes| bytes.checked_add(scratch))
-        .ok_or_else(|| Error::invalid_input("FTS merge working set overflow"))?;
+        .ok_or_else(|| Error::invalid_input("FTS merge working set overflow"))?
+        .max(exact_admission);
     if working_set >= budget || documents > u32::MAX as usize {
         return Ok(MergeOutcome::Full {
             previous: Box::new(previous),
@@ -595,7 +664,11 @@ async fn consume_worker(
 
     let loop_result: Result<()> = async {
         loop {
-            let Run { builder, permit } = if let Some(write_handle) = pending_write.as_mut() {
+            let Run {
+                builder,
+                lease,
+                permit,
+            } = if let Some(write_handle) = pending_write.as_mut() {
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return Ok(()),
@@ -631,6 +704,7 @@ async fn consume_worker(
                 Some(previous) => {
                     let merging = Instant::now();
                     let outcome = spawn_cpu(move || {
+                        let _run_lease = lease;
                         merge_runs(previous, builder, config.merge_memory_limit_bytes)
                     })
                     .await?;
@@ -666,7 +740,11 @@ async fn consume_worker(
                         }
                     }
                 }
-                None => builder,
+                None => {
+                    // `builder` moves into the pre-reserved merger working set.
+                    drop(lease);
+                    builder
+                }
             });
             if let Some(builder) = &accumulated {
                 max_output_bytes = max_output_bytes.max(builder.memory_size());
@@ -730,26 +808,32 @@ async fn consume_worker(
     Ok(WorkerOutput {
         partitions,
         files,
-        tail_partition: accumulated.map(|builder| TailPartition { builder }),
+        tail_partition: accumulated.map(|builder| TailPartition::new(builder, None)),
     })
 }
 
-async fn finish_tails(
+pub(super) async fn finish_tails(
     mut output: WorkerOutput,
     mut tails: Vec<InnerBuilder>,
     store: Arc<dyn IndexStore>,
     config: Config,
+    mut merge_reservation: Option<&mut MemoryReservation>,
     stop: &Stop,
 ) -> Result<WorkerOutput> {
-    // Producers and consumers are joined. Their static reservations remain
-    // available to this sequential drain, except for the tails still retained.
-    // Merge smallest tails first so a large tail cannot strand smaller ones.
+    // Producers and consumers are joined. Merge smallest tails first so a large
+    // tail cannot strand smaller ones. When a `MemoryReservation` is active,
+    // any working set above the current reservation MUST be explicitly
+    // re-acquired via `try_grow` before merging and released afterward so
+    // pipeline tail merges never spend beyond their pool reservation.
     tails.sort_unstable_by_key(|builder| std::cmp::Reverse(builder.memory_size()));
     let mut idle_bytes = tails.iter().try_fold(0u64, |bytes, tail| {
         bytes
             .checked_add(tail.memory_size())
             .ok_or_else(|| Error::invalid_input("FTS pipeline tail memory overflow"))
     })?;
+    let base_reserved = merge_reservation
+        .as_deref()
+        .map_or(0, MemoryReservation::size);
     let mut accumulated: Option<InnerBuilder> = None;
     let tail_count = tails.len();
     let previous_partitions = output.partitions.len();
@@ -760,13 +844,95 @@ async fn finish_tails(
         idle_bytes -= incoming.memory_size();
         accumulated = Some(match accumulated.take() {
             Some(previous) => {
-                let budget = config
+                let max_budget = config
                     .total_memory_bytes
                     .checked_sub(idle_bytes)
                     .ok_or_else(|| {
                         Error::invalid_input("FTS pipeline tails exceed total budget")
                     })?;
-                let outcome = spawn_cpu(move || merge_runs(previous, incoming, budget)).await?;
+                let (retained_growth, transient_scratch) =
+                    previous.estimate_merge_admission_bytes(&incoming)?;
+                let combined = previous
+                    .memory_size()
+                    .checked_add(incoming.memory_size())
+                    .ok_or_else(|| {
+                        Error::invalid_input("FTS pipeline merge memory size overflow")
+                    })?;
+                let scratch =
+                    incoming
+                        .posting_lists
+                        .iter()
+                        .try_fold(0u64, |maximum, posting| {
+                            posting
+                                .merge_scratch_bytes()
+                                .map(|bytes| maximum.max(bytes))
+                        })?;
+                let exact_admission = combined
+                    .checked_add(retained_growth as u64)
+                    .and_then(|bytes| bytes.checked_add(transient_scratch as u64))
+                    .ok_or_else(|| Error::invalid_input("FTS pipeline tail admission overflow"))?;
+                let required_working_set = combined
+                    .checked_mul(2)
+                    .and_then(|bytes| bytes.checked_add(scratch))
+                    .ok_or_else(|| Error::invalid_input("FTS pipeline tail working set overflow"))?
+                    .max(exact_admission);
+
+                let (admitted, effective_budget, grew_by) = if required_working_set >= max_budget {
+                    (false, 0, 0usize)
+                } else if let Some(reservation) = merge_reservation.as_deref_mut() {
+                    let required_total = idle_bytes
+                        .checked_add(required_working_set)
+                        .and_then(|b| b.checked_add(1))
+                        .unwrap_or(u64::MAX);
+                    let target_reserved = usize::try_from(required_total).unwrap_or(usize::MAX);
+                    let current_reserved = reservation.size();
+                    if target_reserved > current_reserved {
+                        let extra = target_reserved - current_reserved;
+                        if reservation.try_grow(extra).is_ok() {
+                            let reserved_budget = (reservation.size() as u64)
+                                .saturating_sub(idle_bytes)
+                                .min(max_budget);
+                            (true, reserved_budget, extra)
+                        } else {
+                            (false, 0, 0)
+                        }
+                    } else {
+                        let reserved_budget = (current_reserved as u64)
+                            .saturating_sub(idle_bytes)
+                            .min(max_budget);
+                        (true, reserved_budget, 0)
+                    }
+                } else {
+                    (true, max_budget, 0)
+                };
+
+                let outcome = if admitted {
+                    let res =
+                        spawn_cpu(move || merge_runs(previous, incoming, effective_budget)).await?;
+                    if grew_by > 0
+                        && let Some(reservation) = merge_reservation.as_deref_mut()
+                    {
+                        let live_after = match &res {
+                            MergeOutcome::Merged(b) => idle_bytes.saturating_add(b.memory_size()),
+                            MergeOutcome::Full { previous, incoming } => idle_bytes
+                                .saturating_add(previous.memory_size())
+                                .saturating_add(incoming.memory_size()),
+                        };
+                        let shrink_target = base_reserved
+                            .max(usize::try_from(live_after).unwrap_or(usize::MAX))
+                            .min(reservation.size());
+                        let shrink_by = reservation.size().saturating_sub(shrink_target);
+                        if shrink_by > 0 {
+                            reservation.shrink(shrink_by);
+                        }
+                    }
+                    res
+                } else {
+                    MergeOutcome::Full {
+                        previous: Box::new(previous),
+                        incoming,
+                    }
+                };
                 if stop.is_cancelled() {
                     return Ok(WorkerOutput::default());
                 }
@@ -873,7 +1039,7 @@ mod tests {
         let (sender, receiver) = RunSender::new(config);
         let producer = tokio::spawn(async move {
             for builder in builders {
-                sender.send(builder).await?;
+                sender.send(builder, None).await?;
             }
             Result::Ok(())
         });
@@ -900,9 +1066,7 @@ mod tests {
         for id in 0..3 {
             tasks.spawn(async move {
                 Ok(WorkerOutput {
-                    tail_partition: Some(TailPartition {
-                        builder: small_run(id),
-                    }),
+                    tail_partition: Some(TailPartition::new(small_run(id), None)),
                     ..Default::default()
                 })
             });
@@ -916,7 +1080,7 @@ mod tests {
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
-        let output = finish_tails(output, tails, store.clone(), config, &stop).await?;
+        let output = finish_tails(output, tails, store.clone(), config, None, &stop).await?;
         assert_eq!(output.partitions.len(), 1);
         let docs = store
             .open_index_file(&super::super::doc_file_path(output.partitions[0]))
@@ -1050,7 +1214,7 @@ mod tests {
         for (id, positions) in [(0, false), (1, true)] {
             let mut builder = InnerBuilder::new(id, positions, TokenSetFormat::default());
             builder.docs.append(id, 0);
-            sender.send(builder).await?;
+            sender.send(builder, None).await?;
         }
         drop(sender);
         let store = Arc::new(LanceIndexStore::new(
@@ -1179,7 +1343,7 @@ mod tests {
         let (sender, receiver) = RunSender::new(config);
         let producer = tokio::spawn(async move {
             for id in 0..7 {
-                sender.send(small_run(id)).await?;
+                sender.send(small_run(id), None).await?;
             }
             Result::Ok(())
         });

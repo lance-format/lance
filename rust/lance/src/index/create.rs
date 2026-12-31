@@ -14,7 +14,7 @@ use crate::{
         field_dependencies::{fields_with_dependencies, input_field_ids},
         frag_reuse::OpenPurpose,
         frag_reuse_with_stable_row_ids::{
-            ensure_index_allowed_with_frag_reuse, ensure_vector_build_allowed_with_frag_reuse,
+            ensure_index_allowed_with_frag_reuse,
             ensure_vector_build_allowed_with_frag_reuse_for_dataset,
         },
         lifecycle::build_index_metadata_from_segments,
@@ -24,7 +24,7 @@ use crate::{
         vector::details::{vector_index_details, vector_index_details_default},
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
-            build_empty_vector_index, build_filtered_vector_index, build_vector_index,
+            build_empty_vector_index, build_vector_index_in_domain, vector_build_stores_row_addrs,
             vector_index_version_for,
         },
     },
@@ -108,6 +108,9 @@ struct IndexBuildRequest<'a> {
     memory_operation: Option<ObservedOperation>,
     /// Skips checks that only new indexes must pass (see [`InvertedIndexParams::validate_for_creation`]).
     is_copy_of_existing: bool,
+    /// A rebuild inherits the existing vector segment's identity domain.
+    /// Fresh builds choose it from the dataset config and input parameters.
+    vector_address_domain: Option<bool>,
 }
 
 impl<'a> IndexBuildRequest<'a> {
@@ -125,6 +128,7 @@ impl<'a> IndexBuildRequest<'a> {
             resource_options: IndexBuildOptions::default(),
             memory_operation: Some(ObservedOperation::CreateIndex),
             is_copy_of_existing: false,
+            vector_address_domain: None,
         }
     }
 
@@ -330,9 +334,9 @@ fn resolve_segment_target(
 /// Read-only builder for constructing a single uncommitted [`IndexSegment`] from
 /// an immutable [`Dataset`].
 ///
-/// Unlike [`CreateIndexBuilder`], this does not require `&mut Dataset`, does not
-/// check logical index name collisions, and does not load manifest index
-/// metadata or open the fragment reuse index for scalar builds.
+/// Unlike [`CreateIndexBuilder`], this does not require `&mut Dataset` and does not
+/// check logical index name collisions. Scalar builds also avoid loading manifest
+/// index metadata or opening the fragment reuse index.
 pub struct IndexSegmentBuilder<'a> {
     dataset: &'a Dataset,
     options: IndexBuildRequest<'a>,
@@ -355,6 +359,11 @@ impl<'a> IndexSegmentBuilder<'a> {
 
     pub(crate) fn name_hint(mut self, name: String) -> Self {
         self.name_hint = Some(name);
+        self
+    }
+
+    pub(crate) fn with_vector_address_domain(mut self, address_domain: bool) -> Self {
+        self.options.vector_address_domain = Some(address_domain);
         self
     }
 
@@ -427,19 +436,6 @@ impl<'a> IndexSegmentBuilder<'a> {
         let can_record_build = self.options.can_record_build();
         let result = async {
             let target = self.options.resolve_target(self.dataset.schema())?;
-            if let Some(params) = self
-                .options
-                .params
-                .as_any()
-                .downcast_ref::<VectorIndexParams>()
-            {
-                ensure_vector_build_allowed_with_frag_reuse_for_dataset(
-                    self.dataset,
-                    params,
-                    target.column.as_str(),
-                )
-                .await?;
-            }
             let (segment, observed) = execute_segment(
                 &mut self.options,
                 self.dataset,
@@ -481,6 +477,21 @@ fn execute_segment<'a>(
             None => options.resolve_target(dataset.schema())?,
         };
         let column = target.column.as_str();
+        let vector_address_domain =
+            if let Some(params) = options.params.as_any().downcast_ref::<VectorIndexParams>() {
+                let address_domain = options
+                    .vector_address_domain
+                    .unwrap_or_else(|| vector_build_stores_row_addrs(dataset, params));
+                ensure_vector_build_allowed_with_frag_reuse_for_dataset(
+                    dataset,
+                    address_domain,
+                    column,
+                )
+                .await?;
+                address_domain
+            } else {
+                false
+            };
 
         // A fragment list naming the whole table is a whole-table build, not a
         // subset: `effective_vector_fragments` normalizes it to `None` so a
@@ -690,8 +701,9 @@ fn execute_segment<'a>(
                     .ok_or_else(|| {
                         Error::index("Vector index type must take a VectorIndexParams".to_string())
                     })?;
+                let address_domain = vector_address_domain;
                 let index_version =
-                    vector_index_version_for(dataset, vec_params.index_type(), vec_params);
+                    vector_index_version_for(vec_params.index_type(), address_domain);
                 let vector_label = name_hint.unwrap_or(column);
 
                 let effective_fragments =
@@ -699,43 +711,33 @@ fn execute_segment<'a>(
                 let (files, built_target) = if train {
                     // Only vector index builds consume the fragment reuse index during build.
                     let fri = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-                    if let Some(fragments) = effective_fragments.as_deref() {
-                        if vector_params_have_precomputed_ivf(vec_params) {
-                            let (segment_uuid, files) = Box::pin(build_distributed_vector_index(
-                                dataset,
-                                column,
-                                vector_label,
-                                index_id,
-                                vec_params,
-                                fri,
-                                fragments,
-                                progress.clone(),
-                            ))
-                            .await?;
-                            output_index_uuid = segment_uuid;
-                            (files, None)
-                        } else {
-                            let built = Box::pin(build_filtered_vector_index(
-                                dataset,
-                                column,
-                                vector_label,
-                                index_id,
-                                vec_params,
-                                fri,
-                                fragments,
-                                progress.clone(),
-                            ))
-                            .await?;
-                            (built.files, built.target_partition_size)
-                        }
-                    } else {
-                        let built = Box::pin(build_vector_index(
+                    if let Some(fragments) = effective_fragments.as_deref()
+                        && vector_params_have_precomputed_ivf(vec_params)
+                    {
+                        let (segment_uuid, files) = Box::pin(build_distributed_vector_index(
                             dataset,
                             column,
                             vector_label,
                             index_id,
                             vec_params,
                             fri,
+                            fragments,
+                            address_domain,
+                            progress.clone(),
+                        ))
+                        .await?;
+                        output_index_uuid = segment_uuid;
+                        (files, None)
+                    } else {
+                        let built = Box::pin(build_vector_index_in_domain(
+                            dataset,
+                            column,
+                            vector_label,
+                            index_id,
+                            vec_params,
+                            fri,
+                            effective_fragments.as_deref(),
+                            address_domain,
                             progress.clone(),
                         ))
                         .await?;
@@ -1016,20 +1018,6 @@ impl<'a> CreateIndexBuilder<'a> {
             // manifest carries: one this build cannot read still owns its name, and
             // handing that name out again commits two indices under it.
             let indices = load_all_indices(self.dataset).await?;
-            if let Some(params) = self
-                .options
-                .params
-                .as_any()
-                .downcast_ref::<VectorIndexParams>()
-            {
-                ensure_vector_build_allowed_with_frag_reuse(
-                    self.dataset,
-                    &indices,
-                    params,
-                    &self.options.columns[0],
-                )?;
-            }
-
             // Read without consuming: a failed build must leave the requested name in
             // place so a retry commits under it instead of an auto-generated one.
             let index_name = if let Some(name) = self.name.as_deref() {

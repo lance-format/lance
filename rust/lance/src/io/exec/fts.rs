@@ -64,6 +64,7 @@ mod minimum_should_match;
 #[cfg(test)]
 mod partition_scope_tests;
 mod phrase;
+mod phrase_text;
 mod query_tokens;
 pub(crate) use query_tokens::default_text_tokenizer;
 pub(crate) mod search_after;
@@ -3016,6 +3017,29 @@ mod tests {
                 .unwrap_err(),
             "fuzzy CompoundQueryExec cannot use a scorer-only override over a segment subset",
         );
+
+        let phrase_query: FtsQuery = PhraseQuery::new("lancx".to_string())
+            .with_column(Some("text".to_string()))
+            .into();
+        for expanding_params in [
+            search_params.clone().with_fuzziness(Some(1)),
+            search_params.clone().with_last_as_prefix(true),
+        ] {
+            let phrase_scorer_only_subset = CompoundQueryExec::new_with_segments(
+                dataset.clone(),
+                phrase_query.clone(),
+                expanding_params,
+                PreFilterSource::None,
+                vec![preset_segments[0].clone()],
+            )
+            .with_base_scorer(prepared.scorer().clone());
+            assert_execution_error(
+                execute_row_ids(&phrase_scorer_only_subset)
+                    .await
+                    .unwrap_err(),
+                "fuzzy CompoundQueryExec cannot use a scorer-only override over a segment subset",
+            );
+        }
 
         let compound_full_scorer = CompoundQueryExec::new_with_segments(
             dataset.clone(),

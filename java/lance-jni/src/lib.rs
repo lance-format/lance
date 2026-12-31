@@ -39,6 +39,9 @@ macro_rules! ok_or_throw_with_return {
     };
 }
 
+#[macro_use]
+mod constructor;
+
 mod arrow_compat;
 mod async_scanner;
 mod blocking_blob;

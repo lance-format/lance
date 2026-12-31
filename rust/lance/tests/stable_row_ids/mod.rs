@@ -636,3 +636,177 @@ async fn stable_row_stream_reads_only_matching_deletions() -> Result<()> {
     assert_eq!(files.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn hidden_srid_frag_reuse_exports_end_to_end_with_json_and_compaction() -> Result<()> {
+    use std::collections::HashMap;
+
+    use arrow_array::StringArray;
+    use arrow_schema::{DataType, Schema as ArrowSchema};
+    use lance::index::frag_reuse::{
+        ensure_frag_reuse_recording_allowed, fragment_reuse_details_affect_segment,
+        is_hidden_by_frag_reuse, load_frag_reuse_index_details,
+    };
+    use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+    use lance_index::scalar::json::JsonIndexParameters;
+    use lance_table::feature_flags::{FLAG_FRAGMENT_REUSE_INDEX, FLAG_STABLE_ROW_IDS};
+    use roaring::RoaringBitmap;
+
+    let dir = TempStrDir::default();
+    let json_meta = HashMap::from([(
+        lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+        lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+    )]);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("doc", DataType::Utf8, false).with_metadata(json_meta),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(arrow_array::Int32Array::from_iter_values(0..15)),
+            Arc::new(StringArray::from_iter_values(
+                (0..15).map(|i| format!(r#"{{"v": {i}}}"#)),
+            )),
+        ],
+    )?;
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 5,
+            ..Default::default()
+        }),
+    )
+    .await?;
+
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::Scalar,
+            Some("id_btree".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await?;
+    let json_params: ScalarIndexParams =
+        JsonIndexParameters::new("v", ScalarIndexParams::for_builtin(BuiltinIndexType::BTree))
+            .into();
+    dataset
+        .create_index(
+            &["doc"],
+            IndexType::Scalar,
+            Some("doc_json_btree".into()),
+            &json_params,
+            false,
+        )
+        .await?;
+
+    let pre_compact_version = dataset.version().version;
+    let indices = dataset.load_indices().await?;
+    assert_eq!(indices.len(), 2);
+    for idx in indices.iter() {
+        assert!(
+            !is_hidden_by_frag_reuse(idx),
+            "expected SRID-compatible address/JSON index: {}",
+            idx.name
+        );
+    }
+    ensure_frag_reuse_recording_allowed(dataset.manifest(), indices.as_slice())?;
+
+    // Missing details fails closed on SRID manifests, while non-SRID manifests pass.
+    let mut corrupted = indices[0].clone();
+    corrupted.index_details = None;
+    assert!(is_hidden_by_frag_reuse(&corrupted));
+    let err = ensure_frag_reuse_recording_allowed(
+        dataset.manifest(),
+        &[indices[0].clone(), corrupted.clone()],
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+    let mut sticky_srid = dataset.manifest().clone();
+    sticky_srid.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+    let err = ensure_frag_reuse_recording_allowed(&sticky_srid, indices.as_slice()).unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+
+    let mut non_srid_sticky = sticky_srid;
+    non_srid_sticky.reader_feature_flags &= !FLAG_STABLE_ROW_IDS;
+    non_srid_sticky.writer_feature_flags &= !FLAG_STABLE_ROW_IDS;
+    ensure_frag_reuse_recording_allowed(&non_srid_sticky, &[corrupted])?;
+
+    // Deferred compaction records a real v0 FRI; verify `fragment_reuse_details_affect_segment`.
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 15,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await?;
+    let post_compact_version = dataset.version().version;
+    let post_indices = dataset.load_indices().await?;
+    let fri_entry = post_indices
+        .iter()
+        .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+        .expect("deferred compaction must record a fragment reuse index");
+    assert!(!is_hidden_by_frag_reuse(fri_entry));
+
+    let details = load_frag_reuse_index_details(&dataset, fri_entry).await?;
+    let fri_version = details.versions[0].dataset_version;
+    assert!(fri_version >= pre_compact_version);
+    assert!(post_compact_version >= fri_version);
+
+    let old_frags = RoaringBitmap::from_iter(
+        details.versions[0]
+            .old_frag_ids()
+            .into_iter()
+            .map(|id| id as u32),
+    );
+    let new_frags = details.new_frag_bitmap();
+    let untouched = RoaringBitmap::from_iter([u32::MAX - 1]);
+
+    assert!(fragment_reuse_details_affect_segment(
+        &details,
+        &old_frags,
+        pre_compact_version,
+    ));
+    assert!(fragment_reuse_details_affect_segment(
+        &details,
+        &new_frags,
+        fri_version,
+    ));
+    assert!(!fragment_reuse_details_affect_segment(
+        &details,
+        &new_frags,
+        fri_version + 1,
+    ));
+    assert!(!fragment_reuse_details_affect_segment(
+        &details,
+        &untouched,
+        fri_version,
+    ));
+    assert!(!fragment_reuse_details_affect_segment(
+        &details,
+        &RoaringBitmap::new(),
+        fri_version,
+    ));
+
+    // A version whose groups moved no rows affects nothing even when fragments overlap.
+    let mut empty_moves = details.as_ref().clone();
+    for version in &mut empty_moves.versions {
+        for group in &mut version.groups {
+            group.changed_row_addrs.clear();
+        }
+    }
+    assert!(!fragment_reuse_details_affect_segment(
+        &empty_moves,
+        &old_frags,
+        fri_version,
+    ));
+    Ok(())
+}

@@ -5,16 +5,20 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use datafusion_execution::memory_pool::MemoryReservation;
-use lance_core::Result;
+use lance_core::{Error, Result};
+use smallvec::SmallVec;
 
+use crate::scalar::inverted::document_tokenizer::LanceTokenizer;
+use crate::scalar::inverted::query::Tokens;
 use crate::scalar::inverted::scorer::Scorer;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
 
 use super::Wand;
 use super::doc_source::WandDocuments;
-use super::posting::{PackedDeltaSeek, PositionCursor, PostingIterator};
+use super::posting::{PackedDeltaSeek, PositionCursor, PositionValues, PostingIterator};
 
 impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     fn current_doc_postings(&self) -> Vec<&PostingIterator> {
@@ -83,30 +87,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 .is_some_and(|cursor| cursor.len() > 0));
         }
         position_iters.sort_unstable_by_key(|iter| iter.position_in_query);
-
-        // Adjacent relative positions must satisfy left <= right <= left + slop.
-        // Advance only the cursor that is too early. A valid prefix may still
-        // match a later occurrence of the next term.
-        let mut i = 0;
-        while i + 1 < position_iters.len() {
-            let (Some(left), Some(right)) = (
-                position_iters[i].relative_position(),
-                position_iters[i + 1].relative_position(),
-            ) else {
-                return Ok(false);
-            };
-
-            if right < left {
-                position_iters[i + 1].advance_to_relative(left);
-            } else if right > left + slop {
-                position_iters[i].advance_to_relative(right - slop);
-                // Moving the left cursor can invalidate the preceding pair.
-                i = i.saturating_sub(1);
-            } else {
-                i += 1;
-            }
-        }
-        Ok(true)
+        Ok(sloppy_phrase_positions_match(&mut position_iters, slop))
     }
 
     /// Exact-phrase check for the bulk conjunction path, where every clause
@@ -159,6 +140,145 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             scratch.as_ref(),
             |index| postings[index].doc_frequency().unwrap_or(u32::MAX),
             |index| postings[index].position_cursor(),
+        )
+    }
+}
+
+/// The sloppy-phrase check over clause cursors sorted by query position.
+///
+/// Adjacent relative positions must satisfy `left <= right <= left + slop`.
+/// Only the cursor that is too early advances, so a valid prefix may still
+/// match a later occurrence of the next term. Shared by
+/// [`Wand::check_positions`] and [`PhraseTextMatcher`], so a phrase confirmed
+/// on text follows the positional index's semantics.
+fn sloppy_phrase_positions_match(position_iters: &mut [PositionCursor<'_>], slop: i64) -> bool {
+    let mut i = 0;
+    while i + 1 < position_iters.len() {
+        let (Some(left), Some(right)) = (
+            position_iters[i].relative_position(),
+            position_iters[i + 1].relative_position(),
+        ) else {
+            return false;
+        };
+
+        if right < left {
+            position_iters[i + 1].advance_to_relative(left);
+        } else if right > left + slop {
+            position_iters[i].advance_to_relative(right - slop);
+            // Moving the left cursor can invalidate the preceding pair.
+            i = i.saturating_sub(1);
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Phrase membership decided from a document's text instead of stored positions.
+///
+/// The text is tokenized the way
+/// [`InvertedIndexBuilder`](crate::scalar::inverted::InvertedIndexBuilder)
+/// records positions, with the tokenizer of the segment's own parameters, and
+/// the clauses' positions go through the same exact and sloppy checks a
+/// positional segment runs. Query tokens at one query position (an identifier
+/// and its subwords) form one clause, as in an indexed phrase search. This lets
+/// a phrase on a segment built without positions be confirmed on the text of
+/// the candidates its conjunction returns, with the positional index's answer.
+#[derive(Debug, Clone)]
+pub struct PhraseTextMatcher {
+    /// Query position of each clause, ascending.
+    clause_positions: Vec<u32>,
+    /// The clauses each query token belongs to.
+    token_clauses: HashMap<String, SmallVec<[usize; 2]>>,
+    slop: u32,
+}
+
+impl PhraseTextMatcher {
+    /// Build the matcher for phrase `tokens` (query tokens with their query
+    /// positions) and `slop`.
+    pub fn new(tokens: &Tokens, slop: u32) -> Self {
+        let mut order = (0..tokens.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&index| tokens.position(index));
+        let mut clause_positions = Vec::with_capacity(tokens.len());
+        let mut token_clauses: HashMap<String, SmallVec<[usize; 2]>> =
+            HashMap::with_capacity(tokens.len());
+        for index in order {
+            let position = tokens.position(index);
+            if clause_positions.last() != Some(&position) {
+                clause_positions.push(position);
+            }
+            let clause = clause_positions.len() - 1;
+            let clauses = token_clauses
+                .entry(tokens.get_token(index).to_owned())
+                .or_default();
+            if !clauses.contains(&clause) {
+                clauses.push(clause);
+            }
+        }
+        Self {
+            clause_positions,
+            token_clauses,
+            slop,
+        }
+    }
+
+    /// Whether `text`, tokenized by `tokenizer` as one indexed document, holds
+    /// the phrase. `tokenizer` must be the one the segment was built with.
+    pub fn matches(&self, tokenizer: &mut dyn LanceTokenizer, text: &str) -> Result<bool> {
+        let mut positions = vec![Vec::new(); self.clause_positions.len()];
+        let mut overflow = None;
+        tokenizer.for_each_doc_token(text, &mut |token| {
+            let Some(clauses) = self.token_clauses.get(token.text.as_str()) else {
+                return true;
+            };
+            let Ok(position) = u32::try_from(token.position) else {
+                overflow = Some(token.position);
+                return false;
+            };
+            for &clause in clauses {
+                positions[clause].push(position);
+            }
+            true
+        });
+        if let Some(position) = overflow {
+            return Err(Error::invalid_input(format!(
+                "token position {position} of a phrase candidate exceeds u32::MAX"
+            )));
+        }
+        if positions.is_empty() || positions.iter().any(Vec::is_empty) {
+            return Ok(false);
+        }
+        // Members of one clause interleave; a stored clause is merged the same way.
+        positions
+            .iter_mut()
+            .for_each(|clause| clause.sort_unstable());
+        if self.slop == 0 {
+            let frequencies = positions
+                .iter()
+                .map(|clause| u32::try_from(clause.len()).unwrap_or(u32::MAX))
+                .collect::<Vec<_>>();
+            return exact_phrase_positions_match(
+                positions.len(),
+                None,
+                |index| frequencies[index],
+                |index| Ok(self.cursor(index, std::mem::take(&mut positions[index]))),
+            );
+        }
+        let mut cursors = positions
+            .into_iter()
+            .enumerate()
+            .map(|(index, clause)| self.cursor(index, clause))
+            .collect::<Vec<_>>();
+        Ok(sloppy_phrase_positions_match(
+            &mut cursors,
+            i64::from(self.slop),
+        ))
+    }
+
+    fn cursor(&self, clause: usize, positions: Vec<u32>) -> PositionCursor<'static> {
+        PositionCursor::new(
+            PositionValues::Owned(positions),
+            self.clause_positions[clause],
         )
     }
 }

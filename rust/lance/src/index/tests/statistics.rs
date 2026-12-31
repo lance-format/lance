@@ -3098,13 +3098,14 @@ async fn test_index_scan_statistics_fts_search_identity(
 async fn test_index_scan_statistics_unsupported_vector_version() {
     let mut dataset = fixture().await;
     let mut segment = manifest_index(&dataset, "i_idx").await;
-    let mut details = prost_types::Any::from_msg(&VectorIndexDetails {
+    let known = VectorIndexDetails {
         metric_type: VectorMetricType::Cosine.into(),
         ..Default::default()
-    })
-    .unwrap();
+    };
+    let mut details = prost_types::Any::from_msg(&known).unwrap();
     // A future length-delimited compression arm is ignored by today's protobuf reader.
-    details.value.extend([0x52, 0x00]);
+    prost::encoding::bytes::encode(1000, &Vec::new(), &mut details.value);
+    assert_eq!(details.to_msg::<VectorIndexDetails>().unwrap(), known);
     segment.index_details = Some(Arc::new(details));
     segment.index_version = i32::MAX;
     let uuid = segment.uuid;
