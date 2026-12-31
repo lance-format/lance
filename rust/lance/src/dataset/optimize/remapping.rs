@@ -249,7 +249,7 @@ async fn build_remapped_segment_v0(
     if let Some(fragment_bitmap) = &mut bitmap_after_remap {
         remove_overlay_stale_frags(
             fragment_bitmap,
-            &dataset.manifest.fragments,
+            &dataset.load_all_fragments().await?,
             curr_index_meta,
             dataset.schema(),
         );
@@ -276,7 +276,7 @@ async fn build_remapped_segment_v0(
             // rereading already-indexed data files; fall back to rebuilding
             // live coverage (preserving index settings) when inexact, legacy,
             // JSON-wrapped, or empty.
-            let coverage = bitmap & dataset.fragment_bitmap().as_ref();
+            let coverage = bitmap & dataset.load_fragment_bitmap().await?.as_ref();
             if let Some(merged) = index::scalar::merge::try_summary_remap_segment(
                 dataset,
                 curr_index_meta,
@@ -800,7 +800,7 @@ async fn materialize_hops(
         steps,
         admitted,
         claimed,
-        fragment_rows: known_fragment_rows(dataset, ledger),
+        fragment_rows: known_fragment_rows(dataset, ledger).await?,
         materialization_budget_bytes: DEFAULT_MATERIALIZATION_BUDGET_BYTES,
     })))
 }
@@ -809,7 +809,10 @@ async fn materialize_hops(
 /// knows: live fragments from the manifest, retired sources and produced
 /// destinations from the transitions' digests. A digest records the count
 /// at the transition, which is the physical size the fragment keeps.
-fn known_fragment_rows(dataset: &Dataset, ledger: &FragReuseLedger) -> HashMap<u32, u64> {
+async fn known_fragment_rows(
+    dataset: &Dataset,
+    ledger: &FragReuseLedger,
+) -> Result<HashMap<u32, u64>> {
     let mut rows = HashMap::new();
     for transition in ledger.transitions() {
         for digest in transition
@@ -822,13 +825,13 @@ fn known_fragment_rows(dataset: &Dataset, ledger: &FragReuseLedger) -> HashMap<u
             }
         }
     }
-    for fragment in dataset.fragments().iter() {
+    for fragment in dataset.load_all_fragments().await?.iter() {
         if let (Ok(id), Some(physical_rows)) = (u32::try_from(fragment.id), fragment.physical_rows)
         {
             rows.insert(id, physical_rows as u64);
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Remap one segment of a user index through a tagged history's
@@ -964,12 +967,9 @@ async fn build_remapped_segment_tagged_with_snapshot(
     let provenance = effective_provenance(ledger, &stored_bitmap, curr_index_meta.dataset_version);
 
     let lineage = entry.fragment_bitmap.clone().unwrap_or_default();
-    let (hops, mut coverage, admitted) = match plan_tagged_remap(
-        ledger,
-        &provenance,
-        dataset.fragment_bitmap().as_ref(),
-        &lineage,
-    ) {
+    let live = dataset.load_fragment_bitmap().await?;
+    let plan = plan_tagged_remap(ledger, &provenance, &live, &lineage);
+    let (hops, mut coverage, admitted) = match plan {
         TaggedRemapPlan::Identity => return Ok(None),
         TaggedRemapPlan::Blocked { fragment } => {
             log::info!(
@@ -1018,7 +1018,7 @@ async fn build_remapped_segment_tagged_with_snapshot(
     // their current values instead (mirrors the v0 path).
     remove_overlay_stale_frags(
         &mut coverage,
-        &dataset.manifest.fragments,
+        &dataset.load_all_fragments().await?,
         curr_index_meta,
         dataset.schema(),
     );
@@ -1280,11 +1280,12 @@ pub(crate) async fn plan_and_build_frag_reuse_catchup(
             None
         };
 
+        let live = dataset.load_fragment_bitmap().await?;
         let zone_has_stale_claim = verified_coverage.as_ref().is_some_and(|verified| {
             capability_segments.iter().any(|segment| {
                 segment.zone_coverage_requires_verification()
                     && segment
-                        .effective_fragment_bitmap(dataset.fragment_bitmap())
+                        .effective_fragment_bitmap(&live)
                         .is_some_and(|live| !live.is_subset(verified))
             })
         });

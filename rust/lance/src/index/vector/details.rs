@@ -355,7 +355,8 @@ pub(in crate::index) fn recorded_vector_metric(
         .map(DistanceType::from)
 }
 
-pub(in crate::index) fn is_vector_details_type(type_url: &str) -> bool {
+#[doc(hidden)]
+pub fn is_vector_details_type(type_url: &str) -> bool {
     type_url.rsplit_once('/').is_some_and(|(_, name)| {
         name.eq_ignore_ascii_case("lance.index.pb.VectorIndexDetails")
             // MemWAL flush briefly used this pre-pb package name.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
+mod adaptive_readahead;
 mod budgeted;
 mod dynamic_filter;
 mod filter;
@@ -23,6 +24,10 @@ use stream::{
     consolidated_stream,
 };
 
+use adaptive_readahead::{
+    AdaptiveFlattenBuffered, AdaptiveReadaheadState, ProbeGuard, ProbeWindowStream,
+    split_prefix_ranges,
+};
 use budgeted::{MultipartConsumers, SharedAdmittedTasks};
 use opened_fragment::{FragmentOpener, OpenedFragmentRead};
 use physical_windows::PhysicalReadWindows;
@@ -819,10 +824,14 @@ impl FilteredReadExec {
             carried_schema.as_ref(),
             &fields_to_read,
         );
-        let output_schema = Arc::new(arrow_schema::Schema::from(
-            &crate::dataset::blob::public_blob_v2_binary_output_schema(
-                &materialization_output_schema,
-            ),
+        let public_output_schema = crate::dataset::blob::public_blob_v2_binary_output_schema(
+            &materialization_output_schema,
+        );
+        let output_schema = Arc::new(super::TakeExec::output_arrow_schema(
+            dataset.schema(),
+            carried_schema.as_ref(),
+            &fields_to_read,
+            &public_output_schema,
         ));
         let bytes_per_row = estimated_bytes_per_row(
             output_schema.as_ref(),
@@ -881,11 +890,16 @@ impl FilteredReadExec {
         } else {
             materialization_output_schema.clone()
         };
-        let mut intermediate_fields = arrow_schema::Schema::from(&intermediate_lance_schema)
-            .fields()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut intermediate_fields = super::TakeExec::output_arrow_schema(
+            dataset.schema(),
+            carried_schema.as_ref(),
+            &fields_to_read,
+            &intermediate_lance_schema,
+        )
+        .fields()
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
         if materialize_blob_v2_binary
             && !intermediate_fields
                 .iter()

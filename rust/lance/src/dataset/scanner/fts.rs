@@ -93,6 +93,7 @@ struct FtsPlanContext<'a> {
     filter_plan: &'a ExprFilterPlan,
     overlay_domain: MaskDomain,
     external_mask: Option<&'a Arc<RowAddrMask>>,
+    fast_search: bool,
 }
 
 impl FtsPlanContext<'_> {
@@ -283,30 +284,6 @@ fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
         // The compound scorer scores each leaf from one column's index, which a
         // cross-field blend cannot be expressed as.
         FtsQuery::CombinedFields(_) => false,
-    }
-}
-
-/// Whether any leaf picks its terms from the vocabulary, as fuzzy and
-/// `last_as_prefix` leaves do. Those terms come from every fragment, not only
-/// the scanned ones, so the leaf result depends on what is unindexed anywhere.
-fn has_vocabulary_expansion(query: &FtsQuery) -> bool {
-    match query {
-        FtsQuery::Match(query) => query.expands_vocabulary(),
-        FtsQuery::Phrase(_) => false,
-        FtsQuery::MultiMatch(query) => query
-            .match_queries
-            .iter()
-            .any(|query| query.expands_vocabulary()),
-        FtsQuery::CombinedFields(_) => false,
-        FtsQuery::Boost(query) => {
-            has_vocabulary_expansion(&query.positive) || has_vocabulary_expansion(&query.negative)
-        }
-        FtsQuery::Boolean(query) => query
-            .should
-            .iter()
-            .chain(&query.must)
-            .chain(&query.must_not)
-            .any(has_vocabulary_expansion),
     }
 }
 
@@ -1454,8 +1431,12 @@ impl Scanner {
         Ok(params.with_limit(search_limit))
     }
 
-    async fn can_unwrap_root_boolean_to_single_leaf(&self, leaf: &FtsQuery) -> Result<bool> {
-        if self.fast_search {
+    async fn can_unwrap_root_boolean_to_single_leaf(
+        &self,
+        leaf: &FtsQuery,
+        fast_search: bool,
+    ) -> Result<bool> {
+        if fast_search {
             return Ok(true);
         }
         let column = match leaf {
@@ -1473,6 +1454,18 @@ impl Scanner {
         else {
             return Ok(false);
         };
+        if !matches!(
+            self.fts_overlay_plan(
+                column,
+                document_granularity,
+                self.dataset.fragments(),
+                false,
+            )
+            .await?,
+            FtsOverlayPlan::Unchanged(_)
+        ) {
+            return Ok(false);
+        }
         let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
         let is_fuzzy = matches!(
             leaf,
@@ -1494,12 +1487,25 @@ impl Scanner {
         params: FtsSearchParams,
         overlay_domain: MaskDomain,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.fts_with_fast_search(filter_plan, query, params, overlay_domain, self.fast_search)
+            .await
+    }
+
+    async fn fts_with_fast_search(
+        &self,
+        filter_plan: &ExprFilterPlan,
+        query: &FullTextSearchQuery,
+        params: FtsSearchParams,
+        overlay_domain: MaskDomain,
+        fast_search: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let raw_query = &query.query;
         validate_fts_query_contract(raw_query)?;
         let context = FtsPlanContext {
             filter_plan,
             overlay_domain,
             external_mask: self.external_row_mask.as_ref(),
+            fast_search,
         };
 
         // TODO: Could maybe walk the query here to find all the indices that will be
@@ -1544,7 +1550,13 @@ impl Scanner {
         // Choose corpus-aware scoring only for a resolved root Match or Phrase. Recursive
         // leaves retain their existing scoring and approximation contracts.
         if let Some(plan) = self
-            .plan_corpus_query(raw_query, &params, filter_plan, &prefilter_source)
+            .plan_corpus_query(
+                raw_query,
+                &params,
+                filter_plan,
+                &prefilter_source,
+                fast_search,
+            )
             .await?
         {
             return Ok(plan);
@@ -1565,7 +1577,7 @@ impl Scanner {
         let query = if matches!(raw_query, FtsQuery::Boolean(_))
             && matches!(normalized_query, FtsQuery::Match(_) | FtsQuery::Phrase(_))
             && !self
-                .can_unwrap_root_boolean_to_single_leaf(&normalized_query)
+                .can_unwrap_root_boolean_to_single_leaf(&normalized_query, fast_search)
                 .await?
         {
             raw_query
@@ -1587,6 +1599,7 @@ impl Scanner {
         filter_plan: &ExprFilterPlan,
         prefilter_source: &PreFilterSource,
         document_granularity: DocumentGranularity,
+        fast_search: bool,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let columns = collect_fts_columns_in_order(query);
         if columns.is_empty() {
@@ -1614,7 +1627,7 @@ impl Scanner {
         // shapes, but ranking is approximate until the appended rows are
         // incorporated into a persistent index.
         let allow_indexed_stats_residual = !cross_column
-            && !self.fast_search
+            && !fast_search
             && self.fragments.is_none()
             && filter_plan.is_empty()
             && self.external_row_mask.is_none()
@@ -1625,7 +1638,7 @@ impl Scanner {
                 .all(|fragment| fragment.deletion_file.is_none())
             && supports_indexed_stats_residual_compound(query);
 
-        let expands_vocabulary = has_vocabulary_expansion(query);
+        let expands_vocabulary = query.expands_vocabulary(params);
 
         let segment_groups = futures::future::try_join_all(columns.into_iter().map(|column| {
             let phrase_columns = &phrase_columns;
@@ -1646,32 +1659,10 @@ impl Scanner {
                 } else {
                     target_fragments
                 };
-                let (unindexed_fragments, overlay_plan) = futures::future::try_join(
-                    self.dataset.unindexed_fragments(&index.name),
-                    self.fts_overlay_plan(&column, document_granularity, overlay_scope),
-                )
-                .await?;
-                let unindexed_fragments = if expands_vocabulary && !self.fast_search {
-                    unindexed_fragments
-                } else {
-                    self.retain_target_fragments(unindexed_fragments)
-                };
-                let has_bounded_residual = allow_indexed_stats_residual
-                    && has_bounded_query_local_residual_rows(&unindexed_fragments);
-                if !unindexed_fragments.is_empty()
-                    && (!self.fast_search || unindexed_fragments.len() == target_fragments.len())
-                    && !(has_bounded_residual
-                        && unindexed_fragments.len() < target_fragments.len())
+                let segments = match self
+                    .fts_overlay_plan(&column, document_granularity, overlay_scope, false)
+                    .await?
                 {
-                    // Flat and posting-backed leaves do not share a document
-                    // domain, so preserve the exact fallback for partial index
-                    // coverage. Fast search deliberately excludes unindexed
-                    // fragments, so its indexed-only domain remains valid for
-                    // the compound scorer when at least one target fragment is
-                    // indexed.
-                    return Ok(None);
-                }
-                let segments = match overlay_plan {
                     FtsOverlayPlan::Unchanged(Some(segments)) => segments,
                     FtsOverlayPlan::Unchanged(None) => {
                         self.fts_segments(&column, document_granularity)
@@ -1684,6 +1675,27 @@ impl Scanner {
                     }
                     FtsOverlayPlan::RowLevel { .. } | FtsOverlayPlan::FullScan => return Ok(None),
                 };
+                let unindexed_fragments = self.dataset.unindexed_fragments(&index.name).await?;
+                let unindexed_fragments = if expands_vocabulary && !fast_search {
+                    unindexed_fragments
+                } else {
+                    self.retain_target_fragments(unindexed_fragments)
+                };
+                let has_bounded_residual = allow_indexed_stats_residual
+                    && has_bounded_query_local_residual_rows(&unindexed_fragments);
+                if !unindexed_fragments.is_empty()
+                    && (!fast_search || unindexed_fragments.len() == target_fragments.len())
+                    && !(has_bounded_residual
+                        && unindexed_fragments.len() < target_fragments.len())
+                {
+                    // Flat and posting-backed leaves do not share a document
+                    // domain, so preserve the exact fallback for partial index
+                    // coverage. Fast search deliberately excludes unindexed
+                    // fragments, so its indexed-only domain remains valid for
+                    // the compound scorer when at least one target fragment is
+                    // indexed.
+                    return Ok(None);
+                }
                 if has_bounded_residual && !unindexed_fragments.is_empty() {
                     if !has_complete_hybrid_fts_coverage(
                         &segments,
@@ -1857,6 +1869,7 @@ impl Scanner {
                     context.filter_plan,
                     prefilter_source,
                     document_granularity,
+                    context.fast_search,
                 )
                 .await?
         {
@@ -1933,6 +1946,7 @@ impl Scanner {
                                             context.filter_plan,
                                             field_prefilter_source,
                                             document_granularity,
+                                            context.fast_search,
                                         )
                                         .await?
                                     {
@@ -2133,7 +2147,12 @@ impl Scanner {
         let (phrase_plan, flat_phrase_plan, shared_scorer) = match &index {
             Some(index) => {
                 let (stale_rows, preset_segments) = match self
-                    .fts_overlay_plan(&column, document_granularity, target_fragments)
+                    .fts_overlay_plan(
+                        &column,
+                        document_granularity,
+                        target_fragments,
+                        context.fast_search,
+                    )
                     .await?
                 {
                     FtsOverlayPlan::Unchanged(segments) => (
@@ -2145,7 +2164,7 @@ impl Scanner {
                         segments,
                     } => (stale_rows, Some(segments)),
                     FtsOverlayPlan::FullScan => {
-                        if self.fast_search || target_fragments.is_empty() {
+                        if context.fast_search || target_fragments.is_empty() {
                             return Ok(Arc::new(EmptyExec::new(output_schema)));
                         }
                         let flat_phrase_plan = self
@@ -2164,7 +2183,7 @@ impl Scanner {
                 if !target_fragments.is_empty()
                     && unindexed_fragments.len() == target_fragments.len()
                 {
-                    if self.fast_search {
+                    if context.fast_search {
                         return Ok(Arc::new(EmptyExec::new(output_schema)));
                     }
                     let flat_phrase_plan = self
@@ -2198,7 +2217,7 @@ impl Scanner {
                     return Err(phrase_needs_positions(&index.name, standalone));
                 }
 
-                let has_flat_path = !self.fast_search
+                let has_flat_path = !context.fast_search
                     && (!unindexed_fragments.is_empty() || !stale_rows.is_empty());
                 let shared_scorer = (has_flat_path && document_granularity.is_list_element())
                     .then(|| Arc::new(SharedFtsScorer::new()));
@@ -2239,7 +2258,7 @@ impl Scanner {
                 if target_fragments.is_empty() {
                     return Ok(Arc::new(EmptyExec::new(output_schema)));
                 }
-                if self.fast_search {
+                if context.fast_search {
                     return Ok(Arc::new(EmptyExec::new(output_schema)));
                 }
                 let flat_phrase_plan = self
@@ -2275,6 +2294,7 @@ impl Scanner {
         params: &FtsSearchParams,
         filter_plan: &ExprFilterPlan,
         prefilter_source: &PreFilterSource,
+        fast_search: bool,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         // The flat arm runs a phrase as an AND match of its terms that must also match
         // their positions, as `plan_phrase_query` does.
@@ -2300,7 +2320,7 @@ impl Scanner {
             && self.nearest.is_none()
             && self.filter.query_filter.is_none();
         if !is_primary_fts
-            || self.fast_search
+            || fast_search
             || params.wand_factor != 1.0
             || params.phrase_slop.is_some()
             || match_query.document_granularity != Some(DocumentGranularity::Row)
@@ -2339,17 +2359,22 @@ impl Scanner {
             .fts_index_metadata(column, DocumentGranularity::Row)
             .await?;
         let (corpus_fragments, segments) = if let Some(index) = index {
+            let FtsOverlayPlan::Unchanged(segments) = self
+                .fts_overlay_plan(
+                    column,
+                    DocumentGranularity::Row,
+                    self.dataset.fragments(),
+                    false,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
             // Keep the full residual corpus, including fragments outside candidate selection.
             let corpus_fragments = self.dataset.unindexed_fragments(&index.name).await?;
             if corpus_fragments.is_empty() {
                 return Ok(None);
             }
-            let FtsOverlayPlan::Unchanged(segments) = self
-                .fts_overlay_plan(column, DocumentGranularity::Row, self.dataset.fragments())
-                .await?
-            else {
-                return Ok(None);
-            };
             let segments = match segments {
                 Some(segments) => segments,
                 None => self
@@ -2496,7 +2521,12 @@ impl Scanner {
                     target_fragments
                 };
                 let (stale_rows, preset_segments) = match self
-                    .fts_overlay_plan(&column, document_granularity, overlay_scope)
+                    .fts_overlay_plan(
+                        &column,
+                        document_granularity,
+                        overlay_scope,
+                        context.fast_search,
+                    )
                     .await?
                 {
                     FtsOverlayPlan::Unchanged(segments) => (
@@ -2508,7 +2538,7 @@ impl Scanner {
                         segments,
                     } => (stale_rows, Some(segments)),
                     FtsOverlayPlan::FullScan => {
-                        if self.fast_search || target_fragments.is_empty() {
+                        if context.fast_search || target_fragments.is_empty() {
                             return Ok(Arc::new(EmptyExec::new(output_schema)));
                         }
                         let flat_match_plan = self
@@ -2523,7 +2553,7 @@ impl Scanner {
                 if !target_fragments.is_empty()
                     && unindexed_fragments.len() == target_fragments.len()
                 {
-                    if self.fast_search {
+                    if context.fast_search {
                         return Ok(Arc::new(EmptyExec::new(output_schema)));
                     }
                     let (flat_frags, flat_filter) = if is_fuzzy {
@@ -2562,7 +2592,7 @@ impl Scanner {
                     unindexed_fragments
                 };
                 let has_flat_path =
-                    !self.fast_search && (!flat_fragments.is_empty() || !stale_rows.is_empty());
+                    !context.fast_search && (!flat_fragments.is_empty() || !stale_rows.is_empty());
                 let shared_scorer = (has_flat_path
                     && (document_granularity.is_list_element() || is_fuzzy))
                     .then(|| Arc::new(SharedFtsScorer::new()));
@@ -2628,7 +2658,7 @@ impl Scanner {
                 if target_fragments.is_empty() {
                     return Ok(Arc::new(EmptyExec::new(output_schema)));
                 }
-                if self.fast_search {
+                if context.fast_search {
                     return Ok(Arc::new(EmptyExec::new(output_schema)));
                 }
                 // No index: flat search all target fragments (for fuzzy, discover
@@ -3040,7 +3070,7 @@ impl Scanner {
 
         // Candidate fragments do not define the corpus: even an index-only
         // selection needs statistics from unindexed rows outside that selection.
-        let corpus_fragments = if self.fast_search {
+        let corpus_fragments = if context.fast_search {
             target_fragments
         } else {
             self.dataset.fragments()
@@ -3054,26 +3084,6 @@ impl Scanner {
         let mut any_indexed = false;
         let mut needs_whole_corpus = false;
         for column in query.column_names() {
-            let column_uncovered: RoaringBitmap = match self
-                .fts_index_metadata(column, DocumentGranularity::Row)
-                .await?
-            {
-                Some(index) => {
-                    any_indexed = true;
-                    self.dataset
-                        .unindexed_fragments(&index.name)
-                        .await?
-                        .iter()
-                        .map(|fragment| fragment.id as u32)
-                        .collect()
-                }
-                // No index on this column at all, so no fragment is covered for it.
-                None => corpus_fragments
-                    .iter()
-                    .map(|fragment| fragment.id as u32)
-                    .collect(),
-            };
-
             // Rows this column's index does hold documents for, but whose entries a
             // newer data overlay made stale. A row's BM25F score needs every target
             // column's `tf_f`/`dl_f`, so a row stale in any column is scored wholly on
@@ -3081,28 +3091,63 @@ impl Scanner {
             // The rows also join this column's fold, so a term the overlay introduced
             // reaches `docFreq_f`.
             let mut column_stale_rows = RowAddrTreeMap::new();
-            match self
-                .fts_overlay_plan(column, DocumentGranularity::Row, corpus_fragments)
+            let column_uncovered: RoaringBitmap = match self
+                .fts_index_metadata(column, DocumentGranularity::Row)
                 .await?
             {
-                FtsOverlayPlan::Unchanged(_) => {}
-                FtsOverlayPlan::RowLevel { stale_rows, .. } => {
-                    // Addresses, not the overlay's own result domain: both
-                    // consumers key by address -- the index side looks each row
-                    // up in `docs` to subtract its pre-overlay statistics, and
-                    // the flat side allows it through a row-address stats mask.
-                    column_stale_rows = stale_rows.physical_selection();
-                    for (&fragment_id, offsets) in stale_rows.physical_rows() {
-                        *stale_addresses.entry(fragment_id).or_default() |= offsets;
+                Some(index) => {
+                    any_indexed = true;
+                    match self
+                        .fts_overlay_plan(
+                            column,
+                            DocumentGranularity::Row,
+                            corpus_fragments,
+                            context.fast_search,
+                        )
+                        .await?
+                    {
+                        FtsOverlayPlan::Unchanged(_) => self
+                            .dataset
+                            .unindexed_fragments(&index.name)
+                            .await?
+                            .iter()
+                            .map(|fragment| fragment.id as u32)
+                            .collect(),
+                        FtsOverlayPlan::RowLevel { stale_rows, .. } => {
+                            // Addresses, not the overlay's own result domain: both
+                            // consumers key by address -- the index side looks each row
+                            // up in `docs` to subtract its pre-overlay statistics, and
+                            // the flat side allows it through a row-address stats mask.
+                            column_stale_rows = stale_rows.physical_selection();
+                            for (&fragment_id, offsets) in stale_rows.physical_rows() {
+                                *stale_addresses.entry(fragment_id).or_default() |= offsets;
+                            }
+                            self.dataset
+                                .unindexed_fragments(&index.name)
+                                .await?
+                                .iter()
+                                .map(|fragment| fragment.id as u32)
+                                .collect()
+                        }
+                        // A legacy segment reports no fragment coverage (or has
+                        // legacy withdrawals requiring full scan), so no target
+                        // fragment can be proven free of stale entries and
+                        // `unindexed_fragments` must not be called on missing bitmaps.
+                        FtsOverlayPlan::FullScan => {
+                            needs_whole_corpus = true;
+                            corpus_fragments
+                                .iter()
+                                .map(|fragment| fragment.id as u32)
+                                .collect()
+                        }
                     }
                 }
-                // A legacy segment reports no fragment coverage, so no target fragment
-                // can be proven free of stale entries and no row can be named as one.
-                FtsOverlayPlan::FullScan => {
-                    uncovered.extend(corpus_fragments.iter().map(|fragment| fragment.id as u32));
-                    needs_whole_corpus = true;
-                }
-            }
+                // No index on this column at all, so no fragment is covered for it.
+                None => corpus_fragments
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect(),
+            };
 
             uncovered |= &column_uncovered;
             per_column_coverage.push(FlatStatsCoverage {
@@ -3174,11 +3219,12 @@ impl Scanner {
             Ok(Arc::new(exec))
         };
 
-        // Every target column covers every target fragment, with no overlay-stale
-        // entries anywhere: one unified scan that already emits merged hits sorted
-        // by score with the top-k limit applied, so no union/sort is needed, and
-        // there are no fragments to restrict the prefilter to.
-        if uncovered_fragments.is_empty() && stale_rows.is_empty() {
+        // Every target column covers every dataset fragment, with no
+        // overlay-stale entries anywhere: one unified scan that already emits
+        // merged hits sorted by score with the top-k limit applied, so no
+        // union/sort is needed, and there are no fragments to restrict the
+        // prefilter to.
+        if uncovered.is_empty() && stale_rows.is_empty() {
             return index_exec(None, None);
         }
         // `fast_search` is index-only by contract, but must still drop the
@@ -3186,7 +3232,7 @@ impl Scanner {
         // pre-overlay score is emitted. When no
         // fragment is covered the answer is definitionally empty, and the index
         // exec would instead fail on the target column that has no segments.
-        if self.fast_search {
+        if context.fast_search {
             if covered.is_empty() {
                 return Ok(Arc::new(EmptyExec::new(fts_schema(
                     DocumentGranularity::Row,
@@ -3388,6 +3434,7 @@ impl Scanner {
         column: &str,
         document_granularity: DocumentGranularity,
         target_fragments: &[Fragment],
+        index_only: bool,
     ) -> Result<FtsOverlayPlan> {
         let has_overlays = target_fragments.iter().any(|f| !f.overlays.is_empty());
         if !has_overlays && !self.dataset.manifest.uses_stable_row_ids() {
@@ -3398,18 +3445,48 @@ impl Scanner {
             return Ok(FtsOverlayPlan::Unchanged(None));
         };
 
+        // Any segment without a `fragment_bitmap` has unknown fragment coverage
+        // (cannot verify overlay staleness or legacy row-ID withdrawal safety,
+        // and would fail `unindexed_fragments()`). Fail closed to `FullScan`
+        // regardless of whether another sibling segment has withdrawals.
+        if segments.iter().any(|s| s.fragment_bitmap.is_none()) {
+            return Ok(FtsOverlayPlan::FullScan);
+        }
+
         // When any legacy row-ID-domain FTS segment has query-time withdrawn
         // fragments, its immutable on-disk postings/doc-stats may still retain
-        // entries for those fragments. Fall back to a whole-corpus flat scan so
-        // BM25 / BM25F statistics are never double-counted with withdrawn
-        // fragments (whether withdrawn due to real corruption or an exhausted
-        // history verification budget).
+        // entries for those fragments.
+        // - When flat residual evaluation is enabled (`!index_only`, including
+        //   all `!fast_search` and `fts_rerank` paths), fall back to a
+        //   whole-corpus flat scan so BM25 / BM25F statistics are never
+        //   double-counted with withdrawn fragments.
+        // - On ordinary index-only `fast_search` (`index_only == true`), no
+        //   flat residual scan runs; keep verified segments searchable via
+        //   `RowLevel` since every segment above carries a known
+        //   `fragment_bitmap` (withdrawn fragments already subtracted by
+        //   `verify_fts_coverage`, enforced by `DatasetPreFilter` and
+        //   `SegmentCoverage`). Fail closed to `FullScan` on unknown overlay
+        //   coverage.
         if self
             .dataset
             .fts_segments_have_legacy_withdrawals(&segments)
             .await?
         {
-            return Ok(FtsOverlayPlan::FullScan);
+            if !index_only {
+                return Ok(FtsOverlayPlan::FullScan);
+            }
+            let stale_rows = if has_overlays {
+                IndexVisibility::from_segments(self.dataset.clone(), &segments, target_fragments)?
+            } else {
+                IndexVisibility::from_physical_rows(self.dataset.clone(), HashMap::new())
+            };
+            if stale_rows.has_stale_unknown_coverage() {
+                return Ok(FtsOverlayPlan::FullScan);
+            }
+            return Ok(FtsOverlayPlan::RowLevel {
+                stale_rows,
+                segments,
+            });
         }
 
         if !has_overlays {
@@ -3610,7 +3687,12 @@ impl Scanner {
                     .fts_index_metadata(&column, document_granularity)
                     .await?;
                 let overlay_plan = self
-                    .fts_overlay_plan(&column, document_granularity, self.dataset.fragments())
+                    .fts_overlay_plan(
+                        &column,
+                        document_granularity,
+                        self.dataset.fragments(),
+                        false,
+                    )
                     .await?;
                 let (preset_segments, force_whole_corpus_flat) = match overlay_plan {
                     // Whole-corpus live flat scan for withdrawn legacy segments
@@ -3832,64 +3914,25 @@ impl Scanner {
                 )
             }
             _ => {
+                // Vector-prefiltered FTS reranking retains whole-corpus flat
+                // execution semantics regardless of `self.fast_search` (see
+                // `Scanner::with_fts_index_name`). Compute unbounded FTS scores
+                // before joining with vector candidates so a higher-scoring
+                // non-candidate cannot displace a matching vector candidate,
+                // then sort with vector tie-break and apply `params.limit`.
+                let params = q.params();
+                let unbounded_params = params.clone().with_limit(None);
                 let default_filter = ExprFilterPlan::default();
                 let fts_plan = self
-                    .fts(&default_filter, q, q.params(), overlay_domain)
+                    .fts_with_fast_search(
+                        &default_filter,
+                        q,
+                        unbounded_params,
+                        overlay_domain,
+                        false,
+                    )
                     .await?;
-
-                // An FTS plan identifies its hits by row address, so the vector
-                // candidates it re-ranks have to carry one to join on. A vector
-                // scan already projecting `_rowaddr` keeps the column it has;
-                // otherwise one is derived from its `_rowid` here and dropped
-                // again below, so the join is the only thing that sees it.
-                let vector_carries_row_addr = input.schema().column_with_name(ROW_ADDR).is_some();
-                let input = if vector_carries_row_addr {
-                    input
-                } else {
-                    Arc::new(AddRowAddrExec::try_new(input, self.dataset.clone(), 0)?)
-                };
-                let vector_row_addr = Column::new_with_schema(ROW_ADDR, input.schema().as_ref())?;
-                let fts_row_addr = Column::new_with_schema(ROW_ADDR, fts_plan.schema().as_ref())?;
-                let join = HashJoinExec::try_new(
-                    input,
-                    fts_plan,
-                    vec![(Arc::new(vector_row_addr), Arc::new(fts_row_addr))],
-                    None,
-                    &JoinType::Inner,
-                    None,
-                    PartitionMode::CollectLeft,
-                    NullEquality::NullEqualsNull,
-                    false,
-                )?;
-
-                let schema = join.schema();
-                let mut projection_exprs = Vec::new();
-                let mut seen_row_id = false;
-                let mut seen_row_addr = false;
-                for field in schema.fields() {
-                    if field.name() == ROW_ID {
-                        if seen_row_id {
-                            continue;
-                        }
-                        seen_row_id = true;
-                    }
-                    if field.name() == ROW_ADDR {
-                        // Both sides joined on it; keep at most the one the
-                        // caller asked for, and none if it was only derived.
-                        if seen_row_addr || !vector_carries_row_addr {
-                            continue;
-                        }
-                        seen_row_addr = true;
-                    }
-                    projection_exprs.push((
-                        Arc::new(Column::new_with_schema(field.name(), schema.as_ref())?)
-                            as Arc<dyn PhysicalExpr>,
-                        field.name().clone(),
-                    ));
-                }
-
-                let projection_exec = ProjectionExec::try_new(projection_exprs, Arc::new(join))?;
-                Ok(Arc::new(projection_exec))
+                self.rank_fts_candidates_with_vector_tiebreak(input, fts_plan, &params)
             }
         }
     }
@@ -4026,6 +4069,7 @@ mod tests {
             filter_plan: &ExprFilterPlan::default(),
             overlay_domain: MaskDomain::RowAddress,
             external_mask: Some(&external),
+            fast_search: false,
         };
         let masks = native.masks(&stale).await.unwrap();
         let block = masks.overlay_block.unwrap();

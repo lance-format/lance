@@ -82,6 +82,7 @@ from .bitmap import Bitmap  # noqa: TC001
 from .blob import DEFAULT_BLOB_BUFFER_SIZE, BlobFile, _validate_buffer_size
 from .cuvs import is_cuvs_accelerator
 from .dependencies import (
+    _NUMPY_AVAILABLE,
     _check_for_numpy,
     _check_for_torch,
     _is_pydantic_base_model_class,
@@ -184,6 +185,25 @@ _ROW_METADATA_COLUMNS = (
     "_row_created_at_version",
     "_row_last_updated_at_version",
 )
+
+
+def _take_array(values):
+    """Share plain NumPy integer buffers with the native Arrow take paths."""
+    # Subclasses (including masked arrays) may define their own iteration.
+    if (
+        _NUMPY_AVAILABLE
+        and type(values) is np.ndarray
+        and values.ndim == 1
+        # Below a thousand offsets, setting up the Arrow conversion can cost
+        # more than extracting the scalar values directly.
+        and values.size >= 1024
+        and values.dtype.kind in "iu"
+        and values.dtype.isnative
+        and values.flags.c_contiguous
+        and values.flags.aligned
+    ):
+        return pa.array(values, from_pandas=False)
+    return values
 
 
 def _resolve_blob_selection(
@@ -2974,7 +2994,7 @@ class LanceDataset(pa.dataset.Dataset):
         return pa.Table.from_batches(
             [
                 self._ds.take(
-                    indices,
+                    _take_array(indices),
                     columns,
                     columns_with_transform,
                     io_parallelism=io_parallelism,
@@ -3062,7 +3082,7 @@ class LanceDataset(pa.dataset.Dataset):
         return pa.Table.from_batches(
             [
                 self._ds.take_rows(
-                    row_ids,
+                    _take_array(row_ids),
                     columns,
                     columns_with_transform,
                     ignore_deletions=ignore_deletions,
@@ -3139,7 +3159,7 @@ class LanceDataset(pa.dataset.Dataset):
         return pa.Table.from_batches(
             [
                 self._ds.take_row_addrs(
-                    row_addrs,
+                    _take_array(row_addrs),
                     columns,
                     columns_with_transform,
                     ignore_deletions=ignore_deletions,

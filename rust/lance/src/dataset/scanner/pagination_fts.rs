@@ -119,7 +119,8 @@ fn encode_match_query(m: &MatchQuery, out: &mut Vec<u8>) {
 
 /// Lossless, boundary-preserving canonical encoding of an [`FtsQuery`] for
 /// pagination query fingerprinting.
-pub(super) fn encode_fts_query_canonical(query: &FtsQuery, out: &mut Vec<u8>) {
+#[doc(hidden)]
+pub fn encode_fts_query_canonical(query: &FtsQuery, out: &mut Vec<u8>) {
     match query {
         FtsQuery::Match(m) => encode_match_query(m, out),
         FtsQuery::Phrase(p) => {
@@ -383,6 +384,14 @@ impl Scanner {
             return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
         }
 
+        let preset_segments = match self
+            .fts_overlay_plan(column, DocumentGranularity::Row, target_fragments, false)
+            .await?
+        {
+            FtsOverlayPlan::Unchanged(segments) => segments,
+            FtsOverlayPlan::RowLevel { .. } | FtsOverlayPlan::FullScan => return Ok(None),
+        };
+
         let unindexed_fragments = self.dataset.unindexed_fragments(&index.name).await?;
         if unindexed_fragments.len() == target_fragments.len() {
             if self.fast_search {
@@ -390,14 +399,6 @@ impl Scanner {
             }
             return Ok(None);
         }
-
-        let preset_segments = match self
-            .fts_overlay_plan(column, DocumentGranularity::Row, target_fragments)
-            .await?
-        {
-            FtsOverlayPlan::Unchanged(segments) => segments,
-            FtsOverlayPlan::RowLevel { .. } | FtsOverlayPlan::FullScan => return Ok(None),
-        };
 
         let segments = match preset_segments {
             Some(segments) => segments,

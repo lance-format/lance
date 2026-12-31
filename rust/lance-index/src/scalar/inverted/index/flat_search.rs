@@ -189,7 +189,8 @@ static FLAT_QUERY_TOKEN_COUNTS_ITEM_FIELD: LazyLock<Arc<Field>> =
 static FLAT_PHRASE_MATCH_FIELD: LazyLock<Arc<Field>> =
     LazyLock::new(|| Arc::new(Field::new(FLAT_PHRASE_MATCH_COL, DataType::Boolean, false)));
 
-pub(super) fn phrase_matches_positions(
+#[doc(hidden)]
+pub fn phrase_matches_positions(
     query_tokens: &Tokens,
     query_groups: &[Vec<usize>],
     document_positions: &[Vec<u32>],
@@ -1099,21 +1100,7 @@ pub(super) fn flat_bm25_score(
         .values()
         .as_primitive::<UInt64Type>()
         .values();
-    let mut query_weights = query_tokens
-        .into_iter()
-        .map(|token| idf(scorer.num_docs_containing_token(token), scorer.num_docs()))
-        .collect::<Vec<_>>();
-    if query_tokens.has_repeated_terms() {
-        // The inverted scan loads each term once per logical position. Keep
-        // the flat count slots aligned while suppressing duplicate weights.
-        let mut seen = HashSet::with_capacity(query_tokens.len());
-        for (idx, (token, weight)) in query_tokens.into_iter().zip(&mut query_weights).enumerate() {
-            let position = query_tokens.position_for_query(idx, phrase_slop.is_some());
-            if !seen.insert((position, token)) {
-                *weight = 0.0;
-            }
-        }
-    }
+    let query_weights = flat_bm25_query_weights(query_tokens, scorer, phrase_slop.is_some());
     let phrase_matches = phrase_slop
         .map(|_| {
             counted_input
@@ -1184,10 +1171,65 @@ pub(super) fn flat_bm25_score(
     Ok(batch)
 }
 
-pub(super) fn query_position_groups(
+/// Compute per-slot BM25 query weights for flat FTS scoring.
+///
+/// Weights are aligned with `query_tokens`. Because the inverted scan loads
+/// each term once per logical position (`Tokens::position` for phrase queries,
+/// `Tokens::term_group` otherwise), repeated `(position, token)` pairs receive
+/// `0.0` after their first occurrence so flat scoring matches indexed scoring
+/// without changing token count slot indices.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+/// use lance_index::scalar::inverted::{
+///     MemBM25Scorer, Scorer, flat_bm25_query_weights,
+///     query::Tokens,
+///     tokenizer::document_tokenizer::DocType,
+/// };
+///
+/// let tokens = Tokens::with_positions(
+///     vec!["api".into(), "api".into(), "list".into()],
+///     vec![0, 0, 1],
+///     DocType::Text,
+/// );
+/// let scorer = MemBM25Scorer::new(
+///     10,
+///     2,
+///     HashMap::from([("api".into(), 1), ("list".into(), 2)]),
+/// );
+/// let weights = flat_bm25_query_weights(&tokens, &scorer, false);
+/// assert_eq!(
+///     weights,
+///     vec![scorer.query_weight("api"), 0.0, scorer.query_weight("list")]
+/// );
+/// ```
+pub fn flat_bm25_query_weights<S: Scorer + ?Sized>(
     query_tokens: &Tokens,
+    scorer: &S,
     is_phrase_query: bool,
-) -> Vec<Vec<usize>> {
+) -> Vec<f32> {
+    let mut query_weights = query_tokens
+        .into_iter()
+        .map(|token| scorer.query_weight(token))
+        .collect::<Vec<_>>();
+    if query_tokens.has_repeated_terms() {
+        // The inverted scan loads each term once per logical position. Keep
+        // the flat count slots aligned while suppressing duplicate weights.
+        let mut seen = HashSet::with_capacity(query_tokens.len());
+        for (idx, (token, weight)) in query_tokens.into_iter().zip(&mut query_weights).enumerate() {
+            let position = query_tokens.position_for_query(idx, is_phrase_query);
+            if !seen.insert((position, token)) {
+                *weight = 0.0;
+            }
+        }
+    }
+    query_weights
+}
+
+#[doc(hidden)]
+pub fn query_position_groups(query_tokens: &Tokens, is_phrase_query: bool) -> Vec<Vec<usize>> {
     let mut groups = Vec::new();
     let mut current_position = None;
     for idx in 0..query_tokens.len() {
@@ -2001,15 +2043,8 @@ pub async fn flat_bm25_search_stream_with_fuzzy_scorer_and_emit_mask(
             .or_default()
             .push(idx);
     }
-    let query_weights: Vec<f32> = expanded_tokens
-        .into_iter()
-        .map(|token| {
-            idf(
-                final_scorer.num_docs_containing_token(token),
-                final_scorer.num_docs(),
-            )
-        })
-        .collect();
+    let query_weights =
+        flat_bm25_query_weights(expanded_tokens, &final_scorer, phrase_slop.is_some());
     let distinct_group_count = surviving_groups.len();
     let avg_dl = final_scorer.avg_doc_length();
 

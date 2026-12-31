@@ -47,6 +47,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use arrow::array::ArrayData;
+use arrow_array::cast::AsArray;
 use arrow_array::types::{ByteArrayType, ByteViewType};
 use arrow_array::{
     Array, ArrowPrimitiveType, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeListArray,
@@ -671,6 +672,96 @@ impl BatchStore {
         capacity.saturating_mul(std::mem::size_of::<UnsafeCell<MaybeUninit<BatchSlot>>>())
     }
 
+    /// Number of distinct buffer addresses currently tracked in
+    /// `retained_buffers`.
+    #[inline]
+    pub(crate) fn retained_buffers_len(&self) -> usize {
+        self.retained_buffers.lock().unwrap().len()
+    }
+
+    /// Conservative heap size of a `FxHashSet<usize>` (hashbrown SwissTable)
+    /// holding `entries` elements.
+    #[inline]
+    pub(crate) fn hashbrown_set_bytes(entries: usize) -> usize {
+        if entries == 0 {
+            return 0;
+        }
+        // hashbrown keeps load factor <= 7/8 with power-of-two bucket counts
+        // (minimum 4 buckets), 1 control byte per bucket + 16-byte SIMD group
+        // padding.
+        let min_buckets = entries
+            .saturating_mul(8)
+            .div_ceil(7)
+            .saturating_add(1)
+            .max(4);
+        let buckets = min_buckets
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX / 16);
+        buckets
+            .saturating_mul(std::mem::size_of::<usize>().saturating_add(1))
+            .saturating_add(16)
+    }
+
+    /// Copy all committed slots and metadata into a fresh `BatchStore` with
+    /// `new_capacity` slots, preserving multi-batch write boundaries
+    /// (`BatchSlot::end_of_write`) and deduplicated `retained_buffers` without
+    /// re-materializing `ArrayData`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_capacity == 0` or `new_capacity < self.len()`.
+    pub(crate) fn copy_to_capacity(&self, new_capacity: usize) -> Self {
+        let _writer_guard = self.acquire_writer();
+        let len = self.committed_len.load(Ordering::Acquire);
+        assert!(
+            new_capacity > 0 && new_capacity >= len,
+            "new_capacity ({new_capacity}) must be > 0 and >= committed_len ({len})"
+        );
+
+        let mut slots = Vec::with_capacity(new_capacity);
+        for i in 0..len {
+            // SAFETY:
+            // 1. i < len and we hold `_writer_guard`, so slot `i` is initialized
+            //    and immutable.
+            // 2. Cloning `BatchSlot` clones `Arc` handles inside `RecordBatch`
+            //    without copying backing Arrow buffers.
+            let cloned = unsafe {
+                let slot_ptr = self.slots[i].get();
+                let slot_ref = (*slot_ptr).assume_init_ref();
+                BatchSlot {
+                    stored: slot_ref.stored.clone(),
+                    end_of_write: slot_ref.end_of_write,
+                }
+            };
+            slots.push(UnsafeCell::new(MaybeUninit::new(cloned)));
+        }
+        for _ in len..new_capacity {
+            slots.push(UnsafeCell::new(MaybeUninit::uninit()));
+        }
+
+        let retained_buffers = self.retained_buffers.lock().unwrap().clone();
+        let blob_write_millis = self.blob_write_millis.lock().unwrap().clone();
+
+        Self {
+            slots: slots.into_boxed_slice(),
+            committed_len: AtomicUsize::new(len),
+            writer_active: AtomicBool::new(false),
+            capacity: new_capacity,
+            total_rows: AtomicUsize::new(self.total_rows.load(Ordering::Relaxed)),
+            estimated_bytes: AtomicUsize::new(self.estimated_bytes.load(Ordering::Relaxed)),
+            retained_bytes: AtomicUsize::new(self.retained_bytes.load(Ordering::Relaxed)),
+            retained_buffers: Mutex::new(retained_buffers),
+            global_offset: self.global_offset,
+            generation: self.generation,
+            oldest_write_millis: AtomicI64::new(self.oldest_write_millis.load(Ordering::SeqCst)),
+            blob_write_millis: Mutex::new(blob_write_millis),
+            blob_preprocessor: AsyncMutex::new(BlobPreprocessorState::default()),
+            last_wal_entry_position: AtomicU64::new(
+                self.last_wal_entry_position.load(Ordering::Acquire),
+            ),
+        }
+    }
+
     /// Upper bound on the retained-buffer bytes `batches` would charge if
     /// appended to a `BatchStore`, deduplicating buffers across `batches` using
     /// the same accounting pass [`Self::append_batches`] runs.
@@ -684,6 +775,217 @@ impl BatchStore {
             let _ = StoredBatch::account_batch(batch, Some(&mut tracker));
         }
         tracker.added
+    }
+
+    /// Collect newly retained buffer bytes, Arrow array-object / 64B-aligned
+    /// buffer-owner overhead, and new buffer count for `batch` using `seen` for
+    /// buffer-pointer deduplication.
+    ///
+    /// Shared SSOT between incremental IPC decoding (`wal.rs`) and external
+    /// retained-memory accounting (`write/replay.rs`).
+    pub(crate) fn collect_batch_retained_and_overhead(
+        batch: &RecordBatch,
+        seen: &mut FxHashSet<usize>,
+    ) -> (usize, usize, usize) {
+        let before_seen = seen.len();
+        let mut tracker = RetainedTracker { seen, added: 0 };
+        let _ = StoredBatch::account_batch(batch, Some(&mut tracker));
+        let new_buffers = tracker.seen.len().saturating_sub(before_seen);
+        let retained_buf_bytes = tracker.added;
+        let overhead_bytes = Self::batch_array_overhead_bytes(batch);
+        (retained_buf_bytes, overhead_bytes, new_buffers)
+    }
+
+    /// Arrow array-object struct headers (`ArcInner`, `StructArray` child
+    /// `Vec<ArrayRef>`, `List`/`Map`/`Dictionary` wrappers) plus per-buffer
+    /// 64-byte alignment padding and `Arc<Bytes>` owner headers omitted by
+    /// [`Self::retained_bytes`].
+    pub(crate) fn batch_array_overhead_bytes(batch: &RecordBatch) -> usize {
+        const ARC_INNER_HEADER_BYTES: usize = 24;
+        const BUFFER_OWNER_HEADER_BYTES: usize = 64;
+
+        fn align_64(n: usize) -> usize {
+            (n.saturating_add(63)) & !63
+        }
+
+        fn buffer_owner_and_pad(buf: &Buffer) -> usize {
+            let raw = buf.capacity().max(buf.len());
+            let pad = align_64(raw).saturating_sub(raw);
+            BUFFER_OWNER_HEADER_BYTES.saturating_add(pad)
+        }
+
+        fn nulls_overhead(nulls: Option<&NullBuffer>) -> usize {
+            nulls
+                .filter(|n| n.null_count() != 0)
+                .map_or(0, |n| buffer_owner_and_pad(n.buffer()))
+        }
+
+        fn walk_array_overhead(array: &dyn Array) -> usize {
+            let mut total = ARC_INNER_HEADER_BYTES.saturating_add(
+                array
+                    .get_array_memory_size()
+                    .saturating_sub(array.get_buffer_memory_size()),
+            );
+
+            if let Some(arr) = array.as_any().downcast_ref::<BooleanArray>() {
+                return total
+                    .saturating_add(buffer_owner_and_pad(arr.values().inner()))
+                    .saturating_add(nulls_overhead(arr.nulls()));
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
+                return total
+                    .saturating_add(buffer_owner_and_pad(arr.offsets().inner().inner()))
+                    .saturating_add(buffer_owner_and_pad(arr.values()))
+                    .saturating_add(nulls_overhead(arr.nulls()));
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<LargeStringArray>() {
+                return total
+                    .saturating_add(buffer_owner_and_pad(arr.offsets().inner().inner()))
+                    .saturating_add(buffer_owner_and_pad(arr.values()))
+                    .saturating_add(nulls_overhead(arr.nulls()));
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<BinaryArray>() {
+                return total
+                    .saturating_add(buffer_owner_and_pad(arr.offsets().inner().inner()))
+                    .saturating_add(buffer_owner_and_pad(arr.values()))
+                    .saturating_add(nulls_overhead(arr.nulls()));
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+                return total
+                    .saturating_add(buffer_owner_and_pad(arr.offsets().inner().inner()))
+                    .saturating_add(buffer_owner_and_pad(arr.values()))
+                    .saturating_add(nulls_overhead(arr.nulls()));
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
+                total = total
+                    .saturating_add(buffer_owner_and_pad(arr.views().inner()))
+                    .saturating_add(nulls_overhead(arr.nulls()));
+                for b in arr.data_buffers() {
+                    total = total.saturating_add(buffer_owner_and_pad(b));
+                }
+                return total;
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<BinaryViewArray>() {
+                total = total
+                    .saturating_add(buffer_owner_and_pad(arr.views().inner()))
+                    .saturating_add(nulls_overhead(arr.nulls()));
+                for b in arr.data_buffers() {
+                    total = total.saturating_add(buffer_owner_and_pad(b));
+                }
+                return total;
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<FixedSizeListArray>() {
+                return total
+                    .saturating_add(nulls_overhead(arr.nulls()))
+                    .saturating_add(walk_array_overhead(arr.values().as_ref()));
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<arrow_array::StructArray>() {
+                total = total.saturating_add(nulls_overhead(arr.nulls()));
+                for child in arr.columns() {
+                    total = total.saturating_add(walk_array_overhead(child.as_ref()));
+                }
+                return total;
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<arrow_array::ListArray>() {
+                return total
+                    .saturating_add(buffer_owner_and_pad(arr.offsets().inner().inner()))
+                    .saturating_add(nulls_overhead(arr.nulls()))
+                    .saturating_add(walk_array_overhead(arr.values().as_ref()));
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<arrow_array::LargeListArray>() {
+                return total
+                    .saturating_add(buffer_owner_and_pad(arr.offsets().inner().inner()))
+                    .saturating_add(nulls_overhead(arr.nulls()))
+                    .saturating_add(walk_array_overhead(arr.values().as_ref()));
+            }
+            if let Some(arr) = array.as_any().downcast_ref::<arrow_array::MapArray>() {
+                return total
+                    .saturating_add(buffer_owner_and_pad(arr.offsets().inner().inner()))
+                    .saturating_add(nulls_overhead(arr.nulls()))
+                    .saturating_add(walk_array_overhead(arr.entries()));
+            }
+            if let Some(dict) = array.as_any_dictionary_opt() {
+                return total
+                    .saturating_add(walk_array_overhead(dict.keys()))
+                    .saturating_add(walk_array_overhead(dict.values().as_ref()));
+            }
+            downcast_primitive_array!(
+                array => {
+                    return total
+                        .saturating_add(buffer_owner_and_pad(array.values().inner()))
+                        .saturating_add(nulls_overhead(array.nulls()));
+                }
+                _ => {}
+            );
+
+            // Fallback for rare Arrow types (Null, FixedSizeBinary, Union, REE, etc.).
+            let data = array.to_data();
+            BatchStore::walk_buffers(&data, &mut |buf| {
+                total = total.saturating_add(buffer_owner_and_pad(buf));
+            });
+            total
+        }
+
+        let mut total = batch
+            .num_columns()
+            .saturating_mul(std::mem::size_of::<arrow_array::ArrayRef>());
+        for col in batch.columns() {
+            total = total.saturating_add(walk_array_overhead(col.as_ref()));
+        }
+        total
+    }
+
+    /// Estimate transient pre-admission scratch required by an ordinary
+    /// [`Self::append_batches`] call on `self`, covering new per-batch column
+    /// vectors, `retained_buffers` `FxHashSet` growth + full SwissTable rehash
+    /// overlap (`H_old + H_new <= 2 * H_next`, including multi-step resizes from
+    /// an empty store), and `to_data()` fallback allocations for columns not
+    /// handled by `StoredBatch::fast_array_size`.
+    pub(crate) fn estimate_append_scratch_bytes(&self, batches: &[RecordBatch]) -> usize {
+        if batches.is_empty() {
+            return 0;
+        }
+        let mut entry_buf_count = 0usize;
+        let mut fallback_scratch = 0usize;
+        let mut col_vec_bytes = 0usize;
+        for batch in batches {
+            col_vec_bytes = col_vec_bytes.saturating_add(
+                batch
+                    .num_columns()
+                    .saturating_mul(std::mem::size_of::<arrow_array::ArrayRef>()),
+            );
+            for col in batch.columns() {
+                if StoredBatch::fast_array_size(col.as_ref()).is_some() {
+                    entry_buf_count =
+                        entry_buf_count.saturating_add(count_fast_buffers(col.as_ref()));
+                } else {
+                    // Fallback column runs `col.to_data()` inside `account_batch`.
+                    let (bufs, nodes) = count_fallback_buffers_and_nodes(col.data_type());
+                    entry_buf_count = entry_buf_count.saturating_add(bufs);
+                    fallback_scratch = fallback_scratch.saturating_add(
+                        nodes.saturating_mul(std::mem::size_of::<ArrayData>().saturating_add(64)),
+                    );
+                }
+            }
+        }
+        let old_len = self.retained_buffers_len();
+        let old_set_bytes = Self::hashbrown_set_bytes(old_len);
+        let rehash_peak_delta = if entry_buf_count > 0 {
+            let next_len = old_len.saturating_add(entry_buf_count);
+            let next_set_bytes = Self::hashbrown_set_bytes(next_len);
+            next_set_bytes
+                .saturating_mul(2)
+                .saturating_sub(old_set_bytes)
+        } else {
+            0
+        };
+        let results_vec = batches
+            .len()
+            .saturating_mul(std::mem::size_of::<(usize, u64, usize)>());
+        col_vec_bytes
+            .saturating_add(rehash_peak_delta)
+            .saturating_add(fallback_scratch)
+            .saturating_add(results_vec)
     }
 
     /// Returns true if the store is full.
@@ -1236,6 +1538,117 @@ impl BatchStore {
             .into_iter()
             .map(|b| (b.data.clone(), b.row_offset))
             .collect()
+    }
+}
+
+/// Count buffers visited by [`StoredBatch::fast_visit_buffers`] without
+/// allocating `ArrayData`.
+fn count_fast_buffers(array: &dyn Array) -> usize {
+    let null_buf =
+        |nulls: Option<&NullBuffer>| usize::from(nulls.is_some_and(|n| n.null_count() != 0));
+    if let Some(arr) = array.as_any().downcast_ref::<BooleanArray>() {
+        return 1 + null_buf(arr.nulls());
+    }
+    if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
+        return 2 + null_buf(arr.nulls());
+    }
+    if let Some(arr) = array.as_any().downcast_ref::<LargeStringArray>() {
+        return 2 + null_buf(arr.nulls());
+    }
+    if let Some(arr) = array.as_any().downcast_ref::<BinaryArray>() {
+        return 2 + null_buf(arr.nulls());
+    }
+    if let Some(arr) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+        return 2 + null_buf(arr.nulls());
+    }
+    if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
+        return 1 + arr.data_buffers().len() + null_buf(arr.nulls());
+    }
+    if let Some(arr) = array.as_any().downcast_ref::<BinaryViewArray>() {
+        return 1 + arr.data_buffers().len() + null_buf(arr.nulls());
+    }
+    if let Some(arr) = array.as_any().downcast_ref::<FixedSizeListArray>() {
+        return null_buf(arr.nulls()) + count_fast_buffers(arr.values().as_ref());
+    }
+    // Primitive array: 1 values buffer + optional null buffer.
+    1 + null_buf(array.nulls())
+}
+
+/// Conservative upper bound on `(buffers, ArrayData nodes)` for a column that
+/// falls back to `Array::to_data()` inside `StoredBatch::account_batch`.
+fn count_fallback_buffers_and_nodes(dt: &DataType) -> (usize, usize) {
+    match dt {
+        DataType::Null => (0, 1),
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Timestamp(_, _)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Duration(_)
+        | DataType::Interval(_)
+        | DataType::FixedSizeBinary(_)
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => (2, 1),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => (3, 1),
+        DataType::Utf8View | DataType::BinaryView => (4, 1),
+        DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::ListView(child)
+        | DataType::LargeListView(child)
+        | DataType::Map(child, _) => {
+            let (b, n) = count_fallback_buffers_and_nodes(child.data_type());
+            (b.saturating_add(2), n.saturating_add(1))
+        }
+        DataType::FixedSizeList(child, _) => {
+            let (b, n) = count_fallback_buffers_and_nodes(child.data_type());
+            (b.saturating_add(1), n.saturating_add(1))
+        }
+        DataType::Struct(fields) => {
+            let mut bufs = 1usize;
+            let mut nodes = 1usize;
+            for f in fields {
+                let (b, n) = count_fallback_buffers_and_nodes(f.data_type());
+                bufs = bufs.saturating_add(b);
+                nodes = nodes.saturating_add(n);
+            }
+            (bufs, nodes)
+        }
+        DataType::Dictionary(_, val) => {
+            let (b, n) = count_fallback_buffers_and_nodes(val);
+            (b.saturating_add(2), n.saturating_add(1))
+        }
+        DataType::Union(fields, _) => {
+            let mut bufs = 2usize;
+            let mut nodes = 1usize;
+            for (_, f) in fields.iter() {
+                let (b, n) = count_fallback_buffers_and_nodes(f.data_type());
+                bufs = bufs.saturating_add(b);
+                nodes = nodes.saturating_add(n);
+            }
+            (bufs, nodes)
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            let (b1, n1) = count_fallback_buffers_and_nodes(run_ends.data_type());
+            let (b2, n2) = count_fallback_buffers_and_nodes(values.data_type());
+            (
+                b1.saturating_add(b2).saturating_add(1),
+                n1.saturating_add(n2).saturating_add(1),
+            )
+        }
     }
 }
 

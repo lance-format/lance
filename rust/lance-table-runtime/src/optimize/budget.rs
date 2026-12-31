@@ -19,14 +19,13 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use futures::Stream;
 use lance_core::Result;
 use lance_core::datatypes::Schema;
-use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
+use lance_core::memory::{cached_cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_io::read_budget::Reservation;
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
@@ -34,7 +33,6 @@ use lance_table::format::Fragment;
 use tokio::sync::Notify;
 
 const MIB: u64 = 1024 * 1024;
-const CGROUP_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 const CONSTRAINED_TASK_MEMORY_SHARE_BYTES: u64 = 192 * MIB;
 const MAX_CONSTRAINED_CONCURRENT_TASKS: usize = 4;
@@ -351,20 +349,6 @@ impl ConstrainedCompactionPolicy {
             decode_concurrency: 1,
         })
     }
-}
-
-fn cached_cgroup_memory_limit_bytes() -> Option<u64> {
-    static CACHE: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
-    let now = Instant::now();
-    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((sampled_at, limit)) = *guard
-        && now.duration_since(sampled_at) < CGROUP_SAMPLE_INTERVAL
-    {
-        return limit;
-    }
-    let limit = cgroup_memory_limit_bytes();
-    *guard = Some((now, limit));
-    limit
 }
 
 /// Best-effort row batch size targeting `target_bytes` using fragment file-size

@@ -749,37 +749,6 @@ pub(super) fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> boo
     }
 }
 
-/// Pair every segment with the coverage that decides which of its rows this optimize
-/// pass may still copy into the new index.
-///
-/// A segment that predates fragment bitmaps has unknown coverage, so it keeps every
-/// row it holds. Turning coverage into a filter is deferred to the first partition
-/// that actually reads the segment, because under stable row ids it costs a row-id
-/// sequence load per covered fragment and most passes only append a delta.
-fn existing_index_sources(
-    dataset: &Dataset,
-    logical_index: &LogicalIvfView<'_>,
-) -> Vec<ExistingIndex> {
-    logical_index
-        .segments()
-        .map(|(metadata, index)| {
-            let (Some(effective), Some(deleted)) = (
-                metadata.effective_fragment_bitmap(dataset.fragment_bitmap()),
-                metadata.deleted_fragment_bitmap(dataset.fragment_bitmap()),
-            ) else {
-                return ExistingIndex::unfiltered(index.clone(), metadata.results_are_row_addrs());
-            };
-            ExistingIndex::from_dataset(
-                index.clone(),
-                dataset.clone(),
-                effective,
-                deleted,
-                metadata.results_are_row_addrs(),
-            )
-        })
-        .collect()
-}
-
 /// One maintenance write, including the snapshot used by an overlay refresh.
 pub(crate) struct VectorIndexOptimizeResult {
     pub uuid: Uuid,
@@ -816,18 +785,18 @@ pub(crate) async fn optimize_vector_indices(
     // try cast to v1 IVFIndex,
     // fallback to v2 IVFIndex if it's not v1 IVFIndex
     if !existing_indices[0].as_any().is::<IVFIndex>() {
-        let sources = existing_index_sources(&dataset, logical_index);
+        let sources = builder::existing_index_sources(&dataset, logical_index).await?;
         let target_partition_size = logical_index
             .segments()
             .next()
             .and_then(|(metadata, _)| metadata.index_details.as_deref())
             .and_then(target_partition_size_from_details);
-        let source_metadata = if dataset
-            .manifest
-            .fragments
+        let has_overlays = dataset
+            .load_all_fragments()
+            .await?
             .iter()
-            .any(|fragment| !fragment.overlays.is_empty())
-        {
+            .any(|fragment| !fragment.overlays.is_empty());
+        let source_metadata = if has_overlays {
             logical_index
                 .segments()
                 .map(|(metadata, _)| metadata.clone())
@@ -1005,14 +974,15 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
             )));
         }
         let merged_metadata = &source_metadata[source_metadata.len() - merged_count..];
+        let live = dataset.load_fragment_bitmap().await?;
         let coverage = merged_metadata
             .iter()
-            .filter_map(|metadata| metadata.effective_fragment_bitmap(dataset.fragment_bitmap()))
+            .filter_map(|metadata| metadata.effective_fragment_bitmap(&live))
             .fold(RoaringBitmap::new(), |coverage, fragments| {
                 coverage | fragments
             });
         let output_coverage = &coverage | &new_coverage;
-        if super::merge::needs_overlay_refresh(dataset, merged_metadata, &output_coverage) {
+        if super::merge::needs_overlay_refresh(dataset, merged_metadata, &output_coverage).await? {
             // Refresh only sources the normal policy actually merges. Resolve
             // partitions again from current values: an overlay can move a row
             // between kept and removed partitions of the first join plan.

@@ -18,6 +18,8 @@ pub(crate) mod bounded_partition_stream;
 pub mod builder;
 pub mod dedup;
 pub(crate) mod details;
+#[doc(hidden)]
+pub use details::{is_vector_details_type, metric_type_from_index_metadata};
 pub mod hamming;
 pub(super) mod hnsw_statistics;
 pub mod ivf;
@@ -255,13 +257,7 @@ pub(crate) async fn vector_segments_row_addr_to_row_id(
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>(),
-        None => dataset
-            .table_view()
-            .load_all_fragments()
-            .await?
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect(),
+        None => dataset.load_fragment_bitmap().await?.iter().collect(),
     };
     Ok(Some(Arc::new(
         live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?,
@@ -3266,7 +3262,7 @@ pub async fn initialize_vector_index(
         ))
     })?;
 
-    let fragment_bitmap = Some(target_dataset.fragment_bitmap().as_ref().clone());
+    let fragment_bitmap = Some(target_dataset.load_fragment_bitmap().await?.into_owned());
 
     let mut new_idx = IndexMetadata {
         uuid: new_uuid,

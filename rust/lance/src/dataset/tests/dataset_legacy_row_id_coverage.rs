@@ -26,7 +26,9 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::bitmap::BITMAP_ROW_ID_DOMAIN_VERSION;
 use lance_index::scalar::btree::BTREE_ROW_ID_DOMAIN_VERSION;
-use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, PhraseQuery};
+use lance_index::scalar::inverted::query::{
+    BooleanQuery, CombinedFieldsQuery, FtsQuery, MatchQuery, Occur, Operator, PhraseQuery,
+};
 use lance_index::scalar::inverted::{DocumentGranularity, InvertedIndexParams};
 use lance_index::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
@@ -3465,9 +3467,11 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
 
     // 3. Stopped safety proof (`Step5VersionClass::Unverified` via genuinely
     //    missing transaction history — neither external `.txn` nor inline
-    //    `transaction_section`) followed by two unrelated-column `UPDATE`s of
-    //    the same row. The second update's pre-image already carries the first
-    //    update's version, so it cannot be proven safe on its own:
+    //    `transaction_section`) followed by two chained unrelated-column
+    //    `UPDATE`s of the same row. While `missing_tx_ver`'s manifest is
+    //    intact, recursive predecessor-snapshot proof verifies both chained
+    //    updates safe; once `missing_tx_ver`'s manifest is also deleted, reads
+    //    fail closed without setting `confirmed_damaged` or fencing writers:
     {
         let dir = TempStrDir::default();
         let mut ds = Dataset::write(
@@ -3521,7 +3525,7 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
             .new_dataset
             .as_ref()
             .clone();
-        let mut updated = UpdateBuilder::new(Arc::new(ds))
+        let updated = UpdateBuilder::new(Arc::new(ds))
             .update_where("id = 0")
             .unwrap()
             .set("g", "77")
@@ -3536,32 +3540,55 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
             .clone();
 
         assert_filter_parity(&updated, &["k = 0", "k != 0", "k = 5", "g = 77"]).await;
-        let staleness = updated
+        // Because `missing_tx_ver`'s manifest (the immediate predecessor
+        // snapshot `u_ver - 1`) is intact and proves the source fragment was
+        // clean at `build_version`, the bounded predecessor-snapshot proof
+        // keeps `k_idx` clean despite the missing older transaction.
+        assert!(
+            updated
+                .legacy_row_id_scalar_staleness("k_idx")
+                .await
+                .unwrap()
+                .is_empty(),
+            "intact clean predecessor snapshot must keep healthy unrelated Update clean even when older .txn was pruned"
+        );
+
+        // Now delete the predecessor snapshot's manifest as well so NEITHER the
+        // ascending prefix walk NOR the predecessor proof can verify cleanliness:
+        // reads must fail closed without setting `confirmed_damaged` or fencing
+        // legacy writers.
+        let prev_manifest_path = std::path::Path::new(dir.as_str())
+            .join("_versions")
+            .join(format!("{}.manifest", u64::MAX - missing_tx_ver));
+        std::fs::remove_file(&prev_manifest_path).unwrap();
+        let mut reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_filter_parity(&reopened, &["k = 0", "k != 0", "k = 5", "g = 77"]).await;
+        let staleness = reopened
             .legacy_row_id_scalar_staleness("k_idx")
             .await
             .unwrap();
         assert!(
             !staleness.is_empty(),
-            "stopped safety proof must still fail closed on reads"
+            "stopped safety proof with missing predecessor manifest must fail closed on reads"
         );
         assert!(
             staleness.values().all(|s| !s.confirmed_damaged),
             "stopped safety proof from Unverified history must NOT set confirmed_damaged"
         );
-        let plan = plan_optimize_indices(&updated, &OptimizeOptions::default())
+        let plan = plan_optimize_indices(&reopened, &OptimizeOptions::default())
             .await
             .unwrap();
         assert!(plan.tasks.is_empty());
-        let version_before = updated.manifest.version;
-        let flags_before = updated.manifest.writer_feature_flags;
-        let uuid_before = updated.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
-        updated
+        let version_before = reopened.manifest.version;
+        let flags_before = reopened.manifest.writer_feature_flags;
+        let uuid_before = reopened.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
+        reopened
             .optimize_indices(&OptimizeOptions::default())
             .await
             .unwrap();
-        assert_eq!(updated.manifest.version, version_before);
-        assert_eq!(updated.manifest.writer_feature_flags, flags_before);
-        let after_idx = updated.load_indices_by_name("k_idx").await.unwrap();
+        assert_eq!(reopened.manifest.version, version_before);
+        assert_eq!(reopened.manifest.writer_feature_flags, flags_before);
+        let after_idx = reopened.load_indices_by_name("k_idx").await.unwrap();
         assert_eq!(after_idx[0].uuid, uuid_before);
         assert!(!after_idx[0].results_are_row_addrs());
     }
@@ -3820,12 +3847,12 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
 /// Simulates an authentic `lance-spark 0.8.0` / Core 12 position-delta `UPDATE`
 /// (`Operation::Update(RewriteRows)` with BOTH `fields_modified: []` and
 /// `fields_for_preserving_frag_bitmap: []`) that falsely preserves the
-/// rewritten fragment inside `index_name`'s `fragment_bitmap` without leaving
-/// any intermediate `UpdateBuilder` transaction in `dataset`'s history.
-async fn apply_legacy_spark_empty_field_update(
+/// rewritten fragment inside each named index's `fragment_bitmap` without
+/// leaving any intermediate `UpdateBuilder` transaction in `dataset`'s history.
+async fn apply_legacy_spark_empty_field_update_for_indices(
     dir: &std::path::Path,
     dataset: &mut Dataset,
-    index_name: &str,
+    index_names: &[&str],
     build_version: u64,
     predicate: &str,
     column: &str,
@@ -3908,14 +3935,16 @@ async fn apply_legacy_spark_empty_field_update(
         .unwrap()
         .as_ref()
         .clone();
-    let idx = stored
-        .iter_mut()
-        .find(|idx| idx.name == index_name)
-        .expect("index must exist");
-    idx.dataset_version = build_version;
-    let bm = idx.fragment_bitmap.get_or_insert_with(RoaringBitmap::new);
-    for frag_id in moved_frag_ids {
-        bm.insert(frag_id);
+    for index_name in index_names {
+        let idx = stored
+            .iter_mut()
+            .find(|idx| idx.name == *index_name)
+            .expect("index must exist");
+        idx.dataset_version = build_version;
+        let bm = idx.fragment_bitmap.get_or_insert_with(RoaringBitmap::new);
+        for &frag_id in &moved_frag_ids {
+            bm.insert(frag_id);
+        }
     }
 
     let mut manifest = dataset.manifest.as_ref().clone();
@@ -3926,6 +3955,27 @@ async fn apply_legacy_spark_empty_field_update(
     persist_fixture_with_transaction(dataset, stored, Some(to_format_tx(&spark_tx))).await;
     assert_eq!(dataset.manifest.version, spark_ver);
     spark_ver
+}
+
+async fn apply_legacy_spark_empty_field_update(
+    dir: &std::path::Path,
+    dataset: &mut Dataset,
+    index_name: &str,
+    build_version: u64,
+    predicate: &str,
+    column: &str,
+    expr: &str,
+) -> u64 {
+    apply_legacy_spark_empty_field_update_for_indices(
+        dir,
+        dataset,
+        &[index_name],
+        build_version,
+        predicate,
+        column,
+        expr,
+    )
+    .await
 }
 
 /// Regression for genuine `lance-spark 0.8.0` / Core 12 empty-field-list
@@ -4239,4 +4289,1220 @@ async fn test_legacy_inverted_unrelated_update_after_history_cleanup() {
         "hidden indexed-column change must keep the moved rows withdrawn"
     );
     assert_eq!(fts_ids(&ds, false).await, vec![0]);
+}
+
+/// Build an SRID dataset with `(id, g, text, body, vec)` and genuine legacy
+/// `_rowid`-domain Inverted v3 indexes (`text_idx`, `body_idx`) whose postings
+/// store stable row IDs.
+async fn build_srid_two_column_legacy_fts_dataset(
+    dir: &std::path::Path,
+    texts: &[&str],
+    bodies: &[&str],
+    vectors: &[f32],
+    max_rows_per_file: usize,
+    params: &InvertedIndexParams,
+) -> (Dataset, u64) {
+    assert_eq!(texts.len(), bodies.len());
+    assert_eq!(vectors.len(), texts.len() * 2);
+    let n = texts.len() as i32;
+    let ids: Vec<i32> = (0..n).collect();
+    let gs: Vec<i32> = (0..n).collect();
+    let vec_arr =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vectors.to_vec()), 2).unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("g", DataType::Int32, false),
+        ArrowField::new("text", DataType::Utf8, true),
+        ArrowField::new("body", DataType::Utf8, true),
+        ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                2,
+            ),
+            false,
+        ),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids)) as ArrayRef,
+            Arc::new(Int32Array::from(gs)),
+            Arc::new(StringArray::from(texts.to_vec())),
+            Arc::new(StringArray::from(bodies.to_vec())),
+            Arc::new(vec_arr),
+        ],
+    )
+    .unwrap();
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        dir.to_str().unwrap(),
+        Some(srid_write_params(max_rows_per_file)),
+    )
+    .await
+    .unwrap();
+
+    let legacy_src_dir = TempStrDir::default();
+    let mut legacy_src = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        legacy_src_dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: texts.len().max(1),
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (col, idx_name) in [("text", "text_idx"), ("body", "body_idx")] {
+        legacy_src
+            .create_index(
+                &[col],
+                IndexType::Inverted,
+                Some(idx_name.into()),
+                params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let mut saved_indices = legacy_src
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    let src_indices_dir = std::path::Path::new(legacy_src_dir.as_str()).join("_indices");
+    let dst_indices_dir = dir.join("_indices");
+    copy_dir_recursive(&src_indices_dir, &dst_indices_dir);
+
+    let full_bitmap = dataset.fragment_bitmap().as_ref().clone();
+    let build_version = dataset.manifest.version;
+    for idx in &mut saved_indices {
+        idx.index_version = 3;
+        idx.dataset_version = build_version;
+        idx.fragment_bitmap = Some(full_bitmap.clone());
+    }
+    let tx = Transaction::new(
+        build_version,
+        Operation::CreateIndex {
+            new_indices: saved_indices.clone(),
+            removed_indices: Vec::new(),
+        },
+        None,
+    );
+    persist_fixture_with_transaction(&mut dataset, saved_indices, Some(to_format_tx(&tx))).await;
+    let build_version = dataset.manifest.version;
+    let mut aligned = dataset
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    for idx in &mut aligned {
+        idx.dataset_version = build_version;
+    }
+    let tx = Transaction::new(
+        build_version,
+        Operation::CreateIndex {
+            new_indices: aligned.clone(),
+            removed_indices: aligned.clone(),
+        },
+        None,
+    );
+    persist_fixture_with_transaction(&mut dataset, aligned, Some(to_format_tx(&tx))).await;
+    let final_build_version = dataset.manifest.version;
+    (dataset, final_build_version)
+}
+
+fn prune_versions_before(dir: &std::path::Path, keep_from_version: u64) {
+    let versions_dir = dir.join("_versions");
+    if let Ok(entries) = std::fs::read_dir(&versions_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".manifest")) else {
+                continue;
+            };
+            if let Ok(inv) = stem.parse::<u64>() {
+                let ver = u64::MAX - inv;
+                if ver < keep_from_version {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    let tx_dir = dir.join("_transactions");
+    if let Ok(entries) = std::fs::read_dir(&tx_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(prefix) = name.to_str().and_then(|s| s.split('-').next()) else {
+                continue;
+            };
+            if let Ok(read_ver) = prefix.parse::<u64>()
+                && read_ver + 1 < keep_from_version
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+async fn combined_fts_ids(
+    dataset: &Dataset,
+    terms: &str,
+    fast_search: bool,
+) -> std::collections::BTreeSet<i32> {
+    let query = FullTextSearchQuery::new_query(FtsQuery::CombinedFields(
+        CombinedFieldsQuery::try_new(
+            terms.to_string(),
+            vec!["text".to_string(), "body".to_string()],
+        )
+        .unwrap()
+        .with_operator(Operator::And),
+    ));
+    let mut scan = dataset.scan();
+    scan.project(&["id"])
+        .unwrap()
+        .full_text_search(query)
+        .unwrap();
+    if fast_search {
+        scan.fast_search();
+    }
+    let batch = scan.try_into_batch().await.unwrap();
+    batch["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect()
+}
+
+/// Replicates `srid_fts_catch_up_masks_an_old_posting_after_a_stable_id_moves`
+/// (pruned prior history + legacy Inverted `text_idx`/`body_idx` + unrelated
+/// `UpdateBuilder` on `text` + `CombinedFields` `fast_search`), plus chained
+/// unrelated updates and negative controls (missing predecessor manifest,
+/// corrupted predecessor, and overlaid predecessor).
+#[tokio::test]
+async fn test_legacy_fts_pruned_history_unrelated_update_predecessor_proof_and_negative_controls() {
+    let dir = TempStrDir::default();
+    let params = InvertedIndexParams::default().with_position(true);
+    let texts = ["Mixed", "Other", "Mixed", "Other"];
+    let bodies = ["Blue", "Green", "Blue", "Green"];
+    let vectors = [0.0f32, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0];
+    let (mut ds, _build_version) = build_srid_two_column_legacy_fts_dataset(
+        std::path::Path::new(dir.as_str()),
+        &texts,
+        &bodies,
+        &vectors,
+        2,
+        &params,
+    )
+    .await;
+
+    // Create a gap of extra commits and prune all older manifests/transactions,
+    // retaining only the latest pre-update snapshot (`v_keep`), mirroring
+    // `cleanup_old_versions` in production.
+    let v_keep = {
+        let stored = ds
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        // Add an intermediate commit whose `.txn` will be pruned before `v_keep`.
+        persist_fixture(&mut ds, stored.clone()).await;
+        persist_fixture(&mut ds, stored).await;
+        ds.manifest.version
+    };
+    prune_versions_before(std::path::Path::new(dir.as_str()), v_keep);
+
+    // Unrelated update on `text` moves `id = 0` from Frag 0 to a new fragment:
+    // `text_idx` leaves the new fragment unindexed, while `body_idx` legitimately
+    // extends its `fragment_bitmap` to cover it.
+    let ds_after_update = UpdateBuilder::new(Arc::new(Dataset::open(dir.as_str()).await.unwrap()))
+        .update_where("id = 0")
+        .unwrap()
+        .set("text", "'Renamed'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+
+    assert!(
+        ds_after_update
+            .legacy_row_id_scalar_staleness("body_idx")
+            .await
+            .unwrap()
+            .is_empty(),
+        "predecessor snapshot v_keep must prove unrelated text update clean for body_idx"
+    );
+    assert_eq!(
+        combined_fts_ids(&ds_after_update, "Mixed Blue", true).await,
+        [2].into_iter().collect(),
+        "fast_search must still return untouched healthy row id=2 before text_idx catches up"
+    );
+    assert_eq!(
+        combined_fts_ids(&ds_after_update, "Mixed Blue", false).await,
+        [2].into_iter().collect()
+    );
+    assert_eq!(
+        combined_fts_ids(&ds_after_update, "Renamed Blue", false).await,
+        [0].into_iter().collect()
+    );
+
+    // Chained second unrelated update on `g` for `id = 0` (`v_keep + 1 -> v_keep + 2`):
+    // recursive predecessor proof must walk `v_keep + 2 -> v_keep + 1 -> v_keep`
+    // and keep `body_idx` clean.
+    let mut ds_chained = UpdateBuilder::new(Arc::new(ds_after_update))
+        .update_where("id = 0")
+        .unwrap()
+        .set("g", "99")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    assert!(
+        ds_chained
+            .legacy_row_id_scalar_staleness("body_idx")
+            .await
+            .unwrap()
+            .is_empty(),
+        "chained unrelated updates after pruned history must keep body_idx clean"
+    );
+
+    // Catch up ONLY `text_idx` with a row-ID-domain replacement matching
+    // Sophon's legacy FTS catch-up worker (leaving `body_idx` untouched
+    // legacy v3): `fast_search=true` for `"Renamed Blue"` must now return `{0}`!
+    {
+        let catchup_src_dir = TempStrDir::default();
+        // Write rows in stable `_rowid` order (0..4) with `id = 0`'s updated
+        // text `"Renamed"` so the legacy `_rowid`-domain postings map doc_id == _rowid.
+        let updated_texts = ["Renamed", "Other", "Mixed", "Other"];
+        let catchup_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("g", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, true),
+            ArrowField::new("body", DataType::Utf8, true),
+        ]));
+        let catchup_batch = RecordBatch::try_new(
+            catchup_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![99, 1, 2, 3])),
+                Arc::new(StringArray::from(updated_texts.to_vec())),
+                Arc::new(StringArray::from(bodies.to_vec())),
+            ],
+        )
+        .unwrap();
+        let mut catchup_src = Dataset::write(
+            RecordBatchIterator::new([Ok(catchup_batch)], catchup_schema),
+            catchup_src_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 1000,
+                enable_stable_row_ids: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        catchup_src
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("text_idx".into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let mut new_text_idx = catchup_src
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        assert_eq!(new_text_idx.len(), 1);
+        copy_dir_recursive(
+            &std::path::Path::new(catchup_src_dir.as_str()).join("_indices"),
+            &std::path::Path::new(dir.as_str()).join("_indices"),
+        );
+        let full_bm = ds_chained.fragment_bitmap().as_ref().clone();
+        let read_ver = ds_chained.manifest.version;
+        new_text_idx[0].index_version = 3;
+        new_text_idx[0].dataset_version = read_ver;
+        new_text_idx[0].fragment_bitmap = Some(full_bm);
+        let mut all_indices = ds_chained
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        let removed: Vec<_> = all_indices
+            .iter()
+            .filter(|i| i.name == "text_idx")
+            .cloned()
+            .collect();
+        all_indices.retain(|i| i.name != "text_idx");
+        all_indices.push(new_text_idx[0].clone());
+        let tx = Transaction::new(
+            read_ver,
+            Operation::CreateIndex {
+                new_indices: new_text_idx,
+                removed_indices: removed,
+            },
+            None,
+        );
+        persist_fixture_with_transaction(&mut ds_chained, all_indices, Some(to_format_tx(&tx)))
+            .await;
+    }
+    assert_eq!(
+        combined_fts_ids(&ds_chained, "Renamed Blue", true).await,
+        [0].into_iter().collect(),
+        "after text_idx catch-up, fast_search must find moved row id=0 using clean legacy body_idx"
+    );
+    assert_eq!(
+        combined_fts_ids(&ds_chained, "Mixed Blue", true).await,
+        [2].into_iter().collect()
+    );
+
+    // Negative control 1: removing the predecessor manifest (`v_keep`) must fail
+    // closed for `body_idx` without setting `confirmed_damaged`.
+    let prev_manifest = std::path::Path::new(dir.as_str())
+        .join("_versions")
+        .join(format!("{}.manifest", u64::MAX - v_keep));
+    std::fs::remove_file(&prev_manifest).unwrap();
+    let ds_missing_prev = Dataset::open(dir.as_str()).await.unwrap();
+    let staleness = ds_missing_prev
+        .legacy_row_id_scalar_staleness("body_idx")
+        .await
+        .unwrap();
+    assert!(
+        !staleness.is_empty(),
+        "missing predecessor manifest must fail closed and withdraw the moved fragment"
+    );
+    assert!(
+        staleness.values().all(|s| !s.confirmed_damaged),
+        "missing predecessor manifest must NOT set confirmed_damaged"
+    );
+    // Even with Frag 0's moved row withdrawn from `body_idx`, untouched healthy
+    // Frag 1 (`id = 2`) must still be returned by `fast_search=true`!
+    assert_eq!(
+        combined_fts_ids(&ds_missing_prev, "Mixed Blue", true).await,
+        [2].into_iter().collect()
+    );
+    assert_eq!(
+        combined_fts_ids(&ds_missing_prev, "Renamed Blue", true).await,
+        std::collections::BTreeSet::new()
+    );
+    assert_eq!(
+        combined_fts_ids(&ds_missing_prev, "Renamed Blue", false).await,
+        [0].into_iter().collect()
+    );
+
+    // Negative control 2: an earlier unverified/corrupting update on `body`
+    // whose transaction (both external and inline) was later pruned must NOT
+    // be exonerated by a subsequent unrelated update on `g`.
+    {
+        let neg_dir = TempStrDir::default();
+        let (mut neg_ds, neg_build_ver) = build_srid_two_column_legacy_fts_dataset(
+            std::path::Path::new(neg_dir.as_str()),
+            &texts,
+            &bodies,
+            &vectors,
+            2,
+            &params,
+        )
+        .await;
+        // Corrupt `body` via legacy Spark empty-field update (keeps `body_idx` bitmap).
+        let corrupt_ver = apply_legacy_spark_empty_field_update(
+            std::path::Path::new(neg_dir.as_str()),
+            &mut neg_ds,
+            "body_idx",
+            neg_build_ver,
+            "id = 0",
+            "body",
+            "'Corrupted'",
+        )
+        .await;
+        // Commit a transactionless snapshot (`persist_fixture` clears both
+        // `transaction_file` and inline `transaction_section`) and prune every
+        // older version including `corrupt_ver`'s manifest and transaction.
+        let stored_after_corrupt = neg_ds
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        persist_fixture(&mut neg_ds, stored_after_corrupt).await;
+        let pruned_head_ver = neg_ds.manifest.version;
+        prune_versions_before(std::path::Path::new(neg_dir.as_str()), pruned_head_ver);
+
+        let neg_before = Dataset::open(neg_dir.as_str()).await.unwrap();
+        assert_eq!(neg_before.manifest.version, pruned_head_ver);
+        let corrupt_tx_err = neg_before
+            .read_transaction_by_version(corrupt_ver)
+            .await
+            .expect_err("precondition: pruned corrupt_ver manifest/transaction must be missing");
+        assert!(
+            matches!(
+                corrupt_tx_err.find_root(),
+                lance_core::Error::DatasetNotFound { .. }
+                    | lance_core::Error::NotFound { .. }
+                    | lance_core::Error::VersionNotFound { .. }
+            ),
+            "expected missing-history error for pruned corrupt_ver {corrupt_ver}, got: {corrupt_tx_err:?}"
+        );
+        assert!(
+            neg_before
+                .read_transaction_by_version(pruned_head_ver)
+                .await
+                .unwrap()
+                .is_none(),
+            "precondition: pruned_head_ver must carry no inline or external transaction"
+        );
+        let pre_frags: HashSet<u64> = neg_before.fragments().iter().map(|f| f.id).collect();
+
+        // Now apply a clean unrelated update on `g` for `id = 0`.
+        let neg_after = UpdateBuilder::new(Arc::new(neg_before))
+            .update_where("id = 0")
+            .unwrap()
+            .set("g", "77")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+        let dest_frag_id = neg_after
+            .fragments()
+            .iter()
+            .find(|f| !pre_frags.contains(&f.id))
+            .expect("unrelated update must create a destination fragment")
+            .id as u32;
+        assert!(
+            neg_after
+                .table_view()
+                .to_table()
+                .load_index_metadata()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|idx| idx.name == "body_idx")
+                .any(|idx| idx
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bm| bm.contains(dest_frag_id))),
+            "precondition: stored body_idx metadata must claim destination fragment {dest_frag_id}"
+        );
+        let neg_staleness = neg_after
+            .legacy_row_id_scalar_staleness("body_idx")
+            .await
+            .unwrap();
+        assert!(
+            neg_staleness
+                .values()
+                .any(|s| s.withdrawn_fragments.contains(dest_frag_id)),
+            "corrupted predecessor at pruned version must withdraw claimed destination fragment {dest_frag_id}"
+        );
+        assert!(
+            neg_staleness.values().all(|s| !s.confirmed_damaged),
+            "pruned missing predecessor transaction must fail closed without setting confirmed_damaged"
+        );
+        assert_eq!(
+            combined_fts_ids(&neg_after, "Mixed Blue", true).await,
+            [2].into_iter().collect()
+        );
+        assert_eq!(
+            combined_fts_ids(&neg_after, "Mixed Corrupted", false).await,
+            [0].into_iter().collect()
+        );
+    }
+
+    // Negative control 3: an active `DataOverlay` on `prev_frag` at `u_ver - 1`
+    // must fail closed when `prev_frag.overlays` is non-empty, even when the
+    // writer legitimately preserved `body_idx`'s `fragment_bitmap` on the
+    // moved destination fragment (overlay on unrelated column `text`).
+    {
+        let ov_dir = TempStrDir::default();
+        let (ov_ds, ov_build_ver) = build_srid_two_column_legacy_fts_dataset(
+            std::path::Path::new(ov_dir.as_str()),
+            &texts,
+            &bodies,
+            &vectors,
+            2,
+            &params,
+        )
+        .await;
+        // Commit a DataOverlay modifying unrelated column `text` on fragment 0
+        // row 0, so `UpdateBuilder` still extends `body_idx`'s `fragment_bitmap`
+        // to the moved destination fragment while `prev_frag.overlays` is non-empty.
+        let text_field_id = ov_ds.schema().field("text").unwrap().id;
+        let ov_ds = commit_overlay(
+            ov_ds,
+            "text_overlay",
+            0,
+            &[text_field_id],
+            OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
+            vec![Arc::new(StringArray::from(vec!["Overlaid"])) as ArrayRef],
+        )
+        .await;
+        let ov_ver = ov_ds.manifest.version;
+        prune_versions_before(std::path::Path::new(ov_dir.as_str()), ov_ver);
+
+        let ov_before = Dataset::open(ov_dir.as_str()).await.unwrap();
+        let build_tx_err = ov_before
+            .read_transaction_by_version(ov_build_ver)
+            .await
+            .expect_err("precondition: pruned ov_build_ver manifest/transaction must be missing");
+        assert!(
+            matches!(
+                build_tx_err.find_root(),
+                lance_core::Error::DatasetNotFound { .. }
+                    | lance_core::Error::NotFound { .. }
+                    | lance_core::Error::VersionNotFound { .. }
+            ),
+            "expected missing-history error for pruned ov_build_ver {ov_build_ver}, got: {build_tx_err:?}"
+        );
+        assert!(
+            !ov_before
+                .fragments()
+                .iter()
+                .find(|f| f.id == 0)
+                .unwrap()
+                .overlays
+                .is_empty(),
+            "precondition: source fragment 0 must carry a live DataOverlay at u_ver - 1"
+        );
+        let pre_frags: HashSet<u64> = ov_before.fragments().iter().map(|f| f.id).collect();
+
+        let ov_after = UpdateBuilder::new(Arc::new(ov_before))
+            .update_where("id = 0")
+            .unwrap()
+            .set("g", "88")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+        let dest_frag_id = ov_after
+            .fragments()
+            .iter()
+            .find(|f| !pre_frags.contains(&f.id))
+            .expect("unrelated update must create a destination fragment")
+            .id as u32;
+        assert!(
+            ov_after
+                .table_view()
+                .to_table()
+                .load_index_metadata()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|idx| idx.name == "body_idx")
+                .any(|idx| idx
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bm| bm.contains(dest_frag_id))),
+            "precondition: stored body_idx metadata must claim destination fragment {dest_frag_id}"
+        );
+        let ov_staleness = ov_after
+            .legacy_row_id_scalar_staleness("body_idx")
+            .await
+            .unwrap();
+        assert!(
+            ov_staleness
+                .values()
+                .any(|s| s.withdrawn_fragments.contains(dest_frag_id)),
+            "non-empty overlays on predecessor fragment must withdraw claimed destination fragment {dest_frag_id}"
+        );
+        assert!(
+            ov_staleness.values().all(|s| !s.confirmed_damaged),
+            "non-empty overlays on predecessor fragment must fail closed without setting confirmed_damaged"
+        );
+    }
+}
+
+/// Verifies that partial legacy FTS withdrawal under ordinary `fast_search()`
+/// keeps untouched verified fragments searchable across `Match`, `Phrase`, and
+/// `CombinedFields` (including explicit `with_fragments`), excludes withdrawn
+/// fragment postings, returns empty on full withdrawal, and preserves exact
+/// whole-corpus flat oracle parity on `!fast_search`.
+#[tokio::test]
+async fn test_legacy_fts_partial_withdrawal_fast_search_preserves_verified_fragments() {
+    let dir = TempStrDir::default();
+    let params = InvertedIndexParams::default().with_position(true);
+    let texts = ["red fox", "green tree", "red fox", "green tree"];
+    let bodies = ["sky blue", "dark night", "sky blue", "dark night"];
+    let vectors = [0.0f32, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0];
+    let (mut ds, build_version) = build_srid_two_column_legacy_fts_dataset(
+        std::path::Path::new(dir.as_str()),
+        &texts,
+        &bodies,
+        &vectors,
+        2,
+        &params,
+    )
+    .await;
+
+    // Partially withdraw ONLY Fragment 1's moved row (`id = 2`) from BOTH
+    // `body_idx` and `text_idx` in a single Spark update so the moved fragment
+    // is claimed and withdrawn by both indexes.
+    apply_legacy_spark_empty_field_update_for_indices(
+        std::path::Path::new(dir.as_str()),
+        &mut ds,
+        &["text_idx", "body_idx"],
+        build_version,
+        "id = 2",
+        "g",
+        "42",
+    )
+    .await;
+    for idx_name in ["text_idx", "body_idx"] {
+        let staleness = ds.legacy_row_id_scalar_staleness(idx_name).await.unwrap();
+        assert!(
+            staleness
+                .values()
+                .any(|s| !s.withdrawn_fragments.is_empty()),
+            "precondition: {idx_name} must have a withdrawn fragment after Spark update"
+        );
+    }
+
+    let match_q = FullTextSearchQuery::new_query(FtsQuery::Match(
+        MatchQuery::new("red".into()).with_column(Some("text".into())),
+    ));
+    let phrase_q = FullTextSearchQuery::new_query(FtsQuery::Phrase(
+        PhraseQuery::new("red fox".into()).with_column(Some("text".into())),
+    ));
+    let combined_q = FullTextSearchQuery::new_query(FtsQuery::CombinedFields(
+        CombinedFieldsQuery::try_new(
+            "red sky".into(),
+            vec!["text".to_string(), "body".to_string()],
+        )
+        .unwrap()
+        .with_operator(Operator::And),
+    ));
+
+    for (label, query) in [
+        ("Match", &match_q),
+        ("Phrase", &phrase_q),
+        ("CombinedFields", &combined_q),
+    ] {
+        // fast_search=true: verified Fragment 0 (`id = 0`) MUST be returned,
+        // withdrawn Fragment 1 (`id = 2`) MUST be excluded.
+        let fast_ids: Vec<i32> = extract_fts_id_scores(
+            &ds.scan()
+                .fast_search()
+                .full_text_search(query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        )
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+        assert_eq!(
+            fast_ids,
+            vec![0],
+            "{label} fast_search=true must preserve verified frag 0 and exclude withdrawn frag 1"
+        );
+
+        // fast_search=false: whole-corpus flat fallback must return both [0, 2].
+        let mut full_ids: Vec<i32> = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        )
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+        full_ids.sort_unstable();
+        assert_eq!(
+            full_ids,
+            vec![0, 2],
+            "{label} fast_search=false must return whole-corpus results"
+        );
+    }
+
+    // Explicit `with_fragments([frag_0])` + `fast_search=true` on CombinedFields
+    // must still restrict to covered fragments and return [0].
+    let frag0 = ds.fragments()[0].clone();
+    let scoped_ids: Vec<i32> = extract_fts_id_scores(
+        &ds.scan()
+            .with_fragments(vec![frag0])
+            .fast_search()
+            .full_text_search(combined_q.clone())
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap(),
+    )
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+    assert_eq!(scoped_ids, vec![0]);
+
+    // Missing-bitmap guard: when a multi-segment legacy FTS index carries both
+    // a withdrawn segment and a legacy segment with `fragment_bitmap: None`,
+    // `fts_overlay_plan` must fall back to `FullScan` BEFORE any planner calls
+    // `unindexed_fragments()` (covering `Match`, `Phrase`, `CombinedFields`,
+    // single-clause `Boolean`, `plan_corpus_query`, and `plan_compound_scorer`).
+    {
+        let missing_bm_dir = TempStrDir::default();
+        copy_dir_recursive(
+            std::path::Path::new(dir.as_str()),
+            std::path::Path::new(missing_bm_dir.as_str()),
+        );
+        let mut ds_missing_bm = Dataset::open(missing_bm_dir.as_str()).await.unwrap();
+        let mut stored = ds_missing_bm
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        let mut extra = Vec::new();
+        for idx in &stored {
+            if idx.name == "text_idx" || idx.name == "body_idx" {
+                let mut missing_bm = idx.clone();
+                missing_bm.uuid = uuid::Uuid::new_v4();
+                missing_bm.fragment_bitmap = None;
+                let src_idx_dir = std::path::Path::new(missing_bm_dir.as_str())
+                    .join("_indices")
+                    .join(idx.uuid.to_string());
+                let dst_idx_dir = std::path::Path::new(missing_bm_dir.as_str())
+                    .join("_indices")
+                    .join(missing_bm.uuid.to_string());
+                copy_dir_recursive(&src_idx_dir, &dst_idx_dir);
+                extra.push(missing_bm);
+            }
+        }
+        stored.extend(extra);
+        persist_fixture(&mut ds_missing_bm, stored).await;
+
+        let match_limited_q = match_q.clone().limit(Some(5));
+        let phrase_limited_q = phrase_q.clone().limit(Some(5));
+        let single_bool_q =
+            FullTextSearchQuery::new_query(FtsQuery::Boolean(BooleanQuery::new(vec![(
+                Occur::Must,
+                FtsQuery::Match(MatchQuery::new("red".into()).with_column(Some("text".into()))),
+            )])))
+            .limit(Some(5));
+        for (label, query) in [
+            ("Match(limit=5)", &match_limited_q),
+            ("Phrase(limit=5)", &phrase_limited_q),
+            ("CombinedFields", &combined_q),
+            ("SingleClauseBoolean(limit=5)", &single_bool_q),
+        ] {
+            let fast_batch = ds_missing_bm
+                .scan()
+                .fast_search()
+                .full_text_search(query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(
+                fast_batch.num_rows(),
+                0,
+                "{label} fast_search=true with missing-bitmap segment must fail closed to empty"
+            );
+            let mut full_ids: Vec<i32> = extract_fts_id_scores(
+                &ds_missing_bm
+                    .scan()
+                    .full_text_search(query.clone())
+                    .unwrap()
+                    .try_into_batch()
+                    .await
+                    .unwrap(),
+            )
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+            full_ids.sort_unstable();
+            assert_eq!(
+                full_ids,
+                vec![0, 2],
+                "{label} fast_search=false with missing-bitmap segment must fall back to full scan"
+            );
+        }
+
+        // Also verify an overlay-free SRID index with `fragment_bitmap: None`
+        // and NO withdrawn sibling falls back to `FullScan` cleanly instead of
+        // erroring inside `unindexed_fragments()`.
+        let no_wd_dir = TempStrDir::default();
+        let (mut ds_no_wd, _) = build_srid_two_column_legacy_fts_dataset(
+            std::path::Path::new(no_wd_dir.as_str()),
+            &texts,
+            &bodies,
+            &vectors,
+            2,
+            &params,
+        )
+        .await;
+        let mut stored_no_wd = ds_no_wd
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        for idx in &mut stored_no_wd {
+            if idx.name == "text_idx" || idx.name == "body_idx" {
+                idx.fragment_bitmap = None;
+            }
+        }
+        persist_fixture(&mut ds_no_wd, stored_no_wd).await;
+        assert!(
+            ds_no_wd
+                .legacy_row_id_scalar_staleness("text_idx")
+                .await
+                .unwrap()
+                .is_empty(),
+            "precondition: standalone missing-bitmap fixture has no withdrawn sibling"
+        );
+        for (label, query) in [
+            ("StandaloneMissingBitmap Match(limit=5)", &match_limited_q),
+            ("StandaloneMissingBitmap Phrase(limit=5)", &phrase_limited_q),
+            ("StandaloneMissingBitmap CombinedFields", &combined_q),
+            (
+                "StandaloneMissingBitmap SingleClauseBoolean(limit=5)",
+                &single_bool_q,
+            ),
+        ] {
+            let fast_batch = ds_no_wd
+                .scan()
+                .fast_search()
+                .full_text_search(query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(
+                fast_batch.num_rows(),
+                0,
+                "{label} fast_search=true must fail closed to empty"
+            );
+            let mut full_ids: Vec<i32> = extract_fts_id_scores(
+                &ds_no_wd
+                    .scan()
+                    .full_text_search(query.clone())
+                    .unwrap()
+                    .try_into_batch()
+                    .await
+                    .unwrap(),
+            )
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+            full_ids.sort_unstable();
+            assert_eq!(
+                full_ids,
+                vec![0, 2],
+                "{label} fast_search=false must fall back to full scan"
+            );
+        }
+    }
+
+    // Full withdrawal (move all remaining live rows from Frags 0 and 1 into a
+    // new withdrawn fragment so 100% of live fragments are withdrawn):
+    // fast_search=true must return empty across all query forms.
+    apply_legacy_spark_empty_field_update_for_indices(
+        std::path::Path::new(dir.as_str()),
+        &mut ds,
+        &["text_idx", "body_idx"],
+        build_version,
+        "id IN (0, 1, 3)",
+        "g",
+        "44",
+    )
+    .await;
+    let live_frags: RoaringBitmap = ds.fragments().iter().map(|f| f.id as u32).collect();
+    for idx_name in ["text_idx", "body_idx"] {
+        let staleness = ds.legacy_row_id_scalar_staleness(idx_name).await.unwrap();
+        let withdrawn: RoaringBitmap = staleness
+            .values()
+            .flat_map(|s| s.withdrawn_fragments.iter())
+            .collect();
+        assert_eq!(
+            withdrawn, live_frags,
+            "precondition: all live fragments must be withdrawn for {idx_name}"
+        );
+    }
+    for (label, query) in [
+        ("Match", &match_q),
+        ("Phrase", &phrase_q),
+        ("CombinedFields", &combined_q),
+    ] {
+        let fast_batch = ds
+            .scan()
+            .fast_search()
+            .full_text_search(query.clone())
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            fast_batch.num_rows(),
+            0,
+            "{label} fast_search=true with all fragments withdrawn must return empty"
+        );
+    }
+}
+
+/// Verifies vector-prefiltered non-Match FTS reranking (`Phrase`,
+/// `CombinedFields`, and `Boolean`) under `.fast_search()` when an indexed
+/// vector candidate resides in a withdrawn legacy FTS fragment AND a
+/// higher-scoring non-candidate exists outside the vector top-k under
+/// `FullTextSearchQuery::limit(Some(1))`.
+#[tokio::test]
+async fn test_legacy_fts_non_match_vector_rerank_with_fast_search_and_limit() {
+    let dir = TempStrDir::default();
+    let params = InvertedIndexParams::default().with_position(true);
+    // - id=0 (Frag 0, close vector dist=0, CANDIDATE): longest doc -> lowest BM25 score
+    // - id=1 (Frag 0, far vector dist=100, NON-CANDIDATE): shortest doc -> highest BM25 score
+    // - id=2 (Frag 1, WITHDRAWN, close vector dist=1, CANDIDATE): medium doc -> higher BM25 than id=0
+    // - id=3 (Frag 1, far vector dist=200): non-matching filler
+    let texts = [
+        "red fox filler filler filler filler",
+        "red fox",
+        "red fox filler",
+        "unrelated document",
+    ];
+    let bodies = [
+        "sky blue filler filler filler filler",
+        "sky blue",
+        "sky blue filler",
+        "unrelated content",
+    ];
+    let vectors = [0.0f32, 0.0, 10.0, 0.0, 1.0, 0.0, 20.0, 0.0];
+    let (mut ds, build_version) = build_srid_two_column_legacy_fts_dataset(
+        std::path::Path::new(dir.as_str()),
+        &texts,
+        &bodies,
+        &vectors,
+        2,
+        &params,
+    )
+    .await;
+
+    // Build an IVF_FLAT vector index covering both fragments so `.fast_search()`
+    // executes vector search and enters `fts_rerank`.
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("vec_idx".into()),
+        &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Partially withdraw `id = 2`'s rewritten fragment from BOTH `text_idx` and
+    // `body_idx` in a single Spark update while leaving `vec_idx` intact.
+    apply_legacy_spark_empty_field_update_for_indices(
+        std::path::Path::new(dir.as_str()),
+        &mut ds,
+        &["text_idx", "body_idx"],
+        build_version,
+        "id = 2",
+        "g",
+        "90",
+    )
+    .await;
+    for idx_name in ["text_idx", "body_idx"] {
+        let staleness = ds.legacy_row_id_scalar_staleness(idx_name).await.unwrap();
+        assert!(
+            staleness
+                .values()
+                .any(|s| !s.withdrawn_fragments.is_empty()),
+            "precondition: {idx_name} must have a withdrawn fragment after Spark update"
+        );
+    }
+
+    // Re-create `vec_idx` so it covers the moved fragment too and `.fast_search()`
+    // returns both vector candidates `{id = 0, id = 2}` (excluding higher-scoring
+    // non-candidate `id = 1`).
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("vec_idx".into()),
+        &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let mut indexed_vec_top2 = flat_l2_vector_query(2);
+    indexed_vec_top2.use_index = true;
+    indexed_vec_top2.refine_factor = Some(1);
+
+    // Build a clean unindexed oracle dataset with identical rows to verify exact
+    // whole-corpus BM25 / BM25F scores.
+    let oracle_dir = TempStrDir::default();
+    let oracle_schema = ds.schema().into();
+    let oracle_batches: Vec<RecordBatch> = ds
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let oracle_ds = Dataset::write(
+        RecordBatchIterator::new(oracle_batches.into_iter().map(Ok), Arc::new(oracle_schema)),
+        oracle_dir.as_str(),
+        Some(srid_write_params(1000)),
+    )
+    .await
+    .unwrap();
+
+    let phrase_base =
+        FtsQuery::Phrase(PhraseQuery::new("red fox".into()).with_column(Some("text".into())));
+    let combined_base = FtsQuery::CombinedFields(
+        CombinedFieldsQuery::try_new(
+            "red sky".into(),
+            vec!["text".to_string(), "body".to_string()],
+        )
+        .unwrap()
+        .with_operator(Operator::And),
+    );
+    let boolean_base = FtsQuery::Boolean(BooleanQuery::new(vec![
+        (
+            Occur::Must,
+            FtsQuery::Match(MatchQuery::new("red".into()).with_column(Some("text".into()))),
+        ),
+        (
+            Occur::Must,
+            FtsQuery::Match(MatchQuery::new("sky".into()).with_column(Some("body".into()))),
+        ),
+    ]));
+
+    for (label, fts_query) in [
+        ("Phrase", phrase_base),
+        ("CombinedFields", combined_base),
+        ("Boolean", boolean_base),
+    ] {
+        // Compute flat oracle over all 4 docs (with explicit limit so results
+        // are sorted by `_score DESC`), then filter to vector candidates {0, 2}.
+        let oracle_all = if matches!(fts_query, FtsQuery::CombinedFields(_)) {
+            // CombinedFields requires an index to supply tokenizer config; use
+            // `ds` with `!fast_search` (which runs whole-corpus flat scan on withdrawal).
+            extract_fts_id_scores(
+                &ds.scan()
+                    .full_text_search(
+                        FullTextSearchQuery::new_query(fts_query.clone()).limit(Some(10)),
+                    )
+                    .unwrap()
+                    .try_into_batch()
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            extract_fts_id_scores(
+                &oracle_ds
+                    .scan()
+                    .full_text_search(
+                        FullTextSearchQuery::new_query(fts_query.clone()).limit(Some(10)),
+                    )
+                    .unwrap()
+                    .try_into_batch()
+                    .await
+                    .unwrap(),
+            )
+        };
+        // Precondition: non-candidate id=1 MUST outrank candidate id=2 in full corpus!
+        assert_eq!(
+            oracle_all[0].0, 1,
+            "{label}: precondition failed — non-candidate id=1 must be #1 in full corpus"
+        );
+        let expected_candidates: Vec<(i32, f32)> = oracle_all
+            .iter()
+            .copied()
+            .filter(|(id, _)| *id == 0 || *id == 2)
+            .collect();
+        assert_eq!(
+            expected_candidates
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![2, 0],
+            "{label}: candidate id=2 in withdrawn fragment must outrank candidate id=0"
+        );
+
+        // 1. Unbounded rerank under `.fast_search()`: must include withdrawn
+        // candidate id=2 and match oracle IDs & exact scores.
+        let fast_unbounded = extract_fts_id_scores(
+            &ds.scan()
+                .fast_search()
+                .full_text_search(FullTextSearchQuery::new_query(fts_query.clone()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(indexed_vec_top2.clone()))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(
+            &fast_unbounded,
+            &expected_candidates,
+            &format!("{label} fast_search unbounded rerank"),
+        );
+
+        // 2. Bounded rerank with `limit(Some(1))` under `.fast_search()`:
+        // higher-scoring non-candidate id=1 must NOT displace id=2 before join!
+        let fast_limit1 = extract_fts_id_scores(
+            &ds.scan()
+                .fast_search()
+                .full_text_search(FullTextSearchQuery::new_query(fts_query.clone()).limit(Some(1)))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(indexed_vec_top2.clone()))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(
+            &fast_limit1,
+            &expected_candidates[..1],
+            &format!("{label} fast_search limit(Some(1)) rerank"),
+        );
+    }
 }

@@ -55,6 +55,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.beans.Introspector;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1156,10 +1157,16 @@ public class TransactionTest {
           assertTrue(error.getMessage().contains("dataOverlay.fragmentId"));
         }
 
+        // An erased List can contain an Integer. Its longValue must still be validated
+        // with the original position, even in the second batch.
+        List<Number> ids = new ArrayList<>(Collections.nCopies(16_384, 0L));
+        ids.add(-1);
+        @SuppressWarnings("unchecked")
+        List<Long> erasedIds = (List<Long>) (List<?>) ids;
         assertInvalidOperation(
             dataset,
-            Delete.builder().deletedFragmentIds(Collections.singletonList(-1L)).build(),
-            "delete.deletedFragmentIds[0]");
+            Delete.builder().deletedFragmentIds(erasedIds).build(),
+            "delete.deletedFragmentIds[16384]");
         assertInvalidOperation(
             dataset,
             Update.builder().removedFragmentIds(Collections.singletonList(-1L)).build(),

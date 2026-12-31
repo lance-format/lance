@@ -4051,9 +4051,6 @@ mod tests {
         assert!(rabit_off.storage.is_remapped());
         assert!(!rabit_off.caches_partition_codes());
 
-        let all_parts = Arc::new(UInt32Array::from_iter_values(0u32..NLIST as u32));
-        let all_dists = Arc::new(Float32Array::from(vec![1.0f32; NLIST]));
-
         for mode in [ApproxMode::Fast, ApproxMode::Normal, ApproxMode::Accurate] {
             if mode == ApproxMode::Fast {
                 for pid in 0..NLIST {
@@ -4068,7 +4065,15 @@ mod tests {
 
             // 1. Parallel scoring (`query_parallelism = 2`, > 4,096 live rows -> PARALLEL_SCORING_CHUNKS).
             //    Run Fast first while IVFPartitionKey is still cold so cold FullSignPlane FRI runs.
-            let q_par = make_query(DIM, 10, mode, 2);
+            let mut q_par = make_query(DIM, 10, mode, 2);
+            q_par.minimum_nprobes = NLIST;
+            q_par.maximum_nprobes = Some(NLIST);
+            // RaBitQ uses the query-to-centroid distance for both L2 scores and pruning bounds.
+            let (all_parts, all_dists) = idx_on.find_partitions(&q_par).unwrap();
+            assert_eq!(all_parts.len(), NLIST);
+            let (all_parts, all_dists) = (Arc::new(all_parts), Arc::new(all_dists));
+            let mut q_seq = q_par.clone();
+            q_seq.query_parallelism = 1;
             let ref_par: Vec<RecordBatch> = idx_on
                 .clone()
                 .search_partitions(
@@ -4127,7 +4132,10 @@ mod tests {
                 let ref_all: Vec<RecordBatch> = idx_on
                     .clone()
                     .search_partitions(
-                        make_query(DIM, live_rows, mode, 1),
+                        Query {
+                            k: live_rows,
+                            ..q_seq.clone()
+                        },
                         all_parts.clone(),
                         all_dists.clone(),
                         0,
@@ -4166,7 +4174,6 @@ mod tests {
             // 2. Sequential single (`query_parallelism = 1`) and batch (`query_parallelism = 2`)
             //    scan live rows in deterministic order with no cross-shard bound race: must be
             //    100% bit-exact across all modes.
-            let q_seq = make_query(DIM, 10, mode, 1);
             let ref_seq: Vec<RecordBatch> = idx_on
                 .clone()
                 .search_partitions(
