@@ -3,7 +3,7 @@
 
 use crate::block_on;
 use crate::error::{Error, Result};
-use crate::traits::{IntoJava, export_vec};
+use crate::traits::{IntoJava, JLance, JNI_COLLECTIONS, export_vec};
 use crate::utils::to_java_map;
 use arrow_schema::DataType;
 use jni::JNIEnv;
@@ -73,17 +73,16 @@ pub(crate) fn int_list<'a>(
     env: &mut JNIEnv<'a>,
     ids: impl IntoIterator<Item = i32>,
 ) -> Result<JObject<'a>> {
-    let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
-    for id in ids {
-        let id_obj = env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(id)])?;
-        env.call_method(
-            &array_list,
-            "add",
-            "(Ljava/lang/Object;)Z",
-            &[JValue::Object(&id_obj)],
-        )?;
-    }
-    Ok(array_list)
+    let array = JLance(ids.into_iter().collect::<Vec<_>>()).into_java(env)?;
+    let array = env.auto_local(array);
+    Ok(env
+        .call_static_method(
+            JNI_COLLECTIONS,
+            "boxInts",
+            "([I)Ljava/util/List;",
+            &[JValue::Object(&array)],
+        )?
+        .l()?)
 }
 
 pub(crate) fn u64_to_jlong(field: &str, value: u64) -> Result<i64> {
