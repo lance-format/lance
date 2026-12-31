@@ -19,7 +19,7 @@ use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::storage::Path;
-use lance_table::format::{DataFile, IndexMetadata, Manifest};
+use lance_table::format::{DataFile, Fragment, IndexMetadata, Manifest};
 use lance_table::utils::LanceIteratorExtension;
 use lance_table_runtime::blob::locate::data_file_key_from_path;
 use lance_table_runtime::blob::{ColumnBlobReferences, blob_leaf_paths, column_blob_references};
@@ -83,6 +83,7 @@ fn resolve_file_base<'a>(
 
 fn manifest_file_rows<'a>(
     manifest: &'a lance_table::format::Manifest,
+    fragments: &'a [Fragment],
     base_uri: &'a str,
     manifest_path: &'a str,
 ) -> Box<dyn ExactSizeIterator<Item = FileRow<'a>> + Send + 'a> {
@@ -108,7 +109,7 @@ fn manifest_file_rows<'a>(
         Either::Right(iter)
     };
 
-    for fragment in manifest.fragments.iter() {
+    for fragment in fragments.iter() {
         // Precount with the same accessor as the iterator below, or `exact_size`
         // drifts.
         files += fragment.referenced_lance_files().count();
@@ -122,7 +123,7 @@ fn manifest_file_rows<'a>(
         }
     }
 
-    let data_files = manifest.fragments.iter().flat_map(move |fragment| {
+    let data_files = fragments.iter().flat_map(move |fragment| {
         fragment.referenced_lance_files().map(move |data_file| {
             let resolved_base = resolve_file_base(manifest, data_file.base_id, base_uri);
             let path = if resolved_base.is_dataset_root {
@@ -139,7 +140,7 @@ fn manifest_file_rows<'a>(
         })
     });
 
-    let deletion_files = manifest.fragments.iter().filter_map(|fragment| {
+    let deletion_files = fragments.iter().filter_map(|fragment| {
         let del_file = fragment.deletion_file.as_ref().filter(|f| !f.is_inline())?;
         Some(FileRow {
             version: manifest.version,
@@ -158,12 +159,13 @@ fn manifest_file_rows<'a>(
 
 fn manifest_file_batches<'a>(
     manifest: &'a lance_table::format::Manifest,
+    fragments: &'a [Fragment],
     base_uri: &'a str,
     manifest_path: &'a str,
 ) -> Box<dyn ExactSizeIterator<Item = Result<RecordBatch>> + Send + 'a> {
     let mut builder = TrackedFileBatch::with_capacity(BATCH_SIZE);
 
-    let mut iter = manifest_file_rows(manifest, base_uri, manifest_path);
+    let mut iter = manifest_file_rows(manifest, fragments, base_uri, manifest_path);
     let size = iter.len().div_ceil(BATCH_SIZE);
 
     let mut flushed = false;
@@ -436,6 +438,7 @@ async fn emit_column_blob_refs(
 /// is closed so in-flight and queued column reads are cancelled.
 async fn emit_manifest_blob_files(
     manifest: &Arc<Manifest>,
+    fragments: &Arc<Vec<Fragment>>,
     base_uri: &str,
     storage: &Arc<TableStorage>,
     parallelism: usize,
@@ -459,7 +462,7 @@ async fn emit_manifest_blob_files(
     let mut uncached_files: HashMap<BlobColumnCacheKey, Vec<DataFile>> = HashMap::new();
     let mut scan_queue: Vec<(usize, DataFile, i32, BlobColumnCacheKey)> = Vec::new();
 
-    for (frag_idx, fragment) in manifest.fragments.iter().enumerate() {
+    for (frag_idx, fragment) in fragments.iter().enumerate() {
         if tx.is_closed() {
             return Ok(false);
         }
@@ -528,9 +531,9 @@ async fn emit_manifest_blob_files(
         let make_scan =
             |frag_idx: usize, data_file: DataFile, field_id: i32, key: BlobColumnCacheKey| {
                 let context = context.clone();
-                let manifest = manifest.clone();
+                let fragments = fragments.clone();
                 async move {
-                    let fragment = &manifest.fragments[frag_idx];
+                    let fragment = &fragments[frag_idx];
                     let refs =
                         column_blob_references(&context, fragment, &data_file, field_id).await?;
                     Ok::<_, Error>((key, refs))
@@ -672,7 +675,8 @@ impl Dataset {
         let (tx_indexes, mut rx_indexes) =
             tokio::sync::mpsc::channel::<(u64, Vec<IndexMetadata>)>(8);
         // Blob channel: Emitter -> BlobScanner (only receives manifests with Blob v2 fields).
-        let (tx_blobs, mut rx_blobs) = tokio::sync::mpsc::channel::<Arc<Manifest>>(4);
+        let (tx_blobs, mut rx_blobs) =
+            tokio::sync::mpsc::channel::<(Arc<Manifest>, Arc<Vec<Fragment>>)>(4);
 
         // --- Emitter task ---
         // Converts scanned manifests into file-row batches, forwards index
@@ -696,8 +700,12 @@ impl Dataset {
                     }
                 };
 
-                let batches =
-                    manifest_file_batches(&scanned.manifest, &uri_emitter, &scanned.manifest_path);
+                let batches = manifest_file_batches(
+                    &scanned.manifest,
+                    &scanned.fragments,
+                    &uri_emitter,
+                    &scanned.manifest_path,
+                );
                 for batch_result in batches {
                     let df_result = batch_result.map_err(datafusion::error::DataFusionError::from);
                     if tx_emitter.send(df_result).await.is_err() {
@@ -712,15 +720,20 @@ impl Dataset {
                 // of the scan's memory budget.
                 let version = scanned.manifest.version;
                 let indexes = std::mem::take(&mut scanned.indexes);
-                let blob_manifest = (!blob_leaf_paths(&scanned.manifest.schema).is_empty())
-                    .then(|| Arc::clone(&scanned.manifest));
+                let blob_manifest =
+                    (!blob_leaf_paths(&scanned.manifest.schema).is_empty()).then(|| {
+                        (
+                            Arc::clone(&scanned.manifest),
+                            Arc::clone(&scanned.fragments),
+                        )
+                    });
                 drop(scanned);
 
                 if !indexes.is_empty() && tx_indexes.send((version, indexes)).await.is_err() {
                     return;
                 }
-                if let Some(manifest) = blob_manifest
-                    && tx_blobs.send(manifest).await.is_err()
+                if let Some(blob_entry) = blob_manifest
+                    && tx_blobs.send(blob_entry).await.is_err()
                 {
                     return;
                 }
@@ -782,16 +795,17 @@ impl Dataset {
         lance_core::utils::tokio::spawn(async move {
             let mut blob_cache = BlobColumnCache::new();
             loop {
-                let manifest = tokio::select! {
+                let (manifest, fragments) = tokio::select! {
                     biased;
                     _ = tx_blob.closed() => return,
                     maybe_manifest = rx_blobs.recv() => match maybe_manifest {
-                        Some(manifest) => manifest,
+                        Some(entry) => entry,
                         None => return,
                     },
                 };
                 match emit_manifest_blob_files(
                     &manifest,
+                    &fragments,
                     &uri_blob,
                     &table_storage,
                     blob_parallelism,
@@ -1449,8 +1463,13 @@ mod tests {
             base_paths,
         );
 
-        let rows: Vec<_> =
-            manifest_file_rows(&manifest, "memory://main", "_versions/1.manifest").collect();
+        let rows: Vec<_> = manifest_file_rows(
+            &manifest,
+            &manifest.fragments,
+            "memory://main",
+            "_versions/1.manifest",
+        )
+        .collect();
         let by_path: HashMap<&str, &str> = rows
             .iter()
             .filter(|r| matches!(r.file_type, FileType::DataFile))
@@ -1513,7 +1532,12 @@ mod tests {
             HashMap::new(),
         );
 
-        let mut rows = manifest_file_rows(&manifest, "memory://main", "_versions/1.manifest");
+        let mut rows = manifest_file_rows(
+            &manifest,
+            &manifest.fragments,
+            "memory://main",
+            "_versions/1.manifest",
+        );
         let expected = rows.len();
         let row_types = rows.by_ref().map(|row| row.file_type).collect::<Vec<_>>();
         assert_eq!(expected, row_types.len());
@@ -2530,7 +2554,16 @@ mod tests {
         let storage = Arc::new(wrapped.table_state.to_storage());
         let task = tokio::spawn(async move {
             let mut cache = BlobColumnCache::new();
-            emit_manifest_blob_files(&manifest, &uri, &storage, 1, &mut cache, &tx).await
+            emit_manifest_blob_files(
+                &manifest,
+                &manifest.fragments,
+                &uri,
+                &storage,
+                1,
+                &mut cache,
+                &tx,
+            )
+            .await
         });
 
         // Fragment 0 delivers immediately while fragment 1 blocks.
@@ -2586,9 +2619,17 @@ mod tests {
         let mut probe_cache = BlobColumnCache::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         assert!(
-            emit_manifest_blob_files(&ds.manifest, &uri, &storage, 1, &mut probe_cache, &tx)
-                .await
-                .unwrap()
+            emit_manifest_blob_files(
+                &ds.manifest,
+                &ds.manifest.fragments,
+                &uri,
+                &storage,
+                1,
+                &mut probe_cache,
+                &tx,
+            )
+            .await
+            .unwrap()
         );
         drop(tx);
         while rx.recv().await.is_some() {}
@@ -2601,9 +2642,17 @@ mod tests {
         for _ in 0..2 {
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
             assert!(
-                emit_manifest_blob_files(&ds.manifest, &uri, &storage, 2, &mut bounded_cache, &tx)
-                    .await
-                    .unwrap()
+                emit_manifest_blob_files(
+                    &ds.manifest,
+                    &ds.manifest.fragments,
+                    &uri,
+                    &storage,
+                    2,
+                    &mut bounded_cache,
+                    &tx,
+                )
+                .await
+                .unwrap()
             );
             drop(tx);
             let mut batches = Vec::new();
@@ -2629,9 +2678,17 @@ mod tests {
         let mut tiny_cache = BlobColumnCache::with_max_bytes(1);
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         assert!(
-            emit_manifest_blob_files(&ds.manifest, &uri, &storage, 2, &mut tiny_cache, &tx)
-                .await
-                .unwrap()
+            emit_manifest_blob_files(
+                &ds.manifest,
+                &ds.manifest.fragments,
+                &uri,
+                &storage,
+                2,
+                &mut tiny_cache,
+                &tx,
+            )
+            .await
+            .unwrap()
         );
         drop(tx);
         let mut batches = Vec::new();
