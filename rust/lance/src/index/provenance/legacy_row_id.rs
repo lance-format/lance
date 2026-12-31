@@ -616,6 +616,45 @@ fn overlays_affect_index<'a>(
     })
 }
 
+/// Whether every fragment the `Update` at `version` took rows from was clean at
+/// `watermark` in the pre-image `version - 1`. `last_updated_at` keeps only the
+/// latest update, so a safe update can mask an earlier indexed-column change
+/// that the prefix walk cannot see once history is cleaned up. A clean pre-image
+/// rules that out for the rows this update moved or rewrote, without needing
+/// the commits in between.
+async fn update_sources_clean_at_watermark(
+    dataset: &Dataset,
+    version: u64,
+    watermark: u64,
+    cache: &mut HistoryLookupCache,
+) -> Result<bool> {
+    let Some(Transaction {
+        operation:
+            Operation::Update {
+                removed_fragment_ids,
+                updated_fragments,
+                ..
+            },
+        ..
+    }) = cache.read_transaction(dataset, version).await?
+    else {
+        return Ok(false);
+    };
+    let source_ids: Vec<u64> = removed_fragment_ids
+        .iter()
+        .copied()
+        .chain(updated_fragments.iter().map(|fragment| fragment.id))
+        .collect();
+    let Some(pre_image) = cache.checkout_snapshot(dataset, version - 1).await? else {
+        return Ok(false);
+    };
+    Ok(source_ids.into_iter().all(|id| {
+        pre_image
+            .find_fragment(id)
+            .is_some_and(|fragment| fragment_is_clean_at_watermark(fragment, watermark))
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step5VersionClass {
     /// Proven unrelated-column `Update` / `Merge` that cannot alter `segment`'s
@@ -1327,17 +1366,27 @@ async fn compute_legacy_row_id_staleness(
             // stopped safety prefix or beyond the lookup budget) for per-commit
             // positive `ConfirmedDamaging` evidence, without propagating an
             // earlier damaging commit onto unrelated rows touched by later
-            // commits.
+            // commits. A probed unrelated-column update is still safe when its
+            // pre-image proves the rows it moved were never changed after `wm`.
             if max_u_ver > stopped_at {
                 for &u_ver in observed_u_vers
                     .iter()
                     .filter(|&&v| v > stopped_at)
                     .take(MAX_DIRECT_UNSAFE_PROBES)
                 {
-                    if classify_step5_version(dataset, segment, u_ver, &mut cache).await?
-                        == Step5VersionClass::ConfirmedDamaging
-                    {
-                        outcome.confirmed_unsafe_versions.insert(u_ver);
+                    match classify_step5_version(dataset, segment, u_ver, &mut cache).await? {
+                        Step5VersionClass::ConfirmedDamaging => {
+                            outcome.confirmed_unsafe_versions.insert(u_ver);
+                        }
+                        Step5VersionClass::SafeUnrelatedUpdate
+                            if update_sources_clean_at_watermark(
+                                dataset, u_ver, wm, &mut cache,
+                            )
+                            .await? =>
+                        {
+                            outcome.safe_updates.insert(u_ver);
+                        }
+                        _ => {}
                     }
                 }
             }
