@@ -83,9 +83,16 @@ pub use point_lookup::LsmPointLookupPlanner;
 pub use projection::DISTANCE_COLUMN;
 pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer, sstable_dataset_builder};
 pub use vector_search::LsmVectorSearchPlanner;
+#[doc(hidden)]
+pub use vector_search::{
+    MemWalEligibleVectorsExec, MultivectorColumnKind, MultivectorQueryValidation,
+    allocate_scoring_column_name, classify_multivector_column, extract_multivector_list_column,
+    filter_multivector_batch, filter_multivector_list, gather_fsl_tokens,
+    validate_multivector_query,
+};
 pub(in crate::dataset::mem_wal) use vector_search::{
     collect_eligible_multivector_indices, eligible_fsl_mask, resolve_field_in_schema,
-    resolve_vector_with_parent_nulls,
+    resolve_vector_with_parent_nulls, validate_multivector_distance_type,
 };
 
 /// Rewrite Blob v2 fields in an Arrow schema to their `Dataset::scan()`
@@ -455,15 +462,7 @@ pub(in crate::dataset::mem_wal) fn validate_vector_distance_type(
     query_element: &DataType,
 ) -> Result<()> {
     if shape.is_multivector {
-        if shape.element == DataType::Int8 {
-            return Err(Error::invalid_input(
-                "Multivector distance does not support Int8 vectors".to_string(),
-            ));
-        }
-        return crate::index::vector::utils::validate_distance_type_for(
-            distance_type,
-            &shape.element,
-        );
+        return validate_multivector_distance_type(distance_type, &shape.element);
     }
     if matches!(shape.element, DataType::Int16 | DataType::Int32)
         && query_element == &DataType::Int8

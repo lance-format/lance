@@ -54,7 +54,7 @@ use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::memtable::scanner::exec::{scan_record_batch, take_projected_columns};
 use crate::dataset::mem_wal::scanner::exec::resolve_pk_indices;
 use crate::dataset::mem_wal::scanner::{
-    VectorColumnShape, collect_eligible_multivector_indices, eligible_fsl_mask,
+    VectorColumnShape, collect_eligible_multivector_indices, eligible_fsl_mask, gather_fsl_tokens,
     normalize_vector_query_to_fsl, reject_unresolved_multivector_query, resolve_field_in_schema,
     resolve_vector_column_shape, resolve_vector_with_parent_nulls, validate_vector_distance_type,
 };
@@ -569,11 +569,8 @@ impl MemTableBruteForceVectorExec {
                     if kept_token_indices.is_empty() {
                         continue;
                     }
-                    let filtered_tokens = arrow_select::take::take(
-                        flat_tokens.as_ref(),
-                        &UInt32Array::from(kept_token_indices),
-                        None,
-                    )?;
+                    let filtered_tokens =
+                        gather_fsl_tokens(flat_tokens.as_fixed_size_list(), &kept_token_indices)?;
                     let eligible_list = ListArray::new(
                         item_field.clone(),
                         OffsetBuffer::new(new_offsets.into()),

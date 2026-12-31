@@ -1160,9 +1160,15 @@ fn single_query_array(query_vector: &FixedSizeListArray) -> arrow_array::ArrayRe
 }
 
 mod eligibility;
-pub use eligibility::eligible_fsl_mask;
+pub use eligibility::{
+    MemWalEligibleVectorsExec, MultivectorColumnKind, MultivectorQueryValidation,
+    allocate_scoring_column_name, classify_multivector_column, eligible_fsl_mask,
+    extract_multivector_list_column, filter_multivector_batch, filter_multivector_list,
+    gather_fsl_tokens, validate_multivector_query,
+};
 pub(in crate::dataset::mem_wal) use eligibility::{
-    collect_eligible_multivector_indices, resolve_field_in_schema, resolve_vector_with_parent_nulls,
+    collect_eligible_multivector_indices, resolve_field_in_schema,
+    resolve_vector_with_parent_nulls, validate_multivector_distance_type,
 };
 use eligibility::{resolve_field_with_canonical_path, wrap_knn_vector_distance_exec};
 

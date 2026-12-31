@@ -31,6 +31,7 @@ mod json_write;
 mod label_list_optimize;
 mod mem_wal;
 mod mem_wal_pk_block_filter;
+mod multivector_eligibility_hidden_ssot_exports;
 mod optimize_concurrency;
 mod pagination_hidden_ssot_exports;
 mod prefilter_union;
