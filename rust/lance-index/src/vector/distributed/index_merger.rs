@@ -1419,6 +1419,10 @@ fn rq_output_schema(
     Ok(ArrowSchema::new(fields))
 }
 
+/// Optional internal schema metadata key persisted as `"true"` on
+/// `Flat + RQ(RawQuery) + Dot` segments trained with adaptive `L2` partitioning.
+const IVF_DOT_L2_ASSIGNMENT_METADATA_KEY: &str = "lance:ivf_dot_l2_assignment";
+
 /// Create and initialize a unified writer for RQ storage.
 pub async fn init_writer_for_rq(
     storage: &lance_io::storage::Storage,
@@ -2334,6 +2338,7 @@ async fn merge_partial_vector_auxiliary_files_with_config_and_spill_store(
     let mut nlist_opt: Option<usize> = None;
     let mut accumulated_lengths: Vec<u32> = Vec::new();
     let mut first_centroids: Option<FixedSizeListArray> = None;
+    let mut dot_l2_assignment: Option<bool> = None;
 
     // Track per-shard readers, IVF lengths, and precomputed partition offsets.
     // This avoids reopening each shard file for every partition during merge.
@@ -2555,6 +2560,23 @@ async fn merge_partial_vector_auxiliary_files_with_config_and_spill_store(
                 }
             }
             SupportedIvfIndexType::IvfRq | SupportedIvfIndexType::IvfHnswRq => {
+                if idx_type == SupportedIvfIndexType::IvfRq {
+                    let shard_dot_l2 = reader
+                        .metadata()
+                        .file_schema
+                        .metadata
+                        .get(IVF_DOT_L2_ASSIGNMENT_METADATA_KEY)
+                        .is_some_and(|v| v == "true");
+                    if let Some(expected_dot_l2) = dot_l2_assignment {
+                        if expected_dot_l2 != shard_dot_l2 {
+                            return Err(Error::index(format!(
+                                "Distributed RQ merge: source shard {idx} has mismatched IVF dot L2 assignment policy (expected {expected_dot_l2}, got {shard_dot_l2})"
+                            )));
+                        }
+                    } else {
+                        dot_l2_assignment = Some(shard_dot_l2);
+                    }
+                }
                 let mut rq_meta_parsed =
                     read_rq_shard_metadata(&reader.metadata().file_schema.metadata)?;
                 if rq_meta_parsed.rotation_type == crate::vector::bq::RQRotationType::Matrix
@@ -3345,6 +3367,9 @@ async fn merge_partial_vector_auxiliary_files_with_config_and_spill_store(
         }
         let dt2 = distance_type.ok_or_else(|| Error::index("Distance type missing".to_string()))?;
         write_unified_ivf_and_index_metadata(w, &ivf_model, dt2, idx_type_final).await?;
+        if idx_type_final == SupportedIvfIndexType::IvfRq && dot_l2_assignment == Some(true) {
+            w.add_schema_metadata(IVF_DOT_L2_ASSIGNMENT_METADATA_KEY, "true");
+        }
         let result = w.finish_with_metadata_size().await?;
         progress.stage_progress("write_auxiliary_index", 1).await?;
         progress.stage_complete("write_auxiliary_index").await?;

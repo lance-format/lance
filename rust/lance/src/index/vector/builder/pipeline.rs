@@ -4,6 +4,10 @@
 use super::input::{RawVectorSource, RecordingInput, bound_raw_input, coalesce_raw_input};
 use super::ivf_update::IvfUpdate;
 use super::*;
+use lance_index::vector::bq::RQBuildParams;
+use lance_index::vector::bq::builder::RabitQuantizer;
+use lance_index::vector::bq::storage::RabitQueryEstimator;
+use lance_index::vector::flat::index::FlatIndex;
 use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
 use lance_linalg::distance::l2::F32L2Kernel;
 use roaring::RoaringTreemap;
@@ -181,6 +185,13 @@ impl PreparedShuffle {
 pub(in crate::index::vector) struct BuildInput<Q> {
     pub ivf: Option<IvfModel>,
     pub quantizer: Option<Q>,
+    /// Resolved adaptive-L2 Dot assignment policy for `FlatIndex + RabitQuantizer(RawQuery) + Dot`:
+    /// - `Some(false)`: explicitly stays on shipped Dot assignment (caller-supplied centroids,
+    ///   low-CV fresh training, or non-eligible build).
+    /// - `Some(true)`: uses L2 centroid assignment with exact Dot centroid distances/loss.
+    /// - `None`: unresolved (fresh build before `train_ivf`, or reopened existing model to be
+    ///   resolved once from pre-update centroid geometry in `prepare_ivf_model`).
+    pub(crate) dot_l2_assignment: Option<bool>,
     pub vectors: VectorInput,
     /// A completed model update, retained with its exclusions across retries.
     /// Absence means the model stage still needs to run.
@@ -189,6 +200,73 @@ pub(in crate::index::vector) struct BuildInput<Q> {
 
 pub(in crate::index::vector) fn uses_fixed_partitions(options: &OptimizeOptions) -> bool {
     options.num_indices_to_merge.is_some() && !options.enable_partition_rebalancing
+}
+
+pub(super) fn is_flat_raw_query_rq_dot_build<
+    S: IvfSubIndex + 'static,
+    Q: Quantization + 'static,
+>(
+    options: &BuildOptions<S, Q>,
+    quantizer: Option<&Q>,
+) -> bool {
+    if S::name() != FlatIndex::name()
+        || Q::quantization_type() != QuantizationType::Rabit
+        || options.distance_type != DistanceType::Dot
+    {
+        return false;
+    }
+    if let Some(quantizer) = quantizer {
+        return (quantizer as &dyn std::any::Any)
+            .downcast_ref::<RabitQuantizer>()
+            .is_some_and(|rq| rq.metadata_ref().query_estimator == RabitQueryEstimator::RawQuery);
+    }
+    match options.quantizer_params.as_deref() {
+        Some(params) => (params as &dyn std::any::Any)
+            .downcast_ref::<RQBuildParams>()
+            .is_some_and(|rq_params| {
+                rq_params
+                    .rotation
+                    .as_ref()
+                    .is_none_or(|rot| rot.query_estimator == RabitQueryEstimator::RawQuery)
+            }),
+        None => true,
+    }
+}
+
+pub(super) fn resolve_dot_l2_assignment<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
+    options: &BuildOptions<S, Q>,
+    ivf: &IvfModel,
+    quantizer: Option<&Q>,
+    explicit: Option<bool>,
+    existing_sources: &[ExistingIndex],
+) -> Result<bool> {
+    if !is_flat_raw_query_rq_dot_build(options, quantizer) {
+        return Ok(false);
+    }
+    let has_rq_sources = existing_sources.iter().any(|source| {
+        crate::index::vector::ivf::index_uses_dot_l2_assignment(source.index.as_ref()).is_some()
+    });
+    if has_rq_sources {
+        let resolved = crate::index::vector::ivf::resolve_reopened_dot_l2_assignment(
+            ivf.centroids_array(),
+            existing_sources,
+        )?;
+        if let Some(use_l2) = explicit
+            && use_l2 != resolved
+        {
+            return Err(Error::index(format!(
+                "explicit IVF dot L2 assignment policy ({use_l2}) conflicts with existing segments ({resolved})"
+            )));
+        }
+        return Ok(resolved);
+    }
+    if let Some(use_l2) = explicit {
+        return Ok(use_l2);
+    }
+    crate::index::vector::ivf::resolve_reopened_dot_l2_assignment(
+        ivf.centroids_array(),
+        existing_sources,
+    )
 }
 
 /// Resolve the final IVF model before choosing merge sources or reading overlays.
@@ -208,9 +286,10 @@ pub(in crate::index::vector) async fn prepare_ivf_model<
     }
     let BuildInput {
         ivf,
+        quantizer,
+        dot_l2_assignment,
         vectors,
         update,
-        ..
     } = input;
     let progress = &options.progress;
     progress
@@ -221,11 +300,21 @@ pub(in crate::index::vector) async fn prepare_ivf_model<
         )
         .await?;
     if ivf.is_none() {
-        *ivf = Some(train_ivf(options).boxed().await?);
+        let (trained_ivf, used_l2) = train_ivf(options, quantizer.as_ref()).boxed().await?;
+        *ivf = Some(trained_ivf);
+        *dot_l2_assignment = Some(used_l2);
     }
     let model = ivf
         .as_ref()
         .ok_or_else(|| Error::internal("IVF training produced no model"))?;
+    let use_l2_dot_assignment = resolve_dot_l2_assignment(
+        options,
+        model,
+        quantizer.as_ref(),
+        *dot_l2_assignment,
+        existing_sources,
+    )?;
+    *dot_l2_assignment = Some(use_l2_dot_assignment);
     if update.is_none() {
         let automatic = options
             .optimize_options
@@ -249,6 +338,7 @@ pub(in crate::index::vector) async fn prepare_ivf_model<
                 &raw,
                 target,
                 options.f32_l2(),
+                use_l2_dot_assignment,
             )
             .boxed()
             .await?;
@@ -279,6 +369,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
     let BuildInput {
         ivf,
         quantizer,
+        dot_l2_assignment,
         vectors,
         update,
     } = input;
@@ -300,6 +391,14 @@ pub(in crate::index::vector) async fn build_ivf_index<
         None => quantizer.insert(train_quantizer(options, ivf).await?),
     };
     progress.stage_complete("train_quantizer").await?;
+    let use_l2_dot_assignment = resolve_dot_l2_assignment(
+        options,
+        ivf,
+        Some(quantizer),
+        *dot_l2_assignment,
+        &existing_sources,
+    )?;
+    *dot_l2_assignment = Some(use_l2_dot_assignment);
     let split_budget = match update {
         IvfUpdate::Split { reassign_ids, .. }
             if (!reassign_ids.is_empty()
@@ -353,6 +452,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 data,
                 shuffler,
                 split_budget.clone(),
+                use_l2_dot_assignment,
             )
             .boxed()
             .await?;
@@ -392,6 +492,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
         existing_sources,
         reassign_ids,
         &update.old_partition_ids(ivf.num_partitions()),
+        use_l2_dot_assignment,
     )
     .await?;
     progress.stage_complete("merge_partitions").await?;
@@ -734,6 +835,7 @@ pub(super) fn select_vectors(
 /// Read both sources, build each sub-index and write the resulting partitions.
 /// The exclusion applies to old codes and graph nodes in every partition before
 /// adding newly quantized records, including rows reassigned to the same centroid.
+#[allow(clippy::too_many_arguments)]
 async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     options: &BuildOptions<S, Q>,
     ivf: &IvfModel,
@@ -742,6 +844,7 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     existing_sources: Vec<ExistingIndex>,
     reassign_ids: RoaringTreemap,
     old_partition_ids: &[Option<usize>],
+    dot_l2_assignment: bool,
 ) -> Result<Vec<IndexFile>> {
     if old_partition_ids.len() != ivf.num_partitions() {
         return Err(Error::internal(format!(
@@ -875,7 +978,15 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             })
             .boxed()
     };
-    write_partition_stream(options, ivf, quantizer, reader.total_loss(), build_stream).await
+    write_partition_stream(
+        options,
+        ivf,
+        quantizer,
+        reader.total_loss(),
+        build_stream,
+        dot_l2_assignment,
+    )
+    .await
 }
 
 pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
@@ -884,6 +995,7 @@ pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantiza
     quantizer: &Q,
     shuffle_loss: Option<f64>,
     build_stream: BuildStream,
+    dot_l2_assignment: bool,
 ) -> Result<Vec<IndexFile>> {
     let target = MergeTarget {
         store: &options.store,
@@ -896,12 +1008,13 @@ pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantiza
         write_pipeline_depth: options.merge_write_pipeline_depth,
         non_colocated_writer_cache_bytes: None,
     };
-    let layout = merge_layout::<S, Q>(
+    let mut layout = merge_layout::<S, Q>(
         quantizer,
         options.sub_index_params.as_ref(),
         options.transpose_codes,
         options.writes_row_addr_identity(),
     )?;
+    layout.dot_l2_assignment = dot_l2_assignment;
     merge_partitions(ivf, target, layout, build_stream).await
 }
 
@@ -920,7 +1033,8 @@ pub(super) fn build_l2<S: IvfSubIndex, Q: Quantization>(metric: DistanceType) ->
 
 pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     options: &BuildOptions<S, Q>,
-) -> Result<IvfModel> {
+    quantizer: Option<&Q>,
+) -> Result<(IvfModel, bool)> {
     let Some(dataset) = options.dataset.as_ref() else {
         return Err(Error::invalid_input(
             "dataset not set before loading or building IVF",
@@ -984,8 +1098,10 @@ pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'stati
     };
     let effective_ivf_params = auto_ivf_params.as_ref().unwrap_or(ivf_params);
 
+    let dot_adaptive_l2 = is_flat_raw_query_rq_dot_build(options, quantizer);
+
     // The merge replaces the model's loss with the shuffle's.
-    crate::index::vector::ivf::build_ivf_model_with_options(
+    crate::index::vector::ivf::build_ivf_model_with_options_and_dot_policy(
         dataset,
         &options.column,
         dim,
@@ -993,7 +1109,10 @@ pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'stati
         effective_ivf_params,
         options.fragment_filter.as_deref(),
         options.progress.clone(),
-        crate::index::vector::ivf::IvfTraining::IndexBuild(options.f32_l2()),
+        crate::index::vector::ivf::IvfTraining::IndexBuild {
+            f32_l2: options.f32_l2(),
+            dot_adaptive_l2,
+        },
     )
     .await
 }
@@ -1479,6 +1598,7 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
     data: BatchStream,
     shuffler: &dyn Shuffler,
     split_budget: Option<Arc<SplitShuffleBudget>>,
+    use_l2_dot_assignment: bool,
 ) -> Result<Arc<dyn ShuffleReader>> {
     let code_column = quantizer.column();
 
@@ -1487,6 +1607,8 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
         .clone()
         .ok_or_else(|| Error::invalid_input("IVF centroids not set before shuffling"))?;
     let f32_l2 = options.f32_l2();
+    let use_l2_dot_assignment =
+        use_l2_dot_assignment && is_flat_raw_query_rq_dot_build(options, Some(quantizer));
     let transformer = Arc::new(if f32_l2 == F32L2Kernel::FourAccumulators {
         IvfTransformer::new_flat_with_l2(
             centroids,
@@ -1495,6 +1617,22 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
             None,
             f32_l2,
         )
+    } else if use_l2_dot_assignment {
+        let pre_transform: Arc<dyn Transformer> =
+            Arc::new(IvfTransformer::new_partition_transformer_with_l2(
+                centroids.clone(),
+                DistanceType::L2,
+                &options.column,
+                f32_l2,
+            ));
+        lance_index::vector::ivf::new_ivf_transformer_with_pre_transform(
+            centroids,
+            options.distance_type,
+            &options.column,
+            quantizer.clone().into(),
+            None,
+            Some(pre_transform),
+        )?
     } else {
         lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
             centroids,
@@ -1927,6 +2065,7 @@ pub(super) fn merge_layout<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         sub_index_metadata_key: S::metadata_key(),
         empty_partition_metadata: S::empty_partition_metadata(sub_index_params).unwrap_or_default(),
         index_type: index_type_name,
+        dot_l2_assignment: false,
         quantizer_metadata: QuantizerMetadataWriter {
             extra_buffer,
             serialize: Box::new(move |buffer_index| {
@@ -2253,6 +2392,7 @@ pub(in crate::index::vector) mod tests {
                     update: None,
                     ivf: Some(model()),
                     quantizer: Some(FlatQuantizer::new(1, DistanceType::L2)),
+                    dot_l2_assignment: None,
                     vectors: VectorInput::Stream(
                         stream::iter([Ok(rows.slice(range.start, range.len()))]).boxed(),
                     ),
@@ -2364,6 +2504,7 @@ pub(in crate::index::vector) mod tests {
                 update: None,
                 ivf: Some(model()),
                 quantizer: Some(quantizer.clone()),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Dataset,
             },
             Vec::new(),
@@ -2416,6 +2557,7 @@ pub(in crate::index::vector) mod tests {
             selected,
             options.shuffler.as_deref().unwrap(),
             None,
+            false,
         )
         .await?;
         assert_eq!(reader.partition_size(0)? + reader.partition_size(1)?, 3);
@@ -2427,6 +2569,7 @@ pub(in crate::index::vector) mod tests {
             vec![source],
             reassign,
             &[Some(0), Some(1)],
+            false,
         )
         .await?;
         let index = open::<S>(&dataset, id).await;
@@ -2510,6 +2653,7 @@ pub(in crate::index::vector) mod tests {
                 update: None,
                 ivf: Some(model()),
                 quantizer: Some(quantizer.clone()),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Dataset,
             },
             Vec::new(),
@@ -2542,6 +2686,7 @@ pub(in crate::index::vector) mod tests {
             selected,
             options.shuffler.as_deref().unwrap(),
             None,
+            false,
         )
         .await?;
         write_partitions(
@@ -2552,6 +2697,7 @@ pub(in crate::index::vector) mod tests {
             vec![source],
             reassign,
             &[Some(0), Some(1)],
+            false,
         )
         .await?;
 
@@ -2729,6 +2875,7 @@ pub(in crate::index::vector) mod tests {
                 &mut BuildInput {
                     ivf: Some(model()),
                     quantizer: Some(FlatQuantizer::new(1, DistanceType::L2)),
+                    dot_l2_assignment: None,
                     vectors: VectorInput::Dataset,
                     update: None,
                 },
@@ -2756,6 +2903,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(model()),
                 quantizer: Some(FlatQuantizer::new(1, DistanceType::L2)),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Stream(stream::iter([Ok(supplied)]).boxed()),
                 update: None,
             },
@@ -2833,6 +2981,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(reference.clone()),
                 quantizer: Some(FlatQuantizer::new(1, DistanceType::L2)),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Dataset,
                 update: None,
             },
@@ -2868,6 +3017,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(reference),
                 quantizer: Some(FlatQuantizer::new(1, DistanceType::L2)),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Stream(stream::iter(batches.into_iter().map(Ok)).boxed()),
                 update: None,
             },
@@ -2988,6 +3138,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(reference.clone()),
                 quantizer: Some(quantizer.clone()),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Dataset,
                 update: None,
             },
@@ -3016,6 +3167,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(reference),
                 quantizer: Some(quantizer),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Empty,
                 update: None,
             },
@@ -3186,6 +3338,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(reference.clone()),
                 quantizer: Some(quantizer.clone()),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Dataset,
                 update: None,
             },
@@ -3201,6 +3354,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(reference),
                 quantizer: Some(quantizer.clone()),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Empty,
                 update: None,
             },
@@ -3215,6 +3369,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(final_model),
                 quantizer: Some(quantizer),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Dataset,
                 update: None,
             },
@@ -3315,6 +3470,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(model.clone()),
                 quantizer: Some(quantizer.clone()),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Dataset,
                 update: None,
             },
@@ -3489,6 +3645,7 @@ pub(in crate::index::vector) mod tests {
         let mut input = BuildInput {
             ivf: Some(model()),
             quantizer: Some(FlatQuantizer::new(1, DistanceType::L2)),
+            dot_l2_assignment: None,
             vectors: VectorInput::Stream(input),
             update: None,
         };
@@ -3531,6 +3688,7 @@ pub(in crate::index::vector) mod tests {
         let mut input = BuildInput {
             ivf: Some(model),
             quantizer: Some(FlatQuantizer::new(1, DistanceType::L2)),
+            dot_l2_assignment: None,
             vectors: VectorInput::Stream(
                 stream::once(async move {
                     observed.store(true, Ordering::SeqCst);
@@ -3607,6 +3765,7 @@ pub(in crate::index::vector) mod tests {
             &mut BuildInput {
                 ivf: Some(model.clone()),
                 quantizer: Some(FlatQuantizer::new(1, DistanceType::L2)),
+                dot_l2_assignment: None,
                 vectors: VectorInput::Dataset,
                 update: None,
             },
@@ -3622,6 +3781,7 @@ pub(in crate::index::vector) mod tests {
         let mut input = BuildInput {
             ivf: Some(model),
             quantizer: Some(FlatQuantizer::new(1, DistanceType::L2)),
+            dot_l2_assignment: None,
             vectors: VectorInput::Empty,
             update: None,
         };
@@ -3797,6 +3957,7 @@ pub(in crate::index::vector) mod tests {
             Vec::new(),
             RoaringTreemap::new(),
             &[Some(0), Some(1)],
+            false,
         )
         .await
         .unwrap_err();
@@ -4239,6 +4400,956 @@ pub(in crate::index::vector) mod tests {
             int8_res.values().as_primitive::<Float32Type>().values(),
             &[9.0, 18.0, 27.0, 36.0]
         );
+        Ok(())
+    }
+
+    fn make_high_cv_dot_vectors(rows: usize, dim: usize) -> FixedSizeListArray {
+        // Half vectors near (1, 0, ...) and half near (50, 0, ...) in opposing/distinct
+        // cones so L2 vs Dot partition assignment diverges cleanly:
+        // Under Dot with centroids c0=(1,0,0,0) and c1=(50,0,0,0), a vector x=(1,0,0,0)
+        // has x·c1 = 50 > x·c0 = 1 (collapses into c1 under Dot!), whereas under L2
+        // ||x - c0||^2 = 0 < ||x - c1||^2 = 2401 (stays cleanly in c0!).
+        let mut vals = Vec::with_capacity(rows * dim);
+        for row in 0..rows {
+            let large = row % 2 == 1;
+            let scale = if large { 50.0_f32 } else { 1.0_f32 };
+            let jitter = ((row / 2) as f32) * 1e-3;
+            for d in 0..dim {
+                if d == 0 {
+                    vals.push(scale + jitter);
+                } else if d == 1 {
+                    vals.push(if large { 0.25 + jitter } else { -0.25 - jitter });
+                } else {
+                    vals.push(0.0);
+                }
+            }
+        }
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim as i32).unwrap()
+    }
+
+    fn make_low_cv_dot_vectors(rows: usize, dim: usize) -> FixedSizeListArray {
+        let mut vals = Vec::with_capacity(rows * dim);
+        for row in 0..rows {
+            let angle = (row as f32) * 0.13;
+            let radius = 1.0 + if row % 2 == 0 { 0.01 } else { -0.01 }; // CV = 0.01 <= 0.04
+            let mut v = vec![0.0_f32; dim];
+            v[row % dim] = angle.cos();
+            v[(row + 1) % dim] = angle.sin();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+            for x in v {
+                vals.push(x / norm * radius);
+            }
+        }
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim as i32).unwrap()
+    }
+
+    async fn write_vec_dataset(uri: &str, fsl: FixedSizeListArray) -> Result<Dataset> {
+        use arrow_array::RecordBatchIterator;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            fsl.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)])?;
+        Dataset::write(RecordBatchIterator::new(vec![Ok(batch)], schema), uri, None).await
+    }
+
+    pub(in crate::index::vector::builder) fn fixed_rq_metadata(
+        dim: usize,
+        estimator: RabitQueryEstimator,
+    ) -> lance_index::vector::bq::storage::RabitQuantizationMetadata {
+        use lance_index::vector::bq::RQRotationType;
+        use lance_index::vector::bq::storage::RabitQuantizationMetadata;
+        // Identity rotation matrix (dim x dim) for deterministic testing
+        let mut mat = vec![0.0_f32; dim * dim];
+        for i in 0..dim {
+            mat[i * dim + i] = 1.0;
+        }
+        let rotate_mat =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(mat), dim as i32).unwrap();
+        RabitQuantizationMetadata {
+            rotate_mat: Some(rotate_mat),
+            rotate_mat_position: None,
+            fast_rotation_signs: None,
+            rotation_type: RQRotationType::Matrix,
+            code_dim: dim as u32,
+            num_bits: 1,
+            packed: false,
+            query_estimator: estimator,
+        }
+    }
+
+    pub(in crate::index::vector::builder) async fn open_rq<S: IvfSubIndex + 'static>(
+        dataset: &Dataset,
+        id: Uuid,
+    ) -> Arc<IVFIndex<S, lance_index::vector::bq::builder::RabitQuantizer>> {
+        Arc::new(
+            IVFIndex::try_new(
+                dataset.table_state.storage.clone(),
+                dataset.indices_dir(),
+                id,
+                None,
+                dataset.table_state.metadata_cache.as_ref(),
+                dataset.index_cache.for_index(&id, None),
+                HashMap::new(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_residual_query_excluded_before_train_update_and_both_shuffles() -> Result<()> {
+        use lance_index::vector::bq::builder::RabitQuantizer;
+        use lance_index::vector::bq::storage::RabitQueryEstimator;
+        use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+        use lance_index::vector::quantizer::Quantization;
+        use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+
+        const DIM: usize = 8;
+        let ds = write_vec_dataset(
+            "memory://ld2232_residual_query_excl",
+            make_high_cv_dot_vectors(64, DIM),
+        )
+        .await?;
+        let residual_meta = fixed_rq_metadata(DIM, RabitQueryEstimator::ResidualQuery);
+        let prebuilt_residual: RabitQuantizer =
+            RabitQuantizer::from_metadata(&residual_meta, DistanceType::Dot)?.try_into()?;
+
+        let ivf_params = IvfBuildParams {
+            num_partitions: Some(2),
+            sample_rate: 32,
+            max_iters: 10,
+            ..Default::default()
+        };
+
+        // 1. Supplied ResidualQuery rotation metadata excludes adaptive L2 BEFORE train_ivf
+        let supplied_rq_params = RQBuildParams {
+            num_bits: 1,
+            rotation_type: RQRotationType::Matrix,
+            rotation: Some(residual_meta.clone()),
+        };
+        let opts_meta = BuildOptions::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join("rq_meta_excl"),
+            DistanceType::Dot,
+            Some(create_owned_ivf_shuffler(
+                2,
+                dataset_format_version(&ds),
+                None,
+            )?),
+            Some(ivf_params.clone()),
+            Some(supplied_rq_params.clone()),
+            (),
+            None,
+            false,
+        );
+        assert!(!is_flat_raw_query_rq_dot_build(&opts_meta, None));
+        let mut input_meta = BuildInput {
+            ivf: None,
+            quantizer: None,
+            dot_l2_assignment: None,
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        prepare_ivf_model(&opts_meta, &mut input_meta, &[]).await?;
+        assert_eq!(input_meta.dot_l2_assignment, Some(false));
+        assert!(
+            !crate::index::vector::ivf::has_non_unit_centroids(
+                input_meta.ivf.as_ref().unwrap().centroids_array()
+            ),
+            "ResidualQuery metadata must keep unit-norm Dot centroids"
+        );
+
+        // 2. Prebuilt ResidualQuery quantizer overrides default quantizer_params (None) BEFORE train_ivf
+        let opts_prebuilt = BuildOptions::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join("rq_prebuilt_excl"),
+            DistanceType::Dot,
+            Some(create_owned_ivf_shuffler(
+                2,
+                dataset_format_version(&ds),
+                None,
+            )?),
+            Some(ivf_params.clone()),
+            None,
+            (),
+            None,
+            false,
+        );
+        assert!(!is_flat_raw_query_rq_dot_build(
+            &opts_prebuilt,
+            Some(&prebuilt_residual)
+        ));
+        let mut input_prebuilt = BuildInput {
+            ivf: None,
+            quantizer: Some(prebuilt_residual.clone()),
+            dot_l2_assignment: None,
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        prepare_ivf_model(&opts_prebuilt, &mut input_prebuilt, &[]).await?;
+        assert_eq!(input_prebuilt.dot_l2_assignment, Some(false));
+        assert!(!crate::index::vector::ivf::has_non_unit_centroids(
+            input_prebuilt.ivf.as_ref().unwrap().centroids_array()
+        ));
+
+        // 3. Verify BOTH deferred (build_ivf_index) and eager (IvfIndexBuilder::shuffle_data)
+        // shuffle keep Dot assignment for ResidualQuery even with non-unit centroids!
+        // With c0=(1,0,...) and c1=(50,0,...), under Dot EVERY row has x·c1 > x·c0 (all in part 1),
+        // whereas under L2 the norm-1 rows go to part 0 (32 rows in part 0, 32 in part 1).
+        let mut non_unit_c = vec![0.0_f32; 2 * DIM];
+        non_unit_c[0] = 1.0;
+        non_unit_c[DIM] = 50.0;
+        let non_unit_ivf = IvfModel::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(non_unit_c), DIM as i32)?,
+            None,
+        );
+
+        // Deferred shuffle (build_ivf_index) with prebuilt ResidualQuery + dot_l2_assignment=None:
+        let id_def = Uuid::new_v4();
+        let shuffler_def = create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?;
+        let opts_def = BuildOptions::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(id_def.to_string()),
+            DistanceType::Dot,
+            Some(shuffler_def),
+            None,
+            None,
+            (),
+            None,
+            false,
+        );
+        let mut input_def = BuildInput {
+            ivf: Some(non_unit_ivf.clone()),
+            quantizer: Some(prebuilt_residual.clone()),
+            dot_l2_assignment: None,
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        build_ivf_index(&opts_def, &mut input_def, Vec::new()).await?;
+        assert_eq!(input_def.dot_l2_assignment, Some(false));
+        let idx_def = open_rq::<FlatIndex>(&ds, id_def).await;
+        assert_eq!(
+            idx_def.partition_size(0),
+            0,
+            "Dot collapses norm-1 rows into c1=(50,0)"
+        );
+        assert_eq!(idx_def.partition_size(1), 64);
+
+        // Eager shuffle (IvfIndexBuilder::shuffle_data) with ResidualQuery:
+        let id_eager = Uuid::new_v4();
+        let stream = scan_dataset_vectors(&ds, "vec", None, true).await?;
+        let mut eager_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(id_eager.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            None,
+            Some(supplied_rq_params),
+            (),
+            None,
+        )?;
+        eager_builder
+            .with_ivf(non_unit_ivf.clone())
+            .with_quantizer(prebuilt_residual.clone())
+            .shuffle_data(Some(stream))
+            .await?;
+        let summary_eager = eager_builder.build().await?;
+        assert_eq!(summary_eager.num_vectors_shuffled, 64);
+        let idx_eager = open_rq::<FlatIndex>(&ds, id_eager).await;
+        assert_eq!(idx_eager.partition_size(0), 0);
+        assert_eq!(idx_eager.partition_size(1), 64);
+
+        // Contrast: same non-unit reopened IVF with RawQuery (`dot_l2_assignment: None`)
+        // resolves to L2 assignment and splits 32 / 32!
+        let id_raw = Uuid::new_v4();
+        let raw_meta = fixed_rq_metadata(DIM, RabitQueryEstimator::RawQuery);
+        let prebuilt_raw: RabitQuantizer =
+            RabitQuantizer::from_metadata(&raw_meta, DistanceType::Dot)?.try_into()?;
+        let opts_raw = BuildOptions::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(id_raw.to_string()),
+            DistanceType::Dot,
+            Some(create_owned_ivf_shuffler(
+                2,
+                dataset_format_version(&ds),
+                None,
+            )?),
+            None,
+            None,
+            (),
+            None,
+            false,
+        );
+        let mut input_raw = BuildInput {
+            ivf: Some(non_unit_ivf),
+            quantizer: Some(prebuilt_raw),
+            dot_l2_assignment: None,
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        build_ivf_index(&opts_raw, &mut input_raw, Vec::new()).await?;
+        assert_eq!(input_raw.dot_l2_assignment, Some(true));
+        let idx_raw = open_rq::<FlatIndex>(&ds, id_raw).await;
+        assert_eq!(
+            idx_raw.partition_size(0),
+            32,
+            "L2 places norm-1 rows in c0=(1,0)"
+        );
+        assert_eq!(
+            idx_raw.partition_size(1),
+            32,
+            "L2 places norm-50 rows in c1=(50,0)"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_scope_exclusion_hnsw_rq_and_caller_supplied_centroids() -> Result<()> {
+        use lance_index::vector::bq::builder::RabitQuantizer;
+        use lance_index::vector::bq::storage::RabitQueryEstimator;
+        use lance_index::vector::hnsw::builder::HnswBuildParams;
+        use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+
+        const DIM: usize = 8;
+        let ds = write_vec_dataset(
+            "memory://ld2232_scope_excl",
+            make_high_cv_dot_vectors(64, DIM),
+        )
+        .await?;
+        let raw_meta = fixed_rq_metadata(DIM, RabitQueryEstimator::RawQuery);
+        let prebuilt_raw: RabitQuantizer =
+            RabitQuantizer::from_metadata(&raw_meta, DistanceType::Dot)?.try_into()?;
+
+        let mut non_unit_c = vec![0.0_f32; 2 * DIM];
+        non_unit_c[0] = 1.0;
+        non_unit_c[DIM] = 50.0;
+        let non_unit_ivf = IvfModel::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(non_unit_c), DIM as i32)?,
+            None,
+        );
+
+        // 1. IVF_HNSW_RQ is NEVER eligible (neither fresh nor reopened non-unit centroids)
+        let id_hnsw = Uuid::new_v4();
+        let opts_hnsw = BuildOptions::<HNSW, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(id_hnsw.to_string()),
+            DistanceType::Dot,
+            Some(create_owned_ivf_shuffler(
+                2,
+                dataset_format_version(&ds),
+                None,
+            )?),
+            None,
+            None,
+            HnswBuildParams::default(),
+            None,
+            false,
+        );
+        assert!(!is_flat_raw_query_rq_dot_build(
+            &opts_hnsw,
+            Some(&prebuilt_raw)
+        ));
+        let mut input_hnsw = BuildInput {
+            ivf: Some(non_unit_ivf.clone()),
+            quantizer: Some(prebuilt_raw.clone()),
+            dot_l2_assignment: None,
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        build_ivf_index(&opts_hnsw, &mut input_hnsw, Vec::new()).await?;
+        assert_eq!(input_hnsw.dot_l2_assignment, Some(false));
+        let idx_hnsw = open_rq::<HNSW>(&ds, id_hnsw).await;
+        assert_eq!(idx_hnsw.partition_size(0), 0);
+        assert_eq!(idx_hnsw.partition_size(1), 64);
+
+        // 2. Caller-supplied centroids via IvfIndexBuilder::with_ivf stay on ShippedDot
+        let id_with_ivf = Uuid::new_v4();
+        let mut builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(id_with_ivf.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            None,
+            None,
+            (),
+            None,
+        )?;
+        let stream = scan_dataset_vectors(&ds, "vec", None, true).await?;
+        builder
+            .with_ivf(non_unit_ivf.clone())
+            .with_quantizer(prebuilt_raw.clone())
+            .shuffle_data(Some(stream))
+            .await?;
+        let summary = builder.build().await?;
+        assert_eq!(summary.num_vectors_shuffled, 64);
+        let idx_with_ivf = open_rq::<FlatIndex>(&ds, id_with_ivf).await;
+        assert_eq!(idx_with_ivf.partition_size(0), 0);
+        assert_eq!(idx_with_ivf.partition_size(1), 64);
+
+        // 3. Caller-supplied centroids via IvfBuildParams { centroids: Some(...), retrain: false }
+        let id_supplied = Uuid::new_v4();
+        let supplied_ivf_params = IvfBuildParams {
+            num_partitions: Some(2),
+            centroids: Some(Arc::new(non_unit_ivf.centroids_array().unwrap().clone())),
+            retrain: false,
+            ..Default::default()
+        };
+        let opts_supplied = BuildOptions::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(id_supplied.to_string()),
+            DistanceType::Dot,
+            Some(create_owned_ivf_shuffler(
+                2,
+                dataset_format_version(&ds),
+                None,
+            )?),
+            Some(supplied_ivf_params),
+            None,
+            (),
+            None,
+            false,
+        );
+        let mut input_supplied = BuildInput {
+            ivf: None,
+            quantizer: Some(prebuilt_raw),
+            dot_l2_assignment: None,
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        build_ivf_index(&opts_supplied, &mut input_supplied, Vec::new()).await?;
+        assert_eq!(input_supplied.dot_l2_assignment, Some(false));
+        let idx_sup = open_rq::<FlatIndex>(&ds, id_supplied).await;
+        assert_eq!(idx_sup.partition_size(0), 0);
+        assert_eq!(idx_sup.partition_size(1), 64);
+        Ok(())
+    }
+
+    type DotRqBuildOutcome = (
+        FixedSizeListArray,
+        Vec<usize>,
+        Vec<u32>,
+        Option<String>,
+        Option<f64>,
+        Option<bool>,
+        RecordBatch,
+    );
+
+    async fn run_dot_rq_build_and_verify(
+        dataset: &Dataset,
+        num_partitions: usize,
+        ivf_params: IvfBuildParams,
+        quantizer: lance_index::vector::bq::builder::RabitQuantizer,
+        expect_eligible: bool,
+    ) -> Result<DotRqBuildOutcome> {
+        use lance_index::vector::PART_ID_COLUMN;
+        use lance_index::vector::bq::builder::RabitQuantizer;
+        use lance_index::vector::ivf::{IvfTransformer, new_ivf_transformer_with_pre_transform};
+        use lance_index::vector::transform::Transformer;
+        use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+
+        let id = Uuid::new_v4();
+        let opts = BuildOptions::<FlatIndex, RabitQuantizer>::new(
+            dataset.clone(),
+            "vec".into(),
+            dataset.indices_dir().join(id.to_string()),
+            DistanceType::Dot,
+            Some(create_owned_ivf_shuffler(
+                num_partitions,
+                dataset_format_version(dataset),
+                None,
+            )?),
+            Some(ivf_params),
+            None,
+            (),
+            None,
+            false,
+        );
+        assert_eq!(
+            is_flat_raw_query_rq_dot_build(&opts, Some(&quantizer)),
+            expect_eligible
+        );
+        let mut input = BuildInput {
+            ivf: None,
+            quantizer: Some(quantizer),
+            dot_l2_assignment: None,
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        build_ivf_index(&opts, &mut input, Vec::new()).await?;
+        let idx = open_rq::<FlatIndex>(dataset, id).await;
+        let ivf = idx.ivf_model();
+        let counts: Vec<usize> = (0..num_partitions).map(|p| idx.partition_size(p)).collect();
+        let centroids = ivf.centroids_array().unwrap().clone();
+        // Also verify per-row partition IDs & centroid distances bit-for-bit
+        // using the exact production shuffle transformer path.
+        let pre_transform: Option<Arc<dyn Transformer>> = if input.dot_l2_assignment == Some(true) {
+            Some(Arc::new(IvfTransformer::new_partition_transformer_with_l2(
+                centroids.clone(),
+                DistanceType::L2,
+                "vec",
+                F32L2Kernel::Standard,
+            )))
+        } else {
+            None
+        };
+        let batch = dataset
+            .scan()
+            .project(&["vec"])?
+            .with_row_id()
+            .try_into_batch()
+            .await?;
+        let transformer = new_ivf_transformer_with_pre_transform(
+            centroids.clone(),
+            DistanceType::Dot,
+            "vec",
+            input.quantizer.clone().unwrap().into(),
+            None,
+            pre_transform,
+        )?;
+        let assigned = transformer.transform(&batch)?;
+        let part_ids: Vec<u32> = assigned
+            .column_by_name(PART_ID_COLUMN)
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt32Type>()
+            .values()
+            .to_vec();
+        let batch_loss_meta = assigned
+            .schema_ref()
+            .metadata()
+            .get(lance_index::vector::LOSS_METADATA_KEY)
+            .cloned();
+        Ok((
+            centroids,
+            counts,
+            part_ids,
+            batch_loss_meta,
+            ivf.loss(),
+            input.dot_l2_assignment,
+            assigned,
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_low_cv_dot_rq_deterministic_bit_identity() -> Result<()> {
+        use lance_index::vector::bq::builder::RabitQuantizer;
+        use lance_index::vector::bq::storage::RabitQueryEstimator;
+        use lance_index::vector::ivf::new_ivf_transformer_with_pre_transform;
+
+        const DIM: usize = 8;
+        let fsl = make_low_cv_dot_vectors(64, DIM);
+        assert!(crate::index::vector::ivf::compute_vector_norm_cv(&fsl) <= 0.04);
+        let ds = write_vec_dataset("memory://ld2232_low_cv_bit_id", fsl.clone()).await?;
+
+        let raw_meta = fixed_rq_metadata(DIM, RabitQueryEstimator::RawQuery);
+        let prebuilt_raw: RabitQuantizer =
+            RabitQuantizer::from_metadata(&raw_meta, DistanceType::Dot)?.try_into()?;
+        // Independent shipped-Dot control: ResidualQuery makes `is_flat_raw_query_rq_dot_build`
+        // strictly `false`, so `train_ivf` runs with `dot_adaptive_l2: false` and never enters
+        // the adaptive CV/L2 path.
+        let residual_meta = fixed_rq_metadata(DIM, RabitQueryEstimator::ResidualQuery);
+        let prebuilt_residual: RabitQuantizer =
+            RabitQuantizer::from_metadata(&residual_meta, DistanceType::Dot)?.try_into()?;
+
+        let run_pair = |dataset: &Dataset, vecs: &FixedSizeListArray| {
+            let dataset = dataset.clone();
+            let vecs = vecs.clone();
+            let prebuilt_raw = prebuilt_raw.clone();
+            let prebuilt_residual = prebuilt_residual.clone();
+            async move {
+                let init_centroids = Arc::new(vecs.slice(0, 2));
+                let ivf_params = IvfBuildParams {
+                    num_partitions: Some(2),
+                    centroids: Some(init_centroids),
+                    retrain: true,
+                    sample_rate: 32,
+                    max_iters: 10,
+                    ..Default::default()
+                };
+
+                let adapt = run_dot_rq_build_and_verify(
+                    &dataset,
+                    2,
+                    ivf_params.clone(),
+                    prebuilt_raw.clone(),
+                    true,
+                )
+                .await?;
+                let shipped =
+                    run_dot_rq_build_and_verify(&dataset, 2, ivf_params, prebuilt_residual, false)
+                        .await?;
+                // Also run the shipped control's centroids + no pre_transform through the
+                // identical RawQuery shuffle transformer so we can assert bit-identity of
+                // every output RQ column (codes, factors, partition IDs, and Dot loss).
+                let batch = dataset
+                    .scan()
+                    .project(&["vec"])?
+                    .with_row_id()
+                    .try_into_batch()
+                    .await?;
+                let shipped_raw_tf = new_ivf_transformer_with_pre_transform(
+                    shipped.0.clone(),
+                    DistanceType::Dot,
+                    "vec",
+                    prebuilt_raw.into(),
+                    None,
+                    None,
+                )?;
+                let shipped_raw_assigned = shipped_raw_tf.transform(&batch)?;
+                Ok::<_, Error>((adapt, shipped, shipped_raw_assigned))
+            }
+        };
+
+        // 1. Low-CV (0.01 <= 0.04): adaptive path MUST be bit-identical to independent shipped Dot
+        // across centroids, per-row partition IDs, Dot batch loss, RQ output columns, counts, and loss.
+        let (
+            (c_adapt, counts_adapt, pids_adapt, bl_adapt, loss_adapt, flag_adapt, assigned_adapt),
+            (c_ship, counts_ship, pids_ship, bl_ship, loss_ship, flag_ship, _assigned_ship),
+            shipped_raw_assigned,
+        ) = run_pair(&ds, &fsl).await?;
+        assert_eq!(flag_adapt, Some(false));
+        assert_eq!(flag_ship, Some(false));
+        assert_eq!(c_adapt.to_data(), c_ship.to_data());
+        assert_eq!(counts_adapt, counts_ship);
+        assert_eq!(pids_adapt, pids_ship);
+        assert!(bl_adapt.is_some());
+        assert_eq!(bl_adapt, bl_ship);
+        assert_eq!(assigned_adapt, shipped_raw_assigned);
+        assert!(loss_adapt.is_some());
+        assert_eq!(loss_adapt.map(f64::to_bits), loss_ship.map(f64::to_bits));
+
+        // 2. Discriminative check on high-CV (> 0.04): proves the two arms actually execute
+        // distinct paths (adaptive L2 separates norm shells while shipped Dot groups by angle).
+        let mut hi_vals = vec![0.0f32; 64 * DIM];
+        // Row 0 (init centroid 0): norm 1 along axis 0
+        hi_vals[0] = 1.0;
+        // Row 1 (init centroid 1): norm ~50.25 slightly tilted toward axis 1
+        hi_vals[DIM] = 50.0;
+        hi_vals[DIM + 1] = 5.0;
+        // Rows 2..20 (18 rows): norm ~1.03, angled toward axis 1 (Dot -> 1, L2 -> 0)
+        for row in 2..20 {
+            hi_vals[row * DIM] = 1.0;
+            hi_vals[row * DIM + 1] = 0.25;
+        }
+        // Rows 20..64 (44 rows): norm 50 along axis 0 (Dot -> 0, L2 -> 1)
+        for row in 20..64 {
+            hi_vals[row * DIM] = 50.0;
+        }
+        let hi_fsl =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(hi_vals), DIM as i32)?;
+        assert!(crate::index::vector::ivf::compute_vector_norm_cv(&hi_fsl) > 0.04);
+        let hi_ds = write_vec_dataset("memory://ld2232_hi_cv_discrim", hi_fsl.clone()).await?;
+        let (
+            (c_hi_adapt, counts_hi_adapt, pids_hi_adapt, _, _, flag_hi_adapt, _),
+            (c_hi_ship, counts_hi_ship, pids_hi_ship, _, _, flag_hi_ship, _),
+            _,
+        ) = run_pair(&hi_ds, &hi_fsl).await?;
+        assert_eq!(flag_hi_adapt, Some(true));
+        assert_eq!(flag_hi_ship, Some(false));
+        assert_ne!(c_hi_adapt.to_data(), c_hi_ship.to_data());
+        assert_ne!(pids_hi_adapt, pids_hi_ship);
+        assert_ne!(counts_hi_adapt, counts_hi_ship);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_low_cv_streaming_coreset_dot_rq_bit_identity() -> Result<()> {
+        use lance_index::vector::bq::builder::RabitQuantizer;
+        use lance_index::vector::bq::storage::RabitQueryEstimator;
+        use lance_index::vector::ivf::new_ivf_transformer_with_pre_transform;
+
+        // Use K = 260 (> 256) so `build_ivf_index` executes the full
+        // `train_streaming_coreset_ivf_model` + `train_weighted_hierarchical_kmeans`
+        // + `refine_streaming_kmeans_with_sampler` path with zero caller-supplied
+        // centroids. With `N = K` across 4 streaming steps (`65 * 4 = 260` rows),
+        // every step satisfies `data.len() <= partition_floor <= local_k` in
+        // `append_local_coreset` (avoiding upstream `KMeansParams { seed: None }`
+        // OS-RNG jitter) while exercising `FixedIvfTrainingSampler`, 4-step
+        // streaming ingestion, hierarchical K-means (`K > 256`), weighted
+        // refinement, and raw-vector refinement (`streaming_refine_passes = 1`).
+        const K: usize = 260;
+        const DIM: usize = 8;
+        const N: usize = K;
+        let fsl = make_low_cv_dot_vectors(N, DIM);
+        assert!(crate::index::vector::ivf::compute_vector_norm_cv(&fsl) <= 0.04);
+        let ds = write_vec_dataset("memory://ld2232_low_cv_streaming_bit_id", fsl).await?;
+
+        let raw_meta = fixed_rq_metadata(DIM, RabitQueryEstimator::RawQuery);
+        let prebuilt_raw: RabitQuantizer =
+            RabitQuantizer::from_metadata(&raw_meta, DistanceType::Dot)?.try_into()?;
+        // Independent shipped-Dot control: ResidualQuery makes `is_flat_raw_query_rq_dot_build`
+        // strictly `false`, bypassing the adaptive CV/L2 path completely.
+        let residual_meta = fixed_rq_metadata(DIM, RabitQueryEstimator::ResidualQuery);
+        let prebuilt_residual: RabitQuantizer =
+            RabitQuantizer::from_metadata(&residual_meta, DistanceType::Dot)?.try_into()?;
+
+        let ivf_params = IvfBuildParams {
+            num_partitions: Some(K),
+            sample_rate: 4,
+            streaming_sample_rate: Some(1),
+            streaming_refine_passes: 1,
+            max_iters: 3,
+            ..Default::default()
+        };
+
+        let (c_adapt, counts_adapt, pids_adapt, bl_adapt, loss_adapt, flag_adapt, assigned_adapt) =
+            run_dot_rq_build_and_verify(&ds, K, ivf_params.clone(), prebuilt_raw.clone(), true)
+                .await?;
+        let (c_ship, counts_ship, pids_ship, bl_ship, loss_ship, flag_ship, _assigned_ship) =
+            run_dot_rq_build_and_verify(&ds, K, ivf_params, prebuilt_residual, false).await?;
+
+        let batch = ds
+            .scan()
+            .project(&["vec"])?
+            .with_row_id()
+            .try_into_batch()
+            .await?;
+        let shipped_raw_tf = new_ivf_transformer_with_pre_transform(
+            c_ship.clone(),
+            DistanceType::Dot,
+            "vec",
+            prebuilt_raw.into(),
+            None,
+            None,
+        )?;
+        let shipped_raw_assigned = shipped_raw_tf.transform(&batch)?;
+
+        assert_eq!(flag_adapt, Some(false));
+        assert_eq!(flag_ship, Some(false));
+        assert_eq!(c_adapt.to_data(), c_ship.to_data());
+        assert_eq!(counts_adapt, counts_ship);
+        assert_eq!(pids_adapt, pids_ship);
+        assert!(bl_adapt.is_some());
+        assert_eq!(bl_adapt, bl_ship);
+        assert_eq!(assigned_adapt, shipped_raw_assigned);
+        assert!(loss_adapt.is_some());
+        assert_eq!(loss_adapt.map(f64::to_bits), loss_ship.map(f64::to_bits));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_builder_retry_and_reopen_split_join_preserve_dot_l2_policy() -> Result<()> {
+        use lance_index::vector::bq::builder::RabitQuantizer;
+        use lance_index::vector::bq::storage::RabitQueryEstimator;
+        use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+
+        const DIM: usize = 8;
+        let ds = write_vec_dataset(
+            "memory://ld2232_lifecycle_provenance",
+            make_high_cv_dot_vectors(64, DIM),
+        )
+        .await?;
+        let raw_meta = fixed_rq_metadata(DIM, RabitQueryEstimator::RawQuery);
+        let prebuilt_raw: RabitQuantizer =
+            RabitQuantizer::from_metadata(&raw_meta, DistanceType::Dot)?.try_into()?;
+
+        // 1. Builder failure + retry via BuildInputGuard::drop preserves dot_l2_assignment=Some(true)
+        let ivf_params = IvfBuildParams {
+            num_partitions: Some(2),
+            sample_rate: 32,
+            max_iters: 10,
+            ..Default::default()
+        };
+        let id_retry = Uuid::new_v4();
+        let mut failing_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(id_retry.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            Some(ivf_params),
+            None,
+            (),
+            None,
+        )?;
+        failing_builder.with_quantizer(prebuilt_raw.clone());
+        // Supply a failing stream so train_ivf succeeds (setting dot_l2_assignment=Some(true))
+        // and shuffle fails, triggering BuildInputGuard::drop!
+        let err_schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new(
+                "vec",
+                arrow_schema::DataType::FixedSizeList(
+                    Arc::new(Field::new("item", arrow_schema::DataType::Float32, true)),
+                    DIM as i32,
+                ),
+                false,
+            ),
+            Field::new(lance_core::ROW_ID, arrow_schema::DataType::UInt64, true),
+        ]));
+        let err_stream = RecordBatchStreamAdapter::new(
+            err_schema,
+            stream::iter([Err(Error::io("injected shuffle failure".to_string()))]),
+        );
+        failing_builder.shuffle_data_input(Some(err_stream));
+        assert!(failing_builder.build().await.is_err());
+
+        // Now supply valid stream and retry: dot_l2_assignment MUST remain Some(true)
+        let good_stream = ds
+            .scan()
+            .project(&["vec"])?
+            .with_row_id()
+            .try_into_stream()
+            .await?;
+        failing_builder.shuffle_data_input(Some(good_stream));
+        let summary = failing_builder.build().await?;
+        assert_eq!(summary.num_vectors_shuffled, 64);
+        let idx_retry = open_rq::<FlatIndex>(&ds, id_retry).await;
+        assert!(crate::index::vector::ivf::has_non_unit_centroids(
+            idx_retry.ivf_model().centroids_array()
+        ));
+        assert_eq!(idx_retry.partition_size(0), 32);
+        assert_eq!(idx_retry.partition_size(1), 32);
+
+        // 2. Reopen -> Split (non-unit child centroids) and Join removing last non-unit centroid:
+        // Build a reference model with c0=(1,0,...) [unit] and c1=(50,0,...) [non-unit].
+        let mut mixed_c = vec![0.0_f32; 2 * DIM];
+        mixed_c[0] = 1.0;
+        mixed_c[DIM] = 50.0;
+        let mixed_ivf = IvfModel::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(mixed_c), DIM as i32)?,
+            None,
+        );
+        // Trigger split on c1=(50,0,...) with target_partition_size=4 (32 rows > 4*4=16)
+        let id_split = Uuid::new_v4();
+        let mut split_opts = BuildOptions::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(id_split.to_string()),
+            DistanceType::Dot,
+            None,
+            None,
+            None,
+            (),
+            None,
+            false,
+        );
+        let mut split_opt = OptimizeOptions::append();
+        split_opt.enable_partition_rebalancing = true;
+        split_opts.optimize_options = Some(split_opt);
+        split_opts.target_partition_size = Some(4);
+        let mut split_input = BuildInput {
+            ivf: Some(mixed_ivf.clone()),
+            quantizer: Some(prebuilt_raw.clone()),
+            dot_l2_assignment: None, // reopened model
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        build_ivf_index(&split_opts, &mut split_input, Vec::new()).await?;
+        assert_eq!(split_input.dot_l2_assignment, Some(true));
+        let split_ivf = split_input.ivf.as_ref().unwrap();
+        assert!(split_ivf.num_partitions() > 2, "expected split partitions");
+        assert!(
+            crate::index::vector::ivf::has_non_unit_centroids(split_ivf.centroids_array()),
+            "split child centroids on high-CV Dot+RQ must remain non-unit under L2"
+        );
+
+        // 2b. Incremental delta build (`existing_sources = Vec::new()`, `dot_l2_assignment = None`)
+        // and overlay-refresh reset (`existing_sources.clear()` + `input.ivf = Some(ivf); input.update = None`)
+        // both preserve L2 assignment `[32, 32]` on reopened non-unit centroids!
+        let id_delta = Uuid::new_v4();
+        let mut delta_opts = BuildOptions::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(id_delta.to_string()),
+            DistanceType::Dot,
+            Some(create_owned_ivf_shuffler(
+                2,
+                dataset_format_version(&ds),
+                None,
+            )?),
+            None,
+            None,
+            (),
+            None,
+            false,
+        );
+        delta_opts.optimize_options = Some(OptimizeOptions::append());
+        let mut delta_input = BuildInput {
+            ivf: Some(mixed_ivf.clone()),
+            quantizer: Some(prebuilt_raw.clone()),
+            dot_l2_assignment: None,
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        prepare_ivf_model(&delta_opts, &mut delta_input, &[]).await?;
+        assert_eq!(delta_input.dot_l2_assignment, Some(true));
+        // Simulate `optimize_partitions` overlay-refresh reset: keep `dot_l2_assignment`,
+        // restore pre-update `ivf`, clear `update`, and pass empty `existing_sources`.
+        delta_input.ivf = Some(mixed_ivf.clone());
+        delta_input.update = None;
+        build_ivf_index(&delta_opts, &mut delta_input, Vec::new()).await?;
+        assert_eq!(delta_input.dot_l2_assignment, Some(true));
+        let idx_delta = open_rq::<FlatIndex>(&ds, id_delta).await;
+        assert_eq!(idx_delta.partition_size(0), 32);
+        assert_eq!(idx_delta.partition_size(1), 32);
+
+        // 3. Join removing the last non-unit centroid:
+        // c0=(1,0,...) has 30 rows, c1=(50,0,...) has 1 row (< join threshold with target=100).
+        let mut join_vals = Vec::with_capacity(31 * DIM);
+        for row in 0..30 {
+            for d in 0..DIM {
+                join_vals.push(if d == 0 {
+                    1.0 + (row as f32) * 1e-4
+                } else {
+                    0.0
+                });
+            }
+        }
+        for d in 0..DIM {
+            join_vals.push(if d == 0 { 50.0 } else { 0.0 });
+        }
+        let join_ds = write_vec_dataset(
+            "memory://ld2232_join_last_non_unit",
+            FixedSizeListArray::try_new_from_values(Float32Array::from(join_vals), DIM as i32)?,
+        )
+        .await?;
+        let id_join = Uuid::new_v4();
+        let mut join_opts = BuildOptions::<FlatIndex, RabitQuantizer>::new(
+            join_ds.clone(),
+            "vec".into(),
+            join_ds.indices_dir().join(id_join.to_string()),
+            DistanceType::Dot,
+            None,
+            None,
+            None,
+            (),
+            None,
+            false,
+        );
+        let mut join_opt = OptimizeOptions::append();
+        join_opt.enable_partition_rebalancing = true;
+        join_opts.optimize_options = Some(join_opt);
+        join_opts.target_partition_size = Some(100);
+        let mut join_input = BuildInput {
+            ivf: Some(mixed_ivf),
+            quantizer: Some(prebuilt_raw.clone()),
+            dot_l2_assignment: None,
+            vectors: VectorInput::Dataset,
+            update: None,
+        };
+        build_ivf_index(&join_opts, &mut join_input, Vec::new()).await?;
+        // Frozen from pre-update model during the join pass:
+        assert_eq!(join_input.dot_l2_assignment, Some(true));
+        let joined_ivf = join_input.ivf.unwrap();
+        assert_eq!(joined_ivf.num_partitions(), 1);
+        assert!(
+            !crate::index::vector::ivf::has_non_unit_centroids(joined_ivf.centroids_array()),
+            "surviving centroid c0=(1,0,...) is unit-norm"
+        );
+        // Subsequent reopen resolves cleanly to ShippedDot (equivalent on unit centroids):
+        let next_resolved =
+            resolve_dot_l2_assignment(&join_opts, &joined_ivf, Some(&prebuilt_raw), None, &[])?;
+        assert!(!next_resolved);
         Ok(())
     }
 }

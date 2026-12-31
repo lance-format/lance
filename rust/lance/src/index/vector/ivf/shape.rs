@@ -1021,18 +1021,20 @@ pub async fn inspect_vector_segment_planning_model(
     if let Some(entry) = dataset.index_cache.get_resident_with_key(&state_key).await {
         let info = entry.state.planning_info(segment.index_version)?;
         drop(entry);
-        if !validate_cached_or_read_aux_identity_domain(
-            dataset,
-            &store,
-            &aux_path,
-            segment,
-            Some(model_budget),
-        )
-        .await?
-        {
-            return Ok(None);
+        if let Some(info) = info {
+            if !validate_cached_or_read_aux_identity_domain(
+                dataset,
+                &store,
+                &aux_path,
+                segment,
+                Some(model_budget),
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            return Ok(Some(info));
         }
-        return Ok(Some(info));
     }
     if dataset
         .index_cache
@@ -1115,6 +1117,7 @@ pub async fn inspect_vector_segment_planning_model(
         contract,
         sub_index_type,
         type_id,
+        dot_l2_assignment,
         index_ivf_buf,
         aux_ivf_buf,
         aux_distance_type,
@@ -1290,6 +1293,14 @@ pub async fn inspect_vector_segment_planning_model(
             QuantizerPhase::Inline(fp)
         };
 
+        let dot_l2_assignment = matches!(
+            sub_index_type,
+            (SubIndexType::Flat, QuantizationType::Rabit)
+        ) && index_schema
+            .metadata
+            .get(super::IVF_DOT_L2_ASSIGNMENT_METADATA_KEY)
+            .is_some_and(|v| v == "true");
+
         drop((
             index_schema,
             index_buffers,
@@ -1302,6 +1313,7 @@ pub async fn inspect_vector_segment_planning_model(
             contract,
             sub_index_type,
             type_id,
+            dot_l2_assignment,
             index_ivf_buf,
             aux_ivf_buf,
             aux_distance_type,
@@ -1376,6 +1388,7 @@ pub async fn inspect_vector_segment_planning_model(
         type_id,
         segment.index_version,
         false,
+        dot_l2_assignment,
         query,
         ivf.centroids_array(),
         quantizer_fp,

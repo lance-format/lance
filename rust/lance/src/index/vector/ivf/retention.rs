@@ -493,6 +493,7 @@ pub struct VectorSegmentModelRef {
     type_id: std::any::TypeId,
     index_version: i32,
     pub is_legacy: bool,
+    dot_l2_assignment: bool,
     pub query: VectorQuerySummary,
     model_fingerprint: [u8; 32],
     sq_bounds: Option<Range<f64>>,
@@ -505,6 +506,7 @@ impl VectorSegmentModelRef {
             index.as_any().type_id(),
             metadata.index_version,
             index.as_any().is::<IVFIndex>(),
+            super::index_uses_dot_l2_assignment(index).unwrap_or(false),
             VectorQuerySummary::of_index(index),
             index.ivf_model().centroids_array(),
             &quantizer,
@@ -515,6 +517,7 @@ impl VectorSegmentModelRef {
         type_id: std::any::TypeId,
         index_version: i32,
         is_legacy: bool,
+        dot_l2_assignment: bool,
         query: VectorQuerySummary,
         centroids: Option<&FixedSizeListArray>,
         quantizer_fp: QuantizerFingerprint,
@@ -525,6 +528,7 @@ impl VectorSegmentModelRef {
             type_id,
             index_version,
             is_legacy,
+            dot_l2_assignment,
             query,
             model_fingerprint,
             sq_bounds: quantizer_fp.sq_bounds,
@@ -535,6 +539,7 @@ impl VectorSegmentModelRef {
         type_id: std::any::TypeId,
         index_version: i32,
         is_legacy: bool,
+        dot_l2_assignment: bool,
         query: VectorQuerySummary,
         centroids: Option<&FixedSizeListArray>,
         quantizer: &Quantizer,
@@ -543,6 +548,7 @@ impl VectorSegmentModelRef {
             type_id,
             index_version,
             is_legacy,
+            dot_l2_assignment,
             query,
             centroids,
             QuantizerFingerprint::of(quantizer),
@@ -552,6 +558,7 @@ impl VectorSegmentModelRef {
 
 pub fn vector_models_match(left: &VectorSegmentModelRef, right: &VectorSegmentModelRef) -> bool {
     left.type_id == right.type_id
+        && left.dot_l2_assignment == right.dot_l2_assignment
         && left.model_fingerprint == right.model_fingerprint
         && left.sq_bounds == right.sq_bounds
 }

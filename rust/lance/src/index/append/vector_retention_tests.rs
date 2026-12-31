@@ -2177,7 +2177,7 @@ fn test_h1_model_fingerprint_differential_parity_all_quantizers() {
             sub_index_type: (SubIndexType::Flat, qtype),
             quantization_type: qtype,
         };
-        VectorSegmentModelRef::from_parts(ty, 1, false, query, centroids, quantizer)
+        VectorSegmentModelRef::from_parts(ty, 1, false, false, query, centroids, quantizer)
     };
 
     let ty_a = std::any::TypeId::of::<u32>();

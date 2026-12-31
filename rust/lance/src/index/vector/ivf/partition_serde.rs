@@ -1277,6 +1277,7 @@ mod tests {
             rq_search_cache: empty_rabit_search_cache_cell(),
             scratch_pool,
             quantizer: None,
+            dot_l2_assignment: Some(false),
         };
 
         let entry = IvfStateEntryBox::new(Arc::new(state));

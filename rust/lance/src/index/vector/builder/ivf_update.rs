@@ -93,15 +93,21 @@ pub(super) async fn update_ivf(
     input: &RawVectorSource,
     target_size: usize,
     f32_l2: F32L2Kernel,
+    use_l2_dot_assignment: bool,
 ) -> Result<(IvfModel, IvfUpdate)> {
     validate_target_size(target_size)?;
+    let assignment_metric = if use_l2_dot_assignment && distance_type == DistanceType::Dot {
+        DistanceType::L2
+    } else {
+        distance_type
+    };
     let centroids = ivf
         .centroids_array()
         .ok_or_else(|| Error::invalid_input("IVF centroids missing before partition update"))?;
     let (_, element_type) = get_vector_type(dataset.schema(), column)?;
     let transformer = Arc::new(IvfTransformer::new_partition_transformer_with_l2(
         centroids.clone(),
-        distance_type,
+        assignment_metric,
         column,
         f32_l2,
     ));
@@ -147,7 +153,7 @@ pub(super) async fn update_ivf(
         return join::update(
             dataset,
             column,
-            distance_type,
+            assignment_metric,
             transformer,
             ivf,
             sources,
@@ -275,21 +281,21 @@ pub(super) async fn update_ivf(
                     vectors,
                     split,
                     &model,
-                    distance_type,
+                    assignment_metric,
                     f32_l2,
                 ),
                 DataType::Float32 => train_split_centroids::<Float32Type>(
                     vectors,
                     split,
                     &model,
-                    distance_type,
+                    assignment_metric,
                     f32_l2,
                 ),
                 DataType::Float64 => train_split_centroids::<Float64Type>(
                     vectors,
                     split,
                     &model,
-                    distance_type,
+                    assignment_metric,
                     f32_l2,
                 ),
                 DataType::Int8 => {
@@ -299,7 +305,7 @@ pub(super) async fn update_ivf(
                         widened,
                         split,
                         &model,
-                        distance_type,
+                        assignment_metric,
                         f32_l2,
                     )
                 }
@@ -307,7 +313,7 @@ pub(super) async fn update_ivf(
                     vectors,
                     split,
                     &model,
-                    distance_type,
+                    assignment_metric,
                     f32_l2,
                 ),
                 _ => Err(Error::invalid_input("unsupported split element type")),
@@ -322,7 +328,7 @@ pub(super) async fn update_ivf(
         return join::update(
             dataset,
             column,
-            distance_type,
+            assignment_metric,
             transformer,
             ivf,
             sources,
@@ -351,7 +357,7 @@ pub(super) async fn update_ivf(
             Error::invalid_input(format!("missing centroid for partition {partition}"))
         })?;
         let (neighbors, _) = select_reassign_candidates_impl(
-            distance_type,
+            assignment_metric,
             ivf,
             *partition,
             &centroid,
@@ -1056,6 +1062,7 @@ mod tests {
             &raw,
             4,
             F32L2Kernel::Standard,
+            false,
         )
         .await?;
         if duplicates {
@@ -1175,6 +1182,7 @@ mod tests {
             &raw,
             if join { 8 } else { 1 },
             F32L2Kernel::Standard,
+            false,
         )
         .await?;
         if join {
@@ -1369,6 +1377,7 @@ mod tests {
             &raw,
             if join { 8 } else { 1 },
             F32L2Kernel::Standard,
+            false,
         )
         .await?;
         assert_eq!(
@@ -1445,6 +1454,7 @@ mod tests {
             &RawVectorSource::Empty,
             4,
             F32L2Kernel::Standard,
+            false,
         )
         .await?;
         assert!(matches!(result, IvfUpdate::Unchanged));

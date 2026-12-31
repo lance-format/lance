@@ -662,6 +662,8 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     // fields will be set during build
     ivf: Option<IvfModel>,
     quantizer: Option<Q>,
+    dot_l2_assignment: Option<bool>,
+    ivf_from_caller: bool,
     shuffle_reader: Option<pipeline::PreparedShuffle>,
     // unindexed input stream attached by callers; consumed during `build`'s
     // shuffle stage so progress is reported. Wrapped in Mutex so the builder
@@ -826,6 +828,7 @@ struct MergeLayout {
     sub_index_metadata_key: &'static str,
     empty_partition_metadata: String,
     index_type: String,
+    dot_l2_assignment: bool,
     quantizer_metadata: QuantizerMetadataWriter,
 }
 
@@ -900,6 +903,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Drop for BuildInputGua
     fn drop(&mut self) {
         self.builder.ivf = self.input.ivf.take();
         self.builder.quantizer = self.input.quantizer.take();
+        let restored = self.input.dot_l2_assignment.take();
+        self.builder.dot_l2_assignment = if self.builder.ivf_from_caller && restored.is_none() {
+            Some(false)
+        } else {
+            restored
+        };
         self.builder.ivf_update = self.input.update.take();
         self.builder.restore_input(std::mem::replace(
             &mut self.input.vectors,
@@ -942,6 +951,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             // fields will be set during build
             ivf: None,
             quantizer: None,
+            dot_l2_assignment: None,
+            ivf_from_caller: false,
             shuffle_reader: None,
             shuffle_data_input: Mutex::new(None),
             ivf_update: None,
@@ -994,6 +1005,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             .as_any()
             .downcast_ref::<IVFIndex<S, Q>>()
             .ok_or(Error::invalid_input("existing index is not IVF index"))?;
+        let dot_l2_assignment = Some(ivf_index.dot_l2_assignment());
 
         let format_version = dataset_format_version(&dataset);
         Ok(Self {
@@ -1008,6 +1020,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             sub_index_params: None,
             ivf: Some(ivf_index.ivf_model().clone()),
             quantizer: Some(ivf_index.quantizer().try_into()?),
+            dot_l2_assignment,
+            ivf_from_caller: false,
             shuffle_reader: None,
             shuffle_data_input: Mutex::new(None),
             ivf_update: None,
@@ -1026,6 +1040,37 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         })
     }
 
+    fn has_prepared_shuffle(&self) -> bool {
+        self.shuffle_reader.is_some()
+            || matches!(
+                self.shuffle_data_input.lock().unwrap().as_ref(),
+                Some(
+                    pipeline::VectorInput::Prepared(_)
+                        | pipeline::VectorInput::PreparedGroupedArtifact(_)
+                        | pipeline::VectorInput::Shuffled { .. }
+                )
+            )
+    }
+
+    fn take_dot_l2_assignment(
+        &mut self,
+        ivf: Option<&IvfModel>,
+        sources: &[ExistingIndex],
+    ) -> Option<bool> {
+        let explicit = self.dot_l2_assignment.take();
+        if self.ivf_from_caller
+            && !self.has_prepared_shuffle()
+            && explicit == Some(false)
+            && ivf.is_some_and(|model| {
+                crate::index::vector::ivf::ivf_matches_rq_existing_sources(model, sources)
+            })
+        {
+            None
+        } else {
+            explicit
+        }
+    }
+
     /// Build the index and return the files created by the writer.
     pub async fn build(&mut self) -> Result<VectorIndexBuildSummary> {
         lance_index::resources::admission::check_unscoped_index_build("IVF builder")?;
@@ -1034,10 +1079,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         } else {
             Vec::new()
         };
+        let ivf = self.ivf.take();
+        let dot_l2_assignment = self.take_dot_l2_assignment(ivf.as_ref(), &sources);
         let input = pipeline::BuildInput {
             update: self.ivf_update.take(),
-            ivf: self.ivf.take(),
+            ivf,
             quantizer: self.quantizer.take(),
+            dot_l2_assignment,
             vectors: self.take_input(),
         };
         let mut guard = BuildInputGuard {
@@ -1226,6 +1274,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
         log::info!("remap {} partitions", ivf.num_partitions());
         let existing_index = self.existing_indices[0].index.clone();
+        if let Some(ivf_index) = existing_index.as_any().downcast_ref::<IVFIndex<S, Q>>() {
+            self.dot_l2_assignment = Some(ivf_index.dot_l2_assignment());
+        }
         let owned_fragments = owned_fragments.cloned().map(Arc::new);
         let memory_limit = lance_core::memory::cgroup_memory_limit_bytes();
         let is_constrained =
@@ -1519,6 +1570,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     pub fn with_ivf(&mut self, ivf: IvfModel) -> &mut Self {
         self.invalidate_prepared();
         self.ivf = Some(ivf);
+        // Standalone caller-supplied centroids keep shipped Dot assignment
+        // rather than inferring adaptive L2 from centroid norms; when attached
+        // to reopened RQ existing_indices matching this IVF model, provenance is
+        // preserved via `take_dot_l2_assignment`.
+        self.dot_l2_assignment = Some(false);
+        self.ivf_from_caller = true;
         self
     }
 
@@ -1669,9 +1726,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 "quantizer not set before shuffle data",
             ));
         }
+        let ivf = self.ivf.take();
+        let existing_indices = self.existing_indices.clone();
+        let dot_l2_assignment = self.take_dot_l2_assignment(ivf.as_ref(), &existing_indices);
         let input = pipeline::BuildInput {
-            ivf: self.ivf.take(),
+            ivf,
             quantizer: self.quantizer.take(),
+            dot_l2_assignment,
             vectors: pipeline::VectorInput::Stream(data.boxed()),
             update: None,
         };
@@ -1709,6 +1770,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .quantizer
                 .as_ref()
                 .ok_or_else(|| Error::internal("quantizer missing during explicit shuffle"))?;
+            let use_l2_dot_assignment = pipeline::resolve_dot_l2_assignment(
+                &options,
+                ivf,
+                Some(quantizer),
+                guard.input.dot_l2_assignment,
+                &guard.builder.existing_indices,
+            )?;
+            guard.input.dot_l2_assignment = Some(use_l2_dot_assignment);
             let shuffler = options
                 .shuffler
                 .as_deref()
@@ -1721,6 +1790,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     source.open().await?,
                     shuffler,
                     None,
+                    use_l2_dot_assignment,
                 )
                 .await?;
                 guard.input.vectors = pipeline::VectorInput::Shuffled { source, reader };
@@ -1730,9 +1800,16 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 else {
                     return Err(Error::internal("explicit shuffle lost its stream"));
                 };
-                let reader =
-                    pipeline::shuffle_and_quantize(&options, ivf, quantizer, data, shuffler, None)
-                        .await?;
+                let reader = pipeline::shuffle_and_quantize(
+                    &options,
+                    ivf,
+                    quantizer,
+                    data,
+                    shuffler,
+                    None,
+                    use_l2_dot_assignment,
+                )
+                .await?;
                 guard.input.vectors = pipeline::VectorInput::Prepared(reader);
             }
         }
@@ -1785,12 +1862,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             .quantizer
             .as_ref()
             .ok_or_else(|| Error::invalid_input("quantizer not set before merge partitions"))?;
-        let layout = pipeline::merge_layout::<S, Q>(
+        let mut layout = pipeline::merge_layout::<S, Q>(
             quantizer,
             self.sub_index_params.as_ref(),
             self.transpose_codes,
             self.writes_row_addr_identity(),
         )?;
+        layout.dot_l2_assignment = self.dot_l2_assignment.unwrap_or(false);
         let target = MergeTarget {
             store: &self.store,
             index_dir: &self.index_dir,
@@ -2227,6 +2305,7 @@ async fn merge_partitions(
         sub_index_metadata_key,
         empty_partition_metadata,
         index_type: index_type_str,
+        dot_l2_assignment,
         quantizer_metadata,
     } = layout;
     let is_pq = quantization_type == QuantizationType::Product;
@@ -2478,6 +2557,9 @@ async fn merge_partitions(
         STORAGE_METADATA_KEY,
         serde_json::to_string(&storage_partition_metadata)?,
     );
+    if dot_l2_assignment {
+        storage_writer.add_schema_metadata(super::ivf::IVF_DOT_L2_ASSIGNMENT_METADATA_KEY, "true");
+    }
 
     if let Some(idx_type) = SupportedIvfIndexType::from_index_type_str(&index_type_str) {
         write_unified_ivf_and_index_metadata(
@@ -2507,6 +2589,9 @@ async fn merge_partitions(
         sub_index_metadata_key,
         serde_json::to_string(&partition_index_metadata)?,
     );
+    if dot_l2_assignment {
+        index_writer.add_schema_metadata(super::ivf::IVF_DOT_L2_ASSIGNMENT_METADATA_KEY, "true");
+    }
 
     let storage_result = storage_writer.finish_with_metadata_size().await?;
     let index_result = index_writer.finish_with_metadata_size().await?;
@@ -5759,6 +5844,7 @@ mod tests {
             sub_index_metadata_key: "flat",
             empty_partition_metadata: String::new(),
             index_type: "IVF_PQ".to_string(),
+            dot_l2_assignment: false,
             quantizer_metadata: QuantizerMetadataWriter {
                 extra_buffer: None,
                 serialize: Box::new(|_| Ok("{}".to_string())),
@@ -6247,5 +6333,321 @@ mod tests {
             assert_eq!(peak_builds.load(Ordering::SeqCst), 1);
         })
         .await;
+    }
+
+    async fn make_collinear_skewed_dot_dataset(uri: &str, dim: usize) -> Result<Dataset> {
+        use arrow_array::RecordBatchIterator;
+
+        let mut vals = Vec::with_capacity(64 * dim);
+        for row in 0..64 {
+            let norm = if row < 32 { 1.0_f32 } else { 50.0_f32 };
+            for d in 0..dim {
+                vals.push(if d == 0 { norm } else { 0.0 });
+            }
+        }
+        let fsl = FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim as i32)?;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            fsl.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)])?;
+        Dataset::write(RecordBatchIterator::new(vec![Ok(batch)], schema), uri, None).await
+    }
+
+    #[tokio::test]
+    async fn test_eager_shuffle_dot_l2_assignment_policy() -> Result<()> {
+        use lance_index::vector::bq::builder::RabitQuantizer;
+        use lance_index::vector::bq::storage::RabitQueryEstimator;
+        use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+        use pipeline::scan_dataset_vectors;
+
+        const DIM: usize = 8;
+        let ds =
+            make_collinear_skewed_dot_dataset("memory://ld2232_eager_shuffle_policy", DIM).await?;
+
+        let make_quantizer = |estimator: RabitQueryEstimator| -> Result<RabitQuantizer> {
+            let meta = pipeline::tests::fixed_rq_metadata(DIM, estimator);
+            RabitQuantizer::from_metadata(&meta, DistanceType::Dot)?.try_into()
+        };
+
+        let prebuilt_residual = make_quantizer(RabitQueryEstimator::ResidualQuery)?;
+        let prebuilt_raw = make_quantizer(RabitQueryEstimator::RawQuery)?;
+
+        let mut non_unit_c = vec![0.0_f32; 2 * DIM];
+        non_unit_c[0] = 1.0;
+        non_unit_c[DIM] = 50.0;
+        let non_unit_ivf = IvfModel::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(non_unit_c), DIM as i32)?,
+            None,
+        );
+
+        // 1. Eager shuffle with reopened non-unit IVF (`dot_l2_assignment = None`) + ResidualQuery:
+        // must stay on Dot assignment (`[0, 64]`).
+        let mut residual_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join("eager_residual"),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            None,
+            None,
+            (),
+            None,
+        )?;
+        residual_builder.ivf = Some(non_unit_ivf.clone());
+        residual_builder.dot_l2_assignment = None;
+        residual_builder
+            .with_quantizer(prebuilt_residual)
+            .shuffle_data(Some(scan_dataset_vectors(&ds, "vec", None, true).await?))
+            .await?;
+        assert_eq!(residual_builder.dot_l2_assignment, Some(false));
+        let reader_res = &residual_builder.shuffle_reader.as_ref().unwrap().reader;
+        assert_eq!(reader_res.partition_size(0)?, 0);
+        assert_eq!(reader_res.partition_size(1)?, 64);
+
+        // 2. Eager shuffle with reopened non-unit IVF (`dot_l2_assignment = None`) + RawQuery:
+        // must switch to L2 assignment (`[32, 32]`).
+        let mut raw_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join("eager_raw"),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            None,
+            None,
+            (),
+            None,
+        )?;
+        raw_builder.ivf = Some(non_unit_ivf.clone());
+        raw_builder.dot_l2_assignment = None;
+        raw_builder
+            .with_quantizer(prebuilt_raw.clone())
+            .shuffle_data(Some(scan_dataset_vectors(&ds, "vec", None, true).await?))
+            .await?;
+        assert_eq!(raw_builder.dot_l2_assignment, Some(true));
+        let reader_raw = &raw_builder.shuffle_reader.as_ref().unwrap().reader;
+        assert_eq!(reader_raw.partition_size(0)?, 32);
+        assert_eq!(reader_raw.partition_size(1)?, 32);
+
+        // 3. Eager shuffle with caller-supplied `.with_ivf(non_unit_ivf)` + RawQuery:
+        // caller-supplied centroids explicitly keep Dot assignment (`[0, 64]`).
+        let mut supplied_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join("eager_supplied"),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            None,
+            None,
+            (),
+            None,
+        )?;
+        supplied_builder
+            .with_ivf(non_unit_ivf)
+            .with_quantizer(prebuilt_raw)
+            .shuffle_data(Some(scan_dataset_vectors(&ds, "vec", None, true).await?))
+            .await?;
+        assert_eq!(supplied_builder.dot_l2_assignment, Some(false));
+        let reader_sup = &supplied_builder.shuffle_reader.as_ref().unwrap().reader;
+        assert_eq!(reader_sup.partition_size(0)?, 0);
+        assert_eq!(reader_sup.partition_size(1)?, 64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_new_incremental_reopened_adaptive_l2_preserves_policy_and_rejects_conflicts()
+    -> Result<()> {
+        use lance_index::vector::bq::builder::RabitQuantizer;
+        use lance_index::vector::bq::storage::RabitQueryEstimator;
+        use lance_index::vector::ivf::IvfBuildParams;
+        use lance_index::vector::quantizer::Quantization;
+        use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+        use pipeline::scan_dataset_vectors;
+        use uuid::Uuid;
+
+        const DIM: usize = 8;
+        let ds =
+            make_collinear_skewed_dot_dataset("memory://ld2232_new_incremental_reopen_policy", DIM)
+                .await?;
+
+        let raw_meta = pipeline::tests::fixed_rq_metadata(DIM, RabitQueryEstimator::RawQuery);
+        let prebuilt_raw: RabitQuantizer =
+            RabitQuantizer::from_metadata(&raw_meta, DistanceType::Dot)?.try_into()?;
+
+        // 1. Build an adaptive-L2 IVF_RQ Dot segment via standard training (norm_cv > 0.04).
+        let l2_id = Uuid::new_v4();
+        let mut l2_init = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(l2_id.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            Some(IvfBuildParams::new(2)),
+            None,
+            (),
+            None,
+        )?;
+        l2_init.with_quantizer(prebuilt_raw.clone());
+        l2_init.build().await?;
+        let reopened_l2 = pipeline::tests::open_rq::<FlatIndex>(&ds, l2_id).await;
+        assert!(reopened_l2.dot_l2_assignment());
+
+        // Also build a standalone Dot segment with the same centroids via `.with_ivf(...)`
+        // (no existing_indices) -> must stay on shipped Dot.
+        let dot_id = Uuid::new_v4();
+        let mut dot_init = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(dot_id.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            None,
+            None,
+            (),
+            None,
+        )?;
+        dot_init
+            .with_ivf(reopened_l2.ivf_model().clone())
+            .with_quantizer(prebuilt_raw.clone());
+        dot_init.build().await?;
+        let reopened_dot = pipeline::tests::open_rq::<FlatIndex>(&ds, dot_id).await;
+        assert!(!reopened_dot.dot_l2_assignment());
+
+        // 2. Deferred incremental build (`new_incremental` + `.with_ivf(reopened_l2.ivf_model())`
+        //    + `.with_existing_indices([reopened_l2])`): must preserve L2 policy without conflict.
+        let def_id = Uuid::new_v4();
+        let mut def_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_incremental(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(def_id.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            (),
+            None,
+            OptimizeOptions::merge(1),
+        )?;
+        def_builder
+            .with_ivf(reopened_l2.ivf_model().clone())
+            .with_quantizer(prebuilt_raw.clone())
+            .with_existing_indices(vec![reopened_l2.clone() as Arc<dyn VectorIndex>], false);
+        def_builder.build().await?;
+        let def_opened = pipeline::tests::open_rq::<FlatIndex>(&ds, def_id).await;
+        assert!(def_opened.dot_l2_assignment());
+
+        // 3. Eager shuffle incremental build (reverse call order: `.with_existing_indices` then
+        //    `.with_ivf`, followed by `.shuffle_data` + `.build`): must preserve L2 policy.
+        let eager_id = Uuid::new_v4();
+        let mut eager_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_incremental(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(eager_id.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            (),
+            None,
+            OptimizeOptions::merge(1),
+        )?;
+        eager_builder
+            .with_existing_indices(vec![reopened_l2.clone() as Arc<dyn VectorIndex>], false)
+            .with_ivf(reopened_l2.ivf_model().clone())
+            .with_quantizer(prebuilt_raw.clone())
+            .shuffle_data(Some(scan_dataset_vectors(&ds, "vec", None, true).await?))
+            .await?;
+        assert_eq!(eager_builder.dot_l2_assignment, Some(true));
+        eager_builder.build().await?;
+        let eager_opened = pipeline::tests::open_rq::<FlatIndex>(&ds, eager_id).await;
+        assert!(eager_opened.dot_l2_assignment());
+
+        // 4. Mixed-policy existing sources `[reopened_l2, reopened_dot]` must still be rejected.
+        let mixed_id = Uuid::new_v4();
+        let mut mixed_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_incremental(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(mixed_id.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            (),
+            None,
+            OptimizeOptions::merge(2),
+        )?;
+        mixed_builder
+            .with_ivf(reopened_l2.ivf_model().clone())
+            .with_quantizer(prebuilt_raw.clone())
+            .with_existing_indices(
+                vec![
+                    reopened_l2.clone() as Arc<dyn VectorIndex>,
+                    reopened_dot as Arc<dyn VectorIndex>,
+                ],
+                false,
+            );
+        let mixed_err = mixed_builder.build().await.err().unwrap();
+        assert!(
+            mixed_err
+                .to_string()
+                .contains("do not share IVF dot L2 assignment policy"),
+            "expected mixed-policy rejection, got: {mixed_err}"
+        );
+
+        // 5. Caller-supplied centroids that differ from the reopened L2 source must still conflict.
+        let mut different_c = vec![0.0_f32; 2 * DIM];
+        different_c[0] = 2.0;
+        different_c[DIM] = 40.0;
+        let different_ivf = IvfModel::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(different_c), DIM as i32)?,
+            None,
+        );
+        let diff_id = Uuid::new_v4();
+        let mut diff_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_incremental(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(diff_id.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            (),
+            None,
+            OptimizeOptions::merge(1),
+        )?;
+        diff_builder
+            .with_ivf(different_ivf)
+            .with_quantizer(prebuilt_raw.clone())
+            .with_existing_indices(vec![reopened_l2.clone() as Arc<dyn VectorIndex>], false);
+        let diff_err = diff_builder.build().await.err().unwrap();
+        assert!(
+            diff_err
+                .to_string()
+                .contains("conflicts with existing segments"),
+            "expected explicit policy conflict, got: {diff_err}"
+        );
+
+        // 6. Eager shuffle BEFORE attaching L2 existing sources on a fixed-partition incremental
+        //    build shuffled with Dot; attaching `[reopened_l2]` afterwards must conflict rather
+        //    than writing Dot-assigned rows under L2 metadata.
+        let stale_id = Uuid::new_v4();
+        let mut stale_builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_incremental(
+            ds.clone(),
+            "vec".into(),
+            ds.indices_dir().join(stale_id.to_string()),
+            DistanceType::Dot,
+            create_owned_ivf_shuffler(2, dataset_format_version(&ds), None)?,
+            (),
+            None,
+            OptimizeOptions::merge(1),
+        )?;
+        stale_builder
+            .with_ivf(reopened_l2.ivf_model().clone())
+            .with_quantizer(prebuilt_raw)
+            .shuffle_data(Some(scan_dataset_vectors(&ds, "vec", None, true).await?))
+            .await?;
+        assert_eq!(stale_builder.dot_l2_assignment, Some(false));
+        stale_builder.with_existing_indices(vec![reopened_l2 as Arc<dyn VectorIndex>], false);
+        let stale_err = stale_builder.build().await.err().unwrap();
+        assert!(
+            stale_err
+                .to_string()
+                .contains("conflicts with existing segments"),
+            "expected Dot-shuffled vs L2-source conflict, got: {stale_err}"
+        );
+        Ok(())
     }
 }

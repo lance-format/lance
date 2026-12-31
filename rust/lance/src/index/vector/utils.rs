@@ -305,26 +305,47 @@ pub(crate) fn multivector_row_bytes(
     Ok((vectors_per_row * dim * element_bytes).max(1))
 }
 
+fn rng_from_seed(seed: Option<u64>) -> SmallRng {
+    seed.map_or_else(SmallRng::from_os_rng, SmallRng::seed_from_u64)
+}
+
 pub(crate) async fn estimate_multivector_vectors_per_row(
     dataset: &Dataset,
     column: &str,
     num_rows: usize,
     fragments: Option<&[u32]>,
 ) -> Result<usize> {
+    estimate_multivector_vectors_per_row_with_seed(dataset, column, num_rows, fragments, None).await
+}
+
+async fn estimate_multivector_vectors_per_row_with_seed(
+    dataset: &Dataset,
+    column: &str,
+    num_rows: usize,
+    fragments: Option<&[u32]>,
+    rng_seed: Option<u64>,
+) -> Result<usize> {
     if num_rows == 0 {
         return Ok(1030);
     }
 
     let projection = dataset.schema().project(&[column])?;
+    let mut rng = rng_seed.map(SmallRng::seed_from_u64);
 
     // Try a few random samples first (fast path). The first is one row, which
     // sizes the rest so a sample of large rows stays near
     // MIN_MULTIVECTOR_SAMPLE_BYTES.
     let mut sample_rows = 1;
     for _ in 0..8 {
-        let batch = dataset
-            .sample(sample_rows.min(num_rows), &projection, fragments)
-            .await?;
+        let take_rows = sample_rows.min(num_rows);
+        let batch = if let Some(rng) = rng.as_mut() {
+            let offsets = generate_random_indices_with_rng(num_rows, take_rows, rng);
+            dataset
+                .take_offsets(&offsets, &projection, fragments)
+                .await?
+        } else {
+            dataset.sample(take_rows, &projection, fragments).await?
+        };
         let array = get_column_from_batch(&batch, column)?;
         let list_array = array.as_list::<i32>();
         // The mean over the sample, rounded down, so callers sizing a sample
@@ -600,7 +621,7 @@ pub async fn maybe_sample_training_data(
     sample_size_hint: usize,
     fragment_ids: Option<&[u32]>,
 ) -> Result<FixedSizeListArray> {
-    sample_or_scan_training_data(dataset, column, sample_size_hint, fragment_ids, 1).await
+    sample_or_scan_training_data(dataset, column, sample_size_hint, fragment_ids, 1, None).await
 }
 
 /// [`maybe_sample_training_data`] for the IVF centroid sample, which honors
@@ -611,8 +632,27 @@ pub(crate) async fn maybe_sample_ivf_training_data(
     sample_size_hint: usize,
     fragment_ids: Option<&[u32]>,
 ) -> Result<FixedSizeListArray> {
+    maybe_sample_ivf_training_data_with_seed(dataset, column, sample_size_hint, fragment_ids, None)
+        .await
+}
+
+pub(crate) async fn maybe_sample_ivf_training_data_with_seed(
+    dataset: &Dataset,
+    column: &str,
+    sample_size_hint: usize,
+    fragment_ids: Option<&[u32]>,
+    rng_seed: Option<u64>,
+) -> Result<FixedSizeListArray> {
     let block_rows = ivf_training_sample_block_rows()?;
-    sample_or_scan_training_data(dataset, column, sample_size_hint, fragment_ids, block_rows).await
+    sample_or_scan_training_data(
+        dataset,
+        column,
+        sample_size_hint,
+        fragment_ids,
+        block_rows,
+        rng_seed,
+    )
+    .await
 }
 
 async fn sample_or_scan_training_data(
@@ -621,6 +661,7 @@ async fn sample_or_scan_training_data(
     sample_size_hint: usize,
     fragment_ids: Option<&[u32]>,
     block_rows: usize,
+    rng_seed: Option<u64>,
 ) -> Result<FixedSizeListArray> {
     let vector_field = dataset.schema().field(column).ok_or(Error::index(format!(
         "Sample training data: column {} does not exist in schema",
@@ -650,11 +691,12 @@ async fn sample_or_scan_training_data(
             // vectors are in each multivector. Estimate this from a sample of rows.
             // The multivector futures are boxed so they add nothing to the
             // size of an index build's future.
-            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
+            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row_with_seed(
                 dataset,
                 column,
                 num_rows,
                 fragment_ids,
+                rng_seed,
             ))
             .await?;
             let row_bytes = multivector_row_bytes(&vector_field.data_type(), vectors_per_row)?;
@@ -668,6 +710,7 @@ async fn sample_or_scan_training_data(
                     rows,
                     num_rows,
                     fragment_ids,
+                    rng_seed,
                 ))
                 .await;
             }
@@ -694,6 +737,7 @@ async fn sample_or_scan_training_data(
             is_nullable,
             fragment_ids,
             block_rows,
+            rng_seed,
         )
         .await
     } else {
@@ -740,14 +784,16 @@ async fn sample_across_rows(
     rows: usize,
     num_rows: usize,
     fragment_ids: Option<&[u32]>,
+    rng_seed: Option<u64>,
 ) -> Result<FixedSizeListArray> {
     let rows = rows.clamp(1, num_rows.max(1));
     let per_row = num_vectors.div_ceil(rows);
     let projection = dataset.schema().project(&[column])?;
     let mut samples: Vec<ArrayRef> = Vec::with_capacity(rows);
     let mut sampled_offsets = Vec::with_capacity(rows);
+    let mut rng = rng_from_seed(rng_seed);
     // Every row is a candidate, so a sparse column still yields its vectors.
-    let candidates = rand::seq::index::sample(&mut rand::rng(), num_rows, num_rows).into_vec();
+    let candidates = rand::seq::index::sample(&mut rng, num_rows, num_rows).into_vec();
     let (mut start, mut step) = (0, 1);
     while start < candidates.len() && samples.len() < rows {
         let end = start.saturating_add(step).min(candidates.len());
@@ -764,7 +810,7 @@ async fn sample_across_rows(
         let found = samples.len();
         for (row, &offset) in offsets.iter().enumerate().take(lists.len()) {
             if samples.len() < rows && !lists.is_null(row) && lists.value_length(row) > 0 {
-                samples.push(sample_row_vectors(lists.value(row), per_row)?);
+                samples.push(sample_row_vectors(lists.value(row), per_row, &mut rng)?);
                 sampled_offsets.push(offset);
             }
         }
@@ -785,7 +831,7 @@ async fn sample_across_rows(
                 .take_offsets(&[offset], &projection, fragment_ids)
                 .await?;
             let lists = get_column_from_batch(&batch, column)?;
-            *sample = sample_row_vectors(lists.as_list::<i32>().value(0), per_row)?;
+            *sample = sample_row_vectors(lists.as_list::<i32>().value(0), per_row, &mut rng)?;
         }
     }
     info!(
@@ -804,12 +850,12 @@ async fn sample_across_rows(
 }
 
 /// At most `count` of `vectors`, evenly spaced from a random start.
-fn sample_row_vectors(vectors: ArrayRef, count: usize) -> Result<ArrayRef> {
+fn sample_row_vectors(vectors: ArrayRef, count: usize, rng: &mut impl Rng) -> Result<ArrayRef> {
     if vectors.len() <= count {
         return Ok(vectors);
     }
     let stride = vectors.len() as f64 / count as f64;
-    let phase = rand::random::<f64>() * stride;
+    let phase = rng.random::<f64>() * stride;
     let picks = arrow_array::UInt32Array::from_iter_values(
         (0..count).map(|i| ((phase + i as f64 * stride) as usize).min(vectors.len() - 1) as u32),
     );
@@ -822,6 +868,7 @@ fn sample_row_vectors(vectors: ArrayRef, count: usize) -> Result<ArrayRef> {
 /// The set holds row offsets within the selected fragments, so every call
 /// sharing it must select the same fragments. Drawing stops once the set holds
 /// `max_drawn` offsets, nulls included, so the sample can hold fewer vectors.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn sample_unseen_training_data(
     dataset: &Dataset,
     column: &str,
@@ -829,6 +876,27 @@ pub(crate) async fn sample_unseen_training_data(
     fragment_ids: Option<&[u32]>,
     drawn_offsets: Arc<Mutex<RoaringTreemap>>,
     max_drawn: usize,
+) -> Result<FixedSizeListArray> {
+    sample_unseen_training_data_with_seed(
+        dataset,
+        column,
+        sample_size,
+        fragment_ids,
+        drawn_offsets,
+        max_drawn,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn sample_unseen_training_data_with_seed(
+    dataset: &Dataset,
+    column: &str,
+    sample_size: usize,
+    fragment_ids: Option<&[u32]>,
+    drawn_offsets: Arc<Mutex<RoaringTreemap>>,
+    max_drawn: usize,
+    rng_seed: Option<u64>,
 ) -> Result<FixedSizeListArray> {
     let vector_field = dataset.schema().field(column).ok_or(Error::index(format!(
         "Sample training data: column {} does not exist in schema",
@@ -867,6 +935,7 @@ pub(crate) async fn sample_unseen_training_data(
         Some(drawn_offsets),
         Some(max_drawn),
         ivf_training_sample_block_rows()?,
+        rng_seed,
     )?;
     sample_nullable_fsl(
         column,
@@ -875,6 +944,7 @@ pub(crate) async fn sample_unseen_training_data(
         vector_field,
         scan,
         Some(still_needed),
+        rng_seed,
     )
     .await
 }
@@ -1076,6 +1146,7 @@ async fn sample_training_data(
     is_nullable: bool,
     fragment_ids: Option<&[u32]>,
     block_rows: usize,
+    rng_seed: Option<u64>,
 ) -> Result<FixedSizeListArray> {
     let byte_width = vector_field
         .data_type()
@@ -1095,7 +1166,7 @@ async fn sample_training_data(
         // buffer, refills rows rejected for outer/inner nulls, and shuffles the
         // final sample in place).
         let is_fsl = matches!(vector_field.data_type(), DataType::FixedSizeList(_, _));
-        if !is_nullable && !is_fsl {
+        if !is_nullable && !is_fsl && rng_seed.is_none() {
             let projection = dataset.schema().project(&[column])?;
             let batch = dataset
                 .sample(sample_size_hint, &projection, Some(fragment_ids))
@@ -1121,6 +1192,7 @@ async fn sample_training_data(
             None,
             None,
             block_rows,
+            rng_seed,
         )?;
         return match vector_field.data_type() {
             DataType::FixedSizeList(_, _) => {
@@ -1131,6 +1203,7 @@ async fn sample_training_data(
                     vector_field,
                     scan,
                     Some(still_needed),
+                    rng_seed,
                 )
                 .await
             }
@@ -1156,6 +1229,7 @@ async fn sample_training_data(
                 num_rows,
                 byte_width,
                 vector_field,
+                rng_seed,
             )
             .await
         }
@@ -1172,6 +1246,7 @@ async fn sample_training_data(
                 None,
                 None,
                 block_rows,
+                rng_seed,
             )?;
             sample_nullable_fsl(
                 column,
@@ -1180,12 +1255,19 @@ async fn sample_training_data(
                 vector_field,
                 scan,
                 Some(still_needed),
+                rng_seed,
             )
             .await
         }
         _ => {
-            let scan =
-                sample_training_data_scan(dataset, column, sample_size_hint, num_rows, byte_width)?;
+            let scan = sample_training_data_scan(
+                dataset,
+                column,
+                sample_size_hint,
+                num_rows,
+                byte_width,
+                rng_seed,
+            )?;
             sample_nullable_fallback(column, sample_size_hint, is_nullable, scan, None).await
         }
     }
@@ -1198,9 +1280,10 @@ fn sample_training_data_scan(
     sample_size_hint: usize,
     num_rows: usize,
     byte_width: usize,
+    rng_seed: Option<u64>,
 ) -> Result<crate::dataset::scanner::DatasetRecordBatchStream> {
     let block_size = dataset.table_state.storage.as_ref().block_size();
-    let ranges = random_ranges(num_rows, sample_size_hint, block_size, byte_width);
+    let ranges = random_ranges(num_rows, sample_size_hint, block_size, byte_width, rng_seed);
     Ok(dataset.take_scan(
         Box::pin(futures::stream::iter(ranges).map(Ok)),
         Arc::new(dataset.schema().project(&[column])?),
@@ -1236,6 +1319,7 @@ fn sample_training_data_scan_by_indices(
     drawn_offsets: Option<Arc<Mutex<RoaringTreemap>>>,
     max_drawn: Option<usize>,
     block_rows: usize,
+    rng_seed: Option<u64>,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>>> {
     if fragment_ids.is_some_and(|ids| ids.is_empty()) {
         return Err(Error::invalid_input(
@@ -1260,7 +1344,7 @@ fn sample_training_data_scan_by_indices(
             projection,
             selected_fragments,
             drawn_offsets.unwrap_or_default(),
-            SmallRng::from_os_rng(),
+            rng_from_seed(rng_seed),
             still_needed,
         ),
         move |(dataset, projection, selected_fragments, drawn_offsets, mut rng, still_needed)| async move {
@@ -1429,6 +1513,7 @@ async fn sample_nullable_fsl<S>(
     vector_field: &lance_core::datatypes::Field,
     mut scan: S,
     still_needed: Option<Arc<AtomicUsize>>,
+    rng_seed: Option<u64>,
 ) -> Result<FixedSizeListArray>
 where
     S: Stream<Item = Result<RecordBatch>> + Unpin,
@@ -1494,11 +1579,12 @@ where
 
     // Reads are sorted for locality, but hierarchical k-means trains on a
     // prefix. Randomize the output so that prefix represents the whole sample.
+    let mut shuffle_rng = rng_from_seed(rng_seed.map(|s| s ^ 0x9e37_79b9_7f4a_7c15));
     shuffle_training_rows(
         values_buf.as_slice_mut(),
         num_rows_out,
         byte_width,
-        &mut SmallRng::from_os_rng(),
+        &mut shuffle_rng,
     );
 
     info!(
@@ -1521,8 +1607,10 @@ async fn sample_fsl_uniform(
     num_rows: usize,
     byte_width: usize,
     vector_field: &lance_core::datatypes::Field,
+    rng_seed: Option<u64>,
 ) -> Result<FixedSizeListArray> {
-    let indices = generate_random_indices(num_rows, sample_size_hint);
+    let mut rng = rng_from_seed(rng_seed);
+    let indices = generate_random_indices_with_rng(num_rows, sample_size_hint, &mut rng);
     if samples_by_scan(num_rows, indices.len(), byte_width) {
         return sample_fsl_by_scan(dataset, column, &indices, byte_width, vector_field).await;
     }
@@ -1836,9 +1924,14 @@ fn filter_non_null_rows(array: ArrayRef, batch: RecordBatch) -> Result<RecordBat
 /// Uses two strategies depending on sparsity:
 /// - Sparse (`k * 2 < num_rows`): HashSet rejection sampling, O(k) expected.
 /// - Dense: Fisher-Yates partial shuffle, O(num_rows) allocation.
+#[cfg_attr(not(test), allow(dead_code))]
 fn generate_random_indices(num_rows: usize, k: usize) -> Vec<u64> {
-    assert!(k <= num_rows);
     let mut rng = SmallRng::from_os_rng();
+    generate_random_indices_with_rng(num_rows, k, &mut rng)
+}
+
+fn generate_random_indices_with_rng(num_rows: usize, k: usize, rng: &mut impl Rng) -> Vec<u64> {
+    assert!(k <= num_rows);
     let mut indices = if k * 2 < num_rows {
         let mut set = std::collections::HashSet::with_capacity(k);
         while set.len() < k {
@@ -1878,9 +1971,10 @@ fn random_ranges(
     sample_size_hint: usize,
     block_size: usize,
     byte_width: usize,
+    rng_seed: Option<u64>,
 ) -> impl Iterator<Item = std::ops::Range<u64>> + Send {
     let rows_per_batch = 1.max(block_size / byte_width);
-    let mut rng = SmallRng::from_os_rng();
+    let mut rng = rng_from_seed(rng_seed);
     let num_bins = num_rows.div_ceil(rows_per_batch);
 
     let bins_iter: Box<dyn Iterator<Item = usize> + Send> = if sample_size_hint * 5 >= num_rows {
@@ -2181,6 +2275,7 @@ mod tests {
             None,
             None,
             1,
+            None,
         )
         .unwrap();
         let batch = scan.next().await.unwrap().unwrap();
@@ -2192,13 +2287,14 @@ mod tests {
         // vector and a 4 KiB local block it returns one row per batch.
         dataset.table_state.storage.io_stats_incremental();
         let point_scan =
-            sample_training_data_scan(&dataset, "vec", SAMPLE_ROWS, ROWS, 2048 * 4).unwrap();
+            sample_training_data_scan(&dataset, "vec", SAMPLE_ROWS, ROWS, 2048 * 4, None).unwrap();
         let point_sample = sample_nullable_fsl(
             "vec",
             SAMPLE_ROWS,
             2048 * 4,
             dataset.schema().field("vec").unwrap(),
             point_scan,
+            None,
             None,
         )
         .await
@@ -2302,6 +2398,7 @@ mod tests {
             None,
             None,
             block_rows,
+            None,
         )
         .unwrap();
         let sample = sample_nullable_fsl(
@@ -2311,6 +2408,7 @@ mod tests {
             dataset.schema().field("vec").unwrap(),
             scan,
             Some(still_needed),
+            None,
         )
         .await
         .unwrap();
@@ -2345,6 +2443,7 @@ mod tests {
             false,
             fragments.as_deref(),
             BLOCK_ROWS,
+            None,
         )
         .await
         .unwrap();
@@ -2406,6 +2505,7 @@ mod tests {
             None,
             None,
             BLOCK_ROWS,
+            None,
         )
         .unwrap()
         .inspect_ok(move |_| {
@@ -2418,6 +2518,7 @@ mod tests {
             dataset.schema().field("vec").unwrap(),
             Box::pin(scan),
             Some(still_needed),
+            None,
         )
         .await
         .unwrap();
@@ -2506,7 +2607,7 @@ mod tests {
         let (byte_width, bin_size) = byte_width_and_bin_size;
 
         let mut ranges =
-            random_ranges(num_rows, sample_size, block_size, byte_width).collect::<Vec<_>>();
+            random_ranges(num_rows, sample_size, block_size, byte_width, None).collect::<Vec<_>>();
         ranges.sort_by_key(|r| r.start);
         let expected = (0..num_rows as u64).step_by(bin_size).map(|start| {
             let end = std::cmp::min(start + bin_size as u64, num_rows as u64);
@@ -2838,6 +2939,7 @@ mod tests {
             rows.len(),
             num_rows,
             fragment_ids,
+            None,
         )
         .await
         .unwrap();
@@ -2892,6 +2994,7 @@ mod tests {
                 VECTORS_PER_ROW,
                 LARGE_ROW_SAMPLE_ROWS,
                 lengths.len(),
+                None,
                 None,
             )
             .await
@@ -3161,6 +3264,7 @@ mod tests {
             None,
             None,
             1,
+            None,
         )
         .unwrap();
 

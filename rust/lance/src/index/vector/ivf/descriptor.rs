@@ -276,6 +276,7 @@ pub struct PhysicalVectorSegmentDescriptor {
     pub(crate) metric_type: DistanceType,
     pub(crate) sub_index_type: SubIndexType,
     pub(crate) quantization_type: QuantizationType,
+    pub(crate) dot_l2_assignment: bool,
     pub(crate) num_partitions: usize,
     pub(crate) ivf_dimension: usize,
     pub(crate) effective_dimension: usize,
@@ -596,6 +597,7 @@ fn descriptor_from_loaded_index(
         metric_type: index.metric_type(),
         sub_index_type,
         quantization_type,
+        dot_l2_assignment: super::index_uses_dot_l2_assignment(index).unwrap_or(false),
         num_partitions,
         ivf_dimension,
         effective_dimension,
@@ -854,12 +856,11 @@ pub async fn probe_vector_segment_descriptor(
             ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
         let index_file =
             open_bounded_scheduler_file(&scheduler, &index_path, state_index_size).await?;
-        if peek_file_metadata_without_promotion(dataset, &index_path)
-            .await
-            .is_none()
+        let index_file_meta = match peek_file_metadata_without_promotion(dataset, &index_path).await
         {
-            let _ = FileReader::read_all_metadata(&index_file).await?;
-        }
+            Some(meta) => meta,
+            None => Arc::new(FileReader::read_all_metadata(&index_file).await?),
+        };
         let aux_file = open_bounded_scheduler_file(&scheduler, &aux_path, state_aux_size).await?;
         let aux_meta = match peek_file_metadata_without_promotion(dataset, &aux_path).await {
             Some(meta) => meta,
@@ -882,6 +883,14 @@ pub async fn probe_vector_segment_descriptor(
         };
         let sub_index_type = state.sub_index_type();
         let quantization_type = state.quantization_type();
+        let dot_l2_assignment = matches!(
+            (sub_index_type, quantization_type),
+            (SubIndexType::Flat, QuantizationType::Rabit)
+        ) && index_file_meta
+            .file_schema
+            .metadata
+            .get(super::IVF_DOT_L2_ASSIGNMENT_METADATA_KEY)
+            .is_some_and(|v| v == "true");
         let hnsw_params = matches!(sub_index_type, SubIndexType::Hnsw)
             .then(|| hnsw_params_from_sub_index_metadata(state.sub_index_metadata()));
         let descriptor = PhysicalVectorSegmentDescriptor {
@@ -892,6 +901,7 @@ pub async fn probe_vector_segment_descriptor(
             metric_type: state.distance_type(),
             sub_index_type,
             quantization_type,
+            dot_l2_assignment,
             num_partitions,
             ivf_dimension,
             effective_dimension,
@@ -907,8 +917,9 @@ pub async fn probe_vector_segment_descriptor(
             file_context,
             force_tier2_compare: false,
         };
-        // Drop temporary `entry`, `aux_meta`, and `quantizer` immediately.
+        // Drop temporary `entry`, `index_file_meta`, `aux_meta`, and `quantizer` immediately.
         drop(quantizer);
+        drop(index_file_meta);
         drop(aux_meta);
         drop(entry);
         return Ok(descriptor);
@@ -1136,6 +1147,15 @@ async fn try_probe_tier1_v2(
             base_id: index_meta.base_id,
         });
 
+    let dot_l2_assignment = matches!(
+        (sub_index_type, quantization_type),
+        (SubIndexType::Flat, QuantizationType::Rabit)
+    ) && index_file_meta
+        .file_schema
+        .metadata
+        .get(super::IVF_DOT_L2_ASSIGNMENT_METADATA_KEY)
+        .is_some_and(|v| v == "true");
+
     Ok(Some(PhysicalVectorSegmentDescriptor {
         storage_format: VectorStorageFormat::V2 {
             sub_index: sub_index_type,
@@ -1144,6 +1164,7 @@ async fn try_probe_tier1_v2(
         metric_type: distance_type,
         sub_index_type,
         quantization_type,
+        dot_l2_assignment,
         num_partitions: ivf_probe.num_partitions,
         ivf_dimension: ivf_probe.dimension,
         effective_dimension,
@@ -1664,7 +1685,8 @@ async fn descriptors_have_matching_model(
             return Ok(false);
         }
         // Check cheap scalar/quantizer metadata before reading any centroid bytes.
-        if first.has_centroids != desc.has_centroids
+        if first.dot_l2_assignment != desc.dot_l2_assignment
+            || first.has_centroids != desc.has_centroids
             || first.num_partitions != desc.num_partitions
             || first.ivf_dimension != desc.ivf_dimension
             || first.centroid_value_type != desc.centroid_value_type

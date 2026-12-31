@@ -205,6 +205,11 @@ pub(crate) struct IvfIndexState<Q: Quantization> {
     /// It is a plain value, set when the state is built, so the cache charges
     /// for it on admission. Excluded from the CacheCodec wire format.
     pub(crate) quantizer: Option<Quantizer>,
+    /// Runtime-only: whether this segment persisted adaptive `L2` assignment
+    /// for `Flat + RQ(RawQuery) + Dot`. Excluded from the CacheCodec wire
+    /// format; `None` when a `Flat + RQ + Dot` entry was deserialized from a
+    /// persistent cache blob without re-reading `index.idx` schema metadata.
+    pub(crate) dot_l2_assignment: Option<bool>,
 }
 
 /// Number of prepared partitions handed to a single `spawn_cpu` dispatch on the
@@ -1308,7 +1313,8 @@ pub(crate) trait IvfStateEntry: DeepSizeOf + Send + Sync + 'static {
 
     fn query_summary(&self) -> Result<super::VectorQuerySummary>;
 
-    fn planning_info(&self, index_version: i32) -> Result<super::VectorSegmentPlanningInfo>;
+    fn planning_info(&self, index_version: i32)
+    -> Result<Option<super::VectorSegmentPlanningInfo>>;
 
     /// Whether the state carries a prebuilt quantizer for its reconstructions.
     #[cfg(test)]
@@ -1475,6 +1481,15 @@ impl CacheCodecImpl for IvfStateEntryBox {
                 &metadata,
                 distance_type,
             );
+            let dot_l2_assignment = (!matches!(
+                (sub_index_type, quantization_type, distance_type),
+                (
+                    SubIndexType::Flat,
+                    QuantizationType::Rabit,
+                    DistanceType::Dot
+                )
+            ))
+            .then_some(false);
             Ok(IvfStateEntryBox::new(Arc::new(IvfIndexState::<Q> {
                 index_file_path: header.index_file_path,
                 uuid: header.uuid,
@@ -1490,6 +1505,7 @@ impl CacheCodecImpl for IvfStateEntryBox {
                 rq_search_cache: empty_rabit_search_cache_cell(),
                 scratch_pool,
                 quantizer,
+                dot_l2_assignment,
             })))
         }
 
@@ -1609,7 +1625,13 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
         })
     }
 
-    fn planning_info(&self, index_version: i32) -> Result<super::VectorSegmentPlanningInfo> {
+    fn planning_info(
+        &self,
+        index_version: i32,
+    ) -> Result<Option<super::VectorSegmentPlanningInfo>> {
+        let Some(dot_l2_assignment) = self.dot_l2_assignment else {
+            return Ok(None);
+        };
         let owned_quantizer;
         let quantizer = match &self.quantizer {
             Some(quantizer) => quantizer,
@@ -1638,15 +1660,16 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
             type_id,
             index_version,
             false,
+            dot_l2_assignment,
             query,
             self.ivf.centroids_array(),
             quantizer,
         );
-        Ok(super::VectorSegmentPlanningInfo {
+        Ok(Some(super::VectorSegmentPlanningInfo {
             model,
             num_partitions: self.ivf.num_partitions(),
             partition_lengths: self.aux_ivf.lengths.clone(),
-        })
+        }))
     }
 
     #[cfg(test)]
@@ -2506,6 +2529,19 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 .centroids_array()
                 .map(|centroids| centroids.value_type() == DataType::Float32)
                 .unwrap_or(false)
+    }
+
+    /// Whether this IVF segment was trained and assigned with adaptive `L2`
+    /// partitioning for `Flat + RQ(RawQuery) + Dot`.
+    ///
+    /// Legacy pre-adaptive segments and low-CV `Dot` segments omit this
+    /// optional schema metadata key and return `false` in zero I/O.
+    pub(crate) fn dot_l2_assignment(&self) -> bool {
+        self.reader
+            .schema()
+            .metadata
+            .get(super::IVF_DOT_L2_ASSIGNMENT_METADATA_KEY)
+            .is_some_and(|v| v == "true")
     }
 
     /// Create a new IVF index.
@@ -4140,6 +4176,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             // The storage's own copy, when it retains one: building another
             // would widen the codebook and prepare its targets a second time.
             quantizer: self.storage.retained_quantizer().cloned(),
+            dot_l2_assignment: Some(
+                matches!(sub_index_type, SubIndexType::Flat)
+                    && quantization_type == QuantizationType::Rabit
+                    && self.dot_l2_assignment(),
+            ),
         }))
     }
     fn build_sub_index_statistics(&self) -> Result<serde_json::Value> {

@@ -4,19 +4,22 @@
 //! Transform of a Vector Input with partition IDs.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::Float32Array;
+use arrow_array::types::{Float16Type, Float32Type, Float64Type, UInt32Type};
 use arrow_array::{
-    Array, FixedSizeListArray, RecordBatch, UInt32Array, cast::AsArray, types::UInt32Type,
+    Array, ArrowPrimitiveType, FixedSizeListArray, RecordBatch, UInt32Array, cast::AsArray,
 };
+use arrow_schema::DataType;
 use lance_table::utils::LanceIteratorExtension;
 use tracing::instrument;
 
 use lance_arrow::RecordBatchExt;
 use lance_core::Result;
-use lance_linalg::distance::DistanceType;
+use lance_linalg::distance::dot::dot_distance_batch_into;
 use lance_linalg::distance::l2::F32L2Kernel;
+use lance_linalg::distance::{DistanceType, Dot};
 
 use crate::vector::kmeans::compute_partitions_arrow_array_with_l2;
 use crate::vector::transform::Transformer;
@@ -41,7 +44,7 @@ pub struct PartitionTransformer {
     input_column: String,
     output_column: String,
     with_distance: bool,
-    index: Option<SimpleIndex>,
+    index: OnceLock<Option<SimpleIndex>>,
     f32_l2: F32L2Kernel,
 }
 
@@ -65,23 +68,42 @@ impl PartitionTransformer {
         input_column: impl AsRef<str>,
         f32_l2: F32L2Kernel,
     ) -> Self {
-        let index = SimpleIndex::may_train_index_with_l2(
-            centroids.values().clone(),
-            centroids.value_length() as usize,
-            distance_type,
-            f32_l2,
-        )
-        .unwrap();
-
         Self {
             centroids,
             distance_type,
             input_column: input_column.as_ref().to_owned(),
             output_column: PART_ID_COLUMN.to_owned(),
             with_distance: false,
-            index,
+            index: OnceLock::new(),
             f32_l2,
         }
+    }
+
+    fn simple_index(&self) -> Option<&SimpleIndex> {
+        self.index
+            .get_or_init(|| {
+                let index = SimpleIndex::may_train_index_with_l2(
+                    self.centroids.values().clone(),
+                    self.centroids.value_length() as usize,
+                    self.distance_type,
+                    self.f32_l2,
+                )
+                .unwrap();
+                tracing::debug!(
+                    distance_type = ?self.distance_type,
+                    num_centroids = self.centroids.len(),
+                    dimension = self.centroids.value_length(),
+                    uses_hnsw = index.is_some(),
+                    "PartitionTransformer initialized assignment index"
+                );
+                index
+            })
+            .as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_initialized_index(&self) -> bool {
+        self.index.get().is_some()
     }
 
     pub fn with_distance(mut self, with_distance: bool) -> Self {
@@ -89,12 +111,58 @@ impl PartitionTransformer {
         self
     }
 
-    fn with_distances_to_chosen_partitions(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let fsl = self.input_vectors(batch)?;
-        let part_ids = batch
-            .column_by_name(&self.output_column)
-            .expect("checked by the caller")
-            .as_primitive::<UInt32Type>();
+    fn dot_distances_to_chosen_partitions<T>(
+        &self,
+        fsl: &FixedSizeListArray,
+        part_ids: &UInt32Array,
+    ) -> Result<Vec<Option<f32>>>
+    where
+        T: ArrowPrimitiveType,
+        T::Native: Dot,
+    {
+        let dim = self.centroids.value_length() as usize;
+        let num_centroids = self.centroids.len();
+        let vec_values = fsl.values().as_primitive::<T>().values();
+        let centroid_values = self.centroids.values().as_primitive::<T>().values();
+        let fsl_offset = fsl.offset();
+        let centroid_offset = self.centroids.offset();
+        let mut dists = Vec::with_capacity(fsl.len());
+        let mut out = [0.0f32; 1];
+        for (row, part_id) in part_ids.iter().enumerate() {
+            if fsl.is_null(row) {
+                dists.push(None);
+                continue;
+            }
+            let Some(part_id) = part_id else {
+                dists.push(None);
+                continue;
+            };
+            // The ids can come from the caller (a precomputed partitions file
+            // or shuffle buffers), so they are checked before indexing.
+            let part_idx = part_id as usize;
+            if part_idx >= num_centroids {
+                return Err(lance_core::Error::invalid_input(format!(
+                    "partition id {part_id} is out of range for {num_centroids} centroids"
+                )));
+            }
+            let vec_start = (fsl_offset + row) * dim;
+            let centroid_start = (centroid_offset + part_idx) * dim;
+            dot_distance_batch_into(
+                &vec_values[vec_start..vec_start + dim],
+                &centroid_values[centroid_start..centroid_start + dim],
+                dim,
+                &mut out,
+            );
+            dists.push(Some(out[0]));
+        }
+        Ok(dists)
+    }
+
+    fn generic_distances_to_chosen_partitions(
+        &self,
+        fsl: &FixedSizeListArray,
+        part_ids: &UInt32Array,
+    ) -> Result<Vec<Option<f32>>> {
         let num_centroids = self.centroids.len();
         let mut dists = Vec::with_capacity(fsl.len());
         for (vector, part_id) in fsl.iter().zip(part_ids.iter()) {
@@ -113,6 +181,45 @@ impl PartitionTransformer {
             let dist = self.distance_type.batch(vector.as_ref(), &centroid)?;
             dists.push(Some(dist.value(0)));
         }
+        Ok(dists)
+    }
+
+    fn uses_fast_dot_distances(&self, fsl: &FixedSizeListArray) -> bool {
+        self.distance_type == DistanceType::Dot
+            && self.centroids.value_length() > 0
+            && fsl.value_length() == self.centroids.value_length()
+            && fsl.value_type() == self.centroids.value_type()
+            && self.centroids.null_count() == 0
+            && fsl.values().null_count() == 0
+            && self.centroids.values().null_count() == 0
+            && matches!(
+                fsl.value_type(),
+                DataType::Float16 | DataType::Float32 | DataType::Float64
+            )
+    }
+
+    fn with_distances_to_chosen_partitions(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let fsl = self.input_vectors(batch)?;
+        let part_ids = batch
+            .column_by_name(&self.output_column)
+            .expect("checked by the caller")
+            .as_primitive::<UInt32Type>();
+        let dists = if self.uses_fast_dot_distances(fsl) {
+            match fsl.value_type() {
+                DataType::Float16 => {
+                    self.dot_distances_to_chosen_partitions::<Float16Type>(fsl, part_ids)?
+                }
+                DataType::Float32 => {
+                    self.dot_distances_to_chosen_partitions::<Float32Type>(fsl, part_ids)?
+                }
+                DataType::Float64 => {
+                    self.dot_distances_to_chosen_partitions::<Float64Type>(fsl, part_ids)?
+                }
+                _ => unreachable!("checked by uses_fast_dot_distances"),
+            }
+        } else {
+            self.generic_distances_to_chosen_partitions(fsl, part_ids)?
+        };
         let loss = dists
             .iter()
             .map(|d| d.unwrap_or_default() as f64)
@@ -163,7 +270,7 @@ impl Transformer for PartitionTransformer {
             .drop_column(CENTROID_DIST_COLUMN)?;
         let fsl = self.input_vectors(&batch)?;
 
-        let (part_ids, dists) = match &self.index {
+        let (part_ids, dists) = match self.simple_index() {
             Some(index) => {
                 // One visited set for the batch: the HNSW's shared pool, taken
                 // from and returned to on every search, is contended by every
@@ -561,5 +668,275 @@ mod tests {
             .to_string();
 
         assert!(message.contains("absent"), "{message}");
+    }
+
+    #[test]
+    fn test_lazy_simple_index_skipped_when_part_ids_present() {
+        // Preassigned PART_ID_COLUMN skips SimpleIndex initialization even when
+        // centroids are large enough or small enough, and computes exact Dot
+        // distances + overwrites LOSS_METADATA_KEY.
+        let cents = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 2.0, 3.0, 4.0]),
+            2,
+        )
+        .unwrap();
+        let vecs = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![2.0, 1.0, -1.0, 3.0, 0.5, 0.5]),
+            2,
+        )
+        .unwrap();
+        let part_ids = UInt32Array::from(vec![Some(0), Some(2), None]);
+        let batch = RecordBatch::try_from_iter([
+            (VECTOR_COLUMN, Arc::new(vecs.clone()) as ArrayRef),
+            (PART_ID_COLUMN, Arc::new(part_ids) as ArrayRef),
+        ])
+        .unwrap()
+        .add_metadata(LOSS_METADATA_KEY.to_owned(), "999999.0".to_owned())
+        .unwrap();
+
+        let dot_tf =
+            PartitionTransformer::new(cents, DistanceType::Dot, VECTOR_COLUMN).with_distance(true);
+        assert!(
+            !dot_tf.has_initialized_index(),
+            "SimpleIndex must be initialized lazily"
+        );
+        let out = dot_tf.transform(&batch).unwrap();
+        assert!(
+            !dot_tf.has_initialized_index(),
+            "SimpleIndex must not initialize when PART_ID_COLUMN is already present"
+        );
+
+        let dists = out
+            .column_by_name(CENTROID_DIST_COLUMN)
+            .unwrap()
+            .as_primitive::<Float32Type>();
+        // Row 0: 1 - (2*1 + 1*0) = -1.0
+        // Row 1: 1 - (-1*3 + 3*4) = -8.0
+        // Row 2: None
+        assert_eq!(dists.value(0), -1.0);
+        assert_eq!(dists.value(1), -8.0);
+        assert!(dists.is_null(2));
+        assert_eq!(loss_of(&out), -9.0);
+
+        // When PART_ID_COLUMN is absent, SimpleIndex initializes on first transform.
+        let unpart_batch =
+            RecordBatch::try_from_iter([(VECTOR_COLUMN, Arc::new(vecs) as ArrayRef)]).unwrap();
+        let _ = dot_tf.transform(&unpart_batch).unwrap();
+        assert!(dot_tf.has_initialized_index());
+    }
+
+    #[test]
+    fn test_dot_distances_to_chosen_partitions_bit_parity_and_slices() {
+        use arrow::buffer::NullBuffer;
+        use arrow_array::{Float16Array, Float64Array, Int8Array};
+        use arrow_schema::Field;
+        use half::f16;
+
+        // Float32 with sliced vectors, sliced centroids, AND an outer-only list null
+        // (values().null_count() == 0) so the optimized fast kernel actually runs.
+        let full_cents = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![
+                99.0, 99.0, // skipped by slice(1, 2)
+                1.5, -2.5, // part 0
+                0.25, 4.0, // part 1
+            ]),
+            2,
+        )
+        .unwrap();
+        let sliced_cents = full_cents.slice(1, 2);
+        let full_vecs = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(Float32Array::from(vec![
+                88.0, 88.0, // skipped by slice(1, 3)
+                3.0, -1.0, // row 0
+                77.0, 77.0, // row 1 (outer list null, child values non-null)
+                -2.0, 0.5, // row 2
+            ])),
+            Some(NullBuffer::from(vec![true, true, false, true])),
+        )
+        .unwrap();
+        let sliced_vecs = full_vecs.slice(1, 3);
+        assert_eq!(sliced_vecs.values().null_count(), 0);
+        assert_eq!(sliced_vecs.null_count(), 1);
+        let part_ids = UInt32Array::from(vec![Some(0), Some(1), Some(1)]);
+        let batch = RecordBatch::try_from_iter([
+            (VECTOR_COLUMN, Arc::new(sliced_vecs.clone()) as ArrayRef),
+            (PART_ID_COLUMN, Arc::new(part_ids.clone()) as ArrayRef),
+        ])
+        .unwrap();
+        let tf = PartitionTransformer::new(sliced_cents, DistanceType::Dot, VECTOR_COLUMN)
+            .with_distance(true);
+        assert!(
+            tf.uses_fast_dot_distances(&sliced_vecs),
+            "sliced Float32 with outer-only list null must execute fast Dot kernel"
+        );
+        let out = tf.transform(&batch).unwrap();
+        let fast = out
+            .column_by_name(CENTROID_DIST_COLUMN)
+            .unwrap()
+            .as_primitive::<Float32Type>();
+        let generic = tf
+            .generic_distances_to_chosen_partitions(&sliced_vecs, &part_ids)
+            .unwrap();
+        for (row, expected) in generic.iter().enumerate() {
+            match expected {
+                Some(expected) => assert_eq!(fast.value(row).to_bits(), expected.to_bits()),
+                None => assert!(fast.is_null(row)),
+            }
+        }
+
+        // Child-null Float32 falls back to generic path and still matches bit-for-bit.
+        let child_null_vecs = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(3.0), Some(-1.0)]),
+                None,
+                Some(vec![Some(-2.0), Some(0.5)]),
+            ],
+            2,
+        );
+        assert!(child_null_vecs.values().null_count() > 0);
+        assert!(!tf.uses_fast_dot_distances(&child_null_vecs));
+        let child_null_batch = RecordBatch::try_from_iter([
+            (VECTOR_COLUMN, Arc::new(child_null_vecs.clone()) as ArrayRef),
+            (PART_ID_COLUMN, Arc::new(part_ids.clone()) as ArrayRef),
+        ])
+        .unwrap();
+        let child_null_out = tf.transform(&child_null_batch).unwrap();
+        let child_null_dists = child_null_out
+            .column_by_name(CENTROID_DIST_COLUMN)
+            .unwrap()
+            .as_primitive::<Float32Type>();
+        let child_null_generic = tf
+            .generic_distances_to_chosen_partitions(&child_null_vecs, &part_ids)
+            .unwrap();
+        for (row, expected) in child_null_generic.iter().enumerate() {
+            match expected {
+                Some(expected) => {
+                    assert_eq!(child_null_dists.value(row).to_bits(), expected.to_bits())
+                }
+                None => assert!(child_null_dists.is_null(row)),
+            }
+        }
+
+        // Sliced Float16 parity via fast kernel
+        let cents_f16 = FixedSizeListArray::try_new_from_values(
+            Float16Array::from(vec![
+                f16::from_f32(9.0),
+                f16::from_f32(9.0),
+                f16::from_f32(1.0),
+                f16::from_f32(-0.5),
+                f16::from_f32(0.25),
+                f16::from_f32(2.0),
+            ]),
+            2,
+        )
+        .unwrap()
+        .slice(1, 2);
+        let vecs_f16 = FixedSizeListArray::try_new_from_values(
+            Float16Array::from(vec![
+                f16::from_f32(8.0),
+                f16::from_f32(8.0),
+                f16::from_f32(2.0),
+                f16::from_f32(3.0),
+                f16::from_f32(-1.5),
+                f16::from_f32(0.5),
+            ]),
+            2,
+        )
+        .unwrap()
+        .slice(1, 2);
+        let pids_2 = UInt32Array::from(vec![Some(1), Some(0)]);
+        let batch_f16 = RecordBatch::try_from_iter([
+            (VECTOR_COLUMN, Arc::new(vecs_f16.clone()) as ArrayRef),
+            (PART_ID_COLUMN, Arc::new(pids_2.clone()) as ArrayRef),
+        ])
+        .unwrap();
+        let tf_f16 = PartitionTransformer::new(cents_f16, DistanceType::Dot, VECTOR_COLUMN)
+            .with_distance(true);
+        assert!(tf_f16.uses_fast_dot_distances(&vecs_f16));
+        let out_f16 = tf_f16.transform(&batch_f16).unwrap();
+        let fast_f16 = out_f16
+            .column_by_name(CENTROID_DIST_COLUMN)
+            .unwrap()
+            .as_primitive::<Float32Type>();
+        let generic_f16 = tf_f16
+            .generic_distances_to_chosen_partitions(&vecs_f16, &pids_2)
+            .unwrap();
+        for (row, expected) in generic_f16.iter().enumerate() {
+            assert_eq!(fast_f16.value(row).to_bits(), expected.unwrap().to_bits());
+        }
+
+        // Sliced Float64 parity via fast kernel
+        let cents_f64 = FixedSizeListArray::try_new_from_values(
+            Float64Array::from(vec![99.0, 99.0, 1.25, -0.75, 0.5, 3.0]),
+            2,
+        )
+        .unwrap()
+        .slice(1, 2);
+        let vecs_f64 = FixedSizeListArray::try_new_from_values(
+            Float64Array::from(vec![88.0, 88.0, 2.5, -1.0, 4.0, 0.25]),
+            2,
+        )
+        .unwrap()
+        .slice(1, 2);
+        let batch_f64 = RecordBatch::try_from_iter([
+            (VECTOR_COLUMN, Arc::new(vecs_f64.clone()) as ArrayRef),
+            (PART_ID_COLUMN, Arc::new(pids_2.clone()) as ArrayRef),
+        ])
+        .unwrap();
+        let tf_f64 = PartitionTransformer::new(cents_f64, DistanceType::Dot, VECTOR_COLUMN)
+            .with_distance(true);
+        assert!(tf_f64.uses_fast_dot_distances(&vecs_f64));
+        let out_f64 = tf_f64.transform(&batch_f64).unwrap();
+        let fast_f64 = out_f64
+            .column_by_name(CENTROID_DIST_COLUMN)
+            .unwrap()
+            .as_primitive::<Float32Type>();
+        let generic_f64 = tf_f64
+            .generic_distances_to_chosen_partitions(&vecs_f64, &pids_2)
+            .unwrap();
+        for (row, expected) in generic_f64.iter().enumerate() {
+            assert_eq!(fast_f64.value(row).to_bits(), expected.unwrap().to_bits());
+        }
+
+        // Int8 fallback (centroid Float32 vs vector Int8)
+        let cents_i8_f32 = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 2.0, -1.0, 0.5]),
+            2,
+        )
+        .unwrap();
+        let vecs_i8 =
+            FixedSizeListArray::try_new_from_values(Int8Array::from(vec![2i8, 3, -4, 2]), 2)
+                .unwrap();
+        let batch_i8 = RecordBatch::try_from_iter([
+            (VECTOR_COLUMN, Arc::new(vecs_i8.clone()) as ArrayRef),
+            (PART_ID_COLUMN, Arc::new(pids_2.clone()) as ArrayRef),
+        ])
+        .unwrap();
+        let tf_i8 = PartitionTransformer::new(cents_i8_f32, DistanceType::Dot, VECTOR_COLUMN)
+            .with_distance(true);
+        assert!(!tf_i8.uses_fast_dot_distances(&vecs_i8));
+        let out_i8 = tf_i8.transform(&batch_i8).unwrap();
+        let dist_i8 = out_i8
+            .column_by_name(CENTROID_DIST_COLUMN)
+            .unwrap()
+            .as_primitive::<Float32Type>();
+        let generic_i8 = tf_i8
+            .generic_distances_to_chosen_partitions(&vecs_i8, &pids_2)
+            .unwrap();
+        for (row, expected) in generic_i8.iter().enumerate() {
+            assert_eq!(dist_i8.value(row).to_bits(), expected.unwrap().to_bits());
+        }
+
+        // Out-of-range partition id error preserved
+        let bad_pids = UInt32Array::from(vec![Some(99), Some(0)]);
+        let bad_batch = RecordBatch::try_from_iter([
+            (VECTOR_COLUMN, Arc::new(vecs_f64) as ArrayRef),
+            (PART_ID_COLUMN, Arc::new(bad_pids) as ArrayRef),
+        ])
+        .unwrap();
+        let err = tf_f64.transform(&bad_batch).unwrap_err();
+        assert!(err.to_string().contains("out of range"), "{err}");
     }
 }

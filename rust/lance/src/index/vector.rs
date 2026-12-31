@@ -1404,6 +1404,7 @@ pub(crate) async fn build_distributed_vector_index(
                         update: None,
                         ivf: Some(ivf_model),
                         quantizer: None,
+                        dot_l2_assignment: Some(false),
                         vectors: VectorInput::Dataset,
                     },
                     Vec::new(),
@@ -1435,6 +1436,7 @@ pub(crate) async fn build_distributed_vector_index(
                         update: None,
                         ivf: Some(ivf_model),
                         quantizer: None,
+                        dot_l2_assignment: Some(false),
                         vectors: VectorInput::Dataset,
                     },
                     Vec::new(),
@@ -1493,6 +1495,7 @@ pub(crate) async fn build_distributed_vector_index(
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(global_pq),
+                            dot_l2_assignment: Some(false),
                             vectors: VectorInput::Dataset,
                         },
                         Vec::new(),
@@ -1531,6 +1534,7 @@ pub(crate) async fn build_distributed_vector_index(
                     update: None,
                     ivf: None,
                     quantizer: None,
+                    dot_l2_assignment: None,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -1572,6 +1576,7 @@ pub(crate) async fn build_distributed_vector_index(
                             update: None,
                             ivf: None,
                             quantizer: None,
+                            dot_l2_assignment: None,
                             vectors: VectorInput::Dataset,
                         },
                         Vec::new(),
@@ -1603,6 +1608,7 @@ pub(crate) async fn build_distributed_vector_index(
                             update: None,
                             ivf: None,
                             quantizer: None,
+                            dot_l2_assignment: None,
                             vectors: VectorInput::Dataset,
                         },
                         Vec::new(),
@@ -1652,6 +1658,7 @@ pub(crate) async fn build_distributed_vector_index(
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(global_pq),
+                    dot_l2_assignment: Some(false),
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -1694,6 +1701,7 @@ pub(crate) async fn build_distributed_vector_index(
                     update: None,
                     ivf: None,
                     quantizer: None,
+                    dot_l2_assignment: None,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -1736,6 +1744,7 @@ pub(crate) async fn build_distributed_vector_index(
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: None,
+                    dot_l2_assignment: Some(false),
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -1776,6 +1785,7 @@ pub(crate) async fn build_distributed_vector_index(
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: None,
+                    dot_l2_assignment: Some(false),
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -1950,6 +1960,7 @@ async fn build_vector_index_impl(
                         update: None,
                         ivf: None,
                         quantizer: None,
+                        dot_l2_assignment: None,
                         vectors: if train_only {
                             VectorInput::Prepared(Arc::new(
                                 lance_index::vector::v3::shuffler::EmptyReader,
@@ -1986,6 +1997,7 @@ async fn build_vector_index_impl(
                         update: None,
                         ivf: None,
                         quantizer: None,
+                        dot_l2_assignment: None,
                         vectors: if train_only {
                             VectorInput::Prepared(Arc::new(
                                 lance_index::vector::v3::shuffler::EmptyReader,
@@ -2070,6 +2082,7 @@ async fn build_vector_index_impl(
                             update: None,
                             ivf: None,
                             quantizer: None,
+                            dot_l2_assignment: None,
                             vectors: if train_only {
                                 VectorInput::Prepared(Arc::new(
                                     lance_index::vector::v3::shuffler::EmptyReader,
@@ -2115,6 +2128,7 @@ async fn build_vector_index_impl(
                     update: None,
                     ivf: None,
                     quantizer: None,
+                    dot_l2_assignment: None,
                     vectors: if train_only {
                         VectorInput::Prepared(Arc::new(
                             lance_index::vector::v3::shuffler::EmptyReader,
@@ -2159,6 +2173,7 @@ async fn build_vector_index_impl(
                     update: None,
                     ivf: None,
                     quantizer: None,
+                    dot_l2_assignment: None,
                     vectors: if train_only {
                         VectorInput::Prepared(Arc::new(
                             lance_index::vector::v3::shuffler::EmptyReader,
@@ -2203,6 +2218,7 @@ async fn build_vector_index_impl(
                             update: None,
                             ivf: None,
                             quantizer: None,
+                            dot_l2_assignment: None,
                             vectors: if train_only {
                                 VectorInput::Prepared(Arc::new(
                                     lance_index::vector::v3::shuffler::EmptyReader,
@@ -2239,6 +2255,7 @@ async fn build_vector_index_impl(
                             update: None,
                             ivf: None,
                             quantizer: None,
+                            dot_l2_assignment: None,
                             vectors: if train_only {
                                 VectorInput::Prepared(Arc::new(
                                     lance_index::vector::v3::shuffler::EmptyReader,
@@ -2289,6 +2306,7 @@ async fn build_vector_index_impl(
                     update: None,
                     ivf: None,
                     quantizer: None,
+                    dot_l2_assignment: None,
                     vectors: if train_only {
                         VectorInput::Prepared(Arc::new(
                             lance_index::vector::v3::shuffler::EmptyReader,
@@ -2337,6 +2355,7 @@ async fn build_vector_index_impl(
                     update: None,
                     ivf: None,
                     quantizer: None,
+                    dot_l2_assignment: None,
                     vectors: if train_only {
                         VectorInput::Prepared(Arc::new(
                             lance_index::vector::v3::shuffler::EmptyReader,
@@ -2383,6 +2402,7 @@ async fn build_vector_index_impl(
                     update: None,
                     ivf: None,
                     quantizer: None,
+                    dot_l2_assignment: None,
                     vectors: if train_only {
                         VectorInput::Prepared(Arc::new(
                             lance_index::vector::v3::shuffler::EmptyReader,
@@ -2434,6 +2454,7 @@ async fn build_vector_index_impl(
 
 /// Build a Vector Index incrementally using an existing index's IVF model and quantizer
 /// This creates a delta index that shares centroids with the source index
+#[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip(dataset, existing_index, frag_reuse_index))]
 pub(crate) async fn build_vector_index_incremental(
     dataset: &Dataset,
@@ -2441,6 +2462,7 @@ pub(crate) async fn build_vector_index_incremental(
     uuid: Uuid,
     params: &VectorIndexParams,
     existing_index: Arc<dyn VectorIndex>,
+    dot_l2_assignment: Option<bool>,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<VectorIndexBuildSummary> {
@@ -2519,6 +2541,7 @@ pub(crate) async fn build_vector_index_incremental(
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
+                    dot_l2_assignment: None,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -2547,6 +2570,7 @@ pub(crate) async fn build_vector_index_incremental(
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
+                    dot_l2_assignment: None,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -2577,6 +2601,7 @@ pub(crate) async fn build_vector_index_incremental(
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
+                    dot_l2_assignment: None,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -2606,6 +2631,7 @@ pub(crate) async fn build_vector_index_incremental(
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
+                    dot_l2_assignment: None,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -2615,6 +2641,8 @@ pub(crate) async fn build_vector_index_incremental(
         }
         // IVF_RQ
         (SubIndexType::Flat, QuantizationType::Rabit) => {
+            let dot_l2_assignment = dot_l2_assignment
+                .or_else(|| ivf::index_uses_dot_l2_assignment(existing_index.as_ref()));
             let summary = build_ivf_index(
                 &BuildOptions::<FlatIndex, RabitQuantizer> {
                     transpose_codes: !params.skip_transpose,
@@ -2636,6 +2664,7 @@ pub(crate) async fn build_vector_index_incremental(
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
+                    dot_l2_assignment,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -2674,6 +2703,7 @@ pub(crate) async fn build_vector_index_incremental(
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
+                            dot_l2_assignment: None,
                             vectors: VectorInput::Dataset,
                         },
                         Vec::new(),
@@ -2702,6 +2732,7 @@ pub(crate) async fn build_vector_index_incremental(
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
+                            dot_l2_assignment: None,
                             vectors: VectorInput::Dataset,
                         },
                         Vec::new(),
@@ -2730,6 +2761,7 @@ pub(crate) async fn build_vector_index_incremental(
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
+                            dot_l2_assignment: None,
                             vectors: VectorInput::Dataset,
                         },
                         Vec::new(),
@@ -2758,6 +2790,7 @@ pub(crate) async fn build_vector_index_incremental(
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
+                            dot_l2_assignment: None,
                             vectors: VectorInput::Dataset,
                         },
                         Vec::new(),
@@ -2786,6 +2819,7 @@ pub(crate) async fn build_vector_index_incremental(
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
+                            dot_l2_assignment: None,
                             vectors: VectorInput::Dataset,
                         },
                         Vec::new(),
@@ -3176,6 +3210,7 @@ pub async fn initialize_vector_index(
     let (sub_index_type, quantization_type) = source_vector_index.sub_index_type();
     let ivf_params = derive_ivf_params(ivf_model);
 
+    let mut source_raw_query_rq_dot = false;
     let params = match (sub_index_type, quantization_type) {
         (SubIndexType::Flat, QuantizationType::Flat)
         | (SubIndexType::Flat, QuantizationType::FlatBin) => {
@@ -3193,6 +3228,9 @@ pub async fn initialize_vector_index(
         }
         (SubIndexType::Flat, QuantizationType::Rabit) => {
             let rabit_quantizer: RabitQuantizer = quantizer.try_into()?;
+            source_raw_query_rq_dot = metric_type == MetricType::Dot
+                && rabit_quantizer.metadata_ref().query_estimator
+                    == lance_index::vector::bq::storage::RabitQueryEstimator::RawQuery;
             let rabit_params = derive_rabit_params(&rabit_quantizer);
             VectorIndexParams::with_ivf_rq_params(metric_type, ivf_params, rabit_params)
         }
@@ -3248,12 +3286,18 @@ pub async fn initialize_vector_index(
         .open_frag_reuse_index(&NoOpMetricsCollector)
         .await?;
 
+    let source_dot_l2_assignment = Some(
+        source_raw_query_rq_dot
+            && ivf::index_uses_dot_l2_assignment(source_vector_index.as_ref()).unwrap_or(false),
+    );
+
     let summary = build_vector_index_incremental(
         target_dataset,
         column_name,
         new_uuid,
         &params,
         source_vector_index,
+        source_dot_l2_assignment,
         frag_reuse_index,
         noop_progress(),
     )

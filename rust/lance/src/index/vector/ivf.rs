@@ -12,7 +12,7 @@ use super::{
     pq::{PQIndex, build_pq_model},
     utils::{
         copy_valid_fsl_rows, field_path_is_nullable, filter_finite_training_data,
-        get_column_from_batch, maybe_sample_ivf_training_data, sample_unseen_training_data,
+        get_column_from_batch, maybe_sample_ivf_training_data,
     },
 };
 use super::{
@@ -147,6 +147,23 @@ pub(crate) mod compaction_model;
 pub(crate) mod compatibility;
 mod coreset_algo;
 pub(crate) mod descriptor;
+mod dot_adaptive;
+#[cfg(not(test))]
+use dot_adaptive::streaming_step_seed;
+pub(crate) use dot_adaptive::{
+    DOT_ADAPTIVE_L2_MIN_NORM_CV, IVF_DOT_L2_ASSIGNMENT_METADATA_KEY, compute_vector_norm_cv,
+    index_uses_dot_l2_assignment, ivf_matches_rq_existing_sources,
+    resolve_reopened_dot_l2_assignment,
+};
+use dot_adaptive::{
+    StreamingCoresetPassOutcome, StreamingCoresetSampleSchedule, StreamingDotCvAccumulator,
+    StreamingIvfPassOutcome, compact_fsl_if_sparse, next_streaming_pass_seed,
+    peek_initial_streaming_coreset_dot_l2, sample_ivf_training_chunk, should_use_dot_adaptive_l2,
+};
+#[cfg(test)]
+pub(crate) use dot_adaptive::{
+    TEST_STREAMING_DOT_ADAPTIVE_SEED, has_non_unit_centroids, streaming_step_seed,
+};
 pub mod io;
 mod partition_serde;
 mod retention;
@@ -542,6 +559,7 @@ enum VectorModelMismatch {
     StorageFormat,
     IvfCentroids,
     QuantizerMetadata,
+    AssignmentPolicy,
 }
 
 pub(super) fn vector_index_dimension(index: &dyn VectorIndex) -> usize {
@@ -573,6 +591,7 @@ fn vector_model_mismatch(indices: &[Arc<dyn VectorIndex>]) -> Option<VectorModel
     let first = indices.first()?;
     let first_centroids = first.ivf_model().centroids_array();
     let first_quantizer = first.quantizer();
+    let first_dot_l2 = index_uses_dot_l2_assignment(first.as_ref());
 
     for index in indices.iter().skip(1) {
         if first.as_any().type_id() != index.as_any().type_id() {
@@ -590,6 +609,9 @@ fn vector_model_mismatch(indices: &[Arc<dyn VectorIndex>]) -> Option<VectorModel
 
         if !shared_quantizer_model(&first_quantizer, &index.quantizer()) {
             return Some(VectorModelMismatch::QuantizerMetadata);
+        }
+        if first_dot_l2 != index_uses_dot_l2_assignment(index.as_ref()) {
+            return Some(VectorModelMismatch::AssignmentPolicy);
         }
     }
 
@@ -707,6 +729,9 @@ pub(super) fn validate_shared_vector_model(
         ))),
         Some(VectorModelMismatch::QuantizerMetadata) => Err(Error::index(format!(
             "{operation}: vector index segments do not share quantizer metadata"
+        ))),
+        Some(VectorModelMismatch::AssignmentPolicy) => Err(Error::index(format!(
+            "{operation}: vector index segments do not share IVF dot L2 assignment policy"
         ))),
         None => Ok(()),
     }
@@ -987,6 +1012,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
         update: None,
         ivf: Some(ivf.clone()),
         quantizer: Some(quantizer),
+        dot_l2_assignment: None,
         vectors,
     };
     prepare_ivf_model(&build_options, &mut input, &existing_sources).await?;
@@ -1016,6 +1042,8 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
             // Refresh only sources the normal policy actually merges. Resolve
             // partitions again from current values: an overlay can move a row
             // between kept and removed partitions of the first join plan.
+            // Preserve `input.dot_l2_assignment` (already resolved from the
+            // reopened pre-update `ivf` model) across clearing `existing_sources`.
             refresh_merge_input(&build_options, &mut input, &coverage).await?;
             existing_sources.clear();
             input.ivf = Some(ivf);
@@ -1858,15 +1886,28 @@ pub(crate) enum IvfTraining {
     /// A caller training a standalone model needs its loss over the sample.
     Standalone,
     /// The index shuffle measures loss over every row. Training can skip
-    /// that extra pass and use the build's pairwise f32 L2 reduction.
-    IndexBuild(F32L2Kernel),
+    /// that extra pass, use the build's pairwise f32 L2 reduction, and
+    /// optionally switch high-norm-CV Dot training to L2 for `Flat + RQ(RawQuery)`.
+    IndexBuild {
+        f32_l2: F32L2Kernel,
+        dot_adaptive_l2: bool,
+    },
 }
 
 impl IvfTraining {
     fn f32_l2(self) -> F32L2Kernel {
         match self {
             Self::Standalone => F32L2Kernel::Standard,
-            Self::IndexBuild(kernel) => kernel,
+            Self::IndexBuild { f32_l2, .. } => f32_l2,
+        }
+    }
+
+    fn dot_adaptive_l2(self) -> bool {
+        match self {
+            Self::Standalone => false,
+            Self::IndexBuild {
+                dot_adaptive_l2, ..
+            } => dot_adaptive_l2,
         }
     }
 }
@@ -1874,7 +1915,6 @@ impl IvfTraining {
 /// [`build_ivf_model`] that measures the training loss only when
 /// the caller requests it. Streaming training always reports its loss.
 #[allow(clippy::too_many_arguments)]
-#[instrument(level = "debug", skip_all, name = "build_ivf_model")]
 pub(crate) async fn build_ivf_model_with_options(
     dataset: &Dataset,
     column: &str,
@@ -1885,8 +1925,36 @@ pub(crate) async fn build_ivf_model_with_options(
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
     training: IvfTraining,
 ) -> Result<IvfModel> {
-    // Checked before supplied centroids skip training, so the request is
-    // rejected either way.
+    build_ivf_model_with_options_and_dot_policy(
+        dataset,
+        column,
+        dim,
+        metric_type,
+        params,
+        fragment_ids,
+        progress,
+        training,
+    )
+    .await
+    .map(|(model, _)| model)
+}
+
+/// Like [`build_ivf_model_with_options`], also returning whether adaptive L2
+/// centroid training was used for a `Dot` index build.
+#[allow(clippy::too_many_arguments)]
+#[instrument(level = "debug", skip_all, name = "build_ivf_model")]
+pub(crate) async fn build_ivf_model_with_options_and_dot_policy(
+    dataset: &Dataset,
+    column: &str,
+    dim: usize,
+    metric_type: MetricType,
+    params: &IvfBuildParams,
+    fragment_ids: Option<&[u32]>,
+    progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    training: IvfTraining,
+) -> Result<(IvfModel, bool)> {
+    // Checked before supplied centroids skip training and before any internal
+    // Dot -> L2 adaptive switch, so metric validation stays exact.
     params
         .kmeans_algorithm
         .validate_metric(metric_type, "IVF")?;
@@ -1901,7 +1969,7 @@ pub(crate) async fn build_ivf_model_with_options(
                 num_partitions * dim,
             )));
         }
-        return Ok(IvfModel::new(centroids.clone(), None));
+        return Ok((IvfModel::new(centroids.clone(), None), false));
     }
     let sample_size_hint = num_partitions * params.sample_rate;
 
@@ -1931,7 +1999,7 @@ pub(crate) async fn build_ivf_model_with_options(
                 num_partitions * streaming_sample_rate
             );
             let start = std::time::Instant::now();
-            let ivf = train_streaming_ivf_model(
+            let (ivf, dot_l2_used) = train_streaming_ivf_model(
                 dataset,
                 column,
                 dim,
@@ -1940,13 +2008,14 @@ pub(crate) async fn build_ivf_model_with_options(
                 fragment_ids,
                 progress,
                 training.f32_l2(),
+                training.dot_adaptive_l2(),
             )
             .await?;
             info!(
                 "Trained streaming IVF model in {:02} seconds",
                 start.elapsed().as_secs_f32()
             );
-            return Ok(ivf);
+            return Ok((ivf, dot_l2_used));
         }
     }
 
@@ -1961,8 +2030,14 @@ pub(crate) async fn build_ivf_model_with_options(
         "Finished loading training data in {:02} seconds",
         start.elapsed().as_secs_f32()
     );
-    train_ivf_model_from_sample_with_options(training_data, metric_type, params, progress, training)
-        .await
+    train_ivf_model_from_sample_with_options_and_dot_policy(
+        training_data,
+        metric_type,
+        params,
+        progress,
+        training,
+    )
+    .await
 }
 
 /// Train an in-memory IVF model from caller-supplied vector samples.
@@ -2007,7 +2082,7 @@ pub async fn train_ivf_model_from_sample(
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IvfModel> {
     lance_index::resources::admission::check_unscoped_index_build("IVF sample training")?;
-    train_ivf_model_from_sample_with_options(
+    train_ivf_model_from_sample_with_options_and_dot_policy(
         training_data,
         metric_type,
         params,
@@ -2015,15 +2090,16 @@ pub async fn train_ivf_model_from_sample(
         IvfTraining::Standalone,
     )
     .await
+    .map(|(model, _)| model)
 }
 
-async fn train_ivf_model_from_sample_with_options(
+async fn train_ivf_model_from_sample_with_options_and_dot_policy(
     training_data: FixedSizeListArray,
     metric_type: MetricType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
     training: IvfTraining,
-) -> Result<IvfModel> {
+) -> Result<(IvfModel, bool)> {
     let num_partitions = params.num_partitions.filter(|&k| k > 0).ok_or_else(|| {
         Error::invalid_input(format!(
             "num_partitions must be set and positive when training from samples, got {:?}",
@@ -2123,6 +2199,19 @@ async fn train_ivf_model_from_sample_with_options(
     // Normalization can produce non-finite values, so filter after preprocessing.
     let training_data = filter_finite_training_data(training_data)?;
 
+    let (mt, dot_l2_used) = if training.dot_adaptive_l2()
+        && mt == MetricType::Dot
+        && should_use_dot_adaptive_l2(compute_vector_norm_cv(&training_data))
+    {
+        info!(
+            "Switching IVF_RQ Dot centroid training to L2 (norm_cv > {})",
+            DOT_ADAPTIVE_L2_MIN_NORM_CV
+        );
+        (MetricType::L2, true)
+    } else {
+        (mt, false)
+    };
+
     info!("Start to train IVF model");
     let start = std::time::Instant::now();
     let ivf = train_ivf_model(
@@ -2138,7 +2227,7 @@ async fn train_ivf_model_from_sample_with_options(
         "Trained IVF model in {:02} seconds",
         start.elapsed().as_secs_f32()
     );
-    Ok(ivf)
+    Ok((ivf, dot_l2_used))
 }
 
 async fn build_ivf_model_and_pq(
@@ -3314,6 +3403,16 @@ async fn write_root_vector_index_from_auxiliary(
             v2_writer.add_schema_metadata("lance:flat", meta_vec_json);
         }
 
+        if idx_meta.index_type == "IVF_RQ"
+            && meta
+                .file_schema
+                .metadata
+                .get(IVF_DOT_L2_ASSIGNMENT_METADATA_KEY)
+                .is_some_and(|v| v == "true")
+        {
+            v2_writer.add_schema_metadata(IVF_DOT_L2_ASSIGNMENT_METADATA_KEY, "true");
+        }
+
         let empty_batch = RecordBatch::new_empty(arrow_schema);
         v2_writer.write_batch(&empty_batch).await?;
     }
@@ -3731,7 +3830,7 @@ where
                     )?;
                     Some(kmeans.compute_loss(&training_data)?)
                 }
-                IvfTraining::IndexBuild(_) => None,
+                IvfTraining::IndexBuild { .. } => None,
             };
             Ok(IvfModel::new(
                 FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
@@ -3743,41 +3842,6 @@ where
     drop(progress_tx);
     progress_worker.await??;
     model
-}
-
-/// Given `drawn_offsets`, the chunk takes only rows absent from that set and
-/// stops drawing once the set holds the paired number of offsets.
-async fn sample_ivf_training_chunk(
-    dataset: &Dataset,
-    column: &str,
-    sample_size_hint: usize,
-    metric_type: MetricType,
-    fragment_ids: Option<&[u32]>,
-    drawn_offsets: Option<(&Arc<Mutex<RoaringTreemap>>, usize)>,
-) -> Result<(FixedSizeListArray, MetricType)> {
-    let training_data = match drawn_offsets {
-        Some((drawn_offsets, max_drawn)) => {
-            sample_unseen_training_data(
-                dataset,
-                column,
-                sample_size_hint,
-                fragment_ids,
-                drawn_offsets.clone(),
-                max_drawn,
-            )
-            .await?
-        }
-        None => {
-            maybe_sample_ivf_training_data(dataset, column, sample_size_hint, fragment_ids).await?
-        }
-    };
-    let (training_data, mt) = if metric_type == MetricType::Cosine {
-        let training_data = normalize_fsl_owned(training_data)?;
-        (training_data, MetricType::L2)
-    } else {
-        (training_data, metric_type)
-    };
-    Ok((filter_finite_training_data(training_data)?, mt))
 }
 
 #[derive(Debug, Clone)]
@@ -4276,6 +4340,13 @@ fn prepare_streaming_coreset_sample<T: StreamingKMeansArrowType>(
     Ok(prepared)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_STREAMING_CORESET_ROWS_REQUESTED: Arc<std::sync::atomic::AtomicUsize>;
+}
+
+type StreamingCoresetChunk = (usize, usize, FixedSizeListArray, MetricType);
+
 struct StreamingCoresetTrainingRequest<'a> {
     dataset: &'a Dataset,
     column: &'a str,
@@ -4284,6 +4355,10 @@ struct StreamingCoresetTrainingRequest<'a> {
     params: &'a IvfBuildParams,
     fragment_ids: Option<&'a [u32]>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    schedule: StreamingCoresetSampleSchedule<'a>,
+    buffered_chunks: std::collections::VecDeque<StreamingCoresetChunk>,
+    verify_dot_l2: Option<bool>,
+    prior_pass_rows_requested: usize,
 }
 
 /// Metric-specific behavior for streaming coreset training.
@@ -4300,7 +4375,7 @@ trait StreamingKMeansMetricPolicy: Send + Sync {
     async fn train_coreset_ivf_model(
         &self,
         request: StreamingCoresetTrainingRequest<'_>,
-    ) -> Result<IvfModel>;
+    ) -> Result<StreamingCoresetPassOutcome>;
 
     fn validate_sample_metric(&self, metric_type: MetricType) -> Result<()> {
         if metric_type == self.metric_type() {
@@ -4389,7 +4464,7 @@ impl StreamingKMeansMetricPolicy for L2MetricPolicy {
     async fn train_coreset_ivf_model(
         &self,
         request: StreamingCoresetTrainingRequest<'_>,
-    ) -> Result<IvfModel> {
+    ) -> Result<StreamingCoresetPassOutcome> {
         train_streaming_float_coreset_ivf_model(request, self).await
     }
 }
@@ -4427,7 +4502,7 @@ impl StreamingKMeansMetricPolicy for DotMetricPolicy {
     async fn train_coreset_ivf_model(
         &self,
         request: StreamingCoresetTrainingRequest<'_>,
-    ) -> Result<IvfModel> {
+    ) -> Result<StreamingCoresetPassOutcome> {
         train_streaming_float_coreset_ivf_model(request, self).await
     }
 
@@ -4498,7 +4573,7 @@ impl StreamingKMeansMetricPolicy for HammingMetricPolicy {
     async fn train_coreset_ivf_model(
         &self,
         request: StreamingCoresetTrainingRequest<'_>,
-    ) -> Result<IvfModel> {
+    ) -> Result<StreamingCoresetPassOutcome> {
         train_streaming_coreset_ivf_model_with_algorithm(request, &HammingCoresetAlgorithm).await
     }
 }
@@ -4773,6 +4848,7 @@ async fn refine_streaming_kmeans_with_resampling<T: StreamingKMeansArrowType>(
                 metric_type,
                 fragment_ids,
                 None,
+                None,
             )
             .await?;
             metric_policy.validate_sample_metric(mt)?;
@@ -4868,6 +4944,7 @@ async fn refine_streaming_hamming_kmodes_with_resampling(
                 step_sample_size,
                 DistanceType::Hamming,
                 fragment_ids,
+                None,
                 None,
             )
             .await?;
@@ -5779,24 +5856,75 @@ async fn train_streaming_coreset_ivf_model(
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
     f32_l2: F32L2Kernel,
-) -> Result<IvfModel> {
-    streaming_kmeans_metric_policy(metric_type, f32_l2)?
-        .train_coreset_ivf_model(StreamingCoresetTrainingRequest {
+    dot_adaptive_l2: bool,
+) -> Result<(IvfModel, bool)> {
+    let num_partitions = params.num_partitions.unwrap_or(32);
+    let total_sample_rate = params.sample_rate;
+    let adaptive = dot_adaptive_l2 && metric_type == MetricType::Dot;
+    let pass_seed = adaptive.then(next_streaming_pass_seed);
+    let mut forced_dot_l2: Option<bool> = (!adaptive).then_some(false);
+    let mut prior_pass_rows_requested = 0usize;
+
+    loop {
+        let mut schedule = StreamingCoresetSampleSchedule::new(
             dataset,
             column,
-            dimension,
-            metric_type,
-            params,
+            num_partitions,
+            total_sample_rate,
             fragment_ids,
-            progress,
-        })
-        .await
+            pass_seed,
+        )
+        .await?;
+        let mut buffered_chunks = std::collections::VecDeque::new();
+        let (effective_metric, dot_l2, verify_dot_l2) = match forced_dot_l2 {
+            None => {
+                let (m, use_l2) = peek_initial_streaming_coreset_dot_l2(
+                    dataset,
+                    column,
+                    fragment_ids,
+                    num_partitions,
+                    params.streaming_sample_rate.unwrap(),
+                    &mut schedule,
+                    &mut buffered_chunks,
+                )
+                .await?;
+                (m, use_l2, Some(use_l2))
+            }
+            Some(true) => (MetricType::L2, true, None),
+            Some(false) => (metric_type, false, None),
+        };
+        match streaming_kmeans_metric_policy(effective_metric, f32_l2)?
+            .train_coreset_ivf_model(StreamingCoresetTrainingRequest {
+                dataset,
+                column,
+                dimension,
+                metric_type: effective_metric,
+                params,
+                fragment_ids,
+                progress: progress.clone(),
+                schedule,
+                buffered_chunks,
+                verify_dot_l2,
+                prior_pass_rows_requested,
+            })
+            .await?
+        {
+            StreamingCoresetPassOutcome::Trained(model) => return Ok((model, dot_l2)),
+            StreamingCoresetPassOutcome::ReplayWithMetric {
+                dot_l2,
+                rows_requested,
+            } => {
+                forced_dot_l2 = Some(dot_l2);
+                prior_pass_rows_requested = rows_requested;
+            }
+        }
+    }
 }
 
 async fn train_streaming_float_coreset_ivf_model<P>(
     request: StreamingCoresetTrainingRequest<'_>,
     metric_policy: &P,
-) -> Result<IvfModel>
+) -> Result<StreamingCoresetPassOutcome>
 where
     P: StreamingFloatKMeansMetricPolicy<Float32Type>
         + StreamingFloatKMeansMetricPolicy<Float64Type>,
@@ -5827,7 +5955,7 @@ where
 async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlgorithm>(
     request: StreamingCoresetTrainingRequest<'_>,
     algorithm: &A,
-) -> Result<IvfModel> {
+) -> Result<StreamingCoresetPassOutcome> {
     let StreamingCoresetTrainingRequest {
         dataset,
         column,
@@ -5836,44 +5964,18 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
         params,
         fragment_ids,
         progress,
+        mut schedule,
+        mut buffered_chunks,
+        verify_dot_l2,
+        prior_pass_rows_requested,
     } = request;
     let metric_policy = algorithm.metric_policy();
     let num_partitions = params.num_partitions.unwrap_or(32);
     let streaming_sample_rate = params.streaming_sample_rate.unwrap();
     let total_sample_rate = params.sample_rate;
-    let mut remaining_sample_rate = total_sample_rate;
     let mut max_training_vectors = 0;
     let mut total_training_vectors = 0;
-    let fixed_sampler = if fragment_ids.is_none() {
-        FixedIvfTrainingSampler::try_new(dataset, column)?
-    } else {
-        None
-    };
-    let selection_rows = match fragment_ids {
-        Some(fragment_ids) => dataset.count_rows_in_fragments(fragment_ids).await?,
-        None => dataset.count_rows(None).await?,
-    };
-    let requested_rows = num_partitions * total_sample_rate;
-    let fixed_sample_ranges = fixed_sampler.as_ref().map(|sampler| {
-        generate_fixed_training_ranges(
-            selection_rows,
-            selection_rows.min(requested_rows),
-            dataset.table_state.storage.as_ref().block_size(),
-            sampler.byte_width,
-        )
-    });
-    // A row sampled by two steps can end up as two identical summaries, which
-    // the final k-means cannot split, so resampled steps skip drawn rows.
-    // Multivector columns, whose rows hold many vectors, keep independent draws.
-    let drawn_offsets = (fixed_sampler.is_none()
-        && matches!(
-            get_vector_type(dataset.schema(), column)?.0,
-            DataType::FixedSizeList(_, _)
-        ))
-    .then(|| Arc::new(Mutex::new(RoaringTreemap::new())));
-    let independent_steps = fixed_sampler.is_none() && drawn_offsets.is_none();
-    let mut sample_offset = 0;
-    let mut requested_read = 0;
+    let mut cv_stats = StreamingDotCvAccumulator::default();
 
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<u64>();
     let progress_worker = {
@@ -5918,47 +6020,35 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
             ))
         };
         let mut step = 0;
-        while remaining_sample_rate > 0 {
-            let step_sample_rate = remaining_sample_rate.min(streaming_sample_rate);
-            remaining_sample_rate -= step_sample_rate;
-            let step_sample_size = num_partitions * step_sample_rate;
-            requested_read += step_sample_size;
+        while let Some((step_sample_rate, step_sample_size, training_data, sampled_metric)) =
+            if let Some(chunk) = buffered_chunks.pop_front() {
+                Some(chunk)
+            } else {
+                schedule
+                    .next_chunk(
+                        dataset,
+                        column,
+                        metric_type,
+                        fragment_ids,
+                        num_partitions,
+                        streaming_sample_rate,
+                    )
+                    .await?
+            }
+        {
             step += 1;
             info!(
                 "Streaming coreset IVF training for metric {}: step {}, sample_rate={}, sample_size={}",
                 metric_type, step, step_sample_rate, step_sample_size
             );
-
-            let (training_data, sampled_metric) = if let (Some(sample_ranges), Some(sampler)) =
-                (&fixed_sample_ranges, &fixed_sampler)
+            if verify_dot_l2.is_some()
+                || (cfg!(debug_assertions) && prior_pass_rows_requested > 0)
             {
-                // Each step reads its share of the planned rows, so a selection
-                // smaller than the requested sample still reaches every step.
-                let chunk_end = (requested_read as u128 * sample_ranges.num_rows() as u128
-                    / requested_rows as u128) as usize;
-                let ranges = sample_ranges.chunk(sample_offset, chunk_end - sample_offset);
-                sample_offset += ranges.iter().map(range_len).sum::<usize>();
-                sampler.sample_ranges(&ranges, metric_type).await?
-            } else {
-                // Each step draws at most its share of the selection, nulls
-                // included, so nulls cannot leave the later steps short of rows.
-                let max_drawn = (requested_read as u128 * selection_rows as u128
-                    / requested_rows as u128) as usize;
-                sample_ivf_training_chunk(
-                    dataset,
-                    column,
-                    step_sample_size,
-                    metric_type,
-                    fragment_ids,
-                    drawn_offsets
-                        .as_ref()
-                        .map(|drawn_offsets| (drawn_offsets, max_drawn)),
-                )
-                .await?
-            };
+                cv_stats.observe(&training_data);
+            }
             let training_data = algorithm.prepare_sample(training_data, sampled_metric)?;
             // Independent draws can repeat rows, so each must cover the partitions
-            if independent_steps && training_data.len() < num_partitions {
+            if schedule.independent_steps && training_data.len() < num_partitions {
                 return Err(not_enough_vectors(training_data.len()));
             }
 
@@ -6000,6 +6090,25 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
             return Err(not_enough_vectors(total_training_vectors));
         }
 
+        if let Some(speculated_l2) = verify_dot_l2 {
+            let (exact_cv, exact_use_l2) = cv_stats.decide();
+            if exact_use_l2 != speculated_l2 {
+                info!(
+                    "Replaying streaming coreset IVF_RQ Dot training with {} after full-sample exact CV verification (norm_cv={exact_cv:.4}, speculated_l2={speculated_l2})",
+                    if exact_use_l2 { "L2" } else { "Dot" }
+                );
+                return Ok((
+                    StreamingCoresetPassOutcome::ReplayWithMetric {
+                        dot_l2: exact_use_l2,
+                        rows_requested: schedule.rows_requested,
+                    },
+                    0,
+                ));
+            }
+        } else if cfg!(debug_assertions) && prior_pass_rows_requested > 0 {
+            cv_stats.assert_replay_matches(metric_type == MetricType::L2);
+        }
+
         let coreset_len = algorithm.coreset_len(&coreset);
         let mut centroids = algorithm.train_centroids(
             coreset,
@@ -6013,34 +6122,34 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
                 "Running {} streaming raw-vector refinement pass(es) for metric {}",
                 params.streaming_refine_passes, metric_type
             );
-            centroids =
-                if let (Some(sample_ranges), Some(sampler)) = (&fixed_sample_ranges, &fixed_sampler)
-                {
-                    algorithm
-                        .refine_with_sampler(
-                            sampler,
-                            num_partitions * streaming_sample_rate,
-                            sample_ranges,
-                            &centroids,
-                            params.streaming_refine_passes,
-                            on_progress.clone(),
-                        )
-                        .await?
-                } else {
-                    algorithm
-                        .refine_with_resampling(
-                            dataset,
-                            column,
-                            total_sample_rate,
-                            streaming_sample_rate,
-                            num_partitions,
-                            &centroids,
-                            fragment_ids,
-                            params.streaming_refine_passes,
-                            on_progress.clone(),
-                        )
-                        .await?
-                };
+            centroids = if let (Some(sample_ranges), Some(sampler)) =
+                (&schedule.fixed_sample_ranges, &schedule.fixed_sampler)
+            {
+                algorithm
+                    .refine_with_sampler(
+                        sampler,
+                        num_partitions * streaming_sample_rate,
+                        sample_ranges,
+                        &centroids,
+                        params.streaming_refine_passes,
+                        on_progress.clone(),
+                    )
+                    .await?
+            } else {
+                algorithm
+                    .refine_with_resampling(
+                        dataset,
+                        column,
+                        total_sample_rate,
+                        streaming_sample_rate,
+                        num_partitions,
+                        &centroids,
+                        fragment_ids,
+                        params.streaming_refine_passes,
+                        on_progress.clone(),
+                    )
+                    .await?
+            };
         }
 
         // Float16 samples are widened for coreset training, but residuals and
@@ -6050,11 +6159,40 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
             centroids = FixedSizeListArray::try_new_from_values(values, dimension as i32)?;
         }
 
-        Ok((IvfModel::new(centroids, None), coreset_len))
+        let max_budget = if let Some(sample_ranges) = &schedule.fixed_sample_ranges {
+            sample_ranges.num_rows()
+        } else {
+            schedule.selection_rows
+        };
+        debug_assert!(
+            schedule.independent_steps || schedule.rows_requested <= max_budget,
+            "streaming coreset exceeded per-pass sample budget: {} > {}",
+            schedule.rows_requested,
+            max_budget
+        );
+        debug_assert!(
+            schedule.independent_steps || total_training_vectors <= schedule.requested_rows,
+            "streaming coreset sampled more valid vectors than requested: {} > {}",
+            total_training_vectors,
+            schedule.requested_rows
+        );
+        let _ = prior_pass_rows_requested;
+        #[cfg(test)]
+        let _ = TEST_STREAMING_CORESET_ROWS_REQUESTED.try_with(|slot| {
+            slot.store(
+                prior_pass_rows_requested + schedule.rows_requested,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        });
+
+        Ok((
+            StreamingCoresetPassOutcome::Trained(IvfModel::new(centroids, None)),
+            coreset_len,
+        ))
     }
     .await;
 
-    let (ivf_model, coreset_len) = finish_streaming_ivf_training(
+    let (outcome, coreset_len) = finish_streaming_ivf_training(
         training_result,
         progress_tx,
         on_progress,
@@ -6063,12 +6201,14 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
     )
     .await?;
 
-    info!(
-        "Streaming coreset IVF for metric {} sampled {} vectors total; max in-memory training vectors per step: {}; coreset summaries: {}",
-        metric_type, total_training_vectors, max_training_vectors, coreset_len
-    );
+    if matches!(outcome, StreamingCoresetPassOutcome::Trained(_)) {
+        info!(
+            "Streaming coreset IVF for metric {} sampled {} vectors total; max in-memory training vectors per step: {}; coreset summaries: {}",
+            metric_type, total_training_vectors, max_training_vectors, coreset_len
+        );
+    }
 
-    Ok(ivf_model)
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6081,7 +6221,8 @@ async fn train_streaming_ivf_model(
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
     f32_l2: F32L2Kernel,
-) -> Result<IvfModel> {
+    dot_adaptive_l2: bool,
+) -> Result<(IvfModel, bool)> {
     let num_partitions = params.num_partitions.unwrap_or(32);
     if num_partitions > 256 {
         return train_streaming_coreset_ivf_model(
@@ -6093,173 +6234,220 @@ async fn train_streaming_ivf_model(
             fragment_ids,
             progress,
             f32_l2,
+            dot_adaptive_l2,
         )
         .await;
     }
     let streaming_sample_rate = params.streaming_sample_rate.unwrap();
     let total_sample_rate = params.sample_rate;
-    let mut remaining_sample_rate = total_sample_rate;
-    let mut centroids = params.centroids.clone();
-    let mut max_training_vectors = 0;
-    let mut total_training_vectors = 0;
     let selection_rows = match fragment_ids {
         Some(fragment_ids) => dataset.count_rows_in_fragments(fragment_ids).await?,
         None => dataset.count_rows(None).await?,
     };
     let requested_rows = num_partitions.saturating_mul(total_sample_rate).max(1);
-    let drawn_offsets = matches!(
+    let is_fsl = matches!(
         get_vector_type(dataset.schema(), column)?.0,
         DataType::FixedSizeList(_, _)
-    )
-    .then(|| Arc::new(Mutex::new(RoaringTreemap::new())));
-
-    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<u64>();
-    let progress_worker = {
-        let progress = progress.clone();
-        lance_core::utils::tokio::spawn(async move {
-            while let Some(iter) = progress_rx.recv().await {
-                progress.stage_progress("train_ivf", iter).await?;
-            }
-            Result::Ok(())
-        })
-    };
-
-    let on_progress: Arc<dyn Fn(u32, u32) + Send + Sync> = {
-        let progress_tx = progress_tx.clone();
-        let cumulative_iters = std::sync::atomic::AtomicU64::new(0);
-        Arc::new(move |_iter: u32, _max_iters: u32| {
-            let total = cumulative_iters.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let _ = progress_tx.send(total);
-        })
-    };
-
-    let training_result = async {
-        let mut step = 0;
-        let mut requested_read = 0usize;
-        let mut has_trained = false;
-        let mut pending_initial: Vec<FixedSizeListArray> = Vec::new();
-        let mut pending_initial_rows = 0usize;
-        while remaining_sample_rate > 0 {
-            // Divide remaining rate evenly across the remaining steps so a small
-            // remainder cannot starve the final step down to 1 row per centroid.
-            let remaining_steps = remaining_sample_rate.div_ceil(streaming_sample_rate);
-            let step_sample_rate = remaining_sample_rate.div_ceil(remaining_steps);
-            let step_sample_size = num_partitions * step_sample_rate;
-            remaining_sample_rate -= step_sample_rate;
-            requested_read = requested_read.saturating_add(step_sample_size);
-            step += 1;
-            info!(
-                "Streaming IVF training: step {}, sample_rate={}, sample_size={}",
-                step, step_sample_rate, step_sample_size
-            );
-
-            let max_drawn = (requested_read as u128 * selection_rows as u128
-                / requested_rows as u128) as usize;
-            let (training_data, mt) = sample_ivf_training_chunk(
-                dataset,
-                column,
-                step_sample_size,
-                metric_type,
-                fragment_ids,
-                drawn_offsets
-                    .as_ref()
-                    .map(|drawn_offsets| (drawn_offsets, max_drawn)),
-            )
-            .await?;
-
-            total_training_vectors += training_data.len();
-
-            let (training_data, effective_step_rate) = if !has_trained {
-                if pending_initial_rows + training_data.len() < num_partitions {
-                    if !training_data.is_empty() {
-                        pending_initial_rows += training_data.len();
-                        pending_initial.push(training_data);
-                    }
-                    continue;
-                }
-                let combined = if pending_initial.is_empty() {
-                    training_data
-                } else {
-                    pending_initial.push(training_data);
-                    let refs: Vec<&dyn Array> =
-                        pending_initial.iter().map(|a| a as &dyn Array).collect();
-                    let merged = arrow::compute::concat(&refs)?
-                        .as_fixed_size_list()
-                        .clone();
-                    pending_initial.clear();
-                    pending_initial_rows = 0;
-                    merged
-                };
-                let rate = combined.len().div_ceil(num_partitions).max(1);
-                (combined, rate)
-            } else if training_data.len() < num_partitions {
-                warn!(
-                    "Streaming IVF training step {} sampled {} valid rows (< {} partitions); keeping existing centroids and continuing",
-                    step,
-                    training_data.len(),
-                    num_partitions
-                );
-                continue;
-            } else {
-                (training_data, step_sample_rate)
-            };
-
-            max_training_vectors = max_training_vectors.max(training_data.len());
-            if params.sample_rate >= 1024 && training_data.value_type() == DataType::Float16 {
-                warn!(
-                    "Large sample_rate ({} >= 1024) for float16 vectors is possible to result in all zeros cluster centroid",
-                    params.sample_rate
-                );
-            }
-
-            let kmeans = train_ivf_kmeans_step_arrow_array_no_loss(
-                centroids.clone(),
-                &training_data,
-                KMeansStepOptions {
-                    f32_l2,
-                    dimension: training_data.value_length() as usize,
-                    metric_type: mt,
-                    num_partitions,
-                    sample_rate: effective_step_rate,
-                    max_iters: params.max_iters,
-                    disable_hierarchical: false,
-                    on_progress: on_progress.clone(),
-                },
-            )?;
-            let trained_centroids = Arc::new(FixedSizeListArray::try_new_from_values(
-                kmeans.centroids,
-                dimension as i32,
-            )?);
-            centroids = Some(trained_centroids);
-            has_trained = true;
-        }
-
-        if !has_trained {
-            return Err(Error::index(format!(
-                "Not enough training vectors for streaming IVF. Requires at least {} rows but sampled {} rows",
-                num_partitions, total_training_vectors
-            )));
-        }
-        let centroids = centroids.ok_or_else(|| Error::index("No IVF centroids trained"))?;
-        Ok(IvfModel::new((*centroids).clone(), None))
-    }
-    .await;
-
-    let ivf_model = finish_streaming_ivf_training(
-        training_result,
-        progress_tx,
-        on_progress,
-        progress_worker,
-        "Streaming IVF training",
-    )
-    .await?;
-
-    info!(
-        "Streaming IVF training sampled {} vectors total; max in-memory training vectors per step: {}",
-        total_training_vectors, max_training_vectors
     );
+    let adaptive = dot_adaptive_l2 && metric_type == MetricType::Dot;
+    let pass_seed = adaptive.then(next_streaming_pass_seed);
+    let mut forced_dot_l2: Option<bool> = (!adaptive).then_some(false);
+    let mut is_replay = false;
 
-    Ok(ivf_model)
+    loop {
+        let mut remaining_sample_rate = total_sample_rate;
+        let mut centroids = params.centroids.clone();
+        let mut max_training_vectors = 0;
+        let mut total_training_vectors = 0;
+        let drawn_offsets = is_fsl.then(|| Arc::new(Mutex::new(RoaringTreemap::new())));
+        let mut step = 0usize;
+        let mut requested_read = 0usize;
+        let mut resolved_dot_l2 = forced_dot_l2;
+        let mut cv_stats = StreamingDotCvAccumulator::default();
+
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<u64>();
+        let progress_worker = {
+            let progress = progress.clone();
+            lance_core::utils::tokio::spawn(async move {
+                while let Some(iter) = progress_rx.recv().await {
+                    progress.stage_progress("train_ivf", iter).await?;
+                }
+                Result::Ok(())
+            })
+        };
+
+        let on_progress: Arc<dyn Fn(u32, u32) + Send + Sync> = {
+            let progress_tx = progress_tx.clone();
+            let cumulative_iters = std::sync::atomic::AtomicU64::new(0);
+            Arc::new(move |_iter: u32, _max_iters: u32| {
+                let total = cumulative_iters.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let _ = progress_tx.send(total);
+            })
+        };
+
+        let training_result = async {
+            let mut has_trained = false;
+            let mut pending_initial: Vec<FixedSizeListArray> = Vec::new();
+            let mut pending_initial_rows = 0usize;
+            while remaining_sample_rate > 0 {
+                // Divide remaining rate evenly across the remaining steps so a small
+                // remainder cannot starve the final step down to 1 row per centroid.
+                let remaining_steps = remaining_sample_rate.div_ceil(streaming_sample_rate);
+                let step_sample_rate = remaining_sample_rate.div_ceil(remaining_steps);
+                let step_sample_size = num_partitions * step_sample_rate;
+                remaining_sample_rate -= step_sample_rate;
+                requested_read = requested_read.saturating_add(step_sample_size);
+                step += 1;
+                let max_drawn = (requested_read as u128 * selection_rows as u128
+                    / requested_rows as u128) as usize;
+                let (training_data, mt) = sample_ivf_training_chunk(
+                    dataset,
+                    column,
+                    step_sample_size,
+                    metric_type,
+                    fragment_ids,
+                    drawn_offsets
+                        .as_ref()
+                        .map(|drawn_offsets| (drawn_offsets, max_drawn)),
+                    pass_seed.map(|seed| streaming_step_seed(seed, step)),
+                )
+                .await?;
+                info!(
+                    "Streaming IVF training: step {}, sample_rate={}, sample_size={}",
+                    step, step_sample_rate, step_sample_size
+                );
+
+                total_training_vectors += training_data.len();
+                if forced_dot_l2.is_none() || (cfg!(debug_assertions) && is_replay) {
+                    cv_stats.observe(&training_data);
+                }
+
+                let (training_data, effective_step_rate) = if !has_trained {
+                    if pending_initial_rows + training_data.len() < num_partitions {
+                        if !training_data.is_empty() {
+                            pending_initial_rows += training_data.len();
+                            pending_initial.push(compact_fsl_if_sparse(training_data)?);
+                        }
+                        continue;
+                    }
+                    let combined = if pending_initial.is_empty() {
+                        training_data
+                    } else {
+                        pending_initial.push(training_data);
+                        let refs: Vec<&dyn Array> =
+                            pending_initial.iter().map(|a| a as &dyn Array).collect();
+                        let merged = arrow::compute::concat(&refs)?
+                            .as_fixed_size_list()
+                            .clone();
+                        pending_initial.clear();
+                        pending_initial_rows = 0;
+                        merged
+                    };
+                    let rate = combined.len().div_ceil(num_partitions).max(1);
+                    (combined, rate)
+                } else if training_data.len() < num_partitions {
+                    warn!(
+                        "Streaming IVF training step {} sampled {} valid rows (< {} partitions); keeping existing centroids and continuing",
+                        step,
+                        training_data.len(),
+                        num_partitions
+                    );
+                    continue;
+                } else {
+                    (training_data, step_sample_rate)
+                };
+
+                max_training_vectors = max_training_vectors.max(training_data.len());
+                if params.sample_rate >= 1024 && training_data.value_type() == DataType::Float16 {
+                    warn!(
+                        "Large sample_rate ({} >= 1024) for float16 vectors is possible to result in all zeros cluster centroid",
+                        params.sample_rate
+                    );
+                }
+
+                let use_l2 = *resolved_dot_l2.get_or_insert_with(|| {
+                    let (norm_cv, use_l2) = cv_stats.decide();
+                    if use_l2 {
+                        info!(
+                            "Speculating streaming IVF_RQ Dot training with L2 from initial training batch (norm_cv={norm_cv:.4} > {})",
+                            DOT_ADAPTIVE_L2_MIN_NORM_CV
+                        );
+                    }
+                    use_l2
+                });
+                let effective_mt = if use_l2 { MetricType::L2 } else { mt };
+
+                let kmeans = train_ivf_kmeans_step_arrow_array_no_loss(
+                    centroids.clone(),
+                    &training_data,
+                    KMeansStepOptions {
+                        f32_l2,
+                        dimension: training_data.value_length() as usize,
+                        metric_type: effective_mt,
+                        num_partitions,
+                        sample_rate: effective_step_rate,
+                        max_iters: params.max_iters,
+                        disable_hierarchical: false,
+                        on_progress: on_progress.clone(),
+                    },
+                )?;
+                let trained_centroids = Arc::new(FixedSizeListArray::try_new_from_values(
+                    kmeans.centroids,
+                    dimension as i32,
+                )?);
+                centroids = Some(trained_centroids);
+                has_trained = true;
+            }
+
+            if !has_trained {
+                return Err(Error::index(format!(
+                    "Not enough training vectors for streaming IVF. Requires at least {} rows but sampled {} rows",
+                    num_partitions, total_training_vectors
+                )));
+            }
+            let speculated_l2 = resolved_dot_l2.unwrap_or(false);
+            if forced_dot_l2.is_none() {
+                let (exact_cv, exact_use_l2) = cv_stats.decide();
+                if exact_use_l2 != speculated_l2 {
+                    info!(
+                        "Replaying streaming IVF_RQ Dot training with {} after full-sample exact CV verification (norm_cv={exact_cv:.4}, speculated_l2={speculated_l2})",
+                        if exact_use_l2 { "L2" } else { "Dot" }
+                    );
+                    return Ok(StreamingIvfPassOutcome::ReplayWithDotL2(exact_use_l2));
+                }
+            } else if cfg!(debug_assertions) && is_replay {
+                cv_stats.assert_replay_matches(speculated_l2);
+            }
+            let centroids = centroids.ok_or_else(|| Error::index("No IVF centroids trained"))?;
+            Ok(StreamingIvfPassOutcome::Trained(
+                IvfModel::new((*centroids).clone(), None),
+                speculated_l2,
+            ))
+        }
+        .await;
+
+        match finish_streaming_ivf_training(
+            training_result,
+            progress_tx,
+            on_progress,
+            progress_worker,
+            "Streaming IVF training",
+        )
+        .await?
+        {
+            StreamingIvfPassOutcome::Trained(ivf_model, dot_l2_used) => {
+                info!(
+                    "Streaming IVF training sampled {} vectors total; max in-memory training vectors per step: {}",
+                    total_training_vectors, max_training_vectors
+                );
+                return Ok((ivf_model, dot_l2_used));
+            }
+            StreamingIvfPassOutcome::ReplayWithDotL2(exact_use_l2) => {
+                forced_dot_l2 = Some(exact_use_l2);
+                is_replay = true;
+            }
+        }
+    }
 }
 
 /// Train IVF partitions using kmeans.
@@ -6399,8 +6587,10 @@ mod tests {
     use crate::index::{DatasetIndexExt, IndexSegment, loading::DatasetIndexInternalExt};
     use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
+    mod dot_adaptive;
     mod int8_rebalance;
     mod optimize;
+    mod prewarm_legacy;
     mod streaming_bounds;
 
     const DIM: usize = 32;
@@ -7859,7 +8049,10 @@ mod tests {
             &ivf_params,
             None,
             lance_index::progress::noop_progress(),
-            IvfTraining::IndexBuild(F32L2Kernel::Standard),
+            IvfTraining::IndexBuild {
+                f32_l2: F32L2Kernel::Standard,
+                dot_adaptive_l2: false,
+            },
         )
         .await
         .unwrap();
@@ -8035,6 +8228,7 @@ mod tests {
                     None,
                     progress,
                     F32L2Kernel::Standard,
+                    false,
                 )
                 .await
             }
@@ -10829,231 +11023,5 @@ mod tests {
                 window[0].1,
             );
         }
-    }
-
-    #[tokio::test]
-    async fn test_prewarm_ivf_legacy() {
-        use lance_io::assert_io_eq;
-
-        let test_dir = TempStrDir::default();
-        let test_uri = test_dir.as_str();
-
-        let dim = DIM as i32;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "vector",
-            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
-            false,
-        )]));
-        let vectors = generate_random_array(512 * DIM);
-        let fsl = FixedSizeListArray::try_new_from_values(vectors, dim).unwrap();
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap();
-        let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        let mut dataset = Dataset::write(batches, test_uri, None).await.unwrap();
-
-        let nlist = 4;
-        let params = VectorIndexParams::with_ivf_pq_params(
-            DistanceType::L2,
-            IvfBuildParams::new(nlist),
-            PQBuildParams::default(),
-        )
-        .version(IndexFileVersion::Legacy)
-        .clone();
-        dataset
-            .create_index(
-                &["vector"],
-                IndexType::Vector,
-                Some("my_idx".to_owned()),
-                &params,
-                true,
-            )
-            .await
-            .unwrap();
-
-        // Reset IO stats after index creation
-        dataset.table_state.storage.as_ref().io_stats_incremental();
-
-        // Prewarm should perform IO to load all partitions into cache
-        dataset.prewarm_index("my_idx").await.unwrap();
-        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
-        assert!(
-            stats.read_iops > 0,
-            "prewarm should have read from disk, but read_iops was 0"
-        );
-
-        // Can query index without IO
-        let q = Float32Array::from_iter_values(repeat_n(0.0, DIM));
-        dataset
-            .scan()
-            .nearest("vector", &q, 10)
-            .unwrap()
-            .project(&["_rowid"])
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
-        assert_io_eq!(
-            stats,
-            read_iops,
-            0,
-            "query should not perform IO after prewarm"
-        );
-
-        // Second prewarm should not need IO (already cached)
-        dataset.prewarm_index("my_idx").await.unwrap();
-        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
-        assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
-    }
-
-    /// Count this process's descriptors for index files under `prefix`.
-    ///
-    /// Deleted files still match: their `/proc` link keeps the old path with a
-    /// ` (deleted)` suffix.
-    #[cfg(target_os = "linux")]
-    fn count_open_index_fds(prefix: &str) -> usize {
-        std::fs::read_dir("/proc/self/fd")
-            .expect("read /proc/self/fd")
-            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-            .filter(|target| {
-                let target = target.to_string_lossy();
-                target.starts_with(prefix) && target.contains("_indices")
-            })
-            .count()
-    }
-
-    /// A cached legacy index must not keep a descriptor open for the file it
-    /// was loaded from. Creating indexes in a loop mints a new UUID each time;
-    /// before the fix the session index cache pinned one descriptor per UUID,
-    /// which is what let descriptor counts grow with every optimize/rewrite.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_legacy_index_cache_does_not_pin_file_descriptors() {
-        let test_dir = TempStrDir::default();
-        let test_uri = test_dir.as_str();
-
-        let dim = DIM as i32;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "vector",
-            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
-            false,
-        )]));
-        let vectors = generate_random_array(512 * DIM);
-        let fsl = FixedSizeListArray::try_new_from_values(vectors, dim).unwrap();
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap();
-        let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        let mut dataset = Dataset::write(batches, test_uri, None).await.unwrap();
-
-        let params = VectorIndexParams::with_ivf_pq_params(
-            DistanceType::L2,
-            IvfBuildParams::new(4),
-            PQBuildParams::default(),
-        )
-        .version(IndexFileVersion::Legacy)
-        .clone();
-        let query = Float32Array::from_iter_values(repeat_n(0.0, DIM));
-
-        for round in 0..4 {
-            dataset
-                .create_index(
-                    &["vector"],
-                    IndexType::Vector,
-                    Some("my_idx".to_owned()),
-                    &params,
-                    true,
-                )
-                .await
-                .unwrap();
-
-            // Querying opens the index, which caches it for the session.
-            dataset
-                .scan()
-                .nearest("vector", &query, 10)
-                .unwrap()
-                .project(&["_rowid"])
-                .unwrap()
-                .try_into_batch()
-                .await
-                .unwrap();
-
-            let open_fds = count_open_index_fds(test_dir.as_str());
-            assert_eq!(
-                open_fds, 0,
-                "round {round}: cached legacy index pinned {open_fds} descriptors"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_prewarm_ivf_legacy_multiple_deltas() {
-        use lance_io::assert_io_eq;
-
-        let test_dir = copy_test_data_to_tmp("v0.21.0/bad_index_fragment_bitmap").unwrap();
-        let test_uri = test_dir.path_str();
-        let test_uri = &test_uri;
-
-        // Trigger migration to repair legacy corrupt fragment bitmaps.
-        let mut dataset = Dataset::open(test_uri).await.unwrap();
-        dataset.index_statistics("vector_idx").await.unwrap();
-        dataset.checkout_latest().await.unwrap();
-
-        // Reopen dataset to avoid carrying index state in-memory from migration.
-        let dataset = Dataset::open(test_uri).await.unwrap();
-        let indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
-        assert_eq!(indices.len(), 2, "expected two index deltas for vector_idx");
-        let unique_uuids: HashSet<_> = indices.iter().map(|meta| meta.uuid).collect();
-        assert_eq!(unique_uuids.len(), 2, "expected two unique index UUIDs");
-
-        let sample_batch = dataset
-            .scan()
-            .limit(Some(1), None)
-            .unwrap()
-            .project(&["vector"])
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        let q = sample_batch["vector"]
-            .as_any()
-            .downcast_ref::<FixedSizeListArray>()
-            .unwrap()
-            .value(0)
-            .as_any()
-            .downcast_ref::<Float32Array>()
-            .unwrap()
-            .clone();
-
-        // Reset IO stats after migration and sampling.
-        dataset.table_state.storage.as_ref().io_stats_incremental();
-
-        // Prewarm should perform IO to load all index deltas into cache.
-        dataset.prewarm_index("vector_idx").await.unwrap();
-        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
-        assert!(
-            stats.read_iops > 0,
-            "prewarm should have read from disk, but read_iops was 0"
-        );
-
-        // Query should not perform index IO after prewarm of all deltas.
-        dataset
-            .scan()
-            .nearest("vector", &q, 10)
-            .unwrap()
-            .project(&["_rowid"])
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
-        assert_io_eq!(
-            stats,
-            read_iops,
-            0,
-            "query should not perform IO after prewarm"
-        );
-
-        // Second prewarm should not need IO (already cached).
-        dataset.prewarm_index("vector_idx").await.unwrap();
-        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
-        assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
     }
 }
