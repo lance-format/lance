@@ -301,6 +301,7 @@ fn append_row_id_error_precedence_and_manual_feature_flags_parity() {
         write_row_ids(&RowIdSequence::from(0u64..2)).into(),
     ));
     let mut stable_base = make_stable_row_id_manifest(vec![f0]);
+    *stable_base.reader_feature_word_mut() = Feature::StableRowIds.mask();
     *stable_base.writer_feature_word_mut() = Feature::StableRowIds.mask();
     stable_base.update_max_fragment_id();
 

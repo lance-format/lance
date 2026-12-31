@@ -49,6 +49,7 @@ fn stable_fixture() -> Manifest {
         fragment.row_id_meta = Some(inline_row_ids(fragment.id * 3));
     }
     *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+    *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
     manifest.next_row_id = 6;
     manifest
 }

@@ -107,6 +107,7 @@ fn tagged_history_allows_row_mutations(#[case] kind: &str) {
 #[test]
 fn overwrite_assigns_fresh_ids_above_the_watermark() {
     let mut parent = make_stable_row_id_manifest(vec![]);
+    *parent.reader_feature_word_mut() |= Feature::StableRowIds.mask();
     *parent.writer_feature_word_mut() |= Feature::StableRowIds.mask();
     parent.max_fragment_id = Some(8);
     let tx = Transaction::new(
@@ -3204,6 +3205,7 @@ fn merge_build_manifest_refreshes_last_updated_when_data_files_change_stable_row
         HashMap::new(),
     );
     *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+    *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
     manifest.next_row_id = 100;
 
     let merged_fragment = Fragment {
@@ -3281,6 +3283,7 @@ fn merge_build_manifest_skips_refresh_when_carry_forward_stable_row_ids() {
         HashMap::new(),
     );
     *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+    *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
     manifest.next_row_id = 100;
 
     let merged_fragment = Fragment {
@@ -3381,6 +3384,7 @@ fn merge_test_manifest(existing: Vec<Fragment>, stable: bool) -> (Manifest, Lanc
     );
     if stable {
         *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
         manifest.next_row_id = 100;
     }
     (manifest, lance_schema)
@@ -3696,6 +3700,7 @@ fn merge_build_manifest_sets_both_version_meta_for_new_fragment_id_stable_row_id
         HashMap::new(),
     );
     *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+    *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
     manifest.next_row_id = 100;
     manifest.version = 1;
 
@@ -6281,6 +6286,7 @@ async fn test_append_with_range_segments_preserves_encoded_cache() {
         .map(|id| inline_row_id_fragment(id, 100, &RowIdSequence::from(id * 100..id * 100 + 100)))
         .collect();
     let mut base = make_stable_row_id_manifest(fragments);
+    *base.reader_feature_word_mut() = Feature::StableRowIds.mask();
     *base.writer_feature_word_mut() = Feature::StableRowIds.mask();
     base.next_row_id = 800;
     base.config
@@ -6310,6 +6316,7 @@ async fn test_enabling_range_segments_reencodes_only_rewritten_fragments() {
         inline_row_id_fragment(0, 100, &RowIdSequence::from(0u64..100)),
         inline_row_id_fragment(1, 200, &gapped_ids),
     ]);
+    *base.reader_feature_word_mut() = Feature::StableRowIds.mask();
     *base.writer_feature_word_mut() = Feature::StableRowIds.mask();
     base.next_row_id = 1_000_100;
     base.update_max_fragment_id();

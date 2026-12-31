@@ -28,6 +28,12 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* A table fails to open as corrupt if its manifest sets only the reader or only the
+  writer bit of a feature that both must understand, such as `stable_row_ids`. Lance
+  writes both bits, so tables written by Lance releases need no action. If another
+  writer produced the table, fix it to
+  [set both bits](../format/table/versioning.md) and write the manifest again.
+
 * **Rust:** `Manifest::reader_feature_flags` and `Manifest::writer_feature_flags` are no
   longer public fields. Read a feature with
   `manifest.feature_set().contains(Feature::StableRowIds)`. Deprecated methods with the
