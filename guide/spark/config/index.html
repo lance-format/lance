@@ -479,7 +479,7 @@ and namespace-specific options:</p>
 <td><code>spark.sql.catalog.{name}.enable_stable_row_ids</code></td>
 <td>Boolean</td>
 <td>✗</td>
-<td>Enable stable row IDs by default for newly created tables in this catalog. Overridable per table with <code>TBLPROPERTIES</code> or <code>.tableProperty(...)</code>; existing tables always inherit from the Lance manifest. Default: <code>false</code>.</td>
+<td>Enable stable row IDs by default for newly created tables in this catalog. Overridable per table with <code>TBLPROPERTIES</code> or <code>.tableProperty(...)</code>; existing tables always inherit from the Lance manifest. Accepts <code>'true'</code> or <code>'false'</code> (case-insensitive, surrounding whitespace ignored); other values are rejected with <code>IllegalArgumentException</code>. Default: <code>false</code>.</td>
 </tr>
 </tbody>
 </table>
