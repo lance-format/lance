@@ -105,7 +105,6 @@ impl FragmentOpener {
                     Arc::new(self.dataset.table_view().to_table()),
                     fragment.metadata().clone(),
                     /*include_deleted_rows=*/ false,
-                    /*needs_row_ids=*/ false,
                 ),
                 open
             )?;

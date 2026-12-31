@@ -34,11 +34,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
-use std::{
-    ops::{Range, RangeInclusive},
-    sync::Arc,
-    time::Instant,
-};
+use std::{ops::Range, sync::Arc, time::Instant};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
@@ -96,14 +92,16 @@ use lance_io::storage::{
     METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, Storage, StoreCounter,
 };
 use lance_select::{
-    IndexExprResult, RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps, bitmap_to_ranges,
+    IndexExprResult, RowAddrSelection, RowAddrTreeMap, RowSetOps, bitmap_to_ranges,
     ranges_to_bitmap, result::IndexExprResultWireFormat,
 };
 use lance_table::format::Fragment;
-use lance_table::rowids::RowIdSequence;
 use lance_table::utils::stream::ReadBatchFut;
+use lance_table_runtime::Table;
 use lance_table_runtime::fragment::read_defaults::fragment_readahead_for_budget;
-use lance_table_runtime::{Table, rowids::load_row_id_sequence};
+use lance_table_runtime::rowids::resolve::{
+    RowIdLookup, resolve_row_ids_in_fragments, resolve_take_row_ids,
+};
 use roaring::RoaringBitmap;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tracing::{Instrument, instrument};
@@ -281,10 +279,6 @@ impl ScopedFragmentRead {
 /// A fragment with the metadata needed to plan physical read ranges
 #[derive(Debug, Clone)]
 struct LoadedFragment {
-    /// Only needed by the row-stream take-by-id path (`plan_batch_from_row_ids`),
-    /// to resolve a stream of `_rowid` keys to physical offsets. The index-driven
-    /// scan path needs no `RowIdSequence` at all, since its mask is address-domain.
-    row_id_sequence: Option<Arc<RowIdSequence>>,
     deletion_vector: Option<Arc<DeletionVector>>,
     fragment: Arc<FileFragment>,
     // The number of physical rows in the fragment
@@ -909,17 +903,12 @@ impl FilteredReadExec {
             read_options.projection = read_options.projection.with_row_addr();
         }
 
-        let scoped_fragment_positions =
-            if key_column == ROW_ID && dataset.manifest.uses_stable_row_ids() {
-                HashMap::new()
-            } else {
-                read_options
-                    .fragments
-                    .iter()
-                    .flat_map(|fragments| fragments.iter().enumerate())
-                    .map(|(position, fragment)| (fragment.id as u32, position))
-                    .collect()
-            };
+        let scoped_fragment_positions = read_options
+            .fragments
+            .iter()
+            .flat_map(|fragments| fragments.iter().enumerate())
+            .map(|(position, fragment)| (fragment.id as u32, position))
+            .collect();
 
         Ok(Self {
             materialization_context: BlobMaterializationContext::new(
@@ -1165,7 +1154,6 @@ impl FilteredReadExec {
                     table.clone(),
                     fragment.clone(),
                     with_deleted_rows,
-                    false,
                 )
             })
             .collect::<Vec<_>>();
@@ -1706,15 +1694,6 @@ impl FilteredReadExec {
 /// batch at once only multiplies that into lock contention
 const ROW_STREAM_CONCURRENT_BATCHES: usize = 4;
 
-/// Stable row-ID routing metadata, shared across batches of a row stream.
-struct StableRowIdFragments {
-    /// All dataset (or scoped) fragments, in dataset order
-    fragments: Vec<LoadedFragment>,
-    /// Each fragment's row-id span, for skipping fragments a batch cannot
-    /// touch (None = empty fragment)
-    id_spans: Vec<Option<RangeInclusive<u64>>>,
-}
-
 /// Executes a [`FilteredReadExec`] over a row-stream source
 struct RowStreamRead {
     dataset: Arc<Dataset>,
@@ -1725,7 +1704,8 @@ struct RowStreamRead {
     scan_scheduler: Arc<ScanScheduler>,
     base_schedulers: BaseSchedulers,
     materialization_context: Arc<BlobMaterializationContext>,
-    stable_row_id_fragments: OnceCell<StableRowIdFragments>,
+    /// The fragments to look for stable row IDs in, or `None` for the whole snapshot.
+    row_id_scope: Option<Arc<Vec<Fragment>>>,
     global_metrics: Arc<FilteredReadGlobalMetrics>,
     baseline_metrics: BaselineMetrics,
     /// Under a read memory limit, the reader whose siblings read each batch.
@@ -1751,15 +1731,19 @@ impl RowStreamRead {
             FilteredReadStream::make_base_schedulers(&dataset, &source.read_options);
         let mut global_metrics = FilteredReadGlobalMetrics::new(metrics);
         global_metrics.scoped_io_stats = source.read_options.scoped_io_stats.clone();
+        let options = &source.read_options;
+        let row_id_scope = (options.fragments.is_some()
+            || options.physical_row_addr_prefilter.is_some())
+        .then(|| options.selected_fragments(&dataset));
         Self {
             dataset,
             source,
+            row_id_scope,
             carried_schema,
             output_schema,
             scan_scheduler,
             base_schedulers,
             materialization_context,
-            stable_row_id_fragments: OnceCell::new(),
             global_metrics: Arc::new(global_metrics),
             baseline_metrics: BaselineMetrics::new(metrics, partition),
             // `collect_all` gathers each batch's whole read before returning it.
@@ -1775,29 +1759,18 @@ impl RowStreamRead {
         }
     }
 
-    async fn load_stable_row_id_fragments(&self) -> Result<&StableRowIdFragments> {
-        self.stable_row_id_fragments
-            .get_or_try_init(|| async {
-                let fragments = FilteredReadStream::load_fragments_with_row_ids(
-                    &self.dataset,
-                    &self.source.read_options,
-                )
-                .await?;
-                let id_spans = fragments
-                    .iter()
-                    .map(|fragment| {
-                        fragment
-                            .row_id_sequence
-                            .as_ref()
-                            .and_then(|sequence| sequence.row_id_range())
-                    })
-                    .collect();
-                Ok(StableRowIdFragments {
-                    fragments,
-                    id_spans,
-                })
-            })
-            .await
+    /// The addresses of the live rows with these stable row IDs in the fragments being read.
+    ///
+    /// Unknown and deleted IDs have none. An ID live in two of the fragments is an error.
+    async fn resolve_stable_row_ids(&self, row_ids: &[u64]) -> Result<RowAddrTreeMap> {
+        let view = self.dataset.table_view();
+        let addresses = match &self.row_id_scope {
+            Some(fragments) => resolve_row_ids_in_fragments(view, row_ids, fragments).await?,
+            None => resolve_take_row_ids(view, row_ids, true, RowIdLookup::Fragments)
+                .await?
+                .ok_or_else(|| Error::internal("stable row IDs were not resolved"))?,
+        };
+        Ok(addresses.into_iter().flatten().map(u64::from).collect())
     }
 
     /// Load only the fragments identified by the batch's physical row addresses.
@@ -1826,7 +1799,7 @@ impl RowStreamRead {
                 let descriptor = descriptor.clone();
                 Some(async move {
                     let fragment =
-                        FilteredReadStream::load_fragment(dataset, table, descriptor, false, false)
+                        FilteredReadStream::load_fragment(dataset, table, descriptor, false)
                             .await?;
                     let matched = match requested {
                         RowAddrSelection::Full => {
@@ -2032,75 +2005,6 @@ impl RowStreamRead {
         ranges
     }
 
-    /// Build a batch's read ranges by resolving stable row ids through the
-    /// fragments' row-id sequences
-    fn plan_batch_from_row_ids(
-        ids: RowAddrTreeMap,
-        keys: &arrow_array::PrimitiveArray<UInt64Type>,
-        fragments: &StableRowIdFragments,
-        physical_row_addr_prefilter: Option<&RowAddrTreeMap>,
-    ) -> Result<FilteredReadInternalPlan> {
-        let mut rows: BTreeMap<u32, Vec<Range<u64>>> = BTreeMap::new();
-        let (Some(min_key), Some(max_key)) = (arrow::compute::min(keys), arrow::compute::max(keys))
-        else {
-            // Every key is null
-            return Ok(FilteredReadInternalPlan {
-                ranges_exclude_deletions: false,
-                rows,
-                all_live_rows: false,
-                physical_selection: None,
-                filters: HashMap::new(),
-                scan_range_after_filter: None,
-            });
-        };
-        let requested = RowAddrMask::from_allowed(ids);
-        for (fragment, id_span) in fragments.fragments.iter().zip(&fragments.id_spans) {
-            // Only fragments whose id span overlaps the batch's key range
-            // can hold requested rows
-            let sequence = fragment.row_id_sequence.as_ref().ok_or_else(|| {
-                Error::internal(format!(
-                    "Row IDs were not loaded for row-stream fragment {}",
-                    fragment.fragment.id()
-                ))
-            })?;
-            let Some(id_span) = id_span else { continue };
-            if *id_span.end() < min_key || *id_span.start() > max_key {
-                continue;
-            }
-            let offsets = sequence.mask_to_offset_ranges(&requested);
-            if offsets.is_empty() {
-                continue;
-            }
-            let fragment_id = fragment.fragment.id() as u32;
-            let offsets = match physical_row_addr_prefilter {
-                Some(allowed) => match allowed.get(&fragment_id) {
-                    Some(RowAddrSelection::Full) => offsets,
-                    Some(RowAddrSelection::Partial(bitmap)) => {
-                        FilteredReadStream::intersect_ranges(&offsets, &bitmap_to_ranges(bitmap))
-                    }
-                    None => continue,
-                },
-                None => offsets,
-            };
-            let valid = FilteredReadStream::full_frag_range(
-                fragment.num_physical_rows,
-                &fragment.deletion_vector,
-            );
-            let matched = FilteredReadStream::intersect_ranges(&valid, &offsets);
-            if !matched.is_empty() {
-                rows.insert(fragment_id, matched);
-            }
-        }
-        Ok(FilteredReadInternalPlan {
-            ranges_exclude_deletions: false,
-            rows,
-            all_live_rows: false,
-            physical_selection: None,
-            filters: HashMap::new(),
-            scan_range_after_filter: None,
-        })
-    }
-
     fn key_array<'a>(
         &self,
         batch: &'a RecordBatch,
@@ -2127,33 +2031,23 @@ impl RowStreamRead {
         &self,
         keys: &arrow_array::PrimitiveArray<UInt64Type>,
     ) -> DataFusionResult<(FilteredReadInternalPlan, FilteredReadOptions)> {
-        let compute_timer = self.baseline_metrics.elapsed_compute().timer();
         // Null keys are excluded; attach_columns drops their rows
-        let mut batch_keys = if keys.null_count() == 0 {
-            RowAddrTreeMap::from_iter(keys.values().iter().copied())
-        } else {
-            RowAddrTreeMap::from_iter(keys.iter().flatten())
-        };
-        drop(compute_timer);
-
-        let options = self.source.read_options.clone();
+        let keys = keys.iter().flatten();
         // Non-stable row IDs encode the physical address too.
-        if self.source.key_column == ROW_ADDR || !self.dataset.manifest.uses_stable_row_ids() {
-            if let Some(allowed) = options.physical_row_addr_prefilter.as_deref() {
-                batch_keys &= allowed;
-            }
-            let (plan, fragments) = self.plan_batch_from_addresses(&batch_keys).await?;
-            Ok((plan, options.with_fragments(Arc::new(fragments))))
-        } else {
-            let fragments = self.load_stable_row_id_fragments().await?;
-            let plan = Self::plan_batch_from_row_ids(
-                batch_keys,
-                keys,
-                fragments,
-                options.physical_row_addr_prefilter.as_deref(),
-            )?;
-            Ok((plan, options))
+        let mut addresses =
+            if self.source.key_column == ROW_ADDR || !self.dataset.manifest.uses_stable_row_ids() {
+                let _timer = self.baseline_metrics.elapsed_compute().timer();
+                RowAddrTreeMap::from_iter(keys)
+            } else {
+                self.resolve_stable_row_ids(&keys.collect::<Vec<_>>())
+                    .await?
+            };
+        let options = self.source.read_options.clone();
+        if let Some(allowed) = options.physical_row_addr_prefilter.as_deref() {
+            addresses &= allowed;
         }
+        let (plan, fragments) = self.plan_batch_from_addresses(&addresses).await?;
+        Ok((plan, options.with_fragments(Arc::new(fragments))))
     }
 
     /// Read the batch's planned ranges through the same executor as a scan,

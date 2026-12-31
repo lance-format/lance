@@ -4,6 +4,7 @@
 //! Resolve requested IDs while preserving complete-index lookup semantics.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
@@ -104,9 +105,10 @@ impl CacheKey for RowIdFragmentAliasKey {
 /// before delegating to the cached per-fragment / full-index path.
 const INLINE_DIRECT_TAKE_MAX_IDS: usize = 256;
 
-/// How a take finds rows that it cannot locate from inline row IDs alone.
+/// How a take finds rows that neither a cached index nor inline row IDs locate.
 ///
-/// Both give the same addresses for a valid table. They differ in what they load
+/// A take that applies deletions uses an already-cached complete index whichever is
+/// chosen. Both give the same addresses for a valid table. They differ in what they load
 /// and cache, and so in which corruption outside the requested rows they report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowIdLookup {
@@ -144,6 +146,9 @@ pub async fn resolve_take_row_ids(
         && let Some(address) = try_resolve_point_take_row_id(view, row_id, with_deletions).await?
     {
         return Ok(Some(vec![address]));
+    }
+    if with_deletions && let Some(addresses) = try_resolve_with_cached_index(view, row_ids).await? {
+        return Ok(Some(addresses));
     }
     if with_deletions
         && let Some(addresses) = try_resolve_inline_take_row_ids(view, row_ids).await?
@@ -188,27 +193,12 @@ pub fn require_all_row_ids(row_ids: &[u64], resolved: &[Option<RowAddress>]) -> 
     )))
 }
 
-/// Fast low-allocation resolution for small batches over bounded inline
-/// fragments, or from a complete index or route that is already cached. It
-/// validates the same metadata and applies the same `next_row_id` bound as
-/// [`resolve_row_ids`].
-///
-/// Returns `Ok(None)` when the caller should use its [`RowIdLookup`].
-async fn try_resolve_inline_take_row_ids(
+/// Resolve from a complete index that applies deletions, if one is already cached
+/// for this snapshot. IDs from `next_row_id` up have no row, as in [`resolve_row_ids`].
+async fn try_resolve_with_cached_index(
     view: TableView<'_>,
     row_ids: &[u64],
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    if row_ids.len() > INLINE_DIRECT_TAKE_MAX_IDS {
-        return Ok(None);
-    }
-    // Preserve `resolve_row_ids`'s exclusive `next_row_id` upper-bound
-    // short-circuit before touching caches or validating fragments.
-    if row_ids.iter().all(|id| *id >= view.manifest.next_row_id) {
-        return Ok(Some(vec![None; row_ids.len()]));
-    }
-
-    // Step 1: Prefer an already-resident full RowIdIndex that applies deletions,
-    // with the same `next_row_id` upper-bound filter as the cold path.
     let (scoped_cache, e_tag) = view
         .state
         .row_visibility_cache(view.manifest, &view.state.index_cache);
@@ -238,13 +228,33 @@ async fn try_resolve_inline_take_row_ids(
         }
         return Ok(Some(result));
     }
+    Ok(None)
+}
 
-    // Step 2: Reuse an already-cached view-scoped route.
+/// Fast low-allocation resolution of a small batch from a cached route or bounded
+/// inline fragments. It validates the same metadata and applies the same `next_row_id` bound as
+/// [`resolve_row_ids`].
+///
+/// Returns `Ok(None)` when the caller should use its [`RowIdLookup`].
+async fn try_resolve_inline_take_row_ids(
+    view: TableView<'_>,
+    row_ids: &[u64],
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    if row_ids.len() > INLINE_DIRECT_TAKE_MAX_IDS {
+        return Ok(None);
+    }
+    // As in `resolve_row_ids`, IDs that were never allocated need no route or
+    // fragment validation.
+    if row_ids.iter().all(|id| *id >= view.manifest.next_row_id) {
+        return Ok(Some(vec![None; row_ids.len()]));
+    }
+
+    // Step 1: Reuse an already-cached view-scoped route.
     if let Some(addresses) = super::group::try_resolve_with_cached_route(view, row_ids).await? {
         return Ok(Some(addresses));
     }
 
-    // Step 3: Validate the metadata of every fragment (uncached so
+    // Step 2: Validate the metadata of every fragment (uncached so
     // shared-session manifest views with distinct `base_paths` never bypass
     // validation).
     let fragments = view.load_all_fragments().await?;
@@ -253,7 +263,7 @@ async fn try_resolve_inline_take_row_ids(
         validate_deletion_base_id(view, fragment)?;
     }
 
-    // Step 4: Load cached declared-bound spans for eligible inline snapshots.
+    // Step 3: Load cached declared-bound spans for eligible inline snapshots.
     let spans = cached_inline_row_id_spans(view).await?;
     let Some(spans) = spans.as_ref() else {
         return Ok(None);
@@ -431,6 +441,28 @@ pub async fn resolve_row_ids(
         .map(Some)
 }
 
+/// The live address of each requested ID among `fragments`, or `None` for one that is not live
+/// in any of them.
+///
+/// `fragments` need not be the view's own: each is read with the row IDs and deletions its
+/// descriptor names. Fragments outside the list are not read, and a copy of a row in one of
+/// them is not reported as a duplicate. A fragment listed twice counts once, as last described.
+pub async fn resolve_row_ids_in_fragments(
+    view: TableView<'_>,
+    row_ids: &[u64],
+    fragments: &[Fragment],
+) -> Result<Vec<Option<RowAddress>>> {
+    // `next_row_id` bounds the IDs of the view's own fragments, not of these.
+    let batch = RowIdBatch::new(row_ids, u64::MAX);
+    let mut matches = RowIdMatches::new(&batch);
+    if !batch.ids().is_empty() {
+        let by_id: BTreeMap<u64, &Fragment> = fragments.iter().map(|f| (f.id, f)).collect();
+        let candidates = by_id.into_values().collect();
+        resolve_fragments(view, candidates, batch.ids(), &mut matches).await?;
+    }
+    Ok(matches.finish())
+}
+
 /// Resolve sorted deduplicated `unique_ids` against `candidates`, accumulating
 /// live matches into `matches` and rejecting duplicate live IDs across fragments.
 pub(super) async fn resolve_fragments(
@@ -454,8 +486,7 @@ pub(super) async fn resolve_fragments(
             && let Ok(fragment_id) = u32::try_from(fragment.id)
         {
             // Preserve duplicate-carrier and unknown-base_id validation errors
-            // even on span-exterior misses (matching `sequence_identity` +
-            // `deletion_identity` on the general path).
+            // even on span-exterior misses (as on the general path).
             let _ = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
             validate_deletion_base_id(view, fragment)?;
             if range.is_empty() {
@@ -481,8 +512,18 @@ pub(super) async fn resolve_fragments(
     // Consume every hit before admitting misses: a scan under cache pressure
     // must not evict a useful resident entry before this request has queried it.
     for fragment in general_fragments {
+        // Skip a fragment by its cached ranges before hashing its deletions, but
+        // still report an unknown base ID.
+        let source = sequence_identity(view, fragment)?;
+        validate_deletion_base_id(view, fragment)?;
+        if let Some(ranges) = cached_ranges(view, source).await
+            && ranges.candidates(unique_ids).is_empty()
+        {
+            excluded_fragments += 1;
+            continue;
+        }
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(view, fragment)?,
+            source,
             deletion: deletion_identity(view, fragment, true)?,
         };
         if let Some(cached) = cached_fragment(view, fragment, &key).await {
@@ -838,14 +879,21 @@ pub(super) async fn known_ranges(
             Arc::new(FragmentRanges::from_range_only_bounds(bounds))
         }));
     };
-    let key = RowIdFragmentSpanKey { source };
-    if let Some(ranges) = view.state.metadata_cache.get_with_key(&key).await {
+    if let Some(ranges) = cached_ranges(view, source).await {
         return Ok(Some(ranges));
     }
     let deletion = deletion_identity(view, fragment, true)?;
     let key = PreparedRowIdFragmentKey { source, deletion };
     let prepared = cached_fragment(view, fragment, &key).await;
     Ok(prepared.map(|prepared| prepared.ranges().clone()))
+}
+
+async fn cached_ranges(
+    view: TableView<'_>,
+    source: InternalCacheKey,
+) -> Option<Arc<FragmentRanges>> {
+    let key = RowIdFragmentSpanKey { source };
+    view.state.metadata_cache.get_with_key(&key).await
 }
 
 pub(super) async fn cache_ranges(
