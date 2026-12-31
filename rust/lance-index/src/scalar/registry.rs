@@ -1042,6 +1042,22 @@ impl DeepSizeOf for StoreBoundScalarIndexBinding {
     }
 }
 
+fn is_request_local_scalar_index(index: &dyn ScalarIndex) -> bool {
+    if index
+        .as_any()
+        .is::<crate::scalar::bloomfilter::BloomFilterIndex>()
+    {
+        return true;
+    }
+    if let Some(json) = index
+        .as_any()
+        .downcast_ref::<crate::scalar::json::JsonIndex>()
+    {
+        return is_request_local_scalar_index(json.target_index().as_ref());
+    }
+    false
+}
+
 impl StoreBoundScalarIndexBinding {
     fn new(
         index_store: Arc<dyn IndexStore>,
@@ -1049,11 +1065,10 @@ impl StoreBoundScalarIndexBinding {
         snapshot: Option<Arc<dyn ScalarIndex>>,
         cache_handle: WeakLanceCache,
     ) -> Self {
-        // Bloom's deferred reads must use the current request's scheduler.
+        // Bloom's deferred reads must use the current request's scheduler,
+        // including when wrapped inside a JSON scalar index.
         // A matching storage binding does not establish scheduler ownership.
-        let request_local = index
-            .as_any()
-            .is::<crate::scalar::bloomfilter::BloomFilterIndex>();
+        let request_local = is_request_local_scalar_index(index.as_ref());
         let (index_store, index, live_index) = match snapshot {
             Some(snapshot) => (
                 BindingStore::Weak(Arc::downgrade(&index_store)),
