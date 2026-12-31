@@ -137,9 +137,12 @@ fn hash_centroids(hasher: &mut blake3::Hasher, centroids: &FixedSizeListArray) -
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Float32Array, Float64Array};
+    use arrow_array::{Float32Array, Float64Array, UInt16Array};
+    use arrow_buffer::NullBuffer;
+    use arrow_schema::Field;
     use lance_arrow::FixedSizeListArrayExt;
     use prost::Message;
+    use rstest::rstest;
 
     use super::*;
 
@@ -205,6 +208,31 @@ mod tests {
         assert_ne!(
             fingerprint,
             CoarseQuantizerFingerprint::from_model(&f64_model, DistanceType::L2).unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case::missing(None)]
+    #[case::null_centroid(Some(FixedSizeListArray::new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        2,
+        Arc::new(Float32Array::from(vec![1.0, 2.0])),
+        Some(NullBuffer::new_null(1)),
+    )))]
+    #[case::null_coordinate(Some(FixedSizeListArray::try_new_from_values(
+        Float32Array::from(vec![Some(1.0), None]), 2,
+    ).unwrap()))]
+    #[case::unsupported_scalar(Some(FixedSizeListArray::try_new_from_values(
+        UInt16Array::from(vec![1, 2]), 2,
+    ).unwrap()))]
+    fn unsupported_models_omit_fingerprint(#[case] centroids: Option<FixedSizeListArray>) {
+        let model = IvfModel {
+            centroids,
+            ..IvfModel::empty()
+        };
+        assert_eq!(
+            CoarseQuantizerFingerprint::from_model(&model, DistanceType::L2),
+            None
         );
     }
 

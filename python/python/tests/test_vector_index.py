@@ -6443,15 +6443,16 @@ def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(
         "maximum_nprobes": num_partitions,
     }
     captured = []
-    results = ds.scanner(
-        columns=[],
+    scanner = ds.scanner(
+        columns=["_distance"],
         with_row_id=True,
         nearest=nearest,
         scan_stats_callback=captured.append,
-    ).to_table()
+    )
+    results = scanner.to_table()
     # Exhaustive IVF_FLAT probing must agree with exact search (Recall@10 = 1).
     expected = ds.to_table(
-        columns=[], with_row_id=True, nearest={**nearest, "use_index": False}
+        columns=["_distance"], with_row_id=True, nearest={**nearest, "use_index": False}
     )
     assert len(results) == len(expected) == nearest["k"]
     assert results["_rowid"] == expected["_rowid"]
@@ -6463,7 +6464,7 @@ def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(
     assert captured[0].all_counts["partitions_ranked"] == expected_partitions_ranked
     assert captured[0].all_counts["partitions_searched"] == 3 * num_partitions
 
-    plan = ds.scanner(columns=[], with_row_id=True, nearest=nearest).analyze_plan()
+    plan = scanner.analyze_plan()
     assert "ANNIvfPartition:" in plan
     assert "ANNSubIndex:" in plan
 
