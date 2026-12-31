@@ -1075,6 +1075,17 @@ impl IoStatsRecorder for StatsCollector {
         }
     }
 
+    fn record_cloud_read_timing(
+        &self,
+        response_time: Duration,
+        body_time: Duration,
+        longest_gap: Duration,
+    ) {
+        if let Some(sink) = &self.secondary {
+            sink.record_cloud_read_timing(response_time, body_time, longest_gap);
+        }
+    }
+
     fn records_read_lifecycle(&self) -> bool {
         self.secondary
             .as_ref()

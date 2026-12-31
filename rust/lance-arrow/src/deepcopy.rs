@@ -22,6 +22,7 @@ use arrow_data::{ArrayData, ArrayDataBuilder, transform::MutableArrayData};
 use arrow_schema::{DataType, UnionMode};
 
 use crate::list::ListArrayExt;
+use crate::memory::byte_view_descriptor_bytes;
 
 pub fn deep_copy_buffer(buffer: &Buffer) -> Buffer {
     Buffer::from(buffer.as_slice())
@@ -135,7 +136,7 @@ fn list_slice(array: &dyn Array, copy_offsets: bool) -> Option<(Buffer, ArrayRef
     }
 }
 
-// Arrow's slice size covers the view descriptors, but not their data buffers.
+// Payload bytes a compacted copy of a view needs on top of its descriptors.
 // gc() expands repeated references, so retain the physical layout when cheaper.
 fn sliced_extra_bytes(array: &dyn Array) -> Option<usize> {
     fn compact_bytes<T: ByteViewType + ?Sized>(array: &GenericByteViewArray<T>) -> Option<usize> {
@@ -182,10 +183,11 @@ fn copy_batch_column(array: &dyn Array) -> ArrayRef {
 
 fn copy_payload_bytes(array: &dyn Array) -> crate::Result<usize> {
     if let Some(extra) = sliced_extra_bytes(array) {
-        return Ok(array
-            .to_data()
-            .get_slice_memory_size()?
-            .saturating_add(extra));
+        let bytes = match array.data_type() {
+            DataType::Utf8View | DataType::BinaryView => byte_view_descriptor_bytes(array),
+            _ => array.to_data().get_slice_memory_size()?,
+        };
+        return Ok(bytes.saturating_add(extra));
     }
     let mut bytes = if array.null_count() > 0 {
         array.len().div_ceil(8)
@@ -884,6 +886,42 @@ mod tests {
             let before = memory.total();
             memory.record_batch(&copy);
             assert_eq!(memory.total() - before, out.get_buffer_memory_size());
+        }
+    }
+
+    #[test]
+    fn payload_size_of_sliced_views_counts_only_used_bytes() {
+        use arrow_array::{ArrayRef, BinaryViewArray, StringViewArray};
+
+        // Payloads of 100, 20 and 30 bytes. "short" is stored inline.
+        let values = [
+            Some("x".repeat(100)),
+            Some("y".repeat(20)),
+            None,
+            Some("short".to_string()),
+            Some("z".repeat(30)),
+        ];
+        let strings: StringViewArray = values.iter().map(|v| v.as_deref()).collect();
+        let binaries: BinaryViewArray = values
+            .iter()
+            .map(|v| v.as_ref().map(|v| v.as_bytes()))
+            .collect();
+        for array in [Arc::new(strings) as ArrayRef, Arc::new(binaries)] {
+            for (offset, len, expected) in [
+                // Four views, one validity byte, and 20 + 30 payload bytes.
+                (1, 4, 4 * 16 + 1 + 50),
+                // No nulls in the slice, so no validity byte.
+                (0, 2, 2 * 16 + 120),
+                (3, 1, 16),
+            ] {
+                let batch = RecordBatch::try_from_iter([("v", array.slice(offset, len))]).unwrap();
+                assert_eq!(
+                    super::deep_copy_batch_payload_size(&batch).unwrap(),
+                    expected,
+                    "{} [{offset}, {len}]",
+                    array.data_type()
+                );
+            }
         }
     }
 

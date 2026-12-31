@@ -18,7 +18,8 @@ row, `with_position = false`):
 |---|---:|---:|---:|---:|---|
 | Original unoptimized baseline (`P-OSS-309`) | `39,051` | `239,992,565` | `2,762,943,595` | **`11.51x`** | Materialized postings (~276 B/token) |
 | Packed Arrow groups (`#7720` / `#12182`) | `~18,000` | — | `871,092,560` (`~830.74 MiB`, postings + metadata) | — | `PackedPostingListGroup` (~73–79 B/token posting group) |
-| Compact singleton groups (`#14376`+, current 10M V3/V2) | `17,781` (`17,720` groups) | `779,538,693` (`743.43 MiB`) | `276,340,518` (`263.54 MiB`) | **`0.354x`** | `CompactPostingListGroup` (`6.62 B/token` posting group, `27.63 B/token` total cache) |
+| Compact singleton groups (`#14376`, 32 KiB source-only) | `17,781` (`17,720` groups) | `779,538,693` (`743.43 MiB`) | `276,340,518` (`263.54 MiB`) | **`0.354x`** | `CompactPostingListGroup` (`6.62 B/token` posting group, `27.63 B/token` total cache) |
+| Adaptive dual-cap grouping (`OSS-1410`, current 10M V3/V2) | `4,491` (`4,430` groups) | `779,538,693` (`743.43 MiB`) | `271,607,558` (`259.03 MiB`) | **`0.348x`** | 32 KiB retained / 128 KiB source cap (`6.16 B/token` posting group, `27.16 B/token` total cache, `-75.0%` / `4.00x` fewer groups) |
 
 ### Current Calibrated Baseline Breakdown (10M V3/V2, 10 Partitions)
 
@@ -26,18 +27,18 @@ Measured via `cargo bench -p lance-index --bench fts_prewarm_cache_size -- --tok
 
 | Cache Type | Entries | Accounted Bytes | Share |
 |---|---:|---:|---:|
-| `PartitionPostingMetadata` | `10` | `80,000,800` (`76.29 MiB`) | `29.0%` |
-| `DocRowIds` | `10` | `80,000,400` (`76.29 MiB`) | `28.9%` |
-| `PostingListGroup` | `17,720` | `66,237,440` (`63.17 MiB`) | `24.0%` |
-| `DocLengths` | `10` | `40,001,120` (`38.15 MiB`) | `14.5%` |
-| `FtsPhysicalIndex` | `1` | `10,024,598` (`9.56 MiB`) | `3.6%` |
-| `PostingGroupBoundaries` | `10` | `73,520` (`0.07 MiB`) | `0.0%` |
+| `PartitionPostingMetadata` | `10` | `80,000,800` (`76.29 MiB`) | `29.5%` |
+| `DocRowIds` | `10` | `80,000,400` (`76.29 MiB`) | `29.5%` |
+| `PostingListGroup` | `4,430` | `61,559,360` (`58.71 MiB`) | `22.7%` |
+| `DocLengths` | `10` | `40,001,120` (`38.15 MiB`) | `14.7%` |
+| `FtsPhysicalIndex` | `1` | `10,024,598` (`9.56 MiB`) | `3.7%` |
+| `PostingGroupBoundaries` | `10` | `18,640` (`0.02 MiB`) | `0.0%` |
 | `PartitionAddressProjection` | `10` | `2,160` | `0.0%` |
 | `PartitionReverseLookup` | `10` | `480` | `0.0%` |
 
-Default 10M `--check` bounds: `cache_to_disk_ratio <= 0.50x`, `PostingListGroup <= 9.0 B/token`, `PostingListGroup entries <= 24,000` (`2,400` per 1M tokens), `PostingList == 0`, `Position == 0`, `fully_resident == true`.
+Default 10M `--check` bounds: `cache_to_disk_ratio <= 0.46x`, `PostingListGroup <= 8.0 B/token`, `PostingListGroup entries <= 6,500` (`650` per 1M tokens), `PostingList == 0`, `Position == 0`, `fully_resident == true`.
 
-Small CI 4,096-token V3/V2 baseline: `14` cache entries (`7` `PostingListGroup` entries), `310,012 B` on disk, `116,216 B` accounted cache (`28.37 B/token`, `6.60 B/token` posting group, `0.375x` ratio). Default CI bounds: `<= 12` groups, `<= 10.0 B/token` posting group (`<= 12.0 B/token` under `SyntheticFixed(128)`), `<= 38.0 B/token` total cache, `<= 0.55x` ratio.
+Small CI 4,096-token V3/V2 baseline: `9` cache entries (`2` `PostingListGroup` entries), `310,012 B` on disk, `114,444 B` accounted cache (`27.94 B/token`, `6.17 B/token` posting group, `0.369x` ratio). Default CI bounds: `<= 4` groups, `<= 8.5 B/token` posting group (`<= 12.0 B/token` under `SyntheticFixed(128)`), `<= 36.0 B/token` total cache, `<= 0.50x` ratio.
 
 ## What Is Guarded
 

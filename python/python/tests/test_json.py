@@ -838,10 +838,7 @@ def test_json_limit_offset_batch_transfer_preserves_extension_metadata(tmp_path:
     source = lance.dataset(source_path)
 
     first_batch = source.to_table(limit=batch_size)
-    meta_field = first_batch.schema.field("meta")
-    assert (
-        str(meta_field.type) == "extension<arrow.json>" or meta_field.type == pa.utf8()
-    )
+    check_json_type(first_batch, "meta")
 
     lance.write_dataset(first_batch, dest_path, mode="overwrite")
 
@@ -852,16 +849,12 @@ def test_json_limit_offset_batch_transfer_preserves_extension_metadata(tmp_path:
             break
 
         assert batch.schema == first_batch.schema
-        meta_field = batch.schema.field("meta")
-        assert (
-            str(meta_field.type) == "extension<arrow.json>"
-            or meta_field.type == pa.utf8()
-        )
 
         lance.write_dataset(batch, dest_path, mode="append")
         offset += batch_size
 
     dest = lance.dataset(dest_path)
+    check_json_type(dest, "meta")
     assert dest.count_rows() == num_rows
 
     # Ensure JSON functions still recognize the column as JSON.

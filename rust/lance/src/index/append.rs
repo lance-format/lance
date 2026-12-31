@@ -40,7 +40,10 @@ use super::vector::ivf::{
     IVFIndex, VectorIndexInput, VectorIndexOptimizeResult, inspect_vector_segment_query_summary,
     optimize_vector_indices,
 };
-use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params};
+use super::vector::{
+    LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params,
+    vector_build_stores_row_addrs, vector_rebuild_address_domain,
+};
 use super::{IndexSegmentBuilder, loading::DatasetIndexInternalExt};
 use crate::dataset::Dataset;
 use crate::dataset::index::LanceIndexStoreExt;
@@ -1479,20 +1482,25 @@ pub async fn expects_definition_only(
 /// Retrain a whole segment over `fragment_bitmap` from index parameters alone.
 async fn rebuild_vector_segment(
     dataset: &Dataset,
-    name: &str,
+    reference: &IndexMetadata,
     params: &VectorIndexParams,
     field_path: &str,
     fragment_bitmap: &RoaringBitmap,
-    progress: Arc<dyn IndexBuildProgress>,
+    options: &OptimizeOptions,
 ) -> Result<IndexMetadata> {
     let segment = IndexSegmentBuilder::new(dataset, &[field_path], IndexType::Vector, params)
-        .name_hint(name.to_string())
+        .name_hint(reference.name.clone())
+        .with_vector_address_domain(vector_rebuild_address_domain(
+            options,
+            reference.results_are_row_addrs(),
+            vector_build_stores_row_addrs(dataset, params),
+        ))
         .fragments(fragment_bitmap.iter().collect())
-        .progress(progress)
+        .progress(options.progress.clone())
         .without_memory_observation()
         .execute()
         .await?;
-    Ok(segment.into_metadata(name))
+    Ok(segment.into_metadata(&reference.name))
 }
 
 /// True when a segment carries only its definition: nothing to open, nothing
@@ -1558,14 +1566,17 @@ async fn train_from_definition<'a>(
     field_path: &str,
     options: &OptimizeOptions,
 ) -> Result<Option<IndexMergeResults<'a>>> {
-    let params = old_indices
+    let definition = old_indices
         .last()
-        .and_then(|metadata| metadata.index_details.as_deref())
+        .ok_or_else(|| Error::index("Optimize vector index: no definition to train"))?;
+    let params = definition
+        .index_details
+        .as_deref()
         .and_then(details::vector_params_from_details)
         .ok_or_else(|| {
             Error::index(format!(
                 "Optimize vector index: index '{}' awaits training but carries no parameters",
-                old_indices[0].name
+                definition.name
             ))
         })?;
     // Still too few vectors: the definition stands as it is.
@@ -1575,11 +1586,11 @@ async fn train_from_definition<'a>(
     let fragment_bitmap = dataset.fragment_bitmap().as_ref().clone();
     let segment = rebuild_vector_segment(
         dataset.as_ref(),
-        &old_indices[0].name,
+        definition,
         &params,
         field_path,
         &fragment_bitmap,
-        options.progress.clone(),
+        options,
     )
     .await?;
     fresh_vector_segment_result(segment, &fragment_bitmap, old_indices.to_vec(), false).map(Some)
@@ -2041,6 +2052,12 @@ async fn merge_indices_impl<'a>(
             };
 
             if options.retrain || rebuild_dormant || options.max_rows_to_upgrade.is_some() {
+                let reference_metadata = selected_metadatas.last().ok_or_else(|| {
+                    Error::index(format!(
+                        "Optimize vector index: logical index '{}' has no physical segments",
+                        logical_index_name
+                    ))
+                })?;
                 // Validate maintenance preconditions across every selected
                 // segment before replacing them from source rows (metadata-only;
                 // superseded physical payloads and auxiliary files are skipped
@@ -2056,12 +2073,6 @@ async fn merge_indices_impl<'a>(
                         )
                         .await?;
                     }
-                    let reference_metadata = selected_metadatas.last().ok_or_else(|| {
-                        Error::index(format!(
-                            "Optimize vector index: logical index '{}' has no physical segments",
-                            logical_index_name
-                        ))
-                    })?;
                     let fast_path_params = if let Some(details_params) = reference_metadata
                         .index_details
                         .as_deref()
@@ -2126,11 +2137,11 @@ async fn merge_indices_impl<'a>(
                 };
                 let segment = rebuild_vector_segment(
                     dataset.as_ref(),
-                    &logical_index_name,
+                    reference_metadata,
                     &params,
                     &field_path,
                     &fragment_bitmap,
-                    options.progress.clone(),
+                    options,
                 )
                 .await?;
                 // Only a result that looks degraded is worth confirming; a
@@ -4390,9 +4401,8 @@ mod tests {
         assert_eq!(stats["num_unindexed_fragments"], 0);
         let appended_segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
         let expected_version = crate::index::vector::vector_index_version_for(
-            &dataset,
             index_params.index_type(),
-            &index_params,
+            crate::index::vector::vector_build_stores_row_addrs(&dataset, &index_params),
         ) as i32;
         assert!(
             appended_segments

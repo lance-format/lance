@@ -4,6 +4,7 @@
 //! Document-side view a `Wand` searches: lengths, visibility and candidate keys.
 
 use std::fmt::Debug;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lance_core::utils::address::RowAddress;
 use lance_select::RowAddrMask;
@@ -68,6 +69,10 @@ pub(in crate::scalar::inverted) trait WandDocuments {
 
 pub(in crate::scalar::inverted) trait ModernVisibility {
     fn selected(&self, doc_id: DocId) -> bool;
+    #[inline]
+    fn selected_with_hint(&self, doc_id: DocId, _run_hint: &mut usize) -> bool {
+        self.selected(doc_id)
+    }
     fn len(&self, total_docs: usize) -> usize;
     /// Whether some document of the partition can be invisible. `len` cannot
     /// answer this: `DocVisibility::Filtered` -- a deletion vector too large
@@ -113,6 +118,11 @@ impl ModernVisibility for &DocVisibility {
         DocVisibility::selected(self, doc_id)
     }
 
+    #[inline]
+    fn selected_with_hint(&self, doc_id: DocId, run_hint: &mut usize) -> bool {
+        DocVisibility::selected_with_hint(self, doc_id, run_hint)
+    }
+
     fn len(&self, total_docs: usize) -> usize {
         DocVisibility::len(self, total_docs)
     }
@@ -138,6 +148,7 @@ impl ModernVisibility for &DocVisibility {
 pub(in crate::scalar::inverted) struct ModernWandDocuments<'a, V> {
     lengths: &'a DocLengths,
     visibility: V,
+    run_hint: AtomicUsize,
 }
 
 impl<'a> ModernWandDocuments<'a, AllModernDocuments> {
@@ -145,6 +156,7 @@ impl<'a> ModernWandDocuments<'a, AllModernDocuments> {
         Self {
             lengths,
             visibility: AllModernDocuments,
+            run_hint: AtomicUsize::new(0),
         }
     }
 }
@@ -154,7 +166,21 @@ impl<'a> ModernWandDocuments<'a, &'a DocVisibility> {
         Self {
             lengths,
             visibility,
+            run_hint: AtomicUsize::new(0),
         }
+    }
+}
+
+impl<V: ModernVisibility> ModernWandDocuments<'_, V> {
+    #[inline]
+    fn is_selected(&self, doc_id: DocId) -> bool {
+        let old_hint = self.run_hint.load(Ordering::Relaxed);
+        let mut hint = old_hint;
+        let ok = self.visibility.selected_with_hint(doc_id, &mut hint);
+        if hint != old_hint {
+            self.run_hint.store(hint, Ordering::Relaxed);
+        }
+        ok
     }
 }
 
@@ -190,7 +216,7 @@ impl<V: ModernVisibility> WandDocuments for ModernWandDocuments<'_, V> {
 
     fn document_key(&self, doc: &DocInfo) -> Option<u64> {
         match doc {
-            DocInfo::Raw(doc) if self.visibility.selected(DocId::new(doc.doc_id)) => {
+            DocInfo::Raw(doc) if self.is_selected(DocId::new(doc.doc_id)) => {
                 Some(u64::from(doc.doc_id))
             }
             DocInfo::Raw(_) => None,
@@ -199,8 +225,7 @@ impl<V: ModernVisibility> WandDocuments for ModernWandDocuments<'_, V> {
     }
 
     fn document_key_for_doc_id(&self, doc_id: u32) -> Option<u64> {
-        self.visibility
-            .selected(DocId::new(doc_id))
+        self.is_selected(DocId::new(doc_id))
             .then_some(u64::from(doc_id))
     }
 

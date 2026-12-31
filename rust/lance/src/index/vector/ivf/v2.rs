@@ -18,7 +18,9 @@ use std::{
 };
 
 use crate::index::frag_reuse::ResolvedRemapping;
-use crate::index::vector::{IndexFileVersion, builder::index_type_string};
+use crate::index::vector::{
+    IndexFileVersion, builder::index_type_string, open_timings::OpenReadTimings,
+};
 use crate::index::{PreFilter, vector::VectorIndex};
 use arrow::compute::concat_batches;
 use arrow_arith::numeric::sub;
@@ -2031,6 +2033,10 @@ pub(crate) struct IvfOpenContext {
     /// scheduler records the load with the rest of the open's I/O
     /// ([`VectorIndex::open_io_stats`]).
     pub(crate) io_stats: Option<IoStats>,
+    /// Times the reads of [`IVFIndex::try_new_with_readers`] for the opening
+    /// query. The caller attaches it to the readers and closes it once the
+    /// index is open; `None` when nothing times the open.
+    pub(crate) open_timings: Option<Arc<OpenReadTimings>>,
     /// Unconditionally suppress resident-column store checks and loads during
     /// compatibility-only or maintenance-inspection opens, even when
     /// `LANCE_RQ_RESIDENT_COLUMNS=on` is set in the environment.
@@ -2777,6 +2783,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             rabit_scan.as_deref(),
             block_size,
         );
+        let open_timings = context
+            .open_timings
+            .clone()
+            .map(|timings| IoStats::with_recorder(timings));
         let resident_store =
             Self::resident_store_at_open(resident_columns, &index_file, context).await?;
         let storage = storage
@@ -2787,8 +2797,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .with_entry_columns(Self::entry_columns_at_open()?);
         // Load the store before any read needs it. The scheduler records the
         // load's requests with the rest of the open's I/O, so the load adds
-        // them to no other stats.
-        storage.load_resident_store(None).await?;
+        // only its timings to the query.
+        storage.load_resident_store(open_timings.as_ref()).await?;
         finish_phase("resident_open_us", &mut checkpoint);
 
         // Cache file metadata so reconstructions from IvfIndexState can skip

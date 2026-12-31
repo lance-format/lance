@@ -50,17 +50,23 @@ fn score_combined_cursors(
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     // A segment that may not report `row_id` can still hold a stale length for it.
     // Skip partitions whose closed `[min_addr, max_addr]` range cannot contain
-    // `row_id` before probing `AddressDocIdLookup`.
+    // `row_id` before probing `AddressDocIdLookup`. Candidates arrive in
+    // ascending `row_id` order, so per-source run hints amortize `DisjointRuns`
+    // probes to O(1).
+    let run_hints: Vec<std::cell::Cell<usize>> =
+        vec![std::cell::Cell::new(0); length_sources.len()];
     let dl_prime = |row_id: u64| -> f32 {
         let mut sum = 0.0_f32;
-        for (weight, docs, mask, bounds) in length_sources {
+        for ((weight, docs, mask, bounds), hint_cell) in length_sources.iter().zip(&run_hints) {
             if let Some((min_addr, max_addr)) = *bounds
                 && (row_id < min_addr || row_id > max_addr)
             {
                 continue;
             }
             if mask.selected(row_id) {
-                sum += weight * docs.doc_length_at(row_id) as f32;
+                let mut hint = hint_cell.get();
+                sum += weight * docs.doc_length_at_with_hint(row_id, &mut hint) as f32;
+                hint_cell.set(hint);
             }
         }
         sum

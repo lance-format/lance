@@ -170,6 +170,7 @@ pub fn vector_index_details(
         hnsw_index_config,
         compression,
         runtime_hints,
+        coarse_routing_identity: None,
     };
     prost_types::Any::from_msg(&details).unwrap()
 }
@@ -671,6 +672,7 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
         hnsw_index_config: None,
         compression,
         runtime_hints: Default::default(),
+        coarse_routing_identity: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
@@ -811,6 +813,7 @@ async fn convert_v3_metadata_to_details(
         hnsw_index_config,
         compression,
         runtime_hints: Default::default(),
+        coarse_routing_identity: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
@@ -860,6 +863,7 @@ mod tests {
             hnsw_index_config: hnsw,
             compression,
             runtime_hints: Default::default(),
+            coarse_routing_identity: None,
         };
         prost_types::Any::from_msg(&details).unwrap()
     }
@@ -1009,6 +1013,7 @@ mod tests {
                 hnsw_index_config: None,
                 compression: None,
                 runtime_hints: Default::default(),
+                coarse_routing_identity: None,
             };
             prost_types::Any::from_msg(&d).unwrap()
         };

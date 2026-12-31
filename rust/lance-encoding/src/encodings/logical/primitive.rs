@@ -262,6 +262,15 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
         true
     }
 
+    /// Whether this page can schedule reads without the state declared by
+    /// [`Self::init_layout`], reading only the metadata each request needs.
+    ///
+    /// The field scheduler then leaves the page uninitialized when a request
+    /// reads too few of its rows for loading that state to pay off.
+    fn can_defer_initialization(&self) -> bool {
+        false
+    }
+
     /// Describes the file byte ranges this page must read to initialize its
     /// metadata (chunk metadata, dictionary, repetition index, ...).
     ///

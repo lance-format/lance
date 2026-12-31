@@ -174,7 +174,8 @@ use super::vector::ivf::descriptor::{
 use super::vector::ivf::vector_segment_compatibility;
 use super::vector::ivf::{VectorSegmentCompatibility, optimize_vector_indices};
 use super::vector::{
-    LogicalVectorIndex, VectorIndexParams, build_vector_model_segment, vector_index_version_for,
+    LogicalVectorIndex, VectorIndexParams, build_vector_model_segment,
+    vector_build_stores_row_addrs, vector_index_version_for, vector_rebuild_address_domain,
     vector_segments_are_address_domain,
 };
 use crate::dataset::Dataset;
@@ -1548,6 +1549,11 @@ async fn plan_split_rebuild(
         last,
         &params,
         None,
+        vector_rebuild_address_domain(
+            options,
+            last.results_are_row_addrs(),
+            vector_build_stores_row_addrs(dataset, &params),
+        ),
         options.progress.clone(),
     )
     .await?;
@@ -1568,9 +1574,11 @@ async fn train_model_segment(
     segment: &IndexMetadata,
     params: &VectorIndexParams,
     fragment_ids: Option<&[u32]>,
+    address_domain: bool,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
-    ensure_vector_build_allowed_with_frag_reuse_for_dataset(dataset, params, field_path).await?;
+    ensure_vector_build_allowed_with_frag_reuse_for_dataset(dataset, address_domain, field_path)
+        .await?;
     let uuid = Uuid::new_v4();
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let built = build_vector_model_segment(
@@ -1581,6 +1589,7 @@ async fn train_model_segment(
         params,
         frag_reuse_index,
         fragment_ids,
+        address_domain,
         progress,
     )
     .await?;
@@ -1595,9 +1604,7 @@ async fn train_model_segment(
             params,
             built.target_partition_size,
         ))),
-        // A freshly trained model segment is built from the dataset the way
-        // any new index is, so it is labelled the same way.
-        index_version: vector_index_version_for(dataset, params.index_type(), params) as i32,
+        index_version: vector_index_version_for(params.index_type(), address_domain) as i32,
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(built.files),
