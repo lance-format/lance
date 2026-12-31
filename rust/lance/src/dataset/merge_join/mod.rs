@@ -353,7 +353,7 @@ async fn merge_dataset_with_options_and_properties(
     options: MergeJoinOptions,
     transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
-    let original_fragments = dataset.get_fragments();
+    let original_fragments = dataset.load_file_fragments().await?;
     let (updated_fragments, new_schema) = merge_fragments_with_options(
         MergeTarget::Dataset(dataset),
         &original_fragments,
