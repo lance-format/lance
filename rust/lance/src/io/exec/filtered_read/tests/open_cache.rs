@@ -38,6 +38,7 @@ async fn count_fragment_rows(dataset: Arc<Dataset>, scoped: ScopedFragmentRead) 
         materialization_context: BlobMaterializationContext::new(None, None),
         dynamic_pruner: None,
         pushed_dynamic_filter: None,
+        adaptive: None,
     }
     .read(scoped)
     .await
