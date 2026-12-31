@@ -10,7 +10,7 @@
 //! A DataFusion `PhysicalExtensionCodec` can call these functions in `try_encode`
 //! and `try_decode` to support distributed execution (planner → executor).
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema as ArrowSchema};
@@ -25,6 +25,7 @@ use lance_table::format::pb as table_pb;
 use uuid::Uuid;
 
 use crate::Dataset;
+use crate::index::DatasetIndexExt;
 use crate::pb;
 
 use super::knn::{ANNIvfPartitionExec, ANNIvfSubIndexExec};
@@ -295,7 +296,27 @@ pub async fn ann_ivf_partition_exec_from_proto(
                 format!("Invalid UUID in AnnIvfPartitionExecProto: {e}").into(),
             )
         })?;
-    ANNIvfPartitionExec::try_new(dataset, index_uuids, query)
+    let metadata = dataset.load_indices().await?;
+    let mut indices_by_uuid = metadata
+        .iter()
+        .map(|index| (index.uuid, Some(index)))
+        .collect::<HashMap<_, _>>();
+    let indices = index_uuids
+        .into_iter()
+        .map(|uuid| {
+            let entry = indices_by_uuid.get_mut(&uuid).ok_or_else(|| {
+                Error::not_found(format!(
+                    "ANNIvfPartitionExec index metadata for UUID {uuid}"
+                ))
+            })?;
+            entry.take().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Duplicate index UUID {uuid} in AnnIvfPartitionExecProto"
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ANNIvfPartitionExec::try_new_with_metadata(dataset, indices, query)
 }
 
 // =============================================================================
@@ -685,6 +706,27 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains("ANN plan requires dataset"));
 
+        let mut duplicate = proto.clone();
+        duplicate.index_uuids.push(proto.index_uuids[0].clone());
+        let error = ann_ivf_partition_exec_from_proto(duplicate, Some(dataset.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Duplicate index UUID {}", proto.index_uuids[0]))
+        );
+
+        let mut missing = proto.clone();
+        let missing_uuid = Uuid::new_v4();
+        missing.index_uuids[0] = missing_uuid.to_string();
+        let error = ann_ivf_partition_exec_from_proto(missing, Some(dataset.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotFound { .. }), "{error}");
+        assert!(error.to_string().contains(&missing_uuid.to_string()));
+
         let back = ann_ivf_partition_exec_from_proto(proto, Some(dataset.clone()))
             .await
             .unwrap();
@@ -693,7 +735,7 @@ mod tests {
         assert_eq!(back.query.k, 10);
         assert_eq!(back.query.minimum_nprobes, 2);
         assert_eq!(back.query.refine_factor, Some(2));
-        assert_eq!(back.index_uuids.len(), indices.len());
+        assert_eq!(back.index_uuids, exec.index_uuids);
         assert_eq!(back.dataset.uri(), dataset.uri());
     }
 

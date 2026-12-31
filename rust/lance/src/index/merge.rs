@@ -47,12 +47,16 @@ use crate::index::segment_merge::{
     IndexMergeOutput, IndexMergePlan, IndexMergeResult, IndexMergeSource, IndexMergeTask,
     check_disjoint_outputs, check_output_identity, fragment_ids, reconcile_attempts,
 };
+use crate::index::vector::coarse_quantizer::{
+    CoarseQuantizerFingerprint, common_fingerprint, with_fingerprint,
+};
 
 /// A worker output that passed admission, pinned by content hash.
 struct ValidatedOutput {
     source_dir: Path,
     files: Vec<IndexFile>,
     hashes: Vec<[u8; 32]>,
+    coarse_quantizer_fingerprint: Option<CoarseQuantizerFingerprint>,
 }
 
 /// A coordinator-owned copy that is safe to publish.
@@ -586,10 +590,8 @@ async fn validate_merge_output_files(
         }
     }
 
-    // The report's own details are persisted verbatim into the manifest, so
-    // when populated they must equal the durable model the scanner would
-    // otherwise re-derive. Empty details are re-derived from the files,
-    // already fenced to the sources above.
+    // The reported configuration must match the durable model. The coordinator
+    // binds the routing identity separately when it publishes the segment.
     if !result.output.index_details.is_empty() {
         use prost::Message;
         let reported =
@@ -730,6 +732,7 @@ async fn validate_merge_output_files(
         source_dir: dir,
         files: listed,
         hashes,
+        coarse_quantizer_fingerprint: common_fingerprint(source_segments),
     })
 }
 
@@ -1078,12 +1081,10 @@ pub(super) async fn commit_index_merge_results(
     // Publish only from a coordinator-owned copy whose identity the worker never
     // learned, so a swap of the validated bytes before publication cannot reach
     // the manifest. This copies the merged index files once per winning round.
-    let mut published = Vec::with_capacity(validated_outputs.len());
-    for validated in &validated_outputs {
-        published.push(publish_validated_output(dataset, validated).await?);
-    }
-    let mut published_ids = HashSet::with_capacity(published.len());
-    for output in &published {
+    let mut new_indices = Vec::with_capacity(results.len());
+    let mut published_ids = HashSet::with_capacity(results.len());
+    for (result, validated) in results.iter().zip(&validated_outputs) {
+        let output = publish_validated_output(dataset, validated).await?;
         if !published_ids.insert(output.uuid) {
             return Err(Error::invalid_input(format!(
                 "commit_index_merge_results minted duplicate publication identity {}; \
@@ -1098,13 +1099,16 @@ pub(super) async fn commit_index_merge_results(
                 output.uuid
             )));
         }
+        // The worker's UUID is temporary. Only the validated sources can
+        // establish a shared fingerprint for the published copy.
+        let mut segment = result.output_metadata(&plan.index_name, output.uuid, output.files);
+        segment.index_details = Some(Arc::new(with_fingerprint(
+            segment.index_details.as_deref(),
+            output.uuid,
+            validated.coarse_quantizer_fingerprint,
+        )?));
+        new_indices.push(segment);
     }
-
-    let new_indices = results
-        .iter()
-        .zip(published)
-        .map(|(result, output)| result.output_metadata(&plan.index_name, output.uuid, output.files))
-        .collect::<Vec<_>>();
     validate_segment_metadata(&plan.index_name, &new_indices)?;
     validate_segment_index_details(&plan.index_name, &new_indices)?;
     for segment in &new_indices {

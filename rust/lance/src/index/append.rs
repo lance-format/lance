@@ -60,7 +60,7 @@ use crate::index::scalar::{
 };
 use crate::index::segment::segment_has_merge_primitive;
 use crate::index::vector::builder::rename_identity_column_to_row_id;
-use crate::index::vector::details::vector_index_details_default;
+use crate::index::vector::coarse_quantizer::with_fingerprint;
 
 mod vector_plan;
 use vector_plan::{
@@ -1741,6 +1741,7 @@ pub async fn append_vector_segment<'a>(
     append_options.retrain = false;
     let VectorIndexOptimizeResult {
         uuid: new_uuid,
+        coarse_quantizer_fingerprint,
         indices_merged,
         files,
         ..
@@ -1774,11 +1775,11 @@ pub async fn append_vector_segment<'a>(
         // type's current version instead would announce the row-address
         // domain for a segment appended to a row-id-domain index.
         new_index_version: reference_metadata.index_version,
-        new_index_details: reference_metadata
-            .index_details
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(vector_index_details_default),
+        new_index_details: with_fingerprint(
+            reference_metadata.index_details.as_deref(),
+            new_uuid,
+            coarse_quantizer_fingerprint,
+        )?,
         files,
         copied_minor_version: None,
     })
@@ -2244,6 +2245,7 @@ async fn merge_indices_impl<'a>(
                     let selected_ivf_view = selected_logical_index.as_ivf()?;
                     let VectorIndexOptimizeResult {
                         uuid: new_uuid,
+                        coarse_quantizer_fingerprint,
                         indices_merged,
                         files,
                         refreshed_at,
@@ -2321,11 +2323,11 @@ async fn merge_indices_impl<'a>(
                         vec![removed_segment],
                         new_fragment_bitmap,
                         (
-                            removed_segment
-                                .index_details
-                                .as_deref()
-                                .cloned()
-                                .unwrap_or_else(vector_index_details_default),
+                            with_fingerprint(
+                                removed_segment.index_details.as_deref(),
+                                new_uuid,
+                                coarse_quantizer_fingerprint,
+                            )?,
                             removed_segment.index_version as u32,
                             files,
                         ),
@@ -2385,6 +2387,7 @@ async fn merge_indices_impl<'a>(
 
                     let VectorIndexOptimizeResult {
                         uuid: new_uuid,
+                        coarse_quantizer_fingerprint,
                         indices_merged,
                         files,
                         refreshed_at,
@@ -2480,17 +2483,16 @@ async fn merge_indices_impl<'a>(
                     let index_details = removed_indices
                         .iter()
                         .rev()
-                        .filter_map(|idx| idx.index_details.as_ref())
+                        .filter_map(|idx| idx.index_details.as_deref())
                         .find(|d| !d.value.is_empty())
-                        .map(|d| d.as_ref().clone())
                         .or_else(|| {
                             reference_metadata
                                 .index_details
                                 .as_deref()
                                 .filter(|details| !details.value.is_empty())
-                                .cloned()
-                        })
-                        .unwrap_or_else(vector_index_details_default);
+                        });
+                    let index_details =
+                        with_fingerprint(index_details, new_uuid, coarse_quantizer_fingerprint)?;
                     // The merged segment replaces the sources it absorbed and
                     // stores what they stored, so it keeps their version -- which
                     // is also what records their identity domain.
@@ -2860,6 +2862,7 @@ mod tests {
     use crate::dataset::{MergeInsertBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams};
     use crate::index::CreateIndexBuilder;
     use crate::index::vector::VectorIndexParams;
+    use crate::index::vector::coarse_quantizer::{CoarseQuantizerFingerprint, common_fingerprint};
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_data_to_tmp};
 
     #[test]
@@ -3338,6 +3341,7 @@ mod tests {
             } else {
                 dataset.optimize_indices(&options).await.unwrap();
             }
+            dataset = Dataset::open(dataset.uri()).await.unwrap();
             let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
             assert_eq!(segments.len(), 2, "each append must replace only the tail");
             assert_eq!(
@@ -3355,6 +3359,17 @@ mod tests {
                 .open_logical_vector_index("vector", "vector_idx")
                 .await
                 .unwrap();
+            for (metadata, index) in logical.iter() {
+                let expected =
+                    CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type())
+                        .unwrap();
+                assert_eq!(
+                    CoarseQuantizerFingerprint::from_metadata(metadata),
+                    Some(expected),
+                    "segment {} must describe its final model after rebalancing round {round}",
+                    metadata.uuid
+                );
+            }
             let partitions = logical.as_ivf().unwrap().num_partitions_per_segment();
             assert_eq!(partitions[0].1, num_partitions);
             assert_eq!(
@@ -3645,8 +3660,23 @@ mod tests {
             .optimize_indices(&OptimizeOptions::retrain())
             .await
             .unwrap();
+        dataset = Dataset::open(dataset.uri()).await.unwrap();
         let retrained = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(retrained.len(), 1);
+        let retrained_index = dataset
+            .open_vector_index("vector", &retrained[0].uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let expected = CoarseQuantizerFingerprint::from_model(
+            retrained_index.ivf_model(),
+            retrained_index.metric_type(),
+        )
+        .unwrap();
+        assert_eq!(
+            CoarseQuantizerFingerprint::from_metadata(&retrained[0]),
+            Some(expected),
+            "retrain must persist the identity of the reopened final IVF model"
+        );
         assert_eq!(
             retrained[0].fragment_bitmap.as_ref().unwrap(),
             dataset.fragment_bitmap().as_ref(),
@@ -4385,6 +4415,10 @@ mod tests {
             crate::index::vector::vector_build_stores_row_addrs(&dataset, &index_params),
         ) as i32;
         assert!(
+            common_fingerprint(&appended_segments).is_some(),
+            "append must persist the shared final IVF routing identity"
+        );
+        assert!(
             appended_segments
                 .iter()
                 .all(|segment| segment.index_version == expected_version),
@@ -4467,6 +4501,7 @@ mod tests {
             .optimize_indices(&OptimizeOptions::merge(2))
             .await
             .unwrap();
+        let dataset = Dataset::open(dataset.uri()).await.unwrap();
         let merged = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert_eq!(
             merged.len(),
@@ -4481,6 +4516,18 @@ mod tests {
             merged[0].fragment_bitmap.as_ref().unwrap(),
             dataset.fragment_bitmap().as_ref(),
             "the compatible merge must preserve exact fragment coverage"
+        );
+        let index = dataset
+            .open_vector_index("vector", &merged[0].uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(
+            common_fingerprint(&merged),
+            Some(
+                CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type())
+                    .unwrap()
+            ),
+            "merge must persist the identity of the reopened final IVF model"
         );
     }
 

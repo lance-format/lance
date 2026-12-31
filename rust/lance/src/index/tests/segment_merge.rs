@@ -6,6 +6,7 @@
 use super::*;
 use crate::index::frag_reuse::{OpenPurpose, SegmentRemappingPlan};
 use crate::index::merge::{resolve_merge_sources, resolve_vector_source_dirs};
+use crate::index::vector::coarse_quantizer::common_fingerprint;
 use lance_core::storage::Path;
 
 mod row_address;
@@ -1127,6 +1128,8 @@ async fn test_commit_index_merge_results_reconciles_attempts_and_commits_partial
         !after_uuids.contains(&winning_output) && !after_uuids.contains(&late_output),
         "published segments must use coordinator-owned identities"
     );
+    let fingerprint = common_fingerprint(&segments).unwrap();
+    assert_eq!(common_fingerprint(&after), Some(fingerprint));
 }
 
 /// One committed single-fragment segment per fragment, the shape the

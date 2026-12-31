@@ -4620,6 +4620,7 @@ async fn test_rq_zero_lower_bound_uses_the_physical_index_type() {
             crate::index::vector::details::vector_index_details(
                 &VectorIndexParams::ivf_flat(2, metric),
                 None,
+                None,
             ),
         )),
         ..original.clone()
