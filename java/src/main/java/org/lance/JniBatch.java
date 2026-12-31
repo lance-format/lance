@@ -13,6 +13,17 @@
  */
 package org.lance;
 
+import org.lance.fragment.DataFile;
+import org.lance.fragment.DeletionFile;
+import org.lance.fragment.DeletionFileType;
+import org.lance.fragment.RowIdMeta;
+import org.lance.fragment.VersionMeta;
+import org.lance.index.IndexFile;
+import org.lance.operation.DataOverlay.DataOverlayFile;
+import org.lance.operation.DataOverlay.OverlayCoverage;
+import org.lance.operation.DataReplacement.DataReplacementGroup;
+import org.lance.operation.RewriteGroup;
+
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -27,12 +38,67 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static java.util.Map.entry;
+
 /**
  * Decoder for the private, in-process JavaRecord format in lance-jni/src/batch.rs. Only the JNI
  * binding supplies classes. The bytes carry values, never class names. Constructor order is the
  * wire order. Record graphs must be acyclic.
  */
 final class JniBatch {
+  // Keep each signature in the field order written by its Rust JavaRecord. The
+  // same entry binds a type at the root and inside other records. New Java
+  // overloads must never change how existing bytes are interpreted.
+  private static final Map<Class<?>, Class<?>[]> SIGNATURES =
+      Map.ofEntries(
+          entry(
+              DataFile.class,
+              new Class<?>[] {
+                String.class,
+                int[].class,
+                int[].class,
+                int.class,
+                int.class,
+                Long.class,
+                Integer.class,
+                Long.class
+              }),
+          entry(
+              DeletionFile.class,
+              new Class<?>[] {
+                long.class,
+                long.class,
+                Long.class,
+                DeletionFileType.class,
+                Integer.class,
+                byte[].class,
+                String.class
+              }),
+          entry(RowIdMeta.class, new Class<?>[] {String.class}),
+          entry(VersionMeta.class, new Class<?>[] {String.class}),
+          entry(
+              FragmentMetadata.class,
+              new Class<?>[] {
+                int.class,
+                List.class,
+                Long.class,
+                DeletionFile.class,
+                RowIdMeta.class,
+                VersionMeta.class,
+                VersionMeta.class,
+                List.class,
+                Long.class,
+                Map.class,
+                List.class
+              }),
+          entry(IndexFile.class, new Class<?>[] {String.class, long.class, Long.class}),
+          entry(RewriteGroup.class, new Class<?>[] {List.class, List.class}),
+          entry(DataReplacementGroup.class, new Class<?>[] {long.class, DataFile.class}),
+          entry(
+              DataOverlayFile.class,
+              new Class<?>[] {DataFile.class, OverlayCoverage.class, long.class}),
+          entry(OverlayCoverage.class, new Class<?>[] {boolean.class, List.class}));
+
   private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
   private static final MethodType READER = MethodType.methodType(Object.class, JniBatch.class);
   private static final ClassValue<MethodHandle> READERS =
@@ -72,29 +138,14 @@ final class JniBatch {
     }
   }
 
-  private static Constructor<?> constructor(Class<?> type) {
-    // These data classes delegate shorter convenience constructors to one full
-    // constructor. Fail closed on an ambiguous overload, regardless of reflection order.
-    Constructor<?> selected = null;
-    int arity = -1;
-    for (Constructor<?> candidate : type.getDeclaredConstructors()) {
-      if (candidate.getParameterCount() > arity) {
-        selected = candidate;
-        arity = candidate.getParameterCount();
-      } else if (candidate.getParameterCount() == arity) {
-        selected = null;
-      }
-    }
-    if (selected == null || arity == 0) {
-      throw new IllegalArgumentException("No unique full JNI constructor for " + type);
-    }
-    return selected;
-  }
-
   // Build (cursor) -> new T(readA(cursor), readB(cursor), ...) once per class.
   // Wrap the last parameter first so the outermost reader consumes field zero.
   private static MethodHandle compile(Class<?> type) throws ReflectiveOperationException {
-    Constructor<?> ctor = constructor(type);
+    Class<?>[] signature = SIGNATURES.get(type);
+    if (signature == null) {
+      throw new IllegalArgumentException("No JNI constructor registered for " + type.getName());
+    }
+    Constructor<?> ctor = type.getDeclaredConstructor(signature);
     MethodHandle target = MethodHandles.privateLookupIn(type, LOOKUP).unreflectConstructor(ctor);
     Type[] params = ctor.getGenericParameterTypes();
     for (int i = params.length - 1; i >= 0; --i) {

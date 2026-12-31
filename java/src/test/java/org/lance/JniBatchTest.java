@@ -24,43 +24,36 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class JniBatchTest {
-  private static final class Sample {
-    final List<IndexFile> files;
-    final Integer count;
-
-    private Sample(List<IndexFile> files, Integer count) {
-      this.files = files;
-      this.count = count;
-    }
+  private static final class Unregistered {
+    private Unregistered(int value) {}
   }
 
   @Test
-  public void testNestedBatch() throws Throwable {
+  void testUnregisteredConstructorIsNotInferred() {
+    assertThrows(
+        IllegalArgumentException.class, () -> JniBatch.read(Unregistered.class, new byte[4]));
+  }
+
+  @Test
+  void testOverloadedConstructorInBatch() throws Throwable {
     String path = "目录\0🚀";
     byte[] name = path.getBytes(StandardCharsets.UTF_8);
-    ByteBuffer bytes = ByteBuffer.allocate(27 + name.length).order(ByteOrder.LITTLE_ENDIAN);
-    bytes.putInt(1).putInt(name.length).put(name).putLong(Long.MAX_VALUE).put((byte) 0);
-    bytes.put((byte) 1).putInt(42);
-    bytes.putInt(0).put((byte) 0);
+    ByteBuffer bytes = ByteBuffer.allocate(34 + name.length).order(ByteOrder.LITTLE_ENDIAN);
+    bytes.putInt(name.length).put(name).putLong(Long.MAX_VALUE).put((byte) 1).putLong(42);
+    bytes.putInt(0).putLong(0).put((byte) 0);
     List<Object> results = new ArrayList<>();
-    JniBatch.append(Sample.class, bytes.array(), 2, results);
-    assertEquals(2, results.size());
-    Sample first = (Sample) results.get(0);
-    assertEquals(List.of(new IndexFile(path, Long.MAX_VALUE)), first.files);
-    assertEquals(42, first.count);
-    Sample second = (Sample) results.get(1);
-    assertEquals(List.of(), second.files);
-    assertNull(second.count);
+    JniBatch.append(IndexFile.class, bytes.array(), 2, results);
+    assertEquals(List.of(new IndexFile(path, Long.MAX_VALUE, 42L), new IndexFile("", 0)), results);
   }
 
   @Test
-  public void testInvalidBatch() {
-    assertThrows(IllegalArgumentException.class, () -> JniBatch.read(Sample.class, new byte[6]));
+  void testInvalidBatch() {
+    assertThrows(
+        IllegalArgumentException.class, () -> JniBatch.read(IndexFile.class, new byte[14]));
     byte[] oversized = {127, 0, 0, 0};
-    assertThrows(IllegalArgumentException.class, () -> JniBatch.read(Sample.class, oversized));
+    assertThrows(IllegalArgumentException.class, () -> JniBatch.read(IndexFile.class, oversized));
   }
 }
