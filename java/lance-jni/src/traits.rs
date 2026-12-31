@@ -17,8 +17,22 @@ pub trait FromJObjectWithEnv<T> {
 }
 
 /// Convert a Rust type into a Java Object.
-pub trait IntoJava {
+pub trait IntoJava: Sized {
+    fn into_java_list<'a>(
+        env: &mut JNIEnv<'a>,
+        items: impl ExactSizeIterator<Item = Self>,
+    ) -> Result<JObject<'a>> {
+        export_individually(env, items)
+    }
+
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>>;
+}
+
+pub fn export_vec<'a, 'b, T>(env: &mut JNIEnv<'a>, vec: &'b [T]) -> Result<JObject<'a>>
+where
+    &'b T: IntoJava,
+{
+    <&T>::into_java_list(env, vec.iter())
 }
 
 impl FromJObject<i32> for JObject<'_> {
@@ -120,9 +134,12 @@ impl JMapExt for JMap<'_, '_, '_> {
     }
 }
 
-pub fn export_vec<'a, 'b, T>(env: &mut JNIEnv<'a>, vec: &'b [T]) -> Result<JObject<'a>>
+fn export_individually<'a, T>(
+    env: &mut JNIEnv<'a>,
+    vec: impl ExactSizeIterator<Item = T>,
+) -> Result<JObject<'a>>
 where
-    &'b T: IntoJava,
+    T: IntoJava,
 {
     let array_list_class = env.find_class("java/util/ArrayList")?;
     let array_list = env.new_object(array_list_class, "()V", &[])?;

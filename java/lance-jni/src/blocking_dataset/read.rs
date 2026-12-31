@@ -89,11 +89,7 @@ fn inner_get_fragments<'local>(
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
         dataset.inner.get_fragments()
     };
-    let fragments = fragments
-        .iter()
-        .map(|f| f.metadata().clone())
-        .collect::<Vec<Fragment>>();
-    export_vec(env, &fragments)
+    IntoJava::into_java_list(env, fragments.iter().map(|f| f.metadata()))
 }
 
 #[unsafe(no_mangle)]
