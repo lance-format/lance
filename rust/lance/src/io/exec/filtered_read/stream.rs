@@ -309,6 +309,7 @@ impl FilteredReadStream {
     pub(super) fn try_new(
         dataset: Arc<Dataset>,
         options: FilteredReadOptions,
+        fragment_descriptors: Arc<Vec<Fragment>>,
         global_metrics: Arc<FilteredReadGlobalMetrics>,
         plan: FilteredReadInternalPlan,
         scan_scheduler: Option<Arc<ScanScheduler>>,
@@ -330,10 +331,6 @@ impl FilteredReadStream {
 
         let io_parallelism = dataset.table_state.storage.io_parallelism();
         let storage = dataset.table_state.storage.clone();
-        let fragment_descriptors = options
-            .fragments
-            .clone()
-            .unwrap_or_else(|| dataset.fragments().clone());
 
         let output_schema = options.with_fragment_id_schema(scan_output_schema(
             &options.projection,
@@ -524,7 +521,7 @@ impl FilteredReadStream {
         options: &FilteredReadOptions,
     ) -> Result<Vec<LoadedFragment>> {
         let io_parallelism = dataset.table_state.storage.io_parallelism();
-        let fragments = options.selected_fragments(dataset.as_ref());
+        let fragments = options.load_selected_fragments(dataset).await?;
         let table = Arc::new(dataset.table_view().to_table());
         // Ideally we don't need to collect here but if we don't we get "implementation of FnOnce is
         // not general enough" false positives from rustc

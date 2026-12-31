@@ -646,15 +646,15 @@ impl FilteredReadInternalPlan {
 
     /// Read every live row of the selected fragments. Which rows those are is
     /// left to the reads of the fragments, so this plan needs no I/O.
-    fn for_all_live_rows(dataset: &Dataset, options: &FilteredReadOptions) -> Self {
-        Self {
+    async fn for_all_live_rows(dataset: &Dataset, options: &FilteredReadOptions) -> Result<Self> {
+        Ok(Self {
             ranges_exclude_deletions: true,
             rows: BTreeMap::new(),
             all_live_rows: true,
             physical_selection: None,
-            filters: options.filters_without_index(dataset),
+            filters: options.filters_without_index(dataset).await?,
             scan_range_after_filter: options.scan_range_after_filter.clone(),
-        }
+        })
     }
 
     /// Stream an evaluated `AllowList` index mask via `physical_selection` so
@@ -1229,7 +1229,7 @@ impl FilteredReadExec {
                     rows: BTreeMap::new(),
                     all_live_rows: false,
                     physical_selection: (!options.only_indexed_fragments).then(|| rows.clone()),
-                    filters: options.filters_without_index(&dataset),
+                    filters: options.filters_without_index(&dataset).await?,
                     scan_range_after_filter: options.scan_range_after_filter.clone(),
                 };
                 if let Some(candidates) = candidate_fragments {
@@ -1241,7 +1241,7 @@ impl FilteredReadExec {
 
         // Load fragments to compute the plan
         let io_parallelism = dataset.table_state.storage.io_parallelism();
-        let fragments = options.selected_fragments(dataset.as_ref());
+        let fragments = options.load_selected_fragments(&dataset).await?;
         let table = Arc::new(dataset.table_view().to_table());
 
         let with_deleted_rows = options.with_deleted_rows;
@@ -1348,7 +1348,7 @@ impl FilteredReadExec {
             let working_set_cap = explicit_scalar_gate
                 .map(|g| g.working_set_cap_bytes)
                 .unwrap_or_else(|| default_working_set_cap_bytes(1));
-            let selected = options.selected_fragments(dataset.as_ref());
+            let selected = options.load_selected_fragments(&dataset).await?;
             let scoped_frags: Vec<Fragment> = match candidate_fragments {
                 Some(candidates) => selected
                     .iter()
@@ -1396,9 +1396,7 @@ impl FilteredReadExec {
 
         if declined {
             if options.reads_all_live_rows() {
-                Ok(FilteredReadInternalPlan::for_all_live_rows(
-                    &dataset, options,
-                ))
+                FilteredReadInternalPlan::for_all_live_rows(&dataset, options).await
             } else {
                 // Preserve physical_selection / scan_range_before_filter /
                 // with_deleted_rows when reads_all_live_rows() is false.
@@ -1489,12 +1487,8 @@ impl FilteredReadExec {
             ctx,
         )
         .await?;
-        let fragments = self
-            .options
-            .fragments
-            .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments());
-        Ok(internal_plan.to_external_plan(fragments))
+        let fragments = self.options.load_fragments(&self.dataset).await?;
+        Ok(internal_plan.to_external_plan(&fragments))
     }
 
     fn obtain_stream(
@@ -1566,7 +1560,9 @@ impl FilteredReadExec {
                             options.ignored_scalar_index_names.clone(),
                             options.fragments.as_deref().map(Vec::as_slice),
                             shared_opened_indices.clone().unwrap_or_default(),
-                        );
+                        )
+                        .await
+                        .map_err(|e| DataFusionError::External(e.into()))?;
                         let pruner = Arc::new(pruner);
                         if let Some(candidates) = pruner
                             .initial_candidates()
@@ -1599,7 +1595,9 @@ impl FilteredReadExec {
                         static_candidates |= dynamic_filter::non_manifest_fragment_bitmap(
                             dataset.as_ref(),
                             options.fragments.as_deref().map(Vec::as_slice),
-                        );
+                        )
+                        .await
+                        .map_err(|e| DataFusionError::External(e.into()))?;
                         initial_candidates = Some(match initial_candidates {
                             Some(existing) => existing & static_candidates,
                             None => static_candidates,
@@ -1621,9 +1619,9 @@ impl FilteredReadExec {
                 } else if index_input.is_none() && options.reads_all_live_rows() {
                     if let Some(candidates) = &initial_candidates {
                         let narrowed: Vec<Fragment> = options
-                            .fragments
-                            .as_ref()
-                            .unwrap_or_else(|| dataset.fragments())
+                            .load_fragments(&dataset)
+                            .await
+                            .map_err(|e| DataFusionError::External(e.into()))?
                             .iter()
                             .filter(|fragment| candidates.contains(fragment.id as u32))
                             .cloned()
@@ -1631,6 +1629,8 @@ impl FilteredReadExec {
                         options.fragments = Some(Arc::new(narrowed));
                     }
                     FilteredReadInternalPlan::for_all_live_rows(&dataset, &options)
+                        .await
+                        .map_err(|e| DataFusionError::External(e.into()))?
                 } else if let Some(input) = &index_input {
                     let scoped_index_input = match &shared_opened_indices {
                         Some(cache) => attach_shared_opened_indices(input, &dataset, cache)
@@ -1649,9 +1649,9 @@ impl FilteredReadExec {
                     .map_err(|e| DataFusionError::External(e.into()))?;
                     if let Some(candidates) = &initial_candidates {
                         let narrowed: Vec<Fragment> = options
-                            .fragments
-                            .as_ref()
-                            .unwrap_or_else(|| dataset.fragments())
+                            .load_fragments(&dataset)
+                            .await
+                            .map_err(|e| DataFusionError::External(e.into()))?
                             .iter()
                             .filter(|fragment| candidates.contains(fragment.id as u32))
                             .cloned()
@@ -1674,9 +1674,9 @@ impl FilteredReadExec {
                     .map_err(|e| DataFusionError::External(e.into()))?;
                     if let Some(candidates) = &initial_candidates {
                         let narrowed: Vec<Fragment> = options
-                            .fragments
-                            .as_ref()
-                            .unwrap_or_else(|| dataset.fragments())
+                            .load_fragments(&dataset)
+                            .await
+                            .map_err(|e| DataFusionError::External(e.into()))?
                             .iter()
                             .filter(|fragment| candidates.contains(fragment.id as u32))
                             .cloned()
@@ -1710,9 +1710,14 @@ impl FilteredReadExec {
                     )
                     .with_decoded_column_widths(decoded_column_widths)
                 });
+                let fragments = options
+                    .load_fragments(&dataset)
+                    .await
+                    .map_err(|e| DataFusionError::External(e.into()))?;
                 let new_running_stream = FilteredReadStream::try_new(
                     dataset,
                     options,
+                    fragments,
                     Arc::new(FilteredReadGlobalMetrics::new(&metrics)),
                     plan,
                     None,
@@ -2100,23 +2105,32 @@ impl RowStreamRead {
     ) -> Result<(FilteredReadInternalPlan, Vec<Fragment>)> {
         let options = &self.source.read_options;
         let table = Arc::new(self.dataset.table_view().to_table());
+        // Unknown and out-of-scope fragments drop like stale keys.
+        let descriptors: Vec<Option<(usize, Cow<'_, Fragment>)>> = match &options.fragments {
+            Some(fragments) => addrs
+                .iter()
+                .map(|(fragment_id, _)| {
+                    let position = *self.source.scoped_fragment_positions.get(fragment_id)?;
+                    Some((position, Cow::Borrowed(&fragments[position])))
+                })
+                .collect(),
+            None => {
+                let ids: Vec<u64> = addrs.iter().map(|(&id, _)| u64::from(id)).collect();
+                let fragments = self.dataset.load_fragments(&ids).await?;
+                ids.iter()
+                    .zip(fragments)
+                    .map(|(&id, fragment)| Some((id as usize, fragment?)))
+                    .collect()
+            }
+        };
         let fragment_futures = addrs
             .iter()
-            .filter_map(|(&fragment_id, requested)| {
-                // Unknown and out-of-scope fragments drop like stale keys.
-                let (position, descriptor) = match &options.fragments {
-                    Some(fragments) => {
-                        let position = *self.source.scoped_fragment_positions.get(&fragment_id)?;
-                        (position, &fragments[position])
-                    }
-                    None => (
-                        fragment_id as usize,
-                        self.dataset.find_fragment(u64::from(fragment_id))?,
-                    ),
-                };
+            .zip(descriptors)
+            .filter_map(|((&fragment_id, requested), descriptor)| {
+                let (position, descriptor) = descriptor?;
                 let dataset = self.dataset.clone();
                 let table = table.clone();
-                let descriptor = descriptor.clone();
+                let descriptor = descriptor.into_owned();
                 Some(async move {
                     let fragment =
                         FilteredReadStream::load_fragment(dataset, table, descriptor, false, false)
@@ -2452,24 +2466,23 @@ impl RowStreamRead {
     /// Read the batch's planned ranges through the same executor as a scan,
     /// returning the rows in storage order, deduplicated, with the key
     /// column included
-    fn planned_read(
+    async fn planned_read(
         &self,
         internal_plan: FilteredReadInternalPlan,
         options: FilteredReadOptions,
         batch_index: u32,
     ) -> DataFusionResult<FilteredReadStream> {
-        let fragment_count = self
-            .source
-            .read_options
-            .fragments
-            .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments())
-            .len();
+        let fragment_count = self.source.read_options.fragments.as_ref().map_or_else(
+            || self.dataset.count_fragments(),
+            |fragments| fragments.len(),
+        );
         // Use the full scope as the stride even when this batch reads a subset.
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
+        let fragments = options.load_fragments(&self.dataset).await?;
         Ok(FilteredReadStream::try_new(
             self.dataset.clone(),
             options,
+            fragments,
             self.global_metrics.clone(),
             internal_plan,
             Some(self.scan_scheduler.clone()),
@@ -2661,7 +2674,7 @@ impl DisplayAs for FilteredReadExec {
                         .fragments
                         .as_ref()
                         .map(|f| f.len())
-                        .unwrap_or(self.dataset.fragments().len()),
+                        .unwrap_or_else(|| self.dataset.count_fragments()),
                     self.options.scan_range_before_filter,
                     self.options.scan_range_after_filter,
                     self.options.projection.with_row_id,
@@ -2692,7 +2705,7 @@ impl DisplayAs for FilteredReadExec {
                         .fragments
                         .as_ref()
                         .map(|f| f.len())
-                        .unwrap_or(self.dataset.fragments().len()),
+                        .unwrap_or_else(|| self.dataset.count_fragments()),
                     self.options.scan_range_before_filter,
                     self.options.scan_range_after_filter,
                     self.options.projection.with_row_id,
