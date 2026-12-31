@@ -173,21 +173,70 @@ impl Plan {
         target: &SchemaRef,
         pk_columns: &[String],
     ) -> Result<Self> {
+        if source.fields() == target.fields() {
+            return Ok(Self {
+                target: Arc::clone(target),
+                sources: Vec::new(),
+                identity: true,
+            });
+        }
         // An id match takes its source column; a name match may then only take
         // one nothing has claimed. A rename frees a name for another column to
         // use, and it is the id that says which column is really which.
         let claimed = claimed_by_id(source.fields(), target.fields());
-        let sources = target
-            .fields()
-            .iter()
-            .map(|field| resolve_field(field, source.fields(), &claimed, pk_columns, true))
-            .collect::<Result<Vec<_>>>()?;
-        let identity = source.fields() == target.fields();
+        let mut sources = Vec::with_capacity(target.fields().len());
+        for field in target.fields() {
+            sources.push(resolve_field(
+                field,
+                source.fields(),
+                &claimed,
+                pk_columns,
+                true,
+            )?);
+        }
         Ok(Self {
             target: Arc::clone(target),
             sources,
-            identity,
+            identity: false,
         })
+    }
+
+    /// Conservative upper bound on heap bytes allocated by [`Self::resolve`]
+    /// for a single non-identity plan (`claimed_by_id` map/vector across
+    /// `source` fields + exact-capacity recursive `Vec<Source>` slots and
+    /// `DataType` clone allocations across `target` fields). Identity plans
+    /// allocate `0` bytes.
+    pub(crate) fn estimate_resolve_bytes(source: &ArrowSchema, target: &ArrowSchema) -> usize {
+        if source.fields() == target.fields() {
+            return 0;
+        }
+        fn source_scratch_bytes(fields: &[arrow_schema::FieldRef]) -> usize {
+            let base = claimed_by_id_bytes(fields);
+            fields.iter().fold(base, |acc, f| {
+                acc.saturating_add(child_field_refs(f.data_type()).map_or(0, source_scratch_bytes))
+            })
+        }
+        fn datatype_clone_bytes(dt: &DataType) -> usize {
+            match dt {
+                DataType::Dictionary(k, v) => std::mem::size_of::<DataType>()
+                    .saturating_mul(2)
+                    .saturating_add(datatype_clone_bytes(k))
+                    .saturating_add(datatype_clone_bytes(v)),
+                _ => 0,
+            }
+        }
+        fn target_source_bytes(dt: &DataType) -> usize {
+            let base = std::mem::size_of::<Source>().saturating_add(datatype_clone_bytes(dt));
+            child_field_refs(dt).map_or(base, |children| {
+                children.iter().fold(base, |acc, f| {
+                    acc.saturating_add(target_source_bytes(f.data_type()))
+                })
+            })
+        }
+        let target_bytes = target.fields().iter().fold(0usize, |acc, f| {
+            acc.saturating_add(target_source_bytes(f.data_type()))
+        });
+        source_scratch_bytes(source.fields()).saturating_add(target_bytes)
     }
 
     /// The schema a batch has after [`Self::apply`].
@@ -248,6 +297,9 @@ impl Plan {
 
     /// `batch` under the target schema.
     pub(crate) fn apply(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        if self.identity {
+            return rebind_identity_schema(batch.clone(), &self.target);
+        }
         let rows = batch.num_rows();
         let columns = self
             .sources
@@ -712,7 +764,7 @@ fn estimate_source_bytes(
 
 fn resolve_field(
     field: &ArrowField,
-    source_fields: &arrow_schema::Fields,
+    source_fields: &[arrow_schema::FieldRef],
     claimed: &[bool],
     pk_columns: &[String],
     // `_tombstone` is a column of the batch, not a name that means anything
@@ -764,7 +816,7 @@ fn resolve_field(
 /// The source field `field` resolves to.
 fn source_index(
     field: &ArrowField,
-    source_fields: &arrow_schema::Fields,
+    source_fields: &[arrow_schema::FieldRef],
     claimed: &[bool],
 ) -> Option<usize> {
     let by_id = field_id_of(field).and_then(|id| {
@@ -851,10 +903,23 @@ pub(super) fn with_children(data_type: &DataType, children: arrow_schema::Fields
     }
 }
 
+/// Borrowed child field slice of a nested type, without cloning `ArrowField`
+/// names or metadata.
+fn child_field_refs(data_type: &DataType) -> Option<&[arrow_schema::FieldRef]> {
+    match data_type {
+        DataType::Struct(children) => Some(children.as_ref()),
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _)
+        | DataType::Map(element, _) => Some(std::slice::from_ref(element)),
+        _ => None,
+    }
+}
+
 /// Whether this type carries its children inside its own type, so an array of
 /// it has to be rebuilt rather than taken as it stands.
 fn is_nested(data_type: &DataType) -> bool {
-    children_of(data_type).is_some()
+    child_field_refs(data_type).is_some()
 }
 
 /// The child fields of a nested type, if it has them.
@@ -877,8 +942,8 @@ pub(super) fn children_of(data_type: &DataType) -> Option<arrow_schema::Fields> 
 /// How each of `field`'s children is produced from `source`'s.
 fn resolve_children(source: &ArrowField, field: &ArrowField) -> Result<Vec<Source>> {
     let (Some(source_children), Some(target_children)) = (
-        children_of(source.data_type()),
-        children_of(field.data_type()),
+        child_field_refs(source.data_type()),
+        child_field_refs(field.data_type()),
     ) else {
         return Err(Error::invalid_input(format!(
             "column `{}` is stored as {} and the schema declares {}; a column's type \
@@ -897,21 +962,64 @@ fn resolve_children(source: &ArrowField, field: &ArrowField) -> Result<Vec<Sourc
     {
         return Ok((0..target_children.len()).map(Source::Take).collect());
     }
-    let claimed = claimed_by_id(&source_children, &target_children);
-    target_children
-        .iter()
-        .map(|child| resolve_field(child, &source_children, &claimed, &[], false))
-        .collect()
+    let claimed = claimed_by_id(source_children, target_children);
+    let mut children = Vec::with_capacity(target_children.len());
+    for child in target_children {
+        children.push(resolve_field(child, source_children, &claimed, &[], false)?);
+    }
+    Ok(children)
+}
+
+/// Upper bound on heap bytes allocated by [`claimed_by_id`] for `source`.
+fn claimed_by_id_bytes(source: &[arrow_schema::FieldRef]) -> usize {
+    if source.is_empty() {
+        return 0;
+    }
+    let vec_bytes = source.len();
+    if source.len() == 1 {
+        return vec_bytes;
+    }
+    let id_count = source.iter().filter(|f| field_id_of(f).is_some()).count();
+    if id_count == 0 {
+        return vec_bytes;
+    }
+    // `HashMap::<i32, usize>::with_capacity(id_count)` allocates once with
+    // hashbrown's 7/8 load factor (`ceil(n * 8 / 7)`, min 4, next power of
+    // two) for `(i32, usize)` entries + 1 control byte/bucket + trailing
+    // `Group::WIDTH` control bytes and alignment padding (<= 64 B).
+    let needed = id_count.saturating_mul(8).div_ceil(7).max(4);
+    let buckets = needed.checked_next_power_of_two().unwrap_or(needed);
+    let map_bytes = buckets
+        .saturating_mul(std::mem::size_of::<(i32, usize)>().saturating_add(1))
+        .saturating_add(64);
+    vec_bytes.saturating_add(map_bytes)
 }
 
 /// Source columns an id match has taken, which a name match may not take again.
-fn claimed_by_id(source: &arrow_schema::Fields, target: &arrow_schema::Fields) -> Vec<bool> {
-    let by_id: HashMap<i32, usize> = source
-        .iter()
-        .enumerate()
-        .filter_map(|(i, f)| field_id_of(f).map(|id| (id, i)))
-        .collect();
+fn claimed_by_id(
+    source: &[arrow_schema::FieldRef],
+    target: &[arrow_schema::FieldRef],
+) -> Vec<bool> {
+    if source.is_empty() {
+        return Vec::new();
+    }
     let mut claimed = vec![false; source.len()];
+    if source.len() == 1 {
+        if let Some(sid) = field_id_of(&source[0]) {
+            claimed[0] = target.iter().any(|f| field_id_of(f) == Some(sid));
+        }
+        return claimed;
+    }
+    let id_count = source.iter().filter(|f| field_id_of(f).is_some()).count();
+    if id_count == 0 {
+        return claimed;
+    }
+    let mut by_id: HashMap<i32, usize> = HashMap::with_capacity(id_count);
+    for (i, f) in source.iter().enumerate() {
+        if let Some(id) = field_id_of(f) {
+            by_id.insert(id, i);
+        }
+    }
     for field in target {
         if let Some(i) = field_id_of(field).and_then(|id| by_id.get(&id)) {
             claimed[*i] = true;
@@ -1463,6 +1571,112 @@ mod relabel_tests {
         )) as ArrayRef;
         let out = strip_and_check(column);
         assert_eq!(out.len(), 0);
+    }
+
+    #[test]
+    fn estimate_resolve_bytes_covers_wide_target_and_exact_vec_capacity() {
+        let source = ArrowSchema::new(vec![
+            stamped("id", DataType::Int64, 0),
+            stamped("v0", DataType::Int64, 1),
+        ]);
+        let mut target_fields = vec![
+            stamped("id", DataType::Int64, 0),
+            stamped("v0", DataType::Int64, 1),
+        ];
+        for i in 1..511 {
+            target_fields.push(stamped(&format!("v{i}"), DataType::Int64, i + 1));
+        }
+        target_fields.push(ArrowField::new(TOMBSTONE, DataType::Boolean, false));
+        assert_eq!(target_fields.len(), 513);
+        let target = Arc::new(ArrowSchema::new(target_fields));
+
+        let estimate = Plan::estimate_resolve_bytes(&source, &target);
+        let plan = Plan::resolve(&source, &target, &["id".to_string()]).expect("resolve");
+        assert!(!plan.is_identity());
+        assert_eq!(
+            plan.sources.capacity(),
+            target.fields().len(),
+            "Plan::resolve must preallocate exact target length without geometric growth"
+        );
+        let lower_bound = plan.sources.capacity() * std::mem::size_of::<Source>()
+            + claimed_by_id_bytes(source.fields());
+        assert!(
+            estimate >= lower_bound,
+            "estimate {estimate} < lower_bound {lower_bound}"
+        );
+    }
+
+    #[test]
+    fn estimate_resolve_bytes_covers_hashbrown_bucket_rounding_and_nested_children() {
+        let mut source_fields: Vec<ArrowField> = (0..896)
+            .map(|i| stamped(&format!("c{i}"), DataType::Int64, i))
+            .collect();
+        let nested_struct_fields = Fields::from(vec![
+            stamped("a", DataType::Int64, 10_001),
+            stamped("b", DataType::Utf8, 10_002),
+            stamped("c", DataType::Boolean, 10_003),
+        ]);
+        let base_elem = stamped("item", DataType::Struct(nested_struct_fields), 10_000);
+        let mut heavy_meta = base_elem.metadata().clone();
+        heavy_meta.insert("lance:doc".to_string(), "x".repeat(4096));
+        let list_elem = base_elem.with_metadata(heavy_meta);
+        source_fields.push(stamped("nested", DataType::List(Arc::new(list_elem)), 896));
+        assert_eq!(source_fields.len(), 897);
+        let source = ArrowSchema::new(source_fields);
+
+        // Target drops most columns and evolves the nested struct by adding a field.
+        let evolved_struct = Fields::from(vec![
+            stamped("a", DataType::Int64, 10_001),
+            stamped("b", DataType::Utf8, 10_002),
+            stamped("c", DataType::Boolean, 10_003),
+            stamped("d", DataType::Int32, 10_004),
+            stamped("e", DataType::Float64, 10_005),
+        ]);
+        let target = Arc::new(ArrowSchema::new(vec![
+            stamped("c0", DataType::Int64, 0),
+            stamped(
+                "nested",
+                DataType::List(Arc::new(stamped(
+                    "item",
+                    DataType::Struct(evolved_struct),
+                    10_000,
+                ))),
+                896,
+            ),
+        ]));
+
+        // 897 distinct IDs require 2048 hashbrown buckets at 7/8 load factor.
+        let expected_min_map = 2048 * (std::mem::size_of::<(i32, usize)>() + 1) + 897;
+        assert!(
+            claimed_by_id_bytes(source.fields()) >= expected_min_map,
+            "claimed_by_id_bytes {} < 2048-bucket floor {}",
+            claimed_by_id_bytes(source.fields()),
+            expected_min_map
+        );
+
+        let estimate = Plan::estimate_resolve_bytes(&source, &target);
+        let plan = Plan::resolve(&source, &target, &["c0".to_string()]).expect("resolve");
+        assert_eq!(plan.sources.capacity(), target.fields().len());
+        fn actual_source_cap_bytes(sources: &[Source], cap: usize) -> usize {
+            let mut total = cap * std::mem::size_of::<Source>();
+            for src in sources {
+                if let Source::Nested(_, children, _) = src {
+                    assert_eq!(
+                        children.capacity(),
+                        children.len(),
+                        "resolve_children must preallocate exact child length"
+                    );
+                    total += actual_source_cap_bytes(children, children.capacity());
+                }
+            }
+            total
+        }
+        let actual_sources = actual_source_cap_bytes(&plan.sources, plan.sources.capacity());
+        let lower_bound = expected_min_map + actual_sources;
+        assert!(
+            estimate >= lower_bound,
+            "estimate {estimate} < lower_bound {lower_bound}"
+        );
     }
 
     /// Nothing to change is the fast path, and it has to return the same

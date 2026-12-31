@@ -208,12 +208,15 @@ pub fn estimate_pk_batch_key_bytes(
             row_len = row_len.saturating_add(encoded_value_upper_bound(*col, row));
         }
         // `encode_pk_row` starts at `Vec::with_capacity(pk_indices.len() * 9)`
-        // and doubles on growth.
-        let row_cap = if row_len <= init_row_cap {
-            init_row_cap
-        } else {
-            row_len.checked_next_power_of_two().unwrap_or(row_len)
-        };
+        // and doubles its current capacity (`init * 2^k`) on growth.
+        let mut row_cap = init_row_cap.max(1);
+        while row_cap < row_len {
+            let next = row_cap.saturating_mul(2);
+            if next == row_cap {
+                break;
+            }
+            row_cap = next;
+        }
         vec_bufs_bytes = vec_bufs_bytes.saturating_add(row_cap);
         total_encoded_bytes = total_encoded_bytes.saturating_add(row_len);
         if row_len > INLINE_CAP {
@@ -326,10 +329,17 @@ fn encode_pk_row(batch: &RecordBatch, pk_indices: &[usize], row: usize) -> Resul
 /// index as a single-column one.
 pub fn encode_pk_batch(batch: &RecordBatch, pk_indices: &[usize]) -> Result<BinaryArray> {
     let mut keys: Vec<Vec<u8>> = Vec::with_capacity(batch.num_rows());
+    let mut total_bytes = 0usize;
     for row in 0..batch.num_rows() {
-        keys.push(encode_pk_row(batch, pk_indices, row)?);
+        let key = encode_pk_row(batch, pk_indices, row)?;
+        total_bytes = total_bytes.saturating_add(key.len());
+        keys.push(key);
     }
-    Ok(BinaryArray::from_iter_values(keys.iter()))
+    let mut builder = arrow_array::builder::BinaryBuilder::with_capacity(keys.len(), total_bytes);
+    for key in &keys {
+        builder.append_value(key);
+    }
+    Ok(builder.finish())
 }
 
 /// Whether [`encode_pk_tuple`] can encode a value of this type.
@@ -444,5 +454,51 @@ mod tests {
         assert_eq!(encoded.value(1), encode_pk_tuple(&tuple(1, "b")).unwrap());
         // (1,"b") encodes below (2,"a").
         assert!(encoded.value(1) < encoded.value(0));
+    }
+
+    #[test]
+    fn composite_pk_peak_covers_vec_capacity() {
+        use arrow_array::{ArrayRef, BinaryArray};
+        let rows = 512;
+        let widths = [166, 165, 165];
+        let names = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let schema = Arc::new(Schema::new(
+            names
+                .iter()
+                .map(|name| Field::new(name, DataType::Binary, false))
+                .collect::<Vec<_>>(),
+        ));
+        let columns: Vec<ArrayRef> = widths
+            .iter()
+            .map(|&width| {
+                Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(
+                    vec![0_u8; width],
+                    rows,
+                ))) as ArrayRef
+            })
+            .collect();
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        let estimate = estimate_pk_batch_key_bytes(&batch, &names).unwrap();
+        let values = widths.map(|width| ScalarValue::Binary(Some(vec![0; width])));
+        let key = encode_pk_tuple(&values).unwrap();
+        let encoded = encode_pk_batch(&batch, &[0, 1, 2]).unwrap();
+        let values_buf = encoded.values();
+        assert_eq!(values_buf.len(), rows * key.len());
+        assert!(
+            values_buf.capacity() <= values_buf.len().next_multiple_of(64),
+            "BinaryBuilder left excess spare capacity: {} > {}",
+            values_buf.capacity(),
+            values_buf.len().next_multiple_of(64)
+        );
+        let lower_bound = rows * (std::mem::size_of::<Vec<u8>>() + key.capacity())
+            + encoded.get_buffer_memory_size();
+        assert!(
+            estimate.encode_peak >= lower_bound,
+            "estimate {} < live key Vecs + BinaryArray buffer memory {} (key len {}, capacity {})",
+            estimate.encode_peak,
+            lower_bound,
+            key.len(),
+            key.capacity()
+        );
     }
 }

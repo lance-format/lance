@@ -2125,66 +2125,88 @@ async fn recover_shard_attempt(
                         .schema()
                         .clone();
 
-                    // Resolve schema conformation plans (`0` buffer allocation)
-                    // and pre-admit newly materialized null/tombstone/container
-                    // allocations BEFORE `plan.apply` runs.
-                    let plans: Vec<Plan> = entry
-                        .batches
-                        .iter()
-                        .map(|b| {
-                            Plan::resolve(
-                                b.schema().as_ref(),
+                    // All batches in one decoded WAL entry share the IPC
+                    // stream's `logical_schema`. Resolve a single `Plan` per
+                    // entry (pre-admitting non-identity plan metadata on the
+                    // external budget first) so wide-schema multi-batch entries
+                    // never allocate `O(num_batches * num_fields)` `Source`
+                    // vectors before conformation admission.
+                    let plan = match entry.batches.first() {
+                        Some(first) => {
+                            let first_schema = first.schema();
+                            debug_assert!(
+                                entry
+                                    .batches
+                                    .iter()
+                                    .all(|b| Arc::ptr_eq(&b.schema(), &first_schema))
+                            );
+                            if has_ext {
+                                let plan_bytes = Plan::estimate_resolve_bytes(
+                                    first_schema.as_ref(),
+                                    storage_schema.as_ref(),
+                                );
+                                if let Some(lease) = entry_lease.as_mut() {
+                                    lease.try_reserve(
+                                        plan_bytes,
+                                        shard_id,
+                                        "pre-admitting WAL schema conformation plan",
+                                    )?;
+                                }
+                            }
+                            Some(Plan::resolve(
+                                first_schema.as_ref(),
                                 &storage_schema,
                                 &writer_schema.pk_columns,
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                            )?)
+                        }
+                        None => None,
+                    };
 
-                    if has_ext {
-                        let conform_new_alloc: usize = plans
-                            .iter()
-                            .zip(&entry.batches)
-                            .fold(0usize, |acc, (plan, b)| {
-                                acc.saturating_add(plan.estimate_allocated_bytes(b))
-                            });
-                        if let Some(lease) = entry_lease.as_mut() {
-                            lease.try_reserve(
-                                conform_new_alloc,
+                    if let Some(plan) = &plan {
+                        if has_ext {
+                            let conform_new_alloc: usize =
+                                entry.batches.iter().fold(0usize, |acc, b| {
+                                    acc.saturating_add(plan.estimate_allocated_bytes(b))
+                                });
+                            if let Some(lease) = entry_lease.as_mut() {
+                                lease.try_reserve(
+                                    conform_new_alloc,
+                                    shard_id,
+                                    "pre-admitting WAL batch schema conformation",
+                                )?;
+                            }
+                        } else {
+                            let conform_buf_alloc: usize =
+                                entry.batches.iter().fold(0usize, |acc, b| {
+                                    acc.saturating_add(plan.estimate_buffer_allocated_bytes(b))
+                                });
+                            attempt.lease.try_reserve(
+                                conform_buf_alloc,
                                 shard_id,
-                                "pre-admitting WAL batch schema conformation",
+                                "pre-admitting WAL batch schema conformation buffers",
                             )?;
                         }
-                    } else {
-                        let conform_buf_alloc: usize = plans
-                            .iter()
-                            .zip(&entry.batches)
-                            .fold(0usize, |acc, (plan, b)| {
-                                acc.saturating_add(plan.estimate_buffer_allocated_bytes(b))
-                            });
-                        attempt.lease.try_reserve(
-                            conform_buf_alloc,
-                            shard_id,
-                            "pre-admitting WAL batch schema conformation buffers",
-                        )?;
                     }
 
                     let mut conformed = Vec::with_capacity(entry.batches.len());
-                    for (batch, plan) in entry.batches.into_iter().zip(plans) {
-                        let out = if plan.is_identity() {
-                            rebind_identity_schema(batch, &storage_schema)?
-                        } else {
-                            plan.apply(&batch)?
-                        };
-                        if !prepared_blob_ids(&out)?.is_empty() {
-                            return Err(Error::invalid_input(format!(
-                                "WAL entry at position {} for shard {} contains legacy Packed/Dedicated \
-                                 prepared Blob v2 sidecar descriptors that are incompatible with \
-                                 managed-blob MemWAL flushes; drain and flush the shard before upgrading",
-                                position, shard_id
-                            ))
-                            .into());
+                    if let Some(plan) = plan {
+                        for batch in entry.batches {
+                            let out = if plan.is_identity() {
+                                rebind_identity_schema(batch, &storage_schema)?
+                            } else {
+                                plan.apply(&batch)?
+                            };
+                            if !prepared_blob_ids(&out)?.is_empty() {
+                                return Err(Error::invalid_input(format!(
+                                    "WAL entry at position {} for shard {} contains legacy Packed/Dedicated \
+                                     prepared Blob v2 sidecar descriptors that are incompatible with \
+                                     managed-blob MemWAL flushes; drain and flush the shard before upgrading",
+                                    position, shard_id
+                                ))
+                                .into());
+                            }
+                            conformed.push(out);
                         }
-                        conformed.push(out);
                     }
 
                     let entry_rows: usize = conformed.iter().map(|b| b.num_rows()).sum();
