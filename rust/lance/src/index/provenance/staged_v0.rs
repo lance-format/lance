@@ -189,12 +189,14 @@ pub(super) async fn tagged_zoned_merge_will_refuse(
     coverage: &RoaringBitmap,
     record: &StagedCoverageRecord,
 ) -> Result<bool> {
-    if !is_zoned_segment(segment)
-        || record.snapshot_version > dataset.manifest.version
-        || record
-            .fragments
-            .iter()
-            .any(|id| dataset.fragment_bitmap().contains(*id))
+    if !is_zoned_segment(segment) || record.snapshot_version > dataset.manifest.version {
+        return Ok(false);
+    }
+    let live_fragments = dataset.load_fragment_bitmap().await?;
+    if record
+        .fragments
+        .iter()
+        .any(|id| live_fragments.contains(*id))
     {
         return Ok(false);
     }
@@ -279,7 +281,7 @@ async fn validate_build_from_record(
     };
     let physical = physical_coverage(dataset, segment, record, &built).await?;
     Ok(Some(ValidatedBuild {
-        snapshot: Arc::new(Snapshot::new(built)),
+        snapshot: Arc::new(Snapshot::new(built).await?),
         physical,
     }))
 }
@@ -293,7 +295,8 @@ pub(super) async fn physical_coverage(
     let mut physical: RoaringBitmap = record.fragments.into_iter().collect();
     if let Some(zones) = stored_zone_fragments(dataset, segment).await? {
         let empty_live: RoaringBitmap = built
-            .fragments()
+            .load_all_fragments()
+            .await?
             .iter()
             .filter(|fragment| fragment.num_rows() == Some(0))
             .map(|fragment| fragment.id as u32)
@@ -417,7 +420,8 @@ pub(in crate::index) async fn restore_staged_v0_sources(
     retired_by_segment: &HashMap<Uuid, RoaringBitmap>,
     segments: &mut [IndexMetadata],
 ) -> Result<bool> {
-    let live = dataset.fragment_bitmap().as_ref();
+    let live_fragments = dataset.load_fragment_bitmap().await?;
+    let live = live_fragments.as_ref();
     let mut restored = false;
     let mut history = None;
     for segment in segments {
@@ -564,12 +568,12 @@ async fn prepare_merge_source(
     let Some(claimed) = &source.fragment_bitmap else {
         return Ok(None);
     };
+    let live_fragments = dataset.load_fragment_bitmap().await?;
     let versions = &reuse.details.versions;
     let mut projected: RoaringBitmap = destinations_since(reuse, source.dataset_version).collect();
     let was_physical = claimed.is_disjoint(&projected);
     if was_physical
-        && (!segment_has_btree_details(source)
-            || claimed.is_subset(dataset.fragment_bitmap().as_ref()))
+        && (!segment_has_btree_details(source) || claimed.is_subset(live_fragments.as_ref()))
     {
         return Ok(None);
     }
@@ -608,7 +612,7 @@ async fn prepare_merge_source(
     {
         // A legacy registered bitmap can contain projection bits. Only
         // direct file verification can recover them without a receipt.
-        let ambiguous = claimed & &projected & physical & dataset.fragment_bitmap().as_ref();
+        let ambiguous = claimed & &projected & physical & live_fragments.as_ref();
         if !ambiguous.is_empty() {
             projected -=
                 crate::index::scalar::zonemap::verify_staged_coverage(dataset, source, &ambiguous)
@@ -748,7 +752,8 @@ async fn recover_zoned_v0_sources(
         return Ok(None);
     };
     let empty_live: RoaringBitmap = dataset
-        .fragments()
+        .load_all_fragments()
+        .await?
         .iter()
         .filter(|fragment| fragment.num_rows() == Some(0))
         .map(|fragment| fragment.id as u32)
