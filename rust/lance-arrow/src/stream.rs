@@ -2597,4 +2597,129 @@ mod tests {
             lv_chunks[0].get_array_memory_size()
         );
     }
+
+    #[test]
+    fn test_rechunk_deep_copy_pass2_tightens_multi_column_byte_view_slack() {
+        use arrow_array::builder::make_view;
+        use arrow_array::{ArrayRef, FixedSizeListArray, StringViewArray};
+        use arrow_buffer::{Buffer, ScalarBuffer};
+        use futures::TryStreamExt;
+
+        // 1. 1-row batch with 9 independent 4 KiB Utf8View columns, each backed
+        // by a 16 KiB-capacity buffer (used == retained_len == 4 KiB, capacity
+        // == 16 KiB, total 144 KiB > 64 KiB cap). Pass 1 preserves each
+        // column's tightly packed buffer, so Pass 2 must tighten their capacity
+        // slack so the emitted singleton fits cleanly within the 64 KiB cap.
+        const COLS: usize = 9;
+        const STR_LEN: usize = 4 * 1024;
+        const BUF_CAP: usize = 16 * 1024;
+        const CAP: usize = 64 * 1024;
+
+        let mut fields = Vec::with_capacity(COLS);
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(COLS);
+        for c in 0..COLS {
+            let mut raw = Vec::with_capacity(BUF_CAP);
+            raw.resize(STR_LEN, b'a' + c as u8);
+            let buf = Buffer::from_vec(raw);
+            assert_eq!(buf.len(), STR_LEN);
+            assert!(buf.capacity() >= BUF_CAP);
+            let view = make_view(buf.as_slice(), 0, 0);
+            let arr: ArrayRef = Arc::new(StringViewArray::new(
+                ScalarBuffer::from(vec![view]),
+                vec![buf],
+                None,
+            ));
+            fields.push(Field::new(format!("c{c}"), DataType::Utf8View, false));
+            arrays.push(arr);
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).unwrap();
+        assert!(batch.get_array_memory_size() >= COLS * BUF_CAP);
+
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(batch)]),
+                schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].num_rows(), 1);
+        assert!(
+            chunks[0].get_array_memory_size() <= CAP,
+            "Pass 2 failed to tighten 9 x 4 KiB ByteView slack under {CAP}-byte cap: retained {} bytes",
+            chunks[0].get_array_memory_size()
+        );
+        for c in 0..COLS {
+            let v = chunks[0].column(c).as_string_view().value(0);
+            assert_eq!(v.len(), STR_LEN);
+            assert_eq!(v.as_bytes()[0], b'a' + c as u8);
+            assert_eq!(v.as_bytes()[STR_LEN - 1], b'a' + c as u8);
+        }
+
+        // 2. Single `FixedSizeList<Utf8View, 1024>` row whose 1024 independent
+        // 16-byte strings each sit in a separate 64-byte-capacity buffer
+        // (64 KiB backing + 16 KiB descriptors = 80 KiB > 64 KiB cap). Pass 2
+        // must consolidate them via `.gc()` into ~32 KiB <= 64 KiB cap.
+        const FSL_LEN: usize = 1024;
+        const ITEM_LEN: usize = 16;
+        let mut fsl_views = Vec::with_capacity(FSL_LEN);
+        let mut fsl_bufs = Vec::with_capacity(FSL_LEN);
+        for i in 0..FSL_LEN {
+            let mut raw = Vec::with_capacity(64);
+            raw.resize(ITEM_LEN, b'a' + (i % 26) as u8);
+            let buf = Buffer::from_vec(raw);
+            fsl_views.push(make_view(buf.as_slice(), i as u32, 0));
+            fsl_bufs.push(buf);
+        }
+        let child_sv: ArrayRef = Arc::new(StringViewArray::new(
+            ScalarBuffer::from(fsl_views),
+            fsl_bufs,
+            None,
+        ));
+        let fsl_arr: ArrayRef = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Utf8View, false)),
+                FSL_LEN as i32,
+                child_sv,
+                None,
+            )
+            .unwrap(),
+        );
+        let fsl_batch = RecordBatch::try_from_iter([("fsl", fsl_arr)]).unwrap();
+        assert!(fsl_batch.get_array_memory_size() > CAP);
+        let fsl_schema = fsl_batch.schema();
+        let fsl_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(fsl_batch)]),
+                fsl_schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(fsl_chunks.len(), 1);
+        assert_eq!(fsl_chunks[0].num_rows(), 1);
+        assert!(
+            fsl_chunks[0].get_array_memory_size() <= CAP,
+            "Pass 2 failed to consolidate FixedSizeList<Utf8View, 1024> fragmented buffers under {CAP}-byte cap: retained {} bytes",
+            fsl_chunks[0].get_array_memory_size()
+        );
+        let out_child = fsl_chunks[0]
+            .column(0)
+            .as_fixed_size_list()
+            .values()
+            .as_string_view();
+        assert_eq!(out_child.len(), FSL_LEN);
+        assert_eq!(out_child.value(0).as_bytes(), &[b'a'; ITEM_LEN]);
+        assert_eq!(
+            out_child.value(FSL_LEN - 1).as_bytes(),
+            &[b'a' + ((FSL_LEN - 1) % 26) as u8; ITEM_LEN]
+        );
+    }
 }

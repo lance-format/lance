@@ -1034,10 +1034,18 @@ fn deep_copy_byte_view_preserving_shared<T: ByteViewType + ?Sized>(
     dict_cache: &CompactedDictCache,
 ) -> Arc<dyn Array> {
     let used = view.total_buffer_bytes_used();
+    let retained_len: usize = view.data_buffers().iter().map(Buffer::len).sum();
     let retained_cap: usize = view.data_buffers().iter().map(Buffer::capacity).sum();
+    let min_needed_cap = used.saturating_add(view.data_buffers().len().saturating_mul(63));
+    let tightly_packed_within_budget = retained_len > 0
+        && used >= retained_len
+        && retained_cap <= max_bytes
+        && !(retained_cap > 64 * 1024 && min_needed_cap.saturating_mul(2) < retained_cap)
+        && !(compact_small_slack && used < retained_cap);
     let preserve_shared_within_budget = dict_cache.is_shared_within_budget_byte_view(view)
         && !(compact_small_slack && used < retained_cap && used <= max_bytes);
-    if preserve_shared_within_budget
+    if tightly_packed_within_budget
+        || preserve_shared_within_budget
         || (used > max_bytes && dict_cache.is_collectively_live_byte_view(view))
     {
         // SAFETY: `view` is already a valid `GenericByteViewArray<T>`; copying
@@ -1187,8 +1195,29 @@ fn deep_copy_array_sliced_compact_dictionaries(
     }
 }
 
+fn tighten_byte_view_leaf<T: ByteViewType + ?Sized>(
+    array: &ArrayRef,
+    view: &GenericByteViewArray<T>,
+    max_bytes: usize,
+    dict_cache: &CompactedDictCache,
+) -> ArrayRef {
+    let used = view.total_buffer_bytes_used();
+    let retained_len: usize = view.data_buffers().iter().map(Buffer::len).sum();
+    let retained_cap: usize = view.data_buffers().iter().map(Buffer::capacity).sum();
+    let can_tighten_preserved = dict_cache.is_shared_within_budget_byte_view(view)
+        || (retained_len > 0 && used >= retained_len && retained_cap <= max_bytes);
+    if used < retained_cap && used <= max_bytes && can_tighten_preserved {
+        let compacted = view.gc();
+        let candidate = make_array(deep_copy_array_data_sliced(&compacted.to_data()));
+        if candidate.get_array_memory_size() < array.get_array_memory_size() {
+            return candidate;
+        }
+    }
+    Arc::clone(array)
+}
+
 /// Pass 2 helper: given an array ALREADY copied by Pass 1, tightens only
-/// dictionary leaves and `shared_within_budget` `ByteView` leaves that still
+/// dictionary leaves and preserved within-budget `ByteView` leaves that still
 /// carry reclaimable slack pushing the combined chunk over `max_bytes`, while
 /// reusing every already-copied non-dictionary/non-tightened column/child,
 /// offset buffer, and null bitmap via `Arc::clone` / `Buffer::clone` (avoiding
@@ -1203,32 +1232,10 @@ fn tighten_in_copied_array(
     }
     match array.data_type() {
         DataType::Utf8View => {
-            let view = array.as_string_view();
-            let used = view.total_buffer_bytes_used();
-            let retained_cap: usize = view.data_buffers().iter().map(Buffer::capacity).sum();
-            if used < retained_cap
-                && used <= max_bytes
-                && dict_cache.is_shared_within_budget_byte_view(view)
-            {
-                let compacted = view.gc();
-                make_array(deep_copy_array_data_sliced(&compacted.to_data()))
-            } else {
-                Arc::clone(array)
-            }
+            tighten_byte_view_leaf(array, array.as_string_view(), max_bytes, dict_cache)
         }
         DataType::BinaryView => {
-            let view = array.as_binary_view();
-            let used = view.total_buffer_bytes_used();
-            let retained_cap: usize = view.data_buffers().iter().map(Buffer::capacity).sum();
-            if used < retained_cap
-                && used <= max_bytes
-                && dict_cache.is_shared_within_budget_byte_view(view)
-            {
-                let compacted = view.gc();
-                make_array(deep_copy_array_data_sliced(&compacted.to_data()))
-            } else {
-                Arc::clone(array)
-            }
+            tighten_byte_view_leaf(array, array.as_binary_view(), max_bytes, dict_cache)
         }
         DataType::Dictionary(_, _) => {
             deep_copy_dictionary_sliced(array.as_ref(), max_bytes, true, dict_cache)
