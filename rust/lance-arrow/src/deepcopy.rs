@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -11,9 +11,9 @@ use arrow_array::types::{
 };
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericByteArray, GenericByteViewArray,
-    GenericListArray, ListArray, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch,
-    RecordBatchOptions, StructArray, UInt64Array, downcast_dictionary_array, make_array,
-    new_empty_array,
+    GenericListArray, GenericListViewArray, ListArray, MapArray, OffsetSizeTrait, PrimitiveArray,
+    RecordBatch, RecordBatchOptions, StructArray, UInt32Array, UInt64Array,
+    downcast_dictionary_array, make_array, new_empty_array,
 };
 use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer,
@@ -346,6 +346,59 @@ fn aligned_view(data: &ArrayData, start: usize, len: usize) -> ArrayData {
         .expect("aligned children cover the selected rows")
 }
 
+fn data_type_contains_list_view(dt: &DataType) -> bool {
+    match dt {
+        DataType::ListView(_) | DataType::LargeListView(_) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => data_type_contains_list_view(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_list_view(f.data_type())),
+        DataType::Dictionary(_, v) => data_type_contains_list_view(v),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_contains_list_view(f.data_type())),
+        DataType::RunEndEncoded(_, v) => data_type_contains_list_view(v.data_type()),
+        _ => false,
+    }
+}
+
+fn data_type_contains_zero_width_fixed_size_list(dt: &DataType) -> bool {
+    match dt {
+        DataType::FixedSizeList(_, 0) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => data_type_contains_zero_width_fixed_size_list(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_zero_width_fixed_size_list(f.data_type())),
+        DataType::Dictionary(_, v) => data_type_contains_zero_width_fixed_size_list(v),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_contains_zero_width_fixed_size_list(f.data_type())),
+        DataType::RunEndEncoded(_, v) => {
+            data_type_contains_zero_width_fixed_size_list(v.data_type())
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `arrow_select::take::take` must be avoided in favor of
+/// piecewise `slice + compact + arrow_select::concat::concat`:
+/// - `ListView`/`LargeListView`: Arrow's `MutableArrayData` extender copies
+///   null/overlapping spans verbatim without deduplication.
+/// - `FixedSizeList(_, 0)`: Arrow 59.3's `take_fixed_size_list` constructs via
+///   `FixedSizeListArray::try_new(..., 0, ..., None)` which drops positive
+///   length to 0 when all taken rows are valid.
+fn data_type_needs_piecewise_gather(dt: &DataType) -> bool {
+    data_type_contains_list_view(dt) || data_type_contains_zero_width_fixed_size_list(dt)
+}
+
 /// Deep copy an array, extracting only the sliced portion.
 pub fn deep_copy_array_sliced(array: &dyn Array) -> Arc<dyn Array> {
     match array.data_type() {
@@ -361,6 +414,101 @@ pub fn deep_copy_array_sliced(array: &dyn Array) -> Arc<dyn Array> {
             let compacted = array.as_binary_view().gc();
             return make_array(deep_copy_array_data_sliced(&compacted.to_data()));
         }
+        DataType::ListView(field) => {
+            return compact_list_view_with(
+                array.as_list_view::<i32>(),
+                field,
+                deep_copy_array_sliced,
+            );
+        }
+        DataType::LargeListView(field) => {
+            return compact_list_view_with(
+                array.as_list_view::<i64>(),
+                field,
+                deep_copy_array_sliced,
+            );
+        }
+        DataType::Struct(fields) if data_type_contains_list_view(array.data_type()) => {
+            let st = array.as_struct();
+            let nulls = copy_sliced_nulls(st.nulls());
+            if fields.is_empty() {
+                return Arc::new(StructArray::new_empty_fields(st.len(), nulls));
+            }
+            let children = st
+                .columns()
+                .iter()
+                .map(|col| {
+                    let aligned = if col.len() == st.len() {
+                        Arc::clone(col)
+                    } else {
+                        col.slice(st.offset(), st.len())
+                    };
+                    deep_copy_array_sliced(aligned.as_ref())
+                })
+                .collect();
+            return Arc::new(StructArray::new(fields.clone(), children, nulls));
+        }
+        DataType::List(field) if data_type_contains_list_view(field.data_type()) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[list.len()] as usize;
+            let rebased = OffsetBuffer::<i32>::from_lengths(list.offsets().lengths());
+            let trimmed = list.values().slice(first, last - first);
+            return Arc::new(GenericListArray::<i32>::new(
+                field.clone(),
+                rebased,
+                deep_copy_array_sliced(trimmed.as_ref()),
+                copy_sliced_nulls(list.nulls()),
+            ));
+        }
+        DataType::LargeList(field) if data_type_contains_list_view(field.data_type()) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[list.len()] as usize;
+            let rebased = OffsetBuffer::<i64>::from_lengths(list.offsets().lengths());
+            let trimmed = list.values().slice(first, last - first);
+            return Arc::new(GenericListArray::<i64>::new(
+                field.clone(),
+                rebased,
+                deep_copy_array_sliced(trimmed.as_ref()),
+                copy_sliced_nulls(list.nulls()),
+            ));
+        }
+        DataType::Map(field, ordered) if data_type_contains_list_view(field.data_type()) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[map.len()] as usize;
+            let rebased = OffsetBuffer::<i32>::from_lengths(map.offsets().lengths());
+            let entries = map.entries().slice(first, last - first);
+            let copied = deep_copy_array_sliced(&entries);
+            return Arc::new(MapArray::new(
+                field.clone(),
+                rebased,
+                copied.as_struct().clone(),
+                copy_sliced_nulls(map.nulls()),
+                *ordered,
+            ));
+        }
+        DataType::FixedSizeList(field, size) if data_type_contains_list_view(field.data_type()) => {
+            let fsl = array.as_fixed_size_list();
+            let width = (*size).max(0) as usize;
+            let start = fsl.offset().saturating_mul(width);
+            let len = fsl.len().saturating_mul(width);
+            let trimmed = fsl.values().slice(start, len);
+            return Arc::new(
+                FixedSizeListArray::try_new_with_length(
+                    field.clone(),
+                    *size,
+                    deep_copy_array_sliced(trimmed.as_ref()),
+                    copy_sliced_nulls(fsl.nulls()),
+                    fsl.len(),
+                )
+                .expect("valid fixed-size list"),
+            );
+        }
         _ => {}
     }
     let data = array.to_data();
@@ -368,24 +516,551 @@ pub fn deep_copy_array_sliced(array: &dyn Array) -> Arc<dyn Array> {
     make_array(data)
 }
 
-/// Per-batch cache of compacted complete dictionary values reused across
-/// sibling chunks emitted while splitting one oversized `RecordBatch`.
+const MAX_CACHED_DICT_SUBSETS: usize = 64;
+
+struct CompactedDictEntry {
+    source: Arc<dyn Array>,
+    source_bytes: usize,
+    pass1: Option<Arc<dyn Array>>,
+    tightened: Option<Arc<dyn Array>>,
+    subset_pass1: HashMap<Vec<u64>, (Arc<dyn Array>, usize)>,
+    subset_tightened: HashMap<Vec<u64>, (Arc<dyn Array>, usize)>,
+    subset_order: VecDeque<(bool, Vec<u64>)>,
+    cached_subset_bytes: usize,
+}
+
+/// Per-batch cache of compacted dictionary values (complete and repeated
+/// partial subsets) and genuinely shared out-of-line `ByteView` data buffers
+/// reused across sibling chunks emitted while splitting one oversized
+/// `RecordBatch`.
 ///
-/// Bounded to at most one entry per dictionary leaf in the single pending
-/// batch (`keep_indices.len() == array.values().len()`) and dropped as soon as
-/// that batch finishes splitting.
+/// Only stable leaves registered from the pending input batch
+/// (`CompactedDictCache::for_batch`) are tracked, and each entry retains its
+/// `Arc<dyn Array>` / `Buffer` owner for the lifetime of the cache so raw
+/// pointer identities cannot be freed/reused (preventing ABA collisions) and
+/// temporary per-chunk values created during nested `take` or Pass 1 can never
+/// collide or accumulate in the cache.
 #[derive(Default)]
 pub(crate) struct CompactedDictCache {
-    full: HashMap<usize, Arc<dyn Array>>,
+    full: HashMap<usize, CompactedDictEntry>,
+    /// Shared `ByteView` data buffers whose total backing capacity fits within
+    /// `max_bytes` and whose logical usage is `>= 2x` retained bytes (e.g. a
+    /// repeated 4 KiB string inside a Struct with `max_bytes = 128 KiB`).
+    shared_within_budget_byte_view_buffers: HashMap<usize, Buffer>,
+    /// Collectively-live `ByteView` data buffers (`4 * used >= retained_cap` on
+    /// the pending batch) preserved zero-copy ONLY when even a compacted chunk
+    /// slice still exceeds `max_bytes` (so `.gc()` cannot satisfy `max_bytes`
+    /// and would only amplify shared buffers across chunks/upstream slices).
+    collectively_live_byte_view_buffers: HashMap<usize, Buffer>,
+}
+
+impl CompactedDictCache {
+    pub(crate) fn for_batch(batch: &RecordBatch, max_bytes: usize) -> Self {
+        let mut cache = Self::default();
+        for col in batch.columns() {
+            cache.register_array_rows(col.as_ref(), None, max_bytes);
+        }
+        cache
+    }
+
+    fn register_byte_view_buffers(
+        &mut self,
+        data_buffers: &[Buffer],
+        used: usize,
+        max_bytes: usize,
+    ) {
+        let retained_len: usize = data_buffers.iter().map(Buffer::len).sum();
+        if retained_len == 0 {
+            return;
+        }
+        let retained_cap: usize = data_buffers.iter().map(Buffer::capacity).sum();
+        if retained_cap <= max_bytes && used >= retained_len.saturating_mul(2) {
+            for buf in data_buffers {
+                if !buf.is_empty() {
+                    let ptr = buf.as_ptr() as usize;
+                    self.shared_within_budget_byte_view_buffers
+                        .entry(ptr)
+                        .or_insert_with(|| buf.clone());
+                }
+            }
+        }
+        if used.saturating_mul(4) >= retained_cap {
+            for buf in data_buffers {
+                if !buf.is_empty() {
+                    let ptr = buf.as_ptr() as usize;
+                    self.collectively_live_byte_view_buffers
+                        .entry(ptr)
+                        .or_insert_with(|| buf.clone());
+                }
+            }
+        }
+    }
+
+    fn register_byte_view_rows<T: ByteViewType + ?Sized>(
+        &mut self,
+        view: &GenericByteViewArray<T>,
+        rows: Option<&[usize]>,
+        max_bytes: usize,
+    ) {
+        let used = match rows {
+            None => view.total_buffer_bytes_used(),
+            Some(idxs) => {
+                let mut sum = 0usize;
+                for &idx in idxs {
+                    if view.is_valid(idx) {
+                        let bytes: &[u8] = view.value(idx).as_ref();
+                        if bytes.len() > 12 {
+                            sum = sum.saturating_add(bytes.len());
+                        }
+                    }
+                }
+                sum
+            }
+        };
+        self.register_byte_view_buffers(view.data_buffers(), used, max_bytes);
+    }
+
+    fn register_dictionary_rows<K: ArrowDictionaryKeyType>(
+        &mut self,
+        array: &DictionaryArray<K>,
+        rows: Option<&[usize]>,
+        max_bytes: usize,
+    ) {
+        let values = array.values();
+        let ptr = Arc::as_ptr(values) as *const () as usize;
+        self.full.entry(ptr).or_insert_with(|| CompactedDictEntry {
+            source: Arc::clone(values),
+            source_bytes: values.get_array_memory_size(),
+            pass1: None,
+            tightened: None,
+            subset_pass1: HashMap::new(),
+            subset_tightened: HashMap::new(),
+            subset_order: VecDeque::new(),
+            cached_subset_bytes: 0,
+        });
+        if !data_type_has_cacheable_leaves(values.data_type()) {
+            return;
+        }
+        let val_len = values.len();
+        let mut seen = vec![false; val_len];
+        let mut keep_indices: Vec<usize> = Vec::new();
+        let keys = array.keys();
+        let mut visit = |i: usize| -> bool {
+            if keys.is_valid(i) {
+                let k = keys.value(i).as_usize();
+                if k < val_len && !seen[k] {
+                    seen[k] = true;
+                    keep_indices.push(k);
+                    if keep_indices.len() == val_len {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let all_seen = match rows {
+            None => (0..keys.len()).any(&mut visit),
+            Some(idxs) => idxs.iter().copied().any(&mut visit),
+        };
+        if all_seen {
+            self.register_array_rows(values.as_ref(), None, max_bytes);
+        } else if !keep_indices.is_empty() {
+            self.register_array_rows(values.as_ref(), Some(&keep_indices), max_bytes);
+        }
+    }
+
+    fn register_intervals(
+        &mut self,
+        values: &dyn Array,
+        merged: &[(usize, usize)],
+        max_bytes: usize,
+    ) {
+        if merged.is_empty() {
+            return;
+        }
+        if merged.len() == 1 {
+            let (start, end) = merged[0];
+            self.register_array_rows(values.slice(start, end - start).as_ref(), None, max_bytes);
+            return;
+        }
+        let total: usize = merged.iter().map(|&(s, e)| e - s).sum();
+        let mut keep_indices = Vec::with_capacity(total);
+        for &(start, end) in merged {
+            keep_indices.extend(start..end);
+        }
+        self.register_array_rows(values, Some(&keep_indices), max_bytes);
+    }
+
+    fn register_list_rows<O: OffsetSizeTrait>(
+        &mut self,
+        list: &GenericListArray<O>,
+        rows: Option<&[usize]>,
+        max_bytes: usize,
+    ) {
+        if !data_type_has_cacheable_leaves(list.values().data_type()) {
+            return;
+        }
+        let offs = list.value_offsets();
+        match rows {
+            None => {
+                let first = offs[0].as_usize();
+                let last = offs[list.len()].as_usize();
+                self.register_array_rows(
+                    list.values().slice(first, last - first).as_ref(),
+                    None,
+                    max_bytes,
+                );
+            }
+            Some(idxs) => {
+                let mut intervals = Vec::with_capacity(idxs.len());
+                for &r in idxs {
+                    if list.is_valid(r) {
+                        let start = offs[r].as_usize();
+                        let end = offs[r + 1].as_usize();
+                        if end > start {
+                            intervals.push((start, end));
+                        }
+                    }
+                }
+                let merged = merge_intervals(intervals);
+                self.register_intervals(list.values().as_ref(), &merged, max_bytes);
+            }
+        }
+    }
+
+    fn register_list_view_rows<O: OffsetSizeTrait>(
+        &mut self,
+        list: &GenericListViewArray<O>,
+        rows: Option<&[usize]>,
+        max_bytes: usize,
+    ) {
+        if !data_type_has_cacheable_leaves(list.values().data_type()) {
+            return;
+        }
+        let merged = match rows {
+            None => merged_list_view_intervals(list),
+            Some(idxs) => {
+                let mut intervals = Vec::with_capacity(idxs.len());
+                for &r in idxs {
+                    if list.is_valid(r) {
+                        let sz = list.value_size(r).as_usize();
+                        if sz > 0 {
+                            let start = list.value_offset(r).as_usize();
+                            intervals.push((start, start.saturating_add(sz)));
+                        }
+                    }
+                }
+                merge_intervals(intervals)
+            }
+        };
+        self.register_intervals(list.values().as_ref(), &merged, max_bytes);
+    }
+
+    fn buffers_match(map: &HashMap<usize, Buffer>, data_buffers: &[Buffer]) -> bool {
+        !data_buffers.is_empty()
+            && data_buffers.iter().all(|buf| {
+                buf.is_empty()
+                    || map.get(&(buf.as_ptr() as usize)).is_some_and(|registered| {
+                        registered.as_ptr() == buf.as_ptr() && registered.len() == buf.len()
+                    })
+            })
+    }
+
+    fn is_shared_within_budget_byte_view<T: ByteViewType + ?Sized>(
+        &self,
+        view: &GenericByteViewArray<T>,
+    ) -> bool {
+        Self::buffers_match(
+            &self.shared_within_budget_byte_view_buffers,
+            view.data_buffers(),
+        )
+    }
+
+    fn is_collectively_live_byte_view<T: ByteViewType + ?Sized>(
+        &self,
+        view: &GenericByteViewArray<T>,
+    ) -> bool {
+        Self::buffers_match(
+            &self.collectively_live_byte_view_buffers,
+            view.data_buffers(),
+        )
+    }
+
+    fn register_array_rows(&mut self, array: &dyn Array, rows: Option<&[usize]>, max_bytes: usize) {
+        if !data_type_has_cacheable_leaves(array.data_type())
+            || rows.is_some_and(<[usize]>::is_empty)
+        {
+            return;
+        }
+        match array.data_type() {
+            DataType::Utf8View => {
+                self.register_byte_view_rows(array.as_string_view(), rows, max_bytes);
+            }
+            DataType::BinaryView => {
+                self.register_byte_view_rows(array.as_binary_view(), rows, max_bytes);
+            }
+            DataType::Dictionary(_, _) => {
+                downcast_dictionary_array!(
+                    array => self.register_dictionary_rows(array, rows, max_bytes),
+                    _ => unreachable!("checked Dictionary data type"),
+                );
+            }
+            DataType::Struct(_) => {
+                let st = array.as_struct();
+                for col in st.columns() {
+                    if !data_type_has_cacheable_leaves(col.data_type()) {
+                        continue;
+                    }
+                    if col.len() == st.len() {
+                        self.register_array_rows(col.as_ref(), rows, max_bytes);
+                    } else {
+                        self.register_array_rows(
+                            col.slice(st.offset(), st.len()).as_ref(),
+                            rows,
+                            max_bytes,
+                        );
+                    }
+                }
+            }
+            DataType::List(_) => self.register_list_rows(array.as_list::<i32>(), rows, max_bytes),
+            DataType::LargeList(_) => {
+                self.register_list_rows(array.as_list::<i64>(), rows, max_bytes);
+            }
+            DataType::ListView(_) => {
+                self.register_list_view_rows(array.as_list_view::<i32>(), rows, max_bytes);
+            }
+            DataType::LargeListView(_) => {
+                self.register_list_view_rows(array.as_list_view::<i64>(), rows, max_bytes);
+            }
+            DataType::Map(_, _) => {
+                let map = array.as_map();
+                if !data_type_has_cacheable_leaves(map.entries().data_type()) {
+                    return;
+                }
+                let offs = map.value_offsets();
+                match rows {
+                    None => {
+                        let first = offs[0] as usize;
+                        let last = offs[map.len()] as usize;
+                        self.register_array_rows(
+                            &map.entries().slice(first, last - first),
+                            None,
+                            max_bytes,
+                        );
+                    }
+                    Some(idxs) => {
+                        let mut intervals = Vec::with_capacity(idxs.len());
+                        for &r in idxs {
+                            if map.is_valid(r) {
+                                let start = offs[r] as usize;
+                                let end = offs[r + 1] as usize;
+                                if end > start {
+                                    intervals.push((start, end));
+                                }
+                            }
+                        }
+                        let merged = merge_intervals(intervals);
+                        self.register_intervals(map.entries(), &merged, max_bytes);
+                    }
+                }
+            }
+            DataType::FixedSizeList(_, size) => {
+                let fsl = array.as_fixed_size_list();
+                let width = (*size).max(0) as usize;
+                if width == 0 || !data_type_has_cacheable_leaves(fsl.values().data_type()) {
+                    return;
+                }
+                let base = fsl.offset();
+                match rows {
+                    None => {
+                        let start = base.saturating_mul(width);
+                        let len = fsl.len().saturating_mul(width);
+                        self.register_array_rows(
+                            fsl.values().slice(start, len).as_ref(),
+                            None,
+                            max_bytes,
+                        );
+                    }
+                    Some(idxs) => {
+                        let mut intervals = Vec::with_capacity(idxs.len());
+                        for &r in idxs {
+                            if fsl.is_valid(r) {
+                                let start = base.saturating_add(r).saturating_mul(width);
+                                intervals.push((start, start.saturating_add(width)));
+                            }
+                        }
+                        let merged = merge_intervals(intervals);
+                        self.register_intervals(fsl.values().as_ref(), &merged, max_bytes);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn get(&self, values: &Arc<dyn Array>, compact_small_slack: bool) -> Option<Arc<dyn Array>> {
+        let ptr = Arc::as_ptr(values) as *const () as usize;
+        let entry = self.full.get(&ptr)?;
+        if !Arc::ptr_eq(&entry.source, values) {
+            return None;
+        }
+        let cached = if compact_small_slack {
+            entry.tightened.as_ref()
+        } else {
+            entry.tightened.as_ref().or(entry.pass1.as_ref())
+        };
+        cached.map(Arc::clone)
+    }
+
+    fn insert(
+        &mut self,
+        values: &Arc<dyn Array>,
+        compact_small_slack: bool,
+        compacted: &Arc<dyn Array>,
+    ) {
+        let ptr = Arc::as_ptr(values) as *const () as usize;
+        if let Some(entry) = self.full.get_mut(&ptr)
+            && Arc::ptr_eq(&entry.source, values)
+        {
+            if compact_small_slack {
+                entry.tightened = Some(Arc::clone(compacted));
+            } else {
+                entry.pass1 = Some(Arc::clone(compacted));
+            }
+        }
+    }
+
+    fn get_subset(
+        &self,
+        values: &Arc<dyn Array>,
+        keep_indices: &[u64],
+        compact_small_slack: bool,
+    ) -> Option<Arc<dyn Array>> {
+        let ptr = Arc::as_ptr(values) as *const () as usize;
+        let entry = self.full.get(&ptr)?;
+        if !Arc::ptr_eq(&entry.source, values) {
+            return None;
+        }
+        let cached = if compact_small_slack {
+            entry.subset_tightened.get(keep_indices)
+        } else {
+            entry
+                .subset_tightened
+                .get(keep_indices)
+                .or_else(|| entry.subset_pass1.get(keep_indices))
+        };
+        cached.map(|(arr, _)| Arc::clone(arr))
+    }
+
+    fn insert_subset(
+        &mut self,
+        values: &Arc<dyn Array>,
+        keep_indices: Vec<u64>,
+        compact_small_slack: bool,
+        compacted: &Arc<dyn Array>,
+    ) {
+        let ptr = Arc::as_ptr(values) as *const () as usize;
+        if let Some(entry) = self.full.get_mut(&ptr)
+            && Arc::ptr_eq(&entry.source, values)
+        {
+            let max_subset_cache_bytes = entry.source_bytes / 4;
+            let compacted_bytes = compacted.get_array_memory_size();
+            if compacted_bytes > max_subset_cache_bytes {
+                return;
+            }
+            if compact_small_slack {
+                if let Some((_, old_bytes)) = entry.subset_pass1.remove(&keep_indices) {
+                    entry.cached_subset_bytes = entry.cached_subset_bytes.saturating_sub(old_bytes);
+                }
+                if let Some((_, old_bytes)) = entry.subset_tightened.remove(&keep_indices) {
+                    entry.cached_subset_bytes = entry.cached_subset_bytes.saturating_sub(old_bytes);
+                }
+            } else {
+                if entry.subset_tightened.contains_key(&keep_indices) {
+                    return;
+                }
+                if let Some((_, old_bytes)) = entry.subset_pass1.remove(&keep_indices) {
+                    entry.cached_subset_bytes = entry.cached_subset_bytes.saturating_sub(old_bytes);
+                }
+            }
+            while entry.cached_subset_bytes.saturating_add(compacted_bytes) > max_subset_cache_bytes
+                || entry.subset_pass1.len() + entry.subset_tightened.len()
+                    >= MAX_CACHED_DICT_SUBSETS
+            {
+                let Some((is_tight, old_key)) = entry.subset_order.pop_front() else {
+                    break;
+                };
+                let removed = if is_tight {
+                    entry.subset_tightened.remove(&old_key)
+                } else {
+                    entry.subset_pass1.remove(&old_key)
+                };
+                if let Some((_, old_bytes)) = removed {
+                    entry.cached_subset_bytes = entry.cached_subset_bytes.saturating_sub(old_bytes);
+                }
+            }
+            if entry.subset_pass1.is_empty() && entry.subset_tightened.is_empty() {
+                entry.subset_order.clear();
+            }
+            if entry.cached_subset_bytes.saturating_add(compacted_bytes) > max_subset_cache_bytes
+                || entry.subset_pass1.len() + entry.subset_tightened.len()
+                    >= MAX_CACHED_DICT_SUBSETS
+            {
+                return;
+            }
+            if compact_small_slack {
+                entry.subset_tightened.insert(
+                    keep_indices.clone(),
+                    (Arc::clone(compacted), compacted_bytes),
+                );
+            } else {
+                entry.subset_pass1.insert(
+                    keep_indices.clone(),
+                    (Arc::clone(compacted), compacted_bytes),
+                );
+            }
+            entry
+                .subset_order
+                .push_back((compact_small_slack, keep_indices));
+            entry.cached_subset_bytes = entry.cached_subset_bytes.saturating_add(compacted_bytes);
+        }
+    }
+}
+
+fn deep_copy_byte_view_preserving_shared<T: ByteViewType + ?Sized>(
+    view: &GenericByteViewArray<T>,
+    max_bytes: usize,
+    compact_small_slack: bool,
+    dict_cache: &CompactedDictCache,
+) -> Arc<dyn Array> {
+    let used = view.total_buffer_bytes_used();
+    let retained_cap: usize = view.data_buffers().iter().map(Buffer::capacity).sum();
+    let preserve_shared_within_budget = dict_cache.is_shared_within_budget_byte_view(view)
+        && !(compact_small_slack && used < retained_cap && used <= max_bytes);
+    if preserve_shared_within_budget
+        || (used > max_bytes && dict_cache.is_collectively_live_byte_view(view))
+    {
+        // SAFETY: `view` is already a valid `GenericByteViewArray<T>`; copying
+        // its sliced 16-byte view descriptors and null bitmap while cloning
+        // `data_buffers` zero-copy preserves every UTF-8, offset, and length
+        // invariant without amplifying shared backing buffers across chunks.
+        return Arc::new(unsafe {
+            GenericByteViewArray::<T>::new_unchecked(
+                ScalarBuffer::from(view.views().to_vec()),
+                view.data_buffers().to_vec(),
+                copy_sliced_nulls(view.nulls()),
+            )
+        });
+    }
+    let compacted = view.gc();
+    make_array(deep_copy_array_data_sliced(&compacted.to_data()))
 }
 
 /// Like [`deep_copy_array_sliced`], but also compacts `Dictionary` arrays
-/// (including dictionaries nested inside `Struct`, `List`, `LargeList`, `Map`,
-/// and `FixedSizeList`) so sliced batches drop unreferenced dictionary values
-/// when doing so keeps the slice within `max_bytes`. Used by
-/// `rechunk_stream_by_size_deep_copy` where hard per-batch memory caps must not
-/// retain unreferenced dictionary entries, while preserving zero-copy sharing
-/// for compact shared dictionary value buffers.
+/// (including dictionaries nested inside `Struct`, `List`, `LargeList`,
+/// `ListView`, `LargeListView`, `Map`, and `FixedSizeList`) and preserves
+/// genuinely shared per-leaf `ByteView` data buffers zero-copy so sliced
+/// batches drop unreferenced entries without amplifying shared buffers.
 fn deep_copy_array_sliced_compact_dictionaries(
     array: &dyn Array,
     max_bytes: usize,
@@ -396,6 +1071,18 @@ fn deep_copy_array_sliced_compact_dictionaries(
         return deep_copy_array_sliced(array);
     }
     match array.data_type() {
+        DataType::Utf8View => deep_copy_byte_view_preserving_shared(
+            array.as_string_view(),
+            max_bytes,
+            compact_small_slack,
+            dict_cache,
+        ),
+        DataType::BinaryView => deep_copy_byte_view_preserving_shared(
+            array.as_binary_view(),
+            max_bytes,
+            compact_small_slack,
+            dict_cache,
+        ),
         DataType::Dictionary(_, _) => {
             deep_copy_dictionary_sliced(array, max_bytes, compact_small_slack, dict_cache)
         }
@@ -438,6 +1125,20 @@ fn deep_copy_array_sliced_compact_dictionaries(
             compact_small_slack,
             dict_cache,
         ),
+        DataType::ListView(field) => compact_list_view_sliced::<i32>(
+            array.as_list_view::<i32>(),
+            field,
+            max_bytes,
+            compact_small_slack,
+            dict_cache,
+        ),
+        DataType::LargeListView(field) => compact_list_view_sliced::<i64>(
+            array.as_list_view::<i64>(),
+            field,
+            max_bytes,
+            compact_small_slack,
+            dict_cache,
+        ),
         DataType::Map(field, ordered) => {
             let map = array.as_map();
             let offsets = map.value_offsets();
@@ -471,31 +1172,64 @@ fn deep_copy_array_sliced_compact_dictionaries(
                 compact_small_slack,
                 dict_cache,
             );
-            Arc::new(FixedSizeListArray::new(
-                field.clone(),
-                *size,
-                compacted,
-                copy_sliced_nulls(fsl.nulls()),
-            ))
+            Arc::new(
+                FixedSizeListArray::try_new_with_length(
+                    field.clone(),
+                    *size,
+                    compacted,
+                    copy_sliced_nulls(fsl.nulls()),
+                    fsl.len(),
+                )
+                .expect("valid fixed-size list"),
+            )
         }
         _ => deep_copy_array_sliced(array),
     }
 }
 
 /// Pass 2 helper: given an array ALREADY copied by Pass 1, tightens only
-/// dictionary leaves that still carry small reclaimable slack while reusing
-/// every already-copied non-dictionary column/child, offset buffer, and null
-/// bitmap via `Arc::clone` / `Buffer::clone` (avoiding transient re-copy of
-/// large non-dictionary siblings inside a Struct).
-fn tighten_dictionaries_in_copied_array(
+/// dictionary leaves and `shared_within_budget` `ByteView` leaves that still
+/// carry reclaimable slack pushing the combined chunk over `max_bytes`, while
+/// reusing every already-copied non-dictionary/non-tightened column/child,
+/// offset buffer, and null bitmap via `Arc::clone` / `Buffer::clone` (avoiding
+/// transient re-copy of large sibling arrays inside a `Struct`).
+fn tighten_in_copied_array(
     array: &ArrayRef,
     max_bytes: usize,
     dict_cache: &mut CompactedDictCache,
 ) -> ArrayRef {
-    if !data_type_contains_dictionary(array.data_type()) {
+    if !data_type_has_cacheable_leaves(array.data_type()) {
         return Arc::clone(array);
     }
     match array.data_type() {
+        DataType::Utf8View => {
+            let view = array.as_string_view();
+            let used = view.total_buffer_bytes_used();
+            let retained_cap: usize = view.data_buffers().iter().map(Buffer::capacity).sum();
+            if used < retained_cap
+                && used <= max_bytes
+                && dict_cache.is_shared_within_budget_byte_view(view)
+            {
+                let compacted = view.gc();
+                make_array(deep_copy_array_data_sliced(&compacted.to_data()))
+            } else {
+                Arc::clone(array)
+            }
+        }
+        DataType::BinaryView => {
+            let view = array.as_binary_view();
+            let used = view.total_buffer_bytes_used();
+            let retained_cap: usize = view.data_buffers().iter().map(Buffer::capacity).sum();
+            if used < retained_cap
+                && used <= max_bytes
+                && dict_cache.is_shared_within_budget_byte_view(view)
+            {
+                let compacted = view.gc();
+                make_array(deep_copy_array_data_sliced(&compacted.to_data()))
+            } else {
+                Arc::clone(array)
+            }
+        }
         DataType::Dictionary(_, _) => {
             deep_copy_dictionary_sliced(array.as_ref(), max_bytes, true, dict_cache)
         }
@@ -507,7 +1241,7 @@ fn tighten_dictionaries_in_copied_array(
             let children = st
                 .columns()
                 .iter()
-                .map(|col| tighten_dictionaries_in_copied_array(col, max_bytes, dict_cache))
+                .map(|col| tighten_in_copied_array(col, max_bytes, dict_cache))
                 .collect();
             Arc::new(StructArray::new(
                 fields.clone(),
@@ -517,8 +1251,7 @@ fn tighten_dictionaries_in_copied_array(
         }
         DataType::List(field) => {
             let list = array.as_list::<i32>();
-            let compacted =
-                tighten_dictionaries_in_copied_array(list.values(), max_bytes, dict_cache);
+            let compacted = tighten_in_copied_array(list.values(), max_bytes, dict_cache);
             Arc::new(GenericListArray::<i32>::new(
                 field.clone(),
                 list.offsets().clone(),
@@ -528,8 +1261,7 @@ fn tighten_dictionaries_in_copied_array(
         }
         DataType::LargeList(field) => {
             let list = array.as_list::<i64>();
-            let compacted =
-                tighten_dictionaries_in_copied_array(list.values(), max_bytes, dict_cache);
+            let compacted = tighten_in_copied_array(list.values(), max_bytes, dict_cache);
             Arc::new(GenericListArray::<i64>::new(
                 field.clone(),
                 list.offsets().clone(),
@@ -537,10 +1269,32 @@ fn tighten_dictionaries_in_copied_array(
                 list.nulls().cloned(),
             ))
         }
+        DataType::ListView(field) => {
+            let list = array.as_list_view::<i32>();
+            let compacted = tighten_in_copied_array(list.values(), max_bytes, dict_cache);
+            Arc::new(GenericListViewArray::<i32>::new(
+                field.clone(),
+                list.offsets().clone(),
+                list.sizes().clone(),
+                compacted,
+                list.nulls().cloned(),
+            ))
+        }
+        DataType::LargeListView(field) => {
+            let list = array.as_list_view::<i64>();
+            let compacted = tighten_in_copied_array(list.values(), max_bytes, dict_cache);
+            Arc::new(GenericListViewArray::<i64>::new(
+                field.clone(),
+                list.offsets().clone(),
+                list.sizes().clone(),
+                compacted,
+                list.nulls().cloned(),
+            ))
+        }
         DataType::Map(field, ordered) => {
             let map = array.as_map();
             let entries: ArrayRef = Arc::new(map.entries().clone());
-            let compacted = tighten_dictionaries_in_copied_array(&entries, max_bytes, dict_cache);
+            let compacted = tighten_in_copied_array(&entries, max_bytes, dict_cache);
             Arc::new(MapArray::new(
                 field.clone(),
                 map.offsets().clone(),
@@ -551,14 +1305,17 @@ fn tighten_dictionaries_in_copied_array(
         }
         DataType::FixedSizeList(field, size) => {
             let fsl = array.as_fixed_size_list();
-            let compacted =
-                tighten_dictionaries_in_copied_array(fsl.values(), max_bytes, dict_cache);
-            Arc::new(FixedSizeListArray::new(
-                field.clone(),
-                *size,
-                compacted,
-                fsl.nulls().cloned(),
-            ))
+            let compacted = tighten_in_copied_array(fsl.values(), max_bytes, dict_cache);
+            Arc::new(
+                FixedSizeListArray::try_new_with_length(
+                    field.clone(),
+                    *size,
+                    compacted,
+                    fsl.nulls().cloned(),
+                    fsl.len(),
+                )
+                .expect("valid fixed-size list"),
+            )
         }
         _ => Arc::clone(array),
     }
@@ -583,12 +1340,12 @@ pub(crate) fn deep_copy_batch_sliced_compact_dictionaries(
         .collect::<Vec<_>>();
     let total_bytes: usize = arrays.iter().map(|a| a.get_array_memory_size()).sum();
     if total_bytes > max_bytes {
-        // Only tighten dictionary leaves whose small slack pushed the combined
-        // chunk over `max_bytes`, reusing all already-copied non-dictionary
-        // children from Pass 1 via `Arc::clone`.
+        // Only tighten dictionary leaves and `shared_within_budget` ByteView
+        // leaves whose slack pushed the combined chunk over `max_bytes`,
+        // reusing all already-copied siblings from Pass 1 via `Arc::clone`.
         for dst in &mut arrays {
-            if data_type_contains_dictionary(dst.data_type()) {
-                let tightened = tighten_dictionaries_in_copied_array(dst, max_bytes, dict_cache);
+            if data_type_has_cacheable_leaves(dst.data_type()) {
+                let tightened = tighten_in_copied_array(dst, max_bytes, dict_cache);
                 if tightened.get_array_memory_size() < dst.get_array_memory_size() {
                     *dst = tightened;
                 }
@@ -598,23 +1355,29 @@ pub(crate) fn deep_copy_batch_sliced_compact_dictionaries(
     RecordBatch::try_new(batch.schema(), arrays)
 }
 
-fn data_type_contains_dictionary(dt: &DataType) -> bool {
+fn data_type_has_cacheable_leaves(dt: &DataType) -> bool {
     match dt {
-        DataType::Dictionary(_, _) => true,
+        DataType::Dictionary(_, _) | DataType::Utf8View | DataType::BinaryView => true,
         DataType::List(f)
         | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
         | DataType::FixedSizeList(f, _)
-        | DataType::Map(f, _) => data_type_contains_dictionary(f.data_type()),
+        | DataType::Map(f, _) => data_type_has_cacheable_leaves(f.data_type()),
         DataType::Struct(fields) => fields
             .iter()
-            .any(|f| data_type_contains_dictionary(f.data_type())),
+            .any(|f| data_type_has_cacheable_leaves(f.data_type())),
         _ => false,
     }
 }
 
 fn data_type_needs_recursive_compaction(dt: &DataType) -> bool {
     match dt {
-        DataType::Dictionary(_, _) | DataType::Utf8View | DataType::BinaryView => true,
+        DataType::Dictionary(_, _)
+        | DataType::Utf8View
+        | DataType::BinaryView
+        | DataType::ListView(_)
+        | DataType::LargeListView(_) => true,
         DataType::List(f)
         | DataType::LargeList(f)
         | DataType::FixedSizeList(f, _)
@@ -624,6 +1387,244 @@ fn data_type_needs_recursive_compaction(dt: &DataType) -> bool {
             .any(|f| data_type_needs_recursive_compaction(f.data_type())),
         _ => false,
     }
+}
+
+fn merge_intervals(mut intervals: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn merged_list_view_intervals<O: OffsetSizeTrait>(
+    list: &GenericListViewArray<O>,
+) -> Vec<(usize, usize)> {
+    let len = list.len();
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(len);
+    for r in 0..len {
+        if list.is_valid(r) {
+            let sz = list.value_size(r).as_usize();
+            if sz > 0 {
+                let start = list.value_offset(r).as_usize();
+                intervals.push((start, start.saturating_add(sz)));
+            }
+        }
+    }
+    merge_intervals(intervals)
+}
+
+fn compact_list_view_with<O: OffsetSizeTrait, F>(
+    list: &GenericListViewArray<O>,
+    field: &Arc<arrow_schema::Field>,
+    mut compact_child: F,
+) -> Arc<dyn Array>
+where
+    F: FnMut(&dyn Array) -> Arc<dyn Array>,
+{
+    let nulls = copy_sliced_nulls(list.nulls());
+    let len = list.len();
+    let zero = O::from_usize(0).expect("0 fits in offset type");
+    if len == 0 {
+        let empty_vals = list.values().slice(0, 0);
+        let compacted = compact_child(empty_vals.as_ref());
+        return Arc::new(GenericListViewArray::<O>::new(
+            field.clone(),
+            ScalarBuffer::<O>::from(Vec::<O>::new()),
+            ScalarBuffer::<O>::from(Vec::<O>::new()),
+            compacted,
+            nulls,
+        ));
+    }
+
+    let merged = merged_list_view_intervals(list);
+    if merged.is_empty() {
+        let empty_vals = list.values().slice(0, 0);
+        let compacted = compact_child(empty_vals.as_ref());
+        return Arc::new(GenericListViewArray::<O>::new(
+            field.clone(),
+            ScalarBuffer::from(vec![zero; len]),
+            ScalarBuffer::from(vec![zero; len]),
+            compacted,
+            nulls,
+        ));
+    }
+
+    if merged.len() == 1 {
+        let (min_start, max_end) = merged[0];
+        let mut new_offsets: Vec<O> = Vec::with_capacity(len);
+        let mut new_sizes: Vec<O> = Vec::with_capacity(len);
+        for r in 0..len {
+            if list.is_valid(r) {
+                let sz = list.value_size(r).as_usize();
+                if sz > 0 {
+                    let rebased = list.value_offset(r).as_usize() - min_start;
+                    new_offsets.push(O::from_usize(rebased).expect("rebased offset fits"));
+                    new_sizes.push(list.value_size(r));
+                } else {
+                    new_offsets.push(zero);
+                    new_sizes.push(zero);
+                }
+            } else {
+                new_offsets.push(zero);
+                new_sizes.push(zero);
+            }
+        }
+        let trimmed = list.values().slice(min_start, max_end - min_start);
+        let compacted = compact_child(trimmed.as_ref());
+        return Arc::new(GenericListViewArray::<O>::new(
+            field.clone(),
+            ScalarBuffer::from(new_offsets),
+            ScalarBuffer::from(new_sizes),
+            compacted,
+            nulls,
+        ));
+    }
+
+    // Multiple disjoint referenced spans: pack each unique referenced element
+    // once (preserving overlap sharing while dropping all unreferenced gaps).
+    let mut packed_starts: Vec<usize> = Vec::with_capacity(merged.len());
+    let mut total_unique = 0usize;
+    for &(start, end) in &merged {
+        packed_starts.push(total_unique);
+        total_unique = total_unique.saturating_add(end - start);
+    }
+    let max_end = merged.last().map_or(0, |&(_, end)| end);
+    let mut new_offsets: Vec<O> = Vec::with_capacity(len);
+    let mut new_sizes: Vec<O> = Vec::with_capacity(len);
+    let mut fits_offset = true;
+    for r in 0..len {
+        if list.is_valid(r) {
+            let sz = list.value_size(r).as_usize();
+            if sz > 0 {
+                let start = list.value_offset(r).as_usize();
+                let run_idx = merged.partition_point(|&(s, _)| s <= start) - 1;
+                let packed_off = packed_starts[run_idx] + (start - merged[run_idx].0);
+                match O::from_usize(packed_off) {
+                    Some(o) => {
+                        new_offsets.push(o);
+                        new_sizes.push(list.value_size(r));
+                    }
+                    None => {
+                        fits_offset = false;
+                        break;
+                    }
+                }
+            } else {
+                new_offsets.push(zero);
+                new_sizes.push(zero);
+            }
+        } else {
+            new_offsets.push(zero);
+            new_sizes.push(zero);
+        }
+    }
+    if fits_offset {
+        if data_type_needs_piecewise_gather(list.values().data_type()) {
+            let pieces: Vec<ArrayRef> = merged
+                .iter()
+                .map(|&(start, end)| {
+                    let span = list.values().slice(start, end - start);
+                    compact_child(span.as_ref())
+                })
+                .collect();
+            let piece_refs: Vec<&dyn Array> = pieces.iter().map(Arc::as_ref).collect();
+            if let Ok(compacted) = arrow_select::concat::concat(&piece_refs) {
+                return Arc::new(GenericListViewArray::<O>::new(
+                    field.clone(),
+                    ScalarBuffer::from(new_offsets),
+                    ScalarBuffer::from(new_sizes),
+                    compacted,
+                    nulls,
+                ));
+            }
+        } else {
+            let gathered = if max_end <= u32::MAX as usize {
+                let mut take_indices: Vec<u32> = Vec::with_capacity(total_unique);
+                for &(start, end) in &merged {
+                    take_indices.extend((start..end).map(|i| i as u32));
+                }
+                arrow_select::take::take(
+                    list.values().as_ref(),
+                    &UInt32Array::from(take_indices),
+                    None,
+                )
+            } else {
+                let mut take_indices: Vec<u64> = Vec::with_capacity(total_unique);
+                for &(start, end) in &merged {
+                    take_indices.extend((start..end).map(|i| i as u64));
+                }
+                arrow_select::take::take(
+                    list.values().as_ref(),
+                    &UInt64Array::from(take_indices),
+                    None,
+                )
+            };
+            if let Ok(gathered) = gathered {
+                let compacted = compact_child(gathered.as_ref());
+                return Arc::new(GenericListViewArray::<O>::new(
+                    field.clone(),
+                    ScalarBuffer::from(new_offsets),
+                    ScalarBuffer::from(new_sizes),
+                    compacted,
+                    nulls,
+                ));
+            }
+        }
+    }
+
+    let min_start = merged[0].0;
+    let mut fallback_offsets: Vec<O> = Vec::with_capacity(len);
+    let mut fallback_sizes: Vec<O> = Vec::with_capacity(len);
+    for r in 0..len {
+        if list.is_valid(r) {
+            let sz = list.value_size(r).as_usize();
+            if sz > 0 {
+                let rebased = list.value_offset(r).as_usize() - min_start;
+                fallback_offsets.push(O::from_usize(rebased).expect("rebased offset fits"));
+                fallback_sizes.push(list.value_size(r));
+            } else {
+                fallback_offsets.push(zero);
+                fallback_sizes.push(zero);
+            }
+        } else {
+            fallback_offsets.push(zero);
+            fallback_sizes.push(zero);
+        }
+    }
+    let trimmed = list.values().slice(min_start, max_end - min_start);
+    let compacted = compact_child(trimmed.as_ref());
+    Arc::new(GenericListViewArray::<O>::new(
+        field.clone(),
+        ScalarBuffer::from(fallback_offsets),
+        ScalarBuffer::from(fallback_sizes),
+        compacted,
+        nulls,
+    ))
+}
+
+fn compact_list_view_sliced<O: OffsetSizeTrait>(
+    list: &GenericListViewArray<O>,
+    field: &Arc<arrow_schema::Field>,
+    max_bytes: usize,
+    compact_small_slack: bool,
+    dict_cache: &mut CompactedDictCache,
+) -> Arc<dyn Array> {
+    compact_list_view_with(list, field, |child| {
+        deep_copy_array_sliced_compact_dictionaries(
+            child,
+            max_bytes,
+            compact_small_slack,
+            dict_cache,
+        )
+    })
 }
 
 fn compact_list_sliced<O: OffsetSizeTrait>(
@@ -705,6 +1706,28 @@ fn array_has_reclaimable_slice_slack(array: &dyn Array) -> bool {
         array_has_reclaimable_slice_slack(list.values().as_ref())
     }
 
+    fn list_view_has_slack<O: OffsetSizeTrait>(list: &GenericListViewArray<O>) -> bool {
+        let used_meta = list.len().saturating_mul(std::mem::size_of::<O>());
+        let offsets_buf = list.offsets().inner();
+        let sizes_buf = list.sizes().inner();
+        if used_meta < offsets_buf.len()
+            || aligned_cap(used_meta) < offsets_buf.capacity()
+            || used_meta < sizes_buf.len()
+            || aligned_cap(used_meta) < sizes_buf.capacity()
+            || nulls_have_slack(list.nulls())
+        {
+            return true;
+        }
+        let unique_covered: usize = merged_list_view_intervals(list)
+            .into_iter()
+            .map(|(start, end)| end - start)
+            .sum();
+        if unique_covered < list.values().len() {
+            return true;
+        }
+        array_has_reclaimable_slice_slack(list.values().as_ref())
+    }
+
     match array.data_type() {
         DataType::Utf8 => bytes_have_slack(array.as_bytes::<Utf8Type>()),
         DataType::LargeUtf8 => bytes_have_slack(array.as_bytes::<LargeUtf8Type>()),
@@ -714,6 +1737,8 @@ fn array_has_reclaimable_slice_slack(array: &dyn Array) -> bool {
         DataType::BinaryView => byte_view_has_slack(array.as_binary_view()),
         DataType::List(_) => list_has_slack(array.as_list::<i32>()),
         DataType::LargeList(_) => list_has_slack(array.as_list::<i64>()),
+        DataType::ListView(_) => list_view_has_slack(array.as_list_view::<i32>()),
+        DataType::LargeListView(_) => list_view_has_slack(array.as_list_view::<i64>()),
         DataType::Map(_, _) => {
             let map = array.as_map();
             let offsets = map.value_offsets();
@@ -845,7 +1870,6 @@ fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
     }
 
     let nulls = copy_sliced_nulls(keys.nulls());
-    let values_ptr = Arc::as_ptr(array.values()) as *const () as usize;
     let retained_bytes = array.values().get_array_memory_size();
     let referenced_bytes = referenced_dict_values_bytes(array.values().as_ref(), &keep_indices);
     let reclaimable_bytes = retained_bytes.saturating_sub(referenced_bytes);
@@ -861,9 +1885,9 @@ fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
         // Reuse any already-compacted complete dictionary values across sibling
         // chunks of the same pending batch so shrinkable shared dictionaries
         // are compacted once instead of duplicated per chunk.
-        if let Some(cached) = dict_cache.full.get(&values_ptr) {
+        if let Some(cached) = dict_cache.get(array.values(), compact_small_slack) {
             return Arc::new(
-                DictionaryArray::<K>::try_new(copied_keys, Arc::clone(cached))
+                DictionaryArray::<K>::try_new(copied_keys, cached)
                     .expect("copied dictionary keys match cached values"),
             );
         }
@@ -900,7 +1924,7 @@ fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
             } else {
                 candidate
             };
-            dict_cache.full.insert(values_ptr, Arc::clone(&resolved));
+            dict_cache.insert(array.values(), compact_small_slack, &resolved);
             resolved
         };
         return Arc::new(
@@ -925,14 +1949,52 @@ fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
     let new_keys = PrimitiveArray::<K>::new(ScalarBuffer::from(new_keys), nulls);
     let compacted_values = if keep_indices.is_empty() {
         new_empty_array(array.values().data_type())
+    } else if let Some(cached) =
+        dict_cache.get_subset(array.values(), &keep_indices, compact_small_slack)
+    {
+        cached
     } else {
-        let taken = arrow_select::take::take(
-            array.values().as_ref(),
-            &UInt64Array::from(keep_indices),
-            None,
-        )
-        .expect("valid dictionary keys are in bounds");
-        deep_copy_array_sliced(taken.as_ref())
+        let compacted = if data_type_needs_piecewise_gather(array.values().data_type()) {
+            let pieces: Vec<ArrayRef> = keep_indices
+                .iter()
+                .map(|&idx| {
+                    let elem = array.values().slice(idx as usize, 1);
+                    deep_copy_array_sliced_compact_dictionaries(
+                        elem.as_ref(),
+                        max_bytes,
+                        compact_small_slack,
+                        dict_cache,
+                    )
+                })
+                .collect();
+            let piece_refs: Vec<&dyn Array> = pieces.iter().map(Arc::as_ref).collect();
+            arrow_select::concat::concat(&piece_refs)
+                .expect("compacted dictionary values concatenate cleanly")
+        } else {
+            let taken = arrow_select::take::take(
+                array.values().as_ref(),
+                &UInt64Array::from(keep_indices.clone()),
+                None,
+            )
+            .expect("valid dictionary keys are in bounds");
+            if data_type_needs_recursive_compaction(taken.data_type()) {
+                deep_copy_array_sliced_compact_dictionaries(
+                    taken.as_ref(),
+                    max_bytes,
+                    compact_small_slack,
+                    dict_cache,
+                )
+            } else {
+                deep_copy_array_sliced(taken.as_ref())
+            }
+        };
+        dict_cache.insert_subset(
+            array.values(),
+            keep_indices,
+            compact_small_slack,
+            &compacted,
+        );
+        compacted
     };
     Arc::new(
         DictionaryArray::<K>::try_new(new_keys, compacted_values)
@@ -977,7 +2039,7 @@ pub fn deep_copy_batch_sliced(batch: &RecordBatch) -> crate::Result<RecordBatch>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use arrow_array::{Array, BooleanArray, Int32Array, RecordBatch, StringArray, UnionArray};
@@ -1520,6 +2582,149 @@ mod tests {
         assert_eq!(bout.value(0), b"small_binary_payload_1234");
     }
 
+    /// Builds a paired `ListView` / `LargeListView` over a 4 MiB dictionary
+    /// (63 oversized 64 KiB entries + 1 small 16-byte entry at key 0) with 5
+    /// rows exercising sliced, overlapping, null (with non-zero offset/size),
+    /// and gapped spans.
+    pub fn make_test_dict_list_views(
+        small_fill: u8,
+    ) -> (
+        arrow_array::GenericListViewArray<i32>,
+        arrow_array::GenericListViewArray<i64>,
+    ) {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{ArrayRef, BinaryArray, DictionaryArray, GenericListViewArray};
+        use arrow_buffer::{NullBuffer, ScalarBuffer};
+
+        const DICT_ENTRIES: usize = 64;
+        const BIG_VAL: usize = 64 * 1024;
+
+        let dict_vals: ArrayRef =
+            Arc::new(BinaryArray::from_iter_values((0..DICT_ENTRIES).map(|i| {
+                if i == 0 {
+                    vec![small_fill; 16]
+                } else {
+                    vec![i as u8; BIG_VAL]
+                }
+            })));
+        let dict_keys = Int32Array::from(vec![1, 2, 0, 0, 3, 0]);
+        let dict_arr: ArrayRef =
+            Arc::new(DictionaryArray::<Int32Type>::try_new(dict_keys, dict_vals).unwrap());
+        let item_field = Arc::new(Field::new("item", dict_arr.data_type().clone(), true));
+
+        let lv32 = GenericListViewArray::<i32>::new(
+            Arc::clone(&item_field),
+            ScalarBuffer::from(vec![0i32, 2, 3, 4, 5]),
+            ScalarBuffer::from(vec![2i32, 2, 1, 1, 1]),
+            Arc::clone(&dict_arr),
+            Some(NullBuffer::from(vec![true, true, true, false, true])),
+        );
+        let lv64 = GenericListViewArray::<i64>::new(
+            item_field,
+            ScalarBuffer::from(vec![0i64, 2, 3, 4, 5]),
+            ScalarBuffer::from(vec![2i64, 2, 1, 1, 1]),
+            dict_arr,
+            Some(NullBuffer::from(vec![true, true, true, false, true])),
+        );
+        (lv32, lv64)
+    }
+
+    #[test]
+    fn test_deep_copy_batch_list_view_empty_all_null_and_overlap_sharing() {
+        use arrow_array::ArrayRef;
+        use arrow_array::cast::AsArray;
+
+        const CAP: usize = 32 * 1024;
+        let (lv32, lv64) = make_test_dict_list_views(0xBB);
+
+        // 1. Empty slice must drop the 4 MiB dictionary.
+        let empty_batch = RecordBatch::try_from_iter([
+            ("lv32", Arc::new(lv32.slice(0, 0)) as ArrayRef),
+            ("lv64", Arc::new(lv64.slice(0, 0)) as ArrayRef),
+        ])
+        .unwrap();
+        assert!(empty_batch.get_array_memory_size() > 4 * 1024 * 1024);
+        let mut empty_cache = super::CompactedDictCache::for_batch(&empty_batch, CAP);
+        let empty_out =
+            super::deep_copy_batch_sliced_compact_dictionaries(&empty_batch, CAP, &mut empty_cache)
+                .unwrap();
+        assert_eq!(empty_out.num_rows(), 0);
+        assert!(
+            empty_out.get_array_memory_size() <= CAP,
+            "empty ListView/LargeListView retained {} bytes",
+            empty_out.get_array_memory_size()
+        );
+
+        // 2. All-null slice must drop the 4 MiB dictionary and sanitize offsets/sizes.
+        let null_batch = RecordBatch::try_from_iter([
+            ("lv32", Arc::new(lv32.slice(3, 1)) as ArrayRef),
+            ("lv64", Arc::new(lv64.slice(3, 1)) as ArrayRef),
+        ])
+        .unwrap();
+        assert!(null_batch.get_array_memory_size() > 4 * 1024 * 1024);
+        let mut null_cache = super::CompactedDictCache::for_batch(&null_batch, CAP);
+        let null_out =
+            super::deep_copy_batch_sliced_compact_dictionaries(&null_batch, CAP, &mut null_cache)
+                .unwrap();
+        assert_eq!(null_out.num_rows(), 1);
+        assert!(null_out.column(0).is_null(0));
+        assert!(null_out.column(1).is_null(0));
+        assert_eq!(null_out.column(0).as_list_view::<i32>().values().len(), 0);
+        assert_eq!(null_out.column(1).as_list_view::<i64>().values().len(), 0);
+        assert!(
+            null_out.get_array_memory_size() <= CAP,
+            "all-null ListView/LargeListView retained {} bytes",
+            null_out.get_array_memory_size()
+        );
+
+        // 3. Overlapping + gapped slice: rows [2..4], [3..4], null, [5..6] share
+        // physical element 3 without duplicating it (total unique values = 3,
+        // NOT 4) while dropping unreferenced gap element 4 (key 3, 64 KiB).
+        let overlap_batch = RecordBatch::try_from_iter([
+            ("lv32", Arc::new(lv32.slice(1, 4)) as ArrayRef),
+            ("lv64", Arc::new(lv64.slice(1, 4)) as ArrayRef),
+        ])
+        .unwrap();
+        let mut overlap_cache = super::CompactedDictCache::for_batch(&overlap_batch, CAP);
+        let overlap_out = super::deep_copy_batch_sliced_compact_dictionaries(
+            &overlap_batch,
+            CAP,
+            &mut overlap_cache,
+        )
+        .unwrap();
+        assert!(
+            overlap_out.get_array_memory_size() <= CAP,
+            "overlapping+gapped ListView/LargeListView retained {} bytes",
+            overlap_out.get_array_memory_size()
+        );
+        let out32 = overlap_out.column(0).as_list_view::<i32>();
+        let out64 = overlap_out.column(1).as_list_view::<i64>();
+        assert_eq!(
+            out32.values().len(),
+            3,
+            "overlapping ListView rows must share index 3 physically (3 unique values, not 4)"
+        );
+        assert_eq!(
+            out64.values().len(),
+            3,
+            "overlapping LargeListView rows must share index 3 physically (3 unique values, not 4)"
+        );
+        assert_eq!(out32.value_offset(0), 0);
+        assert_eq!(out32.value_size(0), 2);
+        assert_eq!(out32.value_offset(1), 1);
+        assert_eq!(out32.value_size(1), 1);
+        assert!(out32.is_null(2));
+        assert_eq!(out32.value_offset(3), 2);
+        assert_eq!(out32.value_size(3), 1);
+        assert_eq!(out64.value_offset(0), 0);
+        assert_eq!(out64.value_size(0), 2);
+        assert_eq!(out64.value_offset(1), 1);
+        assert_eq!(out64.value_size(1), 1);
+        assert!(out64.is_null(2));
+        assert_eq!(out64.value_offset(3), 2);
+        assert_eq!(out64.value_size(3), 1);
+    }
+
     #[test]
     fn test_deep_copy_array_sliced_compacts_dictionary_and_preserves_null_forms() {
         use arrow_array::cast::AsArray;
@@ -1602,5 +2807,220 @@ mod tests {
             "deep_copy_array_sliced must preserve shared dictionary values buffer"
         );
         assert_eq!(out.keys().values().as_ref(), &[4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn test_deep_copy_array_sliced_sanitizes_null_list_view_nonzero_spans() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::{ArrayRef, GenericListViewArray, StructArray, UInt8Array};
+        use arrow_buffer::{NullBuffer, ScalarBuffer};
+
+        const ROWS: usize = 128;
+        const SPAN: usize = 4 * 1024 * 1024;
+        const CAP: usize = 32 * 1024;
+
+        let vals: ArrayRef = Arc::new(UInt8Array::from(vec![0x5Au8; SPAN]));
+        let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+        let lv32 = GenericListViewArray::<i32>::new(
+            Arc::clone(&item_field),
+            ScalarBuffer::from(vec![0i32; ROWS]),
+            ScalarBuffer::from(vec![SPAN as i32; ROWS]),
+            Arc::clone(&vals),
+            Some(NullBuffer::from(vec![false; ROWS])),
+        );
+        let lv64 = GenericListViewArray::<i64>::new(
+            item_field,
+            ScalarBuffer::from(vec![0i64; ROWS]),
+            ScalarBuffer::from(vec![SPAN as i64; ROWS]),
+            vals,
+            Some(NullBuffer::from(vec![false; ROWS])),
+        );
+
+        let copied32 = super::deep_copy_array_sliced(&lv32);
+        let copied64 = super::deep_copy_array_sliced(&lv64);
+        assert!(copied32.get_array_memory_size() <= CAP);
+        assert!(copied64.get_array_memory_size() <= CAP);
+        assert_eq!(copied32.as_list_view::<i32>().values().len(), 0);
+        assert_eq!(copied64.as_list_view::<i64>().values().len(), 0);
+
+        // Nested inside Struct must also use the sanitizing compactor.
+        let st = StructArray::from(vec![(
+            Arc::new(Field::new("lv", lv32.data_type().clone(), true)),
+            Arc::new(lv32) as ArrayRef,
+        )]);
+        let copied_st = super::deep_copy_array_sliced(&st);
+        assert!(copied_st.get_array_memory_size() <= CAP);
+        assert_eq!(
+            copied_st
+                .as_struct()
+                .column(0)
+                .as_list_view::<i32>()
+                .values()
+                .len(),
+            0
+        );
+
+        // Non-nullable FixedSizeList<ListView<UInt8>, 0> with positive length
+        // must preserve its length across reconstruction.
+        let empty_lv32: ArrayRef = Arc::new(GenericListViewArray::<i32>::new(
+            Arc::new(Field::new("item", DataType::UInt8, false)),
+            ScalarBuffer::from(Vec::<i32>::new()),
+            ScalarBuffer::from(Vec::<i32>::new()),
+            Arc::new(UInt8Array::from(Vec::<u8>::new())) as ArrayRef,
+            None,
+        ));
+        let fsl_zero = arrow_array::FixedSizeListArray::try_new_with_length(
+            Arc::new(Field::new("item", empty_lv32.data_type().clone(), true)),
+            0,
+            empty_lv32,
+            None,
+            5,
+        )
+        .unwrap();
+        let copied_fsl = super::deep_copy_array_sliced(&fsl_zero);
+        assert_eq!(copied_fsl.len(), 5);
+    }
+
+    #[test]
+    fn test_zero_width_fixed_size_list_in_dict_and_list_view_disjoint_spans() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{ArrayRef, DictionaryArray, FixedSizeListArray, GenericListViewArray};
+        use arrow_buffer::ScalarBuffer;
+
+        // Dictionary<Int32, FixedSizeList<Int32, 0>> referencing a strict subset
+        // of dictionary entries must preserve length without panicking in Arrow
+        // `take_fixed_size_list`.
+        let empty_i32: ArrayRef = Arc::new(Int32Array::from(Vec::<i32>::new()));
+        let fsl_vals: ArrayRef = Arc::new(
+            FixedSizeListArray::try_new_with_length(
+                Arc::new(Field::new("item", DataType::Int32, true)),
+                0,
+                Arc::clone(&empty_i32),
+                None,
+                6,
+            )
+            .unwrap(),
+        );
+        let dict = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![1, 4, 1]),
+            Arc::clone(&fsl_vals),
+        )
+        .unwrap();
+        let mut dict_cache = super::CompactedDictCache::default();
+        let compacted_dict =
+            super::deep_copy_array_sliced_compact_dictionaries(&dict, 1024, false, &mut dict_cache);
+        let out_dict = compacted_dict
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .unwrap();
+        assert_eq!(out_dict.len(), 3);
+        assert_eq!(out_dict.values().len(), 2);
+
+        // ListView<FixedSizeList<Int32, 0>> with two disjoint spans [0..2) and
+        // [4..6) must preserve length cleanly through piecewise concat.
+        let lv = GenericListViewArray::<i32>::new(
+            Arc::new(Field::new("item", fsl_vals.data_type().clone(), true)),
+            ScalarBuffer::from(vec![0i32, 4]),
+            ScalarBuffer::from(vec![2i32, 2]),
+            fsl_vals,
+            None,
+        );
+        let compacted_lv = super::deep_copy_array_sliced(&lv);
+        let out_lv = compacted_lv
+            .as_any()
+            .downcast_ref::<GenericListViewArray<i32>>()
+            .unwrap();
+        assert_eq!(out_lv.len(), 2);
+        assert_eq!(out_lv.values().len(), 4);
+        assert_eq!(out_lv.value_offset(0), 0);
+        assert_eq!(out_lv.value_size(0), 2);
+        assert_eq!(out_lv.value_offset(1), 2);
+        assert_eq!(out_lv.value_size(1), 2);
+    }
+
+    #[test]
+    fn test_dict_subset_cache_enforces_byte_budget() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{ArrayRef, BinaryArray, DictionaryArray};
+
+        // Entry 0 is a large 256 KiB shared entry; entries 1..65 are 16 KiB
+        // each (source ~ 1.25 MiB, byte budget = source / 4 ~ 320 KiB).
+        // Compacting 64 distinct `[0, r]` subsets (~272 KiB each) must evict so
+        // retained subset cache memory stays strictly <= source_bytes / 4.
+        const SHARED_BYTES: usize = 256 * 1024;
+        const DISTINCT_BYTES: usize = 16 * 1024;
+        const DISTINCT_COUNT: usize = 64;
+
+        let mut values: Vec<Vec<u8>> = Vec::with_capacity(DISTINCT_COUNT + 1);
+        values.push(vec![0xAAu8; SHARED_BYTES]);
+        for i in 1..=DISTINCT_COUNT {
+            values.push(vec![i as u8; DISTINCT_BYTES]);
+        }
+        let dict_vals: ArrayRef = Arc::new(BinaryArray::from_iter_values(values));
+        let source_bytes = dict_vals.get_array_memory_size();
+        let all_keys = Int32Array::from_iter_values(0..=(DISTINCT_COUNT as i32));
+        let full_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(all_keys, Arc::clone(&dict_vals)).unwrap(),
+        );
+        let full_batch = RecordBatch::try_from_iter([("d", full_dict)]).unwrap();
+        let mut dict_cache = super::CompactedDictCache::for_batch(&full_batch, 64 * 1024);
+
+        for r in 1..=DISTINCT_COUNT {
+            let chunk_dict = DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![0, r as i32]),
+                Arc::clone(&dict_vals),
+            )
+            .unwrap();
+            let out = super::deep_copy_array_sliced_compact_dictionaries(
+                &chunk_dict,
+                64 * 1024,
+                false,
+                &mut dict_cache,
+            );
+            assert_eq!(out.len(), 2);
+        }
+
+        let ptr = Arc::as_ptr(&dict_vals) as *const () as usize;
+        let entry = dict_cache.full.get(&ptr).unwrap();
+        assert!(
+            entry.cached_subset_bytes <= source_bytes / 4,
+            "subset cache retained {} bytes, exceeding source_bytes / 4 ({})",
+            entry.cached_subset_bytes,
+            source_bytes / 4
+        );
+        assert_eq!(
+            entry.subset_pass1.len(),
+            1,
+            "exactly 1 ~272 KiB subset should remain in the ~320 KiB budget, got {}",
+            entry.subset_pass1.len()
+        );
+
+        // Repeating the last cached subset `[0, DISTINCT_COUNT]` must hit the
+        // cache and share its backing buffer zero-copy.
+        let repeat_dict = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, DISTINCT_COUNT as i32]),
+            Arc::clone(&dict_vals),
+        )
+        .unwrap();
+        let repeat_out = super::deep_copy_array_sliced_compact_dictionaries(
+            &repeat_dict,
+            64 * 1024,
+            false,
+            &mut dict_cache,
+        );
+        let repeat_vals = repeat_out
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .unwrap()
+            .values();
+        let cached_vals = &dict_cache
+            .full
+            .get(&ptr)
+            .unwrap()
+            .subset_pass1
+            .get([0u64, DISTINCT_COUNT as u64].as_slice())
+            .unwrap()
+            .0;
+        assert!(Arc::ptr_eq(repeat_vals, cached_vals));
     }
 }

@@ -1167,12 +1167,11 @@ impl FilteredReadStream {
 /// target before taking an admission ticket.
 pub(super) struct PreparedRowBatch {
     pub(super) batch: RecordBatch,
-    /// Upper bound on potentially live rows remaining in the original un-sliced
-    /// input batch that owns `batch`'s backing buffers (excludes null keys,
-    /// out-of-scope physical fragment keys, and dead rows discovered on prior
-    /// slices). Used to distinguish collectively retained slices of an all-live
-    /// wide carried batch from truly sparse dead-parent survivors even under
-    /// `batch_size = 1`.
+    /// Exact (for oversized carried batches) or upper-bound count of live rows
+    /// remaining in the original un-sliced input batch that owns `batch`'s
+    /// backing buffers. Used to distinguish collectively retained slices of an
+    /// all-live wide carried or shared-ByteView batch from truly sparse
+    /// dead-parent survivors even under `batch_size = 1`.
     pub(super) source_input_rows: usize,
     pub(super) output_schema: SchemaRef,
     pub(super) fragments: Vec<Arc<OpenedFragmentRead>>,
@@ -1254,11 +1253,17 @@ enum InitialEstimateState {
     Estimated(Option<(u64, ReadEstimates)>),
 }
 
+struct PendingInputBatch {
+    batch: RecordBatch,
+    live_upper_bound: Arc<AtomicUsize>,
+    live_count_is_exact: bool,
+}
+
 struct BudgetedRowBatchState {
     row_stream: Arc<RowStreamRead>,
     input: SendableRecordBatchStream,
     input_exhausted: bool,
-    pending_input: VecDeque<(RecordBatch, Arc<AtomicUsize>)>,
+    pending_input: VecDeque<PendingInputBatch>,
     pending_rows: usize,
     pending_bytes: usize,
     initial_estimate: InitialEstimateState,
@@ -1272,33 +1277,64 @@ impl BudgetedRowBatchState {
         max_row_stream_coalesce_bytes(&self.scan_budget)
     }
 
-    fn push_back_pending(&mut self, batch: RecordBatch) {
+    fn sparse_limit(&self) -> usize {
+        let batch_size_bytes = self
+            .row_stream
+            .source
+            .read_options
+            .file_reader_options
+            .as_ref()
+            .and_then(|o| o.batch_size_bytes);
+        super::row_stream::sparse_carried_check_limit(Some(&self.scan_budget), batch_size_bytes)
+    }
+
+    async fn build_pending_batch(
+        &mut self,
+        batch: RecordBatch,
+    ) -> DataFusionResult<PendingInputBatch> {
         let rows = batch.num_rows();
-        let live_upper_bound = Arc::new(AtomicUsize::new(
-            self.row_stream.count_potentially_live_rows(&batch),
-        ));
-        self.pending_rows += rows;
-        self.pending_bytes = self
-            .pending_bytes
-            .saturating_add(batch.get_array_memory_size());
-        self.pending_input.push_back((batch, live_upper_bound));
+        let bytes = batch.get_array_memory_size();
+        let (live_count, live_count_is_exact) =
+            if !self.row_stream.carried_schema.fields().is_empty()
+                && rows > 1
+                && bytes > self.sparse_limit()
+            {
+                (self.row_stream.count_live_rows(&batch).await?, true)
+            } else {
+                (self.row_stream.count_potentially_live_rows(&batch), false)
+            };
+        Ok(PendingInputBatch {
+            batch,
+            live_upper_bound: Arc::new(AtomicUsize::new(live_count)),
+            live_count_is_exact,
+        })
     }
 
-    fn push_front_pending(&mut self, batch: RecordBatch, live_upper_bound: Arc<AtomicUsize>) {
-        self.pending_rows += batch.num_rows();
+    async fn push_back_pending(&mut self, batch: RecordBatch) -> DataFusionResult<()> {
+        let entry = self.build_pending_batch(batch).await?;
+        self.pending_rows += entry.batch.num_rows();
         self.pending_bytes = self
             .pending_bytes
-            .saturating_add(batch.get_array_memory_size());
-        self.pending_input.push_front((batch, live_upper_bound));
+            .saturating_add(entry.batch.get_array_memory_size());
+        self.pending_input.push_back(entry);
+        Ok(())
     }
 
-    fn pop_front_pending(&mut self) -> Option<(RecordBatch, Arc<AtomicUsize>)> {
-        let (batch, live_upper_bound) = self.pending_input.pop_front()?;
-        self.pending_rows -= batch.num_rows();
+    fn push_front_pending(&mut self, entry: PendingInputBatch) {
+        self.pending_rows += entry.batch.num_rows();
         self.pending_bytes = self
             .pending_bytes
-            .saturating_sub(batch.get_array_memory_size());
-        Some((batch, live_upper_bound))
+            .saturating_add(entry.batch.get_array_memory_size());
+        self.pending_input.push_front(entry);
+    }
+
+    fn pop_front_pending(&mut self) -> Option<PendingInputBatch> {
+        let entry = self.pending_input.pop_front()?;
+        self.pending_rows -= entry.batch.num_rows();
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_sub(entry.batch.get_array_memory_size());
+        Some(entry)
     }
 
     /// Pulls non-empty input batches until `pending_rows >= target`, input ends,
@@ -1310,7 +1346,7 @@ impl BudgetedRowBatchState {
                 break;
             }
             match self.input.try_next().await? {
-                Some(batch) if batch.num_rows() > 0 => self.push_back_pending(batch),
+                Some(batch) if batch.num_rows() > 0 => self.push_back_pending(batch).await?,
                 Some(_) => {}
                 None => self.input_exhausted = true,
             }
@@ -1322,49 +1358,54 @@ impl BudgetedRowBatchState {
     /// concatenating batches whose combined retained backing buffers exceed
     /// `max_coalesce_bytes`. Oversized single batches emit individually with
     /// zero `concat_batches` copy.
-    fn take_pending(
-        &mut self,
-        rows: usize,
-    ) -> DataFusionResult<Option<(RecordBatch, Arc<AtomicUsize>)>> {
+    async fn take_pending(&mut self, rows: usize) -> DataFusionResult<Option<PendingInputBatch>> {
         if self.pending_rows == 0 || rows == 0 {
             return Ok(None);
         }
         let max_coalesce_bytes = self.max_coalesce_bytes();
         let mut remaining = rows.min(self.pending_rows);
-        let mut parts: Vec<(RecordBatch, Arc<AtomicUsize>)> = Vec::new();
+        let mut parts: Vec<PendingInputBatch> = Vec::new();
         let mut acc_bytes: usize = 0;
         while remaining > 0 {
             let Some(front_bytes) = self
                 .pending_input
                 .front()
-                .map(|(batch, _)| batch.get_array_memory_size())
+                .map(|entry| entry.batch.get_array_memory_size())
             else {
                 break;
             };
             if !parts.is_empty() && acc_bytes.saturating_add(front_bytes) > max_coalesce_bytes {
                 break;
             }
-            let (front, front_live_bound) = self
+            let front = self
                 .pending_input
                 .pop_front()
                 .expect("checked pending_input front");
             self.pending_bytes = self.pending_bytes.saturating_sub(front_bytes);
-            let n = front.num_rows();
+            let n = front.batch.num_rows();
             if n <= remaining {
                 self.pending_rows -= n;
                 remaining -= n;
                 acc_bytes = acc_bytes.saturating_add(front_bytes);
-                parts.push((front, front_live_bound));
+                parts.push(front);
                 if acc_bytes >= max_coalesce_bytes {
                     break;
                 }
             } else {
-                let head = front.slice(0, remaining);
-                let tail = front.slice(remaining, n - remaining);
+                let head = front.batch.slice(0, remaining);
+                let tail = front.batch.slice(remaining, n - remaining);
                 self.pending_rows -= n;
-                self.push_front_pending(tail, Arc::clone(&front_live_bound));
+                self.push_front_pending(PendingInputBatch {
+                    batch: tail,
+                    live_upper_bound: Arc::clone(&front.live_upper_bound),
+                    live_count_is_exact: front.live_count_is_exact,
+                });
                 remaining = 0;
-                parts.push((head, front_live_bound));
+                parts.push(PendingInputBatch {
+                    batch: head,
+                    live_upper_bound: front.live_upper_bound,
+                    live_count_is_exact: front.live_count_is_exact,
+                });
             }
         }
         if parts.is_empty() {
@@ -1372,13 +1413,10 @@ impl BudgetedRowBatchState {
         } else if parts.len() == 1 {
             Ok(parts.pop())
         } else {
-            let batches: Vec<RecordBatch> = parts.into_iter().map(|(b, _)| b).collect();
+            let batches: Vec<RecordBatch> = parts.into_iter().map(|entry| entry.batch).collect();
             let schema = batches[0].schema();
             let concatted = arrow::compute::concat_batches(&schema, &batches)?;
-            let live_upper_bound = Arc::new(AtomicUsize::new(
-                self.row_stream.count_potentially_live_rows(&concatted),
-            ));
-            Ok(Some((concatted, live_upper_bound)))
+            Ok(Some(self.build_pending_batch(concatted).await?))
         }
     }
 
@@ -1430,6 +1468,20 @@ impl BudgetedRowBatchState {
     }
 }
 
+fn max_key_multiplicity(keys: &arrow_array::PrimitiveArray<UInt64Type>) -> u64 {
+    if keys.null_count() == 0 && keys.values().windows(2).all(|w| w[0] < w[1]) {
+        return 1;
+    }
+    let mut counts: HashMap<u64, u64> = HashMap::new();
+    let mut max_multiplicity = 1u64;
+    for key in keys.iter().flatten() {
+        let count = counts.entry(key).or_insert(0);
+        *count += 1;
+        max_multiplicity = max_multiplicity.max(*count);
+    }
+    max_multiplicity
+}
+
 enum BatchFragmentHint {
     /// Every key in `batch` is null, or (on physical-address keys) references
     /// no existing non-empty fragment in the scan scope.
@@ -1478,6 +1530,82 @@ impl RowStreamRead {
             }
         }
         live
+    }
+
+    /// Exact (or tight multiplicity-scaled) count of live rows in `batch`,
+    /// excluding null, out-of-scope, missing, and deleted keys. Called only
+    /// for oversized carried batches (`> sparse_carried_check_limit`) so
+    /// normal/non-carried batches incur zero extra planning work.
+    async fn count_live_rows(&self, batch: &RecordBatch) -> DataFusionResult<usize> {
+        let keys = self.key_array(batch, "input")?;
+        let non_null = keys.len().saturating_sub(keys.null_count());
+        if non_null == 0 {
+            return Ok(0);
+        }
+        let (internal_plan, _options) = self.plan_batch(keys).await?;
+        let unique_live: u64 = internal_plan
+            .rows
+            .values()
+            .flat_map(|ranges| ranges.iter())
+            .map(|r| r.end.saturating_sub(r.start))
+            .sum();
+        if unique_live == 0 {
+            return Ok(0);
+        }
+        let max_multiplicity = max_key_multiplicity(keys);
+        if max_multiplicity <= 1 {
+            return Ok((unique_live as usize).min(non_null));
+        }
+        if self.source.key_column == ROW_ADDR || !self.dataset.manifest.uses_stable_row_ids() {
+            let mut live = 0usize;
+            for key in keys.iter().flatten() {
+                let addr = lance_core::utils::address::RowAddress::from(key);
+                let frag_id = addr.fragment_id();
+                let row_offset = u64::from(addr.row_offset());
+                if let Some(ranges) = internal_plan.rows.get(&frag_id)
+                    && ranges
+                        .binary_search_by(|r| {
+                            if row_offset < r.start {
+                                std::cmp::Ordering::Greater
+                            } else if row_offset >= r.end {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Equal
+                            }
+                        })
+                        .is_ok()
+                {
+                    live += 1;
+                }
+            }
+            Ok(live)
+        } else {
+            let mut key_counts: HashMap<u64, usize> = HashMap::new();
+            for key in keys.iter().flatten() {
+                *key_counts.entry(key).or_insert(0) += 1;
+            }
+            let fragments = self.load_stable_row_id_fragments().await?;
+            let mut live = 0usize;
+            for fragment in &fragments.fragments {
+                let frag_id = fragment.fragment.id() as u32;
+                let Some(ranges) = internal_plan.rows.get(&frag_id) else {
+                    continue;
+                };
+                let Some(sequence) = fragment.row_id_sequence.as_ref() else {
+                    continue;
+                };
+                for range in ranges {
+                    let start = range.start as usize;
+                    let len = range.end.saturating_sub(range.start) as usize;
+                    for row_id in sequence.slice(start, len).iter() {
+                        if let Some(&count) = key_counts.get(&row_id) {
+                            live += count;
+                        }
+                    }
+                }
+            }
+            Ok(live)
+        }
     }
 
     /// Classifies an already-pulled input batch as either provably dead (zero
@@ -1650,21 +1778,7 @@ impl RowStreamRead {
             rows += fragment_rows;
             estimate = estimate.try_add(fragment_estimate)?;
         }
-        let max_multiplicity =
-            if keys.null_count() == 0 && keys.values().windows(2).all(|pair| pair[0] < pair[1]) {
-                1
-            } else {
-                let mut counts: HashMap<u64, u64> = HashMap::new();
-                let mut max_mult = 0u64;
-                for key in keys.iter().flatten() {
-                    let c = counts.entry(key).or_insert(0);
-                    *c += 1;
-                    if *c > max_mult {
-                        max_mult = *c;
-                    }
-                }
-                max_mult.max(1)
-            };
+        let max_multiplicity = max_key_multiplicity(keys);
         Ok(PreparedBatchRead {
             output_schema,
             fragments,
@@ -1717,7 +1831,7 @@ impl RowStreamRead {
                     match state
                         .pending_input
                         .front()
-                        .map(|(batch, _)| state.row_stream.classify_batch_fragments(batch))
+                        .map(|entry| state.row_stream.classify_batch_fragments(&entry.batch))
                         .unwrap_or(BatchFragmentHint::LiveOrUnknown(None))
                     {
                         BatchFragmentHint::ProvablyDead => {
@@ -1750,7 +1864,12 @@ impl RowStreamRead {
             };
             let target_rows = state.compute_target_rows(probe.is_some());
             state.fill_pending(target_rows).await?;
-            let Some((mut slice, source_live_bound)) = state.take_pending(target_rows)? else {
+            let Some(PendingInputBatch {
+                batch: mut slice,
+                live_upper_bound: source_live_bound,
+                live_count_is_exact,
+            }) = state.take_pending(target_rows).await?
+            else {
                 drop(probe);
                 return Ok::<_, DataFusionError>(None);
             };
@@ -1764,14 +1883,17 @@ impl RowStreamRead {
                 if prepared.fragments.is_empty() {
                     // All keys null/stale/deleted: open StartGate immediately
                     // so the next batch can probe, and deduct any newly
-                    // discovered dead rows from the parent batch's live bound.
-                    let newly_dead = state.row_stream.count_potentially_live_rows(&slice);
-                    if newly_dead > 0 {
-                        let _ = source_live_bound.fetch_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |cur| Some(cur.saturating_sub(newly_dead)),
-                        );
+                    // discovered dead rows when `source_live_bound` was only an
+                    // unverified upper bound (exact counts already exclude them).
+                    if !live_count_is_exact {
+                        let newly_dead = state.row_stream.count_potentially_live_rows(&slice);
+                        if newly_dead > 0 {
+                            let _ = source_live_bound.fetch_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |cur| Some(cur.saturating_sub(newly_dead)),
+                            );
+                        }
                     }
                     drop(probe);
                     state.next_batch_index = batch_index.wrapping_add(1);
@@ -1811,7 +1933,11 @@ impl RowStreamRead {
                             .min(slice.num_rows() - 1)
                             .max(1);
                         let tail = slice.slice(head_rows, slice.num_rows() - head_rows);
-                        state.push_front_pending(tail, Arc::clone(&source_live_bound));
+                        state.push_front_pending(PendingInputBatch {
+                            batch: tail,
+                            live_upper_bound: Arc::clone(&source_live_bound),
+                            live_count_is_exact,
+                        });
                         slice = slice.slice(0, head_rows);
                         cut_live_probe = true;
                         continue;
@@ -1835,11 +1961,15 @@ impl RowStreamRead {
                         as usize;
                     let head_rows = (slice.num_rows() / pieces).max(1);
                     let tail = slice.slice(head_rows, slice.num_rows() - head_rows);
-                    state.push_front_pending(tail, Arc::clone(&source_live_bound));
+                    state.push_front_pending(PendingInputBatch {
+                        batch: tail,
+                        live_upper_bound: Arc::clone(&source_live_bound),
+                        live_count_is_exact,
+                    });
                     slice = slice.slice(0, head_rows);
                     continue;
                 }
-                if prepared.max_multiplicity <= 1 {
+                if !live_count_is_exact && prepared.max_multiplicity <= 1 {
                     let slice_potential = state.row_stream.count_potentially_live_rows(&slice);
                     let newly_dead = slice_potential.saturating_sub(prepared.rows as usize);
                     if newly_dead > 0 {

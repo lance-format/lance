@@ -142,11 +142,23 @@ where
             };
             state.acc_bytes = 0;
 
-            if batch.get_array_memory_size() <= state.max_bytes || batch.num_rows() == 0 {
+            if batch.get_array_memory_size() <= state.max_bytes {
                 return Ok(Some((batch, state)));
             }
+            if batch.num_rows() == 0 {
+                let out = if state.deep_copy {
+                    RecordBatch::new_empty(batch.schema())
+                } else {
+                    batch
+                };
+                return Ok(Some((out, state)));
+            }
 
-            let mut dict_cache = CompactedDictCache::default();
+            let mut dict_cache = if state.deep_copy {
+                CompactedDictCache::for_batch(&batch, state.max_bytes)
+            } else {
+                CompactedDictCache::default()
+            };
             let (slice, next_offset) =
                 take_next_slice(&batch, 0, state.max_bytes, state.deep_copy, &mut dict_cache)
                     .map_err(E::from)?;
@@ -173,8 +185,7 @@ fn single_row_materialized_bytes(batch: &RecordBatch, row: usize) -> usize {
 /// Returns `true` when copying a single indivisible row cannot bring it within
 /// `max_bytes` AND copying would not reclaim > 75% of the parent batch's
 /// retained backing memory (`4 * row_bytes >= batch_bytes`). Passing that row
-/// through as a zero-copy `RecordBatch::slice` avoids 2x OOM duplication on
-/// oversized rows inside multi-row batches (e.g. `[256 MiB, 64 B]`), while
+/// through as a zero-copy `RecordBatch::slice` avoids OOM duplication while
 /// still compacting small rows or tiny slices backed by huge dead parents.
 fn should_pass_through_single_row(batch: &RecordBatch, row: usize, max_bytes: usize) -> bool {
     let row_bytes = single_row_materialized_bytes(batch, row);
@@ -284,6 +295,42 @@ fn range_materialized_bytes(array: &dyn Array, start: usize, end: usize) -> usiz
                 .saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
                 .saturating_add(len.div_ceil(8))
         }
+        DataType::ListView(_) => {
+            let list = array.as_list_view::<i32>();
+            let mut sum = len
+                .saturating_mul(std::mem::size_of::<i32>() * 2)
+                .saturating_add(len.div_ceil(8));
+            for row in start..end {
+                if list.is_valid(row) {
+                    let off = list.value_offset(row) as usize;
+                    let sz = list.value_size(row) as usize;
+                    sum = sum.saturating_add(range_materialized_bytes(
+                        list.values().as_ref(),
+                        off,
+                        off.saturating_add(sz),
+                    ));
+                }
+            }
+            sum
+        }
+        DataType::LargeListView(_) => {
+            let list = array.as_list_view::<i64>();
+            let mut sum = len
+                .saturating_mul(std::mem::size_of::<i64>() * 2)
+                .saturating_add(len.div_ceil(8));
+            for row in start..end {
+                if list.is_valid(row) {
+                    let off = list.value_offset(row) as usize;
+                    let sz = list.value_size(row) as usize;
+                    sum = sum.saturating_add(range_materialized_bytes(
+                        list.values().as_ref(),
+                        off,
+                        off.saturating_add(sz),
+                    ));
+                }
+            }
+            sum
+        }
         DataType::Map(_, _) => {
             let map = array.as_map();
             let offsets = map.value_offsets();
@@ -335,6 +382,8 @@ pub(crate) fn element_materialized_bytes(array: &dyn Array, row: usize) -> usize
         }
         DataType::List(_)
         | DataType::LargeList(_)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
         | DataType::Map(_, _)
         | DataType::FixedSizeList(_, _)
         | DataType::Struct(_) => range_materialized_bytes(array, row, row + 1),
@@ -596,7 +645,7 @@ fn slice_batch(
     }
     let mut result = Vec::new();
     let mut offset = 0;
-    let mut dict_cache = CompactedDictCache::default();
+    let mut dict_cache = CompactedDictCache::for_batch(&batch, max_bytes);
     while offset < batch.num_rows() {
         let (slice, next_offset) =
             take_next_slice(&batch, offset, max_bytes, deep_copy, &mut dict_cache)?;
@@ -1818,5 +1867,734 @@ mod tests {
                 chunk.get_array_memory_size()
             );
         }
+    }
+
+    #[test]
+    fn test_rechunk_stream_deep_copy_nested_dictionary_preserves_values() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{ArrayRef, BinaryArray, DictionaryArray};
+        use futures::TryStreamExt;
+
+        const ROWS: usize = 128;
+        const WIDTH: usize = 4096;
+        const CAP: usize = 16 * 1024;
+
+        let values: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+            (0..ROWS).map(|row| vec![row as u8; WIDTH]),
+        ));
+        let inner: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from_iter_values(0..ROWS as i32),
+                values,
+            )
+            .unwrap(),
+        );
+        let outer: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from_iter_values(0..ROWS as i32),
+                inner,
+            )
+            .unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([("nested", outer)]).unwrap();
+        let schema = batch.schema();
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(batch)]),
+                schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        let mut expected = 0usize;
+        for chunk in &chunks {
+            assert!(
+                chunk.get_array_memory_size() <= CAP,
+                "nested dictionary chunk exceeded cap: {} > {CAP}",
+                chunk.get_array_memory_size()
+            );
+            let outer = chunk.column(0).as_dictionary::<Int32Type>();
+            let inner = outer.values().as_dictionary::<Int32Type>();
+            let payload = inner.values().as_binary::<i32>();
+            for row in 0..chunk.num_rows() {
+                let inner_row = outer.key(row).unwrap();
+                let value_row = inner.key(inner_row).unwrap();
+                let actual = payload.value(value_row);
+                assert_eq!(actual.len(), WIDTH);
+                assert!(
+                    actual.iter().all(|&b| b == expected as u8),
+                    "nested dictionary corruption at output row {expected}: first byte {}",
+                    actual[0]
+                );
+                expected += 1;
+            }
+        }
+        assert_eq!(expected, ROWS);
+    }
+
+    #[test]
+    fn test_rechunk_stream_deep_copy_shared_oversized_byte_views_avoid_amplification() {
+        use arrow_array::{ArrayRef, StringViewArray};
+        use futures::TryStreamExt;
+
+        const SHARED_STRINGS: usize = 8;
+        const STR_LEN: usize = 1024 * 1024;
+        const ROWS: usize = 512;
+        const CAP: usize = 128 * 1024;
+
+        let strings: Vec<String> = (0..SHARED_STRINGS)
+            .map(|i| {
+                let ch = (b'a' + i as u8) as char;
+                ch.to_string().repeat(STR_LEN)
+            })
+            .collect();
+        let base = StringViewArray::from_iter_values(strings.iter().map(String::as_str));
+        let shared_bufs = base.data_buffers().to_vec();
+        let expected_ptrs: Vec<usize> = shared_bufs.iter().map(|b| b.as_ptr() as usize).collect();
+        let views: Vec<u128> = (0..ROWS)
+            .map(|r| base.views()[r % SHARED_STRINGS])
+            .collect();
+        let col: ArrayRef = Arc::new(StringViewArray::new(views.into(), shared_bufs, None));
+        let batch = RecordBatch::try_from_iter([("v", col)]).unwrap();
+        let schema = batch.schema();
+
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(batch)]),
+                schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        assert_eq!(chunks.len(), ROWS);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.num_rows(), 1);
+            let out_v = chunk.column(0).as_string_view();
+            let got_ptrs: Vec<usize> = out_v
+                .data_buffers()
+                .iter()
+                .map(|b| b.as_ptr() as usize)
+                .collect();
+            assert_eq!(
+                got_ptrs, expected_ptrs,
+                "chunk {idx}: shared oversized Utf8View data buffers must stay zero-copy"
+            );
+            let expected_byte = b'a' + (idx % SHARED_STRINGS) as u8;
+            let s = out_v.value(0).as_bytes();
+            assert_eq!(s.len(), STR_LEN);
+            assert_eq!(s[0], expected_byte);
+            assert_eq!(s[STR_LEN - 1], expected_byte);
+        }
+    }
+
+    #[test]
+    fn test_rechunk_stream_deep_copy_struct_mixed_shared_and_distinct_byte_views() {
+        use arrow_array::{ArrayRef, StringViewArray, StructArray};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::{Field, Fields};
+        use futures::TryStreamExt;
+
+        const ROWS: usize = 128;
+        const SHARED_LEN: usize = 4 * 1024;
+        const DISTINCT_LEN: usize = 32 * 1024;
+        const CAP: usize = 128 * 1024;
+
+        let shared_str = "s".repeat(SHARED_LEN);
+        let shared_base = StringViewArray::from(vec![shared_str.as_str()]);
+        let shared_bufs = shared_base.data_buffers().to_vec();
+        let expected_shared_ptrs: Vec<usize> =
+            shared_bufs.iter().map(|b| b.as_ptr() as usize).collect();
+        let shared_views: Vec<u128> = vec![shared_base.views()[0]; ROWS];
+        let shared_nulls =
+            NullBuffer::from((0..ROWS).map(|r| !r.is_multiple_of(11)).collect::<Vec<_>>());
+        let shared_col: ArrayRef = Arc::new(StringViewArray::new(
+            shared_views.into(),
+            shared_bufs,
+            Some(shared_nulls),
+        ));
+
+        let distinct_strings: Vec<Option<String>> = (0..ROWS)
+            .map(|r| {
+                if r.is_multiple_of(17) {
+                    None
+                } else {
+                    let ch = (b'a' + (r % 26) as u8) as char;
+                    Some(ch.to_string().repeat(DISTINCT_LEN))
+                }
+            })
+            .collect();
+        let distinct_col: ArrayRef = Arc::new(StringViewArray::from_iter(
+            distinct_strings.iter().map(|s| s.as_deref()),
+        ));
+
+        let fields = Fields::from(vec![
+            Field::new("shared", DataType::Utf8View, true),
+            Field::new("distinct", DataType::Utf8View, true),
+        ]);
+        let struct_nulls =
+            NullBuffer::from((0..ROWS).map(|r| !r.is_multiple_of(23)).collect::<Vec<_>>());
+        let struct_arr: ArrayRef = Arc::new(StructArray::new(
+            fields,
+            vec![shared_col, distinct_col],
+            Some(struct_nulls),
+        ));
+        let batch = RecordBatch::try_from_iter([("nested", struct_arr)]).unwrap();
+        let schema = batch.schema();
+
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(batch)]),
+                schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        let mut row_idx = 0usize;
+        for chunk in &chunks {
+            assert!(
+                chunk.get_array_memory_size() <= CAP,
+                "mixed struct chunk retained {} bytes (expected <= {CAP})",
+                chunk.get_array_memory_size()
+            );
+            let st = chunk.column(0).as_struct();
+            let sh = st.column(0).as_string_view();
+            let dist = st.column(1).as_string_view();
+            let got_shared_ptrs: Vec<usize> = sh
+                .data_buffers()
+                .iter()
+                .map(|b| b.as_ptr() as usize)
+                .collect();
+            assert_eq!(
+                got_shared_ptrs, expected_shared_ptrs,
+                "shared child leaf must preserve its 4 KiB buffer zero-copy"
+            );
+            for i in 0..chunk.num_rows() {
+                assert_eq!(st.is_valid(i), !row_idx.is_multiple_of(23));
+                if st.is_valid(i) {
+                    assert_eq!(sh.is_valid(i), !row_idx.is_multiple_of(11));
+                    if sh.is_valid(i) {
+                        assert_eq!(sh.value(i).len(), SHARED_LEN);
+                    }
+                    assert_eq!(dist.is_valid(i), !row_idx.is_multiple_of(17));
+                    if dist.is_valid(i) {
+                        let expected_byte = b'a' + (row_idx % 26) as u8;
+                        let bytes = dist.value(i).as_bytes();
+                        assert_eq!(bytes.len(), DISTINCT_LEN);
+                        assert_eq!(bytes[0], expected_byte);
+                        assert_eq!(bytes[DISTINCT_LEN - 1], expected_byte);
+                    }
+                }
+                row_idx += 1;
+            }
+        }
+        assert_eq!(row_idx, ROWS);
+    }
+
+    #[test]
+    fn test_rechunk_stream_deep_copy_shared_small_byte_views_respect_hard_cap() {
+        use arrow_array::{ArrayRef, StringViewArray};
+        use futures::TryStreamExt;
+
+        const STR_LEN: usize = 32 * 1024;
+        const ROWS: usize = 128;
+        const CAP: usize = 128 * 1024;
+
+        // Test both:
+        // - 8 x 32 KiB = 256 KiB retained (> CAP)
+        // - 4 x 32 KiB = 128 KiB retained (exact boundary == CAP, where
+        //   descriptors + data buffers exceed CAP unless Pass 2 tightens)
+        for strings_count in [8usize, 4usize] {
+            let strings: Vec<String> = (0..strings_count)
+                .map(|i| {
+                    let ch = (b'a' + i as u8) as char;
+                    ch.to_string().repeat(STR_LEN)
+                })
+                .collect();
+            let base = StringViewArray::from_iter_values(strings.iter().map(String::as_str));
+            let views: Vec<u128> = (0..ROWS).map(|r| base.views()[r % strings_count]).collect();
+            let col: ArrayRef = Arc::new(StringViewArray::new(
+                views.into(),
+                base.data_buffers().to_vec(),
+                None,
+            ));
+            let batch = RecordBatch::try_from_iter([("v", col)]).unwrap();
+            let schema = batch.schema();
+
+            let chunks: Vec<RecordBatch> = block_on(
+                rechunk_stream_by_size_deep_copy(
+                    stream::iter([Ok::<_, ArrowError>(batch)]),
+                    schema,
+                    0,
+                    CAP,
+                )
+                .try_collect(),
+            )
+            .unwrap();
+
+            let mut row_idx = 0usize;
+            for chunk in &chunks {
+                assert!(
+                    chunk.get_array_memory_size() <= CAP,
+                    "strings_count={strings_count}: shared small ByteView chunk retained {} bytes (expected <= {CAP})",
+                    chunk.get_array_memory_size()
+                );
+                let out_v = chunk.column(0).as_string_view();
+                for i in 0..chunk.num_rows() {
+                    let expected_byte = b'a' + (row_idx % strings_count) as u8;
+                    let bytes = out_v.value(i).as_bytes();
+                    assert_eq!(bytes.len(), STR_LEN);
+                    assert_eq!(bytes[0], expected_byte);
+                    assert_eq!(bytes[STR_LEN - 1], expected_byte);
+                    row_idx += 1;
+                }
+            }
+            assert_eq!(row_idx, ROWS);
+        }
+    }
+
+    #[test]
+    fn test_rechunk_stream_deep_copy_list_view_and_large_list_view_dictionaries() {
+        use arrow_array::ArrayRef;
+        use arrow_array::types::Int32Type;
+        use futures::TryStreamExt;
+
+        const CAP: usize = 32 * 1024;
+        let (lv32, lv64) = crate::deepcopy::tests::make_test_dict_list_views(0xAA);
+
+        // Slice off row 0 so the remaining 4 rows ONLY reference small key 0
+        // (with overlapping rows 1..2, null row 3, and gapped row 4).
+        let sliced = RecordBatch::try_from_iter([
+            ("lv32", Arc::new(lv32.slice(1, 4)) as ArrayRef),
+            ("lv64", Arc::new(lv64.slice(1, 4)) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = sliced.schema();
+        assert!(sliced.get_array_memory_size() > 4 * 1024 * 1024);
+
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(sliced)]),
+                schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        let mut total_rows = 0usize;
+        for chunk in &chunks {
+            assert!(
+                chunk.get_array_memory_size() <= CAP,
+                "ListView/LargeListView dictionary chunk retained {} bytes (expected <= {CAP})",
+                chunk.get_array_memory_size()
+            );
+            let out32 = chunk.column(0).as_list_view::<i32>();
+            let out64 = chunk.column(1).as_list_view::<i64>();
+            for r in 0..chunk.num_rows() {
+                let expected_lens = [Some(2usize), Some(1), None, Some(1)][total_rows];
+                match expected_lens {
+                    None => {
+                        assert!(out32.is_null(r));
+                        assert!(out64.is_null(r));
+                    }
+                    Some(n) => {
+                        assert!(out32.is_valid(r));
+                        assert!(out64.is_valid(r));
+                        let v32 = out32.value(r);
+                        let v64 = out64.value(r);
+                        assert_eq!(v32.len(), n);
+                        assert_eq!(v64.len(), n);
+                        for arr in [&v32, &v64] {
+                            let d = arr.as_dictionary::<Int32Type>();
+                            let b = d.values().as_binary::<i32>();
+                            for j in 0..n {
+                                assert_eq!(b.value(d.key(j).unwrap()), &[0xAAu8; 16]);
+                            }
+                        }
+                    }
+                }
+                total_rows += 1;
+            }
+        }
+        assert_eq!(total_rows, 4);
+    }
+
+    #[test]
+    fn test_rechunk_stream_deep_copy_non_dict_list_view_singleton_compacts() {
+        use arrow_array::{ArrayRef, GenericListViewArray, StringViewArray};
+        use arrow_buffer::ScalarBuffer;
+        use futures::TryStreamExt;
+
+        const CAP: usize = 32 * 1024;
+        let big = "x".repeat(1024 * 1024);
+        let small = "small_list_view_payload_12345678";
+        let values: ArrayRef = Arc::new(StringViewArray::from(vec![big.as_str(), small]));
+        let item_field = Arc::new(Field::new("item", DataType::Utf8View, true));
+        let lv32 = GenericListViewArray::<i32>::new(
+            Arc::clone(&item_field),
+            ScalarBuffer::from(vec![0i32, 1]),
+            ScalarBuffer::from(vec![1i32, 1]),
+            Arc::clone(&values),
+            None,
+        );
+        let lv64 = GenericListViewArray::<i64>::new(
+            item_field,
+            ScalarBuffer::from(vec![0i64, 1]),
+            ScalarBuffer::from(vec![1i64, 1]),
+            values,
+            None,
+        );
+
+        let sliced32 = lv32.slice(1, 1);
+        let sliced64 = lv64.slice(1, 1);
+        assert!(element_materialized_bytes(&sliced32, 0) <= 256);
+        assert!(element_materialized_bytes(&sliced64, 0) <= 256);
+
+        let batch = RecordBatch::try_from_iter([
+            ("lv32", Arc::new(sliced32) as ArrayRef),
+            ("lv64", Arc::new(sliced64) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        assert!(batch.get_array_memory_size() > 1024 * 1024);
+
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(batch)]),
+                schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].num_rows(), 1);
+        assert!(
+            chunks[0].get_array_memory_size() <= CAP,
+            "non-dictionary ListView/LargeListView singleton retained {} bytes (expected <= {CAP})",
+            chunks[0].get_array_memory_size()
+        );
+        assert_eq!(
+            chunks[0]
+                .column(0)
+                .as_list_view::<i32>()
+                .value(0)
+                .as_string_view()
+                .value(0),
+            small
+        );
+        assert_eq!(
+            chunks[0]
+                .column(1)
+                .as_list_view::<i64>()
+                .value(0)
+                .as_string_view()
+                .value(0),
+            small
+        );
+    }
+
+    #[test]
+    fn test_rechunk_stream_deep_copy_primitive_list_view_null_and_overlap() {
+        use arrow_array::{ArrayRef, GenericListViewArray, UInt8Array};
+        use arrow_buffer::{NullBuffer, ScalarBuffer};
+        use futures::TryStreamExt;
+
+        const CAP: usize = 32 * 1024;
+        const BIG_SPAN: usize = 4 * 1024 * 1024;
+
+        let vals: ArrayRef = Arc::new(UInt8Array::from_iter_values(
+            (0..BIG_SPAN + 6).map(|i| (i % 251) as u8),
+        ));
+        let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+
+        // Row 0: NULL with a nonzero 4 MiB child span (must be sanitized & dropped).
+        // Row 1: [BIG_SPAN..BIG_SPAN+4] (4 bytes, overlaps row 2 on 2 bytes).
+        // Row 2: [BIG_SPAN+2..BIG_SPAN+6] (4 bytes, overlaps row 1 on 2 bytes).
+        let lv32 = GenericListViewArray::<i32>::new(
+            Arc::clone(&item_field),
+            ScalarBuffer::from(vec![0i32, BIG_SPAN as i32, (BIG_SPAN + 2) as i32]),
+            ScalarBuffer::from(vec![BIG_SPAN as i32, 4, 4]),
+            Arc::clone(&vals),
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let lv64 = GenericListViewArray::<i64>::new(
+            item_field,
+            ScalarBuffer::from(vec![0i64, BIG_SPAN as i64, (BIG_SPAN + 2) as i64]),
+            ScalarBuffer::from(vec![BIG_SPAN as i64, 4, 4]),
+            vals,
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+
+        // 1. Null singleton with nonzero 4 MiB span must compact to <= CAP.
+        let null_batch = RecordBatch::try_from_iter([
+            ("lv32", Arc::new(lv32.slice(0, 1)) as ArrayRef),
+            ("lv64", Arc::new(lv64.slice(0, 1)) as ArrayRef),
+        ])
+        .unwrap();
+        let null_schema = null_batch.schema();
+        let null_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(null_batch)]),
+                null_schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(null_chunks.len(), 1);
+        assert!(
+            null_chunks[0].get_array_memory_size() <= CAP,
+            "null ListView<UInt8> singleton retained {} bytes (expected <= {CAP})",
+            null_chunks[0].get_array_memory_size()
+        );
+        assert!(null_chunks[0].column(0).is_null(0));
+        assert!(null_chunks[0].column(1).is_null(0));
+        assert_eq!(
+            null_chunks[0]
+                .column(0)
+                .as_list_view::<i32>()
+                .values()
+                .len(),
+            0
+        );
+        assert_eq!(
+            null_chunks[0]
+                .column(1)
+                .as_list_view::<i64>()
+                .values()
+                .len(),
+            0
+        );
+
+        // 2. Overlapping primitive rows must share the overlapping 2 elements
+        // (6 unique bytes total, not 8) while dropping the dead 4 MiB prefix.
+        let overlap_batch = RecordBatch::try_from_iter([
+            ("lv32", Arc::new(lv32.slice(1, 2)) as ArrayRef),
+            ("lv64", Arc::new(lv64.slice(1, 2)) as ArrayRef),
+        ])
+        .unwrap();
+        let overlap_schema = overlap_batch.schema();
+        let overlap_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(overlap_batch)]),
+                overlap_schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(overlap_chunks.len(), 1);
+        assert!(overlap_chunks[0].get_array_memory_size() <= CAP);
+        assert_eq!(
+            overlap_chunks[0]
+                .column(0)
+                .as_list_view::<i32>()
+                .values()
+                .len(),
+            6
+        );
+        assert_eq!(
+            overlap_chunks[0]
+                .column(1)
+                .as_list_view::<i64>()
+                .values()
+                .len(),
+            6
+        );
+    }
+
+    #[test]
+    fn test_rechunk_stream_deep_copy_dict_of_oversized_byte_view_avoids_gc_amplification() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{ArrayRef, DictionaryArray, StringViewArray};
+        use futures::TryStreamExt;
+
+        const STRINGS: usize = 8;
+        const STR_LEN: usize = 1024 * 1024;
+        const ROWS: usize = 64;
+        const CAP: usize = 128 * 1024;
+
+        let strings: Vec<String> = (0..STRINGS)
+            .map(|i| {
+                let ch = (b'a' + i as u8) as char;
+                ch.to_string().repeat(STR_LEN)
+            })
+            .collect();
+        let dict_vals = StringViewArray::from_iter_values(strings.iter().map(String::as_str));
+        let expected_ptrs: Vec<usize> = dict_vals
+            .data_buffers()
+            .iter()
+            .map(|b| b.as_ptr() as usize)
+            .collect();
+        let keys = Int32Array::from_iter_values((0..ROWS).map(|r| (r % STRINGS) as i32));
+        let dict_col: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(keys, Arc::new(dict_vals) as ArrayRef).unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([("d", dict_col)]).unwrap();
+        let schema = batch.schema();
+
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(batch)]),
+                schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        let mut row_idx = 0usize;
+        for chunk in &chunks {
+            let d = chunk.column(0).as_dictionary::<Int32Type>();
+            let v = d.values().as_string_view();
+            let got_ptrs: Vec<usize> = v
+                .data_buffers()
+                .iter()
+                .map(|b| b.as_ptr() as usize)
+                .collect();
+            assert_eq!(
+                got_ptrs, expected_ptrs,
+                "Dictionary<Int32, Utf8View> chunk must preserve shared ByteView data_buffers zero-copy"
+            );
+            for r in 0..chunk.num_rows() {
+                let k = d.key(r).unwrap();
+                let expected_byte = b'a' + (row_idx % STRINGS) as u8;
+                let bytes = v.value(k).as_bytes();
+                assert_eq!(bytes.len(), STR_LEN);
+                assert_eq!(bytes[0], expected_byte);
+                row_idx += 1;
+            }
+        }
+        assert_eq!(row_idx, ROWS);
+    }
+
+    #[test]
+    fn test_rechunk_stream_deep_copy_sparse_dict_and_list_view_drop_unreachable_byte_views() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{ArrayRef, DictionaryArray, GenericListViewArray, StringViewArray};
+        use arrow_buffer::ScalarBuffer;
+        use futures::TryStreamExt;
+
+        const VALUES: usize = 32;
+        const STR_LEN: usize = 1024 * 1024;
+        const CAP: usize = 128 * 1024;
+
+        let strings: Vec<String> = (0..VALUES)
+            .map(|i| {
+                let ch = (b'a' + (i % 26) as u8) as char;
+                ch.to_string().repeat(STR_LEN)
+            })
+            .collect();
+        let big_views: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            strings.iter().map(String::as_str),
+        ));
+        assert!(big_views.get_array_memory_size() >= 32 * 1024 * 1024);
+
+        // 1. Dictionary with 64 identical keys referencing 1 of 32 distinct
+        // 1 MiB Utf8View values must drop the unreachable 31 MiB AND reuse the
+        // compacted 1 MiB subset zero-copy across all 64 emitted chunks.
+        let dict_col: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![7; 64]),
+                Arc::clone(&big_views),
+            )
+            .unwrap(),
+        );
+        let dict_batch = RecordBatch::try_from_iter([("d", dict_col)]).unwrap();
+        let dict_schema = dict_batch.schema();
+        let dict_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(dict_batch)]),
+                dict_schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            dict_chunks.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            64
+        );
+        assert!(dict_chunks.len() > 1);
+        let first_ptrs: Vec<usize> = dict_chunks[0]
+            .column(0)
+            .as_dictionary::<Int32Type>()
+            .values()
+            .as_string_view()
+            .data_buffers()
+            .iter()
+            .map(|b| b.as_ptr() as usize)
+            .collect();
+        for chunk in &dict_chunks {
+            assert!(
+                chunk.get_array_memory_size() <= 2 * STR_LEN,
+                "sparse Dictionary<Int32, Utf8View> pinned {} bytes (expected <= 2 MiB)",
+                chunk.get_array_memory_size()
+            );
+            let d_out = chunk.column(0).as_dictionary::<Int32Type>();
+            let v_out = d_out.values().as_string_view();
+            let got_ptrs: Vec<usize> = v_out
+                .data_buffers()
+                .iter()
+                .map(|b| b.as_ptr() as usize)
+                .collect();
+            assert_eq!(
+                got_ptrs, first_ptrs,
+                "repeated partial dictionary subset must reuse compacted values zero-copy across sibling chunks"
+            );
+            assert_eq!(v_out.value(d_out.key(0).unwrap()).as_bytes()[0], b'a' + 7);
+        }
+
+        // 2. ListView / LargeListView with 1 row referencing 1 of 32 distinct
+        // 1 MiB Utf8View values must drop the unreachable 31 MiB too.
+        let item_field = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let lv32: ArrayRef = Arc::new(GenericListViewArray::<i32>::new(
+            Arc::clone(&item_field),
+            ScalarBuffer::from(vec![5i32]),
+            ScalarBuffer::from(vec![1i32]),
+            Arc::clone(&big_views),
+            None,
+        ));
+        let lv64: ArrayRef = Arc::new(GenericListViewArray::<i64>::new(
+            item_field,
+            ScalarBuffer::from(vec![5i64]),
+            ScalarBuffer::from(vec![1i64]),
+            big_views,
+            None,
+        ));
+        let lv_batch = RecordBatch::try_from_iter([("lv32", lv32), ("lv64", lv64)]).unwrap();
+        let lv_schema = lv_batch.schema();
+        let lv_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(lv_batch)]),
+                lv_schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(lv_chunks.len(), 1);
+        assert!(
+            lv_chunks[0].get_array_memory_size() <= 4 * STR_LEN,
+            "sparse ListView/LargeListView<Utf8View> pinned {} bytes (expected <= 4 MiB)",
+            lv_chunks[0].get_array_memory_size()
+        );
     }
 }
