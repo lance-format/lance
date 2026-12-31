@@ -1950,7 +1950,7 @@ async fn merge_indices_impl<'a>(
         && unindexed.is_empty()
         && options.num_indices_to_merge.is_none()
         && super::scalar::merge::has_overlay_files(&dataset)
-        && super::optimize::covered_scalar_without_merge(&dataset, old_indices, options)
+        && super::optimize::covered_scalar_without_merge(&dataset, old_indices, options).await?
     {
         let indices = super::loading::load_all_indices(&dataset).await?;
         if indices

@@ -134,7 +134,7 @@ async fn verify_lineage(
     if cursor == source {
         return Ok(if transaction.uuid == uuid {
             FieldBinding::Verified {
-                verified_fragments: dataset.fragment_bitmap().as_ref().clone(),
+                verified_fragments: dataset.load_fragment_bitmap().await?.into_owned(),
             }
         } else {
             FieldBinding::Unverified
