@@ -11,12 +11,14 @@ use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_index::scalar::BuiltinIndexType;
 use lance_linalg::distance::DistanceType;
 use lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS;
+use lance_table::format::IndexMetadata;
 use rstest::rstest;
 
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::DatasetIndexExt;
 use crate::index::segment::index_type_is_known;
 use crate::index::vector::VectorIndexParams;
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::utils::test::copy_test_data_to_tmp;
 
 #[rstest]
@@ -138,6 +140,19 @@ async fn test_remap_partial_map_does_not_keep_index() {
     .await
     .unwrap();
     assert_ne!(result, RemapResult::Keep(index_meta.uuid));
+    let RemapResult::Remapped(remapped) = result else {
+        panic!("vector index should be remapped");
+    };
+    let original = CoarseQuantizerFingerprint::from_metadata(&index_meta).unwrap();
+    let output = IndexMetadata {
+        uuid: remapped.new_id,
+        index_details: Some(Arc::new(remapped.index_details)),
+        ..index_meta
+    };
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_metadata(&output),
+        Some(original)
+    );
 
     let complete_remap = RowAddrRemap::direct((0u64..256).map(|offset| (offset, None)).collect());
     let mut legacy_dataset = dataset.clone();
@@ -146,7 +161,7 @@ async fn test_remap_partial_map_does_not_keep_index() {
     assert!(
         !remap_deletes_all_indexed_rows(
             &legacy_dataset,
-            index_meta.fragment_bitmap.as_ref().unwrap(),
+            output.fragment_bitmap.as_ref().unwrap(),
             &RowAddrTranslator::sync(complete_remap.clone()),
         )
         .await
