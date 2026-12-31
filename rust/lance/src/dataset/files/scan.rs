@@ -131,16 +131,14 @@ pub fn scan_manifests(dataset: &Dataset, min_version: Option<u64>) -> ManifestSc
 
     spawn_lister(
         commit_handler,
-        storage.clone(),
-        base.clone(),
+        storage,
+        base,
         min_version,
         tx_locations,
         total.clone(),
         tx_manifest.clone(),
     );
     spawn_reader(
-        storage,
-        base,
         dataset.table_state.clone(),
         dataset.refs.clone(),
         rx_locations,
@@ -202,8 +200,6 @@ fn spawn_lister(
 /// Read failures travel as `Err` items in the stream rather than ending the
 /// walk, so this task itself is infallible.
 fn spawn_reader(
-    storage: Arc<lance_io::storage::Storage>,
-    base: Path,
     table_state: TableState,
     refs: lance_table_runtime::refs::Refs,
     mut rx_locations: tokio::sync::mpsc::Receiver<ManifestLocation>,
@@ -213,7 +209,7 @@ fn spawn_reader(
 ) {
     let inflight_mem = inflight_mem.clone();
     lance_core::utils::tokio::spawn(async move {
-        let max_parallelism = storage.io_parallelism();
+        let max_parallelism = table_state.storage.io_parallelism();
         type ScanResult = Result<ScannedManifest>;
         let mut in_flight: FuturesUnordered<
             std::pin::Pin<Box<dyn Future<Output = ScanResult> + Send>>,
@@ -253,20 +249,23 @@ fn spawn_reader(
                                 notify: mem_notify.clone(),
                             };
 
-                            let storage = storage.clone();
-                            let base = base.clone();
                             let table_state = table_state.clone();
                             let refs = refs.clone();
                             in_flight.push(Box::pin(async move {
                                 let manifest = Arc::new(
-                                    read_manifest(&storage, &location.path, location.size).await?,
+                                    read_manifest(
+                                        &table_state.storage,
+                                        &location.path,
+                                        location.size,
+                                    )
+                                    .await?,
                                 );
                                 let fragments =
                                     TableView::new(&table_state, &manifest, &refs)
                                         .load_all_fragments()
                                         .await?;
                                 let indexes = read_manifest_indexes(
-                                    &storage,
+                                    &table_state.storage,
                                     &location,
                                     &manifest,
                                 )
@@ -274,8 +273,11 @@ fn spawn_reader(
                                 Ok(ScannedManifest {
                                     manifest,
                                     fragments,
-                                    manifest_path: remove_prefix(&location.path, &base)
-                                        .to_string(),
+                                    manifest_path: remove_prefix(
+                                        &location.path,
+                                        &table_state.base,
+                                    )
+                                    .to_string(),
                                     indexes,
                                     _permit: permit,
                                 })
