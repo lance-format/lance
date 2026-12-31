@@ -330,6 +330,20 @@ def test_compaction_rejects_out_of_range_options(tmp_path: Path, option, value):
         Compaction.commit(dataset, [], {option: value})
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_compaction_max_overlays_per_fragment_rejects_bool(tmp_path: Path, value):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
+    )
+    message = "^max_overlays_per_fragment must be an integer, not bool$"
+    with pytest.raises(TypeError, match=message):
+        dataset.optimize.compact_files(max_overlays_per_fragment=value)
+    with pytest.raises(TypeError, match=message):
+        Compaction.plan(dataset, {"max_overlays_per_fragment": value})
+    with pytest.raises(TypeError, match=message):
+        Compaction.commit(dataset, [], {"max_overlays_per_fragment": value})
+
+
 def test_compaction_option_wrong_type_raises_type_error(tmp_path: Path):
     dataset = lance.write_dataset(
         pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2

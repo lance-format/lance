@@ -128,6 +128,11 @@ fn parse_compaction_options(
                 }
             }
             "max_overlays_per_fragment" => {
+                if value.is_instance_of::<PyBool>() {
+                    return Err(PyTypeError::new_err(format!(
+                        "{key} must be an integer, not bool"
+                    )));
+                }
                 // `None` means "keep the manifest config value", not "disable the
                 // trigger"; only the config string "none" disables it.
                 if let Some(limit) = extract_in_range::<Option<usize>>(&key, &value)? {
