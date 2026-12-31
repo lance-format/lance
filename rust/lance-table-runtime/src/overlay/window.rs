@@ -294,7 +294,17 @@ impl OverlayWindows {
 fn route_window(ranges: &[Range<u32>], coverages_newest_first: &[&RoaringBitmap]) -> Vec<Vec<u32>> {
     let mut claimed = RoaringBitmap::new();
     let mut winners = Vec::with_capacity(coverages_newest_first.len());
+    let mut unclaimed: u64 = ranges
+        .iter()
+        .map(|range| u64::from(range.end - range.start))
+        .sum();
     for (k, coverage) in coverages_newest_first.iter().enumerate() {
+        // Overlays that rewrite a whole column cover the same rows: once every
+        // selected row has its newest cell, older overlays win nothing.
+        if unclaimed == 0 {
+            winners.push(Vec::new());
+            continue;
+        }
         let claims = k + 1 < coverages_newest_first.len();
         let mut offsets = Vec::new();
         let mut covered = Vec::new();
@@ -319,7 +329,10 @@ fn route_window(ranges: &[Range<u32>], coverages_newest_first: &[&RoaringBitmap]
                 offset_in_overlay += 1;
             }
         }
-        claimed.extend(covered);
+        unclaimed -= offsets.len() as u64;
+        if unclaimed > 0 {
+            claimed.extend(covered);
+        }
         winners.push(offsets);
     }
     winners
@@ -652,7 +665,8 @@ mod tests {
     }
 
     /// Over random reads (single rows and long ranges, gaps of 0 to 600 rows,
-    /// sparse to dense overlays), windows split anywhere route exactly the cells
+    /// sparse to dense overlays, overlays over the whole fragment), windows split
+    /// anywhere route exactly the cells
     /// a row-by-row newest-first lookup does, each batch routed on its own finds
     /// its cells in them, and a window's cell estimate covers its overlay cells.
     #[rstest]
@@ -663,7 +677,11 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(seed);
         let coverages = (0..rng.random_range(1..=12))
             .map(|_| {
-                let density = [0.002, 0.05, 0.3, 0.9][rng.random_range(0..4)];
+                let kind = rng.random_range(0..5);
+                if kind == 4 {
+                    return (0..FRAG_ROWS).collect::<RoaringBitmap>();
+                }
+                let density = [0.002, 0.05, 0.3, 0.9][kind];
                 let from = rng.random_range(0..FRAG_ROWS);
                 let to = rng.random_range(from..=FRAG_ROWS);
                 (from..to)
