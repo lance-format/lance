@@ -1639,7 +1639,9 @@ mod tests {
 
     #[rstest]
     #[case::prefix(IndexType::BTree, "id LIKE 'abc%'", true)]
-    #[case::bitmap(IndexType::Bitmap, "id LIKE 'abc%'", false)]
+    #[case::bitmap(IndexType::Bitmap, "id LIKE 'abc%'", true)]
+    #[case::bitmap_contains(IndexType::Bitmap, "id LIKE '%bc%'", true)]
+    #[case::bitmap_suffix(IndexType::Bitmap, "id LIKE '%bc0'", false)]
     #[case::suffix(IndexType::BTree, "id LIKE '%bc0'", false)]
     #[tokio::test]
     async fn size_splits_for_the_chosen_like_parser(

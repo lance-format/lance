@@ -2012,16 +2012,24 @@ async fn test_like_prefix_zone_map_escapes_metacharacters() {
     );
 }
 
-/// A bitmap index cannot answer prefix queries, so `LIKE 'prefix%'` / `starts_with`
-/// must fall back to ordinary filtering (returning correct results) instead of being
-/// planned as a `LikePrefix` index scan that bitmap search would reject.
+/// A bitmap index answers prefix (`LIKE 'prefix%'` / `starts_with`) and literal
+/// substring (`LIKE '%sub%'` / `contains`) queries directly via `ScalarIndexExec`,
+/// while suffix/complex patterns continue to fall back to ordinary filtering.
 #[tokio::test]
-async fn test_like_prefix_bitmap_falls_back_to_filter() {
+async fn test_like_prefix_and_contains_bitmap_uses_index() {
     use lance_index::scalar::BuiltinIndexType;
 
-    let names: Vec<&str> = vec!["apple", "app", "application", "banana", "band", "zoo"];
+    let names: Vec<Option<&str>> = vec![
+        Some("apple"),
+        Some("app"),
+        Some("application"),
+        Some("banana"),
+        Some("band"),
+        Some("zoo"),
+        None,
+    ];
     let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("name", DataType::Utf8, false),
+        ArrowField::new("name", DataType::Utf8, true),
         ArrowField::new("id", DataType::Int32, false),
     ]));
     let data = RecordBatch::try_new(
@@ -2033,7 +2041,7 @@ async fn test_like_prefix_bitmap_falls_back_to_filter() {
     )
     .unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(data)], schema.clone());
-    let mut dataset = Dataset::write(reader, "memory://test_like_bitmap_fallback", None)
+    let mut dataset = Dataset::write(reader, "memory://test_like_bitmap_index", None)
         .await
         .unwrap();
 
@@ -2049,13 +2057,28 @@ async fn test_like_prefix_bitmap_falls_back_to_filter() {
         .await
         .unwrap();
 
-    // The predicate must not be planned as a LikePrefix index scan (bitmap rejects it).
     let mut scanner = dataset.scan();
     scanner.filter("name LIKE 'app%'").unwrap();
     let plan_str = format!("{:?}", scanner.create_plan().await.unwrap());
     assert!(
-        !plan_str.contains("LikePrefix"),
-        "bitmap LIKE must not use a LikePrefix index scan, got: {plan_str}"
+        plan_str.contains("ScalarIndexExec") && plan_str.contains("LikePrefix"),
+        "bitmap prefix LIKE should use LikePrefix index scan, got: {plan_str}"
+    );
+
+    let mut scanner = dataset.scan();
+    scanner.filter("name LIKE '%an%'").unwrap();
+    let plan_str = format!("{:?}", scanner.create_plan().await.unwrap());
+    assert!(
+        plan_str.contains("ScalarIndexExec") && plan_str.contains("StringContains"),
+        "bitmap literal infix LIKE should use StringContains index scan, got: {plan_str}"
+    );
+
+    let mut scanner = dataset.scan();
+    scanner.filter("name LIKE '%na'").unwrap();
+    let plan_str = format!("{:?}", scanner.create_plan().await.unwrap());
+    assert!(
+        !plan_str.contains("ScalarIndexExec"),
+        "bitmap suffix LIKE should fall back to ordinary filter, got: {plan_str}"
     );
 
     let collect_names = |batch: &RecordBatch| -> BTreeSet<String> {
@@ -2070,7 +2093,6 @@ async fn test_like_prefix_bitmap_falls_back_to_filter() {
             .collect()
     };
 
-    // And it must execute successfully with correct results (previously errored).
     let result = dataset
         .scan()
         .filter("name LIKE 'app%'")
@@ -2084,6 +2106,52 @@ async fn test_like_prefix_bitmap_falls_back_to_filter() {
             "apple".to_string(),
             "app".to_string(),
             "application".to_string(),
+        ])
+    );
+
+    let result = dataset
+        .scan()
+        .filter("name LIKE '%an%'")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_names(&result),
+        BTreeSet::from(["banana".to_string(), "band".to_string()])
+    );
+
+    let result = dataset
+        .scan()
+        .filter("contains(name, 'pp')")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_names(&result),
+        BTreeSet::from([
+            "apple".to_string(),
+            "app".to_string(),
+            "application".to_string(),
+        ])
+    );
+
+    // Negation must exclude NULL rows (SQL 3-valued logic).
+    let result = dataset
+        .scan()
+        .filter("NOT (name LIKE '%an%')")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_names(&result),
+        BTreeSet::from([
+            "apple".to_string(),
+            "app".to_string(),
+            "application".to_string(),
+            "zoo".to_string(),
         ])
     );
 

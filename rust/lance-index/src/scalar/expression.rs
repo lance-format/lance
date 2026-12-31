@@ -722,6 +722,7 @@ pub struct SargableQueryParser {
     /// (e.g. zone maps with a null bitmap).
     is_null_needs_recheck: bool,
     supports_like_prefix: bool,
+    supports_string_contains: bool,
 }
 
 impl SargableQueryParser {
@@ -732,14 +733,23 @@ impl SargableQueryParser {
             needs_recheck,
             is_null_needs_recheck: needs_recheck,
             supports_like_prefix: true,
+            supports_string_contains: false,
         }
     }
 
-    /// Bitmap (and similar) indexes cannot answer prefix queries; disabling
-    /// `LikePrefix` emission makes `LIKE`/`starts_with` predicates fall back to
-    /// ordinary filtering instead of failing at search time.
+    /// Disable `LikePrefix` emission for indexes whose `search` implementation
+    /// does not support prefix queries, letting `LIKE`/`starts_with` fall back
+    /// to ordinary filtering instead of failing at search time.
     pub fn without_like_prefix(mut self) -> Self {
         self.supports_like_prefix = false;
+        self
+    }
+
+    /// Enable exact dictionary-backed `contains(col, lit)` and literal infix
+    /// `LIKE '%lit%'` queries (used by `BitmapIndex`, which evaluates substring
+    /// predicates directly over its in-memory distinct-value dictionary).
+    pub fn with_string_contains(mut self) -> Self {
+        self.supports_string_contains = true;
         self
     }
 
@@ -895,6 +905,25 @@ impl ScalarQueryParser for SargableQueryParser {
             ));
         }
 
+        if self.supports_string_contains && func.name() == "contains" && args.len() == 2 {
+            let (ScalarValue::Utf8(Some(pattern))
+            | ScalarValue::LargeUtf8(Some(pattern))
+            | ScalarValue::Utf8View(Some(pattern))) = maybe_scalar(&args[1], _data_type)?
+            else {
+                return None;
+            };
+            if pattern.is_empty() {
+                return None;
+            }
+            return Some(IndexedExpression::index_query_with_recheck(
+                column.to_string(),
+                self.index_name.clone(),
+                self.index_type.clone(),
+                Arc::new(TextQuery::StringContains(pattern)),
+                self.needs_recheck,
+            ));
+        }
+
         None
     }
 
@@ -904,14 +933,9 @@ impl ScalarQueryParser for SargableQueryParser {
         like: &Like,
         pattern: &ScalarValue,
     ) -> Option<IndexedExpression> {
-        // Case-insensitive LIKE (ILIKE) cannot be efficiently pruned with zone maps
+        // Case-insensitive LIKE (ILIKE) cannot be answered with byte-exact prefix
+        // or substring matching without Unicode case folding.
         if like.case_insensitive {
-            return None;
-        }
-
-        // Indexes that cannot answer prefix queries (e.g. bitmap) fall back to
-        // ordinary filtering rather than emitting a query they would reject.
-        if !self.supports_like_prefix {
             return None;
         }
 
@@ -923,40 +947,108 @@ impl ScalarQueryParser for SargableQueryParser {
             _ => return None,
         };
 
-        // Try to extract a prefix from the LIKE pattern
-        let (prefix, needs_refine) = extract_like_leading_prefix(pattern_str, like.escape_char)?;
+        // Try to extract a leading prefix from the LIKE pattern
+        if self.supports_like_prefix
+            && let Some((prefix, needs_refine)) =
+                extract_like_leading_prefix(pattern_str, like.escape_char)
+        {
+            // Create the prefix ScalarValue with the same type as the pattern. `Utf8View` is
+            // normalized to `Utf8` because Lance stores `Utf8View` columns as `Utf8`, and the
+            // downstream BTree compares the query bound against `Utf8` page statistics at the
+            // Arrow level (a `Utf8View` bound would fail that comparison).
+            let prefix_value = match pattern {
+                ScalarValue::Utf8(_) | ScalarValue::Utf8View(_) => ScalarValue::Utf8(Some(prefix)),
+                ScalarValue::LargeUtf8(_) => ScalarValue::LargeUtf8(Some(prefix)),
+                _ => return None,
+            };
 
-        // Create the prefix ScalarValue with the same type as the pattern. `Utf8View` is
-        // normalized to `Utf8` because Lance stores `Utf8View` columns as `Utf8`, and the
-        // downstream BTree compares the query bound against `Utf8` page statistics at the
-        // Arrow level (a `Utf8View` bound would fail that comparison).
-        let prefix_value = match pattern {
-            ScalarValue::Utf8(_) | ScalarValue::Utf8View(_) => ScalarValue::Utf8(Some(prefix)),
-            ScalarValue::LargeUtf8(_) => ScalarValue::LargeUtf8(Some(prefix)),
-            _ => return None,
-        };
+            let query = SargableQuery::LikePrefix(prefix_value);
+            let scalar_query = Some(ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: column.to_string(),
+                index_name: self.index_name.clone(),
+                index_type: self.index_type.clone(),
+                query: Arc::new(query),
+                needs_recheck: self.needs_recheck,
+                fragment_bitmap: None,
+            }));
 
-        let query = SargableQuery::LikePrefix(prefix_value);
-        let scalar_query = Some(ScalarIndexExpr::Query(ScalarIndexSearch {
-            column: column.to_string(),
-            index_name: self.index_name.clone(),
-            index_type: self.index_type.clone(),
-            query: Arc::new(query),
-            needs_recheck: self.needs_recheck,
-            fragment_bitmap: None,
-        }));
+            // If the pattern has wildcards beyond simple prefix, add refine expression
+            let refine_expr = if needs_refine {
+                Some(Expr::Like(like.clone()))
+            } else {
+                None
+            };
 
-        // If the pattern has wildcards beyond simple prefix, add refine expression
-        let refine_expr = if needs_refine {
-            Some(Expr::Like(like.clone()))
+            return Some(IndexedExpression {
+                scalar_query,
+                refine_expr,
+            });
+        }
+
+        // For dictionary-backed indexes that support `TextQuery::StringContains`,
+        // a pure literal infix pattern (`%lit%`) maps directly to an exact
+        // substring search with no refine expression.
+        if self.supports_string_contains
+            && let Some(literal) = extract_like_literal_infix(pattern_str, like.escape_char)
+        {
+            return Some(IndexedExpression::index_query_with_recheck(
+                column.to_string(),
+                self.index_name.clone(),
+                self.index_type.clone(),
+                Arc::new(TextQuery::StringContains(literal)),
+                self.needs_recheck,
+            ));
+        }
+
+        None
+    }
+}
+
+/// Extract the literal substring from a pure infix LIKE pattern `%lit%`
+/// (allowing repeated leading/trailing `%`, with no unescaped `_` or interior `%`).
+///
+/// Mirrors `extract_like_leading_prefix`'s escape-character rule: backslash is the
+/// default escape, and any other escape character is declined so DataFusion's
+/// physical planner handles rejection.
+fn extract_like_literal_infix(pattern: &str, escape_char: Option<char>) -> Option<String> {
+    let esc = match escape_char {
+        None | Some('\\') => '\\',
+        Some(_) => return None,
+    };
+
+    let mut chars = pattern.chars().peekable();
+    let mut saw_leading_pct = false;
+    while chars.peek() == Some(&'%') {
+        chars.next();
+        saw_leading_pct = true;
+    }
+    if !saw_leading_pct {
+        return None;
+    }
+    let mut literal = String::new();
+    let mut saw_trailing_pct = false;
+    while let Some(c) = chars.next() {
+        if saw_trailing_pct {
+            if c == '%' {
+                continue;
+            }
+            return None;
+        }
+        if c == esc {
+            let escaped = chars.next()?;
+            literal.push(escaped);
+        } else if c == '%' {
+            saw_trailing_pct = true;
+        } else if c == '_' {
+            return None;
         } else {
-            None
-        };
-
-        Some(IndexedExpression {
-            scalar_query,
-            refine_expr,
-        })
+            literal.push(c);
+        }
+    }
+    if saw_trailing_pct && !literal.is_empty() {
+        Some(literal)
+    } else {
+        None
     }
 }
 
@@ -6319,7 +6411,8 @@ mod tests {
 
     #[test]
     fn test_sargable_query_parser_without_like_prefix() {
-        // Bitmap indexes configure the parser with `without_like_prefix`: a bitmap index
+        // Parsers configured with `without_like_prefix` decline both `starts_with`
+        // and `LIKE 'prefix%'` so those predicates fall back to ordinary filtering.
         // cannot answer `LikePrefix` queries (its `search` rejects them), so `starts_with` /
         // `LIKE 'prefix%'` must not be turned into an index query. Returning `None` lets the
         // predicate fall back to ordinary filtering instead of failing at search time.
@@ -6381,6 +6474,143 @@ mod tests {
         assert!(
             btree_parser.visit_like("color", &like, &pattern).is_some(),
             "BTree parser should still emit a LikePrefix for LIKE"
+        );
+    }
+
+    #[test]
+    fn test_sargable_query_parser_with_string_contains_for_bitmap() {
+        let parser = SargableQueryParser::new("model_bm".to_string(), "Bitmap".to_string(), false)
+            .with_string_contains();
+        let schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "model_name",
+            DataType::Utf8,
+            true,
+        )]);
+        let df_schema = datafusion_common::DFSchema::try_from(schema).unwrap();
+        let state = datafusion::execution::context::SessionContext::new().state();
+
+        let make_like = |pat: &str, escape: Option<char>, case_insensitive: bool| {
+            let scalar = ScalarValue::Utf8(Some(pat.to_string()));
+            let like = Like::new(
+                false,
+                Box::new(Expr::Column(Column::new_unqualified("model_name"))),
+                Box::new(Expr::Literal(scalar.clone(), None)),
+                escape,
+                case_insensitive,
+            );
+            (like, scalar)
+        };
+
+        // 1. Pure prefix LIKE 'qwen%' -> LikePrefix("qwen"), no refine
+        let (like_pre, pat_pre) = make_like("qwen%", None, false);
+        let idx_pre = parser
+            .visit_like("model_name", &like_pre, &pat_pre)
+            .unwrap();
+        assert!(idx_pre.refine_expr.is_none());
+        let Some(ScalarIndexExpr::Query(s)) = idx_pre.scalar_query else {
+            panic!("expected query");
+        };
+        assert!(!s.needs_recheck);
+        assert_eq!(
+            s.query.as_any().downcast_ref::<SargableQuery>(),
+            Some(&SargableQuery::LikePrefix(ScalarValue::Utf8(Some(
+                "qwen".to_string()
+            ))))
+        );
+
+        // 2. Leading prefix + extra wildcard LIKE 'qwen%flash' -> LikePrefix + refine_expr
+        let (like_mid, pat_mid) = make_like("qwen%flash", None, false);
+        let idx_mid = parser
+            .visit_like("model_name", &like_mid, &pat_mid)
+            .unwrap();
+        assert!(idx_mid.refine_expr.is_some());
+
+        // 3. Pure literal infix LIKE '%鱼%' -> exact TextQuery::StringContains("鱼"), no refine
+        let (like_inf, pat_inf) = make_like("%鱼%", None, false);
+        let idx_inf = parser
+            .visit_like("model_name", &like_inf, &pat_inf)
+            .unwrap();
+        assert!(idx_inf.refine_expr.is_none());
+        let Some(ScalarIndexExpr::Query(s)) = idx_inf.scalar_query else {
+            panic!("expected query");
+        };
+        assert!(!s.needs_recheck);
+        assert_eq!(
+            s.query.as_any().downcast_ref::<TextQuery>(),
+            Some(&TextQuery::StringContains("鱼".to_string()))
+        );
+
+        // 4. Escaped LIKE metacharacters '%100\%%' -> literal substring "100%"
+        let (like_esc, pat_esc) = make_like("%100\\%%", None, false);
+        let idx_esc = parser
+            .visit_like("model_name", &like_esc, &pat_esc)
+            .unwrap();
+        assert!(idx_esc.refine_expr.is_none());
+        let Some(ScalarIndexExpr::Query(s)) = idx_esc.scalar_query else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            s.query.as_any().downcast_ref::<TextQuery>(),
+            Some(&TextQuery::StringContains("100%".to_string()))
+        );
+
+        // 5. Patterns outside pure prefix/infix decline cleanly
+        for (pat, esc, ci) in [
+            ("%suffix", None, false),
+            ("%foo%bar%", None, false),
+            ("%a_b%", None, false),
+            ("%%", None, false),
+            ("%gpt%", None, true),
+            ("%foo%", Some('!'), false),
+        ] {
+            let (like, scalar) = make_like(pat, esc, ci);
+            assert!(
+                parser.visit_like("model_name", &like, &scalar).is_none(),
+                "expected None for pattern {pat:?} (esc={esc:?}, ci={ci})"
+            );
+        }
+
+        // 6. contains(model_name, 'AI') -> exact TextQuery::StringContains("AI")
+        let Expr::ScalarFunction(contains_fn) = state
+            .create_logical_expr("contains(model_name, 'AI')", &df_schema)
+            .unwrap()
+        else {
+            panic!("expected scalar function");
+        };
+        let idx_c = parser
+            .visit_scalar_function(
+                "model_name",
+                &DataType::Utf8,
+                contains_fn.func.as_ref(),
+                &contains_fn.args,
+            )
+            .unwrap();
+        assert!(idx_c.refine_expr.is_none());
+        let Some(ScalarIndexExpr::Query(s)) = idx_c.scalar_query else {
+            panic!("expected query");
+        };
+        assert!(!s.needs_recheck);
+        assert_eq!(
+            s.query.as_any().downcast_ref::<TextQuery>(),
+            Some(&TextQuery::StringContains("AI".to_string()))
+        );
+
+        // 7. Empty contains needle declines cleanly
+        let Expr::ScalarFunction(empty_fn) = state
+            .create_logical_expr("contains(model_name, '')", &df_schema)
+            .unwrap()
+        else {
+            panic!("expected scalar function");
+        };
+        assert!(
+            parser
+                .visit_scalar_function(
+                    "model_name",
+                    &DataType::Utf8,
+                    empty_fn.func.as_ref(),
+                    &empty_fn.args,
+                )
+                .is_none()
         );
     }
 
