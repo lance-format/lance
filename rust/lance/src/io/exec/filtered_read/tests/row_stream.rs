@@ -1631,3 +1631,181 @@ fn no_context_take_rows() {
     let plan = take_plan(&dataset, input, &["text"]).unwrap();
     plan.execute(0, Arc::new(TaskContext::default())).unwrap();
 }
+
+/// Reads `ids` by `_rowid` from a table whose fragments 0 and 1 (`i` in 0..10 and 10..20)
+/// both hold row IDs 0..10, returning `i`.
+async fn take_from_duplicated_ids(
+    ids: Vec<u64>,
+    edit: impl AsyncFnOnce(&mut Dataset),
+    configure: impl FnOnce(&Dataset, FilteredReadOptions) -> FilteredReadOptions,
+) -> DataFusionResult<Vec<i32>> {
+    let fixture = take_fixture(true).await;
+    let mut dataset = fixture.dataset.as_ref().clone();
+    edit(&mut dataset).await;
+    let mut manifest = dataset.manifest.as_ref().clone();
+    let mut fragments = manifest.fragments.as_ref().clone();
+    fragments[1].row_id_meta = fragments[0].row_id_meta.clone();
+    manifest.fragments = Arc::new(fragments);
+    dataset.manifest = Arc::new(manifest);
+    let dataset = Arc::new(dataset);
+
+    let input = arrow_array::record_batch!((ROW_ID, UInt64, ids)).unwrap();
+    let projection = dataset
+        .empty_projection()
+        .union_columns(["i"], OnMissing::Error)
+        .unwrap();
+    let options = configure(&dataset, FilteredReadOptions::new(projection));
+    let plan = FilteredReadExec::try_new(dataset, options, Some(rows_input(vec![input]))).unwrap();
+    let batches: Vec<RecordBatch> = plan
+        .execute(0, Arc::new(TaskContext::default()))?
+        .try_collect()
+        .await?;
+    Ok(batches
+        .iter()
+        .flat_map(|batch| batch["i"].as_primitive::<Int32Type>().values().to_vec())
+        .collect())
+}
+
+fn scope_to(positions: &[usize], dataset: &Dataset) -> Arc<Vec<Fragment>> {
+    let fragments = dataset.fragments();
+    Arc::new(positions.iter().map(|&i| fragments[i].clone()).collect())
+}
+
+/// A row ID live in two of the fragments being read is corruption, not a row to pick.
+#[rstest]
+#[case::whole_table(vec![25, 3], None)]
+#[case::beside_an_unknown_id(vec![3, 1_000], None)]
+#[case::scoped_to_both(vec![3], Some(vec![0, 1]))]
+#[tokio::test]
+async fn take_rejects_id_live_in_two_read_fragments(
+    #[case] ids: Vec<u64>,
+    #[case] scope: Option<Vec<usize>>,
+) {
+    let error = take_from_duplicated_ids(
+        ids,
+        async |_| {},
+        |dataset, options| match scope {
+            Some(scope) => options.with_fragments(scope_to(&scope, dataset)),
+            None => options,
+        },
+    )
+    .await
+    .unwrap_err();
+    let error = Error::from(error);
+    assert!(matches!(error, Error::Internal { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("stable row id 3 is live in multiple fragments"),
+        "{error}"
+    );
+}
+
+/// Only one copy is in the fragments being read, so there is nothing to choose between.
+#[tokio::test]
+async fn take_ignores_copies_outside_the_read_fragments() {
+    let scoped = take_from_duplicated_ids(
+        vec![25, 3],
+        async |_| {},
+        |dataset, options| options.with_fragments(scope_to(&[1, 2], dataset)),
+    );
+    assert_eq!(scoped.await.unwrap(), [25, 13]);
+
+    let selected = take_from_duplicated_ids(
+        vec![25, 3],
+        async |_| {},
+        |_, options| {
+            let mut rows = RowAddrTreeMap::new();
+            rows.insert_fragment(1);
+            rows.insert_fragment(2);
+            options.with_physical_row_addr_prefilter(Arc::new(rows))
+        },
+    );
+    assert_eq!(selected.await.unwrap(), [25, 13]);
+}
+
+/// An update leaves its old copy behind, deleted.
+#[tokio::test]
+async fn take_reads_the_live_copy_of_an_updated_row() {
+    let rows = take_from_duplicated_ids(
+        vec![3, 25],
+        async |dataset| {
+            dataset.delete("i < 5").await.unwrap();
+        },
+        |_, options| options,
+    );
+    assert_eq!(rows.await.unwrap(), [13, 25]);
+}
+
+/// A scope can hold fragments as an older version described them. The read follows those
+/// descriptors, not the ones in the dataset's manifest.
+#[tokio::test]
+async fn take_follows_the_scoped_fragment_descriptors() {
+    let fixture = take_fixture(true).await;
+    let old_fragment = fixture.dataset.fragments()[1].clone();
+    let mut dataset = fixture.dataset.as_ref().clone();
+    dataset.delete("i = 15").await.unwrap();
+    let dataset = Arc::new(dataset);
+
+    let input = arrow_array::record_batch!((ROW_ID, UInt64, [16, 15])).unwrap();
+    let projection = dataset
+        .empty_projection()
+        .union_columns(["i"], OnMissing::Error)
+        .unwrap();
+    let options = FilteredReadOptions::new(projection).with_fragments(Arc::new(vec![old_fragment]));
+    let plan = FilteredReadExec::try_new(dataset, options, Some(rows_input(vec![input]))).unwrap();
+    let batches = run(&plan).await;
+    let result = concat_batches(&plan.schema(), &batches).unwrap();
+    assert_eq!(result["i"].as_primitive::<Int32Type>().values(), &[16, 15]);
+}
+
+/// The scope and the physical selection both narrow a read by stable ID, whatever the scope's order.
+#[rstest]
+#[case::reordered(&[2, 0], false, &[21, 3, 8, 3])]
+#[case::repeated(&[2, 0, 2], false, &[21, 3, 8, 3])]
+#[case::with_selection(&[2, 0], true, &[21, 3, 3])]
+#[case::empty(&[], false, &[])]
+#[tokio::test]
+async fn take_stable_ids_with_scope_and_selection(
+    #[case] scope: &[usize],
+    #[case] has_selection: bool,
+    #[case] expected: &[i32],
+) {
+    let fixture = take_fixture(true).await;
+    let keys = vec![
+        Some(21),
+        None,
+        Some(3),
+        Some(u64::MAX),
+        Some(8),
+        Some(15),
+        Some(1_000),
+        Some(3),
+    ];
+    let input = arrow_array::record_batch!((ROW_ID, UInt64, keys)).unwrap();
+    let projection = fixture
+        .dataset
+        .empty_projection()
+        .union_columns(["i"], OnMissing::Error)
+        .unwrap();
+    let mut options =
+        FilteredReadOptions::new(projection).with_fragments(scope_to(scope, &fixture.dataset));
+    if has_selection {
+        // Leaves out ID 8, and allows ID 15, whose fragment is out of scope.
+        let addr = |fragment, offset| u64::from(RowAddress::new_from_parts(fragment, offset));
+        let mut rows = RowAddrTreeMap::from_iter([addr(1, 5), addr(2, 1)]);
+        rows.insert_range(addr(0, 2)..addr(0, 5));
+        options = options.with_physical_row_addr_prefilter(Arc::new(rows));
+    }
+    let plan = FilteredReadExec::try_new(
+        fixture.dataset.clone(),
+        options,
+        Some(rows_input(vec![input])),
+    )
+    .unwrap();
+    let result = concat_batches(&plan.schema(), &run(&plan).await).unwrap();
+    assert_eq!(
+        result["i"].as_primitive::<Int32Type>().values().as_ref(),
+        expected
+    );
+}

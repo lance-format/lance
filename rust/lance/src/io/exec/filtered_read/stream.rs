@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_select::RowAddrMask;
 
 /// Given a sorted iterator of deleted row offsets, return a sorted iterator of valid row ranges
 ///
@@ -448,37 +449,6 @@ impl FilteredReadStream {
             .await
     }
 
-    pub(super) async fn load_fragments_with_row_ids(
-        dataset: &Arc<Dataset>,
-        options: &FilteredReadOptions,
-    ) -> Result<Vec<LoadedFragment>> {
-        let io_parallelism = dataset.table_state.storage.io_parallelism();
-        let fragments = options.selected_fragments(dataset.as_ref());
-        let table = Arc::new(dataset.table_view().to_table());
-        // Ideally we don't need to collect here but if we don't we get "implementation of FnOnce is
-        // not general enough" false positives from rustc
-        let frag_futs = fragments
-            .iter()
-            .map(|frag| {
-                Result::Ok(Self::load_fragment(
-                    dataset.clone(),
-                    table.clone(),
-                    frag.clone(),
-                    // Route IDs by physical offset. The row-stream reader checks
-                    // deletions when it opens the matching fragments.
-                    /*include_deleted_rows=*/
-                    true,
-                    true,
-                ))
-            })
-            .collect::<Vec<_>>();
-        futures::stream::iter(frag_futs)
-            // Cannot use unordered because we need to populate logical_offset based on user-provided order
-            .try_buffered(io_parallelism)
-            .try_collect::<Vec<_>>()
-            .await
-    }
-
     /// Create the I/O scheduler for a read, with the I/O buffer of
     /// [`io_buffer_size`]
     pub(super) fn make_scan_scheduler(
@@ -510,7 +480,6 @@ impl FilteredReadStream {
         table: Arc<Table>,
         frag: Fragment,
         include_deleted_rows: bool,
-        needs_row_ids: bool,
     ) -> Result<LoadedFragment> {
         let file_fragment = FileFragment::from_table(dataset.clone(), table.clone(), frag);
         let frag = file_fragment.metadata();
@@ -539,19 +508,7 @@ impl FilteredReadStream {
                         ),
                     )
                 })?;
-        // Only the row-stream take-by-id path needs a `RowIdSequence` (see
-        // `LoadedFragment::row_id_sequence`).
-        let row_id_sequence = if !needs_row_ids {
-            None
-        } else if dataset.manifest.uses_stable_row_ids() {
-            Some(load_row_id_sequence(&table, frag).await?)
-        } else {
-            let row_ids_start = frag.id << 32;
-            let row_ids_end = row_ids_start + num_physical_rows;
-            Some(Arc::new(RowIdSequence::from(row_ids_start..row_ids_end)))
-        };
         Ok(LoadedFragment {
-            row_id_sequence,
             fragment: Arc::new(file_fragment),
             num_physical_rows,
             num_logical_rows,

@@ -811,6 +811,74 @@ async fn all_fragment_candidates_validate_live_copies(#[case] deleted_old: bool)
     }
 }
 
+#[rstest]
+#[case::small(2)]
+#[case::large(INLINE_DIRECT_TAKE_MAX_IDS + 1)]
+#[tokio::test]
+async fn fragment_lookup_reuses_a_cached_complete_index(#[case] requested: usize) {
+    let table = cold_table(shuffled_table(false, true).await, 1 << 20, 1 << 20);
+    get_row_id_index(&table).await.unwrap();
+    let cached = table.state.index_cache.size_bytes().await;
+
+    let ids: Vec<u64> = (0..requested as u64).map(|i| i % 40).collect();
+    let addresses = resolve_take_row_ids(table.view(), &ids, true, RowIdLookup::Fragments)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(addresses.iter().all(Option::is_some));
+    assert_eq!(table.state.index_cache.size_bytes().await, cached);
+}
+
+/// A stream resolves one batch at a time, so a fragment without a match must not be read again
+/// for each batch, but must still be found once it does match.
+#[tokio::test]
+async fn listed_fragments_without_a_match_are_read_once() {
+    let table = cold_table(numbered_table(true).await, 1 << 20, 1 << 20);
+    let fragments = table.manifest.fragments.as_ref().clone();
+    let mut bytes_read = Vec::new();
+    for id in [25_u64, 26, 7] {
+        let addresses = resolve_row_ids_in_fragments(table.view(), &[id], &fragments)
+            .await
+            .unwrap();
+        assert_eq!(addresses, vec![Some(address_of(&table, id as usize))]);
+        bytes_read.push(table.state.storage.io_stats_snapshot().read_bytes);
+    }
+    assert_eq!(bytes_read[0], bytes_read[1]);
+}
+
+/// Fragments 0 and 1 both hold IDs 0..10, and fragment 3 has unreadable row IDs.
+#[rstest]
+#[case::one_copy(&[1, 2], Ok(vec![Some((1, 7)), Some((2, 5)), None]))]
+#[case::listed_twice(&[1, 1], Ok(vec![Some((1, 7)), None, None]))]
+#[case::none(&[], Ok(vec![None, None, None]))]
+#[case::both_copies(&[0, 1, 2], Err("stable row id 7 is live in multiple fragments"))]
+#[tokio::test]
+async fn listed_fragments_alone_decide_the_answer(
+    #[case] listed: &[usize],
+    #[case] expected: std::result::Result<Vec<Option<(u32, u32)>>, &str>,
+) {
+    let table = cold_table(numbered_table(false).await, 1 << 20, 1 << 20);
+    let mut fragments = table.manifest.fragments.as_ref().clone();
+    fragments[1].row_id_meta = fragments[0].row_id_meta.clone();
+    fragments[3].row_id_meta = None;
+    let listed: Vec<_> = listed.iter().map(|&i| fragments[i].clone()).collect();
+
+    let result = resolve_row_ids_in_fragments(table.view(), &[7, 25, 1_000], &listed).await;
+    match expected {
+        Ok(expected) => {
+            let expected = expected.into_iter().map(|address| {
+                address.map(|(fragment, offset)| RowAddress::new_from_parts(fragment, offset))
+            });
+            assert_eq!(result.unwrap(), expected.collect::<Vec<_>>());
+        }
+        Err(expected) => {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::Internal { .. }), "{error:?}");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn fragment_answers_follow_deletions_and_old_snapshots() {
     let old = cold_table(numbered_table(true).await, 1 << 20, 1 << 20);
