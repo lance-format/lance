@@ -360,15 +360,15 @@ fn field_list_affects_index(
     })
 }
 
-fn merge_affects_index(
+async fn merge_affects_index(
     prev_dataset: &Dataset,
     next_fragments: &[Fragment],
     next_schema: &lance_core::datatypes::Schema,
     index: &IndexMetadata,
     require_no_new_fragments: bool,
-) -> bool {
+) -> Result<bool> {
     if index.fields.is_empty() {
-        return true;
+        return Ok(true);
     }
     let prev_schema = prev_dataset.schema();
     // Every indexed field must survive unchanged in schema.
@@ -377,14 +377,14 @@ fn merge_affects_index(
             prev_schema.field_by_id(indexed_fid),
             next_schema.field_by_id(indexed_fid),
         ) else {
-            return true;
+            return Ok(true);
         };
         if prev_field.data_type() != next_field.data_type() {
-            return true;
+            return Ok(true);
         }
     }
-    let prev_frags_by_id: HashMap<u64, &Fragment> = prev_dataset
-        .fragments()
+    let prev_fragments = prev_dataset.load_all_fragments().await?;
+    let prev_frags_by_id: HashMap<u64, &Fragment> = prev_fragments
         .iter()
         .map(|fragment| (fragment.id, fragment))
         .collect();
@@ -394,7 +394,7 @@ fn merge_affects_index(
                 .iter()
                 .any(|fragment| !prev_frags_by_id.contains_key(&fragment.id)))
     {
-        return true;
+        return Ok(true);
     }
 
     // Check that for every pre-existing fragment present in `next_fragments`,
@@ -404,10 +404,10 @@ fn merge_affects_index(
             && affecting_files(prev_frag, prev_schema, index)
                 != affecting_files(next_frag, next_schema, index)
         {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 type AffectingFileFingerprint<'a> = (Option<u32>, &'a str, Vec<(i32, Option<i32>)>, u32, u32);
@@ -562,7 +562,7 @@ async fn is_step4_history_commit_clean(
             let Some(prev) = cache.checkout_snapshot(dataset, version - 1).await? else {
                 return Ok(false);
             };
-            Ok(!merge_affects_index(prev, fragments, schema, segment, true))
+            Ok(!merge_affects_index(prev, fragments, schema, segment, true).await?)
         }
         Operation::Project { schema, .. } => {
             if version == 0 {
@@ -861,7 +861,7 @@ async fn classify_step5_version(
                 return Ok(Step5VersionClass::Unverified);
             };
             Ok(
-                if !merge_affects_index(prev, fragments, schema, segment, false) {
+                if !merge_affects_index(prev, fragments, schema, segment, false).await? {
                     Step5VersionClass::SafeUnrelatedUpdate
                 } else {
                     Step5VersionClass::ConfirmedDamaging
@@ -991,7 +991,7 @@ async fn recover_min_merge_watermark(
         && !n_pub.is_empty()
         && let Some(pub_snapshot) = cache.checkout_snapshot(dataset, v_pub).await?
     {
-        let live_fragments = dataset.fragments();
+        let live_fragments = dataset.load_all_fragments().await?;
         for frag_id in n_pub.iter() {
             let id_u64 = u64::from(frag_id);
             let Ok(pos) = live_fragments.binary_search_by_key(&id_u64, |fragment| fragment.id)
@@ -999,7 +999,7 @@ async fn recover_min_merge_watermark(
                 continue;
             };
             let live_frag = &live_fragments[pos];
-            if let Some(pub_frag) = pub_snapshot.find_fragment(id_u64)
+            if let Some(pub_frag) = pub_snapshot.load_fragment(id_u64).await?
                 && pub_frag.physical_rows == live_frag.physical_rows
                 && pub_frag.created_at_version_meta == live_frag.created_at_version_meta
             {
@@ -1393,12 +1393,13 @@ async fn compute_legacy_row_id_staleness(
         return Ok(HashMap::new());
     }
 
-    let live_fragments = dataset.fragments();
+    let live_fragments = dataset.load_all_fragments().await?;
+    let live = dataset.load_fragment_bitmap().await?;
     let mut cache = HistoryLookupCache::new();
     let mut result = HashMap::new();
 
     for segment in group {
-        let Some(claimed) = segment.effective_fragment_bitmap(dataset.fragment_bitmap()) else {
+        let Some(claimed) = segment.effective_fragment_bitmap(&live) else {
             continue;
         };
         if claimed.is_empty() {
