@@ -368,22 +368,37 @@ pub fn deep_copy_array_sliced(array: &dyn Array) -> Arc<dyn Array> {
     make_array(data)
 }
 
+/// Per-batch cache of compacted complete dictionary values reused across
+/// sibling chunks emitted while splitting one oversized `RecordBatch`.
+///
+/// Bounded to at most one entry per dictionary leaf in the single pending
+/// batch (`keep_indices.len() == array.values().len()`) and dropped as soon as
+/// that batch finishes splitting.
+#[derive(Default)]
+pub(crate) struct CompactedDictCache {
+    full: HashMap<usize, Arc<dyn Array>>,
+}
+
 /// Like [`deep_copy_array_sliced`], but also compacts `Dictionary` arrays
 /// (including dictionaries nested inside `Struct`, `List`, `LargeList`, `Map`,
 /// and `FixedSizeList`) so sliced batches drop unreferenced dictionary values
 /// when doing so keeps the slice within `max_bytes`. Used by
 /// `rechunk_stream_by_size_deep_copy` where hard per-batch memory caps must not
-/// retain unreferenced dictionary entries, while avoiding duplicating compact
-/// shared dictionary value buffers that cannot be shrunk under `max_bytes`.
-pub(crate) fn deep_copy_array_sliced_compact_dictionaries(
+/// retain unreferenced dictionary entries, while preserving zero-copy sharing
+/// for compact shared dictionary value buffers.
+fn deep_copy_array_sliced_compact_dictionaries(
     array: &dyn Array,
     max_bytes: usize,
+    compact_small_slack: bool,
+    dict_cache: &mut CompactedDictCache,
 ) -> Arc<dyn Array> {
     if !data_type_needs_recursive_compaction(array.data_type()) {
         return deep_copy_array_sliced(array);
     }
     match array.data_type() {
-        DataType::Dictionary(_, _) => deep_copy_dictionary_sliced(array, max_bytes),
+        DataType::Dictionary(_, _) => {
+            deep_copy_dictionary_sliced(array, max_bytes, compact_small_slack, dict_cache)
+        }
         DataType::Struct(fields) => {
             let st = array.as_struct();
             let nulls = copy_sliced_nulls(st.nulls());
@@ -399,17 +414,30 @@ pub(crate) fn deep_copy_array_sliced_compact_dictionaries(
                     } else {
                         col.slice(st.offset(), st.len())
                     };
-                    deep_copy_array_sliced_compact_dictionaries(aligned.as_ref(), max_bytes)
+                    deep_copy_array_sliced_compact_dictionaries(
+                        aligned.as_ref(),
+                        max_bytes,
+                        compact_small_slack,
+                        dict_cache,
+                    )
                 })
                 .collect();
             Arc::new(StructArray::new(fields.clone(), children, nulls))
         }
-        DataType::List(field) => {
-            compact_list_sliced::<i32>(array.as_list::<i32>(), field, max_bytes)
-        }
-        DataType::LargeList(field) => {
-            compact_list_sliced::<i64>(array.as_list::<i64>(), field, max_bytes)
-        }
+        DataType::List(field) => compact_list_sliced::<i32>(
+            array.as_list::<i32>(),
+            field,
+            max_bytes,
+            compact_small_slack,
+            dict_cache,
+        ),
+        DataType::LargeList(field) => compact_list_sliced::<i64>(
+            array.as_list::<i64>(),
+            field,
+            max_bytes,
+            compact_small_slack,
+            dict_cache,
+        ),
         DataType::Map(field, ordered) => {
             let map = array.as_map();
             let offsets = map.value_offsets();
@@ -417,7 +445,12 @@ pub(crate) fn deep_copy_array_sliced_compact_dictionaries(
             let last = offsets[map.len()] as usize;
             let rebased = OffsetBuffer::<i32>::from_lengths(map.offsets().lengths());
             let entries = map.entries().slice(first, last - first);
-            let compacted = deep_copy_array_sliced_compact_dictionaries(&entries, max_bytes);
+            let compacted = deep_copy_array_sliced_compact_dictionaries(
+                &entries,
+                max_bytes,
+                compact_small_slack,
+                dict_cache,
+            );
             Arc::new(MapArray::new(
                 field.clone(),
                 rebased,
@@ -432,8 +465,12 @@ pub(crate) fn deep_copy_array_sliced_compact_dictionaries(
             let start = fsl.offset().saturating_mul(width);
             let len = fsl.len().saturating_mul(width);
             let trimmed = fsl.values().slice(start, len);
-            let compacted =
-                deep_copy_array_sliced_compact_dictionaries(trimmed.as_ref(), max_bytes);
+            let compacted = deep_copy_array_sliced_compact_dictionaries(
+                trimmed.as_ref(),
+                max_bytes,
+                compact_small_slack,
+                dict_cache,
+            );
             Arc::new(FixedSizeListArray::new(
                 field.clone(),
                 *size,
@@ -445,16 +482,134 @@ pub(crate) fn deep_copy_array_sliced_compact_dictionaries(
     }
 }
 
+/// Pass 2 helper: given an array ALREADY copied by Pass 1, tightens only
+/// dictionary leaves that still carry small reclaimable slack while reusing
+/// every already-copied non-dictionary column/child, offset buffer, and null
+/// bitmap via `Arc::clone` / `Buffer::clone` (avoiding transient re-copy of
+/// large non-dictionary siblings inside a Struct).
+fn tighten_dictionaries_in_copied_array(
+    array: &ArrayRef,
+    max_bytes: usize,
+    dict_cache: &mut CompactedDictCache,
+) -> ArrayRef {
+    if !data_type_contains_dictionary(array.data_type()) {
+        return Arc::clone(array);
+    }
+    match array.data_type() {
+        DataType::Dictionary(_, _) => {
+            deep_copy_dictionary_sliced(array.as_ref(), max_bytes, true, dict_cache)
+        }
+        DataType::Struct(fields) => {
+            let st = array.as_struct();
+            if fields.is_empty() {
+                return Arc::clone(array);
+            }
+            let children = st
+                .columns()
+                .iter()
+                .map(|col| tighten_dictionaries_in_copied_array(col, max_bytes, dict_cache))
+                .collect();
+            Arc::new(StructArray::new(
+                fields.clone(),
+                children,
+                st.nulls().cloned(),
+            ))
+        }
+        DataType::List(field) => {
+            let list = array.as_list::<i32>();
+            let compacted =
+                tighten_dictionaries_in_copied_array(list.values(), max_bytes, dict_cache);
+            Arc::new(GenericListArray::<i32>::new(
+                field.clone(),
+                list.offsets().clone(),
+                compacted,
+                list.nulls().cloned(),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let list = array.as_list::<i64>();
+            let compacted =
+                tighten_dictionaries_in_copied_array(list.values(), max_bytes, dict_cache);
+            Arc::new(GenericListArray::<i64>::new(
+                field.clone(),
+                list.offsets().clone(),
+                compacted,
+                list.nulls().cloned(),
+            ))
+        }
+        DataType::Map(field, ordered) => {
+            let map = array.as_map();
+            let entries: ArrayRef = Arc::new(map.entries().clone());
+            let compacted = tighten_dictionaries_in_copied_array(&entries, max_bytes, dict_cache);
+            Arc::new(MapArray::new(
+                field.clone(),
+                map.offsets().clone(),
+                compacted.as_struct().clone(),
+                map.nulls().cloned(),
+                *ordered,
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let fsl = array.as_fixed_size_list();
+            let compacted =
+                tighten_dictionaries_in_copied_array(fsl.values(), max_bytes, dict_cache);
+            Arc::new(FixedSizeListArray::new(
+                field.clone(),
+                *size,
+                compacted,
+                fsl.nulls().cloned(),
+            ))
+        }
+        _ => Arc::clone(array),
+    }
+}
+
 pub(crate) fn deep_copy_batch_sliced_compact_dictionaries(
     batch: &RecordBatch,
     max_bytes: usize,
+    dict_cache: &mut CompactedDictCache,
 ) -> crate::Result<RecordBatch> {
-    let arrays = batch
+    let mut arrays = batch
         .columns()
         .iter()
-        .map(|array| deep_copy_array_sliced_compact_dictionaries(array.as_ref(), max_bytes))
+        .map(|array| {
+            deep_copy_array_sliced_compact_dictionaries(
+                array.as_ref(),
+                max_bytes,
+                false,
+                dict_cache,
+            )
+        })
         .collect::<Vec<_>>();
+    let total_bytes: usize = arrays.iter().map(|a| a.get_array_memory_size()).sum();
+    if total_bytes > max_bytes {
+        // Only tighten dictionary leaves whose small slack pushed the combined
+        // chunk over `max_bytes`, reusing all already-copied non-dictionary
+        // children from Pass 1 via `Arc::clone`.
+        for dst in &mut arrays {
+            if data_type_contains_dictionary(dst.data_type()) {
+                let tightened = tighten_dictionaries_in_copied_array(dst, max_bytes, dict_cache);
+                if tightened.get_array_memory_size() < dst.get_array_memory_size() {
+                    *dst = tightened;
+                }
+            }
+        }
+    }
     RecordBatch::try_new(batch.schema(), arrays)
+}
+
+fn data_type_contains_dictionary(dt: &DataType) -> bool {
+    match dt {
+        DataType::Dictionary(_, _) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => data_type_contains_dictionary(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_dictionary(f.data_type())),
+        _ => false,
+    }
 }
 
 fn data_type_needs_recursive_compaction(dt: &DataType) -> bool {
@@ -475,19 +630,160 @@ fn compact_list_sliced<O: OffsetSizeTrait>(
     list: &GenericListArray<O>,
     field: &Arc<arrow_schema::Field>,
     max_bytes: usize,
+    compact_small_slack: bool,
+    dict_cache: &mut CompactedDictCache,
 ) -> Arc<dyn Array> {
     let offsets = list.value_offsets();
     let first = offsets[0].as_usize();
     let last = offsets[list.len()].as_usize();
     let rebased = OffsetBuffer::<O>::from_lengths(list.offsets().lengths());
     let trimmed = list.values().slice(first, last - first);
-    let compacted = deep_copy_array_sliced_compact_dictionaries(trimmed.as_ref(), max_bytes);
+    let compacted = deep_copy_array_sliced_compact_dictionaries(
+        trimmed.as_ref(),
+        max_bytes,
+        compact_small_slack,
+        dict_cache,
+    );
     Arc::new(GenericListArray::<O>::new(
         field.clone(),
         rebased,
         compacted,
         copy_sliced_nulls(list.nulls()),
     ))
+}
+
+/// Returns `true` when `array` retains backing capacity beyond its sliced
+/// logical range (for example, from `.slice(...)` on a larger parent buffer or
+/// dead `ByteView` data buffers) so that deep-copying would strictly shrink its
+/// retained allocation. Pure inspection with zero allocation.
+fn array_has_reclaimable_slice_slack(array: &dyn Array) -> bool {
+    fn aligned_cap(bytes: usize) -> usize {
+        bytes.next_multiple_of(64)
+    }
+    fn nulls_have_slack(nulls: Option<&NullBuffer>) -> bool {
+        nulls.is_some_and(|n| {
+            n.offset() > 0 || aligned_cap(n.len().div_ceil(8)) < n.inner().inner().capacity()
+        })
+    }
+    fn bytes_have_slack<T: ByteArrayType>(arr: &GenericByteArray<T>) -> bool {
+        let offsets = arr.value_offsets();
+        let used = offsets[arr.len()].as_usize() - offsets[0].as_usize();
+        let values_buf = arr.values();
+        let used_offsets = (arr.len() + 1) * std::mem::size_of::<T::Offset>();
+        let offsets_buf = arr.offsets().inner().inner();
+        used < values_buf.len()
+            || aligned_cap(used) < values_buf.capacity()
+            || used_offsets < offsets_buf.len()
+            || aligned_cap(used_offsets) < offsets_buf.capacity()
+            || nulls_have_slack(arr.nulls())
+    }
+    fn byte_view_has_slack<T: ByteViewType + ?Sized>(arr: &GenericByteViewArray<T>) -> bool {
+        let retained_data: usize = arr.data_buffers().iter().map(Buffer::capacity).sum();
+        if retained_data > 0 && arr.total_buffer_bytes_used() < retained_data {
+            return true;
+        }
+        let used_views = arr.len().saturating_mul(16);
+        let views_buf = arr.views().inner();
+        used_views < views_buf.len()
+            || aligned_cap(used_views) < views_buf.capacity()
+            || nulls_have_slack(arr.nulls())
+    }
+    fn list_has_slack<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> bool {
+        let offsets = list.value_offsets();
+        let first = offsets[0].as_usize();
+        let last = offsets[list.len()].as_usize();
+        let used_offsets = (list.len() + 1) * std::mem::size_of::<O>();
+        let offsets_buf = list.offsets().inner().inner();
+        if used_offsets < offsets_buf.len()
+            || aligned_cap(used_offsets) < offsets_buf.capacity()
+            || first > 0
+            || last < list.values().len()
+            || nulls_have_slack(list.nulls())
+        {
+            return true;
+        }
+        array_has_reclaimable_slice_slack(list.values().as_ref())
+    }
+
+    match array.data_type() {
+        DataType::Utf8 => bytes_have_slack(array.as_bytes::<Utf8Type>()),
+        DataType::LargeUtf8 => bytes_have_slack(array.as_bytes::<LargeUtf8Type>()),
+        DataType::Binary => bytes_have_slack(array.as_bytes::<BinaryType>()),
+        DataType::LargeBinary => bytes_have_slack(array.as_bytes::<LargeBinaryType>()),
+        DataType::Utf8View => byte_view_has_slack(array.as_string_view()),
+        DataType::BinaryView => byte_view_has_slack(array.as_binary_view()),
+        DataType::List(_) => list_has_slack(array.as_list::<i32>()),
+        DataType::LargeList(_) => list_has_slack(array.as_list::<i64>()),
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[map.len()] as usize;
+            let used_offsets = (map.len() + 1) * std::mem::size_of::<i32>();
+            let offsets_buf = map.offsets().inner().inner();
+            if used_offsets < offsets_buf.len()
+                || aligned_cap(used_offsets) < offsets_buf.capacity()
+                || first > 0
+                || last < map.entries().len()
+                || nulls_have_slack(map.nulls())
+            {
+                return true;
+            }
+            array_has_reclaimable_slice_slack(map.entries())
+        }
+        DataType::FixedSizeList(_, size) => {
+            let fsl = array.as_fixed_size_list();
+            let width = (*size).max(0) as usize;
+            let start = fsl.offset().saturating_mul(width);
+            let len = fsl.len().saturating_mul(width);
+            if start > 0 || start + len < fsl.values().len() || nulls_have_slack(fsl.nulls()) {
+                return true;
+            }
+            array_has_reclaimable_slice_slack(fsl.values().as_ref())
+        }
+        DataType::Struct(_) => {
+            let st = array.as_struct();
+            if nulls_have_slack(st.nulls()) {
+                return true;
+            }
+            st.columns()
+                .iter()
+                .any(|col| col.len() != st.len() || array_has_reclaimable_slice_slack(col.as_ref()))
+        }
+        DataType::Dictionary(_, _) => true,
+        DataType::FixedSizeBinary(w) => {
+            let used = array.len().saturating_mul((*w).max(0) as usize);
+            let values_buf = array.as_fixed_size_binary().values();
+            array.offset() > 0
+                || used < values_buf.len()
+                || aligned_cap(used) < values_buf.capacity()
+                || nulls_have_slack(array.nulls())
+        }
+        DataType::Boolean => {
+            let used = array.len().div_ceil(8);
+            let values_buf = array.as_boolean().values().inner();
+            array.offset() > 0
+                || used < values_buf.len()
+                || aligned_cap(used) < values_buf.capacity()
+                || nulls_have_slack(array.nulls())
+        }
+        dt => {
+            if array.offset() > 0 || nulls_have_slack(array.nulls()) {
+                return true;
+            }
+            if let Some(bw) = dt.primitive_width() {
+                let used_vals = aligned_cap(array.len().saturating_mul(bw));
+                let used_nulls = if array.nulls().is_some() {
+                    aligned_cap(array.len().div_ceil(8))
+                } else {
+                    0
+                };
+                array.get_buffer_memory_size() > used_vals.saturating_add(used_nulls)
+            } else {
+                false
+            }
+        }
+    }
 }
 
 fn referenced_dict_values_bytes(values: &dyn Array, keep_indices: &[u64]) -> usize {
@@ -511,9 +807,14 @@ fn copy_sliced_nulls(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
     })
 }
 
-fn deep_copy_dictionary_sliced(array: &dyn Array, max_bytes: usize) -> Arc<dyn Array> {
+fn deep_copy_dictionary_sliced(
+    array: &dyn Array,
+    max_bytes: usize,
+    compact_small_slack: bool,
+    dict_cache: &mut CompactedDictCache,
+) -> Arc<dyn Array> {
     downcast_dictionary_array!(
-        array => compact_dictionary_sliced(array, max_bytes),
+        array => compact_dictionary_sliced(array, max_bytes, compact_small_slack, dict_cache),
         _ => unreachable!("checked Dictionary data type"),
     )
 }
@@ -521,6 +822,8 @@ fn deep_copy_dictionary_sliced(array: &dyn Array, max_bytes: usize) -> Arc<dyn A
 fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
     array: &DictionaryArray<K>,
     max_bytes: usize,
+    compact_small_slack: bool,
+    dict_cache: &mut CompactedDictCache,
 ) -> Arc<dyn Array> {
     let keys = array.keys();
     let mut remap: HashMap<usize, K::Native> = HashMap::new();
@@ -542,6 +845,7 @@ fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
     }
 
     let nulls = copy_sliced_nulls(keys.nulls());
+    let values_ptr = Arc::as_ptr(array.values()) as *const () as usize;
     let retained_bytes = array.values().get_array_memory_size();
     let referenced_bytes = referenced_dict_values_bytes(array.values().as_ref(), &keep_indices);
     let reclaimable_bytes = retained_bytes.saturating_sub(referenced_bytes);
@@ -552,20 +856,52 @@ fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
         referenced_bytes > max_bytes && referenced_bytes.saturating_mul(4) >= retained_bytes;
 
     if keep_indices.len() == array.values().len() {
-        // Every dictionary value is still referenced by this slice. Share the
-        // values buffer zero-copy when either (a) copying would not reclaim
-        // material unused parent memory, or (b) the referenced values already
-        // exceed `max_bytes` without reclaiming > 75% of retained backing bytes
-        // (e.g. a `[256 MiB, 64 B].slice(0, 1)` parent). Otherwise compact so
-        // tiny slices over huge unused buffers release parent memory.
         let copied_keys =
             PrimitiveArray::<K>::new(ScalarBuffer::from(keys.values().to_vec()), nulls);
-        let no_material_slack =
-            reclaimable_bytes <= referenced_bytes.saturating_div(8).saturating_add(4096);
-        let copied_values = if unshrinkable_oversized || no_material_slack {
+        // Reuse any already-compacted complete dictionary values across sibling
+        // chunks of the same pending batch so shrinkable shared dictionaries
+        // are compacted once instead of duplicated per chunk.
+        if let Some(cached) = dict_cache.full.get(&values_ptr) {
+            return Arc::new(
+                DictionaryArray::<K>::try_new(copied_keys, Arc::clone(cached))
+                    .expect("copied dictionary keys match cached values"),
+            );
+        }
+        // Every dictionary value is still referenced by this slice. Share the
+        // values buffer zero-copy (without any transient copy) when either:
+        // (a) the referenced values already exceed `max_bytes` without
+        //     reclaiming > 75% of retained backing bytes (e.g. a
+        //     `[256 MiB, 64 B].slice(0, 1)` parent),
+        // (b) `retained_bytes <= max_bytes` and `array.values()` has no
+        //     reclaimable slice slack (so even Pass 2 never transiently
+        //     duplicates a tight dictionary leaf inside a Struct), or
+        // (c) `compact_small_slack` is false, `retained_bytes <= max_bytes`,
+        //     and slack is negligible.
+        let has_slack = array_has_reclaimable_slice_slack(array.values().as_ref());
+        let no_material_slack = !has_slack
+            || reclaimable_bytes <= referenced_bytes.saturating_div(8).saturating_add(4096);
+        let share_values = unshrinkable_oversized
+            || (retained_bytes <= max_bytes
+                && (!has_slack || (!compact_small_slack && no_material_slack)));
+        let copied_values = if share_values {
             Arc::clone(array.values())
         } else {
-            deep_copy_array_sliced_compact_dictionaries(array.values().as_ref(), max_bytes)
+            let candidate = deep_copy_array_sliced_compact_dictionaries(
+                array.values().as_ref(),
+                max_bytes,
+                compact_small_slack,
+                dict_cache,
+            );
+            let resolved = if compact_small_slack
+                && retained_bytes <= max_bytes
+                && candidate.get_array_memory_size() >= retained_bytes
+            {
+                Arc::clone(array.values())
+            } else {
+                candidate
+            };
+            dict_cache.full.insert(values_ptr, Arc::clone(&resolved));
+            resolved
         };
         return Arc::new(
             DictionaryArray::<K>::try_new(copied_keys, copied_values)
@@ -1212,7 +1548,13 @@ mod tests {
 
         // Slice rows 1..5: [Some("tiny"), null key, valid key->null value, Some("tiny")]
         let sliced = dict.slice(1, 4);
-        let copied = super::deep_copy_array_sliced_compact_dictionaries(&sliced, usize::MAX);
+        let mut dict_cache = super::CompactedDictCache::default();
+        let copied = super::deep_copy_array_sliced_compact_dictionaries(
+            &sliced,
+            usize::MAX,
+            false,
+            &mut dict_cache,
+        );
         assert!(
             copied.get_array_memory_size() < whole / 100,
             "compacted dictionary slice should drop unreferenced 1.6 MiB backing, got {} vs {whole}",

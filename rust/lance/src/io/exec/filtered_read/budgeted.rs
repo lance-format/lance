@@ -1167,6 +1167,13 @@ impl FilteredReadStream {
 /// target before taking an admission ticket.
 pub(super) struct PreparedRowBatch {
     pub(super) batch: RecordBatch,
+    /// Upper bound on potentially live rows remaining in the original un-sliced
+    /// input batch that owns `batch`'s backing buffers (excludes null keys,
+    /// out-of-scope physical fragment keys, and dead rows discovered on prior
+    /// slices). Used to distinguish collectively retained slices of an all-live
+    /// wide carried batch from truly sparse dead-parent survivors even under
+    /// `batch_size = 1`.
+    pub(super) source_input_rows: usize,
     pub(super) output_schema: SchemaRef,
     pub(super) fragments: Vec<Arc<OpenedFragmentRead>>,
     pub(super) rows: u64,
@@ -1251,7 +1258,7 @@ struct BudgetedRowBatchState {
     row_stream: Arc<RowStreamRead>,
     input: SendableRecordBatchStream,
     input_exhausted: bool,
-    pending_input: VecDeque<RecordBatch>,
+    pending_input: VecDeque<(RecordBatch, Arc<AtomicUsize>)>,
     pending_rows: usize,
     pending_bytes: usize,
     initial_estimate: InitialEstimateState,
@@ -1266,28 +1273,32 @@ impl BudgetedRowBatchState {
     }
 
     fn push_back_pending(&mut self, batch: RecordBatch) {
+        let rows = batch.num_rows();
+        let live_upper_bound = Arc::new(AtomicUsize::new(
+            self.row_stream.count_potentially_live_rows(&batch),
+        ));
+        self.pending_rows += rows;
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_add(batch.get_array_memory_size());
+        self.pending_input.push_back((batch, live_upper_bound));
+    }
+
+    fn push_front_pending(&mut self, batch: RecordBatch, live_upper_bound: Arc<AtomicUsize>) {
         self.pending_rows += batch.num_rows();
         self.pending_bytes = self
             .pending_bytes
             .saturating_add(batch.get_array_memory_size());
-        self.pending_input.push_back(batch);
+        self.pending_input.push_front((batch, live_upper_bound));
     }
 
-    fn push_front_pending(&mut self, batch: RecordBatch) {
-        self.pending_rows += batch.num_rows();
-        self.pending_bytes = self
-            .pending_bytes
-            .saturating_add(batch.get_array_memory_size());
-        self.pending_input.push_front(batch);
-    }
-
-    fn pop_front_pending(&mut self) -> Option<RecordBatch> {
-        let batch = self.pending_input.pop_front()?;
+    fn pop_front_pending(&mut self) -> Option<(RecordBatch, Arc<AtomicUsize>)> {
+        let (batch, live_upper_bound) = self.pending_input.pop_front()?;
         self.pending_rows -= batch.num_rows();
         self.pending_bytes = self
             .pending_bytes
             .saturating_sub(batch.get_array_memory_size());
-        Some(batch)
+        Some((batch, live_upper_bound))
     }
 
     /// Pulls non-empty input batches until `pending_rows >= target`, input ends,
@@ -1311,26 +1322,29 @@ impl BudgetedRowBatchState {
     /// concatenating batches whose combined retained backing buffers exceed
     /// `max_coalesce_bytes`. Oversized single batches emit individually with
     /// zero `concat_batches` copy.
-    fn take_pending(&mut self, rows: usize) -> DataFusionResult<Option<RecordBatch>> {
+    fn take_pending(
+        &mut self,
+        rows: usize,
+    ) -> DataFusionResult<Option<(RecordBatch, Arc<AtomicUsize>)>> {
         if self.pending_rows == 0 || rows == 0 {
             return Ok(None);
         }
         let max_coalesce_bytes = self.max_coalesce_bytes();
         let mut remaining = rows.min(self.pending_rows);
-        let mut parts: Vec<RecordBatch> = Vec::new();
+        let mut parts: Vec<(RecordBatch, Arc<AtomicUsize>)> = Vec::new();
         let mut acc_bytes: usize = 0;
         while remaining > 0 {
             let Some(front_bytes) = self
                 .pending_input
                 .front()
-                .map(RecordBatch::get_array_memory_size)
+                .map(|(batch, _)| batch.get_array_memory_size())
             else {
                 break;
             };
             if !parts.is_empty() && acc_bytes.saturating_add(front_bytes) > max_coalesce_bytes {
                 break;
             }
-            let front = self
+            let (front, front_live_bound) = self
                 .pending_input
                 .pop_front()
                 .expect("checked pending_input front");
@@ -1340,7 +1354,7 @@ impl BudgetedRowBatchState {
                 self.pending_rows -= n;
                 remaining -= n;
                 acc_bytes = acc_bytes.saturating_add(front_bytes);
-                parts.push(front);
+                parts.push((front, front_live_bound));
                 if acc_bytes >= max_coalesce_bytes {
                     break;
                 }
@@ -1348,9 +1362,9 @@ impl BudgetedRowBatchState {
                 let head = front.slice(0, remaining);
                 let tail = front.slice(remaining, n - remaining);
                 self.pending_rows -= n;
-                self.push_front_pending(tail);
+                self.push_front_pending(tail, Arc::clone(&front_live_bound));
                 remaining = 0;
-                parts.push(head);
+                parts.push((head, front_live_bound));
             }
         }
         if parts.is_empty() {
@@ -1358,8 +1372,13 @@ impl BudgetedRowBatchState {
         } else if parts.len() == 1 {
             Ok(parts.pop())
         } else {
-            let schema = parts[0].schema();
-            Ok(Some(arrow::compute::concat_batches(&schema, &parts)?))
+            let batches: Vec<RecordBatch> = parts.into_iter().map(|(b, _)| b).collect();
+            let schema = batches[0].schema();
+            let concatted = arrow::compute::concat_batches(&schema, &batches)?;
+            let live_upper_bound = Arc::new(AtomicUsize::new(
+                self.row_stream.count_potentially_live_rows(&concatted),
+            ));
+            Ok(Some((concatted, live_upper_bound)))
         }
     }
 
@@ -1421,6 +1440,46 @@ enum BatchFragmentHint {
 }
 
 impl RowStreamRead {
+    /// Resolves `frag_id` against the explicit fragment scope when
+    /// `read_options.fragments` is set (matching `plan_batch_from_addresses`,
+    /// including readable fragments absent from the current manifest), or
+    /// against the current dataset manifest otherwise.
+    fn scoped_fragment_descriptor(&self, frag_id: u32) -> Option<&Fragment> {
+        match &self.source.read_options.fragments {
+            Some(fragments) => {
+                let &position = self.source.scoped_fragment_positions.get(&frag_id)?;
+                fragments.get(position)
+            }
+            None => self.dataset.find_fragment(u64::from(frag_id)),
+        }
+    }
+
+    /// Upper bound on potentially live rows in `batch` known without I/O
+    /// (excludes null keys and, on physical-address keys, keys referencing
+    /// fragments outside the scan scope or with `physical_rows == Some(0)`).
+    fn count_potentially_live_rows(&self, batch: &RecordBatch) -> usize {
+        let Ok(keys) = self.key_array(batch, "input") else {
+            return batch.num_rows();
+        };
+        let non_null = keys.len().saturating_sub(keys.null_count());
+        if non_null == 0 {
+            return 0;
+        }
+        if self.source.key_column != ROW_ADDR && self.dataset.manifest.uses_stable_row_ids() {
+            return non_null;
+        }
+        let mut live = 0usize;
+        for key in keys.iter().flatten() {
+            let frag_id = lance_core::utils::address::RowAddress::from(key).fragment_id();
+            if let Some(descriptor) = self.scoped_fragment_descriptor(frag_id)
+                && descriptor.physical_rows != Some(0)
+            {
+                live += 1;
+            }
+        }
+        live
+    }
+
     /// Classifies an already-pulled input batch as either provably dead (zero
     /// keys can match any live fragment) or potentially live with an optional
     /// preferred physical fragment ID (strictly when keys are physical
@@ -1435,15 +1494,11 @@ impl RowStreamRead {
         if self.source.key_column != ROW_ADDR && self.dataset.manifest.uses_stable_row_ids() {
             return BatchFragmentHint::LiveOrUnknown(None);
         }
-        let scoped = self.source.read_options.fragments.is_some();
         let mut found_unknown = false;
         for key in keys.iter().flatten() {
             let frag_id = lance_core::utils::address::RowAddress::from(key).fragment_id();
-            if scoped && !self.source.scoped_fragment_positions.contains_key(&frag_id) {
-                continue;
-            }
-            if let Some(fragment) = self.dataset.get_fragment(frag_id as usize) {
-                match fragment.metadata().physical_rows {
+            if let Some(descriptor) = self.scoped_fragment_descriptor(frag_id) {
+                match descriptor.physical_rows {
                     Some(0) => continue,
                     Some(_) => return BatchFragmentHint::LiveOrUnknown(Some(frag_id)),
                     None => found_unknown = true,
@@ -1465,9 +1520,14 @@ impl RowStreamRead {
         preferred_fragment_id: Option<u32>,
     ) -> Option<(u64, ReadEstimates)> {
         let preferred = preferred_fragment_id.and_then(|frag_id| {
-            let fragment = self.dataset.get_fragment(frag_id as usize)?;
-            let rows = fragment.metadata().physical_rows.unwrap_or(0) as u64;
-            (rows > 0).then_some((fragment, rows))
+            let descriptor = self.scoped_fragment_descriptor(frag_id)?;
+            let rows = descriptor.physical_rows.unwrap_or(0) as u64;
+            (rows > 0).then(|| {
+                (
+                    FileFragment::new(self.dataset.clone(), descriptor.clone()),
+                    rows,
+                )
+            })
         });
         let scoped = || {
             self.source
@@ -1477,11 +1537,8 @@ impl RowStreamRead {
                 .iter()
                 .find_map(|meta| {
                     let rows = meta.physical_rows.unwrap_or(0) as u64;
-                    if rows == 0 {
-                        return None;
-                    }
-                    let fragment = self.dataset.get_fragment(meta.id as usize)?;
-                    Some((fragment, rows))
+                    (rows > 0)
+                        .then(|| (FileFragment::new(self.dataset.clone(), meta.clone()), rows))
                 })
         };
         let (fragment, physical_rows) = preferred.or_else(scoped).or_else(|| {
@@ -1660,7 +1717,7 @@ impl RowStreamRead {
                     match state
                         .pending_input
                         .front()
-                        .map(|batch| state.row_stream.classify_batch_fragments(batch))
+                        .map(|(batch, _)| state.row_stream.classify_batch_fragments(batch))
                         .unwrap_or(BatchFragmentHint::LiveOrUnknown(None))
                     {
                         BatchFragmentHint::ProvablyDead => {
@@ -1693,7 +1750,7 @@ impl RowStreamRead {
             };
             let target_rows = state.compute_target_rows(probe.is_some());
             state.fill_pending(target_rows).await?;
-            let Some(mut slice) = state.take_pending(target_rows)? else {
+            let Some((mut slice, source_live_bound)) = state.take_pending(target_rows)? else {
                 drop(probe);
                 return Ok::<_, DataFusionError>(None);
             };
@@ -1706,12 +1763,23 @@ impl RowStreamRead {
                     .await?;
                 if prepared.fragments.is_empty() {
                     // All keys null/stale/deleted: open StartGate immediately
-                    // so the next batch can probe.
+                    // so the next batch can probe, and deduct any newly
+                    // discovered dead rows from the parent batch's live bound.
+                    let newly_dead = state.row_stream.count_potentially_live_rows(&slice);
+                    if newly_dead > 0 {
+                        let _ = source_live_bound.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |cur| Some(cur.saturating_sub(newly_dead)),
+                        );
+                    }
                     drop(probe);
                     state.next_batch_index = batch_index.wrapping_add(1);
+                    let source_input_rows = source_live_bound.load(Ordering::Relaxed);
                     return Ok(Some((
                         PreparedRowBatch {
                             batch: slice,
+                            source_input_rows,
                             output_schema: prepared.output_schema,
                             fragments: prepared.fragments,
                             rows: prepared.rows,
@@ -1743,7 +1811,7 @@ impl RowStreamRead {
                             .min(slice.num_rows() - 1)
                             .max(1);
                         let tail = slice.slice(head_rows, slice.num_rows() - head_rows);
-                        state.push_front_pending(tail);
+                        state.push_front_pending(tail, Arc::clone(&source_live_bound));
                         slice = slice.slice(0, head_rows);
                         cut_live_probe = true;
                         continue;
@@ -1767,9 +1835,20 @@ impl RowStreamRead {
                         as usize;
                     let head_rows = (slice.num_rows() / pieces).max(1);
                     let tail = slice.slice(head_rows, slice.num_rows() - head_rows);
-                    state.push_front_pending(tail);
+                    state.push_front_pending(tail, Arc::clone(&source_live_bound));
                     slice = slice.slice(0, head_rows);
                     continue;
+                }
+                if prepared.max_multiplicity <= 1 {
+                    let slice_potential = state.row_stream.count_potentially_live_rows(&slice);
+                    let newly_dead = slice_potential.saturating_sub(prepared.rows as usize);
+                    if newly_dead > 0 {
+                        let _ = source_live_bound.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |cur| Some(cur.saturating_sub(newly_dead)),
+                        );
+                    }
                 }
                 if probe.is_some()
                     && (cut_live_probe
@@ -1780,9 +1859,11 @@ impl RowStreamRead {
                     state.scan_budget.mark_probe_cut();
                 }
                 state.next_batch_index = batch_index.wrapping_add(1);
+                let source_input_rows = source_live_bound.load(Ordering::Relaxed);
                 return Ok(Some((
                     PreparedRowBatch {
                         batch: slice,
+                        source_input_rows,
                         output_schema: prepared.output_schema,
                         fragments: prepared.fragments,
                         rows: prepared.rows,

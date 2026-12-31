@@ -12,7 +12,7 @@ use futures::stream::{self, Stream, StreamExt};
 use std::collections::HashSet;
 use std::pin::Pin;
 
-use crate::deepcopy::deep_copy_batch_sliced_compact_dictionaries;
+use crate::deepcopy::{CompactedDictCache, deep_copy_batch_sliced_compact_dictionaries};
 
 /// Rechunks a stream of [`RecordBatch`] so that each output batch has
 /// approximately `max_bytes` of array data.
@@ -92,12 +92,17 @@ where
         |mut state| async move {
             // Emit strictly one slice per poll from any oversized pending batch,
             // never pre-materializing all slices into a queue.
-            if let Some((batch, offset)) = state.pending.take() {
-                let (slice, next_offset) =
-                    take_next_slice(&batch, offset, state.max_bytes, state.deep_copy)
-                        .map_err(E::from)?;
+            if let Some((batch, offset, mut dict_cache)) = state.pending.take() {
+                let (slice, next_offset) = take_next_slice(
+                    &batch,
+                    offset,
+                    state.max_bytes,
+                    state.deep_copy,
+                    &mut dict_cache,
+                )
+                .map_err(E::from)?;
                 if next_offset < batch.num_rows() {
-                    state.pending = Some((batch, next_offset));
+                    state.pending = Some((batch, next_offset, dict_cache));
                 }
                 return Ok(Some((slice, state)));
             }
@@ -141,10 +146,12 @@ where
                 return Ok(Some((batch, state)));
             }
 
+            let mut dict_cache = CompactedDictCache::default();
             let (slice, next_offset) =
-                take_next_slice(&batch, 0, state.max_bytes, state.deep_copy).map_err(E::from)?;
+                take_next_slice(&batch, 0, state.max_bytes, state.deep_copy, &mut dict_cache)
+                    .map_err(E::from)?;
             if next_offset < batch.num_rows() {
-                state.pending = Some((batch, next_offset));
+                state.pending = Some((batch, next_offset, dict_cache));
             }
             Ok(Some((slice, state)))
         },
@@ -184,6 +191,7 @@ fn take_next_slice(
     offset: usize,
     max_bytes: usize,
     deep_copy: bool,
+    dict_cache: &mut CompactedDictCache,
 ) -> Result<(RecordBatch, usize), ArrowError> {
     let remaining = batch.num_rows() - offset;
     if remaining <= 1 {
@@ -196,7 +204,7 @@ fn take_next_slice(
             && remaining == 1
             && !should_pass_through_single_row(batch, offset, max_bytes)
         {
-            deep_copy_batch_sliced_compact_dictionaries(&slice, max_bytes)?
+            deep_copy_batch_sliced_compact_dictionaries(&slice, max_bytes, dict_cache)?
         } else {
             slice
         };
@@ -216,8 +224,11 @@ fn take_next_slice(
         if len == 1 && should_pass_through_single_row(batch, offset, max_bytes) {
             return Ok((batch.slice(offset, 1), offset + 1));
         }
-        let copied =
-            deep_copy_batch_sliced_compact_dictionaries(&batch.slice(offset, len), max_bytes)?;
+        let copied = deep_copy_batch_sliced_compact_dictionaries(
+            &batch.slice(offset, len),
+            max_bytes,
+            dict_cache,
+        )?;
         if len == 1 || copied.get_array_memory_size() <= max_bytes {
             return Ok((copied, offset + len));
         }
@@ -585,8 +596,10 @@ fn slice_batch(
     }
     let mut result = Vec::new();
     let mut offset = 0;
+    let mut dict_cache = CompactedDictCache::default();
     while offset < batch.num_rows() {
-        let (slice, next_offset) = take_next_slice(&batch, offset, max_bytes, deep_copy)?;
+        let (slice, next_offset) =
+            take_next_slice(&batch, offset, max_bytes, deep_copy, &mut dict_cache)?;
         result.push(slice);
         offset = next_offset;
     }
@@ -599,7 +612,7 @@ fn slice_batch(
 struct RechunkState<S> {
     input: Pin<Box<S>>,
     accumulated: Vec<RecordBatch>,
-    pending: Option<(RecordBatch, usize)>,
+    pending: Option<(RecordBatch, usize, CompactedDictCache)>,
     acc_bytes: usize,
     done: bool,
     input_schema: SchemaRef,
@@ -1435,6 +1448,374 @@ mod tests {
                 small_chunk.get_array_memory_size() <= 256 * 1024,
                 "{label}: small companion row must be compacted, got {}",
                 small_chunk.get_array_memory_size()
+            );
+        }
+    }
+
+    #[test]
+    fn test_rechunk_deep_copy_compacts_shrinkable_sliced_dictionary_to_fit_cap() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{ArrayRef, BinaryArray, DictionaryArray};
+        use arrow_buffer::{Buffer, OffsetBuffer};
+        use futures::TryStreamExt;
+
+        const CAP: usize = 256 * 1024;
+        const LIVE_LEN: usize = 240 * 1024;
+        const DEAD_LEN: usize = 24 * 1024;
+
+        let mut raw = vec![0xCDu8; LIVE_LEN + DEAD_LEN];
+        raw[..LIVE_LEN].fill(0xABu8);
+        assert_eq!(raw.capacity(), LIVE_LEN + DEAD_LEN);
+        let backing = Buffer::from_vec(raw);
+        assert_eq!(backing.capacity(), LIVE_LEN + DEAD_LEN);
+        let parent: ArrayRef = Arc::new(BinaryArray::new(
+            OffsetBuffer::new(vec![0i32, LIVE_LEN as i32, (LIVE_LEN + DEAD_LEN) as i32].into()),
+            backing,
+            None,
+        ));
+        let sliced_vals = parent.slice(0, 1);
+        assert!(
+            sliced_vals.get_array_memory_size() > CAP
+                && sliced_vals.get_array_memory_size() <= LIVE_LEN + DEAD_LEN + 256,
+            "expected tightly sized ~264 KiB backing buffer, got {}",
+            sliced_vals.get_array_memory_size()
+        );
+        let dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0, 0]), sliced_vals)
+                .unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([("d", dict)]).unwrap();
+        assert!(batch.get_array_memory_size() > CAP);
+
+        let schema = batch.schema();
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(batch)]),
+                schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            chunks.len(),
+            1,
+            "compacting the 24 KiB dead tail should fit both rows in one <= 256 KiB chunk"
+        );
+        assert_eq!(chunks[0].num_rows(), 2);
+        assert!(
+            chunks[0].get_array_memory_size() <= CAP,
+            "compacted dictionary chunk exceeded cap: {} > {CAP}",
+            chunks[0].get_array_memory_size()
+        );
+        let out_dict = chunks[0].column(0).as_dictionary::<Int32Type>();
+        let out_vals = out_dict.values().as_binary::<i32>();
+        assert_eq!(out_vals.len(), 1);
+        assert_eq!(out_vals.value(0), vec![0xABu8; LIVE_LEN].as_slice());
+
+        // Multi-column variant: a dictionary column with small slack whose own
+        // retained size fits under CAP (`160 KiB <= 256 KiB`) alongside a
+        // 100 KiB binary column (`260 KiB > 256 KiB`) must still tighten its
+        // slack so the combined chunk fits under CAP (`240 KiB <= 256 KiB`).
+        const MULTI_LIVE: usize = 140 * 1024;
+        const MULTI_DEAD: usize = 20 * 1024;
+        const COMPANION_LEN: usize = 100 * 1024;
+        let mut multi_raw = vec![0x33u8; MULTI_LIVE + MULTI_DEAD];
+        multi_raw[..MULTI_LIVE].fill(0x22u8);
+        assert_eq!(multi_raw.capacity(), MULTI_LIVE + MULTI_DEAD);
+        let multi_backing = Buffer::from_vec(multi_raw);
+        assert_eq!(multi_backing.capacity(), MULTI_LIVE + MULTI_DEAD);
+        let multi_parent: ArrayRef = Arc::new(BinaryArray::new(
+            OffsetBuffer::new(
+                vec![0i32, MULTI_LIVE as i32, (MULTI_LIVE + MULTI_DEAD) as i32].into(),
+            ),
+            multi_backing,
+            None,
+        ));
+        let multi_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![0]),
+                multi_parent.slice(0, 1),
+            )
+            .unwrap(),
+        );
+        let companion: ArrayRef = Arc::new(BinaryArray::new(
+            OffsetBuffer::new(vec![0i32, COMPANION_LEN as i32].into()),
+            Buffer::from_vec(vec![0x44u8; COMPANION_LEN]),
+            None,
+        ));
+        let multi_batch =
+            RecordBatch::try_from_iter([("d", multi_dict), ("bin", companion)]).unwrap();
+        assert!(multi_batch.get_array_memory_size() > CAP);
+        let multi_schema = multi_batch.schema();
+        let multi_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(multi_batch)]),
+                multi_schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(multi_chunks.len(), 1);
+        assert!(
+            multi_chunks[0].get_array_memory_size() <= CAP,
+            "multi-column slack dictionary chunk exceeded cap: {} > {CAP}",
+            multi_chunks[0].get_array_memory_size()
+        );
+    }
+
+    #[test]
+    fn test_rechunk_deep_copy_shares_tight_dictionary_across_sibling_chunks() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{ArrayRef, BinaryArray, DictionaryArray, StructArray};
+        use arrow_buffer::{Buffer, OffsetBuffer};
+        use arrow_schema::Fields;
+        use futures::TryStreamExt;
+
+        const CAP: usize = 256 * 1024;
+        const DICT_LEN: usize = 240 * 1024;
+        const ROW_BIN_LEN: usize = 12 * 1024;
+        const ROWS: usize = 16;
+
+        let shared_backing = Buffer::from_vec(vec![0x7Au8; DICT_LEN]);
+        let shared_vals: ArrayRef = Arc::new(BinaryArray::new(
+            OffsetBuffer::new(vec![0i32, DICT_LEN as i32].into()),
+            shared_backing,
+            None,
+        ));
+        let shared_ptr = shared_vals.to_data().buffers()[1].as_ptr() as usize;
+        let dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0; ROWS]), shared_vals)
+                .unwrap(),
+        );
+        let payloads: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+            (0..ROWS).map(|i| vec![i as u8; ROW_BIN_LEN]),
+        ));
+        let batch =
+            RecordBatch::try_from_iter([("d", dict.clone()), ("bin", payloads.clone())]).unwrap();
+        let schema = batch.schema();
+
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(batch)]),
+                schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        assert_eq!(chunks.len(), ROWS);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.num_rows(), 1);
+            assert!(
+                chunk.get_array_memory_size() <= CAP,
+                "chunk {idx} exceeded cap: {} > {CAP}",
+                chunk.get_array_memory_size()
+            );
+            let out_dict = chunk.column(0).as_dictionary::<Int32Type>();
+            assert_eq!(
+                out_dict.values().to_data().buffers()[1].as_ptr() as usize,
+                shared_ptr,
+                "chunk {idx}: tightly packed shared dictionary values must stay zero-copy"
+            );
+            assert_eq!(
+                chunk.column(1).as_binary::<i32>().value(0),
+                vec![idx as u8; ROW_BIN_LEN].as_slice()
+            );
+        }
+
+        // Nested Struct<tight_dict, slack_dict> + 12 KiB per-row binary: Pass 2
+        // compacts the slack sibling leaf (2 KiB live + 3 KiB dead -> 2 KiB) so
+        // each chunk fits <= 256 KiB while preserving zero-copy pointer identity
+        // on the tightly packed 240 KiB dictionary leaf across all sibling chunks.
+        const SLACK_LIVE: usize = 2 * 1024;
+        const SLACK_DEAD: usize = 3 * 1024;
+        let mut slack_raw = vec![0x66u8; SLACK_LIVE + SLACK_DEAD];
+        slack_raw[..SLACK_LIVE].fill(0x55u8);
+        assert_eq!(slack_raw.capacity(), SLACK_LIVE + SLACK_DEAD);
+        let slack_parent: ArrayRef = Arc::new(BinaryArray::new(
+            OffsetBuffer::new(
+                vec![0i32, SLACK_LIVE as i32, (SLACK_LIVE + SLACK_DEAD) as i32].into(),
+            ),
+            Buffer::from_vec(slack_raw),
+            None,
+        ));
+        let slack_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![0; ROWS]),
+                slack_parent.slice(0, 1),
+            )
+            .unwrap(),
+        );
+        let nested_struct: ArrayRef = Arc::new(StructArray::new(
+            Fields::from(vec![
+                Field::new("tight", dict.data_type().clone(), false),
+                Field::new("slack", slack_dict.data_type().clone(), false),
+            ]),
+            vec![dict, slack_dict],
+            None,
+        ));
+        let nested_batch =
+            RecordBatch::try_from_iter([("nested", nested_struct), ("bin", payloads)]).unwrap();
+        let nested_schema = nested_batch.schema();
+        let nested_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(nested_batch)]),
+                nested_schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        assert_eq!(nested_chunks.len(), ROWS);
+        let mut compacted_slack_ptr = None;
+        for (idx, chunk) in nested_chunks.iter().enumerate() {
+            assert_eq!(chunk.num_rows(), 1);
+            assert!(
+                chunk.get_array_memory_size() <= CAP,
+                "nested chunk {idx} exceeded cap: {} > {CAP}",
+                chunk.get_array_memory_size()
+            );
+            let st = chunk.column(0).as_struct();
+            let tight_out = st.column(0).as_dictionary::<Int32Type>();
+            assert_eq!(
+                tight_out.values().to_data().buffers()[1].as_ptr() as usize,
+                shared_ptr,
+                "nested chunk {idx}: tight dictionary leaf must keep zero-copy pointer"
+            );
+            let slack_out = st.column(1).as_dictionary::<Int32Type>();
+            assert!(
+                slack_out.values().get_array_memory_size() < SLACK_LIVE + SLACK_DEAD,
+                "nested chunk {idx}: slack dictionary leaf must be compacted"
+            );
+            let slack_ptr = slack_out.values().to_data().buffers()[1].as_ptr() as usize;
+            let expected_slack_ptr = *compacted_slack_ptr.get_or_insert(slack_ptr);
+            assert_eq!(
+                slack_ptr, expected_slack_ptr,
+                "nested chunk {idx}: compacted slack dictionary leaf must be reused across sibling chunks"
+            );
+            assert_eq!(
+                slack_out.values().as_binary::<i32>().value(0),
+                vec![0x55u8; SLACK_LIVE].as_slice()
+            );
+            assert_eq!(
+                chunk.column(1).as_binary::<i32>().value(0),
+                vec![idx as u8; ROW_BIN_LEN].as_slice()
+            );
+        }
+
+        // Shrinkable shared dictionary (`[240 KiB, 24 KiB].slice(0, 1)`) paired
+        // with 12 KiB per-row binary payloads across sibling chunks: compact
+        // once so every chunk fits <= 256 KiB and shares the single compacted
+        // 240 KiB values buffer instead of duplicating 240 KiB per chunk.
+        const DEAD_TAIL: usize = 24 * 1024;
+        let mut shrink_raw = vec![0xCDu8; DICT_LEN + DEAD_TAIL];
+        shrink_raw[..DICT_LEN].fill(0xABu8);
+        assert_eq!(shrink_raw.capacity(), DICT_LEN + DEAD_TAIL);
+        let shrink_parent: ArrayRef = Arc::new(BinaryArray::new(
+            OffsetBuffer::new(vec![0i32, DICT_LEN as i32, (DICT_LEN + DEAD_TAIL) as i32].into()),
+            Buffer::from_vec(shrink_raw),
+            None,
+        ));
+        let shrink_orig_ptr = shrink_parent.to_data().buffers()[1].as_ptr() as usize;
+        let shrink_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![0; ROWS]),
+                shrink_parent.slice(0, 1),
+            )
+            .unwrap(),
+        );
+        let shrink_payloads: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+            (0..ROWS).map(|i| vec![(i as u8).wrapping_add(1); ROW_BIN_LEN]),
+        ));
+        let shrink_batch =
+            RecordBatch::try_from_iter([("d", shrink_dict), ("bin", shrink_payloads)]).unwrap();
+        let shrink_schema = shrink_batch.schema();
+        let shrink_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(shrink_batch)]),
+                shrink_schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+
+        assert_eq!(shrink_chunks.len(), ROWS);
+        let mut compacted_ptr = None;
+        for (idx, chunk) in shrink_chunks.iter().enumerate() {
+            assert_eq!(chunk.num_rows(), 1);
+            assert!(
+                chunk.get_array_memory_size() <= CAP,
+                "shrinkable chunk {idx} exceeded cap: {} > {CAP}",
+                chunk.get_array_memory_size()
+            );
+            let out_dict = chunk.column(0).as_dictionary::<Int32Type>();
+            let out_ptr = out_dict.values().to_data().buffers()[1].as_ptr() as usize;
+            assert_ne!(
+                out_ptr, shrink_orig_ptr,
+                "shrinkable chunk {idx}: 264 KiB backing buffer must be compacted"
+            );
+            let expected_ptr = *compacted_ptr.get_or_insert(out_ptr);
+            assert_eq!(
+                out_ptr, expected_ptr,
+                "shrinkable chunk {idx}: compacted 240 KiB dictionary must be shared across sibling chunks"
+            );
+            assert_eq!(
+                out_dict.values().as_binary::<i32>().value(0),
+                vec![0xABu8; DICT_LEN].as_slice()
+            );
+            assert_eq!(
+                chunk.column(1).as_binary::<i32>().value(0),
+                vec![(idx as u8).wrapping_add(1); ROW_BIN_LEN].as_slice()
+            );
+        }
+
+        // 5. A single-entry primitive dictionary sliced from a 40 KiB
+        // `Int32Array` (where Arrow shrinks `ScalarBuffer::len` to 4 B while
+        // keeping `capacity == 40 KiB`) alongside a 230 KiB binary column must
+        // detect the retained buffer capacity slack and compact within `CAP`.
+        let big_int_parent: ArrayRef = Arc::new(Int32Array::from(vec![7i32; 10 * 1024]));
+        let sliced_int_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![0, 0]),
+                big_int_parent.slice(0, 1),
+            )
+            .unwrap(),
+        );
+        let big_bin_col: ArrayRef = Arc::new(BinaryArray::from_iter_values([
+            vec![0x5Au8; 230 * 1024],
+            vec![0x5Bu8; 230 * 1024],
+        ]));
+        let prim_batch =
+            RecordBatch::try_from_iter([("d", sliced_int_dict), ("bin", big_bin_col)]).unwrap();
+        let prim_schema = prim_batch.schema();
+        let prim_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(prim_batch)]),
+                prim_schema,
+                0,
+                CAP,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(prim_chunks.len(), 2);
+        for (idx, chunk) in prim_chunks.iter().enumerate() {
+            assert_eq!(chunk.num_rows(), 1);
+            assert!(
+                chunk.get_array_memory_size() <= CAP,
+                "primitive sliced-dict chunk {idx} exceeded cap: {} > {CAP}",
+                chunk.get_array_memory_size()
             );
         }
     }

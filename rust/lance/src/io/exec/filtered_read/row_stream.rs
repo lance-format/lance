@@ -632,6 +632,613 @@ enum DictRestorePlan {
     FixedSizeList(Box<Self>),
 }
 
+fn data_type_contains_non_dict_byte_view(dt: &DataType) -> bool {
+    match dt {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::Dictionary(_, _) => false,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => data_type_contains_non_dict_byte_view(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_non_dict_byte_view(f.data_type())),
+        _ => false,
+    }
+}
+
+/// O(1)-per-row logical materialized bytes of non-dictionary (row-proportional)
+/// buffers across `start..end`. Dictionary value buffers are excluded because
+/// Arrow `take` / `filter` shares them zero-copy via `Arc::clone`.
+fn row_proportional_array_range_bytes(array: &dyn Array, start: usize, end: usize) -> usize {
+    let len = end.saturating_sub(start);
+    if len == 0 {
+        return 0;
+    }
+    match array.data_type() {
+        DataType::Binary => {
+            let offs = array.as_binary::<i32>().value_offsets();
+            (offs[end] - offs[start]).max(0) as usize + len.saturating_mul(4)
+        }
+        DataType::LargeBinary => {
+            let offs = array.as_binary::<i64>().value_offsets();
+            (offs[end] - offs[start]).max(0) as usize + len.saturating_mul(8)
+        }
+        DataType::Utf8 => {
+            let offs = array.as_string::<i32>().value_offsets();
+            (offs[end] - offs[start]).max(0) as usize + len.saturating_mul(4)
+        }
+        DataType::LargeUtf8 => {
+            let offs = array.as_string::<i64>().value_offsets();
+            (offs[end] - offs[start]).max(0) as usize + len.saturating_mul(8)
+        }
+        DataType::BinaryView => {
+            let view = array.as_binary_view();
+            (start..end).fold(0usize, |acc, r| {
+                let payload = if view.is_valid(r) {
+                    let n = view.value(r).len();
+                    if n > 12 { n } else { 0 }
+                } else {
+                    0
+                };
+                acc.saturating_add(16).saturating_add(payload)
+            })
+        }
+        DataType::Utf8View => {
+            let view = array.as_string_view();
+            (start..end).fold(0usize, |acc, r| {
+                let payload = if view.is_valid(r) {
+                    let n = view.value(r).len();
+                    if n > 12 { n } else { 0 }
+                } else {
+                    0
+                };
+                acc.saturating_add(16).saturating_add(payload)
+            })
+        }
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let offs = list.value_offsets();
+            len.saturating_mul(4)
+                .saturating_add(row_proportional_array_range_bytes(
+                    list.values().as_ref(),
+                    offs[start] as usize,
+                    offs[end] as usize,
+                ))
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let offs = list.value_offsets();
+            len.saturating_mul(8)
+                .saturating_add(row_proportional_array_range_bytes(
+                    list.values().as_ref(),
+                    offs[start] as usize,
+                    offs[end] as usize,
+                ))
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offs = map.value_offsets();
+            len.saturating_mul(4)
+                .saturating_add(row_proportional_array_range_bytes(
+                    map.entries(),
+                    offs[start] as usize,
+                    offs[end] as usize,
+                ))
+        }
+        DataType::FixedSizeList(_, size) => {
+            let fsl = array.as_fixed_size_list();
+            let w = (*size).max(0) as usize;
+            let base = fsl.offset();
+            row_proportional_array_range_bytes(
+                fsl.values().as_ref(),
+                base.saturating_add(start).saturating_mul(w),
+                base.saturating_add(end).saturating_mul(w),
+            )
+        }
+        DataType::Struct(_) => {
+            let st = array.as_struct();
+            st.columns().iter().fold(0usize, |acc, col| {
+                let (cs, ce) = if col.len() == st.len() {
+                    (start, end)
+                } else {
+                    (st.offset() + start, st.offset() + end)
+                };
+                acc.saturating_add(row_proportional_array_range_bytes(col.as_ref(), cs, ce))
+            })
+        }
+        DataType::Dictionary(key_type, _) => {
+            len.saturating_mul(key_type.byte_width_opt().unwrap_or(4))
+        }
+        DataType::FixedSizeBinary(w) => len.saturating_mul((*w).max(0) as usize),
+        DataType::Boolean => len.div_ceil(8),
+        dt => dt.byte_width_opt().map_or_else(
+            || {
+                array
+                    .get_array_memory_size()
+                    .div_ceil(array.len().max(1))
+                    .saturating_mul(len)
+            },
+            |bw| len.saturating_mul(bw),
+        ),
+    }
+}
+
+fn row_proportional_batch_memory_size(batch: &RecordBatch) -> usize {
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| data_type_contains_dictionary(f.data_type()))
+    {
+        return batch.get_array_memory_size();
+    }
+    batch
+        .columns()
+        .iter()
+        .zip(schema.fields().iter())
+        .map(|(col, field)| {
+            if data_type_contains_dictionary(field.data_type()) {
+                strip_array_dictionary_values(col, field)
+                    .0
+                    .get_array_memory_size()
+            } else {
+                col.get_array_memory_size()
+            }
+        })
+        .sum()
+}
+
+fn surviving_rows_materialized_bytes(batch: &RecordBatch, rows: &[usize]) -> usize {
+    batch.columns().iter().fold(0usize, |acc, col| {
+        let col_bytes = rows.iter().fold(0usize, |cacc, &r| {
+            cacc.saturating_add(row_proportional_array_range_bytes(col.as_ref(), r, r + 1))
+        });
+        acc.saturating_add(col_bytes)
+    })
+}
+
+/// Returns `true` when compacting `carried` to only `surviving_rows` reclaims
+/// more than 75% of its row-proportional backing memory even after extrapolating
+/// across the original un-sliced input batch (`source_input_rows`).
+///
+/// Extrapolating by `parent_rows / carried.num_rows()` separates:
+/// - **Collectively retained all-live slices**: e.g., a 64 x 4 MiB all-live
+///   input batch sliced by `take_pending` / `unit_cut` into 8-row sub-batches
+///   (`surviving = 32 MiB`, `parent_rows = 64`, `carried.num_rows() = 8` ->
+///   `extrapolated = 256 MiB`, `4 * 256 < 256` is `false` -> zero-copy sharing).
+/// - **Sparse dead-parent survivors**: e.g., `[8 MiB stale, 32 B live]` whether
+///   processed together (`batch_size = 512`) or sliced one row at a time
+///   (`batch_size = 1`, `surviving = 32 B`, `parent_rows = 2`,
+///   `carried.num_rows() = 1` -> `extrapolated = 64 B`, `4 * 64 < 8 MiB` is
+///   `true` -> compacts and drops the dead 8 MiB parent).
+fn should_compact_sparse_carried(
+    carried: &RecordBatch,
+    surviving_rows: &[usize],
+    pre_filter_rows: usize,
+    source_input_rows: usize,
+) -> bool {
+    if carried.num_columns() == 0 || surviving_rows.is_empty() {
+        return false;
+    }
+    let retained = row_proportional_batch_memory_size(carried);
+    let surviving = surviving_rows_materialized_bytes(carried, surviving_rows);
+    let denom_rows = pre_filter_rows.max(carried.num_rows()).max(1);
+    let parent_rows = source_input_rows.max(denom_rows);
+    let extrapolated = surviving.saturating_mul(parent_rows) / denom_rows;
+    extrapolated.saturating_mul(4) < retained
+}
+
+fn sparse_carried_check_limit(
+    scan_budget: Option<&ScanBudget>,
+    batch_size_bytes: Option<u64>,
+) -> usize {
+    let coalesce = scan_budget.map(max_row_stream_coalesce_bytes);
+    let byte_cap = batch_size_bytes
+        .map(|budget| usize::try_from(budget.saturating_mul(2)).unwrap_or(usize::MAX));
+    match (coalesce, byte_cap) {
+        (Some(c), Some(b)) => c.min(b),
+        (Some(c), None) => c,
+        (None, Some(b)) => b,
+        (None, None) => usize::MAX,
+    }
+}
+
+fn trim_nulls(nulls: Option<&arrow_buffer::NullBuffer>) -> Option<arrow_buffer::NullBuffer> {
+    nulls.map(|n| arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::from_iter(n.iter())))
+}
+
+/// Compacts a `GenericByteViewArray` using the exact payload comparison from
+/// `lance_arrow::deepcopy::sliced_extra_bytes` (`total_buffer_bytes_used() < retained_data`),
+/// avoiding `get_array_memory_size()` struct-overhead false positives that
+/// would otherwise call `.gc()` on tightly packed shared payloads.
+fn compact_byte_view_array<T: arrow_array::types::ByteViewType + ?Sized>(
+    array: &ArrayRef,
+    view: &arrow_array::GenericByteViewArray<T>,
+) -> ArrayRef {
+    let retained_len: usize = view.data_buffers().iter().map(|b| b.len()).sum();
+    let retained_cap: usize = view.data_buffers().iter().map(|b| b.capacity()).sum();
+    let used_data = view.total_buffer_bytes_used();
+    let min_needed_cap = used_data.saturating_add(view.data_buffers().len().saturating_mul(63));
+    let gc_view = ((retained_len > 0 && used_data < retained_len)
+        || (retained_cap > 0 && min_needed_cap < retained_cap))
+        .then(|| view.gc());
+    let current = gc_view.as_ref().unwrap_or(view);
+    let used_views = current.len().saturating_mul(16);
+    let retained_views = current.views().inner().capacity();
+    if retained_views > used_views.saturating_mul(4).saturating_add(4096) {
+        // SAFETY: `current` is already a valid `GenericByteViewArray<T>`;
+        // copying its sliced views descriptor slice while cloning
+        // `data_buffers` zero-copy preserves every UTF-8, offset, and length
+        // invariant.
+        return Arc::new(unsafe {
+            arrow_array::GenericByteViewArray::<T>::new_unchecked(
+                arrow_buffer::ScalarBuffer::from(current.views().to_vec()),
+                current.data_buffers().to_vec(),
+                trim_nulls(current.nulls()),
+            )
+        });
+    }
+    match gc_view {
+        Some(gc) => Arc::new(gc),
+        None => Arc::clone(array),
+    }
+}
+
+/// Garbage-collects `Utf8View` / `BinaryView` buffers only when doing so
+/// strictly shrinks retained payload bytes (avoiding `.gc()` amplification on
+/// tightly packed or shared backing buffers).
+fn compact_byte_views_if_smaller(array: &ArrayRef) -> ArrayRef {
+    if !data_type_contains_non_dict_byte_view(array.data_type()) {
+        return Arc::clone(array);
+    }
+    match array.data_type() {
+        DataType::Utf8View => compact_byte_view_array(array, array.as_string_view()),
+        DataType::BinaryView => compact_byte_view_array(array, array.as_binary_view()),
+        DataType::Struct(fields) => {
+            let st = array.as_struct();
+            if fields.is_empty() {
+                return Arc::new(arrow_array::StructArray::new_empty_fields(
+                    st.len(),
+                    trim_nulls(st.nulls()),
+                ));
+            }
+            let cols = st
+                .columns()
+                .iter()
+                .map(|col| {
+                    let aligned = if col.len() == st.len() {
+                        Arc::clone(col)
+                    } else {
+                        col.slice(st.offset(), st.len())
+                    };
+                    compact_byte_views_if_smaller(&aligned)
+                })
+                .collect();
+            Arc::new(arrow_array::StructArray::new(
+                fields.clone(),
+                cols,
+                trim_nulls(st.nulls()),
+            ))
+        }
+        DataType::List(field) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[list.len()] as usize;
+            let rebased = arrow_buffer::OffsetBuffer::<i32>::from_lengths(list.offsets().lengths());
+            let child = list.values().slice(first, last - first);
+            let compacted = compact_byte_views_if_smaller(&child);
+            Arc::new(arrow_array::GenericListArray::<i32>::new(
+                Arc::clone(field),
+                rebased,
+                compacted,
+                trim_nulls(list.nulls()),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[list.len()] as usize;
+            let rebased = arrow_buffer::OffsetBuffer::<i64>::from_lengths(list.offsets().lengths());
+            let child = list.values().slice(first, last - first);
+            let compacted = compact_byte_views_if_smaller(&child);
+            Arc::new(arrow_array::GenericListArray::<i64>::new(
+                Arc::clone(field),
+                rebased,
+                compacted,
+                trim_nulls(list.nulls()),
+            ))
+        }
+        DataType::ListView(field) => {
+            let list = array.as_list_view::<i32>();
+            let compacted = compact_byte_views_if_smaller(list.values());
+            Arc::new(arrow_array::GenericListViewArray::<i32>::new(
+                Arc::clone(field),
+                list.offsets().clone(),
+                list.sizes().clone(),
+                compacted,
+                trim_nulls(list.nulls()),
+            ))
+        }
+        DataType::LargeListView(field) => {
+            let list = array.as_list_view::<i64>();
+            let compacted = compact_byte_views_if_smaller(list.values());
+            Arc::new(arrow_array::GenericListViewArray::<i64>::new(
+                Arc::clone(field),
+                list.offsets().clone(),
+                list.sizes().clone(),
+                compacted,
+                trim_nulls(list.nulls()),
+            ))
+        }
+        DataType::Map(field, ordered) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[map.len()] as usize;
+            let rebased = arrow_buffer::OffsetBuffer::<i32>::from_lengths(map.offsets().lengths());
+            let entries: ArrayRef = Arc::new(map.entries().slice(first, last - first));
+            let compacted = compact_byte_views_if_smaller(&entries);
+            Arc::new(arrow_array::MapArray::new(
+                Arc::clone(field),
+                rebased,
+                compacted.as_struct().clone(),
+                trim_nulls(map.nulls()),
+                *ordered,
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let fsl = array.as_fixed_size_list();
+            let width = (*size).max(0) as usize;
+            let start = fsl.offset().saturating_mul(width);
+            let len = fsl.len().saturating_mul(width);
+            let trimmed = fsl.values().slice(start, len);
+            let compacted = compact_byte_views_if_smaller(&trimmed);
+            Arc::new(arrow_array::FixedSizeListArray::new(
+                Arc::clone(field),
+                *size,
+                compacted,
+                trim_nulls(fsl.nulls()),
+            ))
+        }
+        _ => Arc::clone(array),
+    }
+}
+
+/// Deep-copies a sliced non-dictionary array to drop dead parent buffers while
+/// avoiding both Arrow's `take_list` capacity preallocation on sliced lists and
+/// `.gc()` memory amplification on shared `Utf8View` / `BinaryView` buffers.
+fn compact_sliced_non_dict_array(array: &ArrayRef) -> ArrayRef {
+    match array.data_type() {
+        DataType::Utf8View | DataType::BinaryView => compact_byte_views_if_smaller(array),
+        DataType::List(field) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[list.len()] as usize;
+            let rebased = arrow_buffer::OffsetBuffer::<i32>::from_lengths(list.offsets().lengths());
+            let child = list.values().slice(first, last - first);
+            let compacted = compact_sliced_non_dict_array(&child);
+            Arc::new(arrow_array::GenericListArray::<i32>::new(
+                Arc::clone(field),
+                rebased,
+                compacted,
+                trim_nulls(list.nulls()),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[list.len()] as usize;
+            let rebased = arrow_buffer::OffsetBuffer::<i64>::from_lengths(list.offsets().lengths());
+            let child = list.values().slice(first, last - first);
+            let compacted = compact_sliced_non_dict_array(&child);
+            Arc::new(arrow_array::GenericListArray::<i64>::new(
+                Arc::clone(field),
+                rebased,
+                compacted,
+                trim_nulls(list.nulls()),
+            ))
+        }
+        DataType::Map(field, ordered) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[map.len()] as usize;
+            let rebased = arrow_buffer::OffsetBuffer::<i32>::from_lengths(map.offsets().lengths());
+            let entries: ArrayRef = Arc::new(map.entries().slice(first, last - first));
+            let compacted = compact_sliced_non_dict_array(&entries);
+            Arc::new(arrow_array::MapArray::new(
+                Arc::clone(field),
+                rebased,
+                compacted.as_struct().clone(),
+                trim_nulls(map.nulls()),
+                *ordered,
+            ))
+        }
+        DataType::Struct(fields) if data_type_contains_non_dict_byte_view(array.data_type()) => {
+            let st = array.as_struct();
+            if fields.is_empty() {
+                return Arc::new(arrow_array::StructArray::new_empty_fields(
+                    st.len(),
+                    trim_nulls(st.nulls()),
+                ));
+            }
+            let cols = st
+                .columns()
+                .iter()
+                .map(|col| {
+                    let aligned = if col.len() == st.len() {
+                        Arc::clone(col)
+                    } else {
+                        col.slice(st.offset(), st.len())
+                    };
+                    compact_sliced_non_dict_array(&aligned)
+                })
+                .collect();
+            Arc::new(arrow_array::StructArray::new(
+                fields.clone(),
+                cols,
+                trim_nulls(st.nulls()),
+            ))
+        }
+        DataType::FixedSizeList(field, size)
+            if data_type_contains_non_dict_byte_view(array.data_type()) =>
+        {
+            let fsl = array.as_fixed_size_list();
+            let width = (*size).max(0) as usize;
+            let start = fsl.offset().saturating_mul(width);
+            let len = fsl.len().saturating_mul(width);
+            let trimmed = fsl.values().slice(start, len);
+            let compacted = compact_sliced_non_dict_array(&trimmed);
+            Arc::new(arrow_array::FixedSizeListArray::new(
+                Arc::clone(field),
+                *size,
+                compacted,
+                trim_nulls(fsl.nulls()),
+            ))
+        }
+        dt if data_type_contains_non_dict_byte_view(dt) => compact_byte_views_if_smaller(array),
+        _ => lance_arrow::deepcopy::deep_copy_array_sliced(array.as_ref()),
+    }
+}
+
+fn compact_sliced_batch(batch: &RecordBatch) -> DataFusionResult<RecordBatch> {
+    let schema = batch.schema();
+    let cols = batch
+        .columns()
+        .iter()
+        .map(compact_sliced_non_dict_array)
+        .collect();
+    Ok(RecordBatch::try_new_with_options(
+        schema,
+        cols,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+fn compact_carried_rows(
+    batch: &RecordBatch,
+    indices: &UInt32Array,
+) -> DataFusionResult<RecordBatch> {
+    if indices.is_empty() {
+        return Ok(RecordBatch::new_empty(batch.schema()));
+    }
+    // Detach any dictionary values once up front so run-by-run compaction and
+    // `concat` never copy shared dictionary value buffers.
+    let orig_schema = batch.schema();
+    let has_dict = orig_schema
+        .fields()
+        .iter()
+        .any(|f| data_type_contains_dictionary(f.data_type()));
+    let (work_batch, dict_plans) = if has_dict {
+        let mut stripped_fields = Vec::with_capacity(batch.num_columns());
+        let mut stripped_cols = Vec::with_capacity(batch.num_columns());
+        let mut plans = Vec::with_capacity(batch.num_columns());
+        for (col, field) in batch.columns().iter().zip(orig_schema.fields().iter()) {
+            let (stripped_col, stripped_field, plan) = strip_array_dictionary_values(col, field);
+            stripped_cols.push(stripped_col);
+            stripped_fields.push(stripped_field);
+            plans.push(plan);
+        }
+        let stripped_schema = Arc::new(ArrowSchema::new_with_metadata(
+            stripped_fields,
+            orig_schema.metadata().clone(),
+        ));
+        let stripped_batch = RecordBatch::try_new_with_options(
+            stripped_schema,
+            stripped_cols,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )?;
+        (stripped_batch, Some(plans))
+    } else {
+        (batch.clone(), None)
+    };
+
+    let compacted_work = if indices.null_count() == 0 {
+        let vals = indices.values();
+        let runs = contiguous_ascending_runs(vals);
+        if runs.len() == 1 {
+            let run = &runs[0];
+            let start = vals[run.start] as usize;
+            compact_sliced_batch(&work_batch.slice(start, run.len()))?
+        } else {
+            // Compact each contiguous ascending run independently before
+            // concatenating, avoiding Arrow 59's `take_list` preallocation
+            // (`values.len() / list.len() * indices.len()`) on sparse
+            // noncontiguous survivors such as `[32 B live, 256 MiB stale, 32 B live]`.
+            // Top-level ByteView columns use `take` + guarded compaction so
+            // shared `data_buffers` are never duplicated across runs.
+            let work_schema = work_batch.schema();
+            let mut out_cols = Vec::with_capacity(work_batch.num_columns());
+            for col in work_batch.columns() {
+                if matches!(col.data_type(), DataType::Utf8View | DataType::BinaryView) {
+                    let taken = arrow_select::take::take(col.as_ref(), indices, None)?;
+                    out_cols.push(compact_byte_views_if_smaller(&taken));
+                } else {
+                    let mut pieces = Vec::with_capacity(runs.len());
+                    for run in &runs {
+                        let start = vals[run.start] as usize;
+                        let sliced_col = col.slice(start, run.len());
+                        pieces.push(compact_sliced_non_dict_array(&sliced_col));
+                    }
+                    let piece_refs: Vec<&dyn Array> = pieces.iter().map(|a| a.as_ref()).collect();
+                    out_cols.push(arrow_select::concat::concat(&piece_refs)?);
+                }
+            }
+            RecordBatch::try_new_with_options(
+                work_schema,
+                out_cols,
+                &RecordBatchOptions::new().with_row_count(Some(indices.len())),
+            )?
+        }
+    } else {
+        let taken = arrow_select::take::take_record_batch(&work_batch, indices)?;
+        let work_schema = taken.schema();
+        let cols = taken
+            .columns()
+            .iter()
+            .zip(work_schema.fields().iter())
+            .map(|(col, field)| {
+                if data_type_contains_non_dict_byte_view(field.data_type()) {
+                    compact_byte_views_if_smaller(col)
+                } else {
+                    col.clone()
+                }
+            })
+            .collect();
+        RecordBatch::try_new_with_options(
+            work_schema,
+            cols,
+            &RecordBatchOptions::new().with_row_count(Some(taken.num_rows())),
+        )?
+    };
+
+    if let Some(plans) = dict_plans {
+        let mut restored_cols = Vec::with_capacity(compacted_work.num_columns());
+        for ((col, orig_field), plan) in compacted_work
+            .columns()
+            .iter()
+            .zip(orig_schema.fields().iter())
+            .zip(plans.iter())
+        {
+            restored_cols.push(restore_array_dictionary_values(col, orig_field, plan)?);
+        }
+        Ok(RecordBatch::try_new_with_options(
+            orig_schema,
+            restored_cols,
+            &RecordBatchOptions::new().with_row_count(Some(compacted_work.num_rows())),
+        )?)
+    } else {
+        Ok(compacted_work)
+    }
+}
+
 fn data_type_contains_dictionary(dt: &DataType) -> bool {
     match dt {
         DataType::Dictionary(_, _) => true,
@@ -1034,7 +1641,10 @@ fn split_materialized_batch_stream(
     }
     let max_bytes = usize::try_from(budget.saturating_mul(2)).unwrap_or(usize::MAX);
     // An indivisible single-row batch passes through without copying, avoiding
-    // 2x OOM on oversized single rows.
+    // 2x OOM on oversized single rows and on all-live permuted wide carried
+    // batches whose sibling slices collectively share one parent buffer (sparse
+    // dead-parent survivors are compacted at the batch survival boundary before
+    // reaching this stream).
     if batch.num_rows() == 1 {
         let passthrough = reservations.into_iter().fold(
             MaterializedBlobBatch::unreserved(batch),
@@ -1347,12 +1957,14 @@ impl RowStreamRead {
         let pieces =
             self.concat_read_batches(&prepared.output_schema, prepared.batch, read_batches)?;
         let max_multiplicity = prepared.max_multiplicity;
+        let source_input_rows = prepared.source_input_rows;
         Ok(futures::stream::iter(pieces.into_iter().map(Ok))
             .and_then(move |(batch, read_data)| {
                 future::ready(self.clone().attach_columns_stream(
                     batch,
                     read_data,
                     max_multiplicity,
+                    source_input_rows,
                 ))
             })
             .try_flatten()
@@ -1396,6 +2008,7 @@ impl RowStreamRead {
         batch: RecordBatch,
         read_data: MaterializedBlobBatch,
         max_multiplicity: u64,
+        source_input_rows: usize,
     ) -> DataFusionResult<BoxStream<'static, DataFusionResult<MaterializedBlobBatch>>> {
         let batch_size_bytes = self
             .source
@@ -1414,6 +2027,8 @@ impl RowStreamRead {
             .scan_budget
             .as_ref()
             .is_some_and(|sb| carried_bytes > max_row_stream_coalesce_bytes(sb));
+        let needs_sparse_check =
+            carried_bytes > sparse_carried_check_limit(self.scan_budget.as_ref(), batch_size_bytes);
         // For unique-key batches without wide carried filtering, keep the fast
         // direct path (which already merges carried columns zero-copy when all
         // keys are live).
@@ -1428,7 +2043,81 @@ impl RowStreamRead {
             .clone()
             .filter(|_| max_multiplicity > 1 || unique_needs_zero_copy_filter)
         else {
+            let input_rows = batch.num_rows();
+            let batch = if needs_sparse_check && input_rows > 0 {
+                let carried_preview = batch.project_by_schema(&self.carried_schema)?;
+                let all_rows: Vec<usize> = (0..input_rows).collect();
+                if should_compact_sparse_carried(
+                    &carried_preview,
+                    &all_rows,
+                    input_rows,
+                    source_input_rows,
+                ) {
+                    let take_idx = UInt32Array::from_iter_values(0..input_rows as u32);
+                    compact_carried_rows(&batch, &take_idx)?
+                } else {
+                    batch
+                }
+            } else {
+                batch
+            };
             let attached = self.attach_columns(batch, read_data)?;
+            // Only compact ByteView buffers after `attach_columns` when
+            // `filter_record_batch` actually dropped rows AND the surviving
+            // carried slice is sparse relative to the parent backing buffer
+            // (using pre-filter `input_rows` as the extrapolation denominator
+            // so 1 survivor out of 128 distinct 32 KiB views is not
+            // extrapolated back to 4 MiB, while preserving zero-copy sharing
+            // on collectively live batches).
+            let attached = if needs_sparse_check
+                && attached.batch().num_rows() > 0
+                && attached.batch().num_rows() < input_rows
+                && self
+                    .carried_schema
+                    .fields()
+                    .iter()
+                    .any(|f| data_type_contains_non_dict_byte_view(f.data_type()))
+            {
+                let attached_carried = attached
+                    .batch()
+                    .project_by_schema(self.carried_schema.as_ref())?;
+                let surviving_rows: Vec<usize> = (0..attached_carried.num_rows()).collect();
+                if should_compact_sparse_carried(
+                    &attached_carried,
+                    &surviving_rows,
+                    input_rows,
+                    source_input_rows,
+                ) {
+                    drop(attached_carried);
+                    let (b, reservations) = attached.into_parts();
+                    let schema = b.schema();
+                    let cols = b
+                        .columns()
+                        .iter()
+                        .zip(schema.fields().iter())
+                        .map(|(col, field)| {
+                            if data_type_contains_non_dict_byte_view(field.data_type()) {
+                                compact_byte_views_if_smaller(col)
+                            } else {
+                                col.clone()
+                            }
+                        })
+                        .collect();
+                    let compacted = RecordBatch::try_new_with_options(
+                        schema,
+                        cols,
+                        &RecordBatchOptions::new().with_row_count(Some(b.num_rows())),
+                    )?;
+                    reservations.into_iter().fold(
+                        MaterializedBlobBatch::unreserved(compacted),
+                        MaterializedBlobBatch::with_reservation,
+                    )
+                } else {
+                    attached
+                }
+            } else {
+                attached
+            };
             let this = self;
             return Ok(futures::stream::once(async move {
                 let materialized = this.materialize_attached_batch(attached).await?;
@@ -1457,50 +2146,70 @@ impl RowStreamRead {
                 .any(|key| !key_to_index.contains_key(key));
 
         // When carried columns are oversized and null/stale rows are present,
-        // avoid `filter_record_batch(&batch, &matched)` (which copies the full
-        // carried payload) for BOTH unique-key and repeated-key paths by
-        // slicing maximal contiguous live input runs zero-copy.
-        let (batch, live_runs, all_indices) = if needs_filter && wide_carried {
-            let mut runs: Vec<Range<usize>> = Vec::new();
-            let mut indices: Vec<u32> = Vec::new();
-            let mut run_start: Option<usize> = None;
-            for (row_idx, key_opt) in keys.iter().enumerate() {
-                if let Some(read_idx) = key_opt.and_then(|k| key_to_index.get(&k).copied()) {
-                    if run_start.is_none() {
-                        run_start = Some(row_idx);
+        // decide once at the batch survival boundary whether to compact sparse
+        // survivors (reclaiming > 75% dead parent memory) or slice maximal
+        // contiguous live runs zero-copy (avoiding 2x OOM duplication on
+        // predominantly live wide carried batches).
+        let (batch, live_runs, all_indices) =
+            if needs_filter && (wide_carried || needs_sparse_check) {
+                let mut runs: Vec<Range<usize>> = Vec::new();
+                let mut indices: Vec<u32> = Vec::new();
+                let mut live_rows: Vec<usize> = Vec::new();
+                let mut run_start: Option<usize> = None;
+                for (row_idx, key_opt) in keys.iter().enumerate() {
+                    if let Some(read_idx) = key_opt.and_then(|k| key_to_index.get(&k).copied()) {
+                        if run_start.is_none() {
+                            run_start = Some(row_idx);
+                        }
+                        live_rows.push(row_idx);
+                        indices.push(read_idx);
+                    } else if let Some(start) = run_start.take() {
+                        runs.push(start..row_idx);
                     }
-                    indices.push(read_idx);
-                } else if let Some(start) = run_start.take() {
-                    runs.push(start..row_idx);
                 }
-            }
-            if let Some(start) = run_start {
-                runs.push(start..batch.num_rows());
-            }
-            (batch, runs, indices)
-        } else if needs_filter {
-            let matched: BooleanArray = keys
-                .iter()
-                .map(|key| key.map(|key| key_to_index.contains_key(&key)))
-                .collect();
-            let filtered_keys = arrow::compute::filter(keys, &matched)?
-                .as_primitive::<UInt64Type>()
-                .clone();
-            let filtered_batch = arrow::compute::filter_record_batch(&batch, &matched)?;
-            let indices: Vec<u32> = filtered_keys
-                .values()
-                .iter()
-                .map(|key| key_to_index[key])
-                .collect();
-            let n = filtered_batch.num_rows();
-            let runs = if n > 0 { vec![0..n] } else { Vec::new() };
-            (filtered_batch, runs, indices)
-        } else {
-            let indices: Vec<u32> = keys.values().iter().map(|key| key_to_index[key]).collect();
-            let n = batch.num_rows();
-            let runs = if n > 0 { vec![0..n] } else { Vec::new() };
-            (batch, runs, indices)
-        };
+                if let Some(start) = run_start {
+                    runs.push(start..batch.num_rows());
+                }
+                let carried_preview = batch.project_by_schema(&self.carried_schema)?;
+                if should_compact_sparse_carried(
+                    &carried_preview,
+                    &live_rows,
+                    batch.num_rows(),
+                    source_input_rows,
+                ) {
+                    drop(carried_preview);
+                    let take_idx =
+                        UInt32Array::from_iter_values(live_rows.iter().map(|&row| row as u32));
+                    let compacted = compact_carried_rows(&batch, &take_idx)?;
+                    let n = compacted.num_rows();
+                    (compacted, vec![0..n], indices)
+                } else {
+                    drop(carried_preview);
+                    (batch, runs, indices)
+                }
+            } else if needs_filter {
+                let matched: BooleanArray = keys
+                    .iter()
+                    .map(|key| key.map(|key| key_to_index.contains_key(&key)))
+                    .collect();
+                let filtered_keys = arrow::compute::filter(keys, &matched)?
+                    .as_primitive::<UInt64Type>()
+                    .clone();
+                let filtered_batch = arrow::compute::filter_record_batch(&batch, &matched)?;
+                let indices: Vec<u32> = filtered_keys
+                    .values()
+                    .iter()
+                    .map(|key| key_to_index[key])
+                    .collect();
+                let n = filtered_batch.num_rows();
+                let runs = if n > 0 { vec![0..n] } else { Vec::new() };
+                (filtered_batch, runs, indices)
+            } else {
+                let indices: Vec<u32> = keys.values().iter().map(|key| key_to_index[key]).collect();
+                let n = batch.num_rows();
+                let runs = if n > 0 { vec![0..n] } else { Vec::new() };
+                (batch, runs, indices)
+            };
         if all_indices.is_empty() {
             drop(read_data);
             return Ok(
@@ -1718,7 +2427,7 @@ impl RowStreamRead {
             return Ok(futures::stream::empty().boxed());
         }
         let keys = self.key_array(&prepared.batch, "input")?;
-        let positions: HashMap<u64, u32> = keys
+        let mut positions: HashMap<u64, u32> = keys
             .iter()
             .enumerate()
             .filter_map(|(i, key)| key.map(|key| (key, i as u32)))
@@ -1728,19 +2437,66 @@ impl RowStreamRead {
                 .execute_prepared_batch(prepared, unit_admission, decode_parallelism)
                 .await;
         }
-        let carried = prepared
+        let mut carried = prepared
             .batch
             .project_by_schema(self.carried_schema.as_ref())?;
-        let wide_carried = carried.num_columns() > 0
-            && self.scan_budget.as_ref().is_some_and(|sb| {
-                carried.get_array_memory_size() > max_row_stream_coalesce_bytes(sb)
-            });
         let budget = self
             .source
             .read_options
             .file_reader_options
             .as_ref()
             .and_then(|o| o.batch_size_bytes);
+        let max_coalesce = self.scan_budget.as_ref().map(max_row_stream_coalesce_bytes);
+        let sparse_limit = sparse_carried_check_limit(self.scan_budget.as_ref(), budget);
+        let mut wide_carried = carried.num_columns() > 0
+            && max_coalesce.is_some_and(|limit| carried.get_array_memory_size() > limit);
+        let mut needs_sparse_check =
+            carried.num_columns() > 0 && carried.get_array_memory_size() > sparse_limit;
+        let source_input_rows = prepared.source_input_rows;
+        let physical_address_keys =
+            self.source.key_column == ROW_ADDR || !self.dataset.manifest.uses_stable_row_ids();
+        if needs_sparse_check && physical_address_keys {
+            let frag_lookup: HashMap<u32, &OpenedFragmentRead> = prepared
+                .fragments
+                .iter()
+                .map(|frag| (frag.fragment_id(), frag.as_ref()))
+                .collect();
+            let mut live_positions = Vec::new();
+            let mut live_keys = Vec::new();
+            for (pos, key_opt) in keys.iter().enumerate() {
+                if let Some(key) = key_opt {
+                    let addr = lance_core::utils::address::RowAddress::from(key);
+                    if frag_lookup
+                        .get(&addr.fragment_id())
+                        .is_some_and(|frag| frag.contains_planned_row(u64::from(addr.row_offset())))
+                    {
+                        live_positions.push(pos);
+                        live_keys.push(key);
+                    }
+                }
+            }
+            if should_compact_sparse_carried(
+                &carried,
+                &live_positions,
+                carried.num_rows(),
+                source_input_rows,
+            ) {
+                let take_idx =
+                    UInt32Array::from_iter_values(live_positions.iter().map(|&pos| pos as u32));
+                carried = compact_carried_rows(&carried, &take_idx)?;
+                positions = live_keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(new_pos, key)| (key, new_pos as u32))
+                    .collect();
+                wide_carried = carried.num_columns() > 0
+                    && max_coalesce.is_some_and(|limit| carried.get_array_memory_size() > limit);
+                needs_sparse_check =
+                    carried.num_columns() > 0 && carried.get_array_memory_size() > sparse_limit;
+            }
+        }
+        let prepared_rows = prepared.rows;
+        drop(prepared.batch);
         let task_stream = FilteredReadStream::budgeted_prepared_whole_read_stream(
             prepared.fragments,
             prepared.rows,
@@ -1779,7 +2535,27 @@ impl RowStreamRead {
                     let payload = part
                         .batch()
                         .project_by_schema(self.source.new_fields_schema.as_ref())?;
-                    if wide_carried {
+                    // Under stable row IDs, exact surviving positions are only
+                    // known once decoded; check whether the batch's extrapolated
+                    // surviving rows are sparse before deciding between zero-copy
+                    // runs and compacting this part's carried slice (including
+                    // when `take_pending` sliced the parent down to 1 live row
+                    // or when `batch_size_bytes` is tighter than `max_coalesce`).
+                    let stable_sparse_survivor =
+                        needs_sparse_check && !physical_address_keys && !indices.is_empty() && {
+                            let part_rows: Vec<usize> =
+                                indices.iter().map(|&idx| idx as usize).collect();
+                            let part_bytes =
+                                surviving_rows_materialized_bytes(&carried, &part_rows);
+                            let est_sub_batch_surviving =
+                                part_bytes.saturating_mul(prepared_rows as usize) / indices.len();
+                            let parent_rows = source_input_rows.max(carried.num_rows());
+                            let extrapolated = est_sub_batch_surviving.saturating_mul(parent_rows)
+                                / carried.num_rows().max(1);
+                            extrapolated.saturating_mul(4)
+                                < row_proportional_batch_memory_size(&carried)
+                        };
+                    if wide_carried && !stable_sparse_survivor {
                         // Oversized carried input: never call `take_record_batch`
                         // on `carried` (which duplicates Binary/List/Map/Struct
                         // payloads). Lazily stream maximal contiguous ascending
@@ -1848,6 +2624,9 @@ impl RowStreamRead {
                             payload.columns().to_vec(),
                             &RecordBatchOptions::new().with_row_count(Some(payload.num_rows())),
                         )?
+                    } else if stable_sparse_survivor {
+                        let carried = compact_carried_rows(&carried, &UInt32Array::from(indices))?;
+                        carried.merge_with_schema(&payload, self.output_schema.as_ref())?
                     } else {
                         let carried = arrow_select::take::take_record_batch(
                             &carried,

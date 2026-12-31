@@ -8531,3 +8531,632 @@ async fn test_row_stream_nested_container_dicts_share_values_across_splits() {
     drop(out);
     assert_released(&dataset);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_sparse_carried_single_row_retention() {
+    use arrow_array::DictionaryArray;
+
+    const CAP: u64 = 64 * 1024;
+    let dir = TempStrDir::default();
+    write_small(&dir, LanceFileVersion::V2_2, Shape::Int, 2, None).await;
+    // Use a 4 GiB session budget so `max_row_stream_coalesce_bytes` (32 MiB)
+    // exceeds the 8 MiB carried batch (`wide_carried == false`), verifying
+    // sparse compaction still runs when `batch_size_bytes` (64 KiB) is tighter.
+    let dataset = open(&dir, Some(4 * 1024 * 1024 * 1024)).await;
+
+    let carried = BinaryArray::from_iter_values([vec![42u8; 8 * 1024 * 1024], vec![7u8; 32]]);
+    let plain_batch = RecordBatch::try_from_iter([
+        (
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![99u64 << 32, 0])) as ArrayRef,
+        ),
+        ("carried", Arc::new(carried.clone()) as ArrayRef),
+    ])
+    .unwrap();
+    let control =
+        arrow::compute::filter_record_batch(&plain_batch, &BooleanArray::from(vec![false, true]))
+            .unwrap();
+    assert!(control.get_array_memory_size() < CAP as usize);
+
+    // Companion dictionary column: non-dictionary carried payload must still
+    // compact while the shared dictionary values stay attached zero-copy.
+    let dict_vals: ArrayRef = Arc::new(StringArray::from(vec!["alpha", "beta"]));
+    let dict_ptr = dict_vals.to_data().buffers()[1].as_ptr() as usize;
+    let dict_col: ArrayRef = Arc::new(
+        DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0, 1]), dict_vals).unwrap(),
+    );
+    let dict_batch = RecordBatch::try_from_iter([
+        (
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![99u64 << 32, 0])) as ArrayRef,
+        ),
+        ("carried", Arc::new(carried) as ArrayRef),
+        ("tag", dict_col),
+    ])
+    .unwrap();
+
+    for (expected_dict_ptr, batch) in [(None, plain_batch), (Some(dict_ptr), dict_batch)] {
+        for unordered in [false, true] {
+            for batch_size in [512, 1] {
+                let input =
+                    MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)
+                        .unwrap();
+                let mut options = FilteredReadOptions::basic_full_read(&dataset)
+                    .with_batch_size(batch_size)
+                    .with_file_reader_options(FileReaderOptions {
+                        batch_size_bytes: Some(CAP),
+                        ..Default::default()
+                    });
+                options.unordered_row_stream = unordered;
+                let plan =
+                    FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+                let output = within(30, collect(&plan)).await;
+                assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+                let nonempty = output.iter().find(|b| b.num_rows() > 0).unwrap();
+                assert_eq!(
+                    nonempty
+                        .column_by_name("carried")
+                        .unwrap()
+                        .as_binary::<i32>()
+                        .value(0),
+                    &[7u8; 32]
+                );
+                assert!(
+                    nonempty.get_array_memory_size() <= (CAP * 2) as usize,
+                    "unordered={unordered} batch_size={batch_size} with_dict={}: 32-byte surviving row retained {} bytes",
+                    expected_dict_ptr.is_some(),
+                    nonempty.get_array_memory_size()
+                );
+                if let Some(expected_ptr) = expected_dict_ptr {
+                    let out_tag = nonempty
+                        .column_by_name("tag")
+                        .unwrap()
+                        .as_dictionary::<Int32Type>();
+                    assert_eq!(out_tag.keys().value(0), 1);
+                    assert_eq!(
+                        out_tag.values().to_data().buffers()[1].as_ptr() as usize,
+                        expected_ptr
+                    );
+                }
+            }
+        }
+    }
+    // Also verify noncontiguous sparse List<UInt8> survivors (`[32 B live,
+    // 8 MiB stale, 32 B live]`) compact per run without `take_list`
+    // over-allocation, and a tightly packed shared `Utf8View` companion column
+    // keeps its backing data buffer zero-copy instead of triggering `.gc()`.
+    let sparse_list = {
+        let mut flat = Vec::with_capacity(64 + 8 * 1024 * 1024);
+        flat.extend(std::iter::repeat_n(1u8, 32));
+        flat.extend(std::iter::repeat_n(99u8, 8 * 1024 * 1024));
+        flat.extend(std::iter::repeat_n(2u8, 32));
+        let offsets = OffsetBuffer::new(
+            vec![
+                0i32,
+                32,
+                (32 + 8 * 1024 * 1024) as i32,
+                (64 + 8 * 1024 * 1024) as i32,
+            ]
+            .into(),
+        );
+        Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::UInt8, false)),
+            offsets,
+            Arc::new(UInt8Array::from(flat)) as ArrayRef,
+            None,
+        )) as ArrayRef
+    };
+    let shared_payload = "s".repeat(4096);
+    let single_view = arrow_array::StringViewArray::from(vec![shared_payload.as_str()]);
+    let shared_bufs = single_view.data_buffers().to_vec();
+    let shared_view_ptr = shared_bufs[0].as_ptr() as usize;
+    let shared_v = single_view.views()[0];
+    let tight_view: ArrayRef = Arc::new(arrow_array::StringViewArray::new(
+        vec![shared_v, shared_v, shared_v].into(),
+        shared_bufs,
+        None,
+    ));
+    let noncontig_batch = RecordBatch::try_from_iter([
+        (
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![0, 99u64 << 32, 1])) as ArrayRef,
+        ),
+        ("carried_list", sparse_list),
+        ("shared_view", tight_view),
+    ])
+    .unwrap();
+    let tight_dataset = open(&dir, Some(16 * 1024 * 1024)).await;
+    for ds in [&dataset, &tight_dataset] {
+        for unordered in [false, true] {
+            let input = MemorySourceConfig::try_new_exec(
+                &[vec![noncontig_batch.clone()]],
+                noncontig_batch.schema(),
+                None,
+            )
+            .unwrap();
+            let mut options = FilteredReadOptions::basic_full_read(ds)
+                .with_batch_size(512)
+                .with_file_reader_options(FileReaderOptions {
+                    batch_size_bytes: Some(CAP),
+                    ..Default::default()
+                });
+            options.unordered_row_stream = unordered;
+            let plan = FilteredReadExec::try_new(ds.clone(), options, Some(input)).unwrap();
+            let output = within(30, collect(&plan)).await;
+            assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+            let total_mem: usize = output.iter().map(RecordBatch::get_array_memory_size).sum();
+            assert!(
+                total_mem <= (CAP * 2) as usize,
+                "unordered={unordered}: noncontiguous sparse list retained {total_mem} bytes"
+            );
+            for chunk in &output {
+                let v = chunk
+                    .column_by_name("shared_view")
+                    .unwrap()
+                    .as_string_view();
+                assert_eq!(
+                    v.data_buffers()[0].as_ptr() as usize,
+                    shared_view_ptr,
+                    "unordered={unordered}: tightly packed shared Utf8View must not be duplicated by .gc()"
+                );
+            }
+        }
+    }
+    assert_released(&tight_dataset);
+
+    // Collectively live ordered batch with alternating references to two shared
+    // 1 MiB `Utf8View` strings under `batch_size = 1` and `batch_size_bytes =
+    // Some(64 KiB)` must preserve zero-copy sharing of both data buffers
+    // instead of duplicating 1 MiB per row via `.gc()`.
+    let alt_a = "a".repeat(1024 * 1024);
+    let alt_b = "b".repeat(1024 * 1024);
+    let base_alt = arrow_array::StringViewArray::from(vec![alt_a.as_str(), alt_b.as_str()]);
+    let alt_bufs = base_alt.data_buffers().to_vec();
+    let alt_ptrs: Vec<usize> = alt_bufs.iter().map(|b| b.as_ptr() as usize).collect();
+    let alt_views: Vec<u128> = (0..16).map(|i| base_alt.views()[i % 2]).collect();
+    let alt_col: ArrayRef = Arc::new(arrow_array::StringViewArray::new(
+        alt_views.into(),
+        alt_bufs,
+        None,
+    ));
+    let alt_batch = RecordBatch::try_from_iter([
+        (
+            ROW_ID,
+            Arc::new(UInt64Array::from_iter_values(0..16u64)) as ArrayRef,
+        ),
+        ("alt_view", alt_col),
+    ])
+    .unwrap();
+    let alt_input =
+        MemorySourceConfig::try_new_exec(&[vec![alt_batch.clone()]], alt_batch.schema(), None)
+            .unwrap();
+    let alt_options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_batch_size(1)
+        .with_file_reader_options(FileReaderOptions {
+            batch_size_bytes: Some(CAP),
+            ..Default::default()
+        });
+    let alt_plan =
+        FilteredReadExec::try_new(dataset.clone(), alt_options, Some(alt_input)).unwrap();
+    let alt_out = within(30, collect(&alt_plan)).await;
+    assert_eq!(alt_out.iter().map(RecordBatch::num_rows).sum::<usize>(), 16);
+    for chunk in &alt_out {
+        let v = chunk.column_by_name("alt_view").unwrap().as_string_view();
+        let got_ptrs: Vec<usize> = v
+            .data_buffers()
+            .iter()
+            .map(|b| b.as_ptr() as usize)
+            .collect();
+        assert_eq!(
+            got_ptrs, alt_ptrs,
+            "collectively live ordered Utf8View singletons must preserve shared data buffers zero-copy"
+        );
+    }
+
+    // 128 distinct 32 KiB Utf8View values with 1 live key under 4 GiB session
+    // budget and 64 KiB byte cap: post-filter extrapolation must use pre-filter
+    // row count (128) so the surviving 32 KiB row compacts instead of retaining
+    // all 4 MiB of dead payload.
+    let distinct_vals: Vec<String> = (0..128)
+        .map(|i| format!("{i:04}{}", "v".repeat(32 * 1024 - 4)))
+        .collect();
+    let distinct_keys: Vec<u64> = (0..128)
+        .map(|i| if i == 127 { 0 } else { (99u64 << 32) | i })
+        .collect();
+    let distinct_batch = RecordBatch::try_from_iter([
+        (
+            ROW_ID,
+            Arc::new(UInt64Array::from(distinct_keys)) as ArrayRef,
+        ),
+        (
+            "carried_view",
+            Arc::new(arrow_array::StringViewArray::from_iter_values(
+                distinct_vals.iter().map(String::as_str),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    for batch_size in [512, 1] {
+        let distinct_input = MemorySourceConfig::try_new_exec(
+            &[vec![distinct_batch.clone()]],
+            distinct_batch.schema(),
+            None,
+        )
+        .unwrap();
+        let distinct_options = FilteredReadOptions::basic_full_read(&dataset)
+            .with_batch_size(batch_size)
+            .with_file_reader_options(FileReaderOptions {
+                batch_size_bytes: Some(CAP),
+                ..Default::default()
+            });
+        let distinct_plan =
+            FilteredReadExec::try_new(dataset.clone(), distinct_options, Some(distinct_input))
+                .unwrap();
+        let distinct_out = within(30, collect(&distinct_plan)).await;
+        assert_eq!(
+            distinct_out
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+        let distinct_nonempty = distinct_out.iter().find(|b| b.num_rows() > 0).unwrap();
+        assert!(
+            distinct_nonempty.get_array_memory_size() <= (CAP * 2) as usize,
+            "batch_size={batch_size}: 1-of-128 surviving 32 KiB Utf8View retained {} bytes (expected <= {})",
+            distinct_nonempty.get_array_memory_size(),
+            CAP * 2
+        );
+    }
+
+    // Utf8View backed by a 32 KiB `Buffer::slice_with_length` over a 4 MiB
+    // allocation: `Buffer::len == used` while `Buffer::capacity == 4 MiB`, so
+    // `compact_byte_view_array` must check capacity and reclaim the 4 MiB buffer.
+    let big_backing = arrow_buffer::Buffer::from_vec(vec![b'z'; 4 * 1024 * 1024]);
+    let sliced_buf = big_backing.slice_with_length(0, 32 * 1024);
+    let view_desc = arrow_array::builder::make_view(&sliced_buf[..], 0, 0);
+    let cap_view: ArrayRef = Arc::new(arrow_array::StringViewArray::new(
+        vec![view_desc].into(),
+        vec![sliced_buf],
+        None,
+    ));
+    let cap_batch = RecordBatch::try_from_iter([
+        (ROW_ID, Arc::new(UInt64Array::from(vec![0u64])) as ArrayRef),
+        ("carried_view", cap_view),
+    ])
+    .unwrap();
+    let cap_input =
+        MemorySourceConfig::try_new_exec(&[vec![cap_batch.clone()]], cap_batch.schema(), None)
+            .unwrap();
+    let cap_options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_batch_size(512)
+        .with_file_reader_options(FileReaderOptions {
+            batch_size_bytes: Some(CAP),
+            ..Default::default()
+        });
+    let cap_plan =
+        FilteredReadExec::try_new(dataset.clone(), cap_options, Some(cap_input)).unwrap();
+    let cap_out = within(30, collect(&cap_plan)).await;
+    assert_eq!(cap_out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    let cap_nonempty = cap_out.iter().find(|b| b.num_rows() > 0).unwrap();
+    assert!(
+        cap_nonempty.get_array_memory_size() <= (CAP * 2) as usize,
+        "sliced-buffer-capacity Utf8View retained {} bytes (expected <= {})",
+        cap_nonempty.get_array_memory_size(),
+        CAP * 2
+    );
+
+    // Inline survivor sliced from 16,384 Utf8View rows carrying a stale
+    // out-of-line payload: `.gc()` drops the dead data buffer while Arrow
+    // reuses the 256 KiB views descriptor buffer, so descriptor capacity must
+    // still be trimmed after `.gc()`.
+    let big_stale = "x".repeat(64 * 1024);
+    let mut inline_vals: Vec<&str> = vec!["tiny"; 16_384];
+    inline_vals[0] = big_stale.as_str();
+    let mut inline_keys = vec![99u64 << 32; 16_384];
+    inline_keys[16_383] = 0;
+    let inline_batch = RecordBatch::try_from_iter([
+        (ROW_ID, Arc::new(UInt64Array::from(inline_keys)) as ArrayRef),
+        (
+            "carried_view",
+            Arc::new(arrow_array::StringViewArray::from(inline_vals)) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let inline_slice = inline_batch.slice(16_383, 1);
+    let inline_input = MemorySourceConfig::try_new_exec(
+        &[vec![inline_slice.clone()]],
+        inline_slice.schema(),
+        None,
+    )
+    .unwrap();
+    let inline_options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_batch_size(512)
+        .with_file_reader_options(FileReaderOptions {
+            batch_size_bytes: Some(CAP),
+            ..Default::default()
+        });
+    let inline_plan =
+        FilteredReadExec::try_new(dataset.clone(), inline_options, Some(inline_input)).unwrap();
+    let inline_out = within(30, collect(&inline_plan)).await;
+    assert_eq!(
+        inline_out.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        1
+    );
+    let inline_nonempty = inline_out.iter().find(|b| b.num_rows() > 0).unwrap();
+    assert!(
+        inline_nonempty.get_array_memory_size() <= (CAP * 2) as usize,
+        "inline survivor from 16,384 Utf8View rows retained {} bytes (expected <= {})",
+        inline_nonempty.get_array_memory_size(),
+        CAP * 2
+    );
+    assert_released(&dataset);
+
+    // Also verify stable-row-ID tables under unordered + batch_size=1, where
+    // `take_pending` slices `[8 MiB stale, 32 B live]` to a 1-row sub-batch
+    // whose surviving `prepared_rows == carried.num_rows() == 1`.
+    let srid_dir = TempStrDir::default();
+    let srid_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let srid_rows = RecordBatch::try_new(
+        srid_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
+    )
+    .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(srid_rows)], srid_schema),
+        &srid_dir,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let srid_dataset = open(&srid_dir, Some(64 * 1024 * 1024)).await;
+    assert!(srid_dataset.manifest.uses_stable_row_ids());
+    let srid_carried = BinaryArray::from_iter_values([vec![42u8; 8 * 1024 * 1024], vec![7u8; 32]]);
+    let srid_batch = RecordBatch::try_from_iter([
+        (
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![u64::MAX - 1, 0])) as ArrayRef,
+        ),
+        ("carried", Arc::new(srid_carried) as ArrayRef),
+    ])
+    .unwrap();
+    for batch_size in [512, 1] {
+        let input = MemorySourceConfig::try_new_exec(
+            &[vec![srid_batch.clone()]],
+            srid_batch.schema(),
+            None,
+        )
+        .unwrap();
+        let mut options = FilteredReadOptions::basic_full_read(&srid_dataset)
+            .with_batch_size(batch_size)
+            .with_file_reader_options(FileReaderOptions {
+                batch_size_bytes: Some(CAP),
+                ..Default::default()
+            });
+        options.unordered_row_stream = true;
+        let plan = FilteredReadExec::try_new(srid_dataset.clone(), options, Some(input)).unwrap();
+        let output = within(30, collect(&plan)).await;
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let nonempty = output.iter().find(|b| b.num_rows() > 0).unwrap();
+        assert_eq!(
+            nonempty
+                .column_by_name("carried")
+                .unwrap()
+                .as_binary::<i32>()
+                .value(0),
+            &[7u8; 32]
+        );
+        assert!(
+            nonempty.get_array_memory_size() <= (CAP * 2) as usize,
+            "srid unordered batch_size={batch_size}: 32-byte surviving row retained {} bytes",
+            nonempty.get_array_memory_size()
+        );
+    }
+    assert_released(&srid_dataset);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_explicit_non_manifest_fragment_under_budget() {
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("value", DataType::Binary, false),
+    ]));
+    let frag0 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            Arc::new(BinaryArray::from_iter_values(
+                (0u8..4u8).map(|i| vec![i; 1024]),
+            )),
+        ],
+    )
+    .unwrap();
+    let v1 = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(frag0)], schema.clone()),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let v1_version = v1.version().version;
+
+    let frag1_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![10, 11, 12, 13])),
+            Arc::new(BinaryArray::from_iter_values(
+                (10u8..14u8).map(|i| vec![i; 2048]),
+            )),
+        ],
+    )
+    .unwrap();
+    let v2 = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(frag1_batch)], schema),
+        &dir,
+        Some(WriteParams {
+            mode: crate::dataset::WriteMode::Append,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let frag1_meta = v2
+        .fragments()
+        .iter()
+        .find(|f| f.id != v1.fragments()[0].id)
+        .unwrap()
+        .clone();
+    let frag1_id = frag1_meta.id;
+
+    let v1_unbudgeted = Arc::new(
+        open(&dir, None)
+            .await
+            .checkout_version(v1_version)
+            .await
+            .unwrap(),
+    );
+    let v1_budgeted = Arc::new(
+        open(&dir, Some(64 * 1024 * 1024))
+            .await
+            .checkout_version(v1_version)
+            .await
+            .unwrap(),
+    );
+    assert!(v1_budgeted.get_fragment(frag1_id as usize).is_none());
+    assert!(v1_budgeted.session.read_budget().is_some());
+
+    let keys = RecordBatch::try_from_iter([(
+        ROW_ID,
+        Arc::new(UInt64Array::from(vec![
+            frag1_id << 32,
+            (frag1_id << 32) | 1,
+            (frag1_id << 32) | 2,
+        ])) as ArrayRef,
+    )])
+    .unwrap();
+    let explicit_fragments = Arc::new(vec![frag1_meta]);
+
+    for unordered in [false, true] {
+        let mut expected_opts = FilteredReadOptions::basic_full_read(&v1_unbudgeted)
+            .with_fragments(explicit_fragments.clone());
+        expected_opts.unordered_row_stream = unordered;
+        let expected_input =
+            MemorySourceConfig::try_new_exec(&[vec![keys.clone()]], keys.schema(), None).unwrap();
+        let expected_plan =
+            FilteredReadExec::try_new(v1_unbudgeted.clone(), expected_opts, Some(expected_input))
+                .unwrap();
+        let expected_batches = within(30, collect(&expected_plan)).await;
+        let expected = concat_batches(&expected_plan.schema(), &expected_batches).unwrap();
+        assert_eq!(expected.num_rows(), 3);
+
+        let mut actual_opts = FilteredReadOptions::basic_full_read(&v1_budgeted)
+            .with_fragments(explicit_fragments.clone());
+        actual_opts.unordered_row_stream = unordered;
+        let actual_input =
+            MemorySourceConfig::try_new_exec(&[vec![keys.clone()]], keys.schema(), None).unwrap();
+        let actual_plan =
+            FilteredReadExec::try_new(v1_budgeted.clone(), actual_opts, Some(actual_input))
+                .unwrap();
+        let actual_batches = within(30, collect(&actual_plan)).await;
+        let actual = concat_batches(&actual_plan.schema(), &actual_batches).unwrap();
+        assert_eq!(
+            actual, expected,
+            "unordered={unordered}: budgeted explicit non-manifest fragment read diverged"
+        );
+    }
+    assert_released(&v1_budgeted);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_wide_carried_permutation_zero_copy_with_byte_cap() {
+    const ROWS: usize = 16;
+    const ROW_BYTES: usize = 1024 * 1024;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    const BYTE_CAP: u64 = 4 * 1024 * 1024;
+
+    let dir = TempStrDir::default();
+    write_small(&dir, LanceFileVersion::V2_2, Shape::Int, 2, None).await;
+    let dataset = open(&dir, Some(LIMIT)).await;
+
+    // Reverse order forces 16 permuted singleton runs in unordered mode over a
+    // 16 MiB carried List<UInt8> (> max_row_stream_coalesce_bytes = 2 MiB)
+    // while `batch_size_bytes = Some(4 MiB)` sets an 8 MiB split cap. Because
+    // 100% of carried rows survive, every emitted singleton must share the
+    // original carried backing buffer zero-copy instead of duplicating 16 MiB —
+    // both when processed as one batch (`batch_size = 512`) and when sliced
+    // into smaller sub-batches (`batch_size = 4`).
+    let perm_keys: Vec<Option<u64>> = (0..ROWS as u64).rev().map(Some).collect();
+    let perm_tags: Vec<i32> = (0..ROWS as i32).rev().collect();
+    let batch = make_wide_list_input_batch(&perm_keys, &perm_tags, ROW_BYTES);
+    let src_list_ptr = batch
+        .column_by_name("carried_list")
+        .unwrap()
+        .as_list::<i32>()
+        .values()
+        .to_data()
+        .buffers()[0]
+        .as_ptr() as usize;
+    let schema = batch.schema();
+    for batch_size in [512, 4] {
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], schema.clone(), None).unwrap();
+        let mut options = FilteredReadOptions::basic_full_read(&dataset)
+            .with_batch_size(batch_size)
+            .with_file_reader_options(FileReaderOptions {
+                batch_size_bytes: Some(BYTE_CAP),
+                ..Default::default()
+            });
+        options.unordered_row_stream = true;
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let out = within(60, collect(&plan)).await;
+
+        let mut got: Vec<(i32, i32)> = Vec::with_capacity(ROWS);
+        for chunk in &out {
+            assert_eq!(chunk.num_rows(), 1);
+            let ids = chunk
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<Int32Type>();
+            let tags = chunk
+                .column_by_name("tag")
+                .unwrap()
+                .as_primitive::<Int32Type>();
+            let list_col = chunk
+                .column_by_name("carried_list")
+                .unwrap()
+                .as_list::<i32>();
+            assert_eq!(
+                list_col.values().to_data().buffers()[0].as_ptr() as usize,
+                src_list_ptr,
+                "batch_size={batch_size}: all-live permuted wide carried singleton must share original backing buffer zero-copy"
+            );
+            let t = tags.value(0);
+            let id = ids.value(0);
+            let slice_arr = list_col.value(0);
+            let bytes = slice_arr
+                .as_primitive::<arrow_array::types::UInt8Type>()
+                .values();
+            assert_eq!(bytes.len(), ROW_BYTES);
+            assert_eq!(i32::from_le_bytes(bytes[..4].try_into().unwrap()), t);
+            got.push((t, id));
+        }
+        got.sort_unstable();
+        let expected: Vec<(i32, i32)> = (0..ROWS as i32).map(|i| (i, i)).collect();
+        assert_eq!(got, expected);
+        drop(out);
+    }
+    assert_released(&dataset);
+}
