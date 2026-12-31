@@ -1431,6 +1431,31 @@ def test_blob_file_read_range_does_not_move_cursor():
     assert blob.read(4) == payload[8:12]
 
 
+@pytest.mark.parametrize("payload", [b"", b"abcdefgh\nlast", b"no newline"])
+def test_blob_file_readline_matches_bytesio(tmp_path, payload):
+    ds = lance.write_dataset(
+        _complete_blob_table([0], [payload]),
+        tmp_path / "line_semantics",
+        data_storage_version="2.2",
+    )
+    blob = ds.take_blobs("blob", indices=[0], buffer_size=8)[0]
+    expected = io.BytesIO(payload)
+    for size in (0, 1, 7, None, -2, -1):
+        assert blob.readline(size) == expected.readline(size)
+        assert blob.tell() == expected.tell()
+    blob.seek(0)
+    expected.seek(0)
+    assert blob.readline() == expected.readline()
+    assert blob.tell() == expected.tell()
+    assert blob.read_range(0, min(3, len(payload))) == payload[:3]
+    assert blob.tell() == expected.tell()
+    assert blob.read(2) == expected.read(2)
+    assert blob.tell() == expected.tell()
+    blob.seek(0)
+    expected.seek(0)
+    assert list(blob) == list(expected)
+
+
 @pytest.mark.parametrize("buffer_size", [32, 0])
 def test_blob_file_text_wrapper_readline(buffer_size):
     payload = b"hello\nworld\n"
@@ -1452,6 +1477,66 @@ def test_take_blobs_sequential_small_reads_reuse_prefetch(tmp_path):
 
     assert _read_in_8k_chunks(blob) == payload
     assert blob.inner._range_submission_count() == 2
+
+
+def test_take_blobs_readline_across_chunk_reuses_prefetch(tmp_path):
+    payload = b"x" * 8192 + b"\nsecond\nlast"
+    ds = lance.write_dataset(
+        _complete_blob_table([0], [payload]),
+        tmp_path / "line_prefetch",
+        data_storage_version="2.2",
+    )
+    blob = ds.take_blobs("blob", indices=[0], buffer_size=8192)[0]
+    expected = io.BytesIO(payload)
+    before = blob.inner._range_submission_count()
+    for size in (0, 1):
+        assert blob.readline(size) == expected.readline(size)
+        assert blob.tell() == expected.tell()
+    assert blob.read_range(10, 3) == payload[10:13]
+    assert blob.tell() == expected.tell()
+    blob.seek(0)
+    expected.seek(0)
+    for _ in range(4):
+        assert blob.readline() == expected.readline()
+        assert blob.tell() == expected.tell()
+    assert blob.inner._range_submission_count() - before == 3
+    blob.seek(len(payload) + 5)
+    expected.seek(len(payload) + 5)
+    assert blob.readline() == expected.readline()
+    assert blob.tell() == expected.tell()
+    with pytest.raises(OverflowError):
+        blob.readline(10**100)
+
+
+@pytest.mark.parametrize("line_length", [4096, 32 * 1024 + 1])
+def test_take_blobs_readline_native_calls(tmp_path, line_length):
+    payload = b"v" * (line_length - 1) + b"\nnext"
+    ds = lance.write_dataset(
+        _complete_blob_table([0], [payload]),
+        tmp_path / "native_line",
+        data_storage_version="2.2",
+    )
+    original = ds.take_blobs("blob", indices=[0])[0]
+
+    class CountNativeCalls:
+        def __init__(self, inner):
+            self.inner = inner
+            self.calls = 0
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def _read_line(self, size):
+            self.calls += 1
+            return self.inner._read_line(size)
+
+    inner = CountNativeCalls(original.inner)
+    blob = BlobFile(inner, buffer_size=8192)
+    before = inner._range_submission_count()
+    assert blob.readline() == payload[:line_length]
+    assert inner.calls == 1
+    assert inner._range_submission_count() - before == (line_length + 8191) // 8192
+    assert blob.tell() == line_length
 
 
 def test_take_blobs_buffer_size_zero_fetches_each_sequential_read(tmp_path):

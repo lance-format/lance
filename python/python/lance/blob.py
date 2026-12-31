@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 import io
 import operator
+import sys
 from dataclasses import dataclass
 from typing import IO, Any, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -613,6 +614,17 @@ class BlobFile(io.BufferedIOBase):
         if size is None or size < 0:
             size = io.DEFAULT_BUFFER_SIZE
         return self.inner._read_up_to(size)
+
+    def readline(self, size: int = -1) -> bytes:
+        if self.closed:
+            raise ValueError("read of closed file")
+        if size is None:
+            size = -1
+        else:
+            size = operator.index(size)
+        if size > sys.maxsize or size < -sys.maxsize - 1:
+            raise OverflowError("cannot fit 'int' into an index-sized integer")
+        return self.inner._read_line(sys.maxsize if size < 0 else size)
 
     def readall(self) -> bytes:
         if self.closed:
