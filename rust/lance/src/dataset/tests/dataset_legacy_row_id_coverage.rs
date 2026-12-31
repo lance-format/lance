@@ -3050,15 +3050,15 @@ async fn test_legacy_v0_live_data_overlay_vs_prior_corruption() {
 
 /// Verifies the Step 5 history-budget boundary for ENT-5367 / ENT-5368:
 /// 1. A healthy unrelated-column `UPDATE` beyond the 64-version lookup budget
-///    fails closed on reads (exact query parity) WITHOUT setting
-///    `confirmed_damaged` or triggering an automatic 0-new-row
+///    is proven safe by its clean pre-image, so it keeps its coverage, never
+///    sets `confirmed_damaged`, and triggers no automatic 0-new-row
 ///    `optimize_indices()` rebuild (preventing an unnecessary
 ///    `FLAG_ROW_ADDR_INDICES` writer fence against older Spark writers).
 /// 2. In contrast, a real unsafe indexed-column `UPDATE` beyond the 64-version
 ///    lookup budget IS caught by direct probe (`confirmed_damaged == true`) and
 ///    repaired by `optimize_indices()` with 0 new rows.
 #[tokio::test]
-async fn test_history_budget_boundary_separates_query_fallback_from_auto_repair() {
+async fn test_history_budget_boundary_separates_safe_update_from_auto_repair() {
     let n = 20i32;
     let ids: Vec<i32> = (0..n).collect();
     let ks: Vec<i32> = (0..n).collect();
@@ -3107,16 +3107,16 @@ async fn test_history_budget_boundary_separates_query_fallback_from_auto_repair(
         .as_ref()
         .clone();
 
-    // Reads stay 100% exact via conservative fallback, while `confirmed_damaged`
-    // stays false so `optimize_indices()` is a strict no-op (no writer fence).
+    // The update's clean pre-image proves it safe without the walk, so nothing
+    // is withdrawn and `optimize_indices()` is a strict no-op (no writer fence).
     assert_filter_parity(&after_unrelated, &["k = 0", "k != 0", "k = 5", "g = 42"]).await;
     let staleness = after_unrelated
         .legacy_row_id_scalar_staleness("k_idx")
         .await
         .unwrap();
     assert!(
-        staleness.values().all(|s| !s.confirmed_damaged),
-        "unverified healthy unrelated update beyond budget must NOT set confirmed_damaged"
+        staleness.is_empty(),
+        "healthy unrelated update beyond budget must keep its coverage: {staleness:?}"
     );
     let plan = plan_optimize_indices(&after_unrelated, &OptimizeOptions::default())
         .await
