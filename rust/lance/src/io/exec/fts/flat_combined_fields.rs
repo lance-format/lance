@@ -459,6 +459,9 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
             input = if resolved.has_lists() {
                 flatten_fts_document_column(input, resolved.clone())?
             } else {
+                let input = self
+                    .dataset
+                    .fts_documents(resolved.final_field_id, input, column)?;
                 document_input(input, column)?
             };
         }

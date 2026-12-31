@@ -282,7 +282,8 @@ impl AdmittedFtsSnapshot<'_> {
             .iter()
             .find(|field| field.id == column.field_id())
             .filter(|field| {
-                field.children.is_empty()
+                !self.dataset.is_external_fts_field(field.id)
+                    && field.children.is_empty()
                     && matches!(field.logical_type.as_str(), "string" | "large_string")
             })
             .ok_or_else(unsupported)?;

@@ -1034,7 +1034,8 @@ impl LsmFtsSearchPlanner {
 
         let schema = lance_core::datatypes::Schema::try_from(self.base_schema.as_ref())?;
         for column in columns {
-            resolve_fts_field(&schema, column, document_granularity)?;
+            let field = resolve_fts_field(&schema, column, document_granularity)?;
+            crate::dataset::mem_wal::require_stored_fts(&schema, field.final_field_id)?;
         }
         set_query_document_granularity(&mut query.query, document_granularity);
         if sources.iter().any(|source| {

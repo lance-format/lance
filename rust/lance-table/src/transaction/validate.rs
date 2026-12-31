@@ -1359,8 +1359,14 @@ fn shared_field_binding_changes(prior: &Field, new: &Field) -> Option<String> {
 /// Readers and writers parse the packed keys in different ways, so the raw
 /// values are compared rather than one parse of them. That also refuses a few
 /// harmless edits, such as `true` to `TRUE` or switching to the other spelling
-/// of the packed key.
-const DECODING_KEYS: [&str; 3] = ["packed", "lance-encoding:packed", BLOB_META_KEY];
+/// of the packed key. An FTS key must retain its interpretation too, or old
+/// postings and newly scanned rows would describe different values.
+const DECODING_KEYS: [&str; 4] = [
+    "packed",
+    "lance-encoding:packed",
+    BLOB_META_KEY,
+    lance_core::datatypes::FTS_SOURCE_KEY,
+];
 
 /// The metadata key through which `after` could decode its stored data
 /// differently from `before`, if any: a key of [`DECODING_KEYS`] whose value
