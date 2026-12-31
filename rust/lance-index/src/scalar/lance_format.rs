@@ -3657,29 +3657,14 @@ impl LanceIndexStore {
             None => (active_index_io_stats(), false),
         };
         let path = self.index_file_path(name)?;
-        let metadata_key = IndexFileMetadataKey { path: &path };
-        let unbudgeted_cached_metadata = if self.payload_read_budget.is_none() {
-            self.scoped_metadata_cache.get_with_key(&metadata_key).await
-        } else {
-            None
-        };
-        // Use cached file size if available, otherwise unknown (requires HEAD call).
-        // Under a `PayloadReadBudget`, extract only the `Copy` file size and drop
-        // any `Arc<CachedFileMetadata>` immediately so no uncharged metadata
-        // reference is retained across the asynchronous scheduler open.
-        let cached_size = if let Some(metadata) = &unbudgeted_cached_metadata {
-            CachedFileSize::new(metadata.file_size())
-        } else if let Some(&size) = self.file_sizes.get(name) {
-            CachedFileSize::new(size)
-        } else if let Some(cache) = cached_metadata_source {
-            cache
-                .get_with_key(&metadata_key)
-                .await
-                .map(|metadata| CachedFileSize::new(metadata.file_size()))
-                .unwrap_or_else(CachedFileSize::unknown)
-        } else {
-            CachedFileSize::unknown()
-        };
+        // Use cached file size if available, otherwise unknown (requires HEAD
+        // call, which also enforces per-request credential checks on rebound
+        // stores that share `scoped_metadata_cache` without `file_sizes`).
+        let cached_size = self
+            .file_sizes
+            .get(name)
+            .map(|&size| CachedFileSize::new(size))
+            .unwrap_or_else(CachedFileSize::unknown);
         let base_file_scheduler = match &self.payload_read_budget {
             Some(budget) => self
                 .scheduler
@@ -3706,16 +3691,18 @@ impl LanceIndexStore {
             ..Default::default()
         };
 
-        // Acquire budgeted cached metadata only AFTER the scheduler open await
-        // has completed so the returned `Arc<CachedFileMetadata>` flows directly
-        // into `try_open_with_file_metadata`'s synchronous budget reservation
-        // without crossing any `.await` point uncharged.
-        let cached_metadata = match unbudgeted_cached_metadata {
-            Some(metadata) => Some(metadata),
-            None => match cached_metadata_source {
-                Some(cache) => cache.get_with_key(&metadata_key).await,
-                None => None,
-            },
+        // Acquire cached metadata only AFTER the scheduler open await has
+        // completed so credential checks run when `file_sizes` is absent and,
+        // under a `PayloadReadBudget`, the returned `Arc<CachedFileMetadata>`
+        // flows directly into `try_open_with_file_metadata`'s synchronous
+        // budget reservation without crossing any `.await` point uncharged.
+        let metadata_key = IndexFileMetadataKey { path: &path };
+        let cached_metadata = if self.payload_read_budget.is_none() {
+            self.scoped_metadata_cache.get_with_key(&metadata_key).await
+        } else if let Some(cache) = cached_metadata_source {
+            cache.get_with_key(&metadata_key).await
+        } else {
+            None
         };
 
         // Fast path: the file's metadata was decoded by an earlier open of this
