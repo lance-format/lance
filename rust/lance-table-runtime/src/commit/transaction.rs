@@ -872,7 +872,8 @@ async fn check_commit_window<'a>(
         inserted_row_count,
     )
     .await?
-    .with_read_version_dataset(read_version_dataset);
+    .with_read_version_dataset(read_version_dataset)
+    .await?;
     rebase.load_current_lineage(&dataset).await?;
     let seen = other_transactions
         .iter()
