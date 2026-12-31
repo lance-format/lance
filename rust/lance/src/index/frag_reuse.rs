@@ -4,6 +4,8 @@
 use crate::Dataset;
 #[doc(hidden)]
 pub use crate::index::append::fragment_reuse_details_affect_segment;
+#[doc(hidden)]
+pub use crate::index::frag_reuse_reader::segment_plans_for_ledger;
 use crate::index::frag_reuse_reader::{CoverageMembership, SegmentOwnership, SegmentPlanParts};
 use crate::index::frag_reuse_v0_cache::{
     V0HistoryDigests, V0HistoryDigestsKey, v0_segment_cache_id,

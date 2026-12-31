@@ -263,6 +263,125 @@ pub struct SegmentPlanParts {
     pub path: Vec<usize>,
 }
 
+/// Resolve each segment's query coverage, sibling exclusions, and translation
+/// path from a decoded FRI ledger and snapshot live-fragment bitmap without
+/// opening mapping payloads.
+///
+/// Coverage: each live fragment backtracks to the nearest available index
+/// coverage ("direct coverage wins"). A transition requires complete source
+/// coverage; failure for one destination does not discard another
+/// destination's coverage. Every contributing segment is retained.
+///
+/// Exclusions: the fragments directly covered by other group members, derived
+/// from the same `direct` map the backtrack builds. This is deliberately an
+/// over-approximation of each segment's true sibling contention: fragments
+/// that are not on a path this segment translates are never checked per-hop,
+/// so extra members are inert. Do not "optimize" this to exact per-path sets.
+///
+/// Evaluates only the retained transitions in `ledger`; callers that require
+/// completeness across dropped unknown transitions must check
+/// [`FragReuseLedger::has_unsupported_transitions`] themselves.
+#[doc(hidden)]
+pub fn segment_plans_for_ledger(
+    ledger: &FragReuseLedger,
+    live_fragments: &RoaringBitmap,
+    provenance: &[RoaringBitmap],
+) -> Vec<SegmentPlanParts> {
+    let mut direct: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (segment, bitmap) in provenance.iter().enumerate() {
+        for fragment in bitmap {
+            direct.entry(fragment).or_default().push(segment);
+        }
+    }
+    // Direct coverage takes precedence: a fragment resolves to its direct
+    // segments when present and to its producing transition otherwise. The
+    // transition resolution is shared by all of that transition's
+    // destinations; None records incomplete source coverage.
+    let mut transitions: HashMap<usize, Option<Vec<usize>>> = HashMap::new();
+    let mut coverage = vec![RoaringBitmap::new(); provenance.len()];
+    let mut pending = Vec::new();
+    for destination in live_fragments.iter() {
+        let producer = match (direct.get(&destination), ledger.producer(destination)) {
+            (Some(segments), _) => {
+                for &segment in segments {
+                    coverage[segment].insert(destination);
+                }
+                continue;
+            }
+            (None, Some(producer)) => producer,
+            (None, None) => continue,
+        };
+        pending.push((producer, false));
+        while let Some((index, expanded)) = pending.pop() {
+            if transitions.contains_key(&index) {
+                continue;
+            }
+            let sources = ledger.transitions()[index].sources();
+            if !expanded {
+                pending.push((index, true));
+                pending.extend(sources.iter().filter_map(|source| {
+                    let source = source.id as u32;
+                    (!direct.contains_key(&source))
+                        .then(|| ledger.producer(source))
+                        .flatten()
+                        .map(|producer| (producer, false))
+                }));
+                continue;
+            }
+            let mut segments = Vec::new();
+            let complete = sources.iter().all(|source| {
+                let source = source.id as u32;
+                let contributors = direct.get(&source).or_else(|| {
+                    ledger
+                        .producer(source)
+                        .and_then(|producer| transitions.get(&producer))
+                        .and_then(|resolution| resolution.as_ref())
+                });
+                match contributors {
+                    Some(contributors) => {
+                        segments.extend_from_slice(contributors);
+                        true
+                    }
+                    None => false,
+                }
+            });
+            let resolution = complete.then(|| {
+                segments.sort_unstable();
+                segments.dedup();
+                segments
+            });
+            transitions.insert(index, resolution);
+        }
+        if let Some(Some(segments)) = transitions.get(&producer) {
+            for &segment in segments {
+                coverage[segment].insert(destination);
+            }
+        }
+    }
+    let group_direct: RoaringBitmap = direct.keys().copied().collect();
+    // Invert the resolutions: a transition whose contributors include a
+    // segment is on that segment's translation path.
+    let mut paths = vec![Vec::new(); provenance.len()];
+    for (&index, resolution) in &transitions {
+        for &segment in resolution.iter().flatten() {
+            paths[segment].push(index);
+        }
+    }
+    provenance
+        .iter()
+        .zip(coverage)
+        .zip(paths)
+        .map(|((own, coverage), mut path)| {
+            path.sort_unstable();
+            SegmentPlanParts {
+                coverage,
+                excluded: &group_direct - own,
+                path,
+            }
+        })
+        .collect()
+}
+
 /// Which stored rows a committed segment may translate: those starting in its
 /// stored bitmap or in a descendant of it, or passing through it on the way.
 /// Writers that merge segments store translated addresses under the union of
@@ -396,111 +515,10 @@ impl FragmentReuseIndex {
     /// Resolve each segment's query coverage and sibling exclusions in one pass,
     /// so "direct coverage wins" is owned by one algorithm.
     ///
-    /// Coverage: each live fragment backtracks to the nearest available index
-    /// coverage. A mapping requires complete source coverage; failure for one
-    /// destination does not discard another destination's coverage. Every
-    /// contributing segment is retained.
-    ///
-    /// Exclusions: the fragments directly covered by other group members,
-    /// derived from the same `direct` map the backtrack builds. This is
-    /// deliberately an over-approximation of each segment's true sibling
-    /// contention: fragments that are not on a path this segment translates are
-    /// never checked per-hop, so extra members are inert. Do not "optimize"
-    /// this to exact per-path sets.
+    /// Delegates directly to [`segment_plans_for_ledger`] with this reader's
+    /// ledger and live-fragment snapshot.
     pub fn segment_plans(&self, provenance: &[RoaringBitmap]) -> Vec<SegmentPlanParts> {
-        let mut direct: HashMap<u32, Vec<usize>> = HashMap::new();
-        for (segment, bitmap) in provenance.iter().enumerate() {
-            for fragment in bitmap {
-                direct.entry(fragment).or_default().push(segment);
-            }
-        }
-        // Direct coverage takes precedence: a fragment resolves to its direct
-        // segments when present and to its producing transition otherwise. The
-        // transition resolution is shared by all of that transition's
-        // destinations; None records incomplete source coverage.
-        let mut transitions: HashMap<usize, Option<Vec<usize>>> = HashMap::new();
-        let mut coverage = vec![RoaringBitmap::new(); provenance.len()];
-        let mut pending = Vec::new();
-        for destination in self.live_fragments.iter() {
-            let producer = match (direct.get(&destination), self.ledger.producer(destination)) {
-                (Some(segments), _) => {
-                    for &segment in segments {
-                        coverage[segment].insert(destination);
-                    }
-                    continue;
-                }
-                (None, Some(producer)) => producer,
-                (None, None) => continue,
-            };
-            pending.push((producer, false));
-            while let Some((index, expanded)) = pending.pop() {
-                if transitions.contains_key(&index) {
-                    continue;
-                }
-                let sources = self.ledger.transitions()[index].sources();
-                if !expanded {
-                    pending.push((index, true));
-                    pending.extend(sources.iter().filter_map(|source| {
-                        let source = source.id as u32;
-                        (!direct.contains_key(&source))
-                            .then(|| self.ledger.producer(source))
-                            .flatten()
-                            .map(|producer| (producer, false))
-                    }));
-                    continue;
-                }
-                let mut segments = Vec::new();
-                let complete = sources.iter().all(|source| {
-                    let source = source.id as u32;
-                    let contributors = direct.get(&source).or_else(|| {
-                        self.ledger
-                            .producer(source)
-                            .and_then(|producer| transitions.get(&producer))
-                            .and_then(|resolution| resolution.as_ref())
-                    });
-                    match contributors {
-                        Some(contributors) => {
-                            segments.extend_from_slice(contributors);
-                            true
-                        }
-                        None => false,
-                    }
-                });
-                let resolution = complete.then(|| {
-                    segments.sort_unstable();
-                    segments.dedup();
-                    segments
-                });
-                transitions.insert(index, resolution);
-            }
-            if let Some(Some(segments)) = transitions.get(&producer) {
-                for &segment in segments {
-                    coverage[segment].insert(destination);
-                }
-            }
-        }
-        let group_direct: RoaringBitmap = direct.keys().copied().collect();
-        // Invert the resolutions: a transition whose contributors include a
-        // segment is on that segment's translation path.
-        let mut paths = vec![Vec::new(); provenance.len()];
-        for (&index, resolution) in &transitions {
-            for &segment in resolution.iter().flatten() {
-                paths[segment].push(index);
-            }
-        }
-        provenance
-            .iter()
-            .zip(coverage)
-            .zip(paths)
-            .map(|((own, coverage), mut path)| {
-                path.sort_unstable();
-                SegmentPlanParts {
-                    coverage,
-                    excluded: &group_direct - own,
-                    path,
-                }
-            })
-            .collect()
+        segment_plans_for_ledger(&self.ledger, &self.live_fragments, provenance)
     }
 
     /// The ownership of a committed segment whose manifest bitmap is `stored`.
@@ -1968,45 +1986,10 @@ pub mod tests {
     // A,B -> C,D -> E,F. Each destination contains one row. Coverage is
     // conservative for each mapping and requires both source fragments.
     async fn chain_reader() -> FragmentReuseIndex {
-        let transitions = [(vec![0, 1], vec![2, 3]), (vec![2, 3], vec![4, 5])]
-            .into_iter()
-            .map(|(sources, destinations)| {
-                let mut changed_row_addrs = Vec::new();
-                roaring::RoaringTreemap::from_iter(
-                    sources
-                        .iter()
-                        .map(|&source| u64::from(RowAddress::new_from_parts(source, 0))),
-                )
-                .serialize_into(&mut changed_row_addrs)
-                .unwrap();
-                let digest = |id: u32| FragmentDigest {
-                    id: u64::from(id),
-                    physical_rows: 1,
-                    num_deleted_rows: 0,
-                };
-                Transition {
-                    sources: sources.into_iter().map(digest).collect(),
-                    destinations: destinations.into_iter().map(digest).collect(),
-                    mapping: Some(transition::Mapping::OrderedCompaction(
-                        pb::fragment_reuse_index_details::OrderedCompaction { changed_row_addrs },
-                    )),
-                }
-            })
-            .collect();
-        let details = prost_types::Any {
-            type_url: "/lance.table.FragmentReuseIndexDetails".into(),
-            value: field(
-                1,
-                &InlineContent {
-                    legacy_versions: vec![],
-                    transitions,
-                }
-                .encode_to_vec(),
-            ),
-        };
-        let ledger = FragReuseLedger::decode(1, &details, |_| async { panic!("inline history") })
-            .await
-            .unwrap();
+        let ledger = ordered_ledger(&[
+            (&[(0, 1), (1, 1)], &[(2, 1), (3, 1)], &[(0, 0), (1, 0)]),
+            (&[(2, 1), (3, 1)], &[(4, 1), (5, 1)], &[(2, 0), (3, 0)]),
+        ]);
         FragmentReuseIndex {
             ledger: Arc::new(ledger),
             live_fragments: Arc::new(RoaringBitmap::from_iter([4, 5])),
@@ -2114,6 +2097,131 @@ pub mod tests {
         assert_eq!(
             reader.traceable_fragments(&RoaringBitmap::from_iter([0, 1, 4, 9])),
             RoaringBitmap::from_iter([0, 1, 4])
+        );
+        // Lifted legacy v0 ({0, 1} -> {2, 3}) composed with tagged ({2, 3} -> {4, 5}).
+        let provenance = [
+            RoaringBitmap::from_iter([0]),
+            RoaringBitmap::from_iter([1]),
+            RoaringBitmap::from_iter([4]),
+        ];
+        let plans = segment_plans_for_ledger(&reader.ledger, &reader.live_fragments, &provenance);
+        assert_eq!(plans, reader.segment_plans(&provenance));
+        assert_eq!(plans[0].coverage, RoaringBitmap::from_iter([5]));
+        assert_eq!(plans[1].coverage, RoaringBitmap::from_iter([5]));
+        assert_eq!(plans[2].coverage, RoaringBitmap::from_iter([4]));
+        assert_eq!(plans[0].path, vec![0, 1]);
+        assert_eq!(plans[1].path, vec![0, 1]);
+        assert!(plans[2].path.is_empty());
+    }
+
+    type OwnedCompactionStep = (Vec<(u32, u64)>, Vec<(u32, u64)>, Vec<(u32, u32)>);
+
+    #[rstest::rstest]
+    #[case::intermediate_takeover_and_overlapping_direct(
+        vec![
+            (vec![(1, 1)], vec![(10, 1)], vec![(1, 0)]),
+            (vec![(10, 1), (2, 1)], vec![(20, 2)], vec![(10, 0), (2, 0)]),
+        ],
+        vec![20],
+        vec![vec![1], vec![10], vec![10], vec![2]],
+        vec![vec![], vec![20], vec![20], vec![20]],
+        vec![vec![2, 10], vec![1, 2], vec![1, 2], vec![1, 10]],
+        vec![vec![], vec![1], vec![1], vec![1]],
+    )]
+    #[case::incomplete_source_rejects_transition(
+        vec![
+            (vec![(1, 1)], vec![(10, 1)], vec![(1, 0)]),
+            (vec![(10, 1), (2, 1)], vec![(20, 2)], vec![(10, 0), (2, 0)]),
+        ],
+        vec![20],
+        vec![vec![1], vec![10], vec![10]],
+        vec![vec![], vec![], vec![]],
+        vec![vec![10], vec![1], vec![1]],
+        vec![vec![], vec![], vec![]],
+    )]
+    #[case::multi_hop_direct_destination_and_empty_segment(
+        vec![
+            (vec![(0, 1), (1, 1)], vec![(2, 1), (3, 1)], vec![(0, 0), (1, 0)]),
+            (vec![(2, 1), (3, 1)], vec![(4, 1), (5, 1)], vec![(2, 0), (3, 0)]),
+        ],
+        vec![4, 5],
+        vec![vec![0], vec![1], vec![4], vec![]],
+        vec![vec![5], vec![5], vec![4], vec![]],
+        vec![vec![1, 4], vec![0, 4], vec![0, 1], vec![0, 1, 4]],
+        vec![vec![0, 1], vec![0, 1], vec![], vec![]],
+    )]
+    #[case::empty_live_fragments_preserves_exclusions(
+        vec![(vec![(0, 1), (1, 1)], vec![(2, 1), (3, 1)], vec![(0, 0), (1, 0)])],
+        vec![],
+        vec![vec![0], vec![1]],
+        vec![vec![], vec![]],
+        vec![vec![1], vec![0]],
+        vec![vec![], vec![]],
+    )]
+    #[case::empty_provenance(
+        vec![(vec![(0, 1), (1, 1)], vec![(2, 1), (3, 1)], vec![(0, 0), (1, 0)])],
+        vec![2, 3],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    )]
+    #[case::off_history_live_and_partial_chain(
+        vec![
+            (vec![(0, 1), (1, 1)], vec![(2, 1), (3, 1)], vec![(0, 0), (1, 0)]),
+            (vec![(2, 1), (3, 1)], vec![(4, 1), (5, 1)], vec![(2, 0), (3, 0)]),
+        ],
+        vec![4, 5, 99],
+        vec![vec![0], vec![2, 99]],
+        vec![vec![], vec![99]],
+        vec![vec![2, 99], vec![0]],
+        vec![vec![], vec![]],
+    )]
+    fn segment_plans_for_ledger_matches_independent_expectations(
+        #[case] steps: Vec<OwnedCompactionStep>,
+        #[case] live: Vec<u32>,
+        #[case] provenance: Vec<Vec<u32>>,
+        #[case] expected_coverage: Vec<Vec<u32>>,
+        #[case] expected_excluded: Vec<Vec<u32>>,
+        #[case] expected_path: Vec<Vec<usize>>,
+    ) {
+        let step_slices: Vec<CompactionStep<'_>> = steps
+            .iter()
+            .map(|(s, d, k)| (s.as_slice(), d.as_slice(), k.as_slice()))
+            .collect();
+        let ledger = Arc::new(ordered_ledger(&step_slices));
+        let live_fragments = Arc::new(RoaringBitmap::from_iter(live));
+        let provenance: Vec<RoaringBitmap> = provenance
+            .into_iter()
+            .map(RoaringBitmap::from_iter)
+            .collect();
+
+        let expected: Vec<SegmentPlanParts> = expected_coverage
+            .into_iter()
+            .zip(expected_excluded)
+            .zip(expected_path)
+            .map(|((coverage, excluded), path)| SegmentPlanParts {
+                coverage: RoaringBitmap::from_iter(coverage),
+                excluded: RoaringBitmap::from_iter(excluded),
+                path,
+            })
+            .collect();
+
+        let actual = segment_plans_for_ledger(&ledger, &live_fragments, &provenance);
+        assert_eq!(actual, expected);
+
+        let reader = FragmentReuseIndex {
+            ledger,
+            live_fragments,
+            readers: vec![],
+        };
+        assert_eq!(actual, reader.segment_plans(&provenance));
+        assert_eq!(
+            actual
+                .iter()
+                .map(|plan| plan.coverage.clone())
+                .collect::<Vec<_>>(),
+            reader.segment_coverage(&provenance)
         );
     }
 
@@ -2372,14 +2480,11 @@ pub mod tests {
     /// `(sources, destinations, kept)` of one ordered-compaction transition.
     type CompactionStep<'a> = (&'a [(u32, u64)], &'a [(u32, u64)], &'a [(u32, u32)]);
 
-    /// An inline ordered-compaction history with loaded mapping readers. Each
-    /// transition is `(sources, destinations, kept)`: fragments as
-    /// `(id, physical_rows)` and the surviving source rows as
-    /// `(fragment, offset)`; a source row not kept was deleted.
-    async fn ordered_reader(
-        transitions: &[CompactionStep<'_>],
-        live: &[u32],
-    ) -> Arc<FragmentReuseIndex> {
+    /// An inline ordered-compaction ledger decoded without I/O. Each transition
+    /// is `(sources, destinations, kept)`: fragments as `(id, physical_rows)`
+    /// and the surviving source rows as `(fragment, offset)`; a source row not
+    /// kept was deleted.
+    fn ordered_ledger(transitions: &[CompactionStep<'_>]) -> FragReuseLedger {
         let transitions = transitions
             .iter()
             .map(|&(sources, destinations, kept)| {
@@ -2420,9 +2525,17 @@ pub mod tests {
                 .encode_to_vec(),
             ),
         };
-        let ledger = FragReuseLedger::decode(1, &details, |_| async { panic!("inline history") })
-            .await
-            .unwrap();
+        FragReuseLedger::decode_inline(1, &details)
+            .unwrap()
+            .expect("inline history")
+    }
+
+    /// An inline ordered-compaction history with loaded mapping readers.
+    async fn ordered_reader(
+        transitions: &[CompactionStep<'_>],
+        live: &[u32],
+    ) -> Arc<FragmentReuseIndex> {
+        let ledger = ordered_ledger(transitions);
         Arc::new(FragmentReuseIndex {
             live_fragments: Arc::new(live.iter().copied().collect()),
             readers: ledger
