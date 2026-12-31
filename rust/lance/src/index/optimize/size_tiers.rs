@@ -60,8 +60,9 @@ pub(super) async fn resolve_merge_count(
     let is_vector = segment_has_vector_details(last);
     let tagged_coverage = tagged_segment_coverage(dataset, segments, None).await?;
     // A merge of vector segments does not count the dormant ones.
+    let live = dataset.load_fragment_bitmap().await?;
     let candidates = if is_vector {
-        partition_dormant_vector_segments(dataset, segments, tagged_coverage.as_ref()).0
+        partition_dormant_vector_segments(&live, segments, tagged_coverage.as_ref()).0
     } else {
         segments.to_vec()
     };
@@ -73,7 +74,7 @@ pub(super) async fn resolve_merge_count(
         .map_while(|segment| match &tagged_coverage {
             Some(coverage) => coverage.get(&segment.uuid).map(rows_in),
             None => segment
-                .effective_fragment_bitmap(dataset.fragment_bitmap())
+                .effective_fragment_bitmap(&live)
                 .map(|coverage| rows_in(&coverage)),
         })
         .collect::<Vec<_>>();
