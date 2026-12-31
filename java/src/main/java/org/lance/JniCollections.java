@@ -14,6 +14,7 @@
 package org.lance;
 
 import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
 import java.util.List;
 
 /** Converts numeric lists on the Java side so JNI crosses the boundary once per array. */
@@ -30,6 +31,10 @@ final class JniCollections {
       }
       result[i++] = value;
     }
+    if (i != result.length) {
+      throw new ConcurrentModificationException(
+          "Expected " + result.length + " integers but read " + i);
+    }
     return result;
   }
 
@@ -42,6 +47,10 @@ final class JniCollections {
         return null;
       }
       result[i++] = value;
+    }
+    if (i != result.length) {
+      throw new ConcurrentModificationException(
+          "Expected " + result.length + " longs but read " + i);
     }
     return result;
   }
