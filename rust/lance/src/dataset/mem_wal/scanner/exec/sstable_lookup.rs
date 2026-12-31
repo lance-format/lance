@@ -362,7 +362,7 @@ async fn take_matching_row(
     // exclude superseded versions) or dataset row IDs. Translate using physical
     // fragment lengths, and skip deleted versions before reading any payload.
     let mut fragment_start = 0u64;
-    for fragment in dataset.get_fragments() {
+    for fragment in dataset.load_file_fragments().await? {
         if positions.peek().is_none() {
             return empty();
         }
@@ -526,7 +526,7 @@ async fn matching_fragments(
     };
     let row_addrs = Arc::new(row_addrs);
 
-    let fragments = dataset.get_fragments();
+    let fragments = dataset.load_file_fragments().await?;
     let max_in_flight = io_parallelism.max(1);
     let mut matched = Vec::new();
     let mut fragment_start = 0u64;

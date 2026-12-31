@@ -106,7 +106,7 @@ impl ArrowScalar {
 
     /// Returns `true` if this scalar is null.
     pub fn is_null(&self) -> bool {
-        self.array.null_count() == 1
+        self.array.logical_null_count() == 1
     }
 
     /// Returns `true` if this scalar is a non-null floating-point NaN.
@@ -270,12 +270,24 @@ mod tests {
         assert_eq!(values, vec!["1", "2", "3"]);
     }
 
-    #[test]
-    fn test_null_scalar() {
-        let array: ArrayRef = Arc::new(Int32Array::from(vec![None]));
-        let s = ArrowScalar::try_from_array(array).unwrap();
+    #[rstest]
+    #[case::int32(DataType::Int32)]
+    #[case::null(DataType::Null)]
+    fn test_null_scalar(#[case] data_type: DataType) {
+        let s = ArrowScalar::new_null(&data_type).unwrap();
         assert!(s.is_null());
         assert_eq!(format!("{s}"), "null");
+    }
+
+    #[test]
+    fn test_dictionary_scalar_null_value() {
+        let values = Arc::new(StringArray::from(vec![Some("a"), None]));
+        let array: ArrayRef = Arc::new(DictionaryArray::<types::Int8Type>::new(
+            Int8Array::from(vec![0, 1]),
+            values,
+        ));
+        assert!(!ArrowScalar::try_new(&array, 0).unwrap().is_null());
+        assert!(ArrowScalar::try_new(&array, 1).unwrap().is_null());
     }
 
     #[test]

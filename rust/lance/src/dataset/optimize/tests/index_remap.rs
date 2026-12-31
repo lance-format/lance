@@ -99,7 +99,10 @@ async fn test_remap_segments_after_concurrent_update(#[case] is_stale: bool) {
         .await
         .unwrap();
     let mut dataset = (*updated.new_dataset).clone();
-    dataset.optimize_indices(&Default::default()).await.unwrap();
+    dataset
+        .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+        .await
+        .unwrap();
     let segments = load_all_indices(&dataset).await.unwrap();
     let segments = segments
         .iter()

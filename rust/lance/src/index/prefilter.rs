@@ -24,6 +24,7 @@ use lance_core::utils::tokio::spawn_cpu;
 use lance_derive::async_trait;
 use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::rowids::bitmap_builder::RowIdMapBuilder;
 use roaring::RoaringBitmap;
 use tokio::join;
 use tracing::Instrument;
@@ -483,32 +484,47 @@ impl DatasetPreFilter {
         Ok(Arc::new(RowAddrMask::from_block(deleted_ids)))
     }
 
+    /// Load matching fragments selectively when IDs are unique, or enumerate
+    /// all descriptors when a legacy manifest contains duplicate fragment IDs.
+    async fn load_matching_file_fragments(
+        dataset: &Dataset,
+        allowed: &RoaringBitmap,
+    ) -> Result<Vec<FileFragment>> {
+        if dataset.load_fragment_bitmap().await?.len() as usize == dataset.count_fragments() {
+            let ids: Vec<u32> = allowed.iter().collect();
+            dataset.load_file_fragments_by_ids(&ids, false).await
+        } else {
+            Ok(dataset
+                .load_file_fragments()
+                .await?
+                .into_iter()
+                .filter(|fragment| allowed.contains(fragment.id() as u32))
+                .collect())
+        }
+    }
+
     /// Keep the live address domain explicit: a staged index can physically
     /// retain rows whose fragments were pruned from its committed coverage.
     async fn do_create_restricted_deletion_mask(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
     ) -> Result<Arc<RowAddrMask>> {
-        let mut fragment_rows = stream::iter(
-            dataset
-                .get_fragments()
-                .into_iter()
-                .filter(|fragment| fragments.contains(fragment.id() as u32)),
-        )
-        .map(|fragment| async move {
-            let id = fragment.id() as u32;
-            // Bound every fragment by its physical row count. Even undeleted
-            // fragments can later intersect with a block filter or overlay;
-            // Full - Partial would expand the entire u32 offset domain.
-            let num_rows = fragment.physical_rows().await?;
-            let mut live_rows = RoaringBitmap::new();
-            live_rows.insert_range(0..num_rows as u32);
-            if let Some(deletions) = fragment.get_deletion_vector().await? {
-                live_rows -= &RoaringBitmap::from(deletions.as_ref());
-            }
-            Ok::<_, crate::Error>((id, live_rows))
-        })
-        .buffer_unordered(dataset.table_state.storage.io_parallelism());
+        let fragments = Self::load_matching_file_fragments(&dataset, &fragments).await?;
+        let mut fragment_rows = stream::iter(fragments)
+            .map(|fragment| async move {
+                let id = fragment.id() as u32;
+                // Bound every fragment by its physical row count. Even undeleted
+                // fragments can later intersect with a block filter or overlay;
+                // Full - Partial would expand the entire u32 offset domain.
+                let num_rows = fragment.physical_rows().await?;
+                let mut live_rows = RoaringBitmap::new();
+                live_rows.insert_range(0..num_rows as u32);
+                if let Some(deletions) = fragment.get_deletion_vector().await? {
+                    live_rows -= &RoaringBitmap::from(deletions.as_ref());
+                }
+                Ok::<_, crate::Error>((id, live_rows))
+            })
+            .buffer_unordered(dataset.table_state.storage.io_parallelism());
         let mut allowed = RowAddrTreeMap::new();
         while let Some((id, rows)) = fragment_rows.try_next().await? {
             allowed.insert_bitmap(id, rows);
@@ -545,14 +561,13 @@ impl DatasetPreFilter {
                 .io_parallelism()
                 .clamp(1, MAX_VISIBILITY_BATCH_FRAGMENTS);
 
-            let mut frags = dataset_clone.get_fragments().into_iter().filter(|f| {
-                restrict_for_load
-                    .as_ref()
-                    .map(|allow| allow.contains(f.id() as u32))
-                    .unwrap_or(true)
-            });
+            let frags = match restrict_for_load.as_ref() {
+                Some(allow) => Self::load_matching_file_fragments(&dataset_clone, allow).await?,
+                None => dataset_clone.load_file_fragments().await?,
+            };
+            let mut frags = frags.into_iter();
 
-            let mut builder = crate::dataset::rowids::bitmap_builder::RowIdMapBuilder::new();
+            let mut builder = RowIdMapBuilder::new();
             let mut scratch = Vec::new();
             loop {
                 let wave: Vec<_> = frags.by_ref().take(batch_limit).collect();
@@ -1429,6 +1444,10 @@ mod test {
             "memory://",
             Some(WriteParams {
                 max_rows_per_file: 3,
+                store_params: Some(lance_io::storage::StorageParams {
+                    io_parallelism: Some(1),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
         )
@@ -1445,6 +1464,11 @@ mod test {
             DatasetPreFilter::classify_deletion_and_ownership_state(&ds, &ids, true);
         assert!(restricted);
         assert_eq!(deleted.len(), usize::from(deleted_last));
+        let restricted_mask =
+            DatasetPreFilter::do_create_restricted_deletion_mask(Arc::new(ds.clone()), ids.clone())
+                .await
+                .unwrap();
+        assert_eq!(restricted_mask.selected(0), !deleted_last);
         let mask = DatasetPreFilter::create_deletion_mask(Arc::new(ds), ids);
         assert_eq!(mask.is_some(), deleted_last);
         if let Some(mask) = mask {
@@ -1452,6 +1476,34 @@ mod test {
             assert!(!mask.selected(0));
             assert!(mask.selected(1));
         }
+    }
+
+    #[tokio::test]
+    async fn unindexed_duplicate_descriptors_preserve_fallback_rows() {
+        let datasets = test_datasets(false).await;
+        let mut ds = (*datasets.no_deletions).clone();
+        let fragments = Arc::make_mut(&mut Arc::make_mut(&mut ds.manifest).fragments);
+        fragments[1].id = fragments[0].id;
+        let uncovered =
+            crate::index::DatasetIndexInternalExt::unindexed_fragments(&ds, "not_indexed")
+                .await
+                .unwrap();
+        let full = ds
+            .scan()
+            .project(&["x"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let fallback = ds
+            .scan()
+            .with_fragments(uncovered)
+            .project(&["x"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(fallback.num_rows(), full.num_rows());
     }
 
     #[tokio::test]

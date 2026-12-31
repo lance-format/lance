@@ -68,8 +68,8 @@ pub(super) struct FilteredReadStream {
     /// This stream can be shared by multiple partitions
     pub(super) task_stream: Arc<AsyncMutex<BoxStream<'static, Result<MaterializedReadBatchesFut>>>>,
     /// Under a read memory limit with multiple partitions, the partitions
-    /// take units from here instead and `task_stream` is empty.
-    pub(super) budgeted_units: Option<SharedUnits>,
+    /// pull decoded batches from here instead and `task_stream` is empty.
+    pub(super) budgeted_tasks: Option<SharedAdmittedTasks>,
     /// The scan scheduler for the scan
     scan_scheduler: Arc<ScanScheduler>,
     /// The global metrics for the scan
@@ -285,6 +285,9 @@ impl FilteredReadStream {
         materialization_context: Arc<BlobMaterializationContext>,
         materialize_blob_v2_binary: bool,
         scan_budget: Option<ScanBudget>,
+        plan_metrics: Option<&ExecutionPlanMetricsSet>,
+        dynamic_pruner: Option<Arc<dynamic_filter::DynamicFragmentPruner>>,
+        pushed_dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
     ) -> Result<Self> {
         let scan_scheduler =
             scan_scheduler.unwrap_or_else(|| Self::make_scan_scheduler(&dataset, &options));
@@ -348,14 +351,25 @@ impl FilteredReadStream {
             global_metrics: global_metrics.clone(),
             soft_limit: scan_range_after_filter.as_ref().map(|r| r.end),
             materialization_context,
+            dynamic_pruner,
+            pushed_dynamic_filter,
         };
-        let (task_stream, budgeted_units) = match scan_budget {
+        #[cfg(test)]
+        let decode_probe = options.decode_probe.clone();
+        let explicit_fragment_readahead =
+            options.fragment_readahead.is_some() || DEFAULT_FRAGMENT_READAHEAD.is_some();
+        let (task_stream, budgeted_tasks) = match scan_budget {
             Some(scan_budget) => Self::budgeted_streams(
                 opener,
                 scoped_fragments,
                 fragment_readahead,
+                explicit_fragment_readahead,
                 threading_mode,
                 scan_budget,
+                plan_metrics,
+                &storage,
+                #[cfg(test)]
+                decode_probe.clone(),
             ),
             None => {
                 let fragment_streams = futures::stream::iter(scoped_fragments)
@@ -370,7 +384,7 @@ impl FilteredReadStream {
             }
         };
         #[cfg(test)]
-        let task_stream = match options.decode_probe {
+        let task_stream = match decode_probe {
             Some(probe) => task_stream
                 .map_ok(move |task| probe.clone().observe(task))
                 .boxed(),
@@ -409,7 +423,7 @@ impl FilteredReadStream {
         Ok(Self {
             output_schema,
             task_stream: Arc::new(AsyncMutex::new(task_stream)),
-            budgeted_units,
+            budgeted_tasks,
             scan_scheduler,
             metrics: global_metrics,
             active_partitions_counter: Arc::new(AtomicUsize::new(0)),
@@ -568,7 +582,8 @@ impl FilteredReadStream {
         // This is only valid when there is no refine filter left to evaluate.  An exact scalar
         // index result is exact for the indexed predicate, but not for the full predicate if a
         // refine filter can still reject rows.
-        let can_push_down_scan_range_after_filter = options.refine_filter.is_none();
+        let can_push_down_scan_range_after_filter =
+            options.refine_filter.is_none() && options.pushed_dynamic_filters.is_empty();
         let mut scan_planned_with_limit_pushed_down = false;
         let mut to_skip = if can_push_down_scan_range_after_filter {
             options
@@ -1106,11 +1121,11 @@ impl FilteredReadStream {
         let global_metrics = self.metrics.clone();
         let scan_scheduler = self.scan_scheduler.clone();
 
-        let partition_metrics = Arc::new(FilteredReadPartitionMetrics::new(
-            metrics,
-            partition,
-            &self.storage,
-        ));
+        let partition_metrics = Arc::new(if self.budgeted_tasks.is_some() {
+            FilteredReadPartitionMetrics::new_shared_decode(metrics, partition, &self.storage)
+        } else {
+            FilteredReadPartitionMetrics::new(metrics, partition, &self.storage)
+        });
 
         match self.threading_mode {
             FilteredReadThreadingMode::OnePartitionMultipleThreads(num_threads) => {
@@ -1187,10 +1202,16 @@ impl FilteredReadStream {
             FilteredReadThreadingMode::MultiplePartitions(num_partitions) => {
                 assert!(partition < num_partitions);
                 let output_schema = self.output_schema.clone();
-                let task_stream = match &self.budgeted_units {
-                    Some(shared) => Arc::new(AsyncMutex::new(Self::partition_task_stream(shared))),
-                    None => self.task_stream.clone(),
-                };
+                if let Some(shared) = &self.budgeted_tasks {
+                    let batch_stream = Self::partition_batch_stream(
+                        shared,
+                        partition_metrics,
+                        global_metrics,
+                        scan_scheduler,
+                    );
+                    return Box::pin(RecordBatchStreamAdapter::new(output_schema, batch_stream));
+                }
+                let task_stream = self.task_stream.clone();
                 let global_metrics_clone = global_metrics.clone();
                 let scan_scheduler_clone = scan_scheduler.clone();
                 let batch_stream = futures::stream::try_unfold(task_stream, {

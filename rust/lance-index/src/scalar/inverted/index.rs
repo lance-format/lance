@@ -170,11 +170,12 @@ pub(in crate::scalar::inverted) fn live_posting_rows<'a>(
     docs: &'a AddressKeyedDocuments,
     is_legacy: bool,
 ) -> impl Iterator<Item = (u64, u32)> + 'a {
+    let mut run_hint = 0usize;
     posting.iter().filter_map(move |(posting_doc_id, freq, _)| {
         let row_id = if is_legacy {
             posting_doc_id
         } else {
-            docs.row_address(posting_doc_id as u32)
+            docs.row_address_with_hint(posting_doc_id as u32, &mut run_hint)
         };
         (row_id != RowAddress::TOMBSTONE_ROW).then_some((row_id, freq))
     })

@@ -172,11 +172,12 @@ impl<'a> MergeSources<'a> {
 }
 
 /// The live fragments of each segment's coverage, the zones a merge keeps.
-pub(in crate::index) fn effective_coverage(
+pub(in crate::index) async fn effective_coverage(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
 ) -> Result<Vec<RoaringBitmap>> {
-    let dataset_fragments = dataset.fragment_bitmap().as_ref();
+    let dataset_fragments = dataset.load_fragment_bitmap().await?;
+    let dataset_fragments = dataset_fragments.as_ref();
     segments
         .iter()
         .map(|segment| {
@@ -522,7 +523,8 @@ impl RowMergePlan {
                         // `merge_existing_index_segments` safely upgrade them to v1
                         // with exact list-null metadata while preserving row-id domain.
                         let fragments =
-                            super::fragments_by_id(dataset, self.output_coverage.iter().collect())?;
+                            super::fragments_by_id(dataset, self.output_coverage.iter().collect())
+                                .await?;
                         let criteria =
                             TrainingCriteria::new(TrainingOrdering::None).with_row_addr();
                         let stream = super::scan_training_data(

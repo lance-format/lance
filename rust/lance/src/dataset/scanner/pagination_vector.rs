@@ -50,10 +50,10 @@ use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use lance_linalg::distance::MetricType;
 use lance_select::{MaskDomain, RowAddrMask};
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table_runtime::rowids::resolve::{RowIdLookup, resolve_take_row_ids};
 use roaring::RoaringBitmap;
 
 use crate::dataset::SnapshotIdentity;
-use crate::dataset::rowids::resolve_take_row_ids;
 use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
@@ -2175,22 +2175,23 @@ impl Scanner {
         let row_ids: Vec<u64> = rows.iter().map(|r| r.row_id).collect();
         let distances: Vec<f32> = rows.iter().map(|r| r.distance()).collect();
 
-        let addrs: Vec<u64> =
-            if let Some(resolved) = resolve_take_row_ids(&self.dataset, &row_ids, true).await? {
-                let mut out = Vec::with_capacity(row_ids.len());
-                for (idx, addr_opt) in resolved.into_iter().enumerate() {
-                    let addr = addr_opt.ok_or_else(|| {
-                        Error::internal(format!(
-                            "vector pagination row_id {} missing from snapshot during hydration",
-                            row_ids[idx]
-                        ))
-                    })?;
-                    out.push(u64::from(addr));
-                }
-                out
-            } else {
-                row_ids
-            };
+        let view = self.dataset.table_view();
+        let resolved = resolve_take_row_ids(view, &row_ids, true, RowIdLookup::Fragments).await?;
+        let addrs: Vec<u64> = if let Some(resolved) = resolved {
+            let mut out = Vec::with_capacity(row_ids.len());
+            for (idx, addr_opt) in resolved.into_iter().enumerate() {
+                let addr = addr_opt.ok_or_else(|| {
+                    Error::internal(format!(
+                        "vector pagination row_id {} missing from snapshot during hydration",
+                        row_ids[idx]
+                    ))
+                })?;
+                out.push(u64::from(addr));
+            }
+            out
+        } else {
+            row_ids
+        };
 
         let (deliverable_addrs, row_known_bytes, truncated_by_blob_plan, incremental_hydration) =
             self.inspect_blob_page_plan_with_budget(

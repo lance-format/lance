@@ -102,6 +102,7 @@ pub(in crate::index) async fn open_and_merge_segments(
     // with stale addresses against filters expressed in the translated
     // domain. Refuse instead of silently emptying the merge; the segment
     // keeps translating at query time and a rebuild catches it up.
+    let live = dataset.load_fragment_bitmap().await?;
     if crate::index::append::tagged_segment_coverage(dataset, segments, staged)
         .await?
         .is_some()
@@ -115,7 +116,7 @@ pub(in crate::index) async fn open_and_merge_segments(
                 None => segment
                     .fragment_bitmap
                     .as_ref()
-                    .is_none_or(|bitmap| !bitmap.is_subset(dataset.fragment_bitmap().as_ref())),
+                    .is_none_or(|bitmap| !bitmap.is_subset(&live)),
             }
         })
     {

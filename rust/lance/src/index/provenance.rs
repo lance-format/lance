@@ -10,6 +10,7 @@
 // These helpers stay crate-visible so callers do not depend on private parameter types.
 #![allow(clippy::redundant_pub_crate)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -43,6 +44,11 @@ use crate::{Error, Result, dataset::Dataset};
 
 mod fts;
 pub(crate) use fts::FtsCoverageCache;
+mod legacy_row_id;
+pub(crate) use legacy_row_id::{
+    LegacyRowIdCoverageCache, legacy_row_id_coverage_requires_verification,
+    legacy_row_id_has_suspect_fragments,
+};
 mod receipt;
 mod row_id_moves;
 mod staged_v0;
@@ -51,14 +57,15 @@ pub(super) use fts::{
     is_plain_address_fts, local_build_version, plain_fts_coverage_requires_verification,
     plain_fts_merge_source_coverage, plain_fts_rewrite_candidates,
 };
-pub(crate) use receipt::record_written_coverage;
 use receipt::{
     CoverageComparison, StagedCoverageRecord, check_staged_coverage_record, local_built_coverage,
-    read_staged_coverage_record, validate_staged_coverage_record,
+    read_staged_coverage_record, validate_same_snapshot_fts_record,
+    validate_staged_coverage_record, verify_fts_receipt_files,
 };
+pub(crate) use receipt::{STAGED_COVERAGE_FILE, record_written_coverage};
 pub(super) use receipt::{
-    STAGED_COVERAGE_FILE, in_local_optimize_scope, record_built_coverage,
-    record_built_segment_coverage, with_local_optimize_coverage,
+    in_local_optimize_scope, record_built_coverage, record_built_segment_coverage,
+    with_local_optimize_coverage,
 };
 
 use row_id_moves::{
@@ -97,6 +104,7 @@ pub(super) async fn remap_merged_segment_coverage(
     // provenance bitmap left in place would be pruned to nothing at commit.
     // The v0 handle is never consulted on a tagged table.
     if let Some(plans) = staged {
+        let live_fragments = dataset.load_fragment_bitmap().await?;
         let mut claimed = RoaringBitmap::new();
         let mut provenance = RoaringBitmap::new();
         for segment in segments.iter_mut() {
@@ -108,7 +116,7 @@ pub(super) async fn remap_merged_segment_coverage(
                 Some(SegmentRemappingPlan::Identity) => segment
                     .fragment_bitmap
                     .as_ref()
-                    .map(|bitmap| bitmap & dataset.fragment_bitmap().as_ref())
+                    .map(|bitmap| bitmap & live_fragments.as_ref())
                     .unwrap_or_default(),
                 Some(SegmentRemappingPlan::V0Merge(_)) => {
                     return Err(Error::internal(
@@ -156,7 +164,8 @@ pub(super) async fn remap_merged_segment_coverage(
     let has_fragment_reuse_index = frag_reuse_index.is_some();
     // Partly retired counts as stale: the retired half is about to be
     // intersected away, which drops its rows from the merged index.
-    let coverage_is_stale = !staged_coverage.is_subset(dataset.fragment_bitmap());
+    let live_fragments = dataset.load_fragment_bitmap().await?;
+    let coverage_is_stale = !staged_coverage.is_subset(live_fragments.as_ref());
     let Some(frag_reuse_index) = frag_reuse_index
         .filter(|index| append::fragment_reuse_affects_segments(index, segments.iter()))
     else {
@@ -211,8 +220,8 @@ async fn remap_and_verify_coverage<T: TableVersion>(
     staged_coverage: &RoaringBitmap,
 ) -> Result<CoverageRemapResult> {
     let live = dataset
-        .manifest()
-        .fragments
+        .load_all_fragments()
+        .await?
         .iter()
         .map(|fragment| fragment.id as u32)
         .collect::<RoaringBitmap>();
@@ -388,6 +397,11 @@ fn has_overlay_newer_than(
 pub(crate) trait TableVersion: Clone {
     fn manifest(&self) -> &Manifest;
 
+    /// All live fragments of this table version.
+    async fn load_all_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        Ok(self.manifest().fragments.clone())
+    }
+
     /// Every version the table still lists, ascending.
     async fn retained_versions(&self) -> Result<Vec<u64>>;
 
@@ -417,6 +431,10 @@ pub(crate) trait TableVersion: Clone {
 impl TableVersion for Dataset {
     fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    async fn load_all_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        Self::load_all_fragments(self).await
     }
 
     async fn retained_versions(&self) -> Result<Vec<u64>> {
@@ -479,19 +497,23 @@ impl TableVersion for Dataset {
 /// A table version with its fragments indexed by id.
 struct Snapshot<T> {
     table: T,
-    fragments: HashMap<u32, usize>,
+    fragments: Arc<Vec<Fragment>>,
+    positions: HashMap<u32, usize>,
 }
 
 impl<T: TableVersion> Snapshot<T> {
-    fn new(table: T) -> Self {
-        let fragments = table
-            .manifest()
-            .fragments
+    async fn new(table: T) -> Result<Self> {
+        let fragments = table.load_all_fragments().await?;
+        let positions = fragments
             .iter()
             .enumerate()
             .map(|(position, fragment)| (fragment.id as u32, position))
             .collect();
-        Self { table, fragments }
+        Ok(Self {
+            table,
+            fragments,
+            positions,
+        })
     }
 
     fn manifest(&self) -> &Manifest {
@@ -499,9 +521,9 @@ impl<T: TableVersion> Snapshot<T> {
     }
 
     fn fragment(&self, id: u32) -> Option<&Fragment> {
-        self.fragments
+        self.positions
             .get(&id)
-            .map(|position| &self.manifest().fragments[*position])
+            .map(|position| &self.fragments[*position])
     }
 }
 
@@ -528,7 +550,7 @@ impl<'a, T: TableVersion> History<'a, T> {
         let mut snapshots = HashMap::new();
         snapshots.insert(
             table.manifest().version,
-            Arc::new(Snapshot::new(table.clone())),
+            Arc::new(Snapshot::new(table.clone()).await?),
         );
         Ok(Self {
             table,
@@ -559,7 +581,7 @@ impl<'a, T: TableVersion> History<'a, T> {
                  check merged index coverage: {error}"
             ))
         })?;
-        let snapshot = Arc::new(Snapshot::new(table));
+        let snapshot = Arc::new(Snapshot::new(table).await?);
         self.snapshots.insert(version, snapshot.clone());
         #[cfg(test)]
         {
@@ -722,20 +744,20 @@ pub(super) async fn verified_field_fragments(
     fields: &[i32],
     overlay_watermark: Option<u64>,
 ) -> Result<RoaringBitmap> {
-    let old_ids = built.fragment_bitmap();
-    let new_ids = current.fragment_bitmap();
+    let old_ids = built.load_fragment_bitmap().await?;
+    let new_ids = current.load_fragment_bitmap().await?;
+    let current_fragments = current.load_all_fragments().await?;
     let mut verified = old_ids.as_ref() & new_ids.as_ref();
-    for (pos, then) in built.fragments().iter().enumerate() {
+    for (pos, then) in built.load_all_fragments().await?.iter().enumerate() {
         let id = then.id as u32;
         if !verified.contains(id) {
             continue;
         }
-        let now = current
-            .fragments()
-            .get(pos)
-            .filter(|f| f.id == then.id)
-            .or_else(|| current.find_fragment(then.id));
-        if let Some(now) = now
+        let now = match current_fragments.get(pos) {
+            Some(now) if now.id == then.id => Some(Cow::Borrowed(now)),
+            _ => current.load_fragment(then.id).await?,
+        };
+        if let Some(now) = &now
             && same_field_inputs(
                 &built.manifest,
                 then,
@@ -752,7 +774,7 @@ pub(super) async fn verified_field_fragments(
 
     // Append-only changes need no history walk. New fragments are outside
     // the physical file's build population until a rewrite traces them to it.
-    if !old_ids.is_subset(new_ids) && !new_ids.is_subset(old_ids) {
+    if !old_ids.is_subset(&new_ids) && !new_ids.is_subset(&old_ids) {
         verified |= verified_rewrite_chain(built, current).await?;
     }
     Ok(verified)
@@ -763,7 +785,7 @@ pub(super) async fn verified_field_fragments(
 /// If a restore, value-changing write or missing transaction interrupts the
 /// proof, the caller can still use directly matching physical fragments.
 async fn verified_rewrite_chain(built: &Dataset, current: &Dataset) -> Result<RoaringBitmap> {
-    let mut live = built.fragment_bitmap().as_ref().clone();
+    let mut live = built.load_fragment_bitmap().await?.into_owned();
     let mut remapped = RoaringBitmap::new();
     for version in built.manifest.version + 1..=current.manifest.version {
         let tx = match current.read_transaction_by_version(version).await {
@@ -902,12 +924,12 @@ pub(crate) struct OrderedCoverageVerifier {
 }
 
 impl OrderedCoverageVerifier {
-    pub(crate) fn new(dataset: &Dataset) -> Self {
-        Self {
-            current: Snapshot::new(dataset.clone()),
+    pub(crate) async fn new(dataset: &Dataset) -> Result<Self> {
+        Ok(Self {
+            current: Snapshot::new(dataset.clone()).await?,
             builds: HashMap::new(),
             remaining_deletion_reads: MAX_ORDERED_DELETION_READS,
-        }
+        })
     }
 
     pub(crate) async fn matches_builds(
@@ -1066,7 +1088,7 @@ async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<Or
         Err(error) => return Err(error),
     };
     Ok(Some(OrderedBuild {
-        snapshot: Snapshot::new(built),
+        snapshot: Snapshot::new(built).await?,
         published: new_indices
             .into_iter()
             .map(|index| (index.uuid, index))
@@ -1163,7 +1185,7 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
             segment.uuid
         )));
     }
-    let live = &claimed & dataset.fragment_bitmap().as_ref();
+    let live = &claimed & dataset.load_fragment_bitmap().await?.as_ref();
     let retired_sources = &claimed - &live;
     let has_newer_receipt = record
         .as_ref()
@@ -1280,7 +1302,8 @@ async fn verify_srid_fri_zonemap_source(
             None,
             CoverageComparison::Endpoints(mode),
         )
-        .await?;
+        .await?
+        .verified;
     }
     if !live.is_empty() {
         live -= super::scalar::zonemap::verify_staged_coverage(dataset, segment, &live).await?;
@@ -1358,13 +1381,14 @@ pub(super) async fn validate_srid_merge_sources(
     let same_snapshot = sources
         .iter()
         .all(|source| source.dataset_version == dataset.manifest.version);
+    let live_fragments = dataset.load_fragment_bitmap().await?;
     for (source, historical) in sources.iter_mut().zip(historical_sources) {
         // Attached history cannot prove the origin of copied postings from
         // an earlier receiptless merge built on a detached snapshot.
         let Some(coverage) = &source.fragment_bitmap else {
             continue;
         };
-        let mut unproven = coverage & dataset.fragment_bitmap().as_ref();
+        let mut unproven = coverage & live_fragments.as_ref();
         if unproven.is_empty() {
             continue;
         }
@@ -1416,13 +1440,14 @@ pub(super) async fn sources_have_build_proof<'a>(
     let mut sources = sources.collect::<Vec<_>>();
     sources.sort_unstable_by_key(|s| std::cmp::Reverse(s.dataset_version));
     let mut read = dataset.clone();
+    let live_fragments = dataset.load_fragment_bitmap().await?;
     for source in sources {
         let Some(coverage) = &source.fragment_bitmap else {
             return Ok(false);
         };
         let mut unproven = coverage.clone();
         if source.dataset_version == dataset.manifest.version {
-            unproven &= dataset.fragment_bitmap().as_ref();
+            unproven &= live_fragments.as_ref();
             if let Some(built) = local_built_coverage(local_built_indices, source) {
                 unproven -= built;
             }
@@ -1451,6 +1476,38 @@ pub(super) async fn sources_have_build_proof<'a>(
     Ok(true)
 }
 
+/// Check whether every source segment copied by an `OptimizeIndexTask` is
+/// either an authoritative committed segment of `dataset` or backed by an
+/// independent build receipt.
+pub(super) async fn optimize_task_sources_have_build_proof(
+    dataset: &Dataset,
+    sources: &[&IndexMetadata],
+) -> Result<bool> {
+    if sources.is_empty() {
+        return Ok(true);
+    }
+    let listing = if dataset.staged_indices.is_none() {
+        Some(load_all_indices(dataset).await?)
+    } else {
+        None
+    };
+    let unproven: Vec<&IndexMetadata> = sources
+        .iter()
+        .copied()
+        .filter(|source| {
+            !listing.as_ref().is_some_and(|stored| {
+                stored
+                    .iter()
+                    .any(|entry| same_optimize_source_metadata(entry, source))
+            })
+        })
+        .collect();
+    if unproven.is_empty() {
+        return Ok(true);
+    }
+    sources_have_build_proof(dataset, unproven.into_iter(), &[]).await
+}
+
 async fn unverified_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
@@ -1461,14 +1518,34 @@ async fn unverified_coverage(
     walks: Option<&CoverageWalks>,
 ) -> Result<RoaringBitmap> {
     let merging = matches!(mode, StagedCoverageMode::Merge);
-    let Some(coverage) = &segment.fragment_bitmap else {
-        return Ok(RoaringBitmap::new());
+    let is_fts = segment_has_inverted_details(segment);
+    let rebased_build = rebased_from == Some(segment.dataset_version);
+    let is_local_built = (rebased_build || segment.dataset_version == dataset.manifest.version)
+        && local_built_indices
+            .iter()
+            .any(|built| same_physical_segment(built, segment));
+    let mut coverage = match &segment.fragment_bitmap {
+        Some(bitmap) => bitmap & dataset.load_fragment_bitmap().await?.as_ref(),
+        None => RoaringBitmap::new(),
     };
-    let mut coverage = coverage & dataset.fragment_bitmap().as_ref();
     if coverage.is_empty() {
+        if is_fts && !is_local_built {
+            let registered = dataset
+                .table_view()
+                .to_table()
+                .load_index_metadata()
+                .await?;
+            let is_registered = registered
+                .iter()
+                .any(|stored| same_physical_segment(stored, segment));
+            if !is_registered
+                && let Some((record, _)) = read_staged_coverage_record(dataset, segment).await?
+            {
+                verify_fts_receipt_files(dataset, segment, &record).await?;
+            }
+        }
         return Ok(coverage);
     }
-    let rebased_build = rebased_from == Some(segment.dataset_version);
     if (rebased_build || segment.dataset_version == dataset.manifest.version)
         && let Some(built) = local_built_coverage(local_built_indices, segment)
     {
@@ -1502,39 +1579,72 @@ async fn unverified_coverage(
         .as_ref()
         .is_some_and(|(record, _)| other_detached(record.snapshot_version))
     {
+        if is_fts && let Some((record, _)) = &record {
+            verify_fts_receipt_files(dataset, segment, record).await?;
+        }
         return Ok(coverage);
     }
     if segment.dataset_version >= dataset.manifest.version {
-        let matches_snapshot = match &record {
-            None => true,
-            Some((record, _)) if record.snapshot_version == segment.dataset_version => true,
-            Some((record, _)) if merging => {
-                staged_v0::tagged_zoned_merge_will_refuse(dataset, segment, &coverage, record)
-                    .await?
+        if is_fts {
+            if let Some((record, snapshot)) = &record {
+                if segment.dataset_version == dataset.manifest.version
+                    && record.snapshot_version == segment.dataset_version
+                {
+                    return validate_same_snapshot_fts_record(
+                        dataset,
+                        segment,
+                        &coverage,
+                        record,
+                        snapshot.clone(),
+                    )
+                    .await;
+                }
+                if segment.dataset_version > dataset.manifest.version {
+                    verify_fts_receipt_files(dataset, segment, record).await?;
+                    return Ok(coverage);
+                }
+            } else {
+                return Ok(RoaringBitmap::new());
             }
-            Some(_) => false,
-        };
-        if matches_snapshot {
-            return Ok(RoaringBitmap::new());
+        } else {
+            let matches_snapshot = match &record {
+                None => true,
+                Some((record, _)) if record.snapshot_version == segment.dataset_version => true,
+                Some((record, _)) if merging => {
+                    staged_v0::tagged_zoned_merge_will_refuse(dataset, segment, &coverage, record)
+                        .await?
+                }
+                Some(_) => false,
+            };
+            if matches_snapshot {
+                return Ok(RoaringBitmap::new());
+            }
         }
     }
 
+    let mut unrecorded_fts = RoaringBitmap::new();
     let standalone_btree = !merging && segment_has_btree_details(segment);
     if let Some(record) = record
         && (record.0.snapshot_version != segment.dataset_version
             || rebased_build
             || standalone_btree
-            || segment_has_inverted_details(segment))
+            || is_fts)
     {
         let direct_build = record.0.snapshot_version == segment.dataset_version;
+        let fts_recorded = is_fts.then(|| {
+            record
+                .0
+                .fragments
+                .iter()
+                .copied()
+                .collect::<RoaringBitmap>()
+        });
         let comparison = if direct_build && rebased_build {
             CoverageComparison::Rebased
         } else {
             CoverageComparison::Endpoints(mode)
         };
-        let covering = if !merging
-            && segment.dataset_version >= dataset.manifest.version
-            && segment_has_inverted_details(segment)
+        let covering = if !merging && segment.dataset_version >= dataset.manifest.version && is_fts
         {
             // Query-time covering projection verifies COVERING_SOURCE in *_docs.lance
             // independently of segment.dataset_version; staged publication reconciles
@@ -1544,7 +1654,7 @@ async fn unverified_coverage(
             &segment.covering_fields
         };
         let indexed = indexed_field_ids(dataset.schema(), &segment.fields, covering)?;
-        coverage -= check_staged_coverage_record(
+        let check = check_staged_coverage_record(
             dataset,
             segment,
             &coverage,
@@ -1554,8 +1664,24 @@ async fn unverified_coverage(
             comparison,
         )
         .await?;
+        coverage -= check.verified;
         if !direct_build || coverage.is_empty() {
             return Ok(coverage);
+        }
+        if is_fts {
+            if !check.unversioned_files {
+                return Ok(coverage);
+            }
+            if let Some(recorded) = fts_recorded {
+                // On stores without object ETags/versions, fall back to the
+                // contiguous history walk only for fragments recorded in the
+                // receipt; extra bits from a widened bitmap remain unverified.
+                unrecorded_fts = &coverage - &recorded;
+                coverage &= &recorded;
+                if coverage.is_empty() {
+                    return Ok(unrecorded_fts);
+                }
+            }
         }
     }
 
@@ -1606,10 +1732,10 @@ async fn unverified_coverage(
         // Unreadable legacy fields retain direct coverage for maintenance
         // because query planning cannot use the segment to answer queries.
         // A bitmap bit outside that snapshot still needs independent proof.
-        coverage -= built.fragment_bitmap().as_ref();
+        coverage -= built.load_fragment_bitmap().await?.as_ref();
     }
     if coverage.is_empty() {
-        return Ok(coverage);
+        return Ok(unrecorded_fts);
     }
 
     if resumed.is_none() {
@@ -1651,7 +1777,7 @@ async fn unverified_coverage(
         coverage -=
             super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
     }
-    Ok(coverage)
+    Ok(coverage | unrecorded_fts)
 }
 
 /// Coverage walks of one commit, kept across its attempts so that an attempt
@@ -1764,16 +1890,15 @@ async fn walk_coverage(
                 .into_iter()
                 .filter(|&version| version > segment.dataset_version && version <= current)
                 .collect();
-            let verified = built.as_ref().map_or_else(RoaringBitmap::new, |built| {
-                coverage & built.fragment_bitmap().as_ref()
-            });
-            (
-                versions,
-                true,
-                built.map(|built| Arc::new(Snapshot::new(built))),
-                verified.clone(),
-                verified,
-            )
+            let verified = match built.as_ref() {
+                Some(built) => coverage & built.load_fragment_bitmap().await?.as_ref(),
+                None => RoaringBitmap::new(),
+            };
+            let previous = match built {
+                Some(built) => Some(Arc::new(Snapshot::new(built).await?)),
+                None => None,
+            };
+            (versions, true, previous, verified.clone(), verified)
         }
     };
     let mut walked_to = resumed.map_or(segment.dataset_version, |walk| walk.walked_to);
@@ -1784,13 +1909,14 @@ async fn walk_coverage(
     let mut snapshots = stream::iter(versions)
         .map(|version| async move {
             if version == current {
-                let snapshot = walks
-                    .and_then(|walks| walks.kept(&dataset.manifest))
-                    .unwrap_or_else(|| Arc::new(Snapshot::new(dataset.clone())));
+                let snapshot = match walks.and_then(|walks| walks.kept(&dataset.manifest)) {
+                    Some(snapshot) => snapshot,
+                    None => Arc::new(Snapshot::new(dataset.clone()).await?),
+                };
                 return Ok((version, Some(snapshot)));
             }
             let snapshot = match dataset.checkout_version(version).await {
-                Ok(table) => Some(Arc::new(Snapshot::new(table))),
+                Ok(table) => Some(Arc::new(Snapshot::new(table).await?)),
                 Err(
                     Error::DatasetNotFound { .. }
                     | Error::NotFound { .. }
@@ -1948,15 +2074,6 @@ pub(super) async fn normalize_staged_publication(
 ) -> Result<Option<Arc<CompactFragReuseIndex>>> {
     let mut recovered = None;
     for segment in segments {
-        // An unchanged snapshot proves row coverage, but the FTS files may
-        // have been removed or replaced between the build and publication.
-        if segment.dataset_version == dataset.manifest.version
-            && segment_has_inverted_details(segment)
-            && let Some((record, snapshot)) = read_staged_coverage_record(dataset, segment).await?
-        {
-            validate_staged_coverage_record(dataset, segment, &record, snapshot, Some(dataset))
-                .await?;
-        }
         let mut unverified = unverified_staged_coverage(dataset, segment, walks).await?;
         if unverified.is_empty() {
             continue;
@@ -2004,10 +2121,11 @@ async fn find_registered_v0_sources(
         let Some(physical) = &original.fragment_bitmap else {
             continue;
         };
-        let sources = physical - dataset.fragment_bitmap().as_ref();
+        let live_fragments = dataset.load_fragment_bitmap().await?;
+        let sources = physical - live_fragments.as_ref();
         let mut destinations = sources.clone();
         reuse.remap_fragment_bitmap_for_index(&mut destinations, &segment.name)?;
-        destinations &= dataset.fragment_bitmap().as_ref();
+        destinations &= live_fragments.as_ref();
         if destinations.is_empty() || !destinations.is_subset(unverified) {
             continue;
         }
@@ -2891,8 +3009,8 @@ pub(crate) async fn prune_stale_segment_coverage(
     historically_missing_exempt: &RoaringBitmap,
     mode: StagedCoverageMode,
 ) -> Result<()> {
-    let current_fragments = dataset
-        .fragments()
+    let current_fragments = dataset.load_all_fragments().await?;
+    let current_fragments = current_fragments
         .iter()
         .map(|fragment| (fragment.id as u32, fragment))
         .collect::<HashMap<_, _>>();
@@ -2938,8 +3056,8 @@ pub(crate) async fn prune_stale_segment_coverage(
                 )));
             }
         };
-        let historical_fragments = historical
-            .fragments()
+        let historical_fragments = historical.load_all_fragments().await?;
+        let historical_fragments = historical_fragments
             .iter()
             .map(|fragment| (fragment.id as u32, fragment))
             .collect::<HashMap<_, _>>();
@@ -2983,10 +3101,11 @@ pub(crate) async fn prune_stale_segment_coverage(
                         Some(history) => history,
                         None => shared_history.insert(History::new(dataset).await?),
                     };
-                    history
-                        .snapshots
-                        .entry(version)
-                        .or_insert_with(|| Arc::new(Snapshot::new(historical.clone())));
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        history.snapshots.entry(version)
+                    {
+                        entry.insert(Arc::new(Snapshot::new(historical.clone()).await?));
+                    }
                     Some(
                         fresh_fragments_in_history(
                             history,

@@ -32,10 +32,8 @@ pub(in crate::index::vector) struct BuildOptions<S: IvfSubIndex, Q: Quantization
     pub optimize_options: Option<OptimizeOptions>,
     /// The persisted target, or the index type's default when absent.
     pub target_partition_size: Option<usize>,
-    /// The identity domain the segments being written store: row addresses for
-    /// a fresh build, and whatever the segments being extended already hold
-    /// otherwise. The scan of new rows, and any re-read of a stored
-    /// identifier, has to name the same domain.
+    /// The identity domain selected by the caller. The scan of new rows,
+    /// stored identifiers, and the segment version must all use this domain.
     pub address_domain: bool,
 }
 
@@ -84,10 +82,8 @@ impl<S: IvfSubIndex, Q: Quantization> BuildOptions<S, Q> {
         quantizer_params: Option<Q::BuildParams>,
         sub_index_params: S::BuildParams,
         frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
+        address_domain: bool,
     ) -> Self {
-        // A build started from parameters alone extends nothing, so it takes
-        // a fresh build's domain.
-        let address_domain = fresh_vector_build_address_domain(&dataset, ivf_params.as_ref());
         Self {
             store: dataset.table_state.storage.as_ref().clone(),
             format_version: dataset_format_version(&dataset),
@@ -791,6 +787,10 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
                     storage_schema: Arc::new(arrow_schema::Schema::new(storage_fields)),
                     frag_reuse_index: options.frag_reuse_index.clone(),
                     memory_budget_bytes: limits.decoded_budget_bytes,
+                    spill_store: options
+                        .dataset
+                        .as_ref()
+                        .map(|dataset| dataset.session().shared_spill_store()),
                 };
                 Some(Arc::new(move |reader, partition_id| {
                     streaming::make_fresh_flat_stream_writer(
@@ -2040,6 +2040,7 @@ pub(in crate::index::vector) mod tests {
             None,
             params,
             None,
+            fresh_vector_build_address_domain(dataset, None),
         )
     }
 
@@ -2976,6 +2977,7 @@ pub(in crate::index::vector) mod tests {
                 None,
                 (),
                 None,
+                false,
             );
             options.transpose_codes = transpose_codes;
             options
@@ -3163,6 +3165,7 @@ pub(in crate::index::vector) mod tests {
                 None,
                 params.clone(),
                 None,
+                false,
             )
         };
         let open = |id| {
@@ -4103,6 +4106,7 @@ pub(in crate::index::vector) mod tests {
             Some(pq_params),
             (),
             None,
+            false,
         );
         let pq = train_quantizer(&options, &ivf).await?;
         assert_eq!(pq.dimension, dim as usize);
@@ -4139,6 +4143,7 @@ pub(in crate::index::vector) mod tests {
             Some(params),
             (),
             None,
+            false,
         );
         let result = train_quantizer(&options, &model()).await;
         if compatible {
