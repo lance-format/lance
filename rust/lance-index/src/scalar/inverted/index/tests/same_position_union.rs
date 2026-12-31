@@ -739,7 +739,7 @@ async fn test_phrase_text_matcher_agrees_with_positions_on_code(#[values(0, 2)] 
     let mut num_hits = 0;
     for seed in SAME_POSITION_SEEDS {
         let docs = generate_same_position_corpus(seed);
-        let (index, params) = same_position_index(seed, 2, 128).await;
+        let (index, params, _cache) = same_position_index(seed, 2, 128).await;
         num_hits += assert_text_matcher_agrees_with_positions(
             &index,
             &params,
