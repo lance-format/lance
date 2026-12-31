@@ -3892,6 +3892,24 @@ def test_take_null_indices(tmp_path: Path, indices):
         fragment.take(indices)
 
 
+def test_take_list_validation_order(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"x": range(4)}), tmp_path)
+
+    class Projection(dict):
+        def items(self):
+            pytest.fail("validate indices before evaluating the projection")
+
+    index = _ReadOnceIndex()
+    with pytest.raises(ValueError, match="must not contain nulls"):
+        ds.take([1, index, None], columns=Projection())
+    assert index.reads == 0
+    with pytest.raises(ValueError, match="non-negative integers, got -2"):
+        ds.take([2**64, -2])
+    with pytest.raises(OverflowError):
+        ds.take([2**64])
+    assert ds.take([2, np.int32(1), 2]) == ds.take([2, 1, 2])
+
+
 def test_take_with_columns(tmp_path: Path):
     table1 = pa.Table.from_pylist([{"a": 1, "b": 2}, {"a": 10, "b": 20}])
     base_dir = tmp_path / "test"

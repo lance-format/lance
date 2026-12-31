@@ -23,7 +23,7 @@ import pyarrow as pa
 from .dependencies import _PANDAS_AVAILABLE, _check_for_numpy, _check_for_pandas
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
-from .lance import _Hnsw, _KMeans, _parse_field_path
+from .lance import _Hnsw, _is_u64_list, _KMeans, _parse_field_path
 
 if TYPE_CHECKING:
     from pandas.api.typing import NaTType
@@ -79,6 +79,8 @@ def _check_take_indices(indices, name: str = "indices") -> None:
         if len(indices) and min(indices[0], indices[-1]) < 0:
             smallest = min(indices[0], indices[-1])
             raise ValueError(f"{name} must be non-negative integers, got {smallest}")
+        return
+    if type(indices) is list and _is_u64_list(indices):
         return
     if isinstance(indices, (list, tuple)):
         for i in indices:
