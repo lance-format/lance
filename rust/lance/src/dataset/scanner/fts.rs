@@ -286,30 +286,6 @@ fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
     }
 }
 
-/// Whether any leaf picks its terms from the vocabulary, as fuzzy and
-/// `last_as_prefix` leaves do. Those terms come from every fragment, not only
-/// the scanned ones, so the leaf result depends on what is unindexed anywhere.
-fn has_vocabulary_expansion(query: &FtsQuery) -> bool {
-    match query {
-        FtsQuery::Match(query) => query.expands_vocabulary(),
-        FtsQuery::Phrase(_) => false,
-        FtsQuery::MultiMatch(query) => query
-            .match_queries
-            .iter()
-            .any(|query| query.expands_vocabulary()),
-        FtsQuery::CombinedFields(_) => false,
-        FtsQuery::Boost(query) => {
-            has_vocabulary_expansion(&query.positive) || has_vocabulary_expansion(&query.negative)
-        }
-        FtsQuery::Boolean(query) => query
-            .should
-            .iter()
-            .chain(&query.must)
-            .chain(&query.must_not)
-            .any(has_vocabulary_expansion),
-    }
-}
-
 const MAX_QUERY_LOCAL_RESIDUAL_ROWS: usize = 100_000;
 
 fn has_bounded_query_local_residual_rows(fragments: &[Fragment]) -> bool {
@@ -1625,7 +1601,7 @@ impl Scanner {
                 .all(|fragment| fragment.deletion_file.is_none())
             && supports_indexed_stats_residual_compound(query);
 
-        let expands_vocabulary = has_vocabulary_expansion(query);
+        let expands_vocabulary = query.expands_vocabulary(params);
 
         let segment_groups = futures::future::try_join_all(columns.into_iter().map(|column| {
             let phrase_columns = &phrase_columns;

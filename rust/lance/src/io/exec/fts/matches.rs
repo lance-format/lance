@@ -681,28 +681,6 @@ pub(super) fn compound_leaf_columns(query: &FtsQuery) -> Result<Vec<&str>> {
     Ok(columns)
 }
 
-pub(super) fn compound_query_uses_fuzzy_expansion(query: &FtsQuery) -> bool {
-    match query {
-        FtsQuery::Match(query) => query.expands_vocabulary(),
-        // combined_fields matches terms exactly; it has no fuzziness setting.
-        FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => false,
-        FtsQuery::Boost(query) => {
-            compound_query_uses_fuzzy_expansion(&query.positive)
-                || compound_query_uses_fuzzy_expansion(&query.negative)
-        }
-        FtsQuery::MultiMatch(query) => query
-            .match_queries
-            .iter()
-            .any(|query| query.expands_vocabulary()),
-        FtsQuery::Boolean(query) => query
-            .should
-            .iter()
-            .chain(&query.must)
-            .chain(&query.must_not)
-            .any(compound_query_uses_fuzzy_expansion),
-    }
-}
-
 #[cfg(test)]
 mod memory_tests;
 
