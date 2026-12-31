@@ -35,6 +35,9 @@ pub(in crate::index::vector) struct BuildOptions<S: IvfSubIndex, Q: Quantization
     /// The identity domain selected by the caller. The scan of new rows,
     /// stored identifiers, and the segment version must all use this domain.
     pub address_domain: bool,
+    /// Per-build DataFusion `MemoryPool` shared across shuffle (including
+    /// resident `TwoFileShuffleReader` offsets) and partition build / merge.
+    pub memory_pool: Arc<dyn MemoryPool>,
 }
 
 impl<S: IvfSubIndex, Q: Quantization> BuildOptions<S, Q> {
@@ -103,6 +106,7 @@ impl<S: IvfSubIndex, Q: Quantization> BuildOptions<S, Q> {
             optimize_options: None,
             target_partition_size: None,
             address_domain,
+            memory_pool: default_vector_build_memory_pool(effective_memory_limit_bytes()),
         }
     }
 }
@@ -765,115 +769,334 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             None
         },
     );
-    let limits = existing_sources.is_empty().then(|| {
-        reader.fresh_build_limits(fresh_partition_build_limits(S::name() == HNSW::name()))
-    });
+    let pool = Arc::clone(&options.memory_pool);
+    let limits = reader.fresh_build_limits(memory_pool::fresh_partition_build_limits_for_pool(
+        pool.as_ref(),
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        S::name() == HNSW::name(),
+        get_num_compute_intensive_cpus(),
+    ));
     let reader = reader.reader;
-    let build_stream = if let Some(limits) = limits {
-        let stream_oversized_flat: Option<OversizedPartitionStreamFn> =
-            if S::name() == lance_index::vector::flat::index::FlatIndex::name() {
-                let identity_field =
-                    segment_identity_field::<S, Q>(options.writes_row_addr_identity())?;
-                let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
-                storage_fields.extend(quantizer.extra_fields());
-                let stream_config = streaming::FreshFlatStreamConfig {
-                    identity_field,
-                    store: options.store.clone(),
-                    storage_path: options.index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME),
-                    format_version: options.format_version,
-                    transpose_codes: options.transpose_codes,
-                    column: options.column.clone(),
-                    quantizer: quantizer.clone(),
-                    storage_schema: Arc::new(arrow_schema::Schema::new(storage_fields)),
-                    frag_reuse_index: options.frag_reuse_index.clone(),
-                    memory_budget_bytes: limits.decoded_budget_bytes,
-                    spill_store: options
-                        .dataset
-                        .as_ref()
-                        .map(|dataset| dataset.session().shared_spill_store()),
-                };
-                Some(Arc::new(move |reader, partition_id| {
-                    streaming::make_fresh_flat_stream_writer(
+    let is_flat_subindex = S::name() == lance_index::vector::flat::index::FlatIndex::name();
+    let is_hnsw_subindex = S::name() == HNSW::name();
+    let identity_field = segment_identity_field::<S, Q>(options.writes_row_addr_identity())?;
+    // `FlatQuantizer::field()` always declares Float32 even though FlatStorage
+    // preserves the physical input element type (e.g. Float64 = 8 B/dim, 2x
+    // wider). Resolve the physical vector field from the dataset schema so
+    // admission weights and streaming row-byte estimates match live memory.
+    let vector_field = if Q::quantization_type() == QuantizationType::Flat {
+        options
+            .dataset
+            .as_ref()
+            .and_then(|ds| {
+                let (_, element_type) = get_vector_type(ds.schema(), &options.column).ok()?;
+                let dim = utils::get_vector_dim(ds.schema(), &options.column).ok()?;
+                Some(Field::new(
+                    quantizer.column(),
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new("item", element_type, true)),
+                        dim as i32,
+                    ),
+                    true,
+                ))
+            })
+            .unwrap_or_else(|| quantizer.field())
+    } else {
+        quantizer.field()
+    };
+    let mut storage_fields = vec![identity_field.clone(), vector_field];
+    storage_fields.extend(quantizer.extra_fields());
+    let storage_schema = Arc::new(arrow_schema::Schema::new(storage_fields));
+    let flat_stream_config = is_flat_subindex.then(|| streaming::FreshFlatStreamConfig {
+        identity_field,
+        store: options.store.clone(),
+        storage_path: options.index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME),
+        format_version: options.format_version,
+        transpose_codes: options.transpose_codes,
+        column: options.column.clone(),
+        quantizer: quantizer.clone(),
+        storage_schema: Arc::clone(&storage_schema),
+        frag_reuse_index: options.frag_reuse_index.clone(),
+        memory_budget_bytes: limits.decoded_budget_bytes,
+        spill_store: options
+            .dataset
+            .as_ref()
+            .map(|dataset| dataset.session().shared_spill_store()),
+    });
+
+    let build_stream = if existing_sources.is_empty() {
+        let stream_oversized_flat: Option<OversizedPartitionStreamWithBrokerFn> =
+            flat_stream_config.map(|stream_config| -> OversizedPartitionStreamWithBrokerFn {
+                Arc::new(move |reader, partition_id, broker| {
+                    streaming::make_fresh_flat_stream_writer_with_broker(
                         reader,
                         partition_id,
                         stream_config.clone(),
+                        broker,
                     )
-                }))
-            } else {
-                None
-            };
-        build_fresh_partitions_windowed(
+                })
+            });
+        build_fresh_partitions_windowed_with_pool(
             reader.clone(),
             ivf.num_partitions(),
             build_partition,
             limits,
             stream_oversized_flat,
+            Some(pool),
         )?
     } else {
         let sources = Arc::new(existing_sources);
         let reassign_ids = Arc::new(reassign_ids);
-        let reader = reader.clone();
-        let reuse_graphs = S::name() == HNSW::name()
+        let reader_for_merge = reader.clone();
+        let reuse_graphs = is_hnsw_subindex
             && Q::quantization_type() != QuantizationType::Rabit
             && !options.optimize_options.as_ref().is_some_and(|o| o.retrain);
         let old_partition_ids = Arc::new(old_partition_ids.to_vec());
-        stream::iter(0..ivf.num_partitions())
-            .map(move |partition| {
-                let sources = sources.clone();
-                let old_partition = old_partition_ids[partition];
-                let reader = reader.clone();
-                let reassign_ids = reassign_ids.clone();
-                let build_partition = build_partition.clone();
-                async move {
-                    let mut batches = match old_partition {
-                        Some(old_partition) => {
-                            take_partition_batches(old_partition, &sources, None)
-                                .await?
-                                .0
-                        }
-                        None => Vec::new(),
-                    };
-                    if !reassign_ids.is_empty() {
-                        for batch in &mut batches {
-                            let ids = batch
-                                .column_by_name(ROW_ID)
-                                .ok_or_else(|| {
-                                    Error::invalid_input("old partition is missing _rowid")
-                                })?
-                                .as_primitive::<UInt64Type>();
-                            let keep = BooleanArray::from_iter(
-                                ids.values()
-                                    .iter()
-                                    .map(|id| Some(!reassign_ids.contains(*id))),
-                            );
-                            *batch = arrow::compute::filter_record_batch(batch, &keep)?;
-                        }
-                    }
-                    let (new_batches, loss) =
-                        take_partition_batches(partition, &[], Some(reader.as_ref())).await?;
-                    batches.extend(new_batches);
-                    let graphs = if let Some(old_partition) = old_partition.filter(|_| reuse_graphs)
-                    {
-                        load_partition_graphs::<S, Q>(old_partition, &sources, &reassign_ids)
-                            .await?
-                    } else {
-                        Vec::new()
-                    };
-                    spawn_cpu(move || {
-                        Ok(Budgeted::untracked(PartitionBuildResult::built(
-                            partition,
-                            build_partition(partition, batches, loss, graphs)?,
-                        )))
-                    })
-                    .await
-                }
-            })
-            .buffered(if constrained_vector_batch_bytes().is_some() {
-                1
+        let broker = MemoryPoolBroker::new(pool, "IvfPartitionBuild");
+        let merge_concurrency = limits.partition_concurrency.max(1);
+        let merge_max_entries = limits.max_entries.max(1);
+        let estimated_row_bytes =
+            lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(
+                &storage_schema,
+            );
+        // Quantized PQ/RQ merge stages transform/repack buffers (~2x); HNSW
+        // builds also hold in-memory graph adjacency + node tables (~256 B/row)
+        // plus loaded `OldPartitionGraph` batches (~192 B/old row) when reusing.
+        const HNSW_BUILD_GRAPH_BYTES_PER_ROW: usize = 256;
+        const HNSW_OLD_GRAPH_BYTES_PER_ROW: usize = 192;
+        let per_row_merge_weight = match Q::quantization_type() {
+            QuantizationType::Product | QuantizationType::Rabit => {
+                estimated_row_bytes.saturating_mul(2)
+            }
+            _ => estimated_row_bytes,
+        }
+        .saturating_add(if is_hnsw_subindex {
+            HNSW_BUILD_GRAPH_BYTES_PER_ROW
+        } else {
+            0
+        });
+        let compact_shared_outputs = memory_pool::should_compact_shared_outputs(
+            broker.pool().as_ref(),
+            lance_core::memory::cgroup_memory_limit_bytes(),
+            limits.decoded_budget_bytes,
+        );
+        let broker_for_jobs = Arc::clone(&broker);
+        let jobs = stream::iter((0..ivf.num_partitions()).map(move |partition| {
+            let sources = Arc::clone(&sources);
+            let old_partition = old_partition_ids[partition];
+            let reader = Arc::clone(&reader_for_merge);
+            let reassign_ids = Arc::clone(&reassign_ids);
+            let build_partition = Arc::clone(&build_partition);
+            let broker = Arc::clone(&broker_for_jobs);
+            let flat_stream_config = flat_stream_config.clone();
+
+            let old_rows: usize = match old_partition {
+                Some(old_p) => sources
+                    .iter()
+                    .filter(|s| old_p < s.index.ivf_model().num_partitions())
+                    .map(|s| s.index.partition_size(old_p))
+                    .sum(),
+                None => 0,
+            };
+            let new_rows = reader.partition_size(partition).unwrap_or(0);
+            let total_rows = old_rows.saturating_add(new_rows);
+            let base_weight = if total_rows == 0 {
+                0
             } else {
-                get_num_compute_intensive_cpus()
-            })
-            .boxed()
+                lance_index::vector::v3::shuffler::conservative_partition_admission_bytes(
+                    total_rows,
+                    per_row_merge_weight,
+                )?
+            };
+            let old_graph_bytes = if reuse_graphs {
+                old_rows.saturating_mul(HNSW_OLD_GRAPH_BYTES_PER_ROW)
+            } else {
+                0
+            };
+            let weight_bytes = base_weight.saturating_add(old_graph_bytes);
+
+            // Oversized Flat merge partition: bypass in-memory materialization
+            // and route directly into exclusive streaming merge.
+            if weight_bytes > limits.decoded_budget_bytes
+                && let Some(stream_config) = flat_stream_config.clone()
+            {
+                vector_memory_pool_spill_metrics()
+                    .static_oversized_stream_routes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(WeightedJob::exclusive_streaming(Box::new(
+                    move |admission| {
+                        Box::pin(async move {
+                            let writer_fn = streaming::make_merge_flat_stream_writer::<S, Q>(
+                                partition,
+                                old_partition,
+                                sources,
+                                reassign_ids,
+                                reader,
+                                stream_config,
+                                broker,
+                            );
+                            Ok::<_, Error>((
+                                (PartitionBuildResult::streamed(partition, writer_fn), None),
+                                admission,
+                            ))
+                        })
+                    },
+                )));
+            }
+
+            let sources_start = Arc::clone(&sources);
+            let reader_start = Arc::clone(&reader);
+            let reassign_start = Arc::clone(&reassign_ids);
+            let broker_start = Arc::clone(&broker);
+            let start = move |mut admission: crate::index::vector::bounded_partition_stream::AdmissionPermit| async move {
+                let mut batches = match old_partition {
+                    Some(old_partition) => {
+                        take_partition_batches(old_partition, &sources_start, None)
+                            .await?
+                            .0
+                    }
+                    None => Vec::new(),
+                };
+                if !reassign_start.is_empty() {
+                    for batch in &mut batches {
+                        let ids = batch
+                            .column_by_name(ROW_ID)
+                            .ok_or_else(|| {
+                                Error::invalid_input("old partition is missing _rowid")
+                            })?
+                            .as_primitive::<UInt64Type>();
+                        let keep = BooleanArray::from_iter(
+                            ids.values()
+                                .iter()
+                                .map(|id| Some(!reassign_start.contains(*id))),
+                        );
+                        *batch = arrow::compute::filter_record_batch(batch, &keep)?;
+                    }
+                }
+                let mut loss = 0.0;
+                if reader_start.partition_size(partition)? > 0 {
+                    let read_budget = BoundedReadBudget::PreReserved {
+                        budget_bytes: admission.reserved_bytes(),
+                    };
+                    let mut partition_data = reader_start
+                        .read_partition_bounded(partition, read_budget)
+                        .await?
+                        .ok_or_else(|| {
+                            Error::invalid_input(format!("partition {} is empty", partition))
+                        })?;
+                    while let Some(batch) = partition_data.try_next().await? {
+                        loss += batch
+                            .metadata()
+                            .get(LOSS_METADATA_KEY)
+                            .map(|s| s.parse::<f64>().unwrap_or(0.0))
+                            .unwrap_or(0.0);
+                        batches.push(batch.drop_column(PART_ID_COLUMN)?);
+                    }
+                }
+                let graphs = if let Some(old_partition) = old_partition.filter(|_| reuse_graphs) {
+                    load_partition_graphs::<S, Q>(old_partition, &sources_start, &reassign_start)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                let actual_input_bytes: usize = batches
+                    .iter()
+                    .map(RecordBatch::get_array_memory_size)
+                    .sum();
+                let actual_graph_bytes: usize = graphs
+                    .iter()
+                    .map(|g| {
+                        g.graph.get_array_memory_size().saturating_add(
+                            g.row_ids
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<Option<u64>>()),
+                        )
+                    })
+                    .sum();
+                admission.reconcile(actual_input_bytes.saturating_add(actual_graph_bytes));
+                let input_guard = admission
+                    .take_broker_lease()
+                    .map(|lease| Arc::new(memory_pool::WindowInputGuard::new(lease, batches.iter())));
+                let (built, output_lease) = spawn_cpu(move || {
+                    let mut built = build_partition(partition, batches, loss, graphs)?;
+                    let output_lease = if let Some(built_part) = built.as_mut() {
+                        let extra_bytes = if compact_shared_outputs {
+                            built_part.compact_shared_outputs()?;
+                            drop(input_guard);
+                            built_part.owned_memory_bytes(None)
+                        } else {
+                            let covered = input_guard.as_deref().map(|g| g.covered_memory());
+                            let extra = built_part.owned_memory_bytes(covered);
+                            built_part.attach_shared_input_guard(input_guard);
+                            extra
+                        };
+                        Some(if extra_bytes > 0 {
+                            broker_start.acquire_or_record_debt(extra_bytes)
+                        } else {
+                            broker_start.empty_lease()
+                        })
+                    } else {
+                        drop(input_guard);
+                        None
+                    };
+                    Ok::<_, Error>((built, output_lease))
+                })
+                .await?;
+                Ok::<_, Error>((
+                    (PartitionBuildResult::built(partition, built), output_lease),
+                    admission,
+                ))
+            };
+
+            if let Some(stream_config) = flat_stream_config {
+                Ok(WeightedJob::with_pool_fallback(weight_bytes, start, move || {
+                    vector_memory_pool_spill_metrics()
+                        .merge_stream_fallbacks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    PoolFallback::StreamExclusive(Box::new(move |admission| {
+                        Box::pin(async move {
+                            let writer_fn = streaming::make_merge_flat_stream_writer::<S, Q>(
+                                partition,
+                                old_partition,
+                                sources,
+                                reassign_ids,
+                                reader,
+                                stream_config,
+                                broker,
+                            );
+                            Ok::<_, Error>((
+                                (PartitionBuildResult::streamed(partition, writer_fn), None),
+                                admission,
+                            ))
+                        })
+                    }))
+                }))
+            } else {
+                Ok(WeightedJob::with_permit(weight_bytes, start))
+            }
+        }));
+        BoundedPartitionStream::try_new_with_memory_pool(
+            jobs,
+            merge_concurrency,
+            limits.decoded_budget_bytes,
+            merge_max_entries,
+            broker,
+        )?
+        .map_ok(|budgeted| {
+            let Budgeted {
+                value: (result, output_lease),
+                permit,
+                entry_permit,
+                output_lease: _,
+            } = budgeted;
+            Budgeted {
+                value: result,
+                permit,
+                entry_permit,
+                output_lease,
+            }
+        })
+        .boxed()
     };
     write_partition_stream(options, ivf, quantizer, reader.total_loss(), build_stream).await
 }
@@ -1372,11 +1595,15 @@ pub(super) async fn dataset_shuffle_input<S: IvfSubIndex + 'static, Q: Quantizat
             ds.scan().try_into_stream().await?
         }
         _ => {
-            return scan_dataset_vectors(
+            return scan_dataset_vectors_with_memory_limit(
                 dataset,
                 &options.column,
                 options.fragment_filter.as_deref(),
                 options.address_domain,
+                lance_core::memory::cgroup_memory_limit_bytes(),
+                lance_index::vector::v3::shuffler::memory::finite_pool_limit_u64(
+                    options.memory_pool.as_ref(),
+                ),
             )
             .await;
         }
@@ -1403,6 +1630,25 @@ pub(super) async fn scan_dataset_vectors(
     fragment_filter: Option<&[u32]>,
     address_domain: bool,
 ) -> Result<BatchStream> {
+    scan_dataset_vectors_with_memory_limit(
+        dataset,
+        column,
+        fragment_filter,
+        address_domain,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        None,
+    )
+    .await
+}
+
+pub(super) async fn scan_dataset_vectors_with_memory_limit(
+    dataset: &Dataset,
+    column: &str,
+    fragment_filter: Option<&[u32]>,
+    address_domain: bool,
+    cgroup_memory_limit: Option<u64>,
+    pool_memory_limit: Option<u64>,
+) -> Result<BatchStream> {
     log::info!("shuffle column {} over dataset", column);
     let mut builder = dataset.scan();
     builder
@@ -1425,7 +1671,15 @@ pub(super) async fn scan_dataset_vectors(
 
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
     let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
-    let constrained_bytes = constrained_vector_batch_bytes();
+    let cgroup_batch_bytes = constrained_vector_batch_bytes_for_limit(cgroup_memory_limit);
+    let pool_batch_bytes = lance_core::memory::constrained_cgroup_limit_bytes(pool_memory_limit)
+        .map(|limit| (limit / 8).clamp(1, RAW_VECTOR_FETCH_BYTES as u64) as usize);
+    let constrained_bytes = match (cgroup_batch_bytes, pool_batch_bytes) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     if let Some(batch_bytes) = constrained_bytes {
         configure_constrained_vector_scan(&mut builder, dataset, column, batch_bytes)?;
     }
@@ -1509,6 +1763,7 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
     let shuffle_reader = shuffle_transformed(
         data,
         session.as_ref().map(|session| session.spill_store()),
+        Some(Arc::clone(&options.memory_pool)),
         transformer,
         code_column,
         options.ivf_params.as_ref(),
@@ -3118,10 +3373,10 @@ pub(in crate::index::vector) mod tests {
             ))
             .await
         } else {
-            check_join_storage::<FlatIndex, _>(
+            Box::pin(check_join_storage::<FlatIndex, _>(
                 lance_index::vector::sq::ScalarQuantizer::with_bounds(8, 8, 0.0..25.0),
                 (),
-            )
+            ))
             .await
         }
     }
@@ -3869,6 +4124,7 @@ pub(in crate::index::vector) mod tests {
         {
             let shuffle_fut = shuffle_transformed(
                 gated_stream,
+                None,
                 None,
                 transformer.clone(),
                 quantizer_col,
