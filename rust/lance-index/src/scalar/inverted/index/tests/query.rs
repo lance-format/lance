@@ -2,32 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::budget_test_util::RequestWrapper;
 use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::InvertedIndexPlugin;
 use crate::scalar::registry::ScalarIndexPlugin;
 use datafusion_common::DataFusionError;
 use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use lance_io::storage::{BackendWrapper, StorageBackend};
-use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
-
-#[derive(Debug, Default)]
-struct RequestWrapper {
-    policy: Arc<std::sync::Mutex<ProxyBackendPolicy>>,
-}
-
-impl BackendWrapper for RequestWrapper {
-    fn wrap(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn StorageBackend>,
-    ) -> Arc<dyn StorageBackend> {
-        Arc::new(ProxyBackend::new(original, self.policy.clone()))
-    }
-
-    fn preserves_physical_store_identity(&self) -> bool {
-        true
-    }
-}
 
 #[derive(Debug, Default)]
 struct OffsetBatchRemapper {

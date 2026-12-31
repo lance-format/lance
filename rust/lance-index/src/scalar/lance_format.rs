@@ -4903,28 +4903,8 @@ mod tests {
 
     #[tokio::test]
     async fn admitted_sparse_open_validates_credentials_when_file_size_unknown() {
-        use lance_io::storage::{BackendWrapper, StorageBackend};
-        use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
+        use crate::scalar::budget_test_util::RequestWrapper;
         use std::sync::atomic::{AtomicBool, Ordering};
-
-        #[derive(Debug, Default)]
-        struct CredentialWrapper {
-            policy: Arc<std::sync::Mutex<ProxyBackendPolicy>>,
-        }
-
-        impl BackendWrapper for CredentialWrapper {
-            fn wrap(
-                &self,
-                _store_prefix: &str,
-                original: Arc<dyn StorageBackend>,
-            ) -> Arc<dyn StorageBackend> {
-                Arc::new(ProxyBackend::new(original, self.policy.clone()))
-            }
-
-            fn preserves_physical_store_identity(&self) -> bool {
-                true
-            }
-        }
 
         let storage = Storage::memory();
         let metadata_cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
@@ -4948,7 +4928,7 @@ mod tests {
 
         // Rebind onto a wrapped store that shares `metadata_cache` without
         // pre-populated `file_sizes`, and revoke credentials before opening.
-        let wrapper = CredentialWrapper::default();
+        let wrapper = RequestWrapper::default();
         let revoked = Arc::new(AtomicBool::new(true));
         let ops = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let policy_revoked = revoked.clone();
@@ -4968,7 +4948,7 @@ mod tests {
         wrapped.apply_wrapper(&wrapper);
         let wrapped_storage = Arc::new(wrapped);
         let rebound_store = LanceIndexStore::with_format_version(
-            wrapped_storage,
+            wrapped_storage.clone(),
             "index".into(),
             metadata_cache,
             ConcreteFileVersion::V2_2,
@@ -4994,11 +4974,37 @@ mod tests {
         assert_eq!(ops.lock().unwrap().as_slice(), &["get_opts"]);
         assert_eq!(pool.reserved(), 0);
 
+        // Control: a cold uncached open without `file_sizes` issues >= 2
+        // `get_opts` calls (HEAD + footer/metadata GETs).
+        revoked.store(false, Ordering::Relaxed);
+        ops.lock().unwrap().clear();
+        let cold_store = LanceIndexStore::with_format_version(
+            wrapped_storage,
+            "index".into(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let cold_budget = FtsSearchMemory::for_pool(&pool).unwrap();
+        let cold_opened = open_index_file_with_io_stats_and_budget_opened(
+            &cold_store,
+            "docs.lance",
+            None,
+            Some(cold_budget),
+        )
+        .await
+        .unwrap();
+        let cold_open_ops = ops.lock().unwrap().len();
+        assert!(
+            cold_open_ops >= 2,
+            "expected cold uncached open to issue HEAD + footer GETs, got {cold_open_ops}"
+        );
+        drop(cold_opened);
+        assert_eq!(pool.reserved(), 0);
+
         // After restoring credentials, budgeted cached open runs exactly one
         // HEAD (`get_opts` with `head: true`), reuses warm cached metadata
         // without any footer/metadata GETs, serves budgeted payload reads
         // through the current store, and releases pool bytes on drop.
-        revoked.store(false, Ordering::Relaxed);
         ops.lock().unwrap().clear();
         let retry_budget = FtsSearchMemory::for_pool(&pool).unwrap();
         let opened = open_index_file_with_io_stats_and_budget_opened(
