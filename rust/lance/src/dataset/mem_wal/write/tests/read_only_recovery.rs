@@ -3447,8 +3447,10 @@ async fn test_read_only_recovery_pk_only_skips_secondary_grows_batch_store_and_c
         .unwrap()
         .expect("unique owner must receive live external reservation");
     assert_eq!(res.bytes(), charged);
+    assert_eq!(rec.charged_bytes(), 0);
     assert_eq!(ext.held(), charged);
     assert!(rec.take_memory_reservation().unwrap().is_none());
+    assert_eq!(rec.charged_bytes(), 0);
     drop(rec);
     assert_eq!(ext.held(), charged);
     drop(res);
@@ -3665,22 +3667,22 @@ fn lz4_header_checksum(flg: u8, bd: u8) -> u8 {
 /// Encode a uniform byte run (`byte` repeated `len` times, `len >= 32`) as a
 /// valid standard compressed LZ4 frame with 4 MiB max block size (`BD = 0x70`)
 /// and either independent (`FLG = 0x60`) or linked (`FLG = 0x40`) blocks.
-/// `last_lits` (5..=14) controls exact byte length for in-place patching.
+/// `last_literals` (5..=14) controls exact byte length for in-place patching.
 fn encode_4mib_block_lz4_frame_repeated(
     byte: u8,
     len: usize,
     independent: bool,
-    last_lits: usize,
+    last_literals: usize,
 ) -> Vec<u8> {
     assert!((32..=4 * 1024 * 1024).contains(&len));
-    assert!((5..=14).contains(&last_lits));
+    assert!((5..=14).contains(&last_literals));
     let flg: u8 = if independent { 0x60 } else { 0x40 };
     let bd: u8 = 0x70; // 4 MiB max block size
     let hc = lz4_header_checksum(flg, bd);
 
     // LZ4 compressed block: 1 literal (`byte`), match offset = 1 covering
-    // `len - 1 - last_lits` bytes, then `last_lits` final literal bytes.
-    let match_len = len - 1 - last_lits;
+    // `len - 1 - last_literals` bytes, then `last_literals` final literal bytes.
+    let match_len = len - 1 - last_literals;
     assert!(match_len >= 19);
     let extra_match = match_len - 19;
     let mut blk = Vec::with_capacity(extra_match / 255 + 24);
@@ -3689,8 +3691,8 @@ fn encode_4mib_block_lz4_frame_repeated(
     blk.extend_from_slice(&1u16.to_le_bytes()); // offset = 1
     blk.resize(blk.len() + extra_match / 255, 0xFF);
     blk.push((extra_match % 255) as u8);
-    blk.push((last_lits as u8) << 4); // final `last_lits` literals, 0 match
-    blk.resize(blk.len() + last_lits, byte);
+    blk.push((last_literals as u8) << 4); // final `last_literals` literals, 0 match
+    blk.resize(blk.len() + last_literals, byte);
 
     let mut out = Vec::with_capacity(blk.len() + 16);
     out.extend_from_slice(&0x184D_2204u32.to_le_bytes());

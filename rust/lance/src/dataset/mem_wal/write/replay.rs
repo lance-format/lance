@@ -25,8 +25,8 @@ use super::writer::{memtable_cannot_take, memtable_reached_flush_threshold};
 use crate::Dataset;
 use crate::dataset::blob::prepared_blob_ids;
 use crate::dataset::mem_wal::api::{
-    ReadOnlyIndexMode, ReadOnlyShardRecovery, RecoveryMemoryBudget, RecoveryMemoryReservation,
-    load_recovery_writer_schema,
+    MemoryReservationState, ReadOnlyIndexMode, ReadOnlyShardRecovery, RecoveryMemoryBudget,
+    RecoveryMemoryReservation, load_recovery_writer_schema,
 };
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
@@ -2060,7 +2060,12 @@ async fn recover_shard_attempt(
         let next_wal_position = loop {
             match cursor.next_entry().await? {
                 CursorStep::Done { next_wal_position } => break next_wal_position,
-                CursorStep::Entry(entry, mut entry_lease) => {
+                CursorStep::Entry(entry, entry_lease) => {
+                    // Declare `entry_lease` strictly before `entry` so any
+                    // early `?` drops decoded buffers before returning permits
+                    // to the budget.
+                    let mut entry_lease = entry_lease;
+                    let entry = entry;
                     let position = entry.entry_position;
                     let rotate_to_generation = cursor.validate_generation_advance(
                         position,
@@ -2389,9 +2394,12 @@ async fn recover_shard_attempt(
 
     let (in_memory, mut lease) = attempt.into_in_memory(shard_id)?;
     let memory_reservation = if in_memory.is_some() {
-        lease.take_external_reservation().map(Arc::new)
+        match lease.take_external_reservation() {
+            Some(res) => MemoryReservationState::External(Arc::new(res)),
+            None => MemoryReservationState::Internal,
+        }
     } else {
-        None
+        MemoryReservationState::Internal
     };
     Ok(AttemptOutcome::Ready(Some(Box::new((
         ReadOnlyShardRecovery {

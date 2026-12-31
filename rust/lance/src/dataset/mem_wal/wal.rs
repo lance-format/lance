@@ -3191,10 +3191,10 @@ fn deserialize_appender_batches_budgeted(
                     break;
                 }
                 Some(IpcFrame::Message {
+                    metadata_len,
                     message,
                     body,
                     next_offset,
-                    ..
                 }) => {
                     peek_offset = next_offset;
                     saw_any_message = true;
@@ -3210,7 +3210,10 @@ fn deserialize_appender_batches_budgeted(
                         } else {
                             align_64(inspected.body_len).saturating_add(64)
                         };
-                        let body_alloc = align_64(inspected.body_len).saturating_add(64);
+                        let body_alloc = align_64(inspected.body_len)
+                            .saturating_add(64)
+                            .checked_add(metadata_len)
+                            .ok_or_else(overflow_err)?;
                         let decode_transient = if inspected.compressed {
                             body_alloc
                                 .checked_add(inspected.decoded_buffer_bytes)
@@ -3253,7 +3256,10 @@ fn deserialize_appender_batches_budgeted(
                     } else if let Some(rb) = message.header_as_record_batch() {
                         let inspected =
                             inspect_ipc_batch_message(rb, body, shard_id, entry_position)?;
-                        let body_alloc = align_64(inspected.body_len).saturating_add(64);
+                        let body_alloc = align_64(inspected.body_len)
+                            .saturating_add(64)
+                            .checked_add(metadata_len)
+                            .ok_or_else(overflow_err)?;
                         let rb_peak = if inspected.compressed {
                             body_alloc
                                 .checked_add(inspected.decoded_buffer_bytes)

@@ -914,6 +914,13 @@ impl ReadOnlyRecoveryOptions {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum MemoryReservationState {
+    Internal,
+    External(Arc<Box<dyn RecoveryMemoryReservation>>),
+    Extracted,
+}
+
 /// Result of read-only recovery for a single MemWAL shard.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -950,7 +957,7 @@ pub struct ReadOnlyShardRecovery {
 
     /// Live external budget reservation backing `in_memory`, when recovered
     /// with [`ReadOnlyRecoveryOptions::memory_budget`].
-    pub(super) memory_reservation: Option<Arc<Box<dyn RecoveryMemoryReservation>>>,
+    pub(super) memory_reservation: MemoryReservationState,
 }
 
 impl ReadOnlyShardRecovery {
@@ -978,10 +985,10 @@ impl ReadOnlyShardRecovery {
     /// budget (`0` after [`Self::take_memory_reservation`] extracted the
     /// external reservation).
     pub fn charged_bytes(&self) -> usize {
-        if let Some(reservation) = &self.memory_reservation {
-            reservation.bytes()
-        } else {
-            self.resident_bytes()
+        match &self.memory_reservation {
+            MemoryReservationState::External(reservation) => reservation.bytes(),
+            MemoryReservationState::Internal => self.resident_bytes(),
+            MemoryReservationState::Extracted => 0,
         }
     }
 
@@ -1000,18 +1007,26 @@ impl ReadOnlyShardRecovery {
     pub fn take_memory_reservation(
         &mut self,
     ) -> Result<Option<Box<dyn RecoveryMemoryReservation>>> {
-        let Some(arc) = self.memory_reservation.take() else {
-            return Ok(None);
-        };
-        match Arc::try_unwrap(arc) {
-            Ok(reservation) => Ok(Some(reservation)),
-            Err(arc) => {
-                self.memory_reservation = Some(arc);
-                Err(Error::invalid_input(
-                    "cannot extract memory_reservation while sibling clones of \
-                     ReadOnlyShardRecovery still exist",
-                ))
+        let prev = std::mem::replace(
+            &mut self.memory_reservation,
+            MemoryReservationState::Extracted,
+        );
+        match prev {
+            MemoryReservationState::External(arc) => match Arc::try_unwrap(arc) {
+                Ok(reservation) => Ok(Some(reservation)),
+                Err(arc) => {
+                    self.memory_reservation = MemoryReservationState::External(arc);
+                    Err(Error::invalid_input(
+                        "cannot extract memory_reservation while sibling clones of \
+                         ReadOnlyShardRecovery still exist",
+                    ))
+                }
+            },
+            MemoryReservationState::Internal => {
+                self.memory_reservation = MemoryReservationState::Internal;
+                Ok(None)
             }
+            MemoryReservationState::Extracted => Ok(None),
         }
     }
 }
