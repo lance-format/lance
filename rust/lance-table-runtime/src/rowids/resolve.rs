@@ -4,6 +4,7 @@
 //! Resolve requested IDs while preserving complete-index lookup semantics.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::{Arc, Weak};
 
 use futures::{StreamExt, TryStreamExt};
@@ -15,9 +16,10 @@ use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_table::format::{Fragment, ROW_ID_FIELD_ID, RowIdMeta};
 use lance_table::rowids::prepared::{
-    FragmentRowIdSource, FragmentSpan, PreparedFragment, RowIdBatch, RowIdMatches, SortedRowIds,
+    FragmentRowIdSource, PreparedFragment, RowIdBatch, RowIdMatches, SortedRowIds,
     duplicate_live_row_id,
 };
+use lance_table::rowids::range_map::FragmentRanges;
 use lance_table::rowids::{
     is_first_segment_wire_range, lookup_inline_row_ids, parse_single_inline_range,
 };
@@ -48,14 +50,14 @@ impl DeepSizeOf for FragmentAlias {
     }
 }
 
-/// Raw row-ID bounds, independent of deletion visibility and prepared graphs.
+/// Raw row-ID ranges, independent of deletion visibility and prepared graphs.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RowIdFragmentSpanKey {
-    pub source: InternalCacheKey,
+struct RowIdFragmentSpanKey {
+    source: InternalCacheKey,
 }
 
 impl CacheKey for RowIdFragmentSpanKey {
-    type ValueType = FragmentSpan;
+    type ValueType = FragmentRanges;
 
     fn key(&self) -> Cow<'_, str> {
         Cow::Borrowed("row_id_fragment_span")
@@ -66,7 +68,7 @@ impl CacheKey for RowIdFragmentSpanKey {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.row-id-fragment-span", 1)
+        CacheKeySchema::new("lance.dataset.row-id-fragment-span", 2)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
@@ -111,9 +113,9 @@ pub enum RowIdLookup {
     /// Index every live row ID of the snapshot. Repeated takes of one snapshot
     /// are fast, but each new version builds a new index.
     CompleteIndex,
-    /// Look in each fragment, or in one merged group where many overlap. After a
-    /// commit only the changed fragments load, but every take visits all fragments
-    /// outside the group.
+    /// Look only in fragments that could hold a requested ID, or in one merged
+    /// group where many overlap. The first take also reads the row IDs of every
+    /// fragment, and a take after a commit reads only those of new fragments.
     Fragments,
 }
 
@@ -187,7 +189,7 @@ pub fn require_all_row_ids(row_ids: &[u64], resolved: &[Option<RowAddress>]) -> 
 }
 
 /// Fast low-allocation resolution for small batches over bounded inline
-/// fragments, or from a complete index or group that is already cached. It
+/// fragments, or from a complete index or route that is already cached. It
 /// validates the same metadata and applies the same `next_row_id` bound as
 /// [`resolve_row_ids`].
 ///
@@ -237,8 +239,8 @@ async fn try_resolve_inline_take_row_ids(
         return Ok(Some(result));
     }
 
-    // Step 2: Reuse an already-cached view-scoped `MergedSourceGroup` route.
-    if let Some(addresses) = super::group::try_resolve_cached_group(view, row_ids).await? {
+    // Step 2: Reuse an already-cached view-scoped route.
+    if let Some(addresses) = super::group::try_resolve_with_cached_route(view, row_ids).await? {
         return Ok(Some(addresses));
     }
 
@@ -424,57 +426,31 @@ pub async fn resolve_row_ids(
     if !with_deletions {
         return resolve_with_complete_index(view, row_ids, with_deletions).await;
     }
-    if let Some(addresses) = super::group::try_resolve_with_group(view, row_ids).await? {
-        return Ok(Some(addresses));
-    }
-    let batch = RowIdBatch::new(row_ids, view.manifest.next_row_id);
-    let mut matches = RowIdMatches::new(&batch);
-    let loaded_fragments = view.load_all_fragments().await?;
-    let fragments: Vec<&Fragment> = loaded_fragments.iter().collect();
-    let (
-        cached_fragments,
-        loaded_fragments_count,
-        prepared_fragments,
-        excluded_fragments,
-        parallelism,
-    ) = resolve_fragments(view, &fragments, batch.ids(), &mut matches).await?;
-    tracing::debug!(
-        event = "row_id_fragment_resolution",
-        total_fragments = loaded_fragments.len(),
-        cached_fragments,
-        loaded_fragments = loaded_fragments_count,
-        prepared_fragments,
-        excluded_fragments,
-        preparation_parallelism = parallelism,
-        requested_ids = row_ids.len(),
-        unique_requested_ids = batch.ids().len(),
-        fragment_batch_calls = cached_fragments + prepared_fragments,
-        "resolved row ids with fragment-only cache"
-    );
-    Ok(Some(matches.finish()))
+    super::group::resolve_with_route(view, row_ids)
+        .await
+        .map(Some)
 }
 
-/// Resolve sorted deduplicated `unique_ids` against `fragments`, accumulating
+/// Resolve sorted deduplicated `unique_ids` against `candidates`, accumulating
 /// live matches into `matches` and rejecting duplicate live IDs across fragments.
 pub(super) async fn resolve_fragments(
     view: TableView<'_>,
-    fragments: &[&Fragment],
+    candidates: Vec<&Fragment>,
     unique_ids: SortedRowIds<'_>,
     matches: &mut RowIdMatches<'_>,
 ) -> Result<(usize, usize, usize, usize, usize)> {
-    let mut misses = Vec::with_capacity(fragments.len());
+    let mut misses = Vec::with_capacity(candidates.len());
     let mut cached_fragments = 0;
     let mut excluded_fragments = 0;
     let mut resident = Vec::new();
     let mut single_range_hits = Vec::new();
-    let mut general_fragments = Vec::with_capacity(fragments.len());
+    let mut general_fragments = Vec::with_capacity(candidates.len());
 
     // Fast path for compact single-Range inline fragments: validate metadata
     // invariants without I/O, exclude disjoint fragments immediately, and
     // resolve hits by arithmetic without touching caches or registries.
-    for &fragment in fragments {
-        if let Some(RowIdMeta::Inline(inline)) = &fragment.row_id_meta
-            && let Some(range) = parse_single_inline_range(inline)
+    for fragment in candidates {
+        if let Some(range) = single_inline_range(fragment)
             && let Ok(fragment_id) = u32::try_from(fragment.id)
         {
             // Preserve duplicate-carrier and unknown-base_id validation errors
@@ -486,7 +462,7 @@ pub(super) async fn resolve_fragments(
                 excluded_fragments += 1;
                 continue;
             }
-            let q_range = FragmentSpan(Some(range.start..=(range.end - 1))).candidates(unique_ids);
+            let q_range = unique_ids.within(range.start..=range.end - 1);
             if q_range.is_empty() {
                 excluded_fragments += 1;
                 continue;
@@ -509,26 +485,17 @@ pub(super) async fn resolve_fragments(
             source: sequence_identity(view, fragment)?,
             deletion: deletion_identity(view, fragment, true)?,
         };
-        let mut range = 0..unique_ids.len();
         if let Some(cached) = cached_fragment(view, fragment, &key).await {
-            range = cached.span().candidates(unique_ids);
-            if range.is_empty() {
+            let positions = cached.ranges().candidates(unique_ids);
+            if positions.is_empty() {
                 excluded_fragments += 1;
                 continue;
             }
-            resident.push((fragment, key.deletion, cached, range));
+            resident.push((fragment, key.deletion, cached, positions));
             cached_fragments += 1;
             continue;
         }
-        let span_key = RowIdFragmentSpanKey { source: key.source };
-        if let Some(span) = view.state.metadata_cache.get_with_key(&span_key).await {
-            range = span.candidates(unique_ids);
-            if range.is_empty() {
-                excluded_fragments += 1;
-                continue;
-            }
-        }
-        misses.push((fragment, key, range));
+        misses.push((fragment, key));
     }
 
     // Resolve single-Range hits (with deletion filtering when present).
@@ -564,56 +531,42 @@ pub(super) async fn resolve_fragments(
 
     // Consume every resident hit before admitting any source miss.
     let mut resident_queries = Vec::with_capacity(resident.len());
-    for (fragment, deletion, prepared, range) in resident {
+    for (fragment, deletion, prepared, positions) in resident {
         let ids = unique_ids;
         resident_queries.push(async move {
-            let addresses = lookup_fragment(
-                view,
-                fragment,
-                deletion,
-                &prepared,
-                ids.slice(range.clone()),
-            )
-            .await?;
-            Ok::<_, Error>((range, addresses))
+            lookup_fragment(view, fragment, deletion, &prepared, ids, positions).await
         });
     }
     let mut resident_loads = futures::stream::iter(resident_queries)
         .buffer_unordered(view.state.storage.io_parallelism());
-    while let Some((range, addresses)) = resident_loads.try_next().await? {
-        matches.record_range(range, addresses)?;
+    while let Some(answers) = resident_loads.try_next().await? {
+        for (positions, addresses) in answers {
+            matches.record_range(positions, addresses)?;
+        }
     }
     let parallelism = preparation_parallelism(
         view,
-        misses.iter().map(|(fragment, _, _)| fragment.physical_rows),
+        misses.iter().map(|(fragment, _)| fragment.physical_rows),
     );
     let mut loads = Vec::with_capacity(misses.len());
-    for (fragment, key, range) in misses {
+    for (fragment, key) in misses {
         let ids = unique_ids;
         loads.push(async move {
-            let prepared = prepare_shared(view, fragment, &key, ids.slice(range)).await?;
-            // A newly read source can narrow the candidate slice further than
-            // the metadata available when the request was first scheduled.
-            let range = prepared.span().candidates(ids);
-            let addresses = lookup_fragment(
-                view,
-                fragment,
-                key.deletion,
-                &prepared,
-                ids.slice(range.clone()),
-            )
-            .await?;
-            Ok::<_, Error>((prepared, range, addresses))
+            let prepared = prepare_shared(view, fragment, &key, ids).await?;
+            let positions = prepared.ranges().candidates(ids);
+            let answers =
+                lookup_fragment(view, fragment, key.deletion, &prepared, ids, positions).await?;
+            Ok::<_, Error>((prepared, answers))
         });
     }
     let mut loads = futures::stream::iter(loads).buffer_unordered(parallelism);
     let mut loaded_fragments = 0;
     let mut prepared_fragments = 0;
-    while let Some((prepared, range, addresses)) = loads.try_next().await? {
+    while let Some((prepared, answers)) = loads.try_next().await? {
         loaded_fragments += 1;
-        if prepared.has_lookup() {
-            matches.record_range(range, addresses)?;
-            prepared_fragments += 1;
+        prepared_fragments += usize::from(prepared.has_lookup());
+        for (positions, addresses) in answers {
+            matches.record_range(positions, addresses)?;
         }
     }
     Ok((
@@ -655,7 +608,7 @@ async fn prepare_shared(
     let mut slot = build.lock().await;
     if let Some(active) = slot.as_ref()
         && active.usable_without_validation(key.deletion, deleted_row_count(fragment))
-        && (active.has_lookup() || active.span().candidates(row_ids).is_empty())
+        && (active.has_lookup() || active.ranges().candidates(row_ids).is_empty())
     {
         return Ok(active.clone());
     }
@@ -779,13 +732,15 @@ async fn cached_fragment(
         })
 }
 
+/// Look up `row_ids` at each of `positions`, returning the answers with their positions.
 async fn lookup_fragment(
     view: TableView<'_>,
     fragment: &Fragment,
     deletion: Option<InternalCacheKey>,
     prepared: &PreparedFragment,
     row_ids: SortedRowIds<'_>,
-) -> Result<Vec<Option<RowAddress>>> {
+    positions: Vec<Range<usize>>,
+) -> Result<Vec<(Range<usize>, Vec<Option<RowAddress>>)>> {
     if !prepared.has_lookup() {
         return Ok(Vec::new());
     }
@@ -801,7 +756,14 @@ async fn lookup_fragment(
         Some(RowIdMeta::Inline(inline)) => Some(inline),
         _ => None,
     };
-    prepared.get_many(fragment.id, inline, row_ids, deleted.as_deref())
+    positions
+        .into_iter()
+        .map(|range| {
+            let row_ids = row_ids.slice(range.clone());
+            let addresses = prepared.get_many(fragment.id, inline, row_ids, deleted.as_deref())?;
+            Ok((range, addresses))
+        })
+        .collect()
 }
 
 async fn prepare_fragment(
@@ -823,8 +785,8 @@ async fn prepare_fragment(
         if let Some(prepared) =
             spawn_cpu(move || PreparedFragment::try_from_inline_ranges(&inline_clone)).await?
         {
-            cache_span(view, key.source, prepared.span()).await;
-            if prepared.span().candidates(row_ids).is_empty() {
+            cache_ranges(view, key.source, prepared.ranges().clone()).await;
+            if prepared.ranges().candidates(row_ids).is_empty() {
                 return Ok(prepared.without_lookup());
             }
             return Ok(prepared);
@@ -834,8 +796,8 @@ async fn prepare_fragment(
     let sequence =
         Arc::new(read_row_id_sequence_from_context(&view.read_context(), fragment).await?);
     let source = FragmentRowIdSource::new(fragment.id as u32, sequence);
-    cache_span(view, key.source, source.span()).await;
-    if source.span().candidates(row_ids).is_empty() {
+    cache_ranges(view, key.source, source.ranges().clone()).await;
+    if source.ranges().candidates(row_ids).is_empty() {
         return Ok(source.without_lookup());
     }
     if source.can_prune()
@@ -854,10 +816,46 @@ async fn prepare_fragment(
     }
 }
 
-pub(super) async fn cache_span(view: TableView<'_>, source: InternalCacheKey, span: &FragmentSpan) {
+/// The row IDs of a fragment whose manifest entry holds them as one range.
+pub(super) fn single_inline_range(fragment: &Fragment) -> Option<Range<u64>> {
+    match &fragment.row_id_meta {
+        Some(RowIdMeta::Inline(inline)) => parse_single_inline_range(inline),
+        _ => None,
+    }
+}
+
+/// The ranges of a fragment, or `None` if [`resolve_fragments`] would have to read its row IDs.
+///
+/// `source` is `None` for a [`single_inline_range`], which is in no cache.
+pub(super) async fn known_ranges(
+    view: TableView<'_>,
+    fragment: &Fragment,
+    source: Option<InternalCacheKey>,
+) -> Result<Option<Arc<FragmentRanges>>> {
+    let Some(source) = source else {
+        return Ok(single_inline_range(fragment).map(|range| {
+            let bounds = (!range.is_empty()).then(|| range.start..=range.end - 1);
+            Arc::new(FragmentRanges::from_range_only_bounds(bounds))
+        }));
+    };
+    let key = RowIdFragmentSpanKey { source };
+    if let Some(ranges) = view.state.metadata_cache.get_with_key(&key).await {
+        return Ok(Some(ranges));
+    }
+    let deletion = deletion_identity(view, fragment, true)?;
+    let key = PreparedRowIdFragmentKey { source, deletion };
+    let prepared = cached_fragment(view, fragment, &key).await;
+    Ok(prepared.map(|prepared| prepared.ranges().clone()))
+}
+
+pub(super) async fn cache_ranges(
+    view: TableView<'_>,
+    source: InternalCacheKey,
+    ranges: Arc<FragmentRanges>,
+) {
     view.state
         .metadata_cache
-        .insert_with_key(&RowIdFragmentSpanKey { source }, Arc::new(span.clone()))
+        .insert_with_key(&RowIdFragmentSpanKey { source }, ranges)
         .await;
 }
 

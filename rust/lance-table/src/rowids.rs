@@ -26,6 +26,8 @@ pub mod merged_group;
 mod offsets;
 #[doc(hidden)]
 pub mod prepared;
+#[doc(hidden)]
+pub mod range_map;
 mod runs;
 pub mod segment;
 mod serde;
@@ -253,6 +255,13 @@ fn find_duplicate(row_ids: &[u64]) -> Option<u64> {
 }
 
 impl RowIdSequence {
+    /// Whether every segment is one contiguous range, so that looking up an ID is arithmetic.
+    pub(crate) fn is_range_only(&self) -> bool {
+        self.segments()
+            .iter()
+            .all(|segment| matches!(segment, U64Segment::Range(_)))
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

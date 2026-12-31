@@ -17,7 +17,7 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 
-use super::segment::U64Segment;
+use super::range_map::FragmentRanges;
 use super::{FragmentRowIdIndex, InlineRangeWireIndex, RowIdIndex, RowIdSequence};
 use crate::format::InlineRowIds;
 
@@ -29,8 +29,8 @@ pub fn duplicate_live_row_id(row_id: u64) -> Error {
     ))
 }
 
-/// Requested row IDs, sorted and deduplicated once so that each fragment can be probed with a
-/// contiguous slice of them.
+/// Requested row IDs, sorted and deduplicated once so that each range of a fragment can be
+/// probed with a contiguous slice of them.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct RowIdBatch {
@@ -90,7 +90,14 @@ impl RowIdBatch {
 pub struct SortedRowIds<'a>(&'a [u64]);
 
 impl SortedRowIds<'_> {
-    /// The IDs at the positions in `range`, such as those from [`FragmentSpan::candidates`].
+    /// The positions of the IDs in `bounds`.
+    pub fn within(self, bounds: RangeInclusive<u64>) -> Range<usize> {
+        let start = self.partition_point(|id| id < bounds.start());
+        let end = self.partition_point(|id| id <= bounds.end());
+        start..end.max(start)
+    }
+
+    /// The IDs at the positions in `range`, such as those from [`Self::within`].
     pub fn slice(self, range: Range<usize>) -> Self {
         Self(&self.0[range])
     }
@@ -152,56 +159,27 @@ impl<'a> RowIdMatches<'a> {
     }
 }
 
-/// Smallest and largest row ID in a fragment, or `None` when it has no rows.
-///
-/// The bounds can only rule a fragment out, because the IDs between them may have gaps.
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct FragmentSpan(pub Option<RangeInclusive<u64>>);
-
-impl FragmentSpan {
-    /// The positions in `ids` that this fragment could hold.
-    pub fn candidates(&self, ids: SortedRowIds<'_>) -> Range<usize> {
-        let Some(span) = &self.0 else {
-            return 0..0;
-        };
-        let start = ids.partition_point(|id| *id < *span.start());
-        let end = ids.partition_point(|id| *id <= *span.end());
-        start..end
-    }
-}
-
-impl DeepSizeOf for FragmentSpan {
-    fn deep_size_of_children(&self, _context: &mut Context) -> usize {
-        0
-    }
-}
-
 /// A fragment's row-ID sequence, before deciding whether and how to index it.
 #[doc(hidden)]
 pub struct FragmentRowIdSource {
     fragment_id: u32,
     sequence: Arc<RowIdSequence>,
-    span: FragmentSpan,
+    ranges: Arc<FragmentRanges>,
     is_range_only: bool,
 }
 
 impl FragmentRowIdSource {
     pub fn new(fragment_id: u32, sequence: Arc<RowIdSequence>) -> Self {
-        let is_range_only = sequence
-            .segments()
-            .iter()
-            .all(|segment| matches!(segment, U64Segment::Range(_)));
         Self {
             fragment_id,
-            span: FragmentSpan(sequence.row_id_range()),
-            is_range_only,
+            ranges: Arc::new(FragmentRanges::new(&sequence)),
+            is_range_only: sequence.is_range_only(),
             sequence,
         }
     }
 
-    pub fn span(&self) -> &FragmentSpan {
-        &self.span
+    pub fn ranges(&self) -> &Arc<FragmentRanges> {
+        &self.ranges
     }
 
     /// Whether leaving out deleted rows could make the lookup smaller. Ranges are already compact.
@@ -209,12 +187,12 @@ impl FragmentRowIdSource {
         !self.is_range_only
     }
 
-    /// Remember only the span, for a request that cannot match this fragment.
+    /// Remember only the ranges, for a request that cannot match this fragment.
     pub fn without_lookup(self) -> PreparedFragment {
         PreparedFragment {
             lookup: None,
             source_rows: self.sequence.len(),
-            span: self.span,
+            ranges: self.ranges,
             deletion: None,
             is_range_only: self.is_range_only,
             retained: None,
@@ -249,7 +227,7 @@ impl FragmentRowIdSource {
             .transpose()?;
         Ok(PreparedFragment {
             lookup: Some(PreparedLookup::Index(Arc::new(index))),
-            span: self.span,
+            ranges: self.ranges,
             deletion: pruned.map(|(identity, _)| identity),
             source_rows,
             is_range_only: self.is_range_only,
@@ -313,7 +291,7 @@ impl DeepSizeOf for PreparedLookup {
 #[derive(Debug)]
 pub struct PreparedFragment {
     lookup: Option<PreparedLookup>,
-    span: FragmentSpan,
+    ranges: Arc<FragmentRanges>,
     /// Deletions already applied to the lookup, not necessarily the current snapshot.
     deletion: Option<InternalCacheKey>,
     source_rows: u64,
@@ -326,6 +304,7 @@ pub struct PreparedFragment {
 impl DeepSizeOf for PreparedFragment {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
         self.lookup.deep_size_of_children(context)
+            + self.ranges.deep_size_of_children(context)
             + self
                 .retained
                 .as_ref()
@@ -340,7 +319,7 @@ impl PreparedFragment {
     pub fn try_from_inline_ranges(inline: &InlineRowIds) -> Result<Option<Self>> {
         Ok(
             InlineRangeWireIndex::try_build(inline)?.map(|wire_index| Self {
-                span: FragmentSpan(wire_index.span()),
+                ranges: Arc::new(FragmentRanges::from_range_only_bounds(wire_index.span())),
                 source_rows: wire_index.total_rows(),
                 lookup: Some(PreparedLookup::InlineWire(Arc::new(wire_index))),
                 deletion: None,
@@ -350,7 +329,7 @@ impl PreparedFragment {
         )
     }
 
-    /// Drop the lookup and remember only the span.
+    /// Drop the lookup and remember only the ranges.
     pub fn without_lookup(self) -> Self {
         Self {
             lookup: None,
@@ -362,8 +341,8 @@ impl PreparedFragment {
         self.lookup.is_some()
     }
 
-    pub fn span(&self) -> &FragmentSpan {
-        &self.span
+    pub fn ranges(&self) -> &Arc<FragmentRanges> {
+        &self.ranges
     }
 
     /// Identity of the deletions already applied to this lookup.
@@ -543,18 +522,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty_fragment(None, 0..0)]
-    #[case::inclusive_bounds(Some(5..=9), 1..3)]
-    #[case::between_ids(Some(6..=8), 2..2)]
-    #[case::everything(Some(0..=u64::MAX), 0..4)]
-    fn span_selects_candidate_ids(
-        #[case] span: Option<RangeInclusive<u64>>,
+    #[case::inclusive_bounds(5..=9, 1..3)]
+    #[case::between_ids(6..=8, 2..2)]
+    #[case::everything(0..=u64::MAX, 0..4)]
+    fn finds_positions_within_bounds(
+        #[case] bounds: RangeInclusive<u64>,
         #[case] expected: Range<usize>,
     ) {
-        assert_eq!(
-            FragmentSpan(span).candidates(batch(&[1, 5, 9, 12]).ids()),
-            expected
-        );
+        assert_eq!(batch(&[1, 5, 9, 12]).ids().within(bounds), expected);
     }
 
     #[test]
@@ -684,7 +659,10 @@ mod tests {
         let prepared = PreparedFragment::try_from_inline_ranges(&inline)
             .unwrap()
             .unwrap();
-        assert_eq!(prepared.span().0, Some(0..=8190));
+        assert_eq!(
+            prepared.ranges().candidates(batch(&[0, 8190, 8191]).ids()),
+            vec![0..2]
+        );
         let deleted = bitmap([2]);
         // Requested out of order, which the encoded lookup could not search by itself.
         assert_eq!(
@@ -701,6 +679,9 @@ mod tests {
 
         let prepared = prepared.without_lookup();
         assert!(!prepared.has_lookup());
-        assert_eq!(prepared.span().0, Some(0..=8190));
+        assert_eq!(
+            prepared.ranges().candidates(batch(&[0, 8190, 8191]).ids()),
+            vec![0..2]
+        );
     }
 }

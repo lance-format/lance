@@ -32,7 +32,7 @@ const MAX_PROBE_DEPTH: u64 = 64;
 const MERGE_ROWS_BUDGET: u64 = 1 << 20;
 /// Consecutive ids of one segment at least this far apart get separate probe
 /// entries, so a segment does not cover the gap between the pieces it holds.
-const PROBE_GAP: u64 = 1 << 16;
+pub(super) const PROBE_GAP: u64 = 1 << 16;
 
 /// Bitmap bytes summarized by one entry of a bitmap rank directory. A lookup
 /// counts at most this many bytes; the directory costs one `u32` per block,
@@ -389,7 +389,7 @@ impl RowIdIndex {
             }
         }
         Self {
-            end_tree: build_end_tree(&probes),
+            end_tree: max_end_tree(probes.iter().map(|probe| probe.end)),
             probes,
             fragments,
             merged: None,
@@ -1010,7 +1010,7 @@ fn probe_entries(fragments: &[Arc<FragmentEntry>]) -> Vec<ProbeEntry> {
 /// past [`MAX_PROBE_DEPTH`]; one entry per piece keeps the depth at what the
 /// pieces themselves overlap. Costs the runs of a `Ranges` or the length of a
 /// sorted array; the other kinds are one span by construction.
-fn probe_spans(segment: &U64Segment, range: &RangeInclusive<u64>) -> Vec<(u64, u64)> {
+pub(super) fn probe_spans(segment: &U64Segment, range: &RangeInclusive<u64>) -> Vec<(u64, u64)> {
     let mut spans: Vec<(u64, u64)> = Vec::new();
     let mut push = |start: u64, end: u64| match spans.last_mut() {
         Some((_, last_end)) if start - *last_end <= PROBE_GAP => *last_end = end,
@@ -1094,16 +1094,16 @@ fn max_overlap_depth(probes: &[ProbeEntry]) -> u64 {
     depth
 }
 
-/// Implicit max-`end` heap over `probes`, padded to a power of two. Padding
+/// Implicit max heap over `ends`, padded to a power of two. The root is at 1. Padding
 /// leaves hold 0, which prunes for every id above 0 and is filtered by slot.
-fn build_end_tree(probes: &[ProbeEntry]) -> Vec<u64> {
-    if probes.is_empty() {
+pub(super) fn max_end_tree(ends: impl ExactSizeIterator<Item = u64>) -> Vec<u64> {
+    if ends.len() == 0 {
         return Vec::new();
     }
-    let leaves = probes.len().next_power_of_two();
+    let leaves = ends.len().next_power_of_two();
     let mut tree = vec![0_u64; 2 * leaves];
-    for (slot, probe) in probes.iter().enumerate() {
-        tree[leaves + slot] = probe.end;
+    for (slot, end) in ends.enumerate() {
+        tree[leaves + slot] = end;
     }
     for node in (1..leaves).rev() {
         tree[node] = tree[2 * node].max(tree[2 * node + 1]);
@@ -1435,7 +1435,7 @@ impl RowIdIndex {
             Arc::get_mut(fragment).unwrap().build_lookups();
         }
         Ok(Self {
-            end_tree: build_end_tree(&probes),
+            end_tree: max_end_tree(probes.iter().map(|probe| probe.end)),
             probes,
             fragments,
             merged: None,
