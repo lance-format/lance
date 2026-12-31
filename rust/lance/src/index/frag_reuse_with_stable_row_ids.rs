@@ -286,11 +286,15 @@ pub fn validate_stable_row_id_user_indices(
 }
 
 /// The recording check as compaction planning composes it: table format, then indices.
-#[cfg(test)]
-fn ensure_frag_reuse_recording_allowed(
+///
+/// Returns `Ok(())` immediately on manifests that do not use stable row IDs.
+pub fn ensure_frag_reuse_recording_allowed(
     manifest: &Manifest,
     indices: &[IndexMetadata],
 ) -> Result<()> {
+    if !manifest.uses_stable_row_ids() {
+        return Ok(());
+    }
     lance_table_runtime::frag_reuse::validate_stable_row_id_recording_format(manifest, indices)?;
     validate_compaction_index_recording(indices)
 }
@@ -826,7 +830,8 @@ pub mod tests {
             assert!(error.to_string().contains("tagged"), "{error}");
         }
 
-        let result = ensure_frag_reuse_recording_allowed(&manifest, &[zone_map, bitmap]);
+        let result =
+            ensure_frag_reuse_recording_allowed(&manifest, &[zone_map.clone(), bitmap.clone()]);
         assert!(
             !result
                 .as_ref()
@@ -835,6 +840,17 @@ pub mod tests {
                 .contains("`zone_map`")
         );
         assert_rejected(result, "`bitmap`");
+
+        // Non-SRID manifests always pass regardless of sticky tagged-FRI flag,
+        // tagged entry, or legacy row-ID indices.
+        let mut non_srid_flagged = flagged;
+        non_srid_flagged.reader_feature_flags &= !FLAG_STABLE_ROW_IDS;
+        non_srid_flagged.writer_feature_flags &= !FLAG_STABLE_ROW_IDS;
+        ensure_frag_reuse_recording_allowed(
+            &non_srid_flagged,
+            &[frag_reuse_entry(1), zone_map, bitmap],
+        )
+        .unwrap();
 
         // Field dependencies are maintained by ordinary schema commits. The
         // recording gate only needs to establish row-address compatibility.

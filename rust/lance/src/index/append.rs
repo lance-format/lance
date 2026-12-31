@@ -13,7 +13,7 @@ use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexBuilderParams};
 use lance_index::{
     INDEX_FILE_NAME, IndexType,
-    frag_reuse::CompactFragReuseIndex,
+    frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails},
     metrics::NoOpMetricsCollector,
     optimize::OptimizeOptions,
     progress::IndexBuildProgress,
@@ -375,29 +375,40 @@ pub fn fragment_reuse_affects_segments<'a>(
     })
 }
 
+/// Whether any pending v0 fragment-reuse version at or after `dataset_version`
+/// moved rows out of or into a fragment in `coverage`.
+pub fn fragment_reuse_details_affect_segment(
+    details: &FragReuseIndexDetails,
+    coverage: &RoaringBitmap,
+    dataset_version: u64,
+) -> bool {
+    details.versions.iter().any(|version| {
+        // A segment built at or before `version.dataset_version` predates the
+        // rewrite, even if its coverage already moved onto the new fragments.
+        version.dataset_version >= dataset_version
+            && version.groups.iter().any(|group| {
+                if group.changed_row_addrs.is_empty() {
+                    return false;
+                }
+                let covers_old = group
+                    .old_frags
+                    .iter()
+                    .any(|fragment| coverage.contains(fragment.id as u32));
+                let covers_new = group
+                    .new_frags
+                    .iter()
+                    .any(|fragment| coverage.contains(fragment.id as u32));
+                covers_old || covers_new
+            })
+    })
+}
+
 pub fn fragment_reuse_affects_segment(
     frag_reuse_index: &CompactFragReuseIndex,
     coverage: &RoaringBitmap,
     dataset_version: u64,
 ) -> bool {
-    frag_reuse_index.details.versions.iter().any(|version| {
-        version.groups.iter().any(|group| {
-            if group.changed_row_addrs.is_empty() {
-                return false;
-            }
-            let covers_old = group
-                .old_frags
-                .iter()
-                .any(|fragment| coverage.contains(fragment.id as u32));
-            let covers_new = group
-                .new_frags
-                .iter()
-                .any(|fragment| coverage.contains(fragment.id as u32));
-            // A segment built at or before `version.dataset_version` predates the
-            // rewrite, even if its coverage already moved onto the new fragments.
-            version.dataset_version >= dataset_version && (covers_old || covers_new)
-        })
-    })
+    fragment_reuse_details_affect_segment(&frag_reuse_index.details, coverage, dataset_version)
 }
 
 /// Whether a merge's old-data filters, and so the stale rows subtracted from them, key rows by
