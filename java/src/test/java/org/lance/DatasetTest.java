@@ -27,6 +27,10 @@ import org.lance.index.IndexDescription;
 import org.lance.index.IndexFragmentCoverage;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
+import org.lance.index.IndexScanCoverage;
+import org.lance.index.IndexScanFtsStatistics;
+import org.lance.index.IndexScanStatistics;
+import org.lance.index.IndexScanStatisticsOptions;
 import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
@@ -56,6 +60,7 @@ import org.lance.schema.ColumnAlteration;
 import org.lance.schema.LanceField;
 import org.lance.schema.LanceSchema;
 import org.lance.schema.SqlExpressions;
+import org.lance.util.JsonUtils;
 
 import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.c.ArrowArrayStream;
@@ -4629,6 +4634,159 @@ public class DatasetTest {
   }
 
   @Test
+  void testIndexScanStatistics(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset data =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.toString());
+      data.createEmptyDataset().close();
+      try (Dataset indexed = data.write(1, 5)) {
+        indexed.createIndex(
+            IndexOptions.builder(
+                    List.of("name"),
+                    IndexType.INVERTED,
+                    IndexParams.builder()
+                        .setScalarIndexParams(
+                            InvertedIndexParams.builder()
+                                .baseTokenizer("whitespace")
+                                .withPosition(true)
+                                .build())
+                        .build())
+                .withIndexName("text_idx")
+                .build());
+        indexed.createIndex(
+            List.of("id"),
+            IndexType.BTREE,
+            Optional.of("id_idx"),
+            IndexParams.builder().setScalarIndexParams(BTreeIndexParams.builder().build()).build(),
+            true);
+        long version = indexed.version();
+
+        try (Dataset appended = data.write(version, 3)) {
+          IndexScanStatistics initial = indexed.getIndexScanStatistics("text_idx");
+          assertEquals(version, initial.getDatasetVersion());
+          assertEquals(
+              0L, initial.getCoverage().orElseThrow().getUncoveredFragmentLiveRows().orElseThrow());
+          assertTrue(initial.getSegments().get(0).getFts().isEmpty());
+          Map<String, Object> details = JsonUtils.fromJson(initial.getDetailsJson().orElseThrow());
+          assertEquals("whitespace", details.get("base_tokenizer"));
+          assertEquals(Boolean.TRUE, details.get("with_position"));
+
+          List<String> names = List.of("text_idx", "id_idx", "text_idx");
+          List<IndexScanStatistics> results =
+              appended.getIndexScanStatisticsMany(
+                  names, IndexScanStatisticsOptions.builder().includeFtsStats(true).build());
+          assertEquals(
+              names,
+              results.stream().map(IndexScanStatistics::getIndexName).collect(Collectors.toList()));
+          assertEquals(appended.version(), results.get(0).getDatasetVersion());
+          IndexScanCoverage coverage = results.get(0).getCoverage().orElseThrow();
+          assertEquals(1L, coverage.getCoveredFragmentCount());
+          assertEquals(3L, coverage.getUncoveredFragmentLiveRows().orElseThrow());
+          assertEquals(0L, coverage.getOverlayStaleRowSlots());
+          assertTrue(results.get(1).getSegments().get(0).getFts().isEmpty());
+          IndexScanFtsStatistics fts = results.get(2).getSegments().get(0).getFts().orElseThrow();
+          assertEquals(DocumentGranularity.ROW, fts.getDocumentGranularity().orElseThrow());
+          assertEquals(5L, fts.getNumDocuments().orElseThrow());
+          assertEquals(6L, fts.getVocabSize().orElseThrow());
+          assertEquals(10L, fts.getTotalPostings().orElseThrow());
+          assertEquals(2.0, fts.getAvgDocumentLength().orElseThrow());
+
+          IndexScanStatistics verified =
+              appended.getIndexScanStatistics(
+                  "text_idx",
+                  IndexScanStatisticsOptions.builder().includeSegmentStats(true).build());
+          assertTrue(verified.getSegments().get(0).getFts().isEmpty());
+          assertEquals(appended.version(), indexed.latestVersion());
+
+          // The overlay changes id in two rows but name in only one, all in the indexed fragment.
+          try (Dataset updated =
+              FragmentOverlayRoundTripTest.overlaySparse(
+                  allocator, appended, appended.getFragments().get(0))) {
+            List<IndexScanStatistics> stats =
+                updated.getIndexScanStatisticsMany(List.of("text_idx", "id_idx"));
+            IndexScanCoverage text = stats.get(0).getCoverage().orElseThrow();
+            assertEquals(3L, text.getUncoveredFragmentLiveRows().orElseThrow());
+            assertEquals(1L, text.getOverlayStaleRowSlots());
+            assertEquals(2L, stats.get(1).getCoverage().orElseThrow().getOverlayStaleRowSlots());
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testIndexScanStatisticsForListElements(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset data =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.toString());
+      data.createEmptyDataset().close();
+      try (Dataset dataset = data.write(1, 1)) {
+        dataset.addColumns(
+            new SqlExpressions.Builder()
+                .withExpression("items", "make_array(name, 'lance')")
+                .build(),
+            Optional.empty());
+        dataset.createIndex(
+            List.of("items"),
+            IndexType.INVERTED,
+            Optional.of("items_idx"),
+            IndexParams.builder()
+                .setScalarIndexParams(
+                    InvertedIndexParams.builder()
+                        .documentGranularity(DocumentGranularity.LIST_ELEMENT)
+                        .build())
+                .build(),
+            true);
+
+        IndexScanStatistics stats =
+            dataset.getIndexScanStatistics(
+                "items_idx", IndexScanStatisticsOptions.builder().includeFtsStats(true).build());
+        IndexScanFtsStatistics fts = stats.getSegments().get(0).getFts().orElseThrow();
+        assertEquals(DocumentGranularity.LIST_ELEMENT, fts.getDocumentGranularity().orElseThrow());
+        assertEquals(2L, fts.getNumDocuments().orElseThrow());
+      }
+    }
+  }
+
+  @Test
+  void testIndexScanStatisticsVerifyLegacyCoverage() {
+    // The legacy segment bitmaps overlap. Manifest-only inspection must leave coverage unknown.
+    Path path = Path.of("..", "test_data", "v0.21.0", "bad_index_fragment_bitmap");
+    try (Dataset dataset =
+        Dataset.open().uri(path.toAbsolutePath().normalize().toString()).build()) {
+      long version = dataset.version();
+      IndexScanStatistics stats = dataset.getIndexScanStatistics("vector_idx");
+      assertEquals(version, stats.getDatasetVersion());
+      assertEquals(2, stats.getSegments().size());
+      assertTrue(stats.getCoverage().isEmpty());
+      assertTrue(stats.getDetailsJson().isEmpty());
+
+      IndexScanStatistics verified =
+          dataset.getIndexScanStatistics(
+              "vector_idx", IndexScanStatisticsOptions.builder().includeSegmentStats(true).build());
+      IndexScanCoverage coverage = verified.getCoverage().orElseThrow();
+      assertEquals(2L, coverage.getCoveredFragmentCount());
+      assertEquals(0L, coverage.getUncoveredFragmentLiveRows().orElseThrow());
+      assertTrue(dataset.getIndexScanStatistics("vector_idx").getCoverage().isEmpty());
+      assertEquals(version, dataset.latestVersion());
+    }
+  }
+
+  @Test
+  void testIndexScanStatisticsErrors(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            new TestUtils.SimpleTestDataset(allocator, tempDir.toString()).createEmptyDataset()) {
+      assertTrue(dataset.getIndexScanStatisticsMany(List.of()).isEmpty());
+      RuntimeException missing =
+          assertThrows(
+              RuntimeException.class,
+              () -> dataset.getIndexScanStatisticsMany(List.of("first_missing", "second_missing")));
+      assertTrue(missing.getMessage().contains("first_missing"));
+    }
+  }
+
+  @Test
   public void testIndexStatisticsForDetachedVersion(@TempDir Path tempDir) throws Exception {
     try (RootAllocator allocator = new RootAllocator()) {
       TestUtils.SimpleTestDataset testDataset =
@@ -4648,6 +4806,10 @@ public class DatasetTest {
         SourcedTransaction transaction = dataset.newTransactionBuilder().operation(append).build();
         try (Dataset detached = dataset.commitTransaction(transaction.transaction(), true, false)) {
           assertTrue(detached.version() < 0);
+          IndexScanStatistics scan = detached.getIndexScanStatistics("id_idx");
+          assertEquals(detached.version(), scan.getDatasetVersion());
+          assertEquals(
+              3L, scan.getCoverage().orElseThrow().getUncoveredFragmentLiveRows().orElseThrow());
           Map<String, Object> expected = detached.getIndexStatistics("id_idx");
           assertEquals(5L, ((Number) expected.get("num_indexed_rows")).longValue());
           assertEquals(3L, ((Number) expected.get("num_unindexed_rows")).longValue());
