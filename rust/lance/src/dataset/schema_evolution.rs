@@ -59,6 +59,7 @@ use lance_table::format::{
     plan_metadata_alter_columns,
 };
 use lance_table::system_index::mem_wal::UnsupportedSchemaChange;
+use lance_table_runtime::blob::prepared_to_logical_blob_arrow_schema;
 use lance_table_runtime::fragment::{
     writer_default_data_cache_bytes, writer_options_for_memory_budget,
 };
@@ -68,6 +69,8 @@ pub use lance_table::format::ColumnAlteration;
 mod blob_copy;
 mod cast;
 pub mod optimize;
+#[cfg(test)]
+mod prepared_blob_tests;
 
 use blob_copy::{plain_descriptor_batch, plain_descriptor_schema};
 use optimize::{ChainedNewColumnTransformOptimizer, NewColumnTransformOptimizer};
@@ -662,7 +665,10 @@ pub(super) async fn add_columns_to_fragments(
         }
     }?;
 
-    let mut schema = match dataset.schema().merge(output_schema.as_ref()) {
+    // Prepared Blob v2 columns are stored under their logical type, matching the
+    // schema each fragment updater assigned field ids from.
+    let output_schema = prepared_to_logical_blob_arrow_schema(output_schema.as_ref());
+    let mut schema = match dataset.schema().merge(&output_schema) {
         Ok(schema) => schema,
         Err(e) => {
             cleanup_new_column_data_files(fragments, &fragments_to_cleanup).await;

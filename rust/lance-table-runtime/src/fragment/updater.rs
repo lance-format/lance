@@ -22,6 +22,7 @@ use lance_file::writer::FileWriterOptions;
 use lance_table::format::{DataFile, Fragment};
 use lance_table::utils::stream::ReadBatchTaskStream;
 
+use crate::blob::prepared_to_logical_blob_arrow_schema;
 use crate::write::{
     GenericWriter, SchemaAdapter, SeedCollector, TargetBaseInfo, WriteSeedHook,
     cleanup_data_fragments, open_update_writer_in_base_with_options, writes_blob_v2,
@@ -603,6 +604,8 @@ impl Updater {
             validate_output_layout(output_schema, write_schema, self.write_version)?;
         } else {
             // A leading deleted run may not produce any writable rows until a later batch.
+            // Prepared Blob v2 columns are stored under their logical type.
+            let output_schema = &prepared_to_logical_blob_arrow_schema(output_schema);
             let mut final_schema = self.fragment.schema().merge(output_schema)?;
             final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
             final_schema.validate()?;

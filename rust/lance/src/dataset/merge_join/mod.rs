@@ -53,6 +53,7 @@ use lance_datafusion::exec::{
 use lance_datafusion::spill::{materialize_stream, reserved_batch_stream};
 use lance_datafusion::utils::reader_to_stream;
 use lance_table::format::Fragment;
+use lance_table_runtime::blob::prepared_to_logical_blob_arrow_schema;
 
 use super::Dataset;
 use super::fragment::FileFragment;
@@ -458,13 +459,13 @@ async fn merge_fragments_with_options(
     }
 
     let out_schema = Arc::new(right_schema.project(&keep_indices)?);
-    let mut new_schema: Schema = left_schema.merge(out_schema.as_ref())?;
+    // Prepared Blob v2 columns are stored under their logical type, as appends store them.
+    // The joined batches keep the prepared layout of `out_schema` until they are written.
+    let stored_schema = prepared_to_logical_blob_arrow_schema(out_schema.as_ref());
+    let mut new_schema: Schema = left_schema.merge(&stored_schema)?;
     new_schema.try_set_field_id(Some(target.dataset().manifest.max_field_id()))?;
-    let write_schema = new_schema.project_by_schema(
-        out_schema.as_ref(),
-        OnMissing::Error,
-        OnTypeMismatch::Error,
-    )?;
+    let write_schema =
+        new_schema.project_by_schema(&stored_schema, OnMissing::Error, OnTypeMismatch::Error)?;
     // Validate only the new output columns (excluding `right_on`, which may legitimately be
     // `_rowid` or `_rowaddr`) so reserved metadata names cannot collide with internal join columns.
     write_schema.validate_writable()?;

@@ -3096,3 +3096,81 @@ async fn test_merge_with_transaction_properties() {
     let txn = ds.read_transaction().await.unwrap().unwrap();
     assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
 }
+
+/// Both merge strategies accept prepared Blob v2 values and store the column under the
+/// logical type. The row with id 3 has no match.
+#[rstest]
+#[tokio::test]
+async fn test_merge_prepared_blob_v2_with_both_strategies(
+    #[values(false, true)] use_external: bool,
+    #[values(false, true)] nested: bool,
+) -> Result<()> {
+    let left_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let left = RecordBatch::try_new(
+        left_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
+    )?;
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(left)], left_schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await?;
+
+    let mut blobs = crate::BlobDescriptorArrayBuilder::new("blob");
+    blobs.push_inline(b"abc".as_slice())?;
+    blobs.push_inline(b"".as_slice())?;
+    blobs.push_null()?;
+    let (mut field, mut values) = blobs.finish()?.into_parts();
+    if nested {
+        let meta = arrow_array::StructArray::from(vec![(Arc::new(field), values)]);
+        field = Field::new("meta", meta.data_type().clone(), true);
+        values = Arc::new(meta);
+    }
+    let right_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        field,
+    ]));
+    let right = RecordBatch::try_new(
+        right_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2])), values],
+    )?;
+    let mut options = MergeJoinOptions::resolve_default();
+    options.max_hash_bytes = if use_external { 1 } else { usize::MAX };
+    merge_dataset_with_options(
+        &mut dataset,
+        make_reader(right_schema, vec![right]),
+        "id",
+        "id",
+        options,
+    )
+    .await?;
+
+    let column = if nested { "meta.blob" } else { "blob" };
+    let stored = dataset.schema().field(column).unwrap();
+    let children = stored.children.iter().map(|child| child.name.as_str());
+    assert_eq!(children.collect::<Vec<_>>(), ["data", "uri"]);
+    let mut payloads = Vec::new();
+    for blob in Arc::new(dataset)
+        .take_blobs_by_indices(&[0, 1, 2, 3], column)
+        .await?
+    {
+        payloads.push(match blob {
+            Some(blob) => Some(blob.read().await?.to_vec()),
+            None => None,
+        });
+    }
+    assert_eq!(
+        payloads,
+        [Some(b"abc".to_vec()), Some(Vec::new()), None, None]
+    );
+    Ok(())
+}
