@@ -822,6 +822,46 @@ async fn read_snapshot_accepts_inline_dictionary(
     assert_eq!(committed.manifest().fragments.len(), 2);
 }
 
+#[rstest]
+#[case::transaction_file(false)]
+#[case::inline(true)]
+#[tokio::test]
+async fn read_snapshot_accepts_composite_operation(
+    #[case] disable_transaction_file: bool,
+    #[values(false, true)] reopen: bool,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let uri = directory.path().to_str().unwrap();
+    let table = create_main(uri, &main_params(true), 1).await;
+    let operation =
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new("step", vec![])]));
+    let transaction = Transaction::new(table.version_id(), operation, None);
+    let written = CommitBuilder::new(Arc::new(table))
+        .with_experimental_composite_operations(true)
+        .with_disable_transaction_file(disable_transaction_file)
+        .execute(transaction)
+        .await
+        .unwrap();
+    let table = if reopen {
+        TableBuilder::from_uri(uri).load().await.unwrap()
+    } else {
+        written
+    };
+    let snapshot = table.read_snapshot().await.unwrap();
+    let committed = CommitBuilder::new(uri)
+        .with_disable_transaction_file(disable_transaction_file)
+        .with_read_snapshot(snapshot)
+        .execute(stage(&table).await)
+        .await
+        .unwrap();
+    assert_eq!(committed.version_id(), 4);
+    assert_eq!(committed.manifest().fragments.len(), 3);
+    assert_eq!(
+        table.manifest().transaction_file.is_none(),
+        disable_transaction_file
+    );
+}
+
 /// The commit resolves and reads one more manifest, and does that again if
 /// it finds a newer version. Taking a snapshot of a branch does it once, and reads
 /// the branch metadata.
