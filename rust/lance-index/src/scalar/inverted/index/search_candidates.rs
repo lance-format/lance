@@ -471,9 +471,31 @@ pub(super) fn rescore_candidates_slice_with_memory<C>(
     FtsSearchResults::collect(scored, memory)
 }
 
+/// Pre-charge a `Vec<PostingIterator>` backing allocation before populating
+/// iterators from fetched postings or `PostingSeed`s.
+pub(super) fn reserve_posting_iterators(
+    capacity: usize,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<(Vec<PostingIterator>, Option<MemoryReservation>)> {
+    let postings_memory = memory.map(FtsSearchMemory::reservation);
+    let initial_bytes = capacity.saturating_mul(std::mem::size_of::<PostingIterator>());
+    reserve_bytes(postings_memory.as_ref(), initial_bytes)?;
+    let postings = Vec::with_capacity(capacity);
+    let actual_bytes = postings
+        .capacity()
+        .saturating_mul(std::mem::size_of::<PostingIterator>());
+    if let Some(extra) = actual_bytes.checked_sub(initial_bytes)
+        && extra > 0
+    {
+        reserve_bytes(postings_memory.as_ref(), extra)?;
+    }
+    Ok((postings, postings_memory))
+}
+
 #[derive(Debug)]
 pub(in super::super) struct LoadedPostings {
     pub(in super::super) postings: Vec<PostingIterator>,
+    pub(super) postings_memory: Option<MemoryReservation>,
     pub(super) grouped_expansions: Vec<GroupedExpansionTerms>,
     pub(super) impact_safe: bool,
     pub(super) exact_scoring_required: bool,
@@ -506,6 +528,7 @@ impl LoadedPostings {
     pub(super) fn empty() -> Self {
         Self {
             postings: Vec::new(),
+            postings_memory: None,
             grouped_expansions: Vec::new(),
             impact_safe: false,
             exact_scoring_required: false,
