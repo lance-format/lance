@@ -433,14 +433,11 @@ impl TableBuilder {
 
     /// Build a lance object store for the given config
     pub async fn build_storage(mut self) -> Result<(Arc<Storage>, Path, Arc<dyn CommitHandler>)> {
-        let namespace_options = self.apply_storage_options_override();
-        self.resolve_storage(&namespace_options).await
+        self.resolve_storage().await
     }
 
-    async fn resolve_storage(
-        &mut self,
-        namespace_options: &HashMap<String, String>,
-    ) -> Result<(Arc<Storage>, Path, Arc<dyn CommitHandler>)> {
+    async fn resolve_storage(&mut self) -> Result<(Arc<Storage>, Path, Arc<dyn CommitHandler>)> {
+        let namespace_options = self.apply_storage_options_override();
         let store_registry = self
             .session
             .as_ref()
@@ -503,7 +500,7 @@ impl TableBuilder {
     /// supported. Custom commit handlers and externally managed version stores are also not
     /// supported because listing physical manifest objects may omit committed versions whose
     /// authoritative locations are held outside the object store.
-    pub async fn list_manifest_locations(mut self) -> Result<Vec<ManifestLocation>> {
+    pub async fn list_manifest_locations(self) -> Result<Vec<ManifestLocation>> {
         if self.version.is_some() {
             return Err(Error::invalid_input(
                 "list_manifest_locations does not support an explicit version, branch, or tag",
@@ -518,7 +515,6 @@ impl TableBuilder {
                  object-store listing may omit committed manifest locations",
             ));
         }
-        self.apply_storage_options_override();
         let (storage, base_path, commit_handler) = self.build_storage().await?;
         commit_handler
             .list_manifest_locations(&base_path, storage.as_ref(), false)
@@ -662,8 +658,7 @@ impl TableBuilder {
         store_memory: Box<dyn Send + Sync>,
     ) -> Result<Table> {
         self.session = Some(session.clone());
-        let namespace_options = self.apply_storage_options_override();
-        let (storage, base_path, commit_handler) = self.resolve_storage(&namespace_options).await?;
+        let (storage, base_path, commit_handler) = self.resolve_storage().await?;
         let mut location = if let Some(version) = version {
             commit_handler
                 .resolve_version_location(&base_path, version, &storage)
@@ -902,9 +897,8 @@ impl TableBuilder {
     }
 
     async fn load_impl(mut self, session: Arc<TableSession>) -> Result<Table> {
-        let namespace_options = self.apply_storage_options_override();
         let managed_store_active = self.namespace_managed.is_some();
-        let (storage, base_path, commit_handler) = self.resolve_storage(&namespace_options).await?;
+        let (storage, base_path, commit_handler) = self.resolve_storage().await?;
         let (branch, version_number) = match self.version.take() {
             Some(Ref::Tag(name)) => {
                 return self
@@ -1596,8 +1590,9 @@ mod tests {
     ])))]
     #[case::store_params(|builder: TableBuilder| builder.with_store_params(StorageParams::default()))]
     #[tokio::test]
-    async fn test_build_storage_applies_namespace_options(
+    async fn test_storage_resolution_applies_namespace_options(
         #[case] configure: fn(TableBuilder) -> TableBuilder,
+        #[values(false, true)] resolve_directly: bool,
     ) {
         let provider = Arc::new(RecordingMemoryProvider::default());
         let registry = Arc::new(StorageRegistry::default());
@@ -1615,11 +1610,12 @@ mod tests {
         .unwrap()
         .with_session(session);
 
-        configure(builder)
-            .with_storage_option("caller-only", "caller-value")
-            .build_storage()
-            .await
-            .unwrap();
+        let mut builder = configure(builder).with_storage_option("caller-only", "caller-value");
+        if resolve_directly {
+            builder.resolve_storage().await.unwrap();
+        } else {
+            builder.build_storage().await.unwrap();
+        }
 
         let seen = provider.seen.lock().unwrap();
         assert_eq!(
