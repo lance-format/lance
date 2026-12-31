@@ -433,7 +433,7 @@ impl TableBuilder {
 
     /// Build a lance object store for the given config
     pub async fn build_storage(mut self) -> Result<(Arc<Storage>, Path, Arc<dyn CommitHandler>)> {
-        let namespace_options = self.storage_options_override.take().unwrap_or_default();
+        let namespace_options = self.apply_storage_options_override();
         self.resolve_storage(&namespace_options).await
     }
 
@@ -1569,6 +1569,66 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingMemoryProvider {
+        seen: Mutex<Option<StorageParams>>,
+    }
+
+    #[async_trait]
+    impl StorageProvider for RecordingMemoryProvider {
+        async fn new_backend(
+            &self,
+            uri: url::Url,
+            params: &StorageParams,
+        ) -> Result<lance_io::storage::BackendConfig> {
+            *self.seen.lock().unwrap() = Some(params.clone());
+            MemoryStoreProvider.new_backend(uri, params).await
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::no_conflict(|builder: TableBuilder| builder)]
+    #[case::single_option(|builder: TableBuilder| builder.with_storage_option("vended", "caller"))]
+    #[case::multiple_options(|builder: TableBuilder| builder.with_storage_options(HashMap::from([
+        ("vended".to_string(), "caller".to_string()),
+    ])))]
+    #[case::store_params(|builder: TableBuilder| builder.with_store_params(StorageParams::default()))]
+    #[tokio::test]
+    async fn test_build_storage_applies_namespace_options(
+        #[case] configure: fn(TableBuilder) -> TableBuilder,
+    ) {
+        let provider = Arc::new(RecordingMemoryProvider::default());
+        let registry = Arc::new(StorageRegistry::default());
+        registry.insert("memory", provider.clone());
+        let session = Arc::new(TableSession::with_caches(
+            LanceCache::no_cache(),
+            LanceCache::no_cache(),
+            registry,
+        ));
+        let builder = TableBuilder::from_namespace(
+            Arc::new(FailClosedNamespace::default()),
+            vec!["t".to_string()],
+        )
+        .await
+        .unwrap()
+        .with_session(session);
+
+        configure(builder)
+            .with_storage_option("caller-only", "caller-value")
+            .build_storage()
+            .await
+            .unwrap();
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(
+            seen.as_ref().unwrap().storage_options(),
+            Some(&HashMap::from([
+                ("vended".to_string(), "true".to_string()),
+                ("caller-only".to_string(), "caller-value".to_string()),
+            ]))
+        );
     }
 
     /// The initial namespace describe must opt into credential vending
