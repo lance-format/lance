@@ -2499,3 +2499,46 @@ impl Table {
         self.state.commit_handler.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::record_batch;
+
+    use super::*;
+    use crate::write::InsertBuilder;
+
+    #[tokio::test]
+    async fn test_load_max_field_id_walks_files_once_per_snapshot() {
+        let batch = record_batch!(("a", Int32, [1]), ("b", Int32, [2])).unwrap();
+        let mut table = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        // Only tables without a stored maximum have to walk their files.
+        assert!(!table.manifest.uses_non_reusable_field_ids());
+        let cached = |table: &Table| table.state.snapshot.max_field_id.get().copied();
+        assert_eq!(cached(&table), None);
+
+        // Fragments share the answer with the table they came from.
+        let fragment = table.get_fragment(0).unwrap();
+        let view = fragment.table().view();
+        assert_eq!(view.load_max_field_id().await.unwrap(), 1);
+        assert_eq!(cached(&table), Some(1));
+
+        // An edited manifest is walked by itself.
+        let mut edited = table.manifest.as_ref().clone();
+        Arc::make_mut(&mut edited.fragments)[0].files[0].fields = Arc::from([0, 5]);
+        let edited = Arc::new(edited);
+        let view = TableView::new(&table.state, &edited, &table.refs);
+        assert_eq!(view.load_max_field_id().await.unwrap(), 5);
+        assert_eq!(cached(&table), Some(1));
+
+        // A new version starts over.
+        let location = table.manifest_location().clone();
+        table
+            .state
+            .set_manifest(&mut table.manifest, edited, location);
+        assert_eq!(cached(&table), None);
+        assert_eq!(table.view().load_max_field_id().await.unwrap(), 5);
+    }
+}

@@ -964,13 +964,14 @@ struct AddColumnFragments {
 
 const UDF_CHECKPOINT_CONTEXT: &str = "lance:udf_checkpoint_context";
 
-fn checkpoint_context(
+async fn checkpoint_context(
     fragment: &FileFragment,
     read_columns: Option<&[String]>,
     batch_size: Option<u32>,
     output_schema: &ArrowSchema,
 ) -> Result<String> {
     let dataset = fragment.dataset();
+    let max_field_id = dataset.table_view().load_max_field_id().await?;
     let mut source = fragment.metadata().clone();
     // Reads can populate these hints without changing the fragment's input.
     for file in source.files.iter_mut().chain(
@@ -1006,7 +1007,7 @@ fn checkpoint_context(
         "transaction_file": dataset.manifest.transaction_file,
         "base_paths": base_paths,
         "schemas": schemas,
-        "max_field_id": dataset.manifest.max_field_id(),
+        "max_field_id": max_field_id,
         "fragment": source,
         "read_columns": read_columns,
         "batch_size": batch_size,
@@ -1388,13 +1389,14 @@ async fn add_columns_impl(
         if is_aborted() {
             return Ok(None);
         }
-        let result_cache = result_cache
-            .as_ref()
-            .map(|(cache, schema)| {
-                checkpoint_context(fragment, read_columns_ref, batch_size, schema)
-                    .map(|context| (cache, context))
-            })
-            .transpose()?;
+        let result_cache = match &result_cache {
+            Some((cache, schema)) => {
+                let context =
+                    checkpoint_context(fragment, read_columns_ref, batch_size, schema).await?;
+                Some((cache, context))
+            }
+            None => None,
+        };
         if let Some((cache, context)) = &result_cache {
             let fragment_id = fragment.id() as u32;
             let cached = cache.get_fragment(fragment_id).and_then(|cached| {
@@ -4915,7 +4917,7 @@ mod test {
         checkpointed_fragment.metadata.insert(
             UDF_CHECKPOINT_CONTEXT.to_owned(),
             serde_json::to_string(&(
-                checkpoint_context(&original_fragments[0], None, None, &output_schema)?,
+                checkpoint_context(&original_fragments[0], None, None, &output_schema).await?,
                 None::<String>,
             ))?,
         );
@@ -5545,7 +5547,8 @@ mod test {
         cached_fragment.metadata.insert(
             UDF_CHECKPOINT_CONTEXT.to_owned(),
             serde_json::to_string(&(
-                checkpoint_context(&dataset.get_fragments()[0], None, None, &checkpoint_schema)?,
+                checkpoint_context(&dataset.get_fragments()[0], None, None, &checkpoint_schema)
+                    .await?,
                 None::<String>,
             ))?,
         );
@@ -5616,7 +5619,8 @@ mod test {
                 None,
                 None,
                 &checkpoint_schema,
-            )?,
+            )
+            .await?,
         });
 
         let output_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
