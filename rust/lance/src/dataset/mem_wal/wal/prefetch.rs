@@ -23,6 +23,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use super::{BoundaryEpochAnchor, WalReadEntry, WalTailer, wal_entry_filename};
+use crate::dataset::mem_wal::write::BudgetLease;
 
 const PREFETCH_WIDTH: usize = 4;
 const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
@@ -335,6 +336,34 @@ impl<'a> WalReplayReader<'a> {
             .await
     }
 
+    /// Budgeted point read (stat -> pre-download reserve -> incremental IPC
+    /// decode) used exclusively when an external `RecoveryMemoryBudget` is
+    /// configured. Leaves `lease` holding the decoded entry's retained bytes
+    /// (plus `logical_schema` bytes when non-empty) on `Ok(Some(_))`, or `0`
+    /// on `Ok(None)`.
+    pub(in crate::dataset::mem_wal) async fn read_entry_budgeted(
+        &mut self,
+        position: u64,
+        lease: &mut BudgetLease,
+    ) -> Result<Option<WalReadEntry>> {
+        self.frontier_admission = None;
+        self.tailer.read_entry_budgeted(position, lease).await
+    }
+
+    /// Budgeted boundary-epoch fallback scan reusing `list()` sizes without an
+    /// extra `stat()` per file and releasing each entry's transient lease
+    /// immediately after reading `writer_epoch`.
+    pub(in crate::dataset::mem_wal) async fn find_highest_epoch_at_or_below_budgeted(
+        &mut self,
+        replay_after: u64,
+        fence_position: Option<u64>,
+        controller: &Arc<crate::dataset::mem_wal::write::RecoveryBudgetController>,
+    ) -> Result<BoundaryEpochAnchor> {
+        self.tailer
+            .find_highest_epoch_at_or_below_budgeted(replay_after, fence_position, controller)
+            .await
+    }
+
     pub(in crate::dataset::mem_wal) async fn find_highest_epoch_at_or_below(
         &mut self,
         replay_after: u64,
@@ -551,6 +580,49 @@ fn can_prefetch(tailer: &WalTailer, verified: Option<&VerifiedReplayPrefetch>) -
 pub(super) enum IpcMemory {
     Bounded,
     Compatibility,
+}
+
+/// One parsed Arrow IPC stream frame in a contiguous byte slice.
+pub(super) enum IpcFrame<'a> {
+    EndOfStream {
+        next_offset: usize,
+    },
+    Message {
+        metadata_len: usize,
+        message: arrow_ipc::Message<'a>,
+        body: &'a [u8],
+        next_offset: usize,
+    },
+}
+
+/// Parse a single Arrow IPC stream message starting at `offset` in `bytes`
+/// without copying metadata or body bytes. Returns `None` on truncated or
+/// malformed FlatBuffers framing.
+pub(super) fn read_ipc_message_at<'a>(bytes: &'a [u8], offset: usize) -> Option<IpcFrame<'a>> {
+    let mut pos = offset;
+    let word: [u8; 4] = bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
+    pos += 4;
+    let mut metadata_len = u32::from_le_bytes(word) as usize;
+    if metadata_len == u32::MAX as usize {
+        let word: [u8; 4] = bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
+        pos += 4;
+        metadata_len = u32::from_le_bytes(word) as usize;
+    }
+    if metadata_len == 0 {
+        return Some(IpcFrame::EndOfStream { next_offset: pos });
+    }
+    let meta_end = pos.checked_add(metadata_len)?;
+    let metadata = bytes.get(pos..meta_end)?;
+    let message = arrow_ipc::root_as_message(metadata).ok()?;
+    let body_len = usize::try_from(message.bodyLength()).ok()?;
+    let body_end = meta_end.checked_add(body_len)?;
+    let body = bytes.get(meta_end..body_end)?;
+    Some(IpcFrame::Message {
+        metadata_len,
+        message,
+        body,
+        next_offset: body_end,
+    })
 }
 
 pub(super) fn check_ipc(
