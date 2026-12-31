@@ -140,7 +140,12 @@ public class OptimizeOptions {
    * segments must fit. Empty disables consolidation.
    *
    * <p>Each segment counts the greater of its physical index entries and its covered fragments'
-   * physical rows, including deleted rows. Consolidation reuses the newest selected model.
+   * physical rows, including deleted rows. Consolidation reuses the newest selected model's
+   * quantizer and centroids without a full retrain whenever consolidated partitions stay within the
+   * per-partition skew ceiling (400,000 rows for flat IVF sub-indices; 2,097,152 rows for HNSW
+   * sub-indices). Oversized partitions are selectively sub-split via bounded local k-means while
+   * keeping other centroids and the quantizer intact; unsplittable skew or partition-cap overflow
+   * fails closed with an unsupported error (callers can fall back to {@link #isRetrain()}).
    */
   public Optional<Long> getMaxRowsToConsolidate() {
     return maxRowsToConsolidate;

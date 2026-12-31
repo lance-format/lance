@@ -122,7 +122,7 @@ const REASSIGN_RANGE: usize = 64;
 mod input;
 mod ivf_update;
 pub(crate) mod memory_pool;
-pub(super) mod pipeline;
+pub(in crate::index) mod pipeline;
 mod streaming;
 
 /// Training vectors sampled per centroid when a partition is split.
@@ -132,7 +132,7 @@ const SPLIT_SAMPLE_RATE: usize = 256;
 const MAX_SPLIT_WAYS: usize = 1024;
 /// Approximate decoded vector bytes per fetch and processing batch. Oversized
 /// multivector rows are fetched whole, then split before assignment.
-const RAW_VECTOR_FETCH_BYTES: usize = 32 * 1024 * 1024;
+pub(in crate::index) const RAW_VECTOR_FETCH_BYTES: usize = 32 * 1024 * 1024;
 /// Fetches of `RAW_VECTOR_FETCH_BYTES` in flight while re-reading a
 /// fixed-size vector column.
 const RAW_VECTOR_FETCHES_IN_FLIGHT: usize = 2;
@@ -177,13 +177,15 @@ pub(in crate::index) fn effective_memory_limit_bytes() -> Option<u64> {
     lance_index::vector::v3::shuffler::memory::effective_memory_limit_bytes()
 }
 
-pub(super) fn constrained_split_sample_bytes_for_limit(memory_limit: Option<u64>) -> Option<usize> {
+pub(in crate::index) fn constrained_split_sample_bytes_for_limit(
+    memory_limit: Option<u64>,
+) -> Option<usize> {
     let batch_bytes = constrained_vector_batch_bytes_for_limit(memory_limit)?;
     let limit = memory_limit?;
     Some(((limit / 16) as usize).max(batch_bytes))
 }
 
-pub(super) fn constrained_split_sample_bytes() -> Option<usize> {
+pub(in crate::index) fn constrained_split_sample_bytes() -> Option<usize> {
     constrained_split_sample_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
 }
 
@@ -219,6 +221,132 @@ pub(in crate::index) fn configure_constrained_vector_scan(
         .fragment_readahead(1)
         .io_buffer_size(batch_bytes as u64);
     Ok(())
+}
+
+fn constrained_vector_scan_bytes(
+    cgroup_memory_limit: Option<u64>,
+    pool_memory_limit: Option<u64>,
+) -> Option<usize> {
+    let cgroup_batch_bytes = constrained_vector_batch_bytes_for_limit(cgroup_memory_limit);
+    let pool_batch_bytes = lance_core::memory::constrained_cgroup_limit_bytes(pool_memory_limit)
+        .map(|limit| (limit / 8).clamp(1, RAW_VECTOR_FETCH_BYTES as u64) as usize);
+    match (cgroup_batch_bytes, pool_batch_bytes) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Apply memory-aware scan bounds to `scanner` before decoding vector
+/// fragments: constrained bounds under `< 2 GiB` cgroups or memory pools, and
+/// [`multivector_scan_shape`] bounds on `>= 2 GiB` workers for multivector
+/// (`List<...>`) columns so batch size and readahead stay bounded in bytes even
+/// when a nullable filter disables automatic scanner byte sizing.
+pub(in crate::index) async fn configure_vector_fragment_scan_with_limits(
+    scanner: &mut crate::dataset::scanner::Scanner,
+    dataset: &Dataset,
+    column: &str,
+    fragment_filter: Option<&[u32]>,
+    cgroup_memory_limit: Option<u64>,
+    pool_memory_limit: Option<u64>,
+) -> Result<()> {
+    if let Some(batch_bytes) = constrained_vector_scan_bytes(cgroup_memory_limit, pool_memory_limit)
+    {
+        return configure_constrained_vector_scan(scanner, dataset, column, batch_bytes);
+    }
+    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    if matches!(vector_type, datatypes::DataType::List(_)) {
+        let field = dataset
+            .schema()
+            .field(column)
+            .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
+        let vector_bytes = multivector_row_bytes(&field.data_type(), 1)?;
+        let num_rows = match fragment_filter {
+            Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
+            None => dataset.count_rows(None).await?,
+        };
+        let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
+            dataset,
+            column,
+            num_rows,
+            fragment_filter,
+        ))
+        .await?;
+        let (batch_size, readahead) = multivector_scan_shape(
+            vectors_per_row.saturating_mul(vector_bytes),
+            get_num_compute_intensive_cpus(),
+        );
+        scanner.batch_size(batch_size).batch_readahead(readahead);
+    }
+    Ok(())
+}
+
+/// Configure `scanner` with memory-aware scan bounds and open a
+/// [`RecordBatchStream`] whose identity column is normalized to `_rowid` and
+/// whose oversized multivector rows are sliced to stay within the active
+/// vector byte budget (shared across both vector index building and
+/// fragment append / consolidation verification scans).
+pub(in crate::index) async fn open_bounded_vector_scan_stream_with_limits(
+    scanner: &mut crate::dataset::scanner::Scanner,
+    dataset: &Dataset,
+    column: &str,
+    fragment_filter: Option<&[u32]>,
+    cgroup_memory_limit: Option<u64>,
+    pool_memory_limit: Option<u64>,
+) -> Result<impl RecordBatchStream + Unpin + 'static + use<>> {
+    let constrained_bytes = constrained_vector_scan_bytes(cgroup_memory_limit, pool_memory_limit);
+    configure_vector_fragment_scan_with_limits(
+        scanner,
+        dataset,
+        column,
+        fragment_filter,
+        cgroup_memory_limit,
+        pool_memory_limit,
+    )
+    .await?;
+    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
+    let stream = rename_identity_column_to_row_id(scanner.try_into_stream().await?);
+    let schema = stream.schema();
+    if is_multivector {
+        // A scan batch stays near the vector byte budget however many
+        // vectors a row holds, and a row over that is sliced, so the
+        // read-ahead and each transform are bounded in bytes.
+        let field = dataset
+            .schema()
+            .field(column)
+            .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
+        let vector_bytes = multivector_row_bytes(&field.data_type(), 1)?;
+        let budget = constrained_bytes.unwrap_or(RAW_VECTOR_FETCH_BYTES);
+        let max_vectors = (budget / vector_bytes).max(1);
+        let column = column.to_owned();
+        let slices = stream
+            .map(move |batch| {
+                split_multivector_rows(&batch?, &column, max_vectors)
+                    .map(|slices| stream::iter(slices.into_iter().map(Ok)))
+            })
+            .try_flatten();
+        return Ok(RecordBatchStreamAdapter::new(schema, slices.boxed()));
+    }
+    Ok(RecordBatchStreamAdapter::new(schema, stream.boxed()))
+}
+
+pub(in crate::index) async fn open_bounded_vector_scan_stream(
+    scanner: &mut crate::dataset::scanner::Scanner,
+    dataset: &Dataset,
+    column: &str,
+    fragment_filter: Option<&[u32]>,
+) -> Result<impl RecordBatchStream + Unpin + 'static + use<>> {
+    open_bounded_vector_scan_stream_with_limits(
+        scanner,
+        dataset,
+        column,
+        fragment_filter,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        None,
+    )
+    .await
 }
 
 struct SplitShuffleBudget {
@@ -1271,13 +1399,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(
                     &ivf_index.storage().schema(),
                 );
+            let preserve_rq_error_factors =
+                pipeline::indices_preserve_rq_error_factors::<S, Q>([&existing_index]);
             let rq_storage_schema = if is_flat_rq_streamable {
                 let quantizer = self
                     .quantizer
                     .as_ref()
                     .ok_or_else(|| Error::invalid_input("quantizer not set before remapping"))?;
                 let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
-                storage_fields.extend(quantizer.extra_fields());
+                storage_fields.extend(pipeline::output_storage_extra_fields(
+                    quantizer,
+                    preserve_rq_error_factors,
+                ));
                 Some(Arc::new(arrow_schema::Schema::new(storage_fields)))
             } else {
                 None
@@ -1799,11 +1932,15 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             .quantizer
             .as_ref()
             .ok_or_else(|| Error::invalid_input("quantizer not set before merge partitions"))?;
-        let layout = pipeline::merge_layout::<S, Q>(
+        let preserve_rq_error_factors = pipeline::indices_preserve_rq_error_factors::<S, Q>(
+            self.existing_indices.iter().map(|source| &source.index),
+        );
+        let layout = pipeline::merge_layout_with_rq_error_factors::<S, Q>(
             quantizer,
             self.sub_index_params.as_ref(),
             self.transpose_codes,
             self.writes_row_addr_identity(),
+            preserve_rq_error_factors,
         )?;
         let target = MergeTarget {
             store: &self.store,

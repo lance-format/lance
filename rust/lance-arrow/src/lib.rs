@@ -312,120 +312,156 @@ impl FixedSizeListArrayExt for FixedSizeListArray {
         match self.data_type() {
             DataType::FixedSizeList(field, size) => match field.data_type() {
                 DataType::Float16 | DataType::Float32 | DataType::Float64 => Ok(self.clone()),
-                DataType::Int8 => Ok(Self::new(
-                    Arc::new(arrow_schema::Field::new(
-                        field.name(),
-                        DataType::Float32,
-                        field.is_nullable(),
-                    )),
-                    *size,
-                    Arc::new(Float32Array::from_iter(
-                        self.values()
-                            .as_any()
-                            .downcast_ref::<Int8Array>()
-                            .ok_or(ArrowError::ParseError(
-                                "Fail to cast primitive array to Int8Type".to_string(),
-                            ))?
-                            .into_iter()
-                            .map(|x| x.map(|y| y as f32)),
-                    )),
-                    self.nulls().cloned(),
-                )),
-                DataType::Int16 => Ok(Self::new(
-                    Arc::new(arrow_schema::Field::new(
-                        field.name(),
-                        DataType::Float32,
-                        field.is_nullable(),
-                    )),
-                    *size,
-                    Arc::new(Float32Array::from_iter(
-                        self.values()
-                            .as_any()
-                            .downcast_ref::<Int16Array>()
-                            .ok_or(ArrowError::ParseError(
-                                "Fail to cast primitive array to Int16Type".to_string(),
-                            ))?
-                            .into_iter()
-                            .map(|x| x.map(|y| y as f32)),
-                    )),
-                    self.nulls().cloned(),
-                )),
-                DataType::Int32 => Ok(Self::new(
-                    Arc::new(arrow_schema::Field::new(
-                        field.name(),
-                        DataType::Float32,
-                        field.is_nullable(),
-                    )),
-                    *size,
-                    Arc::new(Float32Array::from_iter(
-                        self.values()
-                            .as_any()
-                            .downcast_ref::<Int32Array>()
-                            .ok_or(ArrowError::ParseError(
-                                "Fail to cast primitive array to Int32Type".to_string(),
-                            ))?
-                            .into_iter()
-                            .map(|x| x.map(|y| y as f32)),
-                    )),
-                    self.nulls().cloned(),
-                )),
-                DataType::Int64 => Ok(Self::new(
-                    Arc::new(arrow_schema::Field::new(
-                        field.name(),
-                        DataType::Float64,
-                        field.is_nullable(),
-                    )),
-                    *size,
-                    Arc::new(Float64Array::from_iter(
-                        self.values()
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .ok_or(ArrowError::ParseError(
-                                "Fail to cast primitive array to Int64Type".to_string(),
-                            ))?
-                            .into_iter()
-                            .map(|x| x.map(|y| y as f64)),
-                    )),
-                    self.nulls().cloned(),
-                )),
-                DataType::UInt8 => Ok(Self::new(
-                    Arc::new(arrow_schema::Field::new(
-                        field.name(),
-                        DataType::Float64,
-                        field.is_nullable(),
-                    )),
-                    *size,
-                    Arc::new(Float64Array::from_iter(
-                        self.values()
-                            .as_any()
-                            .downcast_ref::<UInt8Array>()
-                            .ok_or(ArrowError::ParseError(
-                                "Fail to cast primitive array to UInt8Type".to_string(),
-                            ))?
-                            .into_iter()
-                            .map(|x| x.map(|y| y as f64)),
-                    )),
-                    self.nulls().cloned(),
-                )),
-                DataType::UInt32 => Ok(Self::new(
-                    Arc::new(arrow_schema::Field::new(
-                        field.name(),
-                        DataType::Float64,
-                        field.is_nullable(),
-                    )),
-                    *size,
-                    Arc::new(Float64Array::from_iter(
-                        self.values()
-                            .as_any()
-                            .downcast_ref::<UInt32Array>()
-                            .ok_or(ArrowError::ParseError(
-                                "Fail to cast primitive array to UInt32Type".to_string(),
-                            ))?
-                            .into_iter()
-                            .map(|x| x.map(|y| y as f64)),
-                    )),
-                    self.nulls().cloned(),
-                )),
+                DataType::Int8 => {
+                    let values = self.values().slice(
+                        self.offset() * (*size as usize),
+                        self.len() * (*size as usize),
+                    );
+                    Ok(Self::new(
+                        Arc::new(arrow_schema::Field::new(
+                            field.name(),
+                            DataType::Float32,
+                            field.is_nullable(),
+                        )),
+                        *size,
+                        Arc::new(Float32Array::from_iter(
+                            values
+                                .as_any()
+                                .downcast_ref::<Int8Array>()
+                                .ok_or(ArrowError::ParseError(
+                                    "Fail to cast primitive array to Int8Type".to_string(),
+                                ))?
+                                .into_iter()
+                                .map(|x| x.map(|y| y as f32)),
+                        )),
+                        self.nulls().cloned(),
+                    ))
+                }
+                DataType::Int16 => {
+                    let values = self.values().slice(
+                        self.offset() * (*size as usize),
+                        self.len() * (*size as usize),
+                    );
+                    Ok(Self::new(
+                        Arc::new(arrow_schema::Field::new(
+                            field.name(),
+                            DataType::Float32,
+                            field.is_nullable(),
+                        )),
+                        *size,
+                        Arc::new(Float32Array::from_iter(
+                            values
+                                .as_any()
+                                .downcast_ref::<Int16Array>()
+                                .ok_or(ArrowError::ParseError(
+                                    "Fail to cast primitive array to Int16Type".to_string(),
+                                ))?
+                                .into_iter()
+                                .map(|x| x.map(|y| y as f32)),
+                        )),
+                        self.nulls().cloned(),
+                    ))
+                }
+                DataType::Int32 => {
+                    let values = self.values().slice(
+                        self.offset() * (*size as usize),
+                        self.len() * (*size as usize),
+                    );
+                    Ok(Self::new(
+                        Arc::new(arrow_schema::Field::new(
+                            field.name(),
+                            DataType::Float32,
+                            field.is_nullable(),
+                        )),
+                        *size,
+                        Arc::new(Float32Array::from_iter(
+                            values
+                                .as_any()
+                                .downcast_ref::<Int32Array>()
+                                .ok_or(ArrowError::ParseError(
+                                    "Fail to cast primitive array to Int32Type".to_string(),
+                                ))?
+                                .into_iter()
+                                .map(|x| x.map(|y| y as f32)),
+                        )),
+                        self.nulls().cloned(),
+                    ))
+                }
+                DataType::Int64 => {
+                    let values = self.values().slice(
+                        self.offset() * (*size as usize),
+                        self.len() * (*size as usize),
+                    );
+                    Ok(Self::new(
+                        Arc::new(arrow_schema::Field::new(
+                            field.name(),
+                            DataType::Float64,
+                            field.is_nullable(),
+                        )),
+                        *size,
+                        Arc::new(Float64Array::from_iter(
+                            values
+                                .as_any()
+                                .downcast_ref::<Int64Array>()
+                                .ok_or(ArrowError::ParseError(
+                                    "Fail to cast primitive array to Int64Type".to_string(),
+                                ))?
+                                .into_iter()
+                                .map(|x| x.map(|y| y as f64)),
+                        )),
+                        self.nulls().cloned(),
+                    ))
+                }
+                DataType::UInt8 => {
+                    let values = self.values().slice(
+                        self.offset() * (*size as usize),
+                        self.len() * (*size as usize),
+                    );
+                    Ok(Self::new(
+                        Arc::new(arrow_schema::Field::new(
+                            field.name(),
+                            DataType::Float64,
+                            field.is_nullable(),
+                        )),
+                        *size,
+                        Arc::new(Float64Array::from_iter(
+                            values
+                                .as_any()
+                                .downcast_ref::<UInt8Array>()
+                                .ok_or(ArrowError::ParseError(
+                                    "Fail to cast primitive array to UInt8Type".to_string(),
+                                ))?
+                                .into_iter()
+                                .map(|x| x.map(|y| y as f64)),
+                        )),
+                        self.nulls().cloned(),
+                    ))
+                }
+                DataType::UInt32 => {
+                    let values = self.values().slice(
+                        self.offset() * (*size as usize),
+                        self.len() * (*size as usize),
+                    );
+                    Ok(Self::new(
+                        Arc::new(arrow_schema::Field::new(
+                            field.name(),
+                            DataType::Float64,
+                            field.is_nullable(),
+                        )),
+                        *size,
+                        Arc::new(Float64Array::from_iter(
+                            values
+                                .as_any()
+                                .downcast_ref::<UInt32Array>()
+                                .ok_or(ArrowError::ParseError(
+                                    "Fail to cast primitive array to UInt32Type".to_string(),
+                                ))?
+                                .into_iter()
+                                .map(|x| x.map(|y| y as f64)),
+                        )),
+                        self.nulls().cloned(),
+                    ))
+                }
                 data_type => Err(ArrowError::ParseError(format!(
                     "Expect either floating type or integer got {:?}",
                     data_type
@@ -2291,6 +2327,31 @@ mod tests {
         assert!(conv_values.is_null(1));
         assert_eq!(conv_values.value(2), 30.0);
         assert_eq!(conv_values.value(3), 40.0);
+    }
+
+    #[test]
+    fn test_convert_to_floating_point_preserves_slice_offset_and_row_nulls() {
+        let values = Int8Array::from(vec![1i8, 2, 3, 4, 5, 6, 7, 8]);
+        let nulls = arrow_buffer::NullBuffer::from(vec![true, false, true, true]);
+        let fsl = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Int8, false)),
+            2,
+            Arc::new(values),
+            Some(nulls),
+        );
+        let sliced = fsl.slice(1, 2);
+
+        let converted = sliced.convert_to_floating_point().unwrap();
+
+        assert_eq!(converted.len(), 2);
+        assert!(converted.is_null(0));
+        assert!(converted.is_valid(1));
+        let conv_values = converted
+            .values()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        assert_eq!(conv_values.values(), &[3.0f32, 4.0, 5.0, 6.0]);
     }
 
     #[test]
