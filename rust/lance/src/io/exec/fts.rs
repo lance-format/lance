@@ -87,6 +87,10 @@ pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentB
 pub use match_query::MatchQueryExec;
 pub(crate) use minimum_should_match::MinimumShouldMatchExec;
 pub use phrase::PhraseQueryExec;
+#[doc(hidden)]
+pub use search_after::FtsCursorHeap;
+#[doc(hidden)]
+pub use segments::fts_segments_are_address_domain;
 pub use selection::{FTS_SEGMENT_BIND_DURATION_METRIC, FtsIndexMetrics};
 
 #[cfg(test)]

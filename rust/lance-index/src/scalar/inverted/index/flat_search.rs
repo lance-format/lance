@@ -189,7 +189,8 @@ static FLAT_QUERY_TOKEN_COUNTS_ITEM_FIELD: LazyLock<Arc<Field>> =
 static FLAT_PHRASE_MATCH_FIELD: LazyLock<Arc<Field>> =
     LazyLock::new(|| Arc::new(Field::new(FLAT_PHRASE_MATCH_COL, DataType::Boolean, false)));
 
-pub(super) fn phrase_matches_positions(
+#[doc(hidden)]
+pub fn phrase_matches_positions(
     query_tokens: &Tokens,
     query_groups: &[Vec<usize>],
     document_positions: &[Vec<u32>],
@@ -1227,10 +1228,8 @@ pub fn flat_bm25_query_weights<S: Scorer + ?Sized>(
     query_weights
 }
 
-pub(super) fn query_position_groups(
-    query_tokens: &Tokens,
-    is_phrase_query: bool,
-) -> Vec<Vec<usize>> {
+#[doc(hidden)]
+pub fn query_position_groups(query_tokens: &Tokens, is_phrase_query: bool) -> Vec<Vec<usize>> {
     let mut groups = Vec::new();
     let mut current_position = None;
     for idx in 0..query_tokens.len() {
