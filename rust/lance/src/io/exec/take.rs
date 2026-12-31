@@ -11,7 +11,10 @@ use arrow::compute::TakeOptions;
 use arrow::datatypes::UInt64Type;
 use arrow_array::{Array, BooleanArray, UInt32Array};
 use arrow_array::{RecordBatch, UInt64Array};
-use arrow_schema::{Schema as ArrowSchema, SchemaRef};
+use arrow_schema::{
+    DataType as ArrowDataType, FieldRef as ArrowFieldRef, Fields as ArrowFields,
+    Schema as ArrowSchema, SchemaRef,
+};
 use datafusion::common::Statistics;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -694,7 +697,12 @@ impl TakeExec {
         let output_schema = Arc::new(crate::dataset::blob::public_blob_v2_binary_output_schema(
             &output_schema,
         ));
-        let output_arrow = Arc::new(ArrowSchema::from(output_schema.as_ref()));
+        let output_arrow = Arc::new(Self::output_arrow_schema(
+            dataset.schema(),
+            &input.schema(),
+            &projection,
+            output_schema.as_ref(),
+        ));
         let has_unchanged_input = input
             .schema()
             .fields()
@@ -801,6 +809,165 @@ impl TakeExec {
             fields: output_fields,
             metadata: dataset_schema.metadata.clone(),
         }
+    }
+
+    fn preserve_carried_arrow_field(
+        in_field: &ArrowFieldRef,
+        out_field: &ArrowFieldRef,
+        projected_field: Option<&Field>,
+    ) -> ArrowFieldRef {
+        let Some(projected_field) = projected_field else {
+            return in_field.clone();
+        };
+        match (in_field.data_type(), out_field.data_type()) {
+            (ArrowDataType::Struct(in_children), ArrowDataType::Struct(out_children)) => {
+                let preserved_children: Vec<ArrowFieldRef> = out_children
+                    .iter()
+                    .map(|out_child| {
+                        if let Some(in_child) =
+                            in_children.iter().find(|c| c.name() == out_child.name())
+                        {
+                            Self::preserve_carried_arrow_field(
+                                in_child,
+                                out_child,
+                                projected_field.child(out_child.name()),
+                            )
+                        } else {
+                            out_child.clone()
+                        }
+                    })
+                    .collect();
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::Struct(ArrowFields::from(
+                            preserved_children,
+                        ))),
+                )
+            }
+            (ArrowDataType::List(in_item), ArrowDataType::List(out_item)) => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::List(item)),
+                )
+            }
+            (ArrowDataType::LargeList(in_item), ArrowDataType::LargeList(out_item)) => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::LargeList(item)),
+                )
+            }
+            (ArrowDataType::ListView(in_item), ArrowDataType::ListView(out_item)) => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::ListView(item)),
+                )
+            }
+            (ArrowDataType::LargeListView(in_item), ArrowDataType::LargeListView(out_item)) => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::LargeListView(item)),
+                )
+            }
+            (
+                ArrowDataType::FixedSizeList(in_item, in_len),
+                ArrowDataType::FixedSizeList(out_item, out_len),
+            ) if in_len == out_len => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::FixedSizeList(item, *out_len)),
+                )
+            }
+            (
+                ArrowDataType::Map(in_entries, in_sorted),
+                ArrowDataType::Map(out_entries, out_sorted),
+            ) if in_sorted == out_sorted => {
+                let entries = Self::preserve_carried_arrow_field(
+                    in_entries,
+                    out_entries,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::Map(entries, *out_sorted)),
+                )
+            }
+            _ => out_field.clone(),
+        }
+    }
+
+    /// Converts a Lance `output_schema` produced by [`Self::calculate_output_schema`]
+    /// into an Arrow [`ArrowSchema`], preserving untouched carried fields (and
+    /// untouched carried struct subfields) from `input_schema` verbatim so
+    /// Arrow-only types such as `Utf8View` / `BinaryView` are not lossily
+    /// downgraded to `Utf8` / `Binary` during Lance `Field` round-tripping.
+    pub(crate) fn output_arrow_schema(
+        dataset_schema: &Schema,
+        input_schema: &ArrowSchema,
+        projection: &Projection,
+        lance_output_schema: &Schema,
+    ) -> ArrowSchema {
+        let arrow_schema = ArrowSchema::from(lance_output_schema);
+        let fields: Vec<ArrowFieldRef> = arrow_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(idx, out_field)| {
+                if let Some(in_field) = input_schema.fields().get(idx)
+                    && in_field.name() == out_field.name()
+                {
+                    let projected_field = dataset_schema
+                        .field(in_field.name())
+                        .and_then(|ds_field| ds_field.apply_projection(projection));
+                    Self::preserve_carried_arrow_field(
+                        in_field,
+                        out_field,
+                        projected_field.as_ref(),
+                    )
+                } else {
+                    out_field.clone()
+                }
+            })
+            .collect();
+        ArrowSchema::new_with_metadata(fields, arrow_schema.metadata().clone())
     }
 
     /// Get the dataset.
@@ -2021,5 +2188,73 @@ mod tests {
             "nonexistent fragment open must return error"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_output_arrow_schema_preserves_carried_view_in_partial_list_struct_projection() {
+        let dataset_arrow = ArrowSchema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("label", DataType::Utf8, true),
+                    Field::new("extra", DataType::Int32, true),
+                ])),
+                true,
+            ))),
+            true,
+        )]);
+        let dataset_schema = Schema::try_from(&dataset_arrow).unwrap();
+
+        let carried_label = Field::new("label", DataType::Utf8View, true).with_metadata(
+            HashMap::from([("lance:field_id".to_string(), "2".to_string())]),
+        );
+        let input_schema = ArrowSchema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Struct(Fields::from(vec![carried_label.clone()])),
+                true,
+            ))),
+            true,
+        )]);
+
+        let requested_arrow = ArrowSchema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Struct(Fields::from(vec![Field::new(
+                    "extra",
+                    DataType::Int32,
+                    true,
+                )])),
+                true,
+            ))),
+            true,
+        )]);
+        let requested_schema = Schema::try_from(&requested_arrow).unwrap();
+        let projection =
+            Projection::from_schema(Arc::new(dataset_schema.clone()), &requested_schema).unwrap();
+
+        let lance_output =
+            TakeExec::calculate_output_schema(&dataset_schema, &input_schema, &projection);
+        let out_arrow = TakeExec::output_arrow_schema(
+            &dataset_schema,
+            &input_schema,
+            &projection,
+            &lance_output,
+        );
+
+        let items = out_arrow.field_with_name("items").unwrap();
+        let DataType::List(item_field) = items.data_type() else {
+            panic!("expected List, got {:?}", items.data_type());
+        };
+        let DataType::Struct(children) = item_field.data_type() else {
+            panic!("expected Struct item, got {:?}", item_field.data_type());
+        };
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].as_ref(), &carried_label);
+        assert_eq!(children[1].name(), "extra");
+        assert_eq!(children[1].data_type(), &DataType::Int32);
     }
 }
