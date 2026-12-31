@@ -35,6 +35,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
+import java.util.ConcurrentModificationException;
+import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Optional;
@@ -240,6 +242,29 @@ public class JNITest {
     JniTestHelper.parseLongs(longs);
     assertEquals(longs, JniCollections.boxLongs(JniCollections.unboxLongs(longs)));
     JniTestHelper.parseLongs(List.of());
+  }
+
+  @Test
+  public void testUnboxingRejectsShrinkingLists() {
+    class ShrinkingList<T> extends LinkedList<T> {
+      ShrinkingList(List<T> values) {
+        super(values);
+      }
+
+      @Override
+      public Iterator<T> iterator() {
+        // Simulate a removal between sizing the array and starting iteration.
+        removeLast();
+        return super.iterator();
+      }
+    }
+
+    assertThrows(
+        ConcurrentModificationException.class,
+        () -> JniTestHelper.parseInts(new ShrinkingList<>(List.of(7, 9))));
+    assertThrows(
+        ConcurrentModificationException.class,
+        () -> JniTestHelper.parseLongs(new ShrinkingList<>(List.of(7L, 9L))));
   }
 
   @Test
