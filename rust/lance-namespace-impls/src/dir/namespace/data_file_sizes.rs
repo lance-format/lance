@@ -9,9 +9,10 @@ use lance_core::{Error, Result};
 /// the snapshot's fragments, including file metadata and any bytes retained
 /// for dropped columns.
 pub(super) async fn total(dataset: &Dataset) -> Result<i64> {
+    let resolved_fragments = dataset.load_all_fragments().await?;
     let mut total_bytes = 0u128;
     let mut size_lookups = Vec::new();
-    for fragment in dataset.iter_fragments() {
+    for fragment in resolved_fragments.iter() {
         for file in fragment.referenced_lance_files() {
             if let Some(size) = file.file_size_bytes.get() {
                 total_bytes += u128::from(size.get());

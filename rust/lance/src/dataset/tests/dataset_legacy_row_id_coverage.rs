@@ -39,6 +39,7 @@ use roaring::RoaringBitmap;
 
 use super::dataset_overlay_index_masking::commit_overlay;
 use crate::datafusion::lookup_index::load_lookup_index;
+use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::retrieval::{CheckedIndexedBm25, resolve_fts_target};
 use crate::dataset::scanner::{QueryFilter, ScalarIndexPolicy};
@@ -3049,15 +3050,15 @@ async fn test_legacy_v0_live_data_overlay_vs_prior_corruption() {
 
 /// Verifies the Step 5 history-budget boundary for ENT-5367 / ENT-5368:
 /// 1. A healthy unrelated-column `UPDATE` beyond the 64-version lookup budget
-///    fails closed on reads (exact query parity) WITHOUT setting
-///    `confirmed_damaged` or triggering an automatic 0-new-row
+///    is proven safe by its clean pre-image, so it keeps its coverage, never
+///    sets `confirmed_damaged`, and triggers no automatic 0-new-row
 ///    `optimize_indices()` rebuild (preventing an unnecessary
 ///    `FLAG_ROW_ADDR_INDICES` writer fence against older Spark writers).
 /// 2. In contrast, a real unsafe indexed-column `UPDATE` beyond the 64-version
 ///    lookup budget IS caught by direct probe (`confirmed_damaged == true`) and
 ///    repaired by `optimize_indices()` with 0 new rows.
 #[tokio::test]
-async fn test_history_budget_boundary_separates_query_fallback_from_auto_repair() {
+async fn test_history_budget_boundary_separates_safe_update_from_auto_repair() {
     let n = 20i32;
     let ids: Vec<i32> = (0..n).collect();
     let ks: Vec<i32> = (0..n).collect();
@@ -3106,16 +3107,16 @@ async fn test_history_budget_boundary_separates_query_fallback_from_auto_repair(
         .as_ref()
         .clone();
 
-    // Reads stay 100% exact via conservative fallback, while `confirmed_damaged`
-    // stays false so `optimize_indices()` is a strict no-op (no writer fence).
+    // The update's clean pre-image proves it safe without the walk, so nothing
+    // is withdrawn and `optimize_indices()` is a strict no-op (no writer fence).
     assert_filter_parity(&after_unrelated, &["k = 0", "k != 0", "k = 5", "g = 42"]).await;
     let staleness = after_unrelated
         .legacy_row_id_scalar_staleness("k_idx")
         .await
         .unwrap();
     assert!(
-        staleness.values().all(|s| !s.confirmed_damaged),
-        "unverified healthy unrelated update beyond budget must NOT set confirmed_damaged"
+        staleness.is_empty(),
+        "healthy unrelated update beyond budget must keep its coverage: {staleness:?}"
     );
     let plan = plan_optimize_indices(&after_unrelated, &OptimizeOptions::default())
         .await
@@ -3464,7 +3465,9 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
 
     // 3. Stopped safety proof (`Step5VersionClass::Unverified` via genuinely
     //    missing transaction history — neither external `.txn` nor inline
-    //    `transaction_section`) followed by an unrelated-column `UPDATE`:
+    //    `transaction_section`) followed by two unrelated-column `UPDATE`s of
+    //    the same row. The second update's pre-image already carries the first
+    //    update's version, so it cannot be proven safe on its own:
     {
         let dir = TempStrDir::default();
         let mut ds = Dataset::write(
@@ -3505,6 +3508,19 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
             "precondition: version {missing_tx_ver} must have genuinely missing transaction history"
         );
 
+        let ds = UpdateBuilder::new(Arc::new(ds))
+            .update_where("id = 0")
+            .unwrap()
+            .set("g", "76")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
         let mut updated = UpdateBuilder::new(Arc::new(ds))
             .update_where("id = 0")
             .unwrap()
@@ -4115,4 +4131,112 @@ async fn test_spark_empty_field_list_update_unrelated_vs_indexed_no_false_fence(
         assert!(ds.load_indices_by_name("k_idx").await.unwrap()[0].results_are_row_addrs());
         assert_filter_parity(&ds, &["k = 999", "k = 0", "k != 999", "k != 0"]).await;
     }
+}
+
+async fn append_and_cleanup_history(ds: &mut Dataset) {
+    let batch = make_kv_batch(&[100], &[100], &[100], &["unrelated words"]);
+    ds.append(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        Some(srid_write_params(1000)),
+    )
+    .await
+    .unwrap();
+    let policy = CleanupPolicyBuilder::default()
+        .retain_n_versions(ds, 1)
+        .await
+        .unwrap()
+        .build();
+    ds.cleanup(policy).execute().await.unwrap();
+}
+
+async fn update_g(ds: Dataset, predicate: &str) -> Dataset {
+    UpdateBuilder::new(Arc::new(ds))
+        .update_where(predicate)
+        .unwrap()
+        .set("g", "42")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone()
+}
+
+async fn fts_ids(ds: &Dataset, fast_search: bool) -> Vec<i32> {
+    let mut scan = ds.scan();
+    if fast_search {
+        scan.fast_search();
+    }
+    let batch = scan
+        .full_text_search(FullTextSearchQuery::new("blue".into()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+/// An unrelated-column update after version cleanup removed the commits
+/// between the legacy Inverted build and the update must keep its moved rows
+/// covered; an earlier indexed-column change hidden by that cleanup must still
+/// withdraw them.
+#[tokio::test]
+async fn test_legacy_inverted_unrelated_update_after_history_cleanup() {
+    let texts = ["blue sky", "red blue car", "green leaf"];
+    let params = InvertedIndexParams::default();
+
+    let dir = TempStrDir::default();
+    let (mut ds, _) = build_srid_with_legacy_inverted_index(
+        std::path::Path::new(dir.as_str()),
+        &texts,
+        1000,
+        &params,
+    )
+    .await;
+    append_and_cleanup_history(&mut ds).await;
+    let ds = update_g(ds, "id = 1").await;
+    let staleness = ds.legacy_row_id_scalar_staleness("text_idx").await.unwrap();
+    assert!(
+        staleness.values().all(|s| s.is_clean()),
+        "unrelated-column update must not withdraw coverage: {staleness:?}"
+    );
+    assert_eq!(fts_ids(&ds, true).await, vec![0, 1]);
+    assert_eq!(fts_ids(&ds, false).await, vec![0, 1]);
+
+    // The indexed-column change at the cleaned-up version is masked in
+    // `last_updated_at` by the later unrelated update, but the pre-image still
+    // shows it.
+    let dir = TempStrDir::default();
+    let (mut ds, build_version) = build_srid_with_legacy_inverted_index(
+        std::path::Path::new(dir.as_str()),
+        &texts,
+        1000,
+        &params,
+    )
+    .await;
+    apply_legacy_spark_empty_field_update(
+        std::path::Path::new(dir.as_str()),
+        &mut ds,
+        "text_idx",
+        build_version,
+        "id = 1",
+        "text",
+        "'red car'",
+    )
+    .await;
+    append_and_cleanup_history(&mut ds).await;
+    let ds = update_g(ds, "id = 1").await;
+    let staleness = ds.legacy_row_id_scalar_staleness("text_idx").await.unwrap();
+    assert!(
+        staleness
+            .values()
+            .any(|s| !s.withdrawn_fragments.is_empty()),
+        "hidden indexed-column change must keep the moved rows withdrawn"
+    );
+    assert_eq!(fts_ids(&ds, false).await, vec![0]);
 }
