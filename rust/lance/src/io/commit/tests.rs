@@ -19,12 +19,12 @@ use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::{IndexType, metrics::NoOpMetricsCollector};
 use lance_io::object_writer::WriteResult;
+use lance_io::storage::{Path, Storage};
 use lance_linalg::distance::MetricType;
-use lance_table::format::{IndexMetadata, pb};
-use lance_table::io::commit::write_manifest_file_to_path;
+use lance_table::format::{IndexMetadata, Manifest, Transaction as InlineTransaction, pb};
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitLease, CommitLock, ManifestWriter, RenameCommitHandler,
-    UnsafeCommitHandler, commit_handler_from_url,
+    UnsafeCommitHandler, commit_handler_from_url, write_manifest_file_to_path,
 };
 use lance_table::transaction::{Operation, resolve_arrow_field_ids};
 use lance_table_runtime::commit::retry::DEFAULT_COMMIT_RETRY_TIMEOUT;
@@ -3635,16 +3635,9 @@ fn test_frag_reuse_rewrite_own_commit_comparison_uses_durable_form() {
     assert_eq!(read_back, pb::Transaction::try_from(&transaction).unwrap());
 }
 
-/// The manifest message of the file `dataset` was committed to, without
-/// its length prefix.
-async fn committed_manifest_message(dataset: &Dataset) -> Vec<u8> {
-    let location = dataset.manifest_location();
-    let file = dataset
-        .table_state
-        .storage
-        .read_one_all(&location.path)
-        .await
-        .unwrap();
+/// The protobuf message without its length prefix or file footer.
+async fn manifest_message_bytes(storage: &Storage, path: &Path) -> Vec<u8> {
+    let file = storage.read_one_all(path).await.unwrap();
     let footer = file.len() - 16;
     let pos = i64::from_le_bytes(file[footer..footer + 8].try_into().unwrap()) as usize;
     let len = u32::from_le_bytes(file[pos..pos + 4].try_into().unwrap()) as usize;
@@ -3652,14 +3645,78 @@ async fn committed_manifest_message(dataset: &Dataset) -> Vec<u8> {
     file[pos + 4..footer].to_vec()
 }
 
-/// The committed message is byte-identical to encoding the committed
-/// manifest from scratch.
+/// Write a manifest with the production Lance writer and return its raw
+/// protobuf message, without the length prefix or file footer.
+async fn manifest_message_from_writer(
+    manifest: &mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    transaction: Option<InlineTransaction>,
+) -> Vec<u8> {
+    let store = Storage::memory();
+    let path = Path::from("manifest");
+    write_manifest_file_to_path(&store, manifest, indices, &path, transaction)
+        .await
+        .unwrap();
+
+    manifest_message_bytes(&store, &path).await
+}
+
+/// The committed message decodes to the committed manifest and is
+/// byte-identical to both warm and cold production-writer encodings.
 async fn assert_committed_manifest_matches(dataset: &Dataset) {
-    use prost::Message;
+    let committed = manifest_message_bytes(
+        &dataset.table_state.storage,
+        &dataset.manifest_location().path,
+    )
+    .await;
+    assert_eq!(
+        pb::Manifest::decode(committed.as_slice()).unwrap(),
+        pb::Manifest::from(dataset.manifest.as_ref())
+    );
+
+    // do_write_manifest writes these sections before the manifest body, so a
+    // reproduction must pass the same values to keep their offsets identical.
+    let indices = if dataset.manifest.index_section.is_some() {
+        Some(
+            dataset
+                .table_state
+                .read_index_metadata(&dataset.manifest)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let transaction = if dataset.manifest.transaction_section.is_some() {
+        dataset
+            .read_transaction()
+            .await
+            .unwrap()
+            .map(|transaction| {
+                InlineTransaction::from(pb::Transaction::try_from(&transaction).unwrap())
+            })
+    } else {
+        None
+    };
+
+    let mut fresh = dataset.manifest.as_ref().clone();
+    // `take_encoded_fragments` is crate-private to `lance-table`. Making the
+    // cloned fragment list unique invalidates its cache's weak pointer, which
+    // gives this writer the same cold state without changing that API.
+    std::sync::Arc::make_mut(&mut fresh.fragments);
+
+    let fresh_message =
+        manifest_message_from_writer(&mut fresh, indices.clone(), transaction.clone()).await;
+    // The cold write populated the fragment cache on fresh.
+    let warm_message = manifest_message_from_writer(&mut fresh, indices, transaction).await;
 
     assert_eq!(
-        committed_manifest_message(dataset).await,
-        lance_table::format::pb::Manifest::from(dataset.manifest.as_ref()).encode_to_vec()
+        committed, fresh_message,
+        "the committed manifest must match a cold production-writer encoding"
+    );
+    assert_eq!(
+        warm_message, fresh_message,
+        "cached fragment bytes must not change production-writer output"
     );
 }
 
@@ -3737,6 +3794,22 @@ async fn test_commit_manifests_match_fresh_encoding() {
     assert_committed_manifest_matches(&dataset).await;
 
     assert_eq!(dataset.count_rows(None).await.unwrap(), 24);
+
+    // An indexed commit exercises the offsets after the writer emits both
+    // the index and inline transaction sections.
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(dataset.manifest.index_section.is_some());
+    assert!(dataset.manifest.transaction_section.is_some());
+    assert_committed_manifest_matches(&dataset).await;
 }
 /// Cleanup must re-read the latest manifest and keep a directory it
 /// references, even when the caller claims the directory was minted by

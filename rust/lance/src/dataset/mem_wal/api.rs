@@ -2811,6 +2811,17 @@ mod tests {
             first, second,
             "a re-initialized MemWAL reused its predecessor's directory"
         );
+
+        let storage = dataset.storage(None).await.unwrap();
+        assert_eq!(
+            lance_index::mem_wal::read_mem_wal_index_details(
+                storage.as_ref(),
+                dataset.manifest_location(),
+            )
+            .await
+            .unwrap(),
+            dataset.mem_wal_index_details().await.unwrap()
+        );
     }
 
     #[tokio::test]

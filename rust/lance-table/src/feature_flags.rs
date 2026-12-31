@@ -296,7 +296,24 @@ pub enum CoveringContract {
 impl CoveringContract {
     /// The contract `manifest`'s index section uses.
     pub fn of(manifest: &Manifest) -> Self {
-        if manifest.reader_feature_flags & FLAG_INDEPENDENT_COVERING_FIELDS != 0 {
+        Self::from_reader_flags(manifest.reader_feature_flags)
+    }
+
+    /// The contract selected by a manifest's reader feature flags.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::{
+    ///     CoveringContract, FLAG_INDEPENDENT_COVERING_FIELDS,
+    /// };
+    ///
+    /// assert_eq!(CoveringContract::from_reader_flags(0), CoveringContract::Suffix);
+    /// assert_eq!(
+    ///     CoveringContract::from_reader_flags(FLAG_INDEPENDENT_COVERING_FIELDS),
+    ///     CoveringContract::Independent
+    /// );
+    /// ```
+    pub fn from_reader_flags(reader_flags: u64) -> Self {
+        if reader_flags & FLAG_INDEPENDENT_COVERING_FIELDS != 0 {
             Self::Independent
         } else {
             Self::Suffix
@@ -1066,12 +1083,26 @@ fn ensure_supported_flags(flags: u64, message: &str) -> Result<()> {
 pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
     validate_paired_feature_flags(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
+    ensure_supported_reader_flags(manifest.reader_feature_flags)?;
+    validate_decimal32_and_decimal64_manifest(manifest)
+}
+
+/// Check only the reader requirements of an already opened table.
+///
+/// ```
+/// use lance_table::feature_flags::{
+///     ensure_supported_reader_flags, FLAG_TABLE_CONFIG, FLAG_UNKNOWN,
+/// };
+///
+/// assert!(ensure_supported_reader_flags(FLAG_TABLE_CONFIG).is_ok());
+/// assert!(ensure_supported_reader_flags(FLAG_TABLE_CONFIG | FLAG_UNKNOWN).is_err());
+/// ```
+pub fn ensure_supported_reader_flags(reader_flags: u64) -> Result<()> {
     ensure_supported_flags(
-        manifest.reader_feature_flags,
+        reader_flags,
         "This dataset cannot be read by this version of Lance. Please upgrade \
          Lance to read this dataset.",
-    )?;
-    validate_decimal32_and_decimal64_manifest(manifest)
+    )
 }
 
 /// Check only the writer requirements of an already opened table before staging data.
@@ -1156,36 +1187,44 @@ pub fn has_deprecated_v2_feature_flag(writer_flags: u64) -> bool {
     writer_flags & FLAG_USE_V2_FORMAT_DEPRECATED != 0
 }
 
-/// Refuse a manifest whose paired reader and writer capability bits disagree.
+/// Refuse feature words whose paired reader and writer capability bits disagree.
 ///
 /// One word set and the other not is neither mode: it would let a legacy reader
 /// or a legacy writer through on a table where the other half is enforcing. The
 /// commit path refuses to *produce* this, so seeing it on read means the
-/// manifest was written by something that did not.
-pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
-    if manifest.table_uuid.is_some_and(|uuid| uuid.is_nil())
-        || manifest.table_uuid.is_some() != (manifest.writer_feature_flags & FLAG_TABLE_UUID != 0)
-        || manifest.reader_feature_flags & FLAG_TABLE_UUID != 0
-    {
+/// manifest was written by something that did not. This validates only the
+/// feature words; it cannot validate whether the writer's table UUID metadata
+/// is present, which is checked by [`validate_paired_feature_flags`].
+///
+/// ```
+/// use lance_table::feature_flags::{
+///     validate_paired_feature_flag_words, FLAG_MIXED_DATA_FILE_VERSIONS,
+/// };
+///
+/// assert!(validate_paired_feature_flag_words(
+///     FLAG_MIXED_DATA_FILE_VERSIONS,
+///     FLAG_MIXED_DATA_FILE_VERSIONS,
+/// )
+/// .is_ok());
+/// assert!(validate_paired_feature_flag_words(FLAG_MIXED_DATA_FILE_VERSIONS, 0).is_err());
+/// ```
+pub fn validate_paired_feature_flag_words(reader_flags: u64, writer_flags: u64) -> Result<()> {
+    if reader_flags & FLAG_TABLE_UUID != 0 {
         return Err(Error::corrupt_file_named(
             "manifest",
             "A non-nil table_uuid and its writer flag must occur together, without a reader flag",
         ));
     }
-    if (manifest.reader_feature_flags ^ manifest.writer_feature_flags) & FLAG_FRAGMENT_REUSE_INDEX
-        != 0
-    {
+    if (reader_flags ^ writer_flags) & FLAG_FRAGMENT_REUSE_INDEX != 0 {
         return Err(Error::corrupt_file_named(
             "manifest",
             "FRI requires both reader and writer feature flags",
         ));
     }
 
-    if (manifest.reader_feature_flags | manifest.writer_feature_flags)
-        & FLAG_INDEPENDENT_COVERING_FIELDS
-        != 0
-        && (manifest.reader_feature_flags & COVERING_FLAGS != COVERING_FLAGS
-            || manifest.writer_feature_flags & COVERING_FLAGS != COVERING_FLAGS)
+    if (reader_flags | writer_flags) & FLAG_INDEPENDENT_COVERING_FIELDS != 0
+        && (reader_flags & COVERING_FLAGS != COVERING_FLAGS
+            || writer_flags & COVERING_FLAGS != COVERING_FLAGS)
     {
         return Err(Error::corrupt_file_named(
             "manifest",
@@ -1202,8 +1241,8 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
         (FLAG_DECIMAL32_AND_DECIMAL64, "Decimal32/Decimal64"),
         (FLAG_INDEX_FEATURE_FLAGS, "index segment feature flag"),
     ] {
-        let reader = manifest.reader_feature_flags & flag != 0;
-        let writer = manifest.writer_feature_flags & flag != 0;
+        let reader = reader_flags & flag != 0;
+        let writer = writer_flags & flag != 0;
         if reader != writer {
             return Err(Error::corrupt_file_named(
                 "manifest",
@@ -1213,12 +1252,34 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
             ));
         }
     }
-    if manifest.reader_feature_flags & FLAG_DELETION_FILE_PATHS != 0
-        && manifest.writer_feature_flags & FLAG_DELETION_FILE_PATHS == 0
+    if reader_flags & FLAG_DELETION_FILE_PATHS != 0 && writer_flags & FLAG_DELETION_FILE_PATHS == 0
     {
         return Err(Error::corrupt_file_named(
             "manifest",
             "Manifest has the deletion file paths reader feature bit set without the writer feature bit",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a manifest whose paired reader and writer capability bits disagree,
+/// whose capability words use an invalid shape, or whose table UUID metadata
+/// does not match its writer feature bit.
+///
+/// This combines [`validate_paired_feature_flag_words`] with the
+/// manifest-level table UUID checks that cannot be performed from the words
+/// alone.
+pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
+    validate_paired_feature_flag_words(
+        manifest.reader_feature_flags,
+        manifest.writer_feature_flags,
+    )?;
+    if manifest.table_uuid.is_some_and(|uuid| uuid.is_nil())
+        || manifest.table_uuid.is_some() != (manifest.writer_feature_flags & FLAG_TABLE_UUID != 0)
+    {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "A non-nil table_uuid and its writer flag must occur together, without a reader flag",
         ));
     }
     Ok(())
@@ -1284,6 +1345,54 @@ mod tests {
             assert!(matches!(error, Error::CorruptFile { .. }));
             assert!(error.to_string().contains("table_uuid"));
         }
+    }
+
+    #[rstest::rstest]
+    #[case::table_uuid_reader(FLAG_TABLE_UUID, 0, "table_uuid")]
+    #[case::table_uuid_both(FLAG_TABLE_UUID, FLAG_TABLE_UUID, "table_uuid")]
+    #[case::fragment_reuse_reader(FLAG_FRAGMENT_REUSE_INDEX, 0, "FRI")]
+    #[case::fragment_reuse_writer(0, FLAG_FRAGMENT_REUSE_INDEX, "FRI")]
+    #[case::covering_missing_base(
+        FLAG_INDEPENDENT_COVERING_FIELDS,
+        FLAG_INDEPENDENT_COVERING_FIELDS,
+        "Independent covering"
+    )]
+    #[case::covering_reader(COVERING_FLAGS, FLAG_COVERED_INDEX_METADATA, "Independent covering")]
+    #[case::covering_writer(FLAG_COVERED_INDEX_METADATA, COVERING_FLAGS, "Independent covering")]
+    #[case::mixed_versions_reader(FLAG_MIXED_DATA_FILE_VERSIONS, 0, "mixed data-file-version")]
+    #[case::mixed_versions_writer(0, FLAG_MIXED_DATA_FILE_VERSIONS, "mixed data-file-version")]
+    #[case::managed_blobs_reader(FLAG_MANAGED_BLOBS, 0, "Managed Blob")]
+    #[case::managed_blobs_writer(0, FLAG_MANAGED_BLOBS, "Managed Blob")]
+    #[case::zone_write_seeds_reader(FLAG_ZONE_WRITE_SEEDS, 0, "zone write seed")]
+    #[case::zone_write_seeds_writer(0, FLAG_ZONE_WRITE_SEEDS, "zone write seed")]
+    #[case::local_fragment_aliases_reader(FLAG_LOCAL_FRAGMENT_ALIASES, 0, "local fragment aliases")]
+    #[case::local_fragment_aliases_writer(0, FLAG_LOCAL_FRAGMENT_ALIASES, "local fragment aliases")]
+    #[case::decimal_reader(FLAG_DECIMAL32_AND_DECIMAL64, 0, "Decimal32/Decimal64")]
+    #[case::decimal_writer(0, FLAG_DECIMAL32_AND_DECIMAL64, "Decimal32/Decimal64")]
+    #[case::index_feature_flags_reader(FLAG_INDEX_FEATURE_FLAGS, 0, "index segment feature flag")]
+    #[case::index_feature_flags_writer(0, FLAG_INDEX_FEATURE_FLAGS, "index segment feature flag")]
+    #[case::deletion_file_paths_reader(FLAG_DELETION_FILE_PATHS, 0, "deletion file paths")]
+    fn test_validate_paired_feature_flag_words_rejects_missing_or_disallowed_words(
+        #[case] reader_flags: u64,
+        #[case] writer_flags: u64,
+        #[case] message: &str,
+    ) {
+        let error = validate_paired_feature_flag_words(reader_flags, writer_flags).unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::fragment_reuse(FLAG_FRAGMENT_REUSE_INDEX)]
+    #[case::covering(COVERING_FLAGS)]
+    #[case::mixed_versions(FLAG_MIXED_DATA_FILE_VERSIONS)]
+    #[case::managed_blobs(FLAG_MANAGED_BLOBS)]
+    #[case::zone_write_seeds(FLAG_ZONE_WRITE_SEEDS)]
+    #[case::local_fragment_aliases(FLAG_LOCAL_FRAGMENT_ALIASES)]
+    #[case::decimal(FLAG_DECIMAL32_AND_DECIMAL64)]
+    #[case::index_feature_flags(FLAG_INDEX_FEATURE_FLAGS)]
+    fn test_validate_paired_feature_flag_words_accepts_matching_words(#[case] flag: u64) {
+        validate_paired_feature_flag_words(flag, flag).unwrap();
     }
 
     #[rstest::rstest]

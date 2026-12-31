@@ -6078,7 +6078,13 @@ async fn apply_and_check(
     assert_eq!(cached_fragment_ids(&next), expected_reused);
 
     let written = write_manifest_message(&mut next).await;
-    assert_eq!(written, pb::Manifest::from(&next).encode_to_vec());
+    assert_eq!(
+        pb::Manifest::decode(written.as_slice()).unwrap(),
+        pb::Manifest::from(&next)
+    );
+    let mut cold = next.clone();
+    cold.take_encoded_fragments();
+    assert_eq!(written, write_manifest_message(&mut cold).await);
     next
 }
 
@@ -6101,9 +6107,10 @@ async fn test_build_manifest_reuses_encoded_bytes_of_unchanged_fragments() {
     // Cold start: nothing is cached, so every fragment is encoded.
     let mut manifest = manifest_with_sized_fragments(0..6);
     assert!(manifest.encoded_fragments().is_none());
+    let written = write_manifest_message(&mut manifest).await;
     assert_eq!(
-        write_manifest_message(&mut manifest).await,
-        pb::Manifest::from(&manifest).encode_to_vec()
+        pb::Manifest::decode(written.as_slice()).unwrap(),
+        pb::Manifest::from(&manifest)
     );
     assert_eq!(cached_fragment_ids(&manifest), (0..6).collect::<Vec<_>>());
 

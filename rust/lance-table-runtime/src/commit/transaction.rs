@@ -19,7 +19,7 @@ use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme,
     uses_version_hint,
 };
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::{read_manifest, read_manifest_index_metadata_selective};
 use lance_table::transaction::action::{Action, ApplyError, Footprint};
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
@@ -450,31 +450,22 @@ async fn cleanup_minted_index_dirs(dataset: &Table, storage: &Storage, candidate
     // Read without touching the dataset caches: loading a manifest through
     // `Table` also decodes its inline transaction into the session cache,
     // which would replace the caller's in-memory transaction for that version.
-    let manifest = match read_manifest(&dataset.state.storage, &location.path, location.size).await
-    {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            log::warn!(
-                "Failed to read the latest manifest while reclaiming index directories from a \
-                 failed commit; leaving them for GC: {error}"
-            );
-            return;
-        }
-    };
-    let referenced = match read_manifest_indexes(&dataset.state.storage, &location, &manifest).await
-    {
-        Ok(indices) => indices
-            .into_iter()
-            .map(|index| index.uuid)
-            .collect::<HashSet<_>>(),
-        Err(error) => {
-            log::warn!(
-                "Failed to read the index list of the latest manifest while reclaiming index \
+    let referenced =
+        match read_manifest_index_metadata_selective(&dataset.state.storage, &location, |_| false)
+            .await
+        {
+            Ok(indices) => indices
+                .into_iter()
+                .map(|index| index.summary.uuid)
+                .collect::<HashSet<_>>(),
+            Err(error) => {
+                log::warn!(
+                    "Failed to read the index list of the latest manifest while reclaiming index \
                  directories from a failed commit; leaving them for GC: {error}"
-            );
-            return;
-        }
-    };
+                );
+                return;
+            }
+        };
     for uuid in candidates.difference(&referenced) {
         let path = dataset.indices_dir().join(uuid.to_string());
         // A missing directory is the normal case: a fragment reuse entry, for
@@ -1851,10 +1842,12 @@ mod tests {
     use super::*;
     use crate::CommitBuilder;
     use crate::test_util::test_commit_table;
+    use lance_table::io::commit::write_manifest_file_to_path;
     use lance_table::transaction::RewrittenIndex;
     use lance_table::transaction::action::{
         AddClustering, AlterField, CompositeOperation, FieldRef, UserStep,
     };
+    use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
     use roaring::RoaringBitmap;
     #[rstest::rstest]
     #[tokio::test]
@@ -2036,6 +2029,73 @@ mod tests {
         assert_eq!(minted_index_uuids(&operation), vec![created]);
 
         assert!(minted_index_uuids(&Operation::Append { fragments: vec![] }).is_empty());
+    }
+
+    fn corrupt_index_section_wire_type(bytes: &mut [u8]) {
+        let footer = bytes.len() - 16;
+        let manifest_pos =
+            u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap()) as usize;
+        let mut wire = &bytes[manifest_pos + 4..footer];
+        while !wire.is_empty() {
+            let key_start = footer - wire.len();
+            let (tag, kind) = decode_key(&mut wire).unwrap();
+            if tag == 6 {
+                assert_eq!(kind, WireType::Varint);
+                assert_eq!(decode_varint(&mut wire).unwrap(), 0);
+                assert_eq!(footer - wire.len(), key_start + 2);
+                // Keep the replacement the same width as `0x30 0x00` so
+                // a scanner that skips the bad tag can still scan the rest.
+                bytes[key_start] = (6 << 3) | 2;
+                return;
+            }
+            skip_field(kind, tag, &mut wire, DecodeContext::default()).unwrap();
+        }
+        panic!("manifest has no index section field");
+    }
+
+    #[tokio::test]
+    async fn cleanup_minted_index_dirs_leaves_candidates_when_index_tag_has_wrong_wire_type() {
+        let table = test_commit_table(2, 1).await;
+        let storage = table.state.storage.clone();
+        let manifest_path = table.manifest_location().path.clone();
+        let candidate = Uuid::new_v4();
+        let mut manifest = table.manifest().clone();
+        write_manifest_file_to_path(
+            &storage,
+            &mut manifest,
+            Some(vec![test_index_metadata(candidate, None)]),
+            &manifest_path,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut manifest_bytes = storage.read_one_all(&manifest_path).await.unwrap().to_vec();
+        corrupt_index_section_wire_type(&mut manifest_bytes);
+        storage.put(&manifest_path, &manifest_bytes).await.unwrap();
+        let location = table
+            .state
+            .commit_handler
+            .resolve_latest_location(&table.state.base, &storage)
+            .await
+            .unwrap();
+        assert_eq!(location.path, manifest_path);
+        let error = read_manifest_index_metadata_selective(&storage, &location, |_| false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+        assert!(error.to_string().contains("manifest field 6"), "{error}");
+
+        let index_file = table
+            .indices_dir()
+            .join(candidate.to_string())
+            .join("index.bin");
+        storage.put(&index_file, b"index").await.unwrap();
+        assert!(storage.exists(&index_file).await.unwrap());
+
+        cleanup_minted_index_dirs(&table, &storage, &HashSet::from([candidate])).await;
+
+        assert!(storage.exists(&index_file).await.unwrap());
     }
 
     fn submitted() -> Transaction {
