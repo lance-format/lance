@@ -1114,9 +1114,10 @@ impl<'a> TableView<'a> {
     /// Count live rows in this snapshot.
     pub async fn count_rows(&self) -> Result<usize> {
         let trust_metadata = self.manifest.writer_version.is_some();
+        let fragments = self.load_all_fragments().await?;
         let mut num_rows = 0;
         let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
+        for fragment in fragments.iter() {
             if trust_metadata
                 && !fragment.files.is_empty()
                 && let Some(rows) = fragment.num_rows()
@@ -1144,9 +1145,10 @@ impl<'a> TableView<'a> {
 
     /// Count deleted rows in this snapshot.
     pub async fn count_deleted_rows(&self) -> Result<usize> {
+        let fragments = self.load_all_fragments().await?;
         let mut deleted_rows = 0;
         let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
+        for fragment in fragments.iter() {
             match &fragment.deletion_file {
                 None => {}
                 Some(DeletionFile {
