@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use arrow_array::{cast::AsArray, types::UInt64Type};
@@ -127,15 +126,14 @@ async fn eligible_live_rows(
     covered: &RoaringBitmap,
     stale: &HashMap<u32, RoaringBitmap>,
 ) -> Result<HashMap<u32, RoaringBitmap>> {
-    let ids: Vec<u64> = covered.iter().map(u64::from).collect();
-    let fragments = dataset.load_fragments(&ids).await?;
+    let fragments = dataset.load_all_fragments().await?;
     let mut scanner = dataset.scan();
     scanner
         .with_fragments(
             fragments
-                .into_iter()
-                .flatten()
-                .map(Cow::into_owned)
+                .iter()
+                .filter(|fragment| covered.contains(fragment.id as u32))
+                .cloned()
                 .collect(),
         )
         .with_row_address()

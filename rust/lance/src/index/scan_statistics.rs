@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::Arc;
@@ -664,7 +665,7 @@ async fn collect_manifest_statistics(
     } else {
         None
     };
-    let current = &snapshot.live_fragments;
+    let current = snapshot.live_fragments.as_ref();
     for stored in segments {
         let segment_context = format!("{context}, segment {}", stored.uuid);
         let configuration = recorded_configuration(stored)
@@ -1310,7 +1311,7 @@ type DataFiles<'a> = HashMap<DataFileKey<'a>, (&'a DataFile, Option<u64>)>;
 
 struct SnapshotFacts<'a> {
     fragments: FragmentFacts<'a>,
-    live_fragments: RoaringBitmap,
+    live_fragments: Cow<'a, RoaringBitmap>,
     overlaid: HashMap<u32, &'a Fragment>,
     rows: Rows,
     data_bytes: Option<u64>,
@@ -1319,7 +1320,7 @@ struct SnapshotFacts<'a> {
 
 impl<'a> SnapshotFacts<'a> {
     async fn new(
-        dataset: &Dataset,
+        dataset: &'a Dataset,
         all_fragments: &'a [Fragment],
         resolve_sizes: bool,
     ) -> Result<Self> {
@@ -1338,7 +1339,7 @@ impl<'a> SnapshotFacts<'a> {
         )?;
         Ok(Self {
             fragments,
-            live_fragments: current.into_owned(),
+            live_fragments: current,
             overlaid: overlaid_fragments(all_fragments),
             rows,
             data_bytes,
