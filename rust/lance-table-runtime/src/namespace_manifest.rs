@@ -869,15 +869,40 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
             )
         })?;
 
+        // Detached versions preserve their bit pattern through the signed wire type.
+        if version_info.version as u64 != version {
+            return Err(Error::invalid_input(format!(
+                "Namespace returned version {} instead of requested version {version} for table {:?}",
+                version_info.version, self.table_id
+            )));
+        }
+        let path = Path::parse(&version_info.manifest_path).map_err(|e| {
+            Error::invalid_input(format!(
+                "Invalid manifest path '{}': {}",
+                version_info.manifest_path, e
+            ))
+        })?;
+        if path.filename().is_none() {
+            return Err(Error::invalid_input(format!(
+                "Invalid manifest path '{}' for version {version}: expected a filename",
+                version_info.manifest_path
+            )));
+        }
+        let size = version_info
+            .manifest_size
+            .map(|size| {
+                u64::try_from(size).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "Namespace returned negative manifest size {size} for version {version} at {path}"
+                    ))
+                })
+            })
+            .transpose()?;
+
         Ok(ManifestLocation {
-            version: version_info.version as u64,
-            path: Path::parse(&version_info.manifest_path).map_err(|e| {
-                lance_core::Error::invalid_input(format!(
-                    "Invalid manifest path '{}': {}",
-                    version_info.manifest_path, e
-                ))
-            })?,
-            size: version_info.manifest_size.map(|s| s as u64),
+            version,
+            path,
+            size,
             naming_scheme,
             e_tag: version_info.e_tag,
             identity: None,
@@ -916,7 +941,130 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lance_namespace::models::{DescribeTableVersionResponse, ListTableVersionsResponse};
+    use lance_namespace::models::{
+        CreateTableVersionResponse, DescribeTableVersionResponse, ListTableVersionsResponse,
+    };
+
+    #[derive(Debug)]
+    struct CreateVersionNamespace {
+        requested_version: u64,
+        record: TableVersion,
+    }
+
+    #[async_trait]
+    impl LanceNamespace for CreateVersionNamespace {
+        fn namespace_id(&self) -> String {
+            "create-version".into()
+        }
+
+        async fn create_table_version(
+            &self,
+            request: CreateTableVersionRequest,
+        ) -> Result<CreateTableVersionResponse> {
+            assert_eq!(request.id, Some(vec!["t".to_string()]));
+            assert_eq!(request.version as u64, self.requested_version);
+            Ok(CreateTableVersionResponse {
+                version: Some(Box::new(self.record.clone())),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::zero_version(
+        1,
+        0,
+        "1.manifest",
+        Some(128),
+        ManifestNamingScheme::V1,
+        Some("version 0")
+    )]
+    #[case::other_version(
+        1,
+        999,
+        "1.manifest",
+        Some(128),
+        ManifestNamingScheme::V1,
+        Some("version 999")
+    )]
+    #[case::unexpected_detached(1, -2, "1.manifest", Some(128), ManifestNamingScheme::V1, Some("version -2"))]
+    #[case::empty_path(
+        1,
+        1,
+        "",
+        Some(128),
+        ManifestNamingScheme::V1,
+        Some("Invalid manifest path")
+    )]
+    #[case::root_path(
+        1,
+        1,
+        "/",
+        Some(128),
+        ManifestNamingScheme::V1,
+        Some("Invalid manifest path")
+    )]
+    #[case::negative_size(1, 1, "1.manifest", Some(-1), ManifestNamingScheme::V1, Some("negative manifest size -1"))]
+    #[case::negative_staging_size(1, 1, "1.manifest-temp", Some(-1), ManifestNamingScheme::V1, Some("negative manifest size -1"))]
+    #[case::unknown_size(1, 1, "1.manifest", None, ManifestNamingScheme::V1, None)]
+    #[case::zero_size(1, 1, "1.manifest", Some(0), ManifestNamingScheme::V1, None)]
+    #[case::v1(1, 1, "1.manifest", Some(128), ManifestNamingScheme::V1, None)]
+    #[case::v2(
+        1,
+        1,
+        "18446744073709551614.manifest",
+        Some(128),
+        ManifestNamingScheme::V2,
+        None
+    )]
+    #[case::detached(u64::MAX - 1, -2, "d18446744073709551614.manifest", Some(i64::MAX), ManifestNamingScheme::V2, None)]
+    #[tokio::test]
+    async fn put_validates_namespace_response(
+        #[case] version: u64,
+        #[case] returned_version: i64,
+        #[case] manifest_path: &str,
+        #[case] manifest_size: Option<i64>,
+        #[case] naming_scheme: ManifestNamingScheme,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let mut record = TableVersion::new(returned_version, manifest_path.into());
+        record.manifest_size = manifest_size;
+        record.e_tag = Some("committed-etag".into());
+        let base = Path::from("data/t.lance");
+        let store = LanceNamespaceExternalManifestStore::new(
+            Arc::new(CreateVersionNamespace {
+                requested_version: version,
+                record,
+            }),
+            vec!["t".into()],
+            base.clone(),
+        );
+        let result = store
+            .put(
+                &base,
+                version,
+                &base.child("staging.manifest-temp"),
+                128,
+                Some("staging-etag".into()),
+                &Storage::memory(),
+                naming_scheme,
+            )
+            .await;
+        if let Some(message) = expected_error {
+            let err = result.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(err.to_string().contains(message), "{err}");
+        } else {
+            let location = result.unwrap();
+            assert_eq!(location.version, version);
+            assert_eq!(location.path, Path::parse(manifest_path).unwrap());
+            assert_eq!(location.size, manifest_size.map(|size| size as u64));
+            assert_eq!(location.naming_scheme, naming_scheme);
+            assert_eq!(location.e_tag.as_deref(), Some("committed-etag"));
+            assert!(location.identity.is_none());
+            assert!(location.last_modified.is_none());
+        }
+    }
 
     #[rstest::rstest]
     #[case::s3("s3", "root", "aws_session_token")]
