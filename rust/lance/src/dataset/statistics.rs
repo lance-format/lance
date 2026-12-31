@@ -259,7 +259,8 @@ impl<'a> DatasetStatistics<'a> {
             };
             covered |= bitmap.clone();
         }
-        if !dataset.fragment_bitmap().as_ref().is_subset(&covered) {
+        let live_bitmap = dataset.load_fragment_bitmap().await?;
+        if !live_bitmap.as_ref().is_subset(&covered) {
             return Ok(None);
         }
 
@@ -267,13 +268,14 @@ impl<'a> DatasetStatistics<'a> {
         // outside that segment's summaries without the ZoneMap ever seeing it, so the fold
         // would no longer bound the live values. There is no way to widen the range without
         // reading the overlay, so report "unknown" instead.
-        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
+        let all_frags = dataset.load_all_fragments().await?;
+        let overlaid = overlaid_fragments(&all_frags);
         if !overlaid.is_empty() {
             let mut stale = RoaringBitmap::new();
             for idx in &segments {
                 collect_overlay_stale_frags(idx, &overlaid, &mut stale, dataset.schema())?;
             }
-            if !stale.is_disjoint(dataset.fragment_bitmap().as_ref()) {
+            if !stale.is_disjoint(live_bitmap.as_ref()) {
                 return Ok(None);
             }
         }
@@ -499,7 +501,9 @@ impl<'a> DatasetStatistics<'a> {
         // unioning them first would treat provisional or compacted addresses as
         // current dataset rows.
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
-        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
+        let live_bitmap = dataset.load_fragment_bitmap().await?;
+        let all_frags = dataset.load_all_fragments().await?;
+        let overlaid = overlaid_fragments(&all_frags);
         let mut values = Vec::new();
         let mut stored_rows = Vec::new();
         let mut stale_fragments = RoaringBitmap::new();
@@ -527,7 +531,7 @@ impl<'a> DatasetStatistics<'a> {
             };
             let stale = overlay_stale_fragments(dataset, idx, &overlaid)?;
             let withdrawn = withdrawn_fragments(
-                dataset,
+                live_bitmap.as_ref(),
                 idx.fragment_bitmap.as_ref(),
                 stored_nulls.as_ref(),
                 &idx.local_fragment_aliases,
@@ -554,7 +558,7 @@ impl<'a> DatasetStatistics<'a> {
                     return Ok(None);
                 };
                 let segment_nulls = without_fragments(&segment_nulls, &withdrawn);
-                values.extend(expand_null_row_addrs(dataset, &segment_nulls)?);
+                values.extend(expand_null_row_addrs(dataset, &segment_nulls).await?);
             }
         }
 
@@ -647,8 +651,10 @@ impl<'a> DatasetStatistics<'a> {
         }
 
         let fragment_filter = fragment_ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
-        let physical_rows = fragment_physical_rows(dataset);
-        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
+        let resolved_fragments = dataset.load_all_fragments().await?;
+        let live_bitmap = dataset.load_fragment_bitmap().await?;
+        let physical_rows = fragment_physical_rows(&resolved_fragments);
+        let overlaid = overlaid_fragments(&resolved_fragments);
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
         let row_id_index = if stable_row_ids {
             get_row_id_index_with(dataset, false).await?
@@ -694,6 +700,7 @@ impl<'a> DatasetStatistics<'a> {
                     stable_row_ids,
                     None,
                     fragment_filter.as_ref(),
+                    &live_bitmap,
                     &overlaid,
                     &physical_rows,
                     row_id_index.as_deref(),
@@ -714,6 +721,7 @@ impl<'a> DatasetStatistics<'a> {
             let limit = limiter.budget.limit();
             let is_constrained = limiter.is_constrained();
             let fragment_filter = fragment_filter.as_ref();
+            let live_bitmap = live_bitmap.as_ref();
             let overlaid = &overlaid;
             let physical_rows = &physical_rows;
             let row_id_index = row_id_index.as_deref();
@@ -753,6 +761,7 @@ impl<'a> DatasetStatistics<'a> {
                         stable_row_ids,
                         Some((stored, schedulers)),
                         fragment_filter,
+                        live_bitmap,
                         overlaid,
                         physical_rows,
                         row_id_index,
@@ -818,12 +827,13 @@ async fn newest_fragments_listing(
     row_ids: &RoaringTreemap,
     fragments: &RoaringBitmap,
 ) -> Result<HashMap<u64, u32>> {
+    let ids: Vec<u64> = fragments.iter().map(u64::from).collect();
     let fragments: Vec<Fragment> = dataset
-        .manifest
-        .fragments
-        .iter()
-        .filter(|fragment| fragments.contains(fragment.id as u32))
-        .cloned()
+        .load_fragments(&ids)
+        .await?
+        .into_iter()
+        .flatten()
+        .map(Cow::into_owned)
         .collect();
     let mut sequences = std::pin::pin!(load_row_id_sequences(dataset, &fragments));
     let mut newest: HashMap<u64, u32> = HashMap::new();
@@ -845,7 +855,7 @@ async fn newest_fragments_listing(
 /// fragment that is no longer in the table is never listed: deletion and
 /// compaction do not remove stored positions.
 fn withdrawn_fragments(
-    dataset: &Dataset,
+    live: &RoaringBitmap,
     segment_coverage: Option<&RoaringBitmap>,
     stored_nulls: &RowAddrTreeMap,
     aliases: &BTreeMap<u32, u32>,
@@ -853,7 +863,6 @@ fn withdrawn_fragments(
     let Some(coverage) = segment_coverage else {
         return RoaringBitmap::new();
     };
-    let live = dataset.fragment_bitmap().as_ref();
     stored_nulls
         .iter()
         .map(|(fragment_id, _)| aliases.get(fragment_id).copied().unwrap_or(*fragment_id))
@@ -883,10 +892,11 @@ fn without_fragments<'a>(
     Cow::Owned(kept)
 }
 
-fn segment_fragments_present(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> bool {
-    null_addrs
+async fn segment_fragments_present(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<bool> {
+    let live = dataset.load_fragment_bitmap().await?;
+    Ok(null_addrs
         .iter()
-        .all(|(fragment_id, _)| dataset.get_fragment(*fragment_id as usize).is_some())
+        .all(|(fragment_id, _)| live.contains(*fragment_id)))
 }
 
 async fn lineage_snapshot<'a>(
@@ -922,8 +932,8 @@ async fn stable_row_ids_for_segment(
     // Live fragments still hold the stored addresses, including after cleanup
     // removes the training snapshot. Resolve IDs from the current snapshot and
     // skip retained-history reconstruction.
-    if segment_fragments_present(dataset, aliased_nulls) {
-        let addresses = expand_null_row_addrs(dataset, aliased_nulls)?;
+    if segment_fragments_present(dataset, aliased_nulls).await? {
+        let addresses = expand_null_row_addrs(dataset, aliased_nulls).await?;
         return row_addrs_to_stable_row_ids(dataset, &addresses).await;
     }
 
@@ -933,9 +943,9 @@ async fn stable_row_ids_for_segment(
     // from the current snapshot, so looking them up on the live dataset would
     // either miss the fragment or read IDs from an unrelated replacement.
     if let Ok(lineage) = lineage_snapshot(dataset, dataset_version, lineage_snapshots).await
-        && segment_fragments_present(lineage, aliased_nulls)
+        && segment_fragments_present(lineage, aliased_nulls).await?
     {
-        let addresses = expand_null_row_addrs(lineage, aliased_nulls)?;
+        let addresses = expand_null_row_addrs(lineage, aliased_nulls).await?;
         return row_addrs_to_stable_row_ids(lineage, &addresses).await;
     }
 
@@ -962,8 +972,8 @@ async fn stable_row_ids_for_segment(
     };
     if stored_count.is_some() && count_null_row_addrs(&remapped) == stored_count {
         let remapped = without_fragments(&remapped, withdrawn);
-        if segment_fragments_present(dataset, &remapped) {
-            let addresses = expand_null_row_addrs(dataset, &remapped)?;
+        if segment_fragments_present(dataset, &remapped).await? {
+            let addresses = expand_null_row_addrs(dataset, &remapped).await?;
             return row_addrs_to_stable_row_ids(dataset, &addresses).await;
         }
     }
@@ -1177,14 +1187,34 @@ async fn stable_row_ids_from_remaining_fragments(
     Ok(Some(row_ids))
 }
 
-fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<Vec<u64>> {
+async fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<Vec<u64>> {
+    let full_ids: Vec<u64> = null_addrs
+        .iter()
+        .filter_map(|(fragment_id, sel)| {
+            matches!(sel, RowAddrSelection::Full).then_some(u64::from(*fragment_id))
+        })
+        .collect();
+    let full_frags: HashMap<u32, Fragment> = if full_ids.is_empty() {
+        HashMap::new()
+    } else {
+        dataset
+            .load_fragments(&full_ids)
+            .await?
+            .into_iter()
+            .flatten()
+            .map(|f| {
+                let frag = f.into_owned();
+                (frag.id as u32, frag)
+            })
+            .collect()
+    };
     let mut values = Vec::new();
     for (fragment_id, selection) in null_addrs.iter() {
         match selection {
             RowAddrSelection::Full => {
-                let physical_rows = dataset
-                    .get_fragment(*fragment_id as usize)
-                    .and_then(|fragment| fragment.metadata().physical_rows)
+                let physical_rows = full_frags
+                    .get(fragment_id)
+                    .and_then(|fragment| fragment.physical_rows)
                     .ok_or_else(|| {
                         Error::invalid_input(format!(
                             "zone_null_rows: fragment {fragment_id} is fully selected but has no physical row count"
@@ -1218,15 +1248,15 @@ async fn row_addrs_to_stable_row_ids(
         let sequence = if let Some(sequence) = sequences.get(&fragment_id) {
             sequence
         } else {
-            let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "zone_null_rows: fragment {fragment_id} is missing from the dataset"
-                ))
-            })?;
-            sequences.insert(
-                fragment_id,
-                load_row_id_sequence(dataset, fragment.metadata()).await?,
-            );
+            let fragment = dataset
+                .load_fragment(u64::from(fragment_id))
+                .await?
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "zone_null_rows: fragment {fragment_id} is missing from the dataset"
+                    ))
+                })?;
+            sequences.insert(fragment_id, load_row_id_sequence(dataset, &fragment).await?);
             sequences.get(&fragment_id).expect("sequence just inserted")
         };
         let Some(row_id) = sequence.get(address.row_offset() as usize) else {
@@ -1717,6 +1747,7 @@ async fn load_and_fold_bitmap_segment(
     stable_row_ids: bool,
     shared: Option<(&[IndexMetadata], &IndexReadSchedulers)>,
     fragment_filter: Option<&HashSet<u32>>,
+    live_bitmap: &RoaringBitmap,
     overlaid: &HashMap<u32, &Fragment>,
     physical_rows: &HashMap<u32, u64>,
     row_id_index: Option<&lance_table::rowids::RowIdIndex>,
@@ -1731,7 +1762,7 @@ async fn load_and_fold_bitmap_segment(
     } else {
         // A segment without a bitmap covers every fragment.
         let recorded = idx.fragment_bitmap.as_ref();
-        Some(recorded.unwrap_or(dataset.fragment_bitmap().as_ref()) - &stale)
+        Some(recorded.unwrap_or(live_bitmap) - &stale)
     };
     let segment_filter = segment_fragment_filter(fragment_filter, coverage.as_ref());
     let mut segment_counts: HashMap<(u32, CountKey), u64> = HashMap::new();
@@ -1781,9 +1812,8 @@ async fn load_segment_value_bitmaps(
     ))
 }
 
-fn fragment_physical_rows(dataset: &Dataset) -> HashMap<u32, u64> {
-    dataset
-        .fragments()
+fn fragment_physical_rows(fragments: &[Fragment]) -> HashMap<u32, u64> {
+    fragments
         .iter()
         .filter_map(|fragment| {
             fragment
