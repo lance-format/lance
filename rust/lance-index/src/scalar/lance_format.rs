@@ -4232,7 +4232,11 @@ mod tests {
             .await
             .unwrap();
         writer.write_record_batch(batch.clone()).await.unwrap();
-        writer.finish().await.unwrap();
+        let docs_file = writer.finish().await.unwrap();
+        let store = store.with_file_sizes(HashMap::from([(
+            docs_file.path.clone(),
+            docs_file.size_bytes,
+        )]));
 
         // Warm `store.scoped_metadata_cache` through an ordinary open and
         // establish a positive cold-read IOPS control on the tracked backend.
@@ -4283,7 +4287,11 @@ mod tests {
             .await
             .unwrap();
         wide_writer.write_record_batch(wide_batch).await.unwrap();
-        wide_writer.finish().await.unwrap();
+        let wide_file = wide_writer.finish().await.unwrap();
+        let store = store.with_file_sizes(HashMap::from([
+            (docs_file.path.clone(), docs_file.size_bytes),
+            (wide_file.path.clone(), wide_file.size_bytes),
+        ]));
         let _ = storage.io_stats_incremental();
         let wide_ordinary = store.open_index_file("wide_docs.lance").await.unwrap();
         let wide_schema_bytes = wide_ordinary.schema().deep_size_of();
@@ -4407,7 +4415,11 @@ mod tests {
                     .unwrap();
             writer.write_record_batch(batch).await.unwrap();
         }
-        writer.finish().await.unwrap();
+        let many_pages_file = writer.finish().await.unwrap();
+        let store = store.with_file_sizes(HashMap::from([(
+            many_pages_file.path.clone(),
+            many_pages_file.size_bytes,
+        )]));
 
         let _ = storage.io_stats_incremental();
         let ordinary = store.open_index_file("many_pages.lance").await.unwrap();
@@ -4565,7 +4577,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        writer.finish().await.unwrap();
+        let compact_file = writer.finish().await.unwrap();
+        let store = store.with_file_sizes(HashMap::from([(
+            compact_file.path.clone(),
+            compact_file.size_bytes,
+        )]));
 
         let _ = storage.io_stats_incremental();
         let ordinary = store
@@ -4883,6 +4899,139 @@ mod tests {
         assert_eq!(ample_pool.reserved(), open_reserved);
         drop(opened);
         assert_eq!(ample_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_sparse_open_validates_credentials_when_file_size_unknown() {
+        use lance_io::storage::{BackendWrapper, StorageBackend};
+        use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug, Default)]
+        struct CredentialWrapper {
+            policy: Arc<std::sync::Mutex<ProxyBackendPolicy>>,
+        }
+
+        impl BackendWrapper for CredentialWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                Arc::new(ProxyBackend::new(original, self.policy.clone()))
+            }
+
+            fn preserves_physical_store_identity(&self) -> bool {
+                true
+            }
+        }
+
+        let storage = Storage::memory();
+        let metadata_cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+        let writer_store = LanceIndexStore::with_format_version(
+            Arc::new(storage.clone()),
+            "index".into(),
+            metadata_cache.clone(),
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(("value", UInt64, [11, 22])).unwrap();
+        let mut writer = writer_store
+            .new_index_file("docs.lance", batch.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(batch).await.unwrap();
+        writer.finish().await.unwrap();
+
+        // Warm the shared metadata cache via an ordinary open.
+        let ordinary = writer_store.open_index_file("docs.lance").await.unwrap();
+        assert_eq!(ordinary.num_rows(), 2);
+
+        // Rebind onto a wrapped store that shares `metadata_cache` without
+        // pre-populated `file_sizes`, and revoke credentials before opening.
+        let wrapper = CredentialWrapper::default();
+        let revoked = Arc::new(AtomicBool::new(true));
+        let ops = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let policy_revoked = revoked.clone();
+        let policy_ops = ops.clone();
+        wrapper.policy.lock().unwrap().set_before_policy(
+            "credentials",
+            Arc::new(move |op, _| {
+                policy_ops.lock().unwrap().push(op.to_string());
+                if policy_revoked.load(Ordering::Relaxed) {
+                    Err(Error::io("request credentials revoked"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let mut wrapped = storage;
+        wrapped.apply_wrapper(&wrapper);
+        let wrapped_storage = Arc::new(wrapped);
+        let rebound_store = LanceIndexStore::with_format_version(
+            wrapped_storage,
+            "index".into(),
+            metadata_cache,
+            ConcreteFileVersion::V2_2,
+        );
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let budget = FtsSearchMemory::for_pool(&pool).unwrap();
+        let Err(err) = open_index_file_with_io_stats_and_budget_opened(
+            &rebound_store,
+            "docs.lance",
+            None,
+            Some(budget),
+        )
+        .await
+        else {
+            panic!("budgeted cached open must enforce credential check when file_sizes is absent");
+        };
+        assert!(matches!(err, Error::IO { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains("request credentials revoked"),
+            "{err}"
+        );
+        assert_eq!(ops.lock().unwrap().as_slice(), &["get_opts"]);
+        assert_eq!(pool.reserved(), 0);
+
+        // After restoring credentials, budgeted cached open runs exactly one
+        // HEAD (`get_opts` with `head: true`), reuses warm cached metadata
+        // without any footer/metadata GETs, serves budgeted payload reads
+        // through the current store, and releases pool bytes on drop.
+        revoked.store(false, Ordering::Relaxed);
+        ops.lock().unwrap().clear();
+        let retry_budget = FtsSearchMemory::for_pool(&pool).unwrap();
+        let opened = open_index_file_with_io_stats_and_budget_opened(
+            &rebound_store,
+            "docs.lance",
+            None,
+            Some(retry_budget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ops.lock().unwrap().as_slice(), &["get_opts"]);
+        let open_reserved = pool.reserved();
+        assert!(open_reserved > 0);
+
+        ops.lock().unwrap().clear();
+        let read = opened
+            .as_reader()
+            .read_range(0..2, Some(&["value"]))
+            .await
+            .unwrap();
+        assert!(!ops.lock().unwrap().is_empty());
+        assert_eq!(
+            read.column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[11, 22]
+        );
+        assert!(pool.reserved() > open_reserved);
+        drop(read);
+        assert_eq!(pool.reserved(), open_reserved);
+        drop(opened);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]
