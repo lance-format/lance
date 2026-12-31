@@ -22,11 +22,12 @@ use lance_index::{
 use lance_linalg::distance::DistanceType;
 use lance_table::format::IndexMetadata as TableIndexMetadata;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
 
 use super::{
-    IVFIndex, SegmentRebalanceCandidate, SteadyStateRebalance, VectorSegmentCompatibility,
-    candidate_is_better, index_type_for_segmented_optimize, target_partition_size_from_details,
-    vector_index_dimension,
+    IVFIndex, SegmentRebalanceCandidate, SteadyStateRebalance, SteadyStateRebalancePlan,
+    VectorSegmentCompatibility, candidate_is_better, index_type_for_segmented_optimize,
+    target_partition_size_from_details, vector_index_dimension,
 };
 
 /// Default upper bound on concurrent in-flight model bytes (raw protobuf /
@@ -132,8 +133,9 @@ impl PlanningModelByteBudget {
 /// retaining every segment handle simultaneously.
 #[derive(Debug, Default)]
 pub struct SteadyStateRebalanceAccumulator {
-    best_split: Option<SegmentRebalanceCandidate>,
+    split_candidates: Vec<SegmentRebalanceCandidate>,
     summed_sizes: Vec<usize>,
+    split_threshold: Option<usize>,
     join_threshold: Option<usize>,
 }
 
@@ -178,6 +180,7 @@ impl SteadyStateRebalanceAccumulator {
             .unwrap_or_else(|| index_type.target_partition_size());
         let split_threshold = MAX_PARTITION_SIZE_FACTOR * target_partition_size;
         // The builder derives its thresholds from the first segment's target.
+        self.split_threshold.get_or_insert(split_threshold);
         self.join_threshold
             .get_or_insert(MIN_PARTITION_SIZE_PERCENT * target_partition_size / 100);
         if num_partitions == 0 {
@@ -206,29 +209,63 @@ impl SteadyStateRebalanceAccumulator {
             .map(|dt| dt.timestamp_millis())
             .unwrap_or(i64::MIN);
 
-        let split_candidate = (split_partition_count > 0).then_some(SegmentRebalanceCandidate {
-            segment_id: metadata.uuid,
-            score: split_partition_count,
-            created_at_ms,
+        if split_partition_count > 0 {
+            self.split_candidates.push(SegmentRebalanceCandidate {
+                segment_id: metadata.uuid,
+                score: split_partition_count,
+                created_at_ms,
+            });
+        }
+    }
+
+    /// Whether combined partition sizes across segments warrant a shared-model
+    /// full merge (either a combined split `summed_size > split_threshold` or
+    /// an undersized join `summed_size < join_threshold`).
+    pub(crate) fn needs_shared_model_merge(&self) -> bool {
+        let has_combined_split = self
+            .split_threshold
+            .is_some_and(|st| self.summed_sizes.iter().any(|&size| size > st));
+        let has_join = self.join_threshold.is_some_and(|jt| {
+            self.summed_sizes.len() > 1 && self.summed_sizes.iter().any(|&size| size < jt)
         });
-        if let Some(candidate) = split_candidate
-            && candidate_is_better(candidate, self.best_split)
-        {
-            self.best_split = Some(candidate);
+        has_combined_split || has_join
+    }
+
+    pub(crate) fn finish_plan(
+        mut self,
+        compatibility: VectorSegmentCompatibility,
+    ) -> Option<SteadyStateRebalancePlan> {
+        let merge_all_fallback = compatibility == VectorSegmentCompatibility::SharedModel
+            && self.needs_shared_model_merge();
+        // Order candidates deterministically using the exact `candidate_is_better`
+        // preference (highest split score, then newest created_at, then UUID).
+        self.split_candidates.sort_by(|a, b| {
+            if candidate_is_better(*a, Some(*b)) {
+                std::cmp::Ordering::Less
+            } else if candidate_is_better(*b, Some(*a)) {
+                std::cmp::Ordering::Greater
+            } else {
+                a.segment_id.cmp(&b.segment_id)
+            }
+        });
+        let segment_candidates: Vec<Uuid> = self
+            .split_candidates
+            .into_iter()
+            .map(|candidate| candidate.segment_id)
+            .collect();
+        if segment_candidates.is_empty() && !merge_all_fallback {
+            None
+        } else {
+            Some(SteadyStateRebalancePlan {
+                segment_candidates,
+                merge_all_fallback,
+            })
         }
     }
 
     pub fn finish(self, compatibility: VectorSegmentCompatibility) -> Option<SteadyStateRebalance> {
-        if let Some(candidate) = self.best_split {
-            return Some(SteadyStateRebalance::Segment(candidate.segment_id));
-        }
-        if compatibility != VectorSegmentCompatibility::SharedModel {
-            return None;
-        }
-        let join_threshold = self.join_threshold?;
-        let has_join_candidate = self.summed_sizes.len() > 1
-            && self.summed_sizes.iter().any(|&size| size < join_threshold);
-        has_join_candidate.then_some(SteadyStateRebalance::MergeAll)
+        self.finish_plan(compatibility)
+            .and_then(|plan| plan.primary())
     }
 }
 

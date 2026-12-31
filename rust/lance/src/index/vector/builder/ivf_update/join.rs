@@ -19,6 +19,13 @@ const RAW_VECTOR: &str = "__ivf_join_raw_vector";
 // One external sorter, independent of the number of removed partitions.
 const SORT_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
 
+type PreparedJoinNewStream = (
+    usize,
+    Arc<FixedSizeListArray>,
+    Arc<Vec<Option<u32>>>,
+    BatchStream,
+);
+
 /// Immutable inputs to an assignment pass. Each retry owns a new room vector.
 pub(in crate::index::vector) struct JoinAssignment {
     pub(super) reference: IvfModel,
@@ -26,12 +33,73 @@ pub(in crate::index::vector) struct JoinAssignment {
     pub(super) reassign_ids: RoaringTreemap,
     owners: Vec<u32>,
     owner_offsets: Vec<(u64, usize)>,
+    /// Disjoint row IDs per removed partition, sorted by ascending owner
+    /// partition ID so dataset sources stream in exact `(OWNER, ROW_ID, ORDINAL)`
+    /// order without external `SortExec` disk spill.
+    owner_rows: Vec<(usize, RoaringTreemap)>,
+    address_domain: bool,
     room: Vec<usize>,
     removed: HashSet<usize>,
     column: String,
     transformer: Arc<IvfTransformer>,
     distance_type: DistanceType,
     multivector: bool,
+}
+
+async fn scan_unassigned_join_batches_with<T, V>(
+    input: &RawVectorSource,
+    transformer: &Arc<IvfTransformer>,
+    inline_cpu: bool,
+    admission_guard: &Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    transform: T,
+    mut visit: V,
+) -> Result<()>
+where
+    T: Fn(Arc<IvfTransformer>, RecordBatch) -> Result<RecordBatch> + Clone + Send + 'static,
+    V: FnMut(u64, u32) -> Result<()>,
+{
+    let mut batches = input.open().await?;
+    while let Some(batch) = batches.try_next().await? {
+        let transformer = Arc::clone(transformer);
+        let transform = transform.clone();
+        let assigned = run_guarded_cpu(inline_cpu, admission_guard, move || {
+            transform(transformer, batch)
+        })
+        .await?;
+        let ids = row_ids(&assigned)?;
+        let parts = assigned
+            .column_by_name(PART_ID_COLUMN)
+            .ok_or_else(|| Error::internal("join assignment has no partition ids"))?
+            .as_primitive::<datatypes::UInt32Type>();
+        for (id, part) in ids.values().iter().zip(parts.iter()) {
+            let Some(part) = part else {
+                continue;
+            };
+            visit(*id, part)?;
+        }
+    }
+    Ok(())
+}
+
+async fn scan_unassigned_join_batches<V>(
+    input: &RawVectorSource,
+    transformer: &Arc<IvfTransformer>,
+    inline_cpu: bool,
+    admission_guard: &Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    visit: V,
+) -> Result<()>
+where
+    V: FnMut(u64, u32) -> Result<()>,
+{
+    scan_unassigned_join_batches_with(
+        input,
+        transformer,
+        inline_cpu,
+        admission_guard,
+        |transformer, batch| transformer.transform(&batch),
+        visit,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -43,9 +111,13 @@ pub(super) async fn update(
     reference: &IvfModel,
     sources: &[ExistingIndex],
     input: &RawVectorSource,
+    cached_new_assignments: Option<(&[u64], &[u32])>,
     partitions: Vec<usize>,
     sizes: Vec<usize>,
     target: usize,
+    address_domain: bool,
+    inline_cpu: bool,
+    admission_guard: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 ) -> Result<(IvfModel, IvfUpdate)> {
     if partitions.is_empty() {
         return Ok((reference.clone(), IvfUpdate::Unchanged));
@@ -91,23 +163,26 @@ pub(super) async fn update(
     )
     .await?;
     // New values participate in the same whole-row reassignment as old values.
-    let mut batches = input.open().await?;
-    while let Some(batch) = batches.try_next().await? {
-        let transformer = transformer.clone();
-        let assigned = spawn_cpu(move || transformer.transform(&batch)).await?;
-        let ids = row_ids(&assigned)?;
-        let parts = assigned
-            .column_by_name(PART_ID_COLUMN)
-            .ok_or_else(|| Error::internal("join assignment has no partition ids"))?
-            .as_primitive::<datatypes::UInt32Type>();
-        for (id, part) in ids.values().iter().zip(parts.iter()) {
-            let Some(part) = part else {
-                continue;
-            };
+    if let Some((cached_ids, cached_parts)) = cached_new_assignments {
+        for (&id, &part) in cached_ids.iter().zip(cached_parts.iter()) {
             if let Ok(position) = rows.binary_search_by_key(&(part as usize), |(p, _)| *p) {
-                rows[position].1.insert(*id);
+                rows[position].1.insert(id);
             }
         }
+    } else {
+        scan_unassigned_join_batches(
+            input,
+            &transformer,
+            inline_cpu,
+            &admission_guard,
+            |id, part| {
+                if let Ok(position) = rows.binary_search_by_key(&(part as usize), |(p, _)| *p) {
+                    rows[position].1.insert(id);
+                }
+                Ok(())
+            },
+        )
+        .await?;
     }
     let mut reassign_ids = RoaringTreemap::new();
     for (_, ids) in &mut rows {
@@ -129,11 +204,13 @@ pub(super) async fn update(
         }
     }
     let mut owners = vec![0; owner_count];
-    for (partition, ids) in rows {
+    for (partition, ids) in &rows {
         for id in ids {
-            owners[owner_position(&reassign_ids, &owner_offsets, id)?] = partition as u32;
+            owners[owner_position(&reassign_ids, &owner_offsets, id)?] = *partition as u32;
         }
     }
+    let mut owner_rows = rows;
+    owner_rows.sort_by_key(|(partition, _)| *partition);
     let mut retained = sizes;
     if !reassign_ids.is_empty() {
         // Count occurrences, not distinct ids: all subvectors of a reassigned
@@ -172,23 +249,26 @@ pub(super) async fn update(
             &mut retained,
         )
         .await?;
-        let mut batches = input.open().await?;
-        while let Some(batch) = batches.try_next().await? {
-            let transformer = transformer.clone();
-            let assigned = spawn_cpu(move || transformer.transform(&batch)).await?;
-            let ids = row_ids(&assigned)?;
-            let parts = assigned
-                .column_by_name(PART_ID_COLUMN)
-                .ok_or_else(|| Error::internal("join assignment has no partition ids"))?
-                .as_primitive::<datatypes::UInt32Type>();
-            for (id, part) in ids.values().iter().zip(parts.iter()) {
-                let Some(part) = part else {
-                    continue;
-                };
-                if reassign_ids.contains(*id) && !removed.contains(&(part as usize)) {
+        if let Some((cached_ids, cached_parts)) = cached_new_assignments {
+            for (&id, &part) in cached_ids.iter().zip(cached_parts.iter()) {
+                if reassign_ids.contains(id) && !removed.contains(&(part as usize)) {
                     subtract_entries(&mut retained, part as usize, 1)?;
                 }
             }
+        } else {
+            scan_unassigned_join_batches(
+                input,
+                &transformer,
+                inline_cpu,
+                &admission_guard,
+                |id, part| {
+                    if reassign_ids.contains(id) && !removed.contains(&(part as usize)) {
+                        subtract_entries(&mut retained, part as usize, 1)?;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
         }
     }
     let threshold = MAX_PARTITION_SIZE_FACTOR
@@ -211,6 +291,8 @@ pub(super) async fn update(
         reassign_ids,
         owners,
         owner_offsets,
+        owner_rows,
+        address_domain,
         room,
         removed,
         column: column.to_owned(),
@@ -320,13 +402,348 @@ fn owner_position(ids: &RoaringTreemap, offsets: &[(u64, usize)], id: u64) -> Re
 }
 
 impl JoinAssignment {
-    /// Assign unaffected new rows first, then whole reassigned rows in stable
-    /// owner/id/occurrence order. Only the latter pass needs external sorting.
-    pub(in crate::index::vector::builder) async fn assign(
+    /// Assign unaffected new rows first, then stream reassigned rows directly
+    /// from `dataset` in ascending `(OWNER, ROW_ID, ORDINAL)` order with zero
+    /// DataFusion `SortExec` disk spill.
+    pub(in crate::index::vector::builder) async fn assign_from_dataset(
         self: &Arc<Self>,
+        dataset: &Dataset,
         new: BatchStream,
-        selected: BatchStream,
     ) -> Result<BatchStream> {
+        let (sort_batch_size, distances, old_to_new, new_stream) = self.prepare_new_stream(new)?;
+        if self.reassign_ids.is_empty() {
+            return Ok(new_stream);
+        }
+
+        let field = dataset
+            .schema()
+            .field(&self.column)
+            .ok_or_else(|| Error::invalid_input(format!("column {} not found", self.column)))?;
+        let arrow_field = Field::from(field);
+        let dimension = utils::get_vector_dim(dataset.schema(), &self.column)?;
+        let constrained_bytes = bounded_vector_scan_batch_bytes();
+        let trim_heap = is_constrained_heap_limit();
+        let batch_bytes = constrained_bytes.unwrap_or(RAW_VECTOR_FETCH_BYTES);
+        let max_rows = if constrained_bytes.is_some() {
+            if self.multivector {
+                1
+            } else {
+                let row_bytes = dimension
+                    .saturating_mul(vector_field_element_width(&arrow_field))
+                    .saturating_add(size_of::<u64>());
+                (batch_bytes / row_bytes.max(1)).clamp(1, sort_batch_size)
+            }
+        } else {
+            u32::MAX as usize
+        };
+        let (rows_per_fetch, default_prefetch) =
+            raw_vector_fetch_shape(self.multivector, dimension, &arrow_field, max_rows);
+        let prefetch = if constrained_bytes.is_some() {
+            1
+        } else {
+            default_prefetch
+        };
+
+        // Pack contiguous removed partitions into RAM-bounded owner-groups so
+        // each group fetches its rows in ONE sequential fragment-coalesced scan
+        // (~16 S3 GETs instead of O(rows) random point takes), orders rows in
+        // RAM by `(OWNER, ROW_ID, ORDINAL)`, and emits with `0 B` SortExec spill.
+        //
+        // Multivector columns can expand unpredictably (e.g. 128+ sub-vectors/row),
+        // so multivector owners are NEVER buffered in `collected` — each owner
+        // streams directly in exact `(OWNER, ROW_ID, ORDINAL)` order with O(batch) RAM.
+        let group_ram_budget = effective_memory_limit_bytes()
+            .map(|limit| ((limit / 12) as usize).clamp(32 * 1024 * 1024, 256 * 1024 * 1024))
+            .unwrap_or(256 * 1024 * 1024);
+        let est_row_bytes = if self.multivector {
+            usize::MAX
+        } else {
+            dimension
+                .saturating_mul(vector_field_element_width(&arrow_field))
+                .saturating_add(32)
+                .max(16)
+        };
+        let mut owner_groups: Vec<std::ops::Range<usize>> = Vec::new();
+        if self.multivector {
+            for idx in 0..self.owner_rows.len() {
+                owner_groups.push(idx..idx + 1);
+            }
+        } else {
+            let mut g_start = 0usize;
+            while g_start < self.owner_rows.len() {
+                let mut g_end = g_start + 1;
+                let mut g_bytes =
+                    (self.owner_rows[g_start].1.len() as usize).saturating_mul(est_row_bytes);
+                while g_end < self.owner_rows.len() {
+                    let next_bytes =
+                        (self.owner_rows[g_end].1.len() as usize).saturating_mul(est_row_bytes);
+                    if g_bytes.saturating_add(next_bytes) > group_ram_budget {
+                        break;
+                    }
+                    g_bytes = g_bytes.saturating_add(next_bytes);
+                    g_end += 1;
+                }
+                owner_groups.push(g_start..g_end);
+                g_start = g_end;
+            }
+        }
+
+        const MAX_LOGICAL_TAKE_CHUNK_IDS: usize = 16_384;
+        let dataset = Arc::new(dataset.clone());
+        let assignment = self.clone();
+        let ordered_reassigned = stream::iter(owner_groups)
+            .then(move |group_range| {
+                let dataset = Arc::clone(&dataset);
+                let assignment = assignment.clone();
+                async move {
+                    // Multivector owners and oversized single owners (> group_ram_budget)
+                    // stream directly in exact ascending `(OWNER, ROW_ID, ORDINAL)` order
+                    // without buffering the whole partition in RAM:
+                    // - `address_domain == true`: fragment-coalesced `fetch_selected_vectors_stream`
+                    //   already emits strictly ascending `RowAddress` order.
+                    // - `address_domain == false`: chunked `take_vectors_stream` emits strictly
+                    //   ascending logical `ROW_ID` order with O(batch_bytes) peak RAM.
+                    let single_owner_stream = assignment.multivector
+                        || (group_range.len() == 1
+                            && ((assignment.owner_rows[group_range.start].1.len() as usize)
+                                .saturating_mul(est_row_bytes)
+                                > group_ram_budget));
+                    if single_owner_stream {
+                        let (owner_part, ids_map) = &assignment.owner_rows[group_range.start];
+                        let owner_u32 = *owner_part as u32;
+                        let raw: BatchStream = if assignment.address_domain {
+                            fetch_selected_vectors_stream(
+                                &dataset,
+                                &assignment.column,
+                                ids_map,
+                                rows_per_fetch,
+                                prefetch,
+                                true,
+                            )
+                            .await?
+                        } else {
+                            let ids_arc = Arc::new(ids_map.clone());
+                            let total_ids = ids_arc.len() as usize;
+                            let dataset_for_chunks = Arc::clone(&dataset);
+                            let col_for_chunks = assignment.column.clone();
+                            let chunk_starts: Vec<usize> =
+                                (0..total_ids).step_by(MAX_LOGICAL_TAKE_CHUNK_IDS).collect();
+                            stream::iter(chunk_starts)
+                                .then(move |start| {
+                                    let ids_arc = Arc::clone(&ids_arc);
+                                    let dataset = Arc::clone(&dataset_for_chunks);
+                                    let column = col_for_chunks.clone();
+                                    async move {
+                                        let chunk: Vec<u64> = ids_arc
+                                            .iter()
+                                            .skip(start)
+                                            .take(MAX_LOGICAL_TAKE_CHUNK_IDS)
+                                            .collect();
+                                        if chunk.is_empty() {
+                                            return Ok::<BatchStream, Error>(
+                                                stream::empty().boxed(),
+                                            );
+                                        }
+                                        let s = take_vectors_stream(
+                                            &dataset,
+                                            &column,
+                                            &chunk,
+                                            rows_per_fetch,
+                                            prefetch,
+                                            false,
+                                        )
+                                        .await?;
+                                        Ok(s.boxed())
+                                    }
+                                })
+                                .try_flatten()
+                                .boxed()
+                        };
+                        let bounded = bound_raw_input(raw, &assignment.column, batch_bytes);
+                        let bytes_since_trim = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        let inline = constrained_bytes.is_some();
+                        let flat_with_owner = bounded
+                            .and_then(move |batch| {
+                                let column = assignment.column.clone();
+                                let bytes_since_trim = Arc::clone(&bytes_since_trim);
+                                async move {
+                                    super::super::run_cpu_bounded(inline, move || {
+                                        let batch_mem = if trim_heap {
+                                            batch.get_array_memory_size()
+                                        } else {
+                                            0
+                                        };
+                                        let batch = Flatten::new(&column).transform(&batch)?;
+                                        let owners =
+                                            UInt32Array::from_value(owner_u32, batch.num_rows());
+                                        let out = batch.try_with_column(
+                                            Field::new(OWNER, DataType::UInt32, false),
+                                            Arc::new(owners),
+                                        )?;
+                                        if trim_heap
+                                            && bytes_since_trim
+                                                .fetch_add(
+                                                    batch_mem,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                )
+                                                .saturating_add(batch_mem)
+                                                >= CONSTRAINED_HEAP_TRIM_INTERVAL_BYTES
+                                        {
+                                            bytes_since_trim
+                                                .store(0, std::sync::atomic::Ordering::Relaxed);
+                                            lance_core::memory::trim_glibc_heap();
+                                        }
+                                        Ok::<_, Error>(out)
+                                    })
+                                    .await
+                                }
+                            })
+                            .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
+                            .map_ok(move |batch| {
+                                let slices = batch.num_rows().div_ceil(sort_batch_size);
+                                stream::iter(slice_evenly(batch, slices).map(Ok))
+                            })
+                            .try_flatten()
+                            .boxed();
+                        return Ok::<BatchStream, Error>(flat_with_owner);
+                    }
+
+                    // Multi-owner (or logical-ID single-owner) group: fetch via ONE
+                    // sequential coalesced scan, then emit in exact `(OWNER, ROW_ID, ORDINAL)` order.
+                    let mut group_ids = RoaringTreemap::new();
+                    let mut id_to_owner: HashMap<u64, u32> = HashMap::new();
+                    for (owner_part, ids_map) in &assignment.owner_rows[group_range] {
+                        let owner_u32 = *owner_part as u32;
+                        group_ids |= ids_map;
+                        for id in ids_map.iter() {
+                            id_to_owner.insert(id, owner_u32);
+                        }
+                    }
+                    if group_ids.is_empty() {
+                        return Ok::<BatchStream, Error>(stream::empty().boxed());
+                    }
+                    let raw = fetch_selected_vectors_stream(
+                        &dataset,
+                        &assignment.column,
+                        &group_ids,
+                        rows_per_fetch,
+                        prefetch,
+                        assignment.address_domain,
+                    )
+                    .await?;
+                    let mut bounded = bound_raw_input(raw, &assignment.column, batch_bytes);
+                    let mut collected: Vec<RecordBatch> = Vec::new();
+                    let mut entries: Vec<(u32, u64, u32, u32)> =
+                        Vec::with_capacity(group_ids.len() as usize);
+                    while let Some(batch) = bounded.try_next().await? {
+                        if batch.num_rows() == 0 {
+                            continue;
+                        }
+                        let batch_idx = u32::try_from(collected.len()).map_err(|_| {
+                            Error::internal("join owner-group batch count overflow")
+                        })?;
+                        let ids = row_ids(&batch)?;
+                        for (row_idx, &id) in ids.values().iter().enumerate() {
+                            if let Some(&owner_u32) = id_to_owner.get(&id) {
+                                entries.push((owner_u32, id, batch_idx, row_idx as u32));
+                            }
+                        }
+                        collected.push(batch);
+                    }
+                    drop(id_to_owner);
+                    if entries.is_empty() {
+                        return Ok::<BatchStream, Error>(stream::empty().boxed());
+                    }
+                    // Sort by `(owner, row_id, batch_idx, row_idx)` so split multivector
+                    // rows retain exact ascending ORDINAL stability.
+                    entries.sort_unstable();
+                    let collected = Arc::new(collected);
+                    let entries = Arc::new(entries);
+                    let total_entries = entries.len();
+                    let chunk_ranges: Vec<std::ops::Range<usize>> = (0..total_entries)
+                        .step_by(sort_batch_size)
+                        .map(|start| start..(start + sort_batch_size).min(total_entries))
+                        .collect();
+                    let column = assignment.column.clone();
+                    let interleave_concurrency = if trim_heap || constrained_bytes.is_some() {
+                        1
+                    } else {
+                        lance_core::utils::tokio::get_num_compute_intensive_cpus().min(8)
+                    };
+                    let inline = constrained_bytes.is_some();
+                    let group_stream = stream::iter(chunk_ranges)
+                        .map(move |range| {
+                            let collected = Arc::clone(&collected);
+                            let entries = Arc::clone(&entries);
+                            let column = column.clone();
+                            let is_last = range.end == total_entries;
+                            async move {
+                                let out = super::super::run_cpu_bounded(inline, move || {
+                                    let slice = &entries[range];
+                                    let indices: Vec<(usize, usize)> = slice
+                                        .iter()
+                                        .map(|&(_, _, b, r)| (b as usize, r as usize))
+                                        .collect();
+                                    let schema = collected[0].schema();
+                                    let mut cols = Vec::with_capacity(schema.fields().len());
+                                    for c_idx in 0..schema.fields().len() {
+                                        let arrs: Vec<&dyn arrow_array::Array> = collected
+                                            .iter()
+                                            .map(|b| b.column(c_idx).as_ref())
+                                            .collect();
+                                        cols.push(arrow_select::interleave::interleave(
+                                            &arrs, &indices,
+                                        )?);
+                                    }
+                                    let interleaved = RecordBatch::try_new(schema, cols)?;
+                                    let flat = Flatten::new(&column).transform(&interleaved)?;
+                                    let ids = row_ids(&flat)?;
+                                    let mut flat_owners = Vec::with_capacity(flat.num_rows());
+                                    let mut cursor = 0usize;
+                                    for &id in ids.values() {
+                                        while cursor < slice.len() && slice[cursor].1 != id {
+                                            cursor += 1;
+                                        }
+                                        let owner =
+                                            slice.get(cursor).map(|e| e.0).ok_or_else(|| {
+                                                Error::internal(format!(
+                                                    "join interleave missing owner for row_id {id}"
+                                                ))
+                                            })?;
+                                        flat_owners.push(owner);
+                                    }
+                                    let with_owner = flat.try_with_column(
+                                        Field::new(OWNER, DataType::UInt32, false),
+                                        Arc::new(UInt32Array::from(flat_owners)),
+                                    )?;
+                                    Ok::<_, Error>(with_owner)
+                                })
+                                .await?;
+                                if is_last && trim_heap {
+                                    lance_core::memory::trim_glibc_heap();
+                                }
+                                Ok::<_, Error>(out)
+                            }
+                        })
+                        .buffered(interleave_concurrency)
+                        .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
+                        .map_ok(move |batch| {
+                            let slices = batch.num_rows().div_ceil(sort_batch_size);
+                            stream::iter(slice_evenly(batch, slices).map(Ok))
+                        })
+                        .try_flatten()
+                        .boxed();
+                    Ok::<BatchStream, Error>(group_stream)
+                }
+            })
+            .try_flatten()
+            .boxed();
+
+        let reassigned = self.route_ordered_stream(ordered_reassigned, distances, old_to_new);
+        Ok(new_stream.chain(reassigned).boxed())
+    }
+
+    fn prepare_new_stream(self: &Arc<Self>, new: BatchStream) -> Result<PreparedJoinNewStream> {
         let centroids = self
             .reference
             .centroids_array()
@@ -355,9 +772,10 @@ impl JoinAssignment {
         let old_to_new = Arc::new(old_to_new);
 
         let assignment = self.clone();
-        let transformer = reference_transformer.clone();
+        let transformer = reference_transformer;
         let final_distances = distances.clone();
         let mapping = old_to_new.clone();
+        let inline = super::super::bounded_vector_scan_batch_bytes().is_some();
         let new = new
             .then(move |batch| {
                 let assignment = assignment.clone();
@@ -366,7 +784,7 @@ impl JoinAssignment {
                 let mapping = mapping.clone();
                 async move {
                     let batch = batch?;
-                    spawn_cpu(move || {
+                    super::super::run_cpu_bounded(inline, move || {
                         // Keep the reference transform's batch shape: changing it can
                         // select a different numeric kernel for borderline vectors.
                         let assigned = assignment.prepare(&batch, &transformer)?;
@@ -403,8 +821,93 @@ impl JoinAssignment {
             })
             .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
             .boxed();
+        Ok((sort_batch_size, distances, old_to_new, new))
+    }
+
+    fn route_ordered_stream(
+        self: &Arc<Self>,
+        sorted: BatchStream,
+        distances: Arc<FixedSizeListArray>,
+        old_to_new: Arc<Vec<Option<u32>>>,
+    ) -> BatchStream {
+        let assignment = self.clone();
+        let reference_transformer = self.transformer.clone();
+        let room = self.room.clone();
+        let inline = super::super::bounded_vector_scan_batch_bytes().is_some();
+        stream::try_unfold((sorted, room), move |(mut batches, room)| {
+            let assignment = assignment.clone();
+            let transformer = reference_transformer.clone();
+            let distances = distances.clone();
+            let mapping = old_to_new.clone();
+            async move {
+                let Some(batch) = batches.try_next().await? else {
+                    return Ok(None);
+                };
+                let (batch, room) = super::super::run_cpu_bounded(inline, move || {
+                    let batch = assignment.prepare(&batch, &transformer)?;
+                    let mut room = room;
+                    let parts = {
+                        let raw_vectors = batch
+                            .column_by_name(RAW_VECTOR)
+                            .ok_or_else(|| Error::internal("join routing has no raw vectors"))?
+                            .as_fixed_size_list();
+                        match raw_vectors.value_type() {
+                            DataType::Float16 => assignment.route::<Float16Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            DataType::Float32 => assignment.route::<Float32Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            DataType::Float64 => assignment.route::<Float64Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            DataType::Int8 => {
+                                let widened = raw_vectors.convert_to_floating_point()?;
+                                assignment
+                                    .route::<Float32Type>(&batch, &widened, &mut room, &mapping)?
+                            }
+                            DataType::UInt8 => assignment.route::<UInt8Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            dt => {
+                                return Err(Error::invalid_input(format!(
+                                    "unsupported join vector type {dt}"
+                                )));
+                            }
+                        }
+                    };
+                    Ok((assignment.finish(batch, parts, &distances)?, room))
+                })
+                .await?;
+                Ok(Some((batch, (batches, room))))
+            }
+        })
+        .boxed()
+    }
+
+    /// Assign unaffected new rows first, then whole reassigned rows in stable
+    /// owner/id/occurrence order. Only the latter pass needs external sorting.
+    pub(in crate::index::vector::builder) async fn assign(
+        self: &Arc<Self>,
+        new: BatchStream,
+        selected: BatchStream,
+    ) -> Result<BatchStream> {
+        let (sort_batch_size, distances, old_to_new, new) = self.prepare_new_stream(new)?;
 
         let assignment = self.clone();
+        let inline = super::super::bounded_vector_scan_batch_bytes().is_some();
         let selected: BatchStream =
             stream::try_unfold((selected, 0u64), move |(mut input, ordinal)| {
                 let assignment = assignment.clone();
@@ -412,7 +915,7 @@ impl JoinAssignment {
                     let Some(batch) = input.try_next().await? else {
                         return Ok(None);
                     };
-                    let (batch, next) = spawn_cpu(move || {
+                    let (batch, next) = super::super::run_cpu_bounded(inline, move || {
                         let keep = BooleanArray::from_iter(
                             row_ids(&batch)?
                                 .values()
@@ -463,11 +966,14 @@ impl JoinAssignment {
                 stream::iter(slice_evenly(batch, slices).map(Ok))
             })
             .try_flatten()
-            .and_then(|batch| async move {
+            .and_then(move |batch| async move {
                 // A small slice can retain an entire oversized multivector row.
                 // The sorter accounts for backing allocations, so detach each
                 // bounded slice before it enters the sorter's memory pool.
-                spawn_cpu(move || deep_copy_batch_sliced(&batch).map_err(Error::from)).await
+                super::super::run_cpu_bounded(inline, move || {
+                    deep_copy_batch_sliced(&batch).map_err(Error::from)
+                })
+                .await
             })
             .boxed();
 
@@ -503,68 +1009,7 @@ impl JoinAssignment {
             },
         )?;
         let sorted = sorted.map_err(Error::from).boxed();
-        let assignment = self.clone();
-        let room = self.room.clone();
-        let reassigned = stream::try_unfold((sorted, room), move |(mut batches, room)| {
-            let assignment = assignment.clone();
-            let transformer = reference_transformer.clone();
-            let distances = distances.clone();
-            let mapping = old_to_new.clone();
-            async move {
-                let Some(batch) = batches.try_next().await? else {
-                    return Ok(None);
-                };
-                let (batch, room) = spawn_cpu(move || {
-                    let batch = assignment.prepare(&batch, &transformer)?;
-                    let mut room = room;
-                    let parts = {
-                        let raw_vectors = batch
-                            .column_by_name(RAW_VECTOR)
-                            .ok_or_else(|| Error::internal("join routing has no raw vectors"))?
-                            .as_fixed_size_list();
-                        match raw_vectors.value_type() {
-                            DataType::Float16 => assignment.route::<Float16Type>(
-                                &batch,
-                                raw_vectors,
-                                &mut room,
-                                &mapping,
-                            )?,
-                            DataType::Float32 => assignment.route::<Float32Type>(
-                                &batch,
-                                raw_vectors,
-                                &mut room,
-                                &mapping,
-                            )?,
-                            DataType::Float64 => assignment.route::<Float64Type>(
-                                &batch,
-                                raw_vectors,
-                                &mut room,
-                                &mapping,
-                            )?,
-                            DataType::Int8 => {
-                                let widened = raw_vectors.convert_to_floating_point()?;
-                                assignment
-                                    .route::<Float32Type>(&batch, &widened, &mut room, &mapping)?
-                            }
-                            DataType::UInt8 => assignment.route::<UInt8Type>(
-                                &batch,
-                                raw_vectors,
-                                &mut room,
-                                &mapping,
-                            )?,
-                            dt => {
-                                return Err(Error::invalid_input(format!(
-                                    "unsupported join vector type {dt}"
-                                )));
-                            }
-                        }
-                    };
-                    Ok((assignment.finish(batch, parts, &distances)?, room))
-                })
-                .await?;
-                Ok(Some((batch, (batches, room))))
-            }
-        });
+        let reassigned = self.route_ordered_stream(sorted, distances, old_to_new);
         Ok(new.chain(reassigned).boxed())
     }
 
@@ -1099,9 +1544,13 @@ mod tests {
             &reference,
             &sources,
             &input,
+            None,
             vec![0],
             sizes,
             8,
+            true,
+            false,
+            None,
         )
         .await?;
         let reads = survivor_reads.load(std::sync::atomic::Ordering::SeqCst);
@@ -1176,9 +1625,13 @@ mod tests {
             &reference,
             &[],
             &source,
+            None,
             (0..128).collect(),
             vec![0; 129],
             4096,
+            true,
+            false,
+            None,
         )
         .await?;
         assert_eq!(model.num_partitions(), 1);
@@ -1344,6 +1797,94 @@ mod tests {
                 .contains("join partition 0 cannot remove 2 entries"),
             "got: {err}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_join_planning_retains_admission_guard_on_cancellation() -> Result<()> {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+            false,
+        )]));
+        let fsl = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.0f32, 0.0, 1.0, 1.0]),
+            2,
+        )?;
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)])?;
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            dir.as_str(),
+            None,
+        )
+        .await?;
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.0f32, 0.0, 1.0, 1.0]),
+            2,
+        )?;
+        let transformer = Arc::new(IvfTransformer::new_partition_transformer_with_l2(
+            centroids,
+            DistanceType::L2,
+            "vec",
+            F32L2Kernel::Standard,
+        ));
+        let input =
+            RawVectorSource::dataset(Arc::new(ds), "vec".to_string(), None, true, false, None);
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(Arc::clone(&sem).acquire_owned().await.unwrap());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let finished_tx = Arc::new(std::sync::Mutex::new(Some(finished_tx)));
+
+        let permit_for_task = Arc::clone(&permit);
+        let handle = tokio::spawn(async move {
+            let guard = Some(permit_for_task);
+            let _ = scan_unassigned_join_batches_with(
+                &input,
+                &transformer,
+                false,
+                &guard,
+                move |t, b| {
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.lock().unwrap().recv();
+                    let out = t.transform(&b);
+                    if let Some(tx) = finished_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    out
+                },
+                |_, _| Ok(()),
+            )
+            .await;
+        });
+
+        started_rx.await.unwrap();
+        handle.abort();
+        let _ = handle.await;
+        drop(permit);
+
+        assert!(
+            sem.try_acquire().is_err(),
+            "join planning admission permit must stay held while blocked spawn_cpu transform runs"
+        );
+
+        release_tx.send(()).unwrap();
+        finished_rx.await.unwrap();
+        let reacquired = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            Arc::clone(&sem).acquire_owned(),
+        )
+        .await
+        .expect("join planning admission permit must release after blocked transform exits")
+        .unwrap();
+        drop(reacquired);
         Ok(())
     }
 }

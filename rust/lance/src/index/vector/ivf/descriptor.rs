@@ -24,7 +24,6 @@ use lance_core::{Error, Result};
 use lance_file::reader::{BufferDescriptor, CachedFileMetadata, FOOTER_LEN, FileReader};
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType,
-    MAX_PARTITION_SIZE_FACTOR, MIN_PARTITION_SIZE_PERCENT,
     metrics::NoOpMetricsCollector,
     pb,
     vector::{
@@ -59,9 +58,8 @@ use prost::Message;
 use uuid::Uuid;
 
 use super::{
-    IVFIndex as LegacyIvfIndex, SegmentRebalanceCandidate, SteadyStateRebalance,
-    VectorSegmentCompatibility, candidate_is_better, check_legacy_segment_readable,
-    index_type_string,
+    IVFIndex as LegacyIvfIndex, SteadyStateRebalance, VectorSegmentCompatibility,
+    check_legacy_segment_readable, index_type_string,
     shape::{IvfHeaderProbe, read_ivf_header_probe},
     shared_quantizer_model,
     v2::{FileMetadataCacheKey, IvfStateEntryBox},
@@ -73,8 +71,7 @@ use crate::{
         loading::{IvfIndexStateCacheKey, LegacyVectorIndexCacheKey, resolve_index_column},
         vector::{
             StageParams, VectorIndexParams, check_vector_identity_domain,
-            details::{target_partition_size_from_details, vector_params_from_details},
-            utils::get_vector_type,
+            details::vector_params_from_details, utils::get_vector_type,
         },
     },
 };
@@ -1753,10 +1750,7 @@ pub async fn select_steady_state_rebalance_from_descriptors(
         pairs.iter().map(|(_, desc)| *desc).collect();
     validate_descriptors_query_compatibility(&descriptors, operation)?;
 
-    let mut best_split = None;
-    let mut summed_sizes: Vec<usize> = Vec::new();
-    let mut join_threshold = None;
-
+    let mut acc = super::SteadyStateRebalanceAccumulator::new();
     for (metadata, desc) in pairs {
         if desc.is_legacy() {
             continue;
@@ -1764,63 +1758,25 @@ pub async fn select_steady_state_rebalance_from_descriptors(
         let index_type = IndexType::try_from(
             index_type_string(desc.sub_index_type, desc.quantization_type).as_str(),
         )?;
-        let target_partition_size = metadata
-            .index_details
-            .as_deref()
-            .and_then(target_partition_size_from_details)
-            .unwrap_or_else(|| index_type.target_partition_size());
-        let split_threshold = MAX_PARTITION_SIZE_FACTOR * target_partition_size;
-        join_threshold.get_or_insert(MIN_PARTITION_SIZE_PERCENT * target_partition_size / 100);
-        let num_partitions = desc.num_partitions;
-        if num_partitions == 0 {
-            continue;
-        }
-        if summed_sizes.len() < num_partitions {
-            summed_sizes.resize(num_partitions, 0);
-        }
-
-        let mut split_partition_count = 0usize;
-        for (partition_id, summed_size) in summed_sizes.iter_mut().enumerate().take(num_partitions)
-        {
-            let partition_size = desc.partition_size(partition_id);
-            *summed_size += partition_size;
-            if partition_size > split_threshold {
-                split_partition_count += 1;
-            }
-        }
-
-        let created_at_ms = metadata
-            .created_at
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(i64::MIN);
-        let split_candidate = (split_partition_count > 0).then_some(SegmentRebalanceCandidate {
-            segment_id: metadata.uuid,
-            score: split_partition_count,
-            created_at_ms,
-        });
-        if let Some(candidate) = split_candidate
-            && candidate_is_better(candidate, best_split)
-        {
-            best_split = Some(candidate);
-        }
+        let partition_lengths: Vec<u32> = (0..desc.num_partitions)
+            .map(|pid| desc.partition_size(pid) as u32)
+            .collect();
+        acc.observe_parts(
+            metadata,
+            index_type,
+            desc.num_partitions,
+            &partition_lengths,
+        );
     }
 
-    if let Some(candidate) = best_split {
-        return Ok(Some(SteadyStateRebalance::Segment(candidate.segment_id)));
-    }
-    let Some(join_threshold) = join_threshold else {
-        return Ok(None);
-    };
-    let has_join_candidate =
-        summed_sizes.len() > 1 && summed_sizes.iter().any(|&size| size < join_threshold);
-    if !has_join_candidate {
-        return Ok(None);
-    }
-    if descriptors_have_matching_model(dataset, &descriptors).await? {
-        Ok(Some(SteadyStateRebalance::MergeAll))
+    let compatibility = if acc.needs_shared_model_merge()
+        && descriptors_have_matching_model(dataset, &descriptors).await?
+    {
+        super::VectorSegmentCompatibility::SharedModel
     } else {
-        Ok(None)
-    }
+        super::VectorSegmentCompatibility::QueryCompatibleModelsDiffer
+    };
+    Ok(acc.finish(compatibility))
 }
 
 /// Descriptor-backed equivalent of `vector::fresh_vector_segment_params`.

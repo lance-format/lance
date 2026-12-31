@@ -25,7 +25,7 @@ use futures::{
 };
 use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::datatypes::Schema;
-use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
+use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_file::version::ConcreteFileVersion;
@@ -119,7 +119,7 @@ use super::{
 // the number of partitions to evaluate for reassigning
 const REASSIGN_RANGE: usize = 64;
 
-mod input;
+pub(in crate::index::vector) mod input;
 mod ivf_update;
 pub(crate) mod memory_pool;
 pub(in crate::index) mod pipeline;
@@ -147,6 +147,21 @@ const JOIN_VECTORS_PER_BATCH: usize = 1024;
 /// shuffle can still have a transform running on a Tokio worker.
 static CONSTRAINED_SPLIT_SHUFFLE: Semaphore = Semaphore::const_new(1);
 
+/// Limit concurrent IVF model-update scans (`update_ivf`) in tight (`<= 2 GiB`)
+/// containers so multiple concurrent `optimize_indices` jobs do not multiply
+/// peak planning RAM simultaneously before windowed shuffle starts.
+static CONSTRAINED_OPTIMIZE_UPDATE: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+/// Limit concurrent split/windowed shuffles inside exact `2 GiB` containers to
+/// 2 so multi-job spill-store concurrency still overlaps while bounding RAM.
+static BOUNDED_2G_SPLIT_SHUFFLE: Semaphore = Semaphore::const_new(2);
+
+/// Cap raw-vector scan/fetch batches in tight (`<= 2 GiB`) containers to 2 MiB
+/// so multi-worker S3/file scans on GNU/Linux do not ratchet glibc's dynamic
+/// `mmap_threshold` and retain large per-thread non-main arenas.
+pub(in crate::index) const MAX_BOUNDED_VECTOR_SCAN_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
 pub(in crate::index) fn constrained_vector_batch_bytes_for_limit(
     memory_limit: Option<u64>,
 ) -> Option<usize> {
@@ -158,6 +173,36 @@ pub(in crate::index) fn constrained_vector_batch_bytes_for_limit(
 
 pub(in crate::index) fn constrained_vector_batch_bytes() -> Option<usize> {
     constrained_vector_batch_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
+}
+
+/// Raw-vector scan/fetch batch budget for tight containers (`<= 2 GiB`).
+/// Extends [`constrained_vector_batch_bytes`] (`< 2 GiB`) to include exact
+/// `2 GiB` containers so high-vCPU hosts inside a `2 GiB` cgroup do not launch
+/// dozens of parallel 32 MiB scan readaheads and transform tasks concurrently.
+/// Returns `None` above `2 GiB` (zero impact on ample-memory hosts).
+pub(in crate::index) fn bounded_vector_scan_batch_bytes() -> Option<usize> {
+    let limit = effective_memory_limit_bytes()?;
+    if limit <= 2 * 1024 * 1024 * 1024 {
+        Some((limit / 64).clamp(1, MAX_BOUNDED_VECTOR_SCAN_BATCH_BYTES as u64) as usize)
+    } else {
+        None
+    }
+}
+
+/// Cap `TwoFileShuffler` flush batch accumulation under tight (`<= 2 GiB`)
+/// containers so sort/flush working buffers stay bounded alongside OS/allocator
+/// overhead. Respects an explicit `LANCE_SHUFFLE_BATCH_BYTES` override and
+/// returns `None` above `2 GiB` (zero impact on ample-memory hosts).
+pub(in crate::index) fn constrained_shuffle_batch_bytes() -> Option<usize> {
+    if std::env::var_os("LANCE_SHUFFLE_BATCH_BYTES").is_some() {
+        return None;
+    }
+    let limit = effective_memory_limit_bytes()?;
+    if limit <= 2 * 1024 * 1024 * 1024 {
+        Some(((limit / 32) as usize).clamp(16 * 1024 * 1024, 48 * 1024 * 1024))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -177,16 +222,19 @@ pub(in crate::index) fn effective_memory_limit_bytes() -> Option<u64> {
     lance_index::vector::v3::shuffler::memory::effective_memory_limit_bytes()
 }
 
+const MIN_SPLIT_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
+
 pub(in crate::index) fn constrained_split_sample_bytes_for_limit(
     memory_limit: Option<u64>,
 ) -> Option<usize> {
-    let batch_bytes = constrained_vector_batch_bytes_for_limit(memory_limit)?;
     let limit = memory_limit?;
+    let batch_bytes =
+        constrained_vector_batch_bytes_for_limit(Some(limit)).unwrap_or(MIN_SPLIT_SAMPLE_BYTES);
     Some(((limit / 16) as usize).max(batch_bytes))
 }
 
 pub(in crate::index) fn constrained_split_sample_bytes() -> Option<usize> {
-    constrained_split_sample_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
+    constrained_split_sample_bytes_for_limit(effective_memory_limit_bytes())
 }
 
 /// Apply cgroup-aware scan bounds before decoding any vector fragment when the
@@ -226,8 +274,15 @@ pub(in crate::index) fn configure_constrained_vector_scan(
 fn constrained_vector_scan_bytes(
     cgroup_memory_limit: Option<u64>,
     pool_memory_limit: Option<u64>,
+    include_exact_2gib_cgroup: bool,
 ) -> Option<usize> {
-    let cgroup_batch_bytes = constrained_vector_batch_bytes_for_limit(cgroup_memory_limit);
+    let cgroup_batch_bytes = if include_exact_2gib_cgroup {
+        cgroup_memory_limit
+            .filter(|&limit| limit <= 2 * 1024 * 1024 * 1024)
+            .map(|limit| (limit / 64).clamp(1, MAX_BOUNDED_VECTOR_SCAN_BATCH_BYTES as u64) as usize)
+    } else {
+        constrained_vector_batch_bytes_for_limit(cgroup_memory_limit)
+    };
     let pool_batch_bytes = lance_core::memory::constrained_cgroup_limit_bytes(pool_memory_limit)
         .map(|limit| (limit / 8).clamp(1, RAW_VECTOR_FETCH_BYTES as u64) as usize);
     match (cgroup_batch_bytes, pool_batch_bytes) {
@@ -238,21 +293,15 @@ fn constrained_vector_scan_bytes(
     }
 }
 
-/// Apply memory-aware scan bounds to `scanner` before decoding vector
-/// fragments: constrained bounds under `< 2 GiB` cgroups or memory pools, and
-/// [`multivector_scan_shape`] bounds on `>= 2 GiB` workers for multivector
-/// (`List<...>`) columns so batch size and readahead stay bounded in bytes even
-/// when a nullable filter disables automatic scanner byte sizing.
-pub(in crate::index) async fn configure_vector_fragment_scan_with_limits(
+async fn configure_vector_fragment_scan_inner(
     scanner: &mut crate::dataset::scanner::Scanner,
     dataset: &Dataset,
     column: &str,
     fragment_filter: Option<&[u32]>,
-    cgroup_memory_limit: Option<u64>,
-    pool_memory_limit: Option<u64>,
+    constrained_bytes: Option<usize>,
+    multivector_tuning: Option<&tokio::sync::OnceCell<(usize, usize)>>,
 ) -> Result<()> {
-    if let Some(batch_bytes) = constrained_vector_scan_bytes(cgroup_memory_limit, pool_memory_limit)
-    {
+    if let Some(batch_bytes) = constrained_bytes {
         return configure_constrained_vector_scan(scanner, dataset, column, batch_bytes);
     }
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
@@ -262,24 +311,39 @@ pub(in crate::index) async fn configure_vector_fragment_scan_with_limits(
             .field(column)
             .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
         let vector_bytes = multivector_row_bytes(&field.data_type(), 1)?;
-        let num_rows = match fragment_filter {
-            Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
-            None => dataset.count_rows(None).await?,
+        let compute_tuning = || async {
+            let num_rows = match fragment_filter {
+                Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
+                None => dataset.count_rows(None).await?,
+            };
+            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
+                dataset,
+                column,
+                num_rows,
+                fragment_filter,
+            ))
+            .await?;
+            Ok::<_, Error>(multivector_scan_shape(
+                vectors_per_row.saturating_mul(vector_bytes),
+                get_num_compute_intensive_cpus(),
+            ))
         };
-        let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
-            dataset,
-            column,
-            num_rows,
-            fragment_filter,
-        ))
-        .await?;
-        let (batch_size, readahead) = multivector_scan_shape(
-            vectors_per_row.saturating_mul(vector_bytes),
-            get_num_compute_intensive_cpus(),
-        );
+        let (batch_size, readahead) = match multivector_tuning {
+            Some(cell) => *cell.get_or_try_init(compute_tuning).await?,
+            None => compute_tuning().await?,
+        };
         scanner.batch_size(batch_size).batch_readahead(readahead);
     }
     Ok(())
+}
+
+/// Memory and multivector tuning parameters for [`open_bounded_vector_scan_stream_with_tuning`].
+pub(super) struct BoundedVectorScanTuning<'a> {
+    pub(super) fragment_filter: Option<&'a [u32]>,
+    pub(super) cgroup_memory_limit: Option<u64>,
+    pub(super) pool_memory_limit: Option<u64>,
+    pub(super) include_exact_2gib_cgroup: bool,
+    pub(super) multivector_tuning: Option<&'a tokio::sync::OnceCell<(usize, usize)>>,
 }
 
 /// Configure `scanner` with memory-aware scan bounds and open a
@@ -287,22 +351,24 @@ pub(in crate::index) async fn configure_vector_fragment_scan_with_limits(
 /// whose oversized multivector rows are sliced to stay within the active
 /// vector byte budget (shared across both vector index building and
 /// fragment append / consolidation verification scans).
-pub(in crate::index) async fn open_bounded_vector_scan_stream_with_limits(
+pub(super) async fn open_bounded_vector_scan_stream_with_tuning(
     scanner: &mut crate::dataset::scanner::Scanner,
     dataset: &Dataset,
     column: &str,
-    fragment_filter: Option<&[u32]>,
-    cgroup_memory_limit: Option<u64>,
-    pool_memory_limit: Option<u64>,
+    tuning: BoundedVectorScanTuning<'_>,
 ) -> Result<impl RecordBatchStream + Unpin + 'static + use<>> {
-    let constrained_bytes = constrained_vector_scan_bytes(cgroup_memory_limit, pool_memory_limit);
-    configure_vector_fragment_scan_with_limits(
+    let constrained_bytes = constrained_vector_scan_bytes(
+        tuning.cgroup_memory_limit,
+        tuning.pool_memory_limit,
+        tuning.include_exact_2gib_cgroup,
+    );
+    configure_vector_fragment_scan_inner(
         scanner,
         dataset,
         column,
-        fragment_filter,
-        cgroup_memory_limit,
-        pool_memory_limit,
+        tuning.fragment_filter,
+        constrained_bytes,
+        tuning.multivector_tuning,
     )
     .await?;
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
@@ -332,6 +398,34 @@ pub(in crate::index) async fn open_bounded_vector_scan_stream_with_limits(
     Ok(RecordBatchStreamAdapter::new(schema, stream.boxed()))
 }
 
+/// Configure `scanner` with memory-aware scan bounds and open a
+/// [`RecordBatchStream`] whose identity column is normalized to `_rowid` and
+/// whose oversized multivector rows are sliced to stay within the active
+/// vector byte budget (shared across both vector index building and
+/// fragment append / consolidation verification scans).
+pub(in crate::index) async fn open_bounded_vector_scan_stream_with_limits(
+    scanner: &mut crate::dataset::scanner::Scanner,
+    dataset: &Dataset,
+    column: &str,
+    fragment_filter: Option<&[u32]>,
+    cgroup_memory_limit: Option<u64>,
+    pool_memory_limit: Option<u64>,
+) -> Result<impl RecordBatchStream + Unpin + 'static + use<>> {
+    open_bounded_vector_scan_stream_with_tuning(
+        scanner,
+        dataset,
+        column,
+        BoundedVectorScanTuning {
+            fragment_filter,
+            cgroup_memory_limit,
+            pool_memory_limit,
+            include_exact_2gib_cgroup: false,
+            multivector_tuning: None,
+        },
+    )
+    .await
+}
+
 pub(in crate::index) async fn open_bounded_vector_scan_stream(
     scanner: &mut crate::dataset::scanner::Scanner,
     dataset: &Dataset,
@@ -349,6 +443,372 @@ pub(in crate::index) async fn open_bounded_vector_scan_stream(
     .await
 }
 
+/// Return freed glibc arena pages to the OS when running under a tight memory
+/// limit (`<= 4 GiB`). On high-vCPU GNU/Linux hosts inside 1.5–2 GiB cgroups,
+/// glibc's per-thread arenas and dynamic `mmap_threshold` can retain hundreds
+/// of MiB of freed Arrow buffers across scan/transform/merge batches.
+/// No-op on ample-memory hosts (`> 4 GiB`) and non-GNU targets.
+pub(super) const CONSTRAINED_HEAP_TRIM_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub(super) const CONSTRAINED_HEAP_TRIM_INTERVAL_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) fn is_constrained_heap_limit() -> bool {
+    effective_memory_limit_bytes().is_some_and(|limit| limit <= CONSTRAINED_HEAP_TRIM_LIMIT_BYTES)
+}
+
+pub(super) fn maybe_trim_constrained_heap() {
+    if is_constrained_heap_limit() {
+        lance_core::memory::trim_glibc_heap();
+    }
+}
+
+/// Run CPU-bound work inline only when already executing on the dedicated
+/// 2-worker `CONSTRAINED_BUILD_RUNTIME` (`<= 2 GiB` on `> 2` CPU hosts) so
+/// sequential transforms and partition builds do not hop across the global
+/// `lance-cpu` pool and trap per-thread 64 MiB glibc non-main arenas. On
+/// caller runtimes (including fresh `create_index` and `<= 2` CPU hosts) and
+/// on ample RAM (`> 2 GiB`), always delegates to `spawn_cpu` so caller async
+/// workers are never blocked.
+pub(super) async fn run_cpu_bounded<F, R>(inline: bool, f: F) -> Result<R>
+where
+    F: FnOnce() -> Result<R> + Send + 'static,
+    R: Send + 'static,
+{
+    if inline && is_in_constrained_build_runtime() {
+        f()
+    } else {
+        lance_core::utils::tokio::spawn_cpu(f).await
+    }
+}
+
+tokio::task_local! {
+    static IN_CONSTRAINED_BUILD_RUNTIME: bool;
+}
+
+/// Shared 2-worker Tokio runtime for tight-memory (`<= 2 GiB`) vector index
+/// build/optimize executions on high-vCPU hosts.
+///
+/// On high-vCPU GNU/Linux hosts inside 1.5–2 GiB cgroups, Lance v2 data page
+/// reads (`8–24 MiB`) dispatched across 32+ caller Tokio workers ratchet
+/// glibc's process-global `trim_threshold` up to `48 MiB`, leaving `36–54 MiB`
+/// in each worker's non-main arena `av->top` that `malloc_trim(0)` cannot
+/// reclaim. Confining tight-memory index builds to a shared 2-worker runtime
+/// bounds per-worker arena overhead to at most 2 worker arenas while retaining
+/// full async object-store I/O concurrency. Never initialized above `2 GiB`.
+static CONSTRAINED_BUILD_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
+    std::sync::OnceLock::new();
+static CONSTRAINED_BUILD_RUNTIME_INIT: Mutex<()> = Mutex::new(());
+
+pub(super) fn is_in_constrained_build_runtime() -> bool {
+    IN_CONSTRAINED_BUILD_RUNTIME
+        .try_with(|&inside| inside)
+        .unwrap_or(false)
+}
+
+fn should_use_constrained_build_runtime_for(
+    memory_limit: Option<u64>,
+    host_cpus: usize,
+    already_inside: bool,
+) -> bool {
+    !already_inside
+        && host_cpus > 2
+        && memory_limit.is_some_and(|limit| limit <= 2 * 1024 * 1024 * 1024)
+}
+
+pub(in crate::index::vector) fn should_use_constrained_build_runtime() -> bool {
+    let host_cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    should_use_constrained_build_runtime_for(
+        effective_memory_limit_bytes(),
+        host_cpus,
+        is_in_constrained_build_runtime(),
+    )
+}
+
+fn constrained_build_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    if let Some(rt) = CONSTRAINED_BUILD_RUNTIME.get() {
+        return Ok(rt);
+    }
+    let _init_guard = CONSTRAINED_BUILD_RUNTIME_INIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(rt) = CONSTRAINED_BUILD_RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .thread_name("lance-ivf-constrained")
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            Error::internal(format!(
+                "failed to create constrained IVF build runtime: {e}"
+            ))
+        })?;
+    Ok(CONSTRAINED_BUILD_RUNTIME.get_or_init(|| rt))
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn spawn_on_constrained_build_runtime<F, T>(
+    rt: &'static tokio::runtime::Runtime,
+    fut: F,
+) -> tokio::task::JoinHandle<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    use tracing::Instrument as _;
+    use tracing::instrument::WithSubscriber as _;
+
+    let span = tracing::Span::current();
+    let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+    let scoped = IN_CONSTRAINED_BUILD_RUNTIME
+        .scope(
+            true,
+            lance_core::utils::tokio::capture_compute_concurrency(fut),
+        )
+        .instrument(span)
+        .with_subscriber(dispatcher);
+    rt.handle().spawn(scoped)
+}
+
+pub(in crate::index::vector) async fn run_on_constrained_build_runtime<F, T>(fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let rt = constrained_build_runtime()?;
+    let mut guard = AbortOnDrop(Some(spawn_on_constrained_build_runtime(rt, fut)));
+    let join_res = guard.0.as_mut().expect("join handle initialized").await;
+    guard.0 = None;
+    match join_res {
+        Ok(value) => Ok(value),
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(err) => Err(Error::internal(format!(
+            "constrained IVF build task cancelled: {err}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
+    dataset: &Dataset,
+    options: &OptimizeOptions,
+    source_metadata: &[lance_table::format::IndexMetadata],
+    build_options: &pipeline::BuildOptions<S, Q>,
+    input: &mut pipeline::BuildInput<Q>,
+    existing_sources: &mut Vec<ExistingIndex>,
+    ivf: IvfModel,
+    new_coverage: &RoaringBitmap,
+) -> Result<(VectorIndexBuildSummary, bool)> {
+    Box::pin(pipeline::prepare_ivf_model(
+        build_options,
+        input,
+        existing_sources,
+    ))
+    .await?;
+    let merged_count = input
+        .update
+        .as_ref()
+        .ok_or_else(|| Error::internal("IVF update result missing"))?
+        .num_indices_to_merge(Some(options), existing_sources.len());
+    if merged_count == 0
+        && matches!(
+            input.vectors,
+            pipeline::VectorInput::Empty
+                | pipeline::VectorInput::Replayable(input::RawVectorSource::Empty)
+        )
+    {
+        return Ok((
+            VectorIndexBuildSummary {
+                indices_merged: 0,
+                files: Vec::new(),
+                num_vectors_shuffled: 0,
+            },
+            false,
+        ));
+    }
+    let mut refreshed = false;
+    if merged_count > 0 && !source_metadata.is_empty() {
+        if source_metadata.len() != existing_sources.len() {
+            return Err(Error::internal(format!(
+                "Vector merge has {} source metadata entries for {} sources",
+                source_metadata.len(),
+                existing_sources.len()
+            )));
+        }
+        let merged_metadata = &source_metadata[source_metadata.len() - merged_count..];
+        let live = dataset.load_fragment_bitmap().await?;
+        let coverage = merged_metadata
+            .iter()
+            .filter_map(|metadata| metadata.effective_fragment_bitmap(&live))
+            .fold(RoaringBitmap::new(), |coverage, fragments| {
+                coverage | fragments
+            });
+        let output_coverage = &coverage | new_coverage;
+        if super::merge::needs_overlay_refresh(dataset, merged_metadata, &output_coverage).await? {
+            // Refresh only sources the normal policy actually merges. Resolve
+            // partitions again from current values: an overlay can move a row
+            // between kept and removed partitions of the first join plan.
+            Box::pin(pipeline::refresh_merge_input(
+                build_options,
+                input,
+                &coverage,
+            ))
+            .await?;
+            existing_sources.clear();
+            input.ivf = Some(ivf);
+            input.update = None;
+            refreshed = true;
+        }
+    }
+    let mut summary = Box::pin(pipeline::build_ivf_index(
+        build_options,
+        input,
+        std::mem::take(existing_sources),
+    ))
+    .await?;
+    summary.indices_merged = merged_count;
+    Ok((summary, refreshed))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn optimize_partitions<'a, S: IvfSubIndex + 'static, Q: Quantization + 'static>(
+    dataset: &'a Dataset,
+    column: &'a str,
+    index_dir: Path,
+    distance_type: DistanceType,
+    shuffler: Option<Box<dyn Shuffler>>,
+    sub_index_params: S::BuildParams,
+    frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
+    options: &'a OptimizeOptions,
+    target_partition_size: Option<usize>,
+    ivf: IvfModel,
+    quantizer: Q,
+    mut existing_sources: Vec<ExistingIndex>,
+    source_metadata: &'a [lance_table::format::IndexMetadata],
+    unindexed: Option<super::ivf::VectorIndexInput<impl RecordBatchStream + Unpin + 'static>>,
+) -> futures::future::BoxFuture<'a, Result<(VectorIndexBuildSummary, bool)>> {
+    Box::pin(async move {
+        // A segment written here joins the index `existing_sources` belong to
+        // and stores what they store, whether it merges them or is appended
+        // beside them, so it takes their domain rather than a fresh build's.
+        // Appending a row-address delta to a row-id-domain index would leave
+        // one index holding both numbering systems, and -- because the delta
+        // inherits that index's `index_version` -- announcing the wrong one.
+        let address_domain = existing_sources
+            .first()
+            .map(|existing| existing.stores_row_addrs())
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "optimizing vector index on column '{column}' found no existing segment to take \
+                     its identity domain from"
+                ))
+            })?;
+        let spill_scope = input::OperationSpillScope::try_default_for_session(
+            &dataset.session().shared_spill_store(),
+        )?;
+        let (vectors, new_coverage) = match unindexed {
+            Some(super::ivf::VectorIndexInput::Stream { data, fragments }) => {
+                (pipeline::VectorInput::Stream(data.boxed()), fragments)
+            }
+            Some(super::ivf::VectorIndexInput::Fragments {
+                fragments,
+                filter_nulls,
+            }) => {
+                let frag_ids: Vec<u32> = fragments.iter().collect();
+                let raw = input::RawVectorSource::dataset(
+                    Arc::new(dataset.clone()),
+                    column.to_owned(),
+                    Some(frag_ids),
+                    address_domain,
+                    filter_nulls,
+                    spill_scope.clone(),
+                );
+                (pipeline::VectorInput::Replayable(raw), fragments)
+            }
+            None => (pipeline::VectorInput::Empty, RoaringBitmap::new()),
+        };
+        let build_options = pipeline::BuildOptions::<S, Q> {
+            progress: options.progress.clone(),
+            optimize_options: Some(options.clone()),
+            target_partition_size,
+            ..pipeline::BuildOptions::new(
+                dataset.clone(),
+                column.to_owned(),
+                index_dir,
+                distance_type,
+                shuffler,
+                None,
+                None,
+                sub_index_params,
+                frag_reuse_index,
+                address_domain,
+            )
+        };
+        let mut input = pipeline::BuildInput {
+            update: None,
+            ivf: Some(ivf.clone()),
+            quantizer: Some(quantizer),
+            vectors,
+            spill_scope,
+        };
+        if should_use_constrained_build_runtime() {
+            let dataset_owned = dataset.clone();
+            let options_owned = options.clone();
+            let source_metadata_owned = source_metadata.to_vec();
+            run_on_constrained_build_runtime(async move {
+                run_optimize_partitions(
+                    &dataset_owned,
+                    &options_owned,
+                    &source_metadata_owned,
+                    &build_options,
+                    &mut input,
+                    &mut existing_sources,
+                    ivf,
+                    &new_coverage,
+                )
+                .await
+            })
+            .await?
+        } else {
+            run_optimize_partitions(
+                dataset,
+                options,
+                source_metadata,
+                &build_options,
+                &mut input,
+                &mut existing_sources,
+                ivf,
+                &new_coverage,
+            )
+            .await
+        }
+    })
+}
+
+pub(super) async fn acquire_constrained_optimize_update_permit()
+-> Result<Option<Arc<OwnedSemaphorePermit>>> {
+    if bounded_vector_scan_batch_bytes().is_none() {
+        return Ok(None);
+    }
+    let permit = Arc::clone(&CONSTRAINED_OPTIMIZE_UPDATE)
+        .acquire_owned()
+        .await
+        .map_err(|_| Error::internal("IVF optimize update admission closed"))?;
+    Ok(Some(Arc::new(permit)))
+}
+
 struct SplitShuffleBudget {
     batch_bytes: usize,
     _permit: SemaphorePermit<'static>,
@@ -356,7 +816,22 @@ struct SplitShuffleBudget {
 
 impl SplitShuffleBudget {
     async fn acquire() -> Result<Option<Arc<Self>>> {
-        Self::acquire_for_limit(lance_core::memory::cgroup_memory_limit_bytes()).await
+        if let Some(budget) =
+            Self::acquire_for_limit(lance_core::memory::cgroup_memory_limit_bytes()).await?
+        {
+            return Ok(Some(budget));
+        }
+        let Some(batch_bytes) = bounded_vector_scan_batch_bytes() else {
+            return Ok(None);
+        };
+        let permit = BOUNDED_2G_SPLIT_SHUFFLE
+            .acquire()
+            .await
+            .map_err(|_| Error::internal("IVF bounded split shuffle admission closed"))?;
+        Ok(Some(Arc::new(Self {
+            batch_bytes,
+            _permit: permit,
+        })))
     }
 
     async fn acquire_for_limit(memory_limit: Option<u64>) -> Result<Option<Arc<Self>>> {
@@ -368,7 +843,7 @@ impl SplitShuffleBudget {
             .await
             .map_err(|_| Error::internal("IVF split shuffle admission closed"))?;
         Ok(Some(Arc::new(Self {
-            batch_bytes,
+            batch_bytes: batch_bytes.min(MAX_BOUNDED_VECTOR_SCAN_BATCH_BYTES),
             _permit: permit,
         })))
     }
@@ -766,6 +1241,7 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     // remains `Sync` (the boxed dyn Stream is not Sync on its own).
     shuffle_data_input: Mutex<Option<pipeline::VectorInput>>,
     ivf_update: Option<ivf_update::IvfUpdate>,
+    spill_scope: Option<input::OperationSpillScope>,
 
     // fields for merging indices / remapping
     existing_indices: Vec<ExistingIndex>,
@@ -863,6 +1339,10 @@ enum PartitionBuildPayload {
 struct PartitionBuildResult {
     partition_id: usize,
     payload: PartitionBuildPayload,
+    /// Additional loss (e.g. from a multi-partition shuffle window or M2
+    /// staying neighbor rows) added unconditionally even if this partition is
+    /// empty.
+    extra_loss: f64,
 }
 
 impl PartitionBuildResult {
@@ -870,6 +1350,7 @@ impl PartitionBuildResult {
         Self {
             partition_id,
             payload: PartitionBuildPayload::Built(built),
+            extra_loss: 0.0,
         }
     }
 
@@ -877,7 +1358,13 @@ impl PartitionBuildResult {
         Self {
             partition_id,
             payload: PartitionBuildPayload::Streamed(writer_fn),
+            extra_loss: 0.0,
         }
+    }
+
+    fn with_extra_loss(mut self, extra_loss: f64) -> Self {
+        self.extra_loss += extra_loss;
+        self
     }
 }
 
@@ -1034,6 +1521,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Drop for BuildInputGua
         self.builder.ivf = self.input.ivf.take();
         self.builder.quantizer = self.input.quantizer.take();
         self.builder.ivf_update = self.input.update.take();
+        self.builder.spill_scope = self.input.spill_scope.take();
         self.builder.restore_input(std::mem::replace(
             &mut self.input.vectors,
             pipeline::VectorInput::Dataset,
@@ -1078,6 +1566,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             shuffle_reader: None,
             shuffle_data_input: Mutex::new(None),
             ivf_update: None,
+            spill_scope: None,
             existing_indices: Vec::new(),
             frag_reuse_index,
             fragment_filter: None,
@@ -1145,6 +1634,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             shuffle_reader: None,
             shuffle_data_input: Mutex::new(None),
             ivf_update: None,
+            spill_scope: None,
             // Only an address-domain segment is remapped: a row-id-domain one
             // on a stable-row-id dataset keeps its ids through a rewrite, and
             // without stable row ids the two domains coincide.
@@ -1174,12 +1664,22 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             ivf: self.ivf.take(),
             quantizer: self.quantizer.take(),
             vectors: self.take_input(),
+            spill_scope: self.spill_scope.take(),
         };
         let mut guard = BuildInputGuard {
             builder: self,
             input,
         };
-        pipeline::build_ivf_index(&guard.builder.build_options(), &mut guard.input, sources).await
+        let options = guard.builder.build_options();
+        // Box the large generic pipeline future so the multi-arm `(S, Q)`
+        // dispatch in `optimize_vector_indices_v2` does not inline a copy per
+        // arm onto the calling thread stack under `opt-level = 0` (`linux-arm`).
+        Box::pin(pipeline::build_ivf_index(
+            &options,
+            &mut guard.input,
+            sources,
+        ))
+        .await
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1821,6 +2321,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             quantizer: self.quantizer.take(),
             vectors: pipeline::VectorInput::Stream(data.boxed()),
             update: None,
+            spill_scope: self.spill_scope.take(),
         };
         {
             let mut guard = BuildInputGuard {
@@ -1842,7 +2343,15 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     .as_ref()
                     .ok_or_else(|| Error::internal("IVF missing before explicit shuffle"))?;
                 ivf_update::validate_reference(dataset, &options.column, model).await?;
-                Some(pipeline::prepare_replayable(&options, &mut guard.input.vectors).await?)
+                let op_scope = guard.input.spill_scope.clone();
+                Some(
+                    pipeline::prepare_replayable(
+                        &options,
+                        &mut guard.input.vectors,
+                        op_scope.as_ref(),
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -1860,6 +2369,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .shuffler
                 .as_deref()
                 .ok_or_else(|| Error::invalid_input("shuffler not set before shuffle data"))?;
+            // Explicit `shuffle_data` uses a non-windowed single-reader shuffler that
+            // cannot adaptively subdivide on `DiskCapExceeded`. Follow the same
+            // parent-store policy as `pipeline::build_index` rather than inheriting a
+            // retained windowed-optimize `OperationSpillScope` cap across retries.
             if let Some(source) = raw {
                 let reader = pipeline::shuffle_and_quantize(
                     &options,
@@ -1867,6 +2380,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     quantizer,
                     source.open().await?,
                     shuffler,
+                    None,
                     None,
                 )
                 .await?;
@@ -1877,9 +2391,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 else {
                     return Err(Error::internal("explicit shuffle lost its stream"));
                 };
-                let reader =
-                    pipeline::shuffle_and_quantize(&options, ivf, quantizer, data, shuffler, None)
-                        .await?;
+                let reader = pipeline::shuffle_and_quantize(
+                    &options, ivf, quantizer, data, shuffler, None, None,
+                )
+                .await?;
                 guard.input.vectors = pipeline::VectorInput::Prepared(reader);
             }
         }
@@ -2053,13 +2568,14 @@ fn make_singleton_pool_job(
                 .acquire_owned()
                 .await
                 .map_err(|_| Error::internal("partition entry semaphore was closed"))?;
+            let inline_build = bounded_vector_scan_batch_bytes().is_some();
             let builds: FreshWindowBuildStream = stream::once(async move {
                 let _cpu_permit = cpu_permits
                     .acquire_owned()
                     .await
                     .map_err(|_| Error::internal("partition build CPU semaphore was closed"))?;
                 let broker_for_cpu = Arc::clone(&broker_start);
-                let (built, output_lease) = spawn_cpu(move || {
+                let (built, output_lease) = run_cpu_bounded(inline_build, move || {
                     let mut built = build_partition(partition_id, batches, loss, Vec::new())?;
                     let output_lease = if let Some(built_part) = built.as_mut() {
                         built_part.compact_shared_outputs()?;
@@ -2155,6 +2671,7 @@ fn build_fresh_partitions_windowed_with_pool(
         .max(1)
         .min(partition_concurrency.saturating_mul(PARTITION_BUILD_ENTRIES_PER_WORKER));
     let cpu_permits = Arc::new(Semaphore::new(partition_concurrency));
+    let inline_build = bounded_vector_scan_batch_bytes().is_some();
     let broker = memory_pool.map(|pool| MemoryPoolBroker::new(pool, "IvfPartitionBuild"));
     let compact_shared_outputs = broker.as_ref().is_some_and(|broker| {
         memory_pool::should_compact_shared_outputs(
@@ -2361,7 +2878,7 @@ fn build_fresh_partitions_windowed_with_pool(
                                 cpu_permits.acquire_owned().await.map_err(|_| {
                                     Error::internal("partition build CPU semaphore was closed")
                                 })?;
-                            let (built, output_lease) = spawn_cpu(move || {
+                            let (built, output_lease) = run_cpu_bounded(inline_build, move || {
                                 let mut built = build_partition(
                                     partition_id,
                                     input.batches,
@@ -2677,7 +3194,7 @@ async fn merge_partitions(
     let num_partitions = ivf.num_partitions();
     let colocate_partition_pages =
         should_colocate_partition_pages(&index_type_str, num_partitions, num_storage_cols);
-    let writer_data_cache_bytes = constrained_vector_batch_bytes()
+    let writer_data_cache_bytes = bounded_vector_scan_batch_bytes()
         .map(|bytes| bytes as u64)
         .or_else(|| {
             (!colocate_partition_pages)
@@ -2720,11 +3237,17 @@ async fn merge_partitions(
 
         while let Some((partition_id, result)) = ordered_results.pop_next() {
             let Budgeted {
-                value: PartitionBuildResult { payload, .. },
+                value:
+                    PartitionBuildResult {
+                        payload,
+                        extra_loss,
+                        ..
+                    },
                 permit: _permit,
                 entry_permit: _entry_permit,
                 output_lease: _output_lease,
             } = result;
+            total_loss += extra_loss;
             let completed_partitions = partition_id + 1;
             progress
                 .stage_progress("merge_partitions", completed_partitions as u64)
@@ -3093,7 +3616,7 @@ async fn shuffle_transformed(
             .map_err(|err| Error::internal(format!("split shuffle read task failed: {err}")))?
         });
         (data.boxed(), 1)
-    } else if constrained {
+    } else if constrained || bounded_vector_scan_batch_bytes().is_some() {
         (data, 1)
     } else {
         (data, get_num_compute_intensive_cpus())
@@ -3223,7 +3746,7 @@ pub(super) async fn take_vectors_stream(
     rows_per_chunk: usize,
     prefetch: usize,
     address_domain: bool,
-) -> Result<impl Stream<Item = Result<RecordBatch>> + Send + 'static> {
+) -> Result<impl Stream<Item = Result<RecordBatch>> + Send + 'static + use<>> {
     let projection = Arc::new(dataset.schema().project(&[column])?);
     let row_ids = if address_domain {
         dataset.filter_deleted_addresses(row_ids).await?
@@ -3251,6 +3774,411 @@ pub(super) async fn take_vectors_stream(
             }
         },
     ))
+}
+
+/// Threshold of disjoint contiguous row-address runs inside a single fragment
+/// above which a bounded sequential fragment scan + in-memory `RoaringBitmap`
+/// filter replaces random per-row `TakeBuilder` range reads. On object stores
+/// (e.g. S3 Standard), hundreds of scattered point takes amplify both S3 GET
+/// count and decoded page read bytes by 10–100× vs one sequential fragment scan.
+const FRAGMENT_SCAN_RUN_THRESHOLD: usize = 64;
+
+/// Maximum row IDs/addresses materialized into a single `Take` batch before
+/// handing off to `take_vectors_stream` (`16_384 * 8 B = 128 KiB`), keeping
+/// large contiguous selections bounded in RAM even under tight cgroups.
+const MAX_TAKE_ADDRESS_CHUNK_ROWS: usize = 16 * 1024;
+
+struct TakeAddressChunks {
+    frags: std::vec::IntoIter<(u32, RoaringBitmap)>,
+    cur: Option<(u64, roaring::bitmap::IntoIter)>,
+    chunk_rows: usize,
+}
+
+impl TakeAddressChunks {
+    fn new(frags: Vec<(u32, RoaringBitmap)>, chunk_rows: usize) -> Self {
+        Self {
+            frags: frags.into_iter(),
+            cur: None,
+            chunk_rows: chunk_rows.max(1),
+        }
+    }
+}
+
+impl Iterator for TakeAddressChunks {
+    type Item = Vec<u64>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut chunk = Vec::new();
+        while chunk.len() < self.chunk_rows {
+            if self.cur.is_none() {
+                let Some((frag_id, bitmap)) = self.frags.next() else {
+                    break;
+                };
+                self.cur = Some(((frag_id as u64) << 32, bitmap.into_iter()));
+            }
+            if let Some((frag_hi, iter)) = self.cur.as_mut() {
+                if let Some(off) = iter.next() {
+                    if chunk.is_empty() {
+                        chunk.reserve(self.chunk_rows.min(1024));
+                    }
+                    chunk.push(*frag_hi | (off as u64));
+                } else {
+                    self.cur = None;
+                }
+            }
+        }
+        (!chunk.is_empty()).then_some(chunk)
+    }
+}
+
+struct RoaringTreemapChunks {
+    iter: roaring::treemap::IntoIter,
+    chunk_rows: usize,
+}
+
+impl RoaringTreemapChunks {
+    fn new(map: RoaringTreemap, chunk_rows: usize) -> Self {
+        Self {
+            iter: map.into_iter(),
+            chunk_rows: chunk_rows.max(1),
+        }
+    }
+}
+
+impl Iterator for RoaringTreemapChunks {
+    type Item = Vec<u64>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut chunk = Vec::new();
+        while chunk.len() < self.chunk_rows {
+            let Some(id) = self.iter.next() else {
+                break;
+            };
+            if chunk.is_empty() {
+                chunk.reserve(self.chunk_rows.min(1024));
+            }
+            chunk.push(id);
+        }
+        (!chunk.is_empty()).then_some(chunk)
+    }
+}
+
+fn fixed_vector_row_bytes(dataset: &Dataset, column: &str) -> Option<u64> {
+    dataset.schema().field(column).and_then(|field| {
+        let arrow_field = Field::from(field);
+        match field.data_type() {
+            DataType::FixedSizeList(_, dim) if dim > 0 => {
+                Some((dim as u64).saturating_mul(vector_field_element_width(&arrow_field) as u64))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Decide whether scattered selected rows should use a sequential fragment/table
+/// scan instead of `Take`, unifying local (`4 KiB`) and cloud (`64 KiB`) block
+/// coalescing across both physical addresses and stable logical row IDs.
+///
+/// Only switches to a full scan when `runs > FRAGMENT_SCAN_RUN_THRESHOLD` AND
+/// either the average inter-row byte gap is small enough that `block_size`
+/// range coalescing would fetch the whole page anyway (`avg_gap_bytes <=
+/// block_size`) or `>= 25%` of the rows are selected. When `vector_row_bytes`
+/// is unknown (variable-length multivectors), preserves the `1/64` threshold.
+pub(super) fn should_scan_selected_rows(
+    selected_rows: u64,
+    total_rows: u64,
+    runs: usize,
+    block_size: u64,
+    vector_row_bytes: Option<u64>,
+) -> bool {
+    if runs <= FRAGMENT_SCAN_RUN_THRESHOLD || selected_rows == 0 || total_rows == 0 {
+        return false;
+    }
+    if let Some(row_bytes) = vector_row_bytes {
+        let stride_rows = (total_rows / selected_rows).max(1);
+        let avg_gap_bytes = stride_rows.saturating_sub(1).saturating_mul(row_bytes);
+        avg_gap_bytes <= block_size
+            || (selected_rows as u128).saturating_mul(4) >= total_rows as u128
+    } else {
+        (selected_rows as u128).saturating_mul(64) >= total_rows as u128
+    }
+}
+
+/// Fetch raw vectors for `selected_ids` using fragment-coalesced sequential
+/// scans whenever the requested rows are scattered across a fragment (`runs > 64`),
+/// falling back to `take_vectors_stream` for sparse/contiguous lookups.
+///
+/// Preserves `address_domain`, skips deleted rows, respects
+/// `bounded_vector_scan_batch_bytes()` inside tight cgroups, and uses `0 B` of
+/// temp disk. For `address_domain == true`, rows are emitted in ascending
+/// `RowAddress` order.
+pub(super) async fn fetch_selected_vectors_stream(
+    dataset: &Dataset,
+    column: &str,
+    selected_ids: &RoaringTreemap,
+    rows_per_chunk: usize,
+    prefetch: usize,
+    address_domain: bool,
+) -> Result<BatchStream> {
+    if selected_ids.is_empty() {
+        return Ok(stream::empty().boxed());
+    }
+
+    let dataset = Arc::new(dataset.clone());
+    let column = column.to_owned();
+    // When stable row IDs are disabled, logical `_rowid` values are identical
+    // to physical `RowAddress` values `(frag_id << 32) | offset`, so we can
+    // prune scans strictly to touched fragments instead of full-scanning the
+    // entire dataset (including untouched newly appended fragments).
+    let ids_are_addresses = address_domain || !dataset.manifest.uses_stable_row_ids();
+
+    // Under tight cgroups, cap outer take batches to `MAX_TAKE_ADDRESS_CHUNK_ROWS`
+    // so address vectors and take buffers stay tiny. On ample RAM, let
+    // `take_vectors_stream` pipeline across the whole segment (capped at 2 MiB
+    // of u64 addresses = 256K rows) instead of adding serial S3 chunk barriers.
+    const AMPLE_RAM_TAKE_ADDRESS_CHUNK_ROWS: usize = 256 * 1024;
+    let outer_take_chunk_rows = if bounded_vector_scan_batch_bytes().is_some() {
+        rows_per_chunk
+            .max(1)
+            .saturating_mul(prefetch.max(1))
+            .clamp(1, MAX_TAKE_ADDRESS_CHUNK_ROWS)
+    } else {
+        (selected_ids
+            .len()
+            .min(AMPLE_RAM_TAKE_ADDRESS_CHUNK_ROWS as u64) as usize)
+            .max(1)
+    };
+
+    if ids_are_addresses {
+        enum FragFetchSegment {
+            Scan(Vec<u32>),
+            Take(Vec<(u32, RoaringBitmap)>),
+        }
+
+        // Group physical RowAddresses by fragment_id and count disjoint runs.
+        let mut groups: Vec<(u32, RoaringBitmap, usize)> = Vec::new();
+        let mut cur_frag: Option<u32> = None;
+        let mut cur_bitmap = RoaringBitmap::new();
+        let mut prev_offset: Option<u32> = None;
+        let mut cur_runs = 0usize;
+
+        for addr in selected_ids.iter() {
+            let frag = (addr >> 32) as u32;
+            let offset = addr as u32;
+            if cur_frag != Some(frag) {
+                if let Some(prev_frag) = cur_frag {
+                    groups.push((prev_frag, std::mem::take(&mut cur_bitmap), cur_runs));
+                }
+                cur_frag = Some(frag);
+                cur_bitmap.insert(offset);
+                prev_offset = Some(offset);
+                cur_runs = 1;
+            } else {
+                cur_bitmap.insert(offset);
+                if prev_offset.is_none_or(|p| p.wrapping_add(1) != offset) {
+                    cur_runs += 1;
+                }
+                prev_offset = Some(offset);
+            }
+        }
+        if let Some(last_frag) = cur_frag {
+            groups.push((last_frag, cur_bitmap, cur_runs));
+        }
+
+        // Resolve existing fragment row counts from in-memory manifest metadata
+        // (zero I/O) so sparse scattered lookups (`selectivity < 1/64`) use
+        // point takes instead of full-scanning huge fragments, while dense
+        // fragments coalesce into parallel fragment-pruned sequential scans.
+        let touched_frag_ids: Vec<u32> = groups.iter().map(|(fid, _, _)| *fid).collect();
+        let existing_frag_rows: HashMap<u32, usize> = dataset
+            .get_existing_fragment_metadata_from_ids(&touched_frag_ids)
+            .into_iter()
+            .map(|frag| (frag.id as u32, frag.physical_rows.unwrap_or(0)))
+            .collect();
+
+        let block_size = dataset.table_state.storage.block_size() as u64;
+        let vector_row_bytes = fixed_vector_row_bytes(&dataset, &column);
+
+        let mut segments: Vec<FragFetchSegment> = Vec::new();
+        for (frag_id, local_offsets, runs) in groups {
+            let Some(&frag_rows) = existing_frag_rows.get(&frag_id) else {
+                continue;
+            };
+            let should_scan = should_scan_selected_rows(
+                local_offsets.len(),
+                frag_rows as u64,
+                runs,
+                block_size,
+                vector_row_bytes,
+            );
+            if should_scan {
+                if let Some(FragFetchSegment::Scan(frag_ids)) = segments.last_mut() {
+                    frag_ids.push(frag_id);
+                } else {
+                    segments.push(FragFetchSegment::Scan(vec![frag_id]));
+                }
+            } else if let Some(FragFetchSegment::Take(existing_frags)) = segments.last_mut() {
+                existing_frags.push((frag_id, local_offsets));
+            } else {
+                segments.push(FragFetchSegment::Take(vec![(frag_id, local_offsets)]));
+            }
+        }
+
+        let selected = Arc::new(selected_ids.clone());
+        let per_segment = stream::iter(segments)
+            .then(move |segment| {
+                let dataset = Arc::clone(&dataset);
+                let column = column.clone();
+                let selected = Arc::clone(&selected);
+                async move {
+                    match segment {
+                        FragFetchSegment::Scan(frag_ids) => {
+                            let scan = pipeline::scan_dataset_vectors_with_options(
+                                &dataset,
+                                &column,
+                                Some(&frag_ids),
+                                address_domain,
+                                false,
+                                None,
+                            )
+                            .await?;
+                            let filtered = scan
+                                .and_then(move |batch| {
+                                    let selected = Arc::clone(&selected);
+                                    async move {
+                                        if batch.num_rows() == 0 {
+                                            return Ok(batch);
+                                        }
+                                        let ids = batch
+                                            .column_by_name(ROW_ID)
+                                            .ok_or_else(|| {
+                                                Error::invalid_input("scan batch missing _rowid")
+                                            })?
+                                            .as_primitive::<UInt64Type>();
+                                        let keep = BooleanArray::from_iter(
+                                            ids.values()
+                                                .iter()
+                                                .map(|id| Some(selected.contains(*id))),
+                                        );
+                                        let kept = keep.true_count();
+                                        if kept == 0 {
+                                            Ok(RecordBatch::new_empty(batch.schema()))
+                                        } else if kept == batch.num_rows() {
+                                            Ok(batch)
+                                        } else {
+                                            Ok(arrow::compute::filter_record_batch(&batch, &keep)?)
+                                        }
+                                    }
+                                })
+                                .try_filter(|b| futures::future::ready(b.num_rows() > 0))
+                                .boxed();
+                            Ok::<BatchStream, Error>(filtered)
+                        }
+                        FragFetchSegment::Take(frag_bitmaps) => {
+                            let s = stream::iter(TakeAddressChunks::new(
+                                frag_bitmaps,
+                                outer_take_chunk_rows,
+                            ))
+                            .then(move |addrs| {
+                                let dataset = Arc::clone(&dataset);
+                                let column = column.clone();
+                                async move {
+                                    take_vectors_stream(
+                                        &dataset,
+                                        &column,
+                                        &addrs,
+                                        rows_per_chunk,
+                                        prefetch,
+                                        address_domain,
+                                    )
+                                    .await
+                                }
+                            })
+                            .try_flatten()
+                            .boxed();
+                            Ok(s)
+                        }
+                    }
+                }
+            })
+            .try_flatten()
+            .boxed();
+        return Ok(per_segment);
+    }
+
+    // Logical stable-row-ID domain (`address_domain == false`): use a single
+    // sequential scan when scattered row IDs have non-trivial selectivity.
+    let mut runs = 0usize;
+    let mut prev_id: Option<u64> = None;
+    for id in selected_ids.iter() {
+        if prev_id.is_none_or(|p| p.wrapping_add(1) != id) {
+            runs += 1;
+        }
+        prev_id = Some(id);
+        if runs > FRAGMENT_SCAN_RUN_THRESHOLD {
+            break;
+        }
+    }
+    if runs > FRAGMENT_SCAN_RUN_THRESHOLD {
+        let total_rows = dataset.count_rows(None).await? as u64;
+        let block_size = dataset.table_state.storage.block_size() as u64;
+        let vector_row_bytes = fixed_vector_row_bytes(&dataset, &column);
+        if should_scan_selected_rows(
+            selected_ids.len(),
+            total_rows,
+            runs,
+            block_size,
+            vector_row_bytes,
+        ) {
+            let scan = pipeline::scan_dataset_vectors_with_options(
+                &dataset, &column, None, false, false, None,
+            )
+            .await?;
+            let selected = Arc::new(selected_ids.clone());
+            let filtered = scan
+                .and_then(move |batch| {
+                    let selected = Arc::clone(&selected);
+                    async move {
+                        if batch.num_rows() == 0 {
+                            return Ok(batch);
+                        }
+                        let ids = batch
+                            .column_by_name(ROW_ID)
+                            .ok_or_else(|| Error::invalid_input("scan batch missing _rowid"))?
+                            .as_primitive::<UInt64Type>();
+                        let keep = BooleanArray::from_iter(
+                            ids.values().iter().map(|id| Some(selected.contains(*id))),
+                        );
+                        let kept = keep.true_count();
+                        if kept == 0 {
+                            Ok(RecordBatch::new_empty(batch.schema()))
+                        } else if kept == batch.num_rows() {
+                            Ok(batch)
+                        } else {
+                            Ok(arrow::compute::filter_record_batch(&batch, &keep)?)
+                        }
+                    }
+                })
+                .try_filter(|b| futures::future::ready(b.num_rows() > 0))
+                .boxed();
+            return Ok(filtered);
+        }
+    }
+
+    let s = stream::iter(RoaringTreemapChunks::new(
+        selected_ids.clone(),
+        outer_take_chunk_rows,
+    ))
+    .then(move |ids| {
+        let dataset = Arc::clone(&dataset);
+        let column = column.clone();
+        async move {
+            take_vectors_stream(&dataset, &column, &ids, rows_per_chunk, prefetch, false).await
+        }
+    })
+    .try_flatten()
+    .boxed();
+    Ok(s)
 }
 
 /// Split every partition above `MAX_PARTITION_SIZE_FACTOR` times the target
@@ -6251,7 +7179,7 @@ mod tests {
         };
         let stream: BuildStream = stream::iter(0..num_partitions)
             .map(move |partition_id| async move {
-                spawn_cpu(move || -> Result<_> {
+                lance_core::utils::tokio::spawn_cpu(move || -> Result<_> {
                     let start = std::time::Instant::now();
                     while start.elapsed() < std::time::Duration::from_millis(build_ms) {
                         std::hint::spin_loop();
@@ -6723,5 +7651,267 @@ mod tests {
             assert_eq!(peak_builds.load(Ordering::SeqCst), 1);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_fetch_selected_vectors_stream_prunes_fragments_and_preserves_order() {
+        use arrow_array::RecordBatchIterator;
+        use arrow_schema::Schema as ArrowSchema;
+        use lance_core::utils::tempfile::TempStrDir;
+
+        let dir = TempStrDir::default();
+        let dim = 4usize;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+            ),
+            false,
+        )]));
+        let make_frag_batch = |frag_seed: u32, rows: usize| {
+            let mut vals = Vec::with_capacity(rows * dim);
+            for r in 0..rows {
+                let tag = (frag_seed * 10_000 + r as u32) as f32;
+                vals.extend_from_slice(&[tag, tag + 1.0, tag + 2.0, tag + 3.0]);
+            }
+            let fsl = FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim as i32)
+                .unwrap();
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap()
+        };
+
+        // Write 5 separate fragments with default non-stable row IDs:
+        // - Frag 0, 1: 300 rows each (dense >= 1/64 selectivity, > 64 runs -> coalesced Scan)
+        // - Frag 2: 300 rows (3 sparse rows -> Take)
+        // - Frag 3: 5000 rows (70 scattered rows, selectivity 1.4% < 1/64 -> coalesced Take)
+        // - Frag 4: 300 rows (untouched -> never read)
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(make_frag_batch(0, 300))], schema.clone()),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        for (frag, rows) in [(1u32, 300usize), (2, 300), (3, 5000), (4, 300)] {
+            dataset
+                .append(
+                    RecordBatchIterator::new([Ok(make_frag_batch(frag, rows))], schema.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(!dataset.manifest.uses_stable_row_ids());
+
+        // Frag 0 & 1: dense (> FRAGMENT_SCAN_RUN_THRESHOLD runs AND >= 1/64 selectivity)
+        // Frag 2: sparse (3 rows -> Take)
+        // Frag 3: scattered (> 64 runs) but low selectivity (70/5000 = 1.4% < 1/64 -> Take)
+        // Frag 4: untouched (0 rows)
+        // Frag 99: nonexistent fragment -> skipped cleanly
+        let mut selected = RoaringTreemap::new();
+        for off in (0..300u64).step_by(2) {
+            selected.insert(off);
+            selected.insert((1u64 << 32) | off);
+        }
+        for off in [5u64, 50, 250] {
+            selected.insert((2u64 << 32) | off);
+        }
+        for k in 0..70u64 {
+            selected.insert((3u64 << 32) | (k * 70));
+        }
+        selected.insert((99u64 << 32) | 1);
+
+        let expected: Vec<u64> = selected.iter().filter(|id| (*id >> 32) < 99).collect();
+
+        for address_domain in [false, true] {
+            let mut stream =
+                fetch_selected_vectors_stream(&dataset, "vec", &selected, 64, 2, address_domain)
+                    .await
+                    .unwrap();
+            let mut got_ids = Vec::new();
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                let ids = batch
+                    .column_by_name(ROW_ID)
+                    .unwrap()
+                    .as_primitive::<UInt64Type>();
+                let vecs = batch
+                    .column_by_name("vec")
+                    .unwrap()
+                    .as_fixed_size_list()
+                    .values()
+                    .as_primitive::<Float32Type>();
+                for (i, &id) in ids.values().iter().enumerate() {
+                    let frag = (id >> 32) as u32;
+                    let off = id as u32;
+                    let expected_tag = (frag * 10_000 + off) as f32;
+                    assert_eq!(vecs.value(i * dim), expected_tag);
+                    got_ids.push(id);
+                }
+            }
+            assert_eq!(got_ids, expected, "address_domain={address_domain}");
+        }
+    }
+
+    #[test]
+    fn test_take_address_chunks_bounds_batch_size_and_preserves_order() {
+        let mut f0 = RoaringBitmap::new();
+        f0.insert_range(0..10);
+        let mut f2 = RoaringBitmap::new();
+        f2.insert_range(100..107);
+        let chunks: Vec<Vec<u64>> = TakeAddressChunks::new(vec![(0, f0), (2, f2)], 4).collect();
+        assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 4));
+        assert_eq!(
+            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![4, 4, 4, 4, 1]
+        );
+        let flat: Vec<u64> = chunks.into_iter().flatten().collect();
+        let expected: Vec<u64> = (0..10u64)
+            .chain((100..107u64).map(|o| (2u64 << 32) | o))
+            .collect();
+        assert_eq!(flat, expected);
+
+        let mut tm = RoaringTreemap::new();
+        for &id in &expected {
+            tm.insert(id);
+        }
+        let tm_chunks: Vec<Vec<u64>> = RoaringTreemapChunks::new(tm, 4).collect();
+        assert!(tm_chunks.iter().all(|c| !c.is_empty() && c.len() <= 4));
+        assert_eq!(
+            tm_chunks.into_iter().flatten().collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_should_use_constrained_build_runtime_policy() {
+        let two_gib = 2 * 1024 * 1024 * 1024;
+        assert!(should_use_constrained_build_runtime_for(
+            Some(1536 * 1024 * 1024),
+            32,
+            false
+        ));
+        assert!(should_use_constrained_build_runtime_for(
+            Some(two_gib),
+            4,
+            false
+        ));
+        // Ample-RAM (> 2 GiB) and uncapped hosts never use the constrained runtime.
+        assert!(!should_use_constrained_build_runtime_for(
+            Some(two_gib + 1),
+            32,
+            false
+        ));
+        assert!(!should_use_constrained_build_runtime_for(None, 32, false));
+        // Already small-CPU (<= 2) or re-entrant calls skip double-spawning.
+        assert!(!should_use_constrained_build_runtime_for(
+            Some(two_gib),
+            2,
+            false
+        ));
+        assert!(!should_use_constrained_build_runtime_for(
+            Some(two_gib),
+            32,
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_run_on_constrained_build_runtime_scopes_and_aborts_on_drop() {
+        assert!(!is_in_constrained_build_runtime());
+        // Outside the constrained runtime, `run_cpu_bounded(true, ..)` must
+        // still offload to `spawn_cpu` so caller async threads are never blocked.
+        let caller_tid = std::thread::current().id();
+        let outside_tid = run_cpu_bounded(true, move || Ok(std::thread::current().id()))
+            .await
+            .unwrap();
+        assert_ne!(outside_tid, caller_tid);
+
+        let (inside, thread_name, inline_thread_name) = run_on_constrained_build_runtime(async {
+            let name = std::thread::current().name().unwrap_or_default().to_owned();
+            let inline_name = run_cpu_bounded(true, || {
+                Ok(std::thread::current().name().unwrap_or_default().to_owned())
+            })
+            .await
+            .unwrap();
+            (is_in_constrained_build_runtime(), name, inline_name)
+        })
+        .await
+        .unwrap();
+        assert!(inside);
+        assert!(
+            thread_name.starts_with("lance-ivf-constrained"),
+            "unexpected worker thread name: {thread_name}"
+        );
+        assert!(
+            inline_thread_name.starts_with("lance-ivf-constrained"),
+            "expected inline run_cpu_bounded on constrained worker, got: {inline_thread_name}"
+        );
+        assert!(!is_in_constrained_build_runtime());
+
+        // Dropping the outer future must abort the spawned task on the constrained runtime.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let mut fut = Box::pin(run_on_constrained_build_runtime(async move {
+            let _guard = NotifyOnDrop(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        tokio::select! {
+            _ = &mut fut => panic!("pending task should not complete"),
+            _ = started_rx => {}
+        }
+        drop(fut);
+        tokio::time::timeout(std::time::Duration::from_secs(5), dropped_rx)
+            .await
+            .expect("aborted constrained-runtime task should drop promptly")
+            .expect("drop notifier should fire");
+    }
+
+    #[tokio::test]
+    async fn test_run_on_constrained_build_runtime_preserves_compute_concurrency() {
+        use lance_core::utils::tokio::{
+            get_global_num_compute_intensive_cpus, limit_compute_concurrency,
+            with_compute_concurrency,
+        };
+        use std::num::NonZeroUsize;
+
+        let global = get_global_num_compute_intensive_cpus();
+        let unscoped =
+            run_on_constrained_build_runtime(async { limit_compute_concurrency(usize::MAX) })
+                .await
+                .unwrap();
+        assert_eq!(unscoped, usize::MAX);
+
+        let equal_to_global = with_compute_concurrency(
+            NonZeroUsize::new(global).unwrap(),
+            run_on_constrained_build_runtime(async { limit_compute_concurrency(usize::MAX) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(equal_to_global, global);
+
+        let above_global = with_compute_concurrency(
+            NonZeroUsize::new(global.saturating_add(4)).unwrap(),
+            run_on_constrained_build_runtime(async { limit_compute_concurrency(usize::MAX) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(above_global, global.saturating_add(4));
+
+        let below_global = with_compute_concurrency(
+            NonZeroUsize::new(1).unwrap(),
+            run_on_constrained_build_runtime(async { limit_compute_concurrency(usize::MAX) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(below_global, 1);
     }
 }

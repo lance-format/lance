@@ -21,9 +21,8 @@ use crate::{
         },
         loading::LegacyVectorIndexCacheKey,
         vector::ivf::{
-            IVFIndex, PlanningModelByteBudget, SteadyStateRebalance,
-            SteadyStateRebalanceAccumulator, VectorQuerySummary, VectorSegmentCompatibility,
-            VectorSegmentModelRef, check_legacy_segment_readable,
+            IVFIndex, PlanningModelByteBudget, SteadyStateRebalanceAccumulator, VectorQuerySummary,
+            VectorSegmentCompatibility, VectorSegmentModelRef, check_legacy_segment_readable,
             inspect_vector_segment_planning_model, inspect_vector_segment_query_summary,
             validate_vector_query_summary_against_first, vector_models_match,
             vector_models_share_merge_model,
@@ -142,7 +141,8 @@ pub(super) enum VectorWritePlan {
         reference_index: Option<Arc<dyn VectorIndex>>,
     },
     SingleSegmentRebalance {
-        selected_segment_id: Uuid,
+        candidate_segment_ids: Vec<Uuid>,
+        merge_all_fallback: bool,
     },
     Merge {
         merge_start: usize,
@@ -639,21 +639,19 @@ pub(super) async fn plan_vector_index_write(
                 reference_index: None,
             })
         } else if !has_unindexed {
-            let Some(rebalance) = rebalance_acc.and_then(|acc| acc.finish(compatibility)) else {
+            let Some(plan) = rebalance_acc.and_then(|acc| acc.finish_plan(compatibility)) else {
                 return Ok(VectorWritePlan::NoOp);
             };
-            match rebalance {
-                SteadyStateRebalance::Segment(selected_segment_id) if num_selected > 1 => {
-                    Ok(VectorWritePlan::SingleSegmentRebalance {
-                        selected_segment_id,
-                    })
-                }
-                SteadyStateRebalance::Segment(_) | SteadyStateRebalance::MergeAll => {
-                    Ok(VectorWritePlan::Merge {
-                        merge_start: 0,
-                        opened_suffix: Vec::new(),
-                    })
-                }
+            if !plan.segment_candidates.is_empty() && num_selected > 1 {
+                Ok(VectorWritePlan::SingleSegmentRebalance {
+                    candidate_segment_ids: plan.segment_candidates,
+                    merge_all_fallback: plan.merge_all_fallback,
+                })
+            } else {
+                Ok(VectorWritePlan::Merge {
+                    merge_start: 0,
+                    opened_suffix: Vec::new(),
+                })
             }
         } else {
             Ok(VectorWritePlan::Merge {
