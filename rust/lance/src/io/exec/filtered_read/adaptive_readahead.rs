@@ -5,9 +5,9 @@
 //! `LIMIT`/`OFFSET` scans (`scan_range_after_filter`).
 //!
 //! Avoids eager multi-fragment and whole-fragment speculative reads when a
-//! broad filter satisfies `LIMIT` in the first fragment, while jumping to full
-//! `max_readahead` concurrency after a single logical batch probe (or on a
-//! post-probe zero-match drought) when the filter is selective.
+//! broad filter satisfies `LIMIT` in the first fragment, while expanding
+//! cleanly (`1 -> (max_readahead / 2).max(2) -> max_readahead` after Fragment 0
+//! completes) when the logical probe window `W_0` does not satisfy `LIMIT`.
 
 use std::future::Future;
 use std::ops::Range;
@@ -158,14 +158,16 @@ impl<T: Unpin> Stream for ProbeWindowStream<T> {
 /// Shared lock-free scheduling state for one adaptive filtered `LIMIT` scan.
 ///
 /// Uses a clean 2-stage policy:
-/// 1. **Probing**: activates only when Fragment 0 can potentially satisfy
-///    `limit_end` (`F_min == 1`), admitting only Fragment 0 and reading its
-///    logical probe prefix `W_0`.
+/// 1. **Probing**: activates only when Fragment 0's probe window `W_0` can
+///    potentially satisfy `limit_end`, admitting only Fragment 0 and reading
+///    its logical probe prefix `W_0`.
 /// 2. **Resolved**: if `W_0` produces `>= limit_end` matches without error,
 ///    admission closes permanently (Fragment 0's tail and Fragments `1..N` are
-///    never opened); otherwise `target_readahead` jumps immediately to
-///    `max_readahead` so selective and clustered-drought scans run at full
-///    concurrency with zero estimator lag.
+///    never opened); otherwise `target_readahead` expands to `max_readahead`.
+///    While Fragment 0's tail is still draining, `AdaptiveFlattenBuffered`
+///    polls Fragment 0 first and paces speculative prefetch to half of
+///    `max_readahead` (at least 2) before opening the full `max_readahead`
+///    window once Fragment 0 completes.
 pub(super) struct AdaptiveReadaheadState {
     limit_end: u64,
     max_readahead: usize,
@@ -413,17 +415,23 @@ impl AdaptiveReadaheadState {
 
 /// Fused dynamic-window ordered buffered + try-flatten stream combinator.
 ///
-/// Generic over any asynchronous `upstream` stream. Never blocks on upstream
-/// `Pending` when admitted work exists, immediately loops back to fill after
-/// `current` finishes (preventing stalls when `max_readahead == 1`), closes
-/// admission when `probe_satisfied` or `limit_reached`, and wakes mid-fragment
-/// via `OwnedNotified` whenever `target_readahead` increases.
+/// Generic over any asynchronous `upstream` stream. Polls an active `current`
+/// fragment stream before admitting new fragments so Fragment 0's tail submits
+/// its priority-0 I/O before speculative fragments spawn; caps post-probe
+/// readahead to `(max_readahead / 2).max(2).min(max_readahead)` while
+/// Fragment 0 is still draining, then opens the full `max_readahead` window
+/// once Fragment 0 completes. Never blocks on upstream `Pending` when admitted
+/// work exists, immediately loops back to fill after `current` finishes
+/// (preventing stalls when `max_readahead == 1`), closes admission when
+/// `probe_satisfied` or `limit_reached`, and wakes mid-fragment via
+/// `OwnedNotified` whenever `target_readahead` increases.
 pub(super) struct AdaptiveFlattenBuffered<St, F, Fut: Future, Item> {
     upstream: St,
     upstream_done: bool,
     make_fut: F,
     in_progress: FuturesOrdered<Fut>,
     current: Option<BoxStream<'static, Result<Item>>>,
+    first_fragment_completed: bool,
     state: Arc<AdaptiveReadaheadState>,
     notified: Pin<Box<OwnedNotified>>,
 }
@@ -443,9 +451,54 @@ where
             make_fut,
             in_progress: FuturesOrdered::new(),
             current: None,
+            first_fragment_completed: false,
             state,
             notified,
         }
+    }
+
+    fn effective_limit(&self) -> usize {
+        if self.state.is_admission_closed() {
+            0
+        } else if !self.state.is_probe_released() {
+            self.state.initial_readahead()
+        } else {
+            let target = self.state.target_readahead();
+            if self.first_fragment_completed {
+                target
+            } else {
+                // While Fragment 0's tail is still draining after a probe miss,
+                // pace speculative prefetch to half of `max_readahead` (at least
+                // 2, bounded by `target`) to avoid a synchronized head-of-line
+                // memory burst behind Fragment 0's tail and cut wasted prefetch
+                // when Fragment 0's tail satisfies LIMIT.
+                (target / 2).max(2).min(target)
+            }
+        }
+    }
+
+    fn fill_admission(&mut self, cx: &mut Context<'_>, limit: usize) -> bool {
+        let mut upstream_pending = false;
+        while !self.upstream_done
+            && limit > 0
+            && self.in_progress.len() + usize::from(self.current.is_some()) < limit
+        {
+            match self.upstream.poll_next_unpin(cx) {
+                Poll::Ready(Some(item)) => {
+                    let fut = (self.make_fut)(item);
+                    self.in_progress.push_back(fut);
+                }
+                Poll::Ready(None) => {
+                    self.upstream_done = true;
+                    break;
+                }
+                Poll::Pending => {
+                    upstream_pending = true;
+                    break;
+                }
+            }
+        }
+        upstream_pending
     }
 
     fn poll_notify_and_rearm(&mut self, cx: &mut Context<'_>) -> bool {
@@ -477,44 +530,21 @@ where
                 return Poll::Ready(None);
             }
 
-            let admission_closed = this.state.is_admission_closed();
-            let limit = if admission_closed {
-                0
-            } else if !this.state.is_probe_released() {
-                this.state.initial_readahead()
-            } else {
-                this.state.target_readahead()
-            };
-
-            let mut upstream_pending = false;
-            while !this.upstream_done
-                && !admission_closed
-                && this.in_progress.len() + usize::from(this.current.is_some()) < limit
-            {
-                match this.upstream.poll_next_unpin(cx) {
-                    Poll::Ready(Some(item)) => {
-                        let fut = (this.make_fut)(item);
-                        this.in_progress.push_back(fut);
-                    }
-                    Poll::Ready(None) => {
-                        this.upstream_done = true;
-                        break;
-                    }
-                    Poll::Pending => {
-                        upstream_pending = true;
-                        break;
-                    }
-                }
-            }
-
             if let Some(current) = this.current.as_mut() {
                 match current.poll_next_unpin(cx) {
-                    Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+                    Poll::Ready(Some(item)) => {
+                        let limit = this.effective_limit();
+                        this.fill_admission(cx, limit);
+                        return Poll::Ready(Some(item));
+                    }
                     Poll::Ready(None) => {
                         this.current = None;
+                        this.first_fragment_completed = true;
                         continue;
                     }
                     Poll::Pending => {
+                        let limit = this.effective_limit();
+                        this.fill_admission(cx, limit);
                         if this.poll_notify_and_rearm(cx) {
                             continue;
                         }
@@ -522,6 +552,9 @@ where
                     }
                 }
             }
+
+            let limit = this.effective_limit();
+            let upstream_pending = this.fill_admission(cx, limit);
 
             match this.in_progress.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(stream))) => {
@@ -533,7 +566,7 @@ where
                     if this.upstream_done || this.state.is_admission_closed() {
                         return Poll::Ready(None);
                     }
-                    if !upstream_pending && limit > 0 {
+                    if !upstream_pending && this.effective_limit() > 0 {
                         continue;
                     }
                     if this.poll_notify_and_rearm(cx) {
@@ -949,5 +982,109 @@ mod tests {
         // Close upstream and confirm clean EOF.
         drop(tx);
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn adaptive_flatten_buffered_polls_frag0_tail_before_spawning_and_paces_half_window() {
+        let state =
+            AdaptiveReadaheadState::from_first_fragment_live_rows(101, Some(395_833), 8192, 24, 16)
+                .unwrap();
+        state.set_probe_target_rows(8192);
+        let guard = state.create_probe_guard();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let tail_gate = Arc::new(Notify::new());
+        let events_for_make = events.clone();
+        let state_for_make = state.clone();
+        let tail_gate_for_make = tail_gate.clone();
+
+        let mut stream = AdaptiveFlattenBuffered::new(
+            futures::stream::iter(0usize..20),
+            move |frag| {
+                let events = events_for_make.clone();
+                let state = state_for_make.clone();
+                let tail_gate = tail_gate_for_make.clone();
+                events.lock().unwrap().push(format!("spawn:{frag}"));
+                async move {
+                    if frag == 0 {
+                        let s = futures::stream::once(async move { Ok(0usize) })
+                            .chain(futures::stream::once(async move {
+                                state.wait_probe_released().await;
+                                events.lock().unwrap().push("frag0_tail_poll".to_string());
+                                tail_gate.notified().await;
+                                Ok(1usize)
+                            }))
+                            .boxed();
+                        Ok(s)
+                    } else {
+                        Ok(futures::stream::iter(vec![Ok(frag * 10)]).boxed())
+                    }
+                }
+            },
+            state.clone(),
+        );
+
+        // Emit Fragment 0 W_0 item; only Fragment 0 should be spawned.
+        assert_eq!(stream.next().await.unwrap().unwrap(), 0);
+        assert_eq!(*events.lock().unwrap(), vec!["spawn:0"]);
+
+        // Poll into Pending while waiting on probe release.
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Pending
+        ));
+        assert_eq!(*events.lock().unwrap(), vec!["spawn:0"]);
+
+        // Release probe with 0 matches (max_readahead = 16).
+        guard.record_batch(8192, 0);
+        guard.mark_stream_exhausted();
+        drop(guard);
+
+        // First poll after probe release must wake Fragment 0's tail BEFORE
+        // spawning speculative fragments, and cap total in-flight fragments
+        // to half of max_readahead (8 = frag 0 + frags 1..7).
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Pending
+        ));
+        let snapshot = events.lock().unwrap().clone();
+        assert_eq!(snapshot[0], "spawn:0");
+        assert_eq!(
+            snapshot[1], "frag0_tail_poll",
+            "Fragment 0 tail must be polled before speculative fragments spawn"
+        );
+        assert_eq!(
+            snapshot.len(),
+            1 + 1 + 7,
+            "while Fragment 0 drains, only half-window (frags 1..7) should spawn: {snapshot:?}"
+        );
+        assert_eq!(snapshot[2], "spawn:1");
+        assert_eq!(snapshot[8], "spawn:7");
+
+        // Complete Fragment 0's tail and advance to Fragment 1 -> must expand
+        // to full max_readahead (16 total: frag 1 current + frags 2..16).
+        tail_gate.notify_one();
+        assert_eq!(stream.next().await.unwrap().unwrap(), 1);
+        assert_eq!(stream.next().await.unwrap().unwrap(), 10);
+        let after_frag0 = events.lock().unwrap().clone();
+        let spawned_after_frag0: Vec<_> = after_frag0
+            .iter()
+            .filter(|e| e.starts_with("spawn:"))
+            .collect();
+        assert_eq!(
+            spawned_after_frag0.len(),
+            17,
+            "after Fragment 0 completes, full max_readahead=16 window (frag 1 + frags 2..16 = 17 total spawned) must open: {spawned_after_frag0:?}"
+        );
+
+        let rest: Vec<usize> = stream
+            .collect::<Vec<Result<usize>>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rest.len(), 18);
     }
 }
