@@ -109,6 +109,7 @@ pub enum ManifestSource {
 struct SnapshotIdentity {
     backend: lance_io::storage::BackendIdentity,
     cache_scope: OnceLock<String>,
+    max_field_id: OnceLock<i32>,
 }
 
 impl SnapshotIdentity {
@@ -116,6 +117,7 @@ impl SnapshotIdentity {
         Self {
             backend: storage.backend_identity(),
             cache_scope: OnceLock::new(),
+            max_field_id: OnceLock::new(),
         }
     }
 }
@@ -1109,6 +1111,19 @@ impl<'a> TableView<'a> {
     #[doc(hidden)]
     pub async fn load_fragment_bitmap(&self) -> Result<Cow<'a, RoaringBitmap>> {
         Ok(self.current_fragment_bitmap())
+    }
+
+    /// Load the highest field ID that may not be allocated again, as
+    /// [`Manifest::max_field_id`] defines it.
+    ///
+    /// Finding it can walk every data file, so the walk runs once per snapshot.
+    #[doc(hidden)]
+    pub async fn load_max_field_id(&self) -> Result<i32> {
+        if !self.state.is_same_manifest(self.manifest) {
+            return Ok(self.manifest.max_field_id());
+        }
+        let max_field_id = &self.state.snapshot.max_field_id;
+        Ok(*max_field_id.get_or_init(|| self.manifest.max_field_id()))
     }
 
     /// Count live rows in this snapshot.

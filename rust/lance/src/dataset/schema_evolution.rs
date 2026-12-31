@@ -669,7 +669,7 @@ pub(super) async fn add_columns_to_fragments(
             return Err(e);
         }
     };
-    schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
+    schema.try_set_field_id(Some(dataset.table_view().load_max_field_id().await?))?;
 
     let preserves_nullability = !merge_introduces_required_field(dataset.schema(), &schema);
 
@@ -1778,7 +1778,8 @@ pub(super) async fn alter_columns(
         // Validate referenced columns exist and enforce NOT NULL when tightening
         // a column from nullable to non-nullable.
         let mut new_schema = dataset.schema().clone();
-        let mut next_field_id = i64::from(dataset.manifest.max_field_id()) + 1;
+        let max_field_id = dataset.table_view().load_max_field_id().await?;
+        let mut next_field_id = i64::from(max_field_id) + 1;
         let fallback_version = dataset.manifest.data_storage_format.lance_file_format();
 
         for alteration in alterations {
@@ -9657,7 +9658,7 @@ mod test {
         .await?;
         dataset.migrate_to_non_reusable_field_ids().await?;
         assert!(dataset.manifest.uses_non_reusable_field_ids());
-        assert_eq!(dataset.manifest.max_field_id(), 0);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 0);
 
         // Test we can add 1 column, drop it, then add another column. Validate
         // the field ids are as expected.
@@ -9668,10 +9669,10 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 1);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 1);
 
         dataset.drop_columns(&["x"]).await?;
-        assert_eq!(dataset.manifest.max_field_id(), 1);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 1);
 
         dataset
             .add_columns(
@@ -9680,7 +9681,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 2);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 2);
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_data = RecordBatch::try_new(
@@ -9692,7 +9693,7 @@ mod test {
         )?;
         assert_eq!(data, expected_data);
         dataset.drop_columns(&["y"]).await?;
-        assert_eq!(dataset.manifest.max_field_id(), 2);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 2);
 
         // Test we can add 2 columns, drop 1, then add another column. Validate
         // the field ids are as expected.
@@ -9706,12 +9707,12 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 4);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 4);
 
         dataset.drop_columns(&["b"]).await?;
         // Even though we dropped a column, we still have the fragment with a and
         // b. So it should still act as if that field id is still in play.
-        assert_eq!(dataset.manifest.max_field_id(), 4);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 4);
 
         dataset
             .add_columns(
@@ -9720,7 +9721,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 5);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 5);
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_schema = Arc::new(ArrowSchema::new(vec![
