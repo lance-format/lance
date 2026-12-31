@@ -62,6 +62,48 @@ pub struct LogicalScalarIndex {
     fanout: SegmentFanout,
 }
 
+/// Keep the reader and its coverage together even when fanout changes the visit order.
+struct QuerySegment<'a> {
+    index: &'a dyn ScalarIndex,
+    coverage: Option<(&'a SegmentCoverage, usize)>,
+}
+
+impl<'a> QuerySegment<'a> {
+    async fn search(
+        self,
+        query: &dyn AnyQuery,
+        options: SearchOptions,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<SearchResult> {
+        let result = self
+            .index
+            .search_with_options(query, options, metrics)
+            .await?;
+        match self.coverage {
+            Some((coverage, position)) => coverage.restrict(position, result).await,
+            None => Ok(result),
+        }
+    }
+
+    fn lookup(
+        self,
+        keys: ArrayRef,
+        metrics: &'a dyn MetricsCollector,
+    ) -> Result<BoxStream<'a, Result<RecordBatch>>> {
+        let matches = self.index.lookup(keys, metrics)?;
+        let Some((coverage, position)) = self.coverage else {
+            return Ok(matches);
+        };
+        // lookup_schema uses the stored domain even when row ids double as addresses.
+        let row_column = if self.index.results_are_row_addresses() {
+            ROW_ADDR
+        } else {
+            ROW_ID
+        };
+        Ok(coverage.restrict_lookup(position, row_column, matches))
+    }
+}
+
 // Keep original ordinals for coverage and metadata. All local bases share a
 // descriptor budget; remote work can progress while the local lane is full.
 #[derive(Debug, Default, DeepSizeOf)]
@@ -210,6 +252,13 @@ impl LogicalScalarIndex {
             coverage,
         })
     }
+
+    fn query_segment(&self, position: usize) -> QuerySegment<'_> {
+        QuerySegment {
+            index: self.segments[position].as_ref(),
+            coverage: self.coverage.as_ref().map(|coverage| (coverage, position)),
+        }
+    }
 }
 
 impl DeepSizeOf for LogicalScalarIndex {
@@ -286,15 +335,7 @@ impl ScalarIndex for LogicalScalarIndex {
     ) -> Result<SearchResult> {
         let results = self
             .fanout
-            .run(|i| async move {
-                let result = self.segments[i]
-                    .search_with_options(query, options, metrics)
-                    .await?;
-                match &self.coverage {
-                    Some(coverage) => coverage.restrict(i, result).await,
-                    None => Ok(result),
-                }
-            })
+            .run(|i| self.query_segment(i).search(query, options, metrics))
             .try_collect()
             .await?;
         combine_search_results(results)
@@ -305,12 +346,6 @@ impl ScalarIndex for LogicalScalarIndex {
         keys: ArrayRef,
         metrics: &'a dyn MetricsCollector,
     ) -> Result<BoxStream<'a, Result<RecordBatch>>> {
-        // See `lance_index::scalar::lookup_schema`.
-        let row_column = if self.results_are_row_addresses() {
-            ROW_ADDR
-        } else {
-            ROW_ID
-        };
         // The planner uses an empty probe to check every segment's support.
         if keys.is_empty() {
             for segment in &self.segments {
@@ -318,13 +353,8 @@ impl ScalarIndex for LogicalScalarIndex {
             }
             return Ok(stream::empty().boxed());
         }
-        self.fanout.lookup(move |i| {
-            let matches = self.segments[i].lookup(keys.clone(), metrics)?;
-            Ok(match &self.coverage {
-                Some(coverage) => coverage.restrict_lookup(i, row_column, matches),
-                None => matches,
-            })
-        })
+        self.fanout
+            .lookup(move |i| self.query_segment(i).lookup(keys.clone(), metrics))
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -802,9 +832,9 @@ mod tests {
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::optimize::OptimizeOptions;
     use lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME;
-    use lance_index::scalar::lookup_schema;
     use lance_index::scalar::{
-        BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchOptions, SearchResult,
+        BuiltinIndexType, LOOKUP_KEY_INDEX, SargableQuery, ScalarIndexParams, SearchOptions,
+        SearchResult, downcast_scalar_index, lookup_schema,
     };
     use lance_select::{RowAddrTreeMap, RowSetOps};
     use rstest::rstest;
@@ -880,8 +910,13 @@ mod tests {
     /// A legacy row-id segment still maps a value to a row that an update moved
     /// out of its fragments, keeping its stable row id. Neither search nor lookup
     /// may report that row for its old value.
+    #[rstest]
+    #[case::default_fanout(false)]
+    #[case::reverse_serial(true)]
     #[tokio::test]
-    async fn test_search_and_lookup_drop_rows_moved_out_of_legacy_row_id_segments() {
+    async fn test_search_and_lookup_drop_rows_moved_out_of_legacy_row_id_segments(
+        #[case] reverse: bool,
+    ) {
         let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
         let dataset = Dataset::open(&dir.path_str()).await.unwrap();
         let dataset = UpdateBuilder::new(Arc::new(dataset))
@@ -900,8 +935,16 @@ mod tests {
             open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
                 .await
                 .unwrap();
+        let mut logical = downcast_scalar_index::<LogicalScalarIndex>(logical).unwrap();
+        if reverse {
+            // Visit the readers in reverse order without reordering their coverage.
+            let fanout = &mut Arc::get_mut(&mut logical).unwrap().fanout;
+            assert_eq!(fanout.local, [0, 1]);
+            fanout.local.reverse();
+            fanout.local_limit = 1;
+        }
         assert!(!logical.results_are_row_addresses());
-        for (value, matches) in [(9, 0), (10, 1)] {
+        for (value, matches) in [(9, 0), (10, 1), (1, 1)] {
             let result = logical
                 .search(
                     &SargableQuery::Equals(ScalarValue::Int32(Some(value))),
@@ -914,25 +957,27 @@ mod tests {
                 Some(matches),
                 "value = {value}"
             );
+            assert_eq!(result.row_addrs().null_rows().len(), Some(2));
         }
-        let keys = Arc::new(arrow_array::Int32Array::from(vec![9, 10]));
+        let keys = Arc::new(arrow_array::Int32Array::from(vec![9, 10, 1, 10]));
         let batches: Vec<RecordBatch> = logical
             .lookup(keys, &NoOpMetricsCollector)
             .unwrap()
             .try_collect()
             .await
             .unwrap();
-        let key_indices = batches
+        let mut matches = batches
             .iter()
             .flat_map(|batch| {
-                batch
-                    .column(0)
+                let keys = batch[LOOKUP_KEY_INDEX]
                     .as_primitive::<UInt32Type>()
-                    .values()
-                    .to_vec()
+                    .values();
+                let rows = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+                keys.iter().copied().zip(rows.iter().copied())
             })
             .collect::<Vec<_>>();
-        assert_eq!(key_indices, vec![1]);
+        matches.sort_unstable();
+        assert_eq!(matches, [(1, 10), (2, 1), (3, 10)]);
     }
 
     #[rstest]
