@@ -2915,11 +2915,12 @@ impl ScalarIndex for BTreeIndex {
             metrics.record_index_cache_miss();
         }
 
-        let rows = self.search_pages(query, options, pages, metrics).await?;
+        let mut rows = self.search_pages(query, options, pages, metrics).await?;
         if let (Some(key), Some(selector)) = (key, selector)
             && self.result_cache.should_admit(&selector)
             && CachedResult::fits(&rows, capacity)
         {
+            rows = rows.into_shared();
             let result = Arc::new(CachedResult {
                 rows: rows.clone(),
                 identity: self.result_cache.identity.clone(),

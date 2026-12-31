@@ -78,12 +78,13 @@ impl PreparedRowAddrMask {
         let RowAddrMask::AllowList(map) = mask else {
             return None;
         };
-        let fragments = map.inner.len();
+        let map_inner = map.as_map();
+        let fragments = map_inner.len();
         if fragments < PREPARED_MIN_FRAGMENTS {
             return None;
         }
-        let (&first_key, _) = map.inner.first_key_value()?;
-        let (&last_key, _) = map.inner.last_key_value()?;
+        let (&first_key, _) = map_inner.first_key_value()?;
+        let (&last_key, _) = map_inner.last_key_value()?;
         let slots = usize::try_from(u64::from(last_key - first_key) + 1).ok()?;
         if slots > fragments.checked_mul(2)? {
             return None;
@@ -95,7 +96,7 @@ impl PreparedRowAddrMask {
 
         // Reject all-Full/empty masks and check for a gap at the start of the
         // first nonempty bitmap before consuming counts or scheduling work.
-        let first_partial = map.inner.values().find_map(|selection| match selection {
+        let first_partial = map_inner.values().find_map(|selection| match selection {
             RowAddrSelection::Partial(bits) if !bits.is_empty() => Some(bits),
             _ => None,
         })?;
@@ -163,10 +164,13 @@ impl PreparedRowAddrMask {
         // Charge metadata lazily and stop as soon as setup cannot be amortized.
         // A small probe must not visit every bitmap just to reject preparation.
         // This is a storage-word admission budget, not equal instruction costs.
-        let serialized_sizes = map.inner.values().filter_map(|selection| match selection {
-            RowAddrSelection::Partial(bits) => Some(bits.serialized_size()),
-            RowAddrSelection::Full => None,
-        });
+        let serialized_sizes = map
+            .as_map()
+            .values()
+            .filter_map(|selection| match selection {
+                RowAddrSelection::Partial(bits) => Some(bits.serialized_size()),
+                RowAddrSelection::Full => None,
+            });
         if !proof_fits_budget(slot_count, expected_row_visits, serialized_sizes) {
             return None;
         }
@@ -180,7 +184,7 @@ impl PreparedRowAddrMask {
         let mut slots = Vec::new();
         slots.try_reserve_exact(slot_count).ok()?;
         slots.resize(slot_count, IntervalSelection::Missing);
-        for (&key, selection) in &map.inner {
+        for (&key, selection) in map.as_map() {
             let certificate = match selection {
                 RowAddrSelection::Full => IntervalSelection::Full,
                 RowAddrSelection::Partial(bits) => {

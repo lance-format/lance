@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::ops::{Range, RangeBounds, RangeInclusive};
+use std::sync::Arc;
 use std::{collections::BTreeMap, io::Read};
 
 use arrow_array::{Array, BinaryArray, GenericBinaryArray};
@@ -60,6 +61,14 @@ impl RowAddrMask {
     // Create a mask from a block list
     pub fn from_block(block_list: RowAddrTreeMap) -> Self {
         Self::BlockList(block_list)
+    }
+
+    /// Share the backing row map for O(1) cloning with copy-on-write on mutation.
+    pub fn into_shared(self) -> Self {
+        match self {
+            Self::AllowList(allow_list) => Self::AllowList(allow_list.into_shared()),
+            Self::BlockList(block_list) => Self::BlockList(block_list.into_shared()),
+        }
     }
 
     pub fn block_list(&self) -> Option<&RowAddrTreeMap> {
@@ -188,6 +197,15 @@ impl RowAddrMask {
             }
             run.clear();
         }
+        let tree_map = tree.as_map();
+        if tree_map.is_empty() {
+            if !allow {
+                for (idx, _) in row_ids.enumerate() {
+                    emit(idx);
+                }
+            }
+            return;
+        }
         let mut cur_fragment: u32 = 0;
         let mut state = RunState::Uninit;
         let mut run: Vec<u32> = Vec::new();
@@ -199,7 +217,7 @@ impl RowAddrMask {
                     flush_partial_asc(bitmap, allow, run_start, &mut run, &mut emit);
                 }
                 cur_fragment = fragment;
-                state = match tree.inner.get(&fragment) {
+                state = match tree_map.get(&fragment) {
                     None => {
                         if allow {
                             RunState::Nothing
@@ -567,17 +585,43 @@ pub trait RowSetOps: Clone + Sized {
 ///
 /// These row ids may either be stable-style (where they can be an incrementing
 /// u64 sequence) or address style, where they are a fragment id and a row offset.
+#[derive(Clone, Debug, DeepSizeOf)]
+enum TreeMapStorage {
+    Owned(BTreeMap<u32, RowAddrSelection>),
+    Shared(Arc<BTreeMap<u32, RowAddrSelection>>),
+}
+
+impl Default for TreeMapStorage {
+    fn default() -> Self {
+        Self::Owned(BTreeMap::new())
+    }
+}
+
 /// When address style, this supports setting entire fragments as selected,
 /// without needing to enumerate all the ids in the fragment.
 ///
 /// This is similar to a [RoaringTreemap] but it is optimized for the case where
 /// entire fragments are selected or deselected.
-#[derive(Clone, Debug, Default, PartialEq, DeepSizeOf)]
+#[derive(Clone, Debug, Default, DeepSizeOf)]
 pub struct RowAddrTreeMap {
     /// The contents of the set. If there is a pair (k, Full) then the entire
     /// fragment k is selected. If there is a pair (k, Partial(v)) then the
     /// fragment k has the selected rows in v.
-    inner: BTreeMap<u32, RowAddrSelection>,
+    ///
+    /// Newly constructed maps stay `Owned` with zero `Arc` or atomic overhead.
+    /// Calling [`Self::into_shared`] promotes a non-empty map to `Shared` for
+    /// O(1) cloning (for example on scalar-index cache hits or exact mask
+    /// bounds) with copy-on-write back to `Owned` on mutation.
+    inner: TreeMapStorage,
+}
+
+impl PartialEq for RowAddrTreeMap {
+    fn eq(&self, other: &Self) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        self.as_map() == other.as_map()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -687,27 +731,102 @@ impl RowAddrSelection {
 }
 
 impl RowAddrTreeMap {
+    #[inline]
+    fn from_inner(inner: BTreeMap<u32, RowAddrSelection>) -> Self {
+        Self {
+            inner: TreeMapStorage::Owned(inner),
+        }
+    }
+
+    /// Promote a non-empty map to copy-on-write shared storage so subsequent
+    /// clones are O(1) reference-count increments instead of deep bitmap copies.
+    ///
+    /// Empty maps remain owned and allocate nothing.
+    pub fn into_shared(self) -> Self {
+        match self.inner {
+            TreeMapStorage::Owned(map) if map.is_empty() => Self::from_inner(map),
+            TreeMapStorage::Owned(map) => Self {
+                inner: TreeMapStorage::Shared(Arc::new(map)),
+            },
+            shared @ TreeMapStorage::Shared(_) => Self { inner: shared },
+        }
+    }
+
+    /// Whether this map currently uses copy-on-write shared storage.
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        matches!(self.inner, TreeMapStorage::Shared(_))
+    }
+
+    #[inline]
+    pub(super) fn as_map(&self) -> &BTreeMap<u32, RowAddrSelection> {
+        match &self.inner {
+            TreeMapStorage::Owned(map) => map,
+            TreeMapStorage::Shared(arc) => arc,
+        }
+    }
+
+    #[inline]
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (TreeMapStorage::Shared(lhs), TreeMapStorage::Shared(rhs)) => Arc::ptr_eq(lhs, rhs),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn inner_mut(&mut self) -> &mut BTreeMap<u32, RowAddrSelection> {
+        if let TreeMapStorage::Owned(ref mut map) = self.inner {
+            return map;
+        }
+        self.make_owned()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_owned(&mut self) -> &mut BTreeMap<u32, RowAddrSelection> {
+        let TreeMapStorage::Shared(arc) =
+            std::mem::replace(&mut self.inner, TreeMapStorage::Owned(BTreeMap::new()))
+        else {
+            unreachable!()
+        };
+        self.inner = TreeMapStorage::Owned(Arc::unwrap_or_clone(arc));
+        match &mut self.inner {
+            TreeMapStorage::Owned(map) => map,
+            TreeMapStorage::Shared(_) => unreachable!(),
+        }
+    }
+
+    fn has_no_empty_partial(map: &BTreeMap<u32, RowAddrSelection>) -> bool {
+        map.values()
+            .all(|sel| !matches!(sel, RowAddrSelection::Partial(bm) if bm.is_empty()))
+    }
+
     /// Whether every row of `self` is also in `other`, without allocating.
     ///
     /// A full fragment in `self` is only covered by a full fragment (or a
     /// full bitmap) in `other`.
     pub fn is_subset(&self, other: &Self) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        let lhs = self.as_map();
+        let rhs = other.as_map();
         // A dense probe can walk the sorted keys with at most two mask
         // entries per probe fragment on average. Sparse probes use lookups.
-        if self.inner.len() < other.inner.len().div_ceil(2) {
-            return self
-                .inner
+        if lhs.len() < rhs.len().div_ceil(2) {
+            return lhs
                 .iter()
-                .all(|(fragment, lhs)| lhs.is_subset_of(other.inner.get(fragment)));
+                .all(|(fragment, lhs)| lhs.is_subset_of(rhs.get(fragment)));
         }
 
-        let Some((&first_fragment, _)) = self.inner.first_key_value() else {
+        let Some((&first_fragment, _)) = lhs.first_key_value() else {
             return true;
         };
         // Stop at the first rejected row even when the probe begins far into the mask.
-        let mut allowed = other.inner.range(first_fragment..);
+        let mut allowed = rhs.range(first_fragment..);
         let mut next_allowed = allowed.next();
-        self.inner.iter().all(|(fragment, lhs)| {
+        lhs.iter().all(|(fragment, lhs)| {
             while next_allowed.is_some_and(|(id, _)| id < fragment) {
                 next_allowed = allowed.next();
             }
@@ -720,52 +839,98 @@ impl RowAddrTreeMap {
 
     /// Whether `self` and `other` hold no row in common, without allocating.
     pub fn is_disjoint(&self, other: &Self) -> bool {
-        if other.inner.is_empty() {
+        let lhs = self.as_map();
+        let rhs = other.as_map();
+        if lhs.is_empty() || rhs.is_empty() {
             return true;
         }
-        self.inner
+        let (smaller, larger) = if lhs.len() <= rhs.len() {
+            (lhs, rhs)
+        } else {
+            (rhs, lhs)
+        };
+        smaller
             .iter()
-            .all(|(fragment, lhs)| match (lhs, other.inner.get(fragment)) {
+            .all(|(fragment, s)| match (s, larger.get(fragment)) {
                 (_, None) => true,
-                (RowAddrSelection::Partial(lhs), Some(RowAddrSelection::Partial(rhs))) => {
-                    lhs.is_disjoint(rhs)
+                (RowAddrSelection::Partial(s), Some(RowAddrSelection::Partial(l))) => {
+                    s.is_disjoint(l)
                 }
-                (RowAddrSelection::Partial(lhs), Some(RowAddrSelection::Full)) => lhs.is_empty(),
-                (RowAddrSelection::Full, Some(RowAddrSelection::Partial(rhs))) => rhs.is_empty(),
+                (RowAddrSelection::Partial(s), Some(RowAddrSelection::Full)) => s.is_empty(),
+                (RowAddrSelection::Full, Some(RowAddrSelection::Partial(l))) => l.is_empty(),
                 (RowAddrSelection::Full, Some(RowAddrSelection::Full)) => false,
             })
     }
 
     /// Rows held by both maps, allocating only the result.
     pub fn intersection(&self, other: &Self) -> Self {
-        let inner = self
-            .inner
+        let lhs = self.as_map();
+        let rhs = other.as_map();
+        if lhs.is_empty() || rhs.is_empty() {
+            return Self::new();
+        }
+        if self.ptr_eq(other) && Self::has_no_empty_partial(lhs) {
+            return self.clone();
+        }
+        let (smaller, larger) = if lhs.len() <= rhs.len() {
+            (lhs, rhs)
+        } else {
+            (rhs, lhs)
+        };
+        let inner = smaller
             .iter()
-            .filter_map(|(fragment, lhs)| {
-                let rhs = other.inner.get(fragment)?;
+            .filter_map(|(fragment, s)| {
+                let l = larger.get(fragment)?;
                 Some((
                     *fragment,
-                    RowAddrSelection::intersection(Cow::Borrowed(lhs), rhs)?,
+                    RowAddrSelection::intersection(Cow::Borrowed(s), l)?,
                 ))
             })
             .collect();
-        Self { inner }
+        Self::from_inner(inner)
     }
 
     /// Rows of `self` that `other` does not hold, allocating only the result.
     pub fn difference(&self, other: &Self) -> Self {
-        let inner = self
-            .inner
+        let lhs = self.as_map();
+        if lhs.is_empty() {
+            return Self::new();
+        }
+        let rhs = other.as_map();
+        if rhs.is_empty() {
+            return self.clone();
+        }
+        if self.ptr_eq(other) {
+            return Self::new();
+        }
+        if self.is_shared() {
+            let has_no_effect = rhs
+                .iter()
+                .all(|(fragment, rhs_sel)| match lhs.get(fragment) {
+                    None => true,
+                    Some(RowAddrSelection::Partial(lhs_bm)) if !lhs_bm.is_empty() => {
+                        match rhs_sel {
+                            RowAddrSelection::Full => false,
+                            RowAddrSelection::Partial(rhs_bm) => lhs_bm.is_disjoint(rhs_bm),
+                        }
+                    }
+                    _ => false,
+                });
+            if has_no_effect {
+                return self.clone();
+            }
+        }
+        let inner = lhs
             .iter()
-            .filter_map(|(fragment, lhs)| {
-                let selection = match other.inner.get(fragment) {
-                    Some(rhs) => RowAddrSelection::difference(Cow::Borrowed(lhs), rhs)?,
-                    None => lhs.clone(),
+            .filter_map(|(fragment, lhs_sel)| {
+                let selection = match rhs.get(fragment) {
+                    Some(rhs_sel) => RowAddrSelection::difference(Cow::Borrowed(lhs_sel), rhs_sel)?,
+                    None => lhs_sel.clone(),
                 };
                 Some((*fragment, selection))
             })
             .collect();
-        Self { inner }
+        Self::from_inner(inner)
     }
 }
 
@@ -773,11 +938,11 @@ impl RowSetOps for RowAddrTreeMap {
     type Row = u64;
 
     fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.as_map().is_empty()
     }
 
     fn len(&self) -> Option<u64> {
-        self.inner
+        self.as_map()
             .values()
             .map(|row_addr_selection| match row_addr_selection {
                 RowAddrSelection::Full => None,
@@ -789,18 +954,23 @@ impl RowSetOps for RowAddrTreeMap {
     fn remove(&mut self, row: Self::Row) -> bool {
         let upper = (row >> 32) as u32;
         let lower = row as u32;
-        match self.inner.get_mut(&upper) {
+        // Avoid cloning a shared map when the row is not present.
+        if self.is_shared() && !self.contains(row) {
+            return false;
+        }
+        let inner = self.inner_mut();
+        match inner.get_mut(&upper) {
             None => false,
             Some(RowAddrSelection::Full) => {
                 let mut set = RoaringBitmap::full();
                 set.remove(lower);
-                self.inner.insert(upper, RowAddrSelection::Partial(set));
+                inner.insert(upper, RowAddrSelection::Partial(set));
                 true
             }
             Some(RowAddrSelection::Partial(lower_set)) => {
                 let removed = lower_set.remove(lower);
                 if lower_set.is_empty() {
-                    self.inner.remove(&upper);
+                    inner.remove(&upper);
                 }
                 removed
             }
@@ -810,7 +980,7 @@ impl RowSetOps for RowAddrTreeMap {
     fn contains(&self, row: Self::Row) -> bool {
         let upper = (row >> 32) as u32;
         let lower = row as u32;
-        match self.inner.get(&upper) {
+        match self.as_map().get(&upper) {
             None => false,
             Some(RowAddrSelection::Full) => true,
             Some(RowAddrSelection::Partial(fragment_set)) => fragment_set.contains(lower),
@@ -818,10 +988,18 @@ impl RowSetOps for RowAddrTreeMap {
     }
 
     fn union_all(other: &[&Self]) -> Self {
+        let mut non_empty = other.iter().copied().filter(|map| !map.is_empty());
+        let Some(first) = non_empty.next() else {
+            return Self::new();
+        };
+        if non_empty.next().is_none() {
+            return first.clone();
+        }
+
         let mut new_map = BTreeMap::new();
 
         for map in other {
-            for (fragment, selection) in &map.inner {
+            for (fragment, selection) in map.as_map() {
                 new_map
                     .entry(fragment)
                     // I hate this allocation, but I can't think of a better way
@@ -835,7 +1013,7 @@ impl RowSetOps for RowAddrTreeMap {
             .map(|(&fragment, selections)| (fragment, RowAddrSelection::union_all(&selections)))
             .collect();
 
-        Self { inner: new_map }
+        Self::from_inner(new_map)
     }
 
     #[track_caller]
@@ -859,7 +1037,7 @@ impl RowSetOps for RowAddrTreeMap {
             inner.insert(fragment_id, RowAddrSelection::Partial(bitmap));
         }
 
-        Ok(Self { inner })
+        Ok(Self::from_inner(inner))
     }
 }
 
@@ -874,8 +1052,8 @@ impl RowAddrTreeMap {
     /// If there are any "full fragment" items then this can't be calculated and None
     /// is returned
     pub fn row_addrs(&self) -> Option<impl Iterator<Item = RowAddress> + '_> {
-        let inner_iters = self
-            .inner
+        let inner = self.as_map();
+        let inner_iters = inner
             .iter()
             .filter_map(|(frag_id, row_addr_selection)| match row_addr_selection {
                 RowAddrSelection::Full => None,
@@ -886,7 +1064,7 @@ impl RowAddrTreeMap {
                 ),
             })
             .collect::<Vec<_>>();
-        if inner_iters.len() != self.inner.len() {
+        if inner_iters.len() != inner.len() {
             None
         } else {
             Some(inner_iters.into_iter().flatten())
@@ -908,11 +1086,15 @@ impl RowAddrTreeMap {
     pub fn insert(&mut self, value: u64) -> bool {
         let fragment = (value >> 32) as u32;
         let row_addr = value as u32;
-        match self.inner.get_mut(&fragment) {
+        if self.is_shared() && self.contains(value) {
+            return false;
+        }
+        let inner = self.inner_mut();
+        match inner.get_mut(&fragment) {
             None => {
                 let mut set = RoaringBitmap::new();
                 set.insert(row_addr);
-                self.inner.insert(fragment, RowAddrSelection::Partial(set));
+                inner.insert(fragment, RowAddrSelection::Partial(set));
                 true
             }
             Some(RowAddrSelection::Full) => false,
@@ -947,6 +1129,7 @@ impl RowAddrTreeMap {
         let (start_high, start_low) = ((start >> 32) as u32, start as u32);
         let (end_high, end_low) = ((end >> 32) as u32, end as u32);
         let mut count = 0;
+        let inner = self.inner_mut();
 
         for fragment in start_high..=end_high {
             let start = if fragment == start_high { start_low } else { 0 };
@@ -955,11 +1138,11 @@ impl RowAddrTreeMap {
             } else {
                 u32::MAX
             };
-            match self.inner.get_mut(&fragment) {
+            match inner.get_mut(&fragment) {
                 None => {
                     let mut set = RoaringBitmap::new();
                     count += set.insert_range(start..=end);
-                    self.inner.insert(fragment, RowAddrSelection::Partial(set));
+                    inner.insert(fragment, RowAddrSelection::Partial(set));
                 }
                 Some(RowAddrSelection::Full) => {}
                 Some(RowAddrSelection::Partial(set)) => {
@@ -1023,22 +1206,22 @@ impl RowAddrTreeMap {
                 (fragment, RowAddrSelection::Partial(bitmap))
             })
             .collect();
-        Self { inner }
+        Self::from_inner(inner)
     }
 
     /// Add a bitmap for a single fragment
     pub fn insert_bitmap(&mut self, fragment: u32, bitmap: RoaringBitmap) {
-        self.inner
+        self.inner_mut()
             .insert(fragment, RowAddrSelection::Partial(bitmap));
     }
 
     /// Add a whole fragment to the set
     pub fn insert_fragment(&mut self, fragment_id: u32) {
-        self.inner.insert(fragment_id, RowAddrSelection::Full);
+        self.inner_mut().insert(fragment_id, RowAddrSelection::Full);
     }
 
     pub fn get_fragment_bitmap(&self, fragment_id: u32) -> Option<&RoaringBitmap> {
-        match self.inner.get(&fragment_id) {
+        match self.as_map().get(&fragment_id) {
             None => None,
             Some(RowAddrSelection::Full) => None,
             Some(RowAddrSelection::Partial(set)) => Some(set),
@@ -1047,18 +1230,34 @@ impl RowAddrTreeMap {
 
     /// Get the selection for a fragment
     pub fn get(&self, fragment_id: &u32) -> Option<&RowAddrSelection> {
-        self.inner.get(fragment_id)
+        self.as_map().get(fragment_id)
     }
 
     /// Iterate over (fragment_id, selection) pairs
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &RowAddrSelection)> {
-        self.inner.iter()
+        self.as_map().iter()
     }
 
     pub fn retain_fragments(&mut self, frag_ids: impl IntoIterator<Item = u32>) {
+        if self.is_empty() {
+            return;
+        }
         let frag_id_set = frag_ids.into_iter().collect::<HashSet<_>>();
-        self.inner
-            .retain(|frag_id, _| frag_id_set.contains(frag_id));
+        match &mut self.inner {
+            TreeMapStorage::Owned(inner) => {
+                inner.retain(|frag_id, _| frag_id_set.contains(frag_id));
+            }
+            TreeMapStorage::Shared(arc) => {
+                if !arc.keys().all(|frag_id| frag_id_set.contains(frag_id)) {
+                    let filtered: BTreeMap<u32, RowAddrSelection> = arc
+                        .iter()
+                        .filter(|(frag_id, _)| frag_id_set.contains(frag_id))
+                        .map(|(&frag_id, selection)| (frag_id, selection.clone()))
+                        .collect();
+                    self.inner = TreeMapStorage::Owned(filtered);
+                }
+            }
+        }
     }
 
     /// Optimize partial fragment selections for compact serialization.
@@ -1072,7 +1271,10 @@ impl RowAddrTreeMap {
     /// assert!(rows.serialized_size() < unoptimized_size);
     /// ```
     pub fn optimize(&mut self) {
-        for selection in self.inner.values_mut() {
+        if self.is_empty() {
+            return;
+        }
+        for selection in self.inner_mut().values_mut() {
             if let RowAddrSelection::Partial(bitmap) = selection {
                 bitmap.optimize();
             }
@@ -1092,7 +1294,10 @@ impl RowAddrTreeMap {
     /// assert_eq!(rows, expected);
     /// ```
     pub fn optimize_for_lookup(&mut self) {
-        for selection in self.inner.values_mut() {
+        if self.is_empty() {
+            return;
+        }
+        for selection in self.inner_mut().values_mut() {
             if let RowAddrSelection::Partial(bitmap) = selection {
                 if bitmap.is_full() {
                     continue;
@@ -1111,7 +1316,7 @@ impl RowAddrTreeMap {
     pub fn serialized_size(&self) -> usize {
         // Starts at 4 because of the u32 num_entries
         let mut size = 4;
-        for set in self.inner.values() {
+        for set in self.as_map().values() {
             // Each entry is 8 bytes for the fragment id and the bitmap size
             size += 8;
             if let RowAddrSelection::Partial(set) = set {
@@ -1135,8 +1340,9 @@ impl RowAddrTreeMap {
     ///
     /// If bitmap size is zero then the entire fragment is selected.
     pub fn serialize_into<W: Write>(&self, mut writer: W) -> Result<()> {
-        writer.write_u32::<byteorder::LittleEndian>(self.inner.len() as u32)?;
-        for (fragment, set) in &self.inner {
+        let inner = self.as_map();
+        writer.write_u32::<byteorder::LittleEndian>(inner.len() as u32)?;
+        for (fragment, set) in inner {
             writer.write_u32::<byteorder::LittleEndian>(*fragment)?;
             if let RowAddrSelection::Partial(set) = set {
                 writer.write_u32::<byteorder::LittleEndian>(set.serialized_size() as u32)?;
@@ -1177,7 +1383,7 @@ impl RowAddrTreeMap {
                 inner.insert(fragment, RowAddrSelection::Partial(set));
             }
         }
-        Ok(Self { inner })
+        Ok(Self::from_inner(inner))
     }
 
     /// Apply a mask to the row addrs
@@ -1201,7 +1407,11 @@ impl RowAddrTreeMap {
     ///
     /// Panics if any selection is `Full` because the fragment size is unknown.
     pub fn into_addr_iter(self) -> impl Iterator<Item = u64> {
-        self.inner
+        let inner = match self.inner {
+            TreeMapStorage::Owned(map) => map,
+            TreeMapStorage::Shared(arc) => Arc::unwrap_or_clone(arc),
+        };
+        inner
             .into_iter()
             .flat_map(|(fragment, selection)| match selection {
                 RowAddrSelection::Full => panic!("Size of full fragment is unknown"),
@@ -1225,8 +1435,7 @@ impl RowAddrTreeMap {
     ///
     /// Panics if any selection is `Full` because the fragment size is unknown.
     pub fn iter_runs(&self) -> impl Iterator<Item = (u32, RangeInclusive<u32>)> + '_ {
-        self.inner
-            .iter()
+        self.iter()
             .flat_map(|(&fragment, selection)| match selection {
                 RowAddrSelection::Full => panic!("Size of full fragment is unknown"),
                 RowAddrSelection::Partial(bitmap) => {
@@ -1248,7 +1457,7 @@ impl CacheCodecImpl for RowAddrTreeMap {
     }
 
     fn deserialize(r: &mut CacheEntryReader<'_>) -> Result<Self> {
-        Self::deserialize_from(r.body().as_ref())
+        Ok(Self::deserialize_from(r.body().as_ref())?.into_shared())
     }
 }
 
@@ -1271,20 +1480,60 @@ impl std::ops::BitOr<&Self> for RowAddrTreeMap {
 }
 
 impl std::ops::BitOrAssign<Self> for RowAddrTreeMap {
-    fn bitor_assign(&mut self, rhs: Self) {
-        for (fragment, rhs_set) in rhs.inner {
-            match (self.inner.get_mut(&fragment), rhs_set) {
-                (None, rhs_set) => {
-                    self.inner.insert(fragment, rhs_set);
+    fn bitor_assign(&mut self, mut rhs: Self) {
+        if rhs.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = rhs;
+            return;
+        }
+        if self.ptr_eq(&rhs) {
+            return;
+        }
+        // If `self` is shared and `rhs` is owned, swap so we mutate `rhs` in place
+        // instead of cloning `self`.
+        if self.is_shared() && !rhs.is_shared() {
+            std::mem::swap(self, &mut rhs);
+        }
+        let lhs = self.inner_mut();
+        match rhs.inner {
+            TreeMapStorage::Owned(rhs_map) => {
+                for (fragment, rhs_set) in rhs_map {
+                    match (lhs.get_mut(&fragment), rhs_set) {
+                        (None, rhs_set) => {
+                            lhs.insert(fragment, rhs_set);
+                        }
+                        (Some(RowAddrSelection::Full), _) => {}
+                        (Some(lhs_set), RowAddrSelection::Full) => {
+                            *lhs_set = RowAddrSelection::Full
+                        }
+                        (
+                            Some(RowAddrSelection::Partial(lhs_bitmap)),
+                            RowAddrSelection::Partial(rhs_bitmap),
+                        ) => {
+                            // Keep Roaring's borrowed merge path for occupied fragments.
+                            *lhs_bitmap |= &rhs_bitmap;
+                        }
+                    }
                 }
-                (Some(RowAddrSelection::Full), _) => {}
-                (Some(lhs_set), RowAddrSelection::Full) => *lhs_set = RowAddrSelection::Full,
-                (
-                    Some(RowAddrSelection::Partial(lhs_bitmap)),
-                    RowAddrSelection::Partial(rhs_bitmap),
-                ) => {
-                    // Keep Roaring's borrowed merge path for occupied fragments.
-                    *lhs_bitmap |= &rhs_bitmap;
+            }
+            TreeMapStorage::Shared(rhs_arc) => {
+                for (fragment, rhs_set) in rhs_arc.iter() {
+                    match lhs.get_mut(fragment) {
+                        None => {
+                            lhs.insert(*fragment, rhs_set.clone());
+                        }
+                        Some(RowAddrSelection::Full) => {}
+                        Some(lhs_set) => match rhs_set {
+                            RowAddrSelection::Full => *lhs_set = RowAddrSelection::Full,
+                            RowAddrSelection::Partial(rhs_bitmap) => {
+                                if let RowAddrSelection::Partial(lhs_bitmap) = lhs_set {
+                                    *lhs_bitmap |= rhs_bitmap;
+                                }
+                            }
+                        },
+                    }
                 }
             }
         }
@@ -1293,8 +1542,19 @@ impl std::ops::BitOrAssign<Self> for RowAddrTreeMap {
 
 impl std::ops::BitOrAssign<&Self> for RowAddrTreeMap {
     fn bitor_assign(&mut self, rhs: &Self) {
-        for (fragment, rhs_set) in &rhs.inner {
-            let lhs_set = self.inner.get_mut(fragment);
+        if rhs.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = rhs.clone();
+            return;
+        }
+        if self.ptr_eq(rhs) {
+            return;
+        }
+        let lhs = self.inner_mut();
+        for (fragment, rhs_set) in rhs.as_map() {
+            let lhs_set = lhs.get_mut(fragment);
             if let Some(lhs_set) = lhs_set {
                 match lhs_set {
                     RowAddrSelection::Full => {
@@ -1310,7 +1570,7 @@ impl std::ops::BitOrAssign<&Self> for RowAddrTreeMap {
                     },
                 }
             } else {
-                self.inner.insert(*fragment, rhs_set.clone());
+                lhs.insert(*fragment, rhs_set.clone());
             }
         }
     }
@@ -1320,7 +1580,7 @@ impl std::ops::BitAnd<Self> for RowAddrTreeMap {
     type Output = Self;
 
     fn bitand(mut self, rhs: Self) -> Self::Output {
-        self &= &rhs;
+        self &= rhs;
         self
     }
 }
@@ -1335,23 +1595,51 @@ impl std::ops::BitAnd<&Self> for RowAddrTreeMap {
 }
 
 impl std::ops::BitAndAssign<Self> for RowAddrTreeMap {
-    fn bitand_assign(&mut self, rhs: Self) {
+    fn bitand_assign(&mut self, mut rhs: Self) {
+        if self.is_empty() {
+            return;
+        }
+        if rhs.is_empty() {
+            *self = Self::new();
+            return;
+        }
+        // If `self` is shared (or much larger than `rhs`) while `rhs` is owned,
+        // swap so we narrow `rhs` in place without copying `self`.
+        if !rhs.is_shared() && (self.is_shared() || rhs.as_map().len() < self.as_map().len() / 2) {
+            std::mem::swap(self, &mut rhs);
+        }
         *self &= &rhs;
     }
 }
 
 impl std::ops::BitAndAssign<&Self> for RowAddrTreeMap {
     fn bitand_assign(&mut self, rhs: &Self) {
-        self.inner.retain(|fragment, lhs| {
-            let kept = rhs
-                .inner
-                .get(fragment)
-                .and_then(|rhs| RowAddrSelection::intersection(Cow::Owned(lhs.take()), rhs));
-            kept.is_some_and(|kept| {
-                *lhs = kept;
-                true
-            })
-        });
+        if self.is_empty() {
+            return;
+        }
+        let rhs_map = rhs.as_map();
+        if rhs_map.is_empty() {
+            *self = Self::new();
+            return;
+        }
+        if self.ptr_eq(rhs) && Self::has_no_empty_partial(rhs_map) {
+            return;
+        }
+        if let TreeMapStorage::Owned(lhs) = &mut self.inner
+            && lhs.len() <= rhs_map.len().saturating_mul(2)
+        {
+            lhs.retain(|fragment, lhs_sel| {
+                let kept = rhs_map.get(fragment).and_then(|rhs_sel| {
+                    RowAddrSelection::intersection(Cow::Owned(lhs_sel.take()), rhs_sel)
+                });
+                kept.is_some_and(|kept| {
+                    *lhs_sel = kept;
+                    true
+                })
+            });
+        } else {
+            *self = self.intersection(rhs);
+        }
     }
 }
 
@@ -1375,16 +1663,27 @@ impl std::ops::Sub<&Self> for RowAddrTreeMap {
 
 impl std::ops::SubAssign<&Self> for RowAddrTreeMap {
     fn sub_assign(&mut self, rhs: &Self) {
-        for (fragment, rhs) in &rhs.inner {
-            let Some(lhs) = self.inner.get_mut(fragment) else {
-                continue;
-            };
-            match RowAddrSelection::difference(Cow::Owned(lhs.take()), rhs) {
-                Some(kept) => *lhs = kept,
-                None => {
-                    self.inner.remove(fragment);
+        if self.is_empty() || rhs.is_empty() {
+            return;
+        }
+        if self.ptr_eq(rhs) {
+            *self = Self::new();
+            return;
+        }
+        if let TreeMapStorage::Owned(lhs) = &mut self.inner {
+            for (fragment, rhs_sel) in rhs.as_map() {
+                let Some(lhs_sel) = lhs.get_mut(fragment) else {
+                    continue;
+                };
+                match RowAddrSelection::difference(Cow::Owned(lhs_sel.take()), rhs_sel) {
+                    Some(kept) => *lhs_sel = kept,
+                    None => {
+                        lhs.remove(fragment);
+                    }
                 }
             }
+        } else {
+            *self = self.difference(rhs);
         }
     }
 }
@@ -1409,7 +1708,7 @@ impl FromIterator<u64> for RowAddrTreeMap {
                 }
             }
         }
-        Self { inner }
+        Self::from_inner(inner)
     }
 }
 
@@ -1441,20 +1740,25 @@ impl From<RoaringTreemap> for RowAddrTreeMap {
         for (fragment, set) in roaring.bitmaps() {
             inner.insert(fragment, RowAddrSelection::Partial(set.clone()));
         }
-        Self { inner }
+        Self::from_inner(inner)
     }
 }
 
 impl Extend<u64> for RowAddrTreeMap {
     fn extend<T: IntoIterator<Item = u64>>(&mut self, iter: T) {
+        let mut iter = iter.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let inner = self.inner_mut();
         for row_addr in iter {
             let upper = (row_addr >> 32) as u32;
             let lower = row_addr as u32;
-            match self.inner.get_mut(&upper) {
+            match inner.get_mut(&upper) {
                 None => {
                     let mut set = RoaringBitmap::new();
                     set.insert(lower);
-                    self.inner.insert(upper, RowAddrSelection::Partial(set));
+                    inner.insert(upper, RowAddrSelection::Partial(set));
                 }
                 Some(RowAddrSelection::Full) => {
                     // If the fragment is already selected then there is nothing to do
@@ -1476,23 +1780,59 @@ impl<'a> Extend<&'a u64> for RowAddrTreeMap {
 // Extending with RowAddrTreeMap is basically a cumulative set union
 impl Extend<Self> for RowAddrTreeMap {
     fn extend<T: IntoIterator<Item = Self>>(&mut self, iter: T) {
-        for other in iter {
-            for (fragment, set) in other.inner {
-                match self.inner.get_mut(&fragment) {
-                    None => {
-                        self.inner.insert(fragment, set);
-                    }
-                    Some(RowAddrSelection::Full) => {
-                        // If the fragment is already selected then there is nothing to do
-                    }
-                    Some(RowAddrSelection::Partial(lhs_set)) => match set {
-                        RowAddrSelection::Full => {
-                            self.inner.insert(fragment, RowAddrSelection::Full);
+        for mut other in iter {
+            if other.is_empty() {
+                continue;
+            }
+            if self.is_empty() {
+                *self = other;
+                continue;
+            }
+            if self.ptr_eq(&other) {
+                continue;
+            }
+            if self.is_shared() && !other.is_shared() {
+                std::mem::swap(self, &mut other);
+            }
+            let lhs = self.inner_mut();
+            match other.inner {
+                TreeMapStorage::Owned(rhs_map) => {
+                    for (fragment, set) in rhs_map {
+                        match lhs.get_mut(&fragment) {
+                            None => {
+                                lhs.insert(fragment, set);
+                            }
+                            Some(RowAddrSelection::Full) => {
+                                // If the fragment is already selected then there is nothing to do
+                            }
+                            Some(RowAddrSelection::Partial(lhs_set)) => match set {
+                                RowAddrSelection::Full => {
+                                    lhs.insert(fragment, RowAddrSelection::Full);
+                                }
+                                RowAddrSelection::Partial(rhs_set) => {
+                                    *lhs_set |= rhs_set;
+                                }
+                            },
                         }
-                        RowAddrSelection::Partial(rhs_set) => {
-                            *lhs_set |= rhs_set;
+                    }
+                }
+                TreeMapStorage::Shared(rhs_arc) => {
+                    for (fragment, set) in rhs_arc.iter() {
+                        match lhs.get_mut(fragment) {
+                            None => {
+                                lhs.insert(*fragment, set.clone());
+                            }
+                            Some(RowAddrSelection::Full) => {}
+                            Some(RowAddrSelection::Partial(lhs_set)) => match set {
+                                RowAddrSelection::Full => {
+                                    lhs.insert(*fragment, RowAddrSelection::Full);
+                                }
+                                RowAddrSelection::Partial(rhs_set) => {
+                                    *lhs_set |= rhs_set;
+                                }
+                            },
                         }
-                    },
+                    }
                 }
             }
         }
@@ -1847,8 +2187,8 @@ mod tests {
         let whole = || RowAddrSelection::Full;
         let partial =
             |offsets: &[u32]| RowAddrSelection::Partial(offsets.iter().copied().collect());
-        let tree = |fragments: Vec<(u32, RowAddrSelection)>| RowAddrTreeMap {
-            inner: fragments.into_iter().collect(),
+        let tree = |fragments: Vec<(u32, RowAddrSelection)>| {
+            RowAddrTreeMap::from_inner(fragments.into_iter().collect())
         };
         // What the comment after each fragment names is its pairing with the
         // same fragment of `lhs`, as `intersection` and then `difference` see it.
@@ -3033,9 +3373,9 @@ mod tests {
             expected.extend(combined_rows);
 
             let actual = left | right;
-            for actual_key_val in &actual.inner {
-                proptest::prop_assert!(expected.inner.contains_key(actual_key_val.0));
-                let expected_val = expected.inner.get(actual_key_val.0).unwrap();
+            for actual_key_val in actual.as_map() {
+                proptest::prop_assert!(expected.as_map().contains_key(actual_key_val.0));
+                let expected_val = expected.as_map().get(actual_key_val.0).unwrap();
                 prop_assert_eq!(
                     actual_key_val.1,
                     expected_val,
@@ -3089,7 +3429,7 @@ mod tests {
 
             let mut expected = left.clone();
             for fragment in right_full_fragments {
-                expected.inner.remove(&fragment);
+                expected.inner_mut().remove(&fragment);
             }
 
             left -= &right;
@@ -3898,5 +4238,158 @@ mod tests {
         let actual = RowAddrTreeMap::from_sorted_runs(runs.iter().map(Vec::as_slice));
         let expected: RowAddrTreeMap = runs.iter().flatten().copied().collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_cow_clone_isolation_and_no_op_sharing() {
+        let mut original = RowAddrTreeMap::new();
+        assert!(!original.is_shared());
+        assert!(!original.clone().into_shared().is_shared());
+        for frag in 0..4u32 {
+            let base = (u64::from(frag)) << 32;
+            original.insert_range(base..base + 100);
+        }
+        original.insert_fragment(10);
+        assert!(!original.is_shared());
+        let original = original.into_shared();
+        assert!(original.is_shared());
+        let snapshot = RowAddrTreeMap::deserialize_from(
+            {
+                let mut buf = Vec::new();
+                original.serialize_into(&mut buf).unwrap();
+                buf
+            }
+            .as_slice(),
+        )
+        .unwrap();
+
+        // Clone shares storage in O(1).
+        let shared = original.clone();
+        assert!(original.ptr_eq(&shared));
+
+        // Read-only / no-op mutations must not trigger a copy.
+        let mut noop = original.clone();
+        assert!(!noop.insert(5));
+        assert!(noop.ptr_eq(&original));
+        assert!(!noop.remove((5u64 << 32) | 1));
+        assert!(noop.ptr_eq(&original));
+        noop.retain_fragments([0, 1, 2, 3, 10, 99]);
+        assert!(noop.ptr_eq(&original));
+        noop -= &RowAddrTreeMap::new();
+        assert!(noop.ptr_eq(&original));
+        let disjoint = RowAddrTreeMap::from_iter([(99u64 << 32) | 1, (100u64 << 32) | 2]);
+        noop -= &disjoint;
+        assert!(noop.ptr_eq(&original));
+        let diff_disjoint = original.difference(&disjoint);
+        assert!(diff_disjoint.ptr_eq(&original));
+        let mut empty_or = RowAddrTreeMap::new();
+        empty_or |= &original;
+        assert!(empty_or.ptr_eq(&original));
+        empty_or |= &original;
+        assert!(empty_or.ptr_eq(&original));
+        let empty = RowAddrTreeMap::new();
+        let single_union = RowAddrTreeMap::union_all(&[&empty, &original, &empty]);
+        assert!(single_union.ptr_eq(&original));
+        let self_inter = original.intersection(&shared);
+        assert!(self_inter.ptr_eq(&original));
+        let mut self_and = original.clone();
+        self_and &= &shared;
+        assert!(self_and.ptr_eq(&original));
+
+        // Every mutating operation must leave `original` untouched.
+        let mut m1 = original.clone();
+        assert!(m1.insert((20u64 << 32) | 7));
+        assert!(!m1.ptr_eq(&original));
+        assert!(!original.contains((20u64 << 32) | 7));
+
+        let mut m2 = original.clone();
+        assert!(m2.remove(42));
+        assert!(original.contains(42));
+        assert!(!m2.contains(42));
+
+        let mut m3 = original.clone();
+        m3.insert_range((30u64 << 32)..((30u64 << 32) + 10));
+        assert!(!original.contains(30u64 << 32));
+
+        let mut m4 = original.clone();
+        m4.insert_bitmap(40, RoaringBitmap::from_iter([1, 2, 3]));
+        assert!(original.get(&40).is_none());
+
+        let mut m5 = original.clone();
+        m5.insert_fragment(41);
+        assert!(original.get(&41).is_none());
+
+        let mut m6 = original.clone();
+        m6.retain_fragments([1, 3]);
+        assert_eq!(m6.as_map().len(), 2);
+        assert_eq!(original.as_map().len(), 5);
+
+        let mut m7 = original.clone();
+        m7.optimize();
+        m7.optimize_for_lookup();
+        assert_eq!(m7, original);
+
+        let mut m8 = original.clone();
+        m8 |= RowAddrTreeMap::from_iter([(50u64 << 32) | 9]);
+        assert!(m8.contains((50u64 << 32) | 9));
+        assert!(!original.contains((50u64 << 32) | 9));
+
+        let small = RowAddrTreeMap::from_iter([10u64, 20, (10u64 << 32) | 3, (99u64 << 32) | 1]);
+        let inter_owned = original.clone() & small.clone();
+        let inter_ref = original.intersection(&small);
+        assert_eq!(inter_owned, inter_ref);
+        assert_eq!(inter_owned.len(), Some(3));
+
+        let mut m9 = original.clone();
+        m9 -= &small;
+        assert!(!m9.contains(10));
+        assert!(original.contains(10));
+
+        let mut m10 = original.clone();
+        m10.extend([(60u64 << 32) | 1]);
+        assert!(!original.contains((60u64 << 32) | 1));
+
+        let mut m11 = original.clone();
+        m11.extend([RowAddrTreeMap::from_iter([(61u64 << 32) | 1])]);
+        assert!(!original.contains((61u64 << 32) | 1));
+
+        assert_eq!(original, snapshot);
+    }
+
+    #[test]
+    fn test_cow_empty_partial_and_deepsize_semantics() {
+        use lance_core::deepsize::{Context, DeepSizeOf};
+
+        // Empty partial entries still obey existing intersection / subset / difference contracts.
+        let mut with_empty = RowAddrTreeMap::new();
+        with_empty.insert_bitmap(2, RoaringBitmap::new());
+        with_empty.insert(5);
+        let with_empty = with_empty.into_shared();
+        let shared = with_empty.clone();
+
+        let inter = with_empty.intersection(&shared);
+        assert!(inter.get(&2).is_none());
+        assert!(inter.contains(5));
+
+        let mut only_empty = RowAddrTreeMap::new();
+        only_empty.insert_bitmap(2, RoaringBitmap::new());
+        let only_empty = only_empty.into_shared();
+        assert!(only_empty.is_subset(&RowAddrTreeMap::new()));
+
+        let mut sub_self = with_empty;
+        sub_self -= &shared;
+        assert!(sub_self.is_empty());
+        assert!(!sub_self.is_shared());
+        assert!(shared.contains(5));
+
+        // DeepSizeOf accounts full heap bytes for an independent entry and
+        // deduplicates aliased shared clones within the same traversal context.
+        let map = RowAddrTreeMap::from_iter(0..10_000u64).into_shared();
+        let standalone = map.deep_size_of();
+        assert!(standalone > 100);
+        let pair = (map.clone(), map);
+        let mut ctx = Context::default();
+        let combined = pair.deep_size_of_children(&mut ctx);
+        assert_eq!(combined, standalone - std::mem::size_of::<RowAddrTreeMap>());
     }
 }

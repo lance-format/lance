@@ -147,6 +147,7 @@ impl NullableIndexExprResult {
     /// builtin scalar index type produces that domain. Chain [`Self::with_domain`]
     /// for the increasingly rare row-id-domain case.
     pub fn exact(mask: NullableRowAddrMask) -> Self {
+        let mask = mask.into_shared();
         Self {
             lower: mask.clone(),
             upper: mask,
@@ -445,6 +446,7 @@ impl IndexExprResult {
     /// builtin scalar index type produces that domain. Chain [`Self::with_domain`]
     /// for the increasingly rare row-id-domain case.
     pub fn exact(mask: RowAddrMask) -> Self {
+        let mask = mask.into_shared();
         Self {
             lower: mask.clone(),
             upper: mask,

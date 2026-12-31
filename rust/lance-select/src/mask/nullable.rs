@@ -96,6 +96,14 @@ impl NullableRowAddrSet {
         (self.selected, self.nulls)
     }
 
+    /// Promote the backing selected and null maps to copy-on-write shared storage.
+    pub fn into_shared(self) -> Self {
+        Self {
+            selected: self.selected.into_shared(),
+            nulls: self.nulls.into_shared(),
+        }
+    }
+
     pub fn union_all(selections: &[Self]) -> Self {
         let selected = RowAddrTreeMap::union_all(
             &selections
@@ -138,6 +146,9 @@ fn maps_equal_except_nulls(
     right: &RowAddrTreeMap,
     nulls: Option<&RowAddrTreeMap>,
 ) -> bool {
+    if left.ptr_eq(right) {
+        return true;
+    }
     let mut pairs = left
         .iter()
         .merge_join_by(right.iter(), |(left, _), (right, _)| left.cmp(right))
@@ -162,8 +173,8 @@ fn maps_equal_except_nulls(
     }
     // Avoid probing each sparse fragment. Only try the word-wise comparator
     // where the first matched selection suggests a large dense mask.
-    let dense = left.inner.len() > 1
-        && right.inner.len() > 1
+    let dense = left.as_map().len() > 1
+        && right.as_map().len() > 1
         && matches!(first_left, Some(Partial(bitmap)) if bitmap_has_only_bitsets(bitmap));
     if dense {
         pairs.all(|(left, right, nulls)| {
@@ -315,6 +326,14 @@ impl NullableRowAddrMask {
             Self::BlockList(NullableRowAddrSet { selected, nulls }) => {
                 RowAddrMask::BlockList(selected | nulls)
             }
+        }
+    }
+
+    /// Promote the backing row sets to copy-on-write shared storage.
+    pub fn into_shared(self) -> Self {
+        match self {
+            Self::AllowList(set) => Self::AllowList(set.into_shared()),
+            Self::BlockList(set) => Self::BlockList(set.into_shared()),
         }
     }
 }
