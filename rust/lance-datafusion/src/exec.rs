@@ -302,14 +302,25 @@ impl SessionContextCache {
     }
 }
 
+const DEFAULT_SESSION_CACHE_SIZE: usize = 4;
+const ENV_LANCE_SESSION_CACHE_SIZE: &str = "LANCE_SESSION_CACHE_SIZE";
+
+fn parse_session_cache_size(raw: &str) -> usize {
+    lance_core::utils::parse::parse_env_int(ENV_LANCE_SESSION_CACHE_SIZE, raw, 0).unwrap_or_else(
+        |err| {
+            log::warn!("{err}; falling back to default {DEFAULT_SESSION_CACHE_SIZE}");
+            DEFAULT_SESSION_CACHE_SIZE
+        },
+    )
+}
+
 fn get_session_cache() -> &'static SessionContextCache {
-    const DEFAULT_CACHE_SIZE: usize = 4;
     static SESSION_CACHE: OnceLock<SessionContextCache> = OnceLock::new();
     SESSION_CACHE.get_or_init(|| {
-        let capacity = std::env::var("LANCE_SESSION_CACHE_SIZE")
+        let capacity = std::env::var(ENV_LANCE_SESSION_CACHE_SIZE)
             .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(DEFAULT_CACHE_SIZE);
+            .map(|raw| parse_session_cache_size(&raw))
+            .unwrap_or(DEFAULT_SESSION_CACHE_SIZE);
         SessionContextCache::new(capacity)
     })
 }
@@ -1787,5 +1798,17 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn test_parse_session_cache_size() {
+        assert_eq!(parse_session_cache_size("0"), 0);
+        assert_eq!(parse_session_cache_size("8"), 8);
+        assert_eq!(parse_session_cache_size(" 12 \n"), 12);
+        assert_eq!(
+            parse_session_cache_size("invalid"),
+            DEFAULT_SESSION_CACHE_SIZE
+        );
+        assert_eq!(parse_session_cache_size("-1"), DEFAULT_SESSION_CACHE_SIZE);
     }
 }
