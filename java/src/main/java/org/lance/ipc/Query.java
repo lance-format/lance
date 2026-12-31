@@ -38,6 +38,7 @@ public class Query {
   private final boolean useIndex;
   private final int queryParallelism;
   private final ApproxMode approxMode;
+  private final Optional<String> indexName;
 
   private Query(Builder builder) {
     this.column = Preconditions.checkNotNull(builder.column, "Columns must be set");
@@ -74,6 +75,7 @@ public class Query {
     this.useIndex = builder.useIndex;
     this.queryParallelism = builder.queryParallelism;
     this.approxMode = builder.approxMode;
+    this.indexName = builder.indexName;
   }
 
   public String getColumn() {
@@ -175,6 +177,15 @@ public class Query {
     return approxMode.toRustString();
   }
 
+  /**
+   * Returns the selected logical vector index name, or empty for implicit selection.
+   *
+   * @return The selected logical index name, or empty if unset.
+   */
+  public Optional<String> getIndexName() {
+    return indexName;
+  }
+
   @Override
   public String toString() {
     return MoreObjects.toStringHelper(this)
@@ -194,6 +205,7 @@ public class Query {
         .add("useIndex", useIndex)
         .add("queryParallelism", queryParallelism)
         .add("approxMode", approxMode)
+        .add("indexName", indexName.orElse(null))
         .toString();
   }
 
@@ -215,6 +227,7 @@ public class Query {
     private boolean useIndex = true;
     private int queryParallelism = 0;
     private ApproxMode approxMode = ApproxMode.NORMAL;
+    private Optional<String> indexName = Optional.empty();
 
     /**
      * Sets the column to be searched.
@@ -517,6 +530,24 @@ public class Query {
      */
     public Builder setApproxMode(ApproxMode approxMode) {
       this.approxMode = Preconditions.checkNotNull(approxMode, "ApproxMode must not be null");
+      return this;
+    }
+
+    /**
+     * Selects one logical vector index by name when the target column has multiple vector indices.
+     *
+     * <p>A {@code null} value restores implicit selection (the first metric-compatible index in
+     * snapshot metadata order). Empty names are rejected when creating the scanner, and missing
+     * indices, non-vector indices, column or metric mismatches, {@code useIndex=false}, and
+     * mismatched {@code indexSegments} fail during planning. Empty or partial fragment coverage
+     * remains valid: uncovered fragments fall back to flat KNN using the selected index's metric
+     * unless fast search is enabled.
+     *
+     * @param indexName The logical vector index name, or {@code null} to clear the selection.
+     * @return The Builder instance for method chaining.
+     */
+    public Builder setIndexName(String indexName) {
+      this.indexName = Optional.ofNullable(indexName);
       return this;
     }
 

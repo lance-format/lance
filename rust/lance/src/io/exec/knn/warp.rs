@@ -1017,20 +1017,32 @@ impl DisplayAs for WarpExec {
         let imputation_rank =
             imputation_rank.map_or_else(|| "default".to_string(), |rank| rank.to_string());
         match t {
-            DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
-                f,
-                "Warp: k={}, nprobes={nprobe}, imputation_rank={imputation_rank}, deltas={}, \
-                 minimum_nprobes={minimum_nprobes}, search_effort={search_effort}",
-                self.query.k,
-                self.indices.len()
-            ),
-            DisplayFormatType::TreeRender => write!(
-                f,
-                "Warp\nk={}\nnprobes={nprobe}\nimputation_rank={imputation_rank}\ndeltas={}\n\
-                 minimum_nprobes={minimum_nprobes}\nsearch_effort={search_effort}",
-                self.query.k,
-                self.indices.len()
-            ),
+            DisplayFormatType::Default | DisplayFormatType::Verbose => {
+                write!(
+                    f,
+                    "Warp: k={}, nprobes={nprobe}, imputation_rank={imputation_rank}, deltas={}, \
+                     minimum_nprobes={minimum_nprobes}, search_effort={search_effort}",
+                    self.query.k,
+                    self.indices.len()
+                )?;
+                if let Some(first) = self.indices.first() {
+                    write!(f, ", name={}", first.name)?;
+                }
+                Ok(())
+            }
+            DisplayFormatType::TreeRender => {
+                write!(
+                    f,
+                    "Warp\nk={}\nnprobes={nprobe}\nimputation_rank={imputation_rank}\ndeltas={}\n\
+                     minimum_nprobes={minimum_nprobes}\nsearch_effort={search_effort}",
+                    self.query.k,
+                    self.indices.len()
+                )?;
+                if let Some(first) = self.indices.first() {
+                    write!(f, "\nname={}", first.name)?;
+                }
+                Ok(())
+            }
         }
     }
 }

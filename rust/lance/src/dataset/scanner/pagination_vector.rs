@@ -18,7 +18,7 @@
 //!   `max_page_bytes` enforcement.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1313,129 +1313,57 @@ impl Scanner {
             .into());
         }
 
-        let column_id = self.dataset.schema().field_id(q.column.as_str())?;
         let indices = if q.use_index {
             self.dataset.load_indices().await?
         } else {
             Arc::new(Vec::new())
         };
+        let named_index = if q.use_index {
+            self.named_vector_index().await?
+        } else {
+            None
+        };
+        let requested_fragments = self
+            .fragments
+            .as_ref()
+            .map(|fragments| RoaringBitmap::from_iter(fragments.iter().map(|f| f.id as u32)));
+        let selection = if q.use_index {
+            crate::index::vector::resolve_vector_selection(
+                &self.dataset,
+                &q.column,
+                q.metric_type,
+                named_index,
+                self.index_segments.as_deref(),
+                requested_fragments.as_ref(),
+                crate::index::vector::UnknownCoveragePolicy::Exclude,
+                crate::index::vector::SegmentSelectionContext::Scanner,
+                &indices,
+            )
+            .await?
+        } else {
+            crate::index::vector::ResolvedVectorSelection {
+                index_name: None,
+                chosen_metric: None,
+                chosen_segments: Vec::new(),
+                relevant_segments: Vec::new(),
+                relevant_metric: None,
+                saw_candidate: false,
+            }
+        };
 
-        let mut chosen_index_metric = None;
-        let index_and_segments = if q.use_index {
-            if let Some(requested_segments) = self.index_segments.as_ref() {
-                let requested_set: HashSet<_> = requested_segments.iter().copied().collect();
-                let requested_meta: Vec<IndexMetadata> = indices
-                    .iter()
-                    .filter(|idx| requested_set.contains(&idx.uuid))
-                    .cloned()
-                    .collect();
-                if requested_meta.len() != requested_set.len() {
-                    return Err(Error::invalid_input(
-                        "with_index_segments referenced unknown index segments".to_owned(),
-                    )
-                    .into());
-                }
-                if requested_meta
-                    .iter()
-                    .any(|idx| idx.fields.first() != Some(&column_id))
-                {
-                    return Err(Error::invalid_input(format!(
-                        "with_index_segments contained a segment that does not belong to vector column '{}'",
-                        q.column
-                    ))
-                    .into());
-                }
-                let index_name = requested_meta[0].name.clone();
-                if requested_meta.iter().any(|idx| idx.name != index_name) {
-                    return Err(Error::invalid_input(
-                        "with_index_segments must reference segments from a single logical index"
-                            .to_owned(),
-                    )
-                    .into());
-                }
-                chosen_index_metric = requested_meta
-                    .iter()
-                    .find_map(crate::index::vector::details::metric_type_from_index_metadata);
-                let selected = self.retain_relevant_index_segments(requested_meta);
-                if selected.is_empty() {
-                    None
-                } else {
-                    let index_metric = if is_definition_only_segment(&selected[0]) {
-                        crate::index::vector::details::metric_type_from_index_metadata(&selected[0])
-                            .ok_or_else(|| {
-                                Error::not_supported(format!(
-                                    "vector search requires current vector index details for definition-only segment {}",
-                                    selected[0].uuid
-                                ))
-                            })?
-                    } else {
-                        self.dataset
-                            .open_vector_index(
-                                q.column.as_str(),
-                                &selected[0].uuid,
-                                &NoOpMetricsCollector,
-                            )
-                            .await?
-                            .metric_type()
-                    };
-                    if let Some(user_metric) = q.metric_type
-                        && user_metric != index_metric
-                    {
-                        return Err(Error::invalid_input(format!(
-                            "with_index_segments requested metric {user_metric:?} but the selected index segments use {index_metric:?}"
-                        ))
-                        .into());
-                    }
-                    Some((index_name, selected, index_metric))
-                }
+        let chosen_index_metric = selection.chosen_metric;
+        let index_and_segments = if let (Some(index_name), Some(index_metric)) =
+            (selection.index_name, selection.relevant_metric)
+        {
+            let index_segments = selection.relevant_segments;
+            if self.index_segments.is_some() {
+                Some((index_name, index_segments, index_metric))
             } else {
-                let candidates = indices.iter().filter(|i| {
-                    i.fields.first() == Some(&column_id)
-                        && crate::index::segment::index_type_is_known(i)
-                        && (q.metric_type != Some(MetricType::Cosine)
-                            || crate::index::segment::segment_may_be_vector(i))
-                });
-                let mut selected: Option<(&IndexMetadata, MetricType)> = None;
-                for index in candidates {
-                    let index_metric = if let Some(metric) =
-                        crate::index::vector::details::metric_type_from_index_metadata(index)
-                    {
-                        metric
-                    } else {
-                        self.dataset
-                            .open_vector_index(
-                                q.column.as_str(),
-                                &index.uuid,
-                                &NoOpMetricsCollector,
-                            )
-                            .await?
-                            .metric_type()
-                    };
-                    match q.metric_type {
-                        None => {
-                            selected = Some((index, index_metric));
-                            break;
-                        }
-                        Some(user_metric) if user_metric == index_metric => {
-                            selected = Some((index, index_metric));
-                            break;
-                        }
-                        Some(_) => continue,
-                    }
-                }
-                match selected {
-                    Some((index, index_metric)) => {
-                        chosen_index_metric = Some(index_metric);
-                        let all_segs = self.dataset.load_indices_by_name(&index.name).await?;
-                        let index_segments = self.retain_relevant_index_segments(all_segs);
-                        let index_frags = self.get_indexed_frags(&index_segments);
-                        if !index_segments.is_empty() && !index_frags.is_empty() {
-                            Some((index.name.clone(), index_segments, index_metric))
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
+                let index_frags = self.get_indexed_frags(&index_segments);
+                if !index_segments.is_empty() && !index_frags.is_empty() {
+                    Some((index_name, index_segments, index_metric))
+                } else {
+                    None
                 }
             }
         } else {
@@ -2251,10 +2179,12 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{
-        FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
+        Array, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+        StringArray,
     };
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
+    use lance_arrow::FixedSizeListArrayExt;
     use lance_index::scalar::ScalarIndexParams;
     use lance_index::vector::DIST_COL;
     use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -4567,5 +4497,223 @@ mod tests {
                 assert!(h.metadata().unwrap().next_page_token.is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_vector_pagination_with_vector_index_name() {
+        init_test_clock();
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![
+                1.9_f32, 0.2, 0.0, 0.0, // id 0: closest by L2
+                10.0, 0.0, 0.0, 0.0, // id 1: closest by Cosine (angle 0)
+                0.0, 5.0, 0.0, 0.0, // id 2
+                0.0, 0.0, 5.0, 0.0, // id 3
+            ]),
+            4,
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", vectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_owned();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let ivf = IvfBuildParams::new(1);
+        ds.create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx_l2".into()),
+            &VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx_cos".into()),
+            &VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, ivf),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let query = Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0]);
+        let mut s = ds.scan();
+        s.project(&["id"]).unwrap();
+        s.nearest("vec", &query, 4)
+            .unwrap()
+            .nprobes(1)
+            .with_vector_index_name("idx_cos")
+            .unwrap();
+        s.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        let r = s
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let h = r.metadata_handle();
+        let batches: Vec<RecordBatch> = r.try_collect().await.unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                let col = b.column_by_name("id").unwrap().as_primitive::<Int32Type>();
+                (0..b.num_rows()).map(move |i| col.value(i))
+            })
+            .collect();
+        assert_eq!(
+            ids[0], 1,
+            "expected Cosine neighbor id=1 first, got {ids:?}"
+        );
+        let token = h
+            .metadata()
+            .unwrap()
+            .next_page_token
+            .clone()
+            .expect("expected continuation token");
+
+        // Continuing with the same named index succeeds and returns the remaining rows.
+        let mut s2 = ds.scan();
+        s2.project(&["id"]).unwrap();
+        s2.nearest("vec", &query, 4)
+            .unwrap()
+            .nprobes(1)
+            .with_vector_index_name("idx_cos")
+            .unwrap();
+        s2.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_page_token(token.clone()));
+        let page2: Vec<RecordBatch> = s2
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let page2_rows: usize = page2.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(page2_rows, 2);
+
+        // Reusing the token against a different vector index name fails fingerprint validation.
+        let mut s_mismatch = ds.scan();
+        s_mismatch.project(&["id"]).unwrap();
+        s_mismatch
+            .nearest("vec", &query, 4)
+            .unwrap()
+            .nprobes(1)
+            .with_vector_index_name("idx_l2")
+            .unwrap();
+        s_mismatch.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_page_token(token));
+        let Err(err) = s_mismatch
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+        else {
+            panic!("expected cursor fingerprint mismatch")
+        };
+        assert!(
+            matches!(
+                err,
+                MetadataExecutionError::Pagination(PaginationError::QueryMismatch { .. })
+            ),
+            "{err:?}"
+        );
+
+        // Even when naming the default first index (`idx_l2`), continuing without
+        // `with_vector_index_name` fails fingerprint validation.
+        let mut s_default_named = ds.scan();
+        s_default_named.project(&["id"]).unwrap();
+        s_default_named
+            .nearest("vec", &query, 4)
+            .unwrap()
+            .nprobes(1)
+            .with_vector_index_name("idx_l2")
+            .unwrap();
+        s_default_named.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        let r_l2 = s_default_named
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let h_l2 = r_l2.metadata_handle();
+        let _: Vec<RecordBatch> = r_l2.try_collect().await.unwrap();
+        let l2_token = h_l2
+            .metadata()
+            .unwrap()
+            .next_page_token
+            .clone()
+            .expect("expected continuation token for idx_l2");
+
+        let mut s_unnamed = ds.scan();
+        s_unnamed.project(&["id"]).unwrap();
+        s_unnamed.nearest("vec", &query, 4).unwrap().nprobes(1);
+        s_unnamed
+            .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_page_token(l2_token));
+        let Err(err) = s_unnamed
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+        else {
+            panic!("expected cursor fingerprint mismatch between named and unnamed scans")
+        };
+        assert!(
+            matches!(
+                err,
+                MetadataExecutionError::Pagination(PaginationError::QueryMismatch { .. })
+            ),
+            "{err:?}"
+        );
+
+        // Paginated scans reject use_index(false) and missing index names with with_vector_index_name.
+        let mut s_no_index = ds.scan();
+        s_no_index
+            .nearest("vec", &query, 4)
+            .unwrap()
+            .use_index(false)
+            .with_vector_index_name("idx_cos")
+            .unwrap();
+        s_no_index.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        let Err(err) = s_no_index
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+        else {
+            panic!("expected use_index=false error on paginated scan")
+        };
+        assert!(
+            matches!(
+                &err,
+                MetadataExecutionError::Execution(crate::Error::InvalidInput { .. })
+            ) && err.to_string().contains("use_index=false"),
+            "{err:?}"
+        );
+
+        let mut s_missing = ds.scan();
+        s_missing
+            .nearest("vec", &query, 4)
+            .unwrap()
+            .with_vector_index_name("missing_idx")
+            .unwrap();
+        s_missing.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        let Err(err) = s_missing
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+        else {
+            panic!("expected missing index error on paginated scan")
+        };
+        assert!(
+            matches!(
+                &err,
+                MetadataExecutionError::Execution(crate::Error::InvalidInput { .. })
+            ) && err.to_string().contains("missing_idx"),
+            "{err:?}"
+        );
     }
 }

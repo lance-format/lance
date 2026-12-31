@@ -27,8 +27,15 @@ pub(crate) mod merge;
 pub(crate) mod open_timings;
 mod partition_artifact;
 pub mod pq;
+pub(crate) mod selection;
 pub mod sq;
 pub mod utils;
+
+pub use selection::load_segments_with_index_name;
+pub(crate) use selection::{
+    ResolvedVectorIndex, ResolvedVectorSelection, SegmentSelectionContext, UnknownCoveragePolicy,
+    resolve_named_vector_index, resolve_vector_selection,
+};
 
 #[cfg(test)]
 mod fixture_test;

@@ -999,6 +999,22 @@ impl Scanner {
                 "FTS index_name '{index_name}' requires a full-text query"
             )));
         }
+        if let Some(index_name) = self.vector_index_name() {
+            let vector_query = self.nearest.as_ref().or(match &self.filter.query_filter {
+                Some(QueryFilter::Vector(query)) => Some(query),
+                _ => None,
+            });
+            let Some(query) = vector_query else {
+                return Err(Error::invalid_input(format!(
+                    "Vector index_name '{index_name}' requires a vector query"
+                )));
+            };
+            if !query.use_index {
+                return Err(Error::invalid_input(format!(
+                    "Vector index_name '{index_name}' cannot be used with use_index=false"
+                )));
+            }
+        }
         if let Some(query) = &self.nearest {
             query.validate_search_effort()?;
         }
@@ -1454,6 +1470,13 @@ impl Scanner {
             Some(QueryFilter::Vector(query)) => Some(QueryFilter::Vector(query.clone())),
             None => None,
         };
+        if let Some(index) = self.named_vector_index().await? {
+            if let Some(query) = &self.nearest {
+                index.validate_target(&self.dataset, &query.column, query.metric_type)?;
+            } else if let Some(QueryFilter::Vector(query)) = &query_filter {
+                index.validate_target(&self.dataset, &query.column, query.metric_type)?;
+            }
+        }
         let fts_document_granularity = full_text_query
             .as_ref()
             .map(|query| self.fts_document_granularity(&query.query))

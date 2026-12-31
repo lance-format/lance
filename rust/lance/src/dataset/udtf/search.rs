@@ -53,6 +53,8 @@ const MAXIMUM: &str = "__hybrid_maximum";
 struct VectorQuery {
     column: String,
     q: Vec<Number>,
+    /// Optional logical vector index name for this vector search branch.
+    index_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -237,7 +239,9 @@ impl VectorQuery {
 /// to retrieval and payload reads. Use [`HybridQueryUDTFBuilder`] with your own session.
 ///
 /// SQL arguments are `(table_name, vector_json, fts_json, options_json)`.
-/// The vector object contains `column` and a single numeric array `q`.
+/// The vector object contains `column`, a single numeric array `q`, and an
+/// optional `index_name` selecting one logical vector index for the vector branch
+/// (absent or null preserves unnamed selection).
 /// Values must be finite and representable in the vector column's element type.
 /// Float16 and Float32 values may round to the nearest representable value;
 /// overflow and nonzero values that underflow to zero are rejected.
@@ -256,8 +260,9 @@ impl VectorQuery {
 /// `"weighted"`. Normalization uses the finite values of each candidate set;
 /// null and non-finite values contribute nothing. An `alpha` of 0 or 1 keeps
 /// the zero-weighted branch's rows, which score 0 and can fill unused `limit` slots.
-/// Optional `index_name` selects one logical FTS index for the full-text branch;
-/// absent or null preserves unnamed selection. Vector selection is independent.
+/// Optional `index_name` in `options_json` selects one logical FTS index for the
+/// full-text branch; absent or null preserves unnamed selection. Vector index
+/// selection is configured independently via `index_name` in `vector_json`.
 /// Ties within the returned candidates are resolved by logical row ID.
 /// Vector search inherits Scanner's index metric, or its column-type default
 /// (Hamming for UInt8 and L2 otherwise) when no index is used.
@@ -352,7 +357,8 @@ impl HybridQueryUDTFBuilder {
 /// Search one vector column of a registered dataset with
 /// `vector_search(table_name, vector_json, options_json)`.
 ///
-/// The vector object has the same `column` and `q` fields as [`HybridQueryUDTF`].
+/// The vector object has the same `column`, `q`, and optional `index_name` fields
+/// as [`HybridQueryUDTF`].
 /// The output contains the dataset columns and a Float32 `_distance` column.
 /// A top-level field named `_distance` (case insensitive) would conflict with it.
 /// The options object requires a positive `limit` and accepts an optional
@@ -585,6 +591,7 @@ impl SearchTables {
             sql_table,
             blob_handling: projection.blob_handling,
             vector_column: vector.column,
+            vector_index_name: vector.index_name,
             query,
             search,
             filter,
@@ -660,6 +667,7 @@ pub(in crate::dataset) struct SearchTableProvider {
     sql_table: Option<Arc<LanceTableProvider>>,
     blob_handling: BlobHandling,
     vector_column: String,
+    vector_index_name: Option<String>,
     query: ArrayRef,
     search: Search,
     filter: Option<Expr>,
@@ -688,6 +696,9 @@ impl SearchTableProvider {
             Search::Hybrid { options, .. } => options.vector_candidates,
         };
         vector.nearest(&self.vector_column, self.query.as_ref(), k)?;
+        if let Some(index_name) = &self.vector_index_name {
+            vector.with_vector_index_name(index_name)?;
+        }
         vector.disable_scoring_autoprojection().prefilter(true);
         if let Some(filter) = &self.filter {
             vector.filter_expr(filter.clone());

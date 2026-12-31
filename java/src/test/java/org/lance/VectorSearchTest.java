@@ -14,12 +14,16 @@
 package org.lance;
 
 import org.lance.index.DistanceType;
+import org.lance.index.IndexDescription;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
+import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.index.vector.HnswBuildParams;
 import org.lance.index.vector.IvfBuildParams;
 import org.lance.index.vector.SQBuildParams;
 import org.lance.index.vector.VectorIndexParams;
+import org.lance.ipc.AsyncScanner;
+import org.lance.ipc.LanceScanner;
 import org.lance.ipc.Query;
 import org.lance.ipc.ScanOptions;
 
@@ -47,8 +51,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -722,6 +730,272 @@ public class VectorSearchTest {
           }
         }
       }
+    }
+  }
+
+  @Test
+  void test_vector_index_name() throws Exception {
+    try (TestVectorDataset fixture =
+            new TestVectorDataset(tempDir.resolve("test_vector_index_name"));
+        Dataset dataset = fixture.create()) {
+      VectorIndexParams l2FlatParams =
+          new VectorIndexParams.Builder(new IvfBuildParams.Builder().setNumPartitions(2).build())
+              .setDistanceType(DistanceType.L2)
+              .build();
+      VectorIndexParams l2SqParams =
+          new VectorIndexParams.Builder(new IvfBuildParams.Builder().setNumPartitions(2).build())
+              .setDistanceType(DistanceType.L2)
+              .setSqParams(new SQBuildParams.Builder().build())
+              .build();
+      VectorIndexParams cosParams =
+          new VectorIndexParams.Builder(new IvfBuildParams.Builder().setNumPartitions(2).build())
+              .setDistanceType(DistanceType.Cosine)
+              .build();
+      dataset.createIndex(
+          Collections.singletonList(TestVectorDataset.vectorColumnName),
+          IndexType.VECTOR,
+          Optional.of("idx_l2_flat"),
+          IndexParams.builder().setVectorIndexParams(l2FlatParams).build(),
+          false);
+      dataset.createIndex(
+          Collections.singletonList(TestVectorDataset.vectorColumnName),
+          IndexType.VECTOR,
+          Optional.of("idx_l2_sq"),
+          IndexParams.builder().setVectorIndexParams(l2SqParams).build(),
+          false);
+      dataset.createIndex(
+          Collections.singletonList(TestVectorDataset.vectorColumnName),
+          IndexType.VECTOR,
+          Optional.of("idx_cos"),
+          IndexParams.builder().setVectorIndexParams(cosParams).build(),
+          false);
+      dataset.createIndex(
+          Collections.singletonList("i"),
+          IndexType.BTREE,
+          Optional.of("i_btree"),
+          IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("btree")).build(),
+          false);
+
+      float[] key = new float[32];
+      Arrays.fill(key, 1000.0f);
+
+      // Selecting idx_cos yields Cosine distances (<= 2.0) on both sync and async scanners.
+      Query cosQuery =
+          new Query.Builder()
+              .setColumn(TestVectorDataset.vectorColumnName)
+              .setKey(key)
+              .setK(5)
+              .setNprobes(2)
+              .setIndexName("idx_cos")
+              .build();
+      assertEquals(Optional.of("idx_cos"), cosQuery.getIndexName());
+      ScanOptions cosOptions = new ScanOptions.Builder().nearest(cosQuery).build();
+      try (LanceScanner scanner = dataset.newScan(cosOptions);
+          ArrowReader reader = scanner.scanBatches()) {
+        assertTrue(reader.loadNextBatch());
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        assertEquals(5, root.getRowCount());
+        Float4Vector distances = (Float4Vector) root.getVector("_distance");
+        assertTrue(distances.get(0) <= 2.0f, "Expected Cosine distance, got " + distances.get(0));
+      }
+      try (BufferAllocator allocator = new RootAllocator();
+          AsyncScanner scanner = AsyncScanner.create(dataset, cosOptions, allocator);
+          ArrowReader reader = scanner.scanBatchesAsync().get(10, TimeUnit.SECONDS)) {
+        assertTrue(reader.loadNextBatch());
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        assertEquals(5, root.getRowCount());
+        Float4Vector distances = (Float4Vector) root.getVector("_distance");
+        assertTrue(distances.get(0) <= 2.0f, "Expected Cosine distance, got " + distances.get(0));
+      }
+
+      // Same-metric disambiguation: quantized refinement succeeds on idx_l2_sq and fails on
+      // idx_l2_flat.
+      Query sqQuery =
+          new Query.Builder()
+              .setColumn(TestVectorDataset.vectorColumnName)
+              .setKey(key)
+              .setK(5)
+              .setNprobes(2)
+              .setQuantizedRefineFactor(2)
+              .setIndexName("idx_l2_sq")
+              .build();
+      try (LanceScanner scanner =
+              dataset.newScan(new ScanOptions.Builder().nearest(sqQuery).build());
+          ArrowReader reader = scanner.scanBatches()) {
+        assertTrue(reader.loadNextBatch());
+        assertEquals(5, reader.getVectorSchemaRoot().getRowCount());
+      }
+
+      Query flatQuantizedQuery =
+          new Query.Builder()
+              .setColumn(TestVectorDataset.vectorColumnName)
+              .setKey(key)
+              .setK(5)
+              .setNprobes(2)
+              .setQuantizedRefineFactor(2)
+              .setIndexName("idx_l2_flat")
+              .build();
+      assertThrows(
+          UnsupportedOperationException.class,
+          () -> {
+            try (LanceScanner scanner =
+                    dataset.newScan(new ScanOptions.Builder().nearest(flatQuantizedQuery).build());
+                ArrowReader reader = scanner.scanBatches()) {
+              reader.loadNextBatch();
+            }
+          });
+
+      // Clearing indexName with null restores implicit selection (idx_l2_flat, L2 distance > 2.0).
+      Query defaultQuery =
+          new Query.Builder()
+              .setColumn(TestVectorDataset.vectorColumnName)
+              .setKey(key)
+              .setK(5)
+              .setNprobes(2)
+              .setIndexName("idx_cos")
+              .setIndexName(null)
+              .build();
+      assertEquals(Optional.empty(), defaultQuery.getIndexName());
+      try (LanceScanner scanner =
+              dataset.newScan(new ScanOptions.Builder().nearest(defaultQuery).build());
+          ArrowReader reader = scanner.scanBatches()) {
+        assertTrue(reader.loadNextBatch());
+        Float4Vector distances = (Float4Vector) reader.getVectorSchemaRoot().getVector("_distance");
+        assertTrue(distances.get(0) > 2.0f, "Expected L2 distance, got " + distances.get(0));
+      }
+
+      // Matching indexSegments succeeds; mismatched indexSegments is rejected.
+      Map<String, UUID> segmentByName =
+          dataset.describeIndices().stream()
+              .collect(
+                  Collectors.toMap(
+                      IndexDescription::getName, desc -> desc.getSegments().get(0).uuid()));
+      ScanOptions matchingSegments =
+          new ScanOptions.Builder()
+              .nearest(sqQuery)
+              .indexSegments(Collections.singletonList(segmentByName.get("idx_l2_sq")))
+              .build();
+      try (LanceScanner scanner = dataset.newScan(matchingSegments);
+          ArrowReader reader = scanner.scanBatches()) {
+        assertTrue(reader.loadNextBatch());
+        assertEquals(5, reader.getVectorSchemaRoot().getRowCount());
+      }
+      ScanOptions mismatchedSegments =
+          new ScanOptions.Builder()
+              .nearest(sqQuery)
+              .indexSegments(Collections.singletonList(segmentByName.get("idx_l2_flat")))
+              .build();
+      IllegalArgumentException segErr =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                try (LanceScanner scanner = dataset.newScan(mismatchedSegments);
+                    ArrowReader reader = scanner.scanBatches()) {
+                  reader.loadNextBatch();
+                }
+              });
+      assertTrue(
+          segErr.getMessage().contains("idx_l2_flat") && segErr.getMessage().contains("idx_l2_sq"),
+          segErr.getMessage());
+
+      // Empty name, missing index, non-vector index, metric mismatch, and useIndex=false fail.
+      Query emptyNameQuery =
+          new Query.Builder()
+              .setColumn(TestVectorDataset.vectorColumnName)
+              .setKey(key)
+              .setK(5)
+              .setIndexName("")
+              .build();
+      IllegalArgumentException emptyErr =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                try (LanceScanner scanner =
+                        dataset.newScan(new ScanOptions.Builder().nearest(emptyNameQuery).build());
+                    ArrowReader reader = scanner.scanBatches()) {
+                  reader.loadNextBatch();
+                }
+              });
+      assertTrue(emptyErr.getMessage().contains("empty"), emptyErr.getMessage());
+
+      Query missingQuery =
+          new Query.Builder()
+              .setColumn(TestVectorDataset.vectorColumnName)
+              .setKey(key)
+              .setK(5)
+              .setIndexName("missing_idx")
+              .build();
+      IllegalArgumentException missingErr =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                try (LanceScanner scanner =
+                        dataset.newScan(new ScanOptions.Builder().nearest(missingQuery).build());
+                    ArrowReader reader = scanner.scanBatches()) {
+                  reader.loadNextBatch();
+                }
+              });
+      assertTrue(missingErr.getMessage().contains("missing_idx"), missingErr.getMessage());
+
+      Query nonVectorQuery =
+          new Query.Builder()
+              .setColumn(TestVectorDataset.vectorColumnName)
+              .setKey(key)
+              .setK(5)
+              .setIndexName("i_btree")
+              .build();
+      IllegalArgumentException nonVectorErr =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                try (LanceScanner scanner =
+                        dataset.newScan(new ScanOptions.Builder().nearest(nonVectorQuery).build());
+                    ArrowReader reader = scanner.scanBatches()) {
+                  reader.loadNextBatch();
+                }
+              });
+      assertTrue(
+          nonVectorErr.getMessage().contains("not a vector index"), nonVectorErr.getMessage());
+
+      Query metricMismatch =
+          new Query.Builder()
+              .setColumn(TestVectorDataset.vectorColumnName)
+              .setKey(key)
+              .setK(5)
+              .setDistanceType(DistanceType.L2)
+              .setIndexName("idx_cos")
+              .build();
+      IllegalArgumentException mismatchErr =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                try (LanceScanner scanner =
+                        dataset.newScan(new ScanOptions.Builder().nearest(metricMismatch).build());
+                    ArrowReader reader = scanner.scanBatches()) {
+                  reader.loadNextBatch();
+                }
+              });
+      assertTrue(mismatchErr.getMessage().contains("Cosine"), mismatchErr.getMessage());
+
+      Query useIndexFalse =
+          new Query.Builder()
+              .setColumn(TestVectorDataset.vectorColumnName)
+              .setKey(key)
+              .setK(5)
+              .setUseIndex(false)
+              .setIndexName("idx_cos")
+              .build();
+      IllegalArgumentException useIndexErr =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                try (LanceScanner scanner =
+                        dataset.newScan(new ScanOptions.Builder().nearest(useIndexFalse).build());
+                    ArrowReader reader = scanner.scanBatches()) {
+                  reader.loadNextBatch();
+                }
+              });
+      assertTrue(useIndexErr.getMessage().contains("use_index=false"), useIndexErr.getMessage());
     }
   }
 

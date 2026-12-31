@@ -34,6 +34,7 @@ mod split;
 pub mod test_dataset;
 mod total_order;
 mod vector;
+mod vector_selection;
 
 pub(crate) use filter_schema::TableFilterSchema;
 pub(crate) use sort_view::bound_sort_input;
@@ -731,6 +732,9 @@ pub struct Scanner {
 
     /// If set, this scanner will only search the specified vector index segments.
     index_segments: Option<Vec<Uuid>>,
+
+    /// If set, vector search and vector query filters are restricted to this logical index.
+    vector_index_selection: Option<Arc<vector_selection::VectorIndexSelection>>,
 
     /// Only search the data being indexed (weak consistency search).
     ///

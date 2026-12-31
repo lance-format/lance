@@ -1608,9 +1608,18 @@ impl Dataset {
         }
         if let Some(qf) = search_filter {
             if let Some(index_name) = qf.index_name {
-                scanner
-                    .with_fts_index_name(index_name)
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                match &qf.inner {
+                    lance::dataset::scanner::QueryFilter::Fts(_) => {
+                        scanner
+                            .with_fts_index_name(index_name)
+                            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                    }
+                    lance::dataset::scanner::QueryFilter::Vector(_) => {
+                        scanner
+                            .with_vector_index_name(index_name)
+                            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                    }
+                }
             }
             scanner
                 .filter_query(qf.inner)
@@ -1886,6 +1895,7 @@ impl Dataset {
                 approx_mode,
                 search_effort,
                 rq_graph_scoring,
+                vector_index_name,
             ) = vector_query_params_from_dict(nearest, default_k)?;
 
             let (_, element_type) = get_vector_type(self_.ds.schema(), &column)
@@ -1975,6 +1985,9 @@ impl Dataset {
                         s = s.warp_imputation_rank(rank);
                     }
                     s.use_index(use_index);
+                    if let Some(index_name) = vector_index_name {
+                        s.with_vector_index_name(index_name)?;
+                    }
                     if let Some((lower, upper)) = distance_range {
                         s.distance_range(lower, upper);
                     }

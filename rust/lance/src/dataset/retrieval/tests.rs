@@ -15,6 +15,7 @@ use arrow_array::{
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
 use datafusion_expr::{Expr, Operator as ComparisonOperator, col, expr::BinaryExpr, lit};
 use futures::FutureExt;
+use lance_arrow::FixedSizeListArrayExt;
 use lance_core::datatypes::OnMissing;
 use lance_core::utils::address::RowAddress;
 use lance_core::{ROW_ADDR, ROW_ID};
@@ -5173,4 +5174,161 @@ async fn test_search_vector_segment_cosine_zero_query() {
     let mixed = run([0.0; 8].into_iter().chain(valid).collect(), true, 2).await;
     assert_eq!(mixed.query_indices.as_deref(), Some(&[1; 5][..]));
     assert_eq!(mixed.row_ids, single.row_ids);
+}
+
+#[tokio::test]
+async fn test_resolve_vector_target_with_index_name() {
+    let raw: Vec<f32> = (0..64).map(|i| ((i % 7) + 1) as f32).collect();
+    let vec_arr = FixedSizeListArray::try_new_from_values(Float32Array::from(raw), 4).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("vec", vec_arr.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..16)),
+            Arc::new(vec_arr),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let ivf = IvfBuildParams::new(1);
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("idx_l2_flat".into()),
+        &VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("idx_l2_sq".into()),
+        &VectorIndexParams::with_ivf_sq_params(
+            DistanceType::L2,
+            ivf.clone(),
+            SQBuildParams::default(),
+        ),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("idx_cos".into()),
+        &VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine, ivf),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let req = VectorTargetRequest {
+        column: "vec".to_string(),
+        ..Default::default()
+    };
+    let target_sq = ds
+        .resolve_vector_target_with_index_name(&req, Some("idx_l2_sq"))
+        .await
+        .unwrap();
+    assert_eq!(target_sq.segments().len(), 1);
+    assert_eq!(target_sq.segments()[0].metadata().name, "idx_l2_sq");
+    assert_eq!(target_sq.index_metric, DistanceType::L2);
+
+    let target_cos = ds
+        .resolve_vector_target_with_index_name(&req, Some("idx_cos"))
+        .await
+        .unwrap();
+    assert_eq!(target_cos.segments()[0].metadata().name, "idx_cos");
+    assert_eq!(target_cos.index_metric, DistanceType::Cosine);
+
+    // Explicit segment UUIDs must match the named index.
+    let flat_uuid = ds.load_indices_by_name("idx_l2_flat").await.unwrap()[0].uuid;
+    let sq_uuid = target_sq.segments()[0].metadata().uuid;
+    let matching_req = VectorTargetRequest {
+        column: "vec".to_string(),
+        index_segments: Some(vec![sq_uuid]),
+        ..Default::default()
+    };
+    assert_eq!(
+        ds.resolve_vector_target_with_index_name(&matching_req, Some("idx_l2_sq"))
+            .await
+            .unwrap()
+            .segments()[0]
+            .metadata()
+            .name,
+        "idx_l2_sq"
+    );
+
+    let mismatched_req = VectorTargetRequest {
+        column: "vec".to_string(),
+        index_segments: Some(vec![flat_uuid]),
+        ..Default::default()
+    };
+    let err = ds
+        .resolve_vector_target_with_index_name(&mismatched_req, Some("idx_l2_sq"))
+        .await
+        .err()
+        .expect("expected mismatch error");
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("requested vector segment")
+            && err.to_string().contains("idx_l2_flat")
+            && err.to_string().contains("idx_l2_sq")
+            && !err.to_string().contains("with_index_segments"),
+        "{err}"
+    );
+
+    // Empty explicit segment list preserves retrieval-layer wording (not scanner wording).
+    let empty_segs_req = VectorTargetRequest {
+        column: "vec".to_string(),
+        index_segments: Some(vec![]),
+        ..Default::default()
+    };
+    let err = ds
+        .resolve_vector_target_with_index_name(&empty_segs_req, Some("idx_l2_sq"))
+        .await
+        .err()
+        .expect("expected empty segment list error");
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("explicit vector segment selection cannot be empty")
+            && !err.to_string().contains("with_index_segments"),
+        "{err}"
+    );
+
+    // Metric mismatch and missing index fail.
+    let bad_metric = VectorTargetRequest {
+        column: "vec".to_string(),
+        requested_metric: Some(DistanceType::L2),
+        ..Default::default()
+    };
+    let err = ds
+        .resolve_vector_target_with_index_name(&bad_metric, Some("idx_cos"))
+        .await
+        .err()
+        .expect("expected metric mismatch");
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("Cosine") && err.to_string().contains("L2"),
+        "{err}"
+    );
+
+    let err = ds
+        .resolve_vector_target_with_index_name(&req, Some("missing_idx"))
+        .await
+        .err()
+        .expect("expected missing index error");
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("missing_idx"), "{err}");
 }

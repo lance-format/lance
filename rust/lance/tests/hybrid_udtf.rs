@@ -1772,3 +1772,131 @@ async fn hybrid_rejects_list_element_fts(#[case] indexed: bool) {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn vector_search_and_hybrid_vector_index_name() {
+    // Vectors chosen so L2 prefers id=0 ([1.9, 0.2]) and Cosine prefers id=1 ([10.0, 0.0])
+    // for query [2.0, 0.0].
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("text", Utf8, ["hello", "hello world", "other", "other"])
+    )
+    .unwrap();
+    let vectors = Arc::new(
+        FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(Float32Array::from(vec![
+                1.9_f32, 0.2, 10.0, 0.0, 0.0, 5.0, -5.0, 0.0,
+            ])),
+            None,
+        )
+        .unwrap(),
+    );
+    let mut fields = batch.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new(
+        "embedding",
+        vectors.data_type().clone(),
+        false,
+    )));
+    let mut columns = batch.columns().to_vec();
+    columns.push(vectors);
+    let batch = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let ivf = lance_index::vector::ivf::IvfBuildParams::new(1);
+    ds.create_index(
+        &["embedding"],
+        IndexType::Vector,
+        Some("emb_l2".into()),
+        &VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["embedding"],
+        IndexType::Vector,
+        Some("emb_cos".into()),
+        &VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, ivf),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        Some("text_simple".into()),
+        &InvertedIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        Some("text_raw".into()),
+        &InvertedIndexParams::default()
+            .base_tokenizer("raw".into())
+            .stem(false)
+            .remove_stop_words(false),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let ctx = context(Arc::new(ds), 1, 4);
+
+    // vector_search() selects emb_l2 vs emb_cos via vector_json.index_name.
+    let l2_res = query(
+        &ctx,
+        r#"SELECT id FROM vector_search('docs', '{"column":"embedding","q":[2.0,0.0],"index_name":"emb_l2"}', '{"limit":1}') ORDER BY _distance"#,
+    )
+    .await;
+    assert_eq!(l2_res["id"].as_primitive::<Int32Type>().values(), &[0]);
+
+    let cos_res = query(
+        &ctx,
+        r#"SELECT id FROM vector_search('docs', '{"column":"embedding","q":[2.0,0.0],"index_name":"emb_cos"}', '{"limit":1}') ORDER BY _distance"#,
+    )
+    .await;
+    assert_eq!(cos_res["id"].as_primitive::<Int32Type>().values(), &[1]);
+
+    // hybrid() selects vector_json.index_name independently from options_json.index_name (FTS).
+    let hybrid_res = query(
+        &ctx,
+        r#"SELECT id FROM hybrid(
+            'docs',
+            '{"column":"embedding","q":[2.0,0.0],"index_name":"emb_cos"}',
+            '{"match":{"column":"text","terms":"hello"}}',
+            '{"vector_candidates":1,"fts_candidates":1,"limit":2,"index_name":"text_raw"}'
+        ) ORDER BY id"#,
+    )
+    .await;
+    // emb_cos top-1 is id=1; text_raw matches only id=0 ("hello").
+    assert_eq!(
+        hybrid_res["id"].as_primitive::<Int32Type>().values(),
+        &[0, 1]
+    );
+
+    // Missing or non-vector index_name fails cleanly.
+    for bad_name in ["", "missing_vec", "text_simple"] {
+        let sql = format!(
+            r#"SELECT id FROM vector_search('docs', '{{"column":"embedding","q":[2.0,0.0],"index_name":"{bad_name}"}}', '{{"limit":1}}')"#
+        );
+        let err = ctx.sql(&sql).await.unwrap().collect().await.unwrap_err();
+        assert!(
+            err.to_string().contains(if bad_name.is_empty() {
+                "empty"
+            } else {
+                bad_name
+            }),
+            "{err}"
+        );
+    }
+}

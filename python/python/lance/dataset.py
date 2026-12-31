@@ -1111,8 +1111,8 @@ class LanceDataset(pa.dataset.Dataset):
 
             - Dictionary is a combined filter containing both expression filter with
              key `expr_filter` and search filter with key `search_filter`. An FTS
-             search filter can also specify its logical index with `index_name`.
-             Example:
+             or vector search filter can also specify its logical index with
+             `index_name`. Example:
            .. code-block:: python
 
                 scanner = ds.scanner(
@@ -1150,6 +1150,7 @@ class LanceDataset(pa.dataset.Dataset):
                     "maximum_nprobes": 50,
                     "refine_factor": 1,
                     "distance_range": (0.0, 1.0),
+                    "index_name": "vector_hnsw",  # optional logical index name
                 }
 
             ``q`` may also be a 2-D array-like value, a list of vectors, or an Arrow
