@@ -9662,7 +9662,7 @@ mod test {
         .await?;
         dataset.migrate_to_non_reusable_field_ids().await?;
         assert!(dataset.manifest.uses_non_reusable_field_ids());
-        assert_eq!(dataset.manifest.max_field_id(), 0);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 0);
 
         // Test we can add 1 column, drop it, then add another column. Validate
         // the field ids are as expected.
@@ -9673,10 +9673,10 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 1);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 1);
 
         dataset.drop_columns(&["x"]).await?;
-        assert_eq!(dataset.manifest.max_field_id(), 1);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 1);
 
         dataset
             .add_columns(
@@ -9685,7 +9685,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 2);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 2);
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_data = RecordBatch::try_new(
@@ -9697,7 +9697,7 @@ mod test {
         )?;
         assert_eq!(data, expected_data);
         dataset.drop_columns(&["y"]).await?;
-        assert_eq!(dataset.manifest.max_field_id(), 2);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 2);
 
         // Test we can add 2 columns, drop 1, then add another column. Validate
         // the field ids are as expected.
@@ -9711,12 +9711,12 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 4);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 4);
 
         dataset.drop_columns(&["b"]).await?;
         // Even though we dropped a column, we still have the fragment with a and
         // b. So it should still act as if that field id is still in play.
-        assert_eq!(dataset.manifest.max_field_id(), 4);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 4);
 
         dataset
             .add_columns(
@@ -9725,7 +9725,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 5);
+        assert_eq!(dataset.table_view().load_max_field_id().await?, 5);
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_schema = Arc::new(ArrowSchema::new(vec![
