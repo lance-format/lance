@@ -19,6 +19,7 @@ pub enum RewriteRowMapping {
     /// Each group preserves the scan-time live row order across its output fragments.
     OrderedCompaction,
     /// The writer supplied an authoritative old-to-new physical row-address map.
+    #[cfg_attr(not(test), allow(dead_code))]
     Explicit(Arc<RowAddrRemap>),
 }
 
@@ -83,6 +84,14 @@ fn mapping_error(dataset: &Table, error: Error) -> Error {
     }
 }
 
+fn translation_error(dataset: &Table, explicit: bool, reason: impl std::fmt::Display) -> Error {
+    if explicit {
+        Error::invalid_input(format!("Invalid rewrite row-address mapping: {reason}"))
+    } else {
+        conflict(dataset, reason)
+    }
+}
+
 fn layout(dataset: &Table, fragment: &Fragment) -> Result<(u32, u32)> {
     let id = u32::try_from(fragment.id)
         .map_err(|_| conflict(dataset, format!("invalid fragment id {}", fragment.id)))?;
@@ -101,11 +110,11 @@ fn layout(dataset: &Table, fragment: &Fragment) -> Result<(u32, u32)> {
     Ok((id, rows))
 }
 
-struct SourceDeletions {
-    id: u32,
-    physical_rows: u32,
-    scan: RoaringBitmap,
-    delta: RoaringBitmap,
+pub(super) struct SourceDeletions {
+    pub(super) id: u32,
+    pub(super) physical_rows: u32,
+    pub(super) scan: RoaringBitmap,
+    pub(super) delta: RoaringBitmap,
 }
 
 impl RewriteReuseState {
@@ -211,31 +220,41 @@ impl RewriteReuseState {
                 ));
             }
             let transition = group_transition(group, transitions);
-            let (mapping, verify_scan_deletions): (Arc<dyn MappingReader>, bool) =
-                if let Some(transition) = transition {
-                    (
-                        build_transition_mapping_reader(dataset, transition)
-                            .await
-                            .map_err(|err| mapping_error(dataset, err))?,
-                        true,
-                    )
-                } else {
-                    let (remap, verify_scan) = match &self.rewrite_row_mapping {
-                        Some(RewriteRowMapping::Explicit(remap)) => (remap.clone(), true),
-                        Some(RewriteRowMapping::OrderedCompaction) => (
-                            Arc::new(ordered_remap(dataset, &sources, new_frags)?),
-                            false,
-                        ),
-                        None => return Err(conflict(dataset, "missing row-address mapping")),
-                    };
-                    (Arc::new(OrderedCompactionMapping::new(remap)), verify_scan)
+            let (mapping, verify_scan_deletions, explicit_mapping): (
+                Arc<dyn MappingReader>,
+                bool,
+                bool,
+            ) = if let Some(transition) = transition {
+                (
+                    build_transition_mapping_reader(dataset, transition)
+                        .await
+                        .map_err(|err| mapping_error(dataset, err))?,
+                    true,
+                    false,
+                )
+            } else {
+                let (remap, verify_scan, explicit) = match &self.rewrite_row_mapping {
+                    Some(RewriteRowMapping::Explicit(remap)) => (remap.clone(), true, true),
+                    Some(RewriteRowMapping::OrderedCompaction) => (
+                        Arc::new(ordered_remap(dataset, &sources, new_frags)?),
+                        false,
+                        false,
+                    ),
+                    None => return Err(conflict(dataset, "missing row-address mapping")),
                 };
+                (
+                    Arc::new(OrderedCompactionMapping::new(remap)),
+                    verify_scan,
+                    explicit,
+                )
+            };
             let expected = translate_deletions(
                 dataset,
                 mapping.as_ref(),
                 &sources,
                 &destinations,
                 verify_scan_deletions,
+                explicit_mapping,
             )
             .await?;
 
@@ -343,7 +362,7 @@ async fn load_source_deletions(
     ))
 }
 
-fn ordered_remap(
+pub(super) fn ordered_remap(
     dataset: &Table,
     sources: &[SourceDeletions],
     new_frags: Vec<(u32, u32)>,
@@ -368,12 +387,13 @@ fn ordered_remap(
     .map_err(|err| conflict(dataset, err))
 }
 
-async fn translate_deletions(
+pub(super) async fn translate_deletions(
     dataset: &Table,
     mapping: &dyn MappingReader,
     sources: &[SourceDeletions],
     destinations: &HashMap<u32, (usize, u32)>,
     verify_scan_deletions: bool,
+    explicit_mapping: bool,
 ) -> Result<Vec<RoaringBitmap>> {
     let mut expected = vec![RoaringBitmap::new(); destinations.len()];
     let mut addresses = Vec::with_capacity(FOLDING_BATCH_ROWS);
@@ -393,20 +413,28 @@ async fn translate_deletions(
                 if addresses.is_empty() {
                     break;
                 }
-                let translated = mapping
-                    .remap_row_ids(&addresses)
-                    .await
-                    .map_err(|err| mapping_error(dataset, err))?;
+                let translated = mapping.remap_row_ids(&addresses).await.map_err(|err| {
+                    if explicit_mapping {
+                        err
+                    } else {
+                        mapping_error(dataset, err)
+                    }
+                })?;
                 if translated.len() != addresses.len() {
-                    return Err(conflict(dataset, "incomplete row-address translation"));
+                    return Err(translation_error(
+                        dataset,
+                        explicit_mapping,
+                        "incomplete row-address translation",
+                    ));
                 }
                 for (&address, target) in addresses.iter().zip(translated) {
                     let target = match (deleted_at_scan, target) {
                         (true, None) => continue,
                         (false, Some(target)) => RowAddress::from(target),
                         _ => {
-                            return Err(conflict(
+                            return Err(translation_error(
                                 dataset,
+                                explicit_mapping,
                                 format!(
                                     "mapping disagrees with scan-time deletion state for row {address}"
                                 ),
@@ -414,14 +442,16 @@ async fn translate_deletions(
                         }
                     };
                     let Some(&(slot, rows)) = destinations.get(&target.fragment_id()) else {
-                        return Err(conflict(
+                        return Err(translation_error(
                             dataset,
+                            explicit_mapping,
                             format!("row {address} maps outside its rewrite group to {target}"),
                         ));
                     };
                     if target.row_offset() >= rows || !expected[slot].insert(target.row_offset()) {
-                        return Err(conflict(
+                        return Err(translation_error(
                             dataset,
+                            explicit_mapping,
                             format!(
                                 "row {address} maps to an invalid or duplicate destination {target}"
                             ),

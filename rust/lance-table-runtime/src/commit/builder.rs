@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tracing::{DATASET_COMMITTED_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
@@ -514,16 +515,8 @@ impl<'a> CommitBuilder<'a> {
     /// deletions can follow the rows into their new fragments. Map every source
     /// row to its reserved destination address, or to `None` for a row already
     /// deleted at scan time. A tagged transition takes precedence for its group.
-    ///
-    /// ```
-    /// # use std::sync::Arc;
-    /// # use lance_core::utils::row_addr_remap::RowAddrRemap;
-    /// # use lance_table_runtime::CommitBuilder;
-    /// # fn stage(remap: RowAddrRemap) {
-    /// let builder = CommitBuilder::new("memory://dataset").with_change_of_address(Arc::new(remap));
-    /// # }
-    /// ```
-    pub fn with_change_of_address(self, remap: Arc<RowAddrRemap>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_change_of_address(self, remap: Arc<RowAddrRemap>) -> Self {
         self.with_rewrite_row_mapping(RewriteRowMapping::Explicit(remap))
     }
 

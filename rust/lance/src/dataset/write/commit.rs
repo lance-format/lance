@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::storage::{Storage, StorageParams};
 use lance_select::RowAddrTreeMap;
@@ -339,23 +338,6 @@ impl<'a> CommitBuilder<'a> {
     /// used to perform fast conflict resolution.
     pub fn with_affected_rows(mut self, affected_rows: RowAddrTreeMap) -> Self {
         self.inner = self.inner.with_affected_rows(affected_rows);
-        self
-    }
-
-    /// Let a rewrite carry concurrent deletions to their new physical addresses.
-    /// Map every source row to its reserved destination address, or to `None` for
-    /// rows deleted before the scan. Tagged transitions take precedence.
-    ///
-    /// ```
-    /// # use std::sync::Arc;
-    /// # use lance_core::utils::row_addr_remap::RowAddrRemap;
-    /// # use lance::dataset::CommitBuilder;
-    /// # fn stage(remap: RowAddrRemap) {
-    /// let builder = CommitBuilder::new("memory://dataset").with_change_of_address(Arc::new(remap));
-    /// # }
-    /// ```
-    pub fn with_change_of_address(mut self, remap: Arc<RowAddrRemap>) -> Self {
-        self.inner = self.inner.with_change_of_address(remap);
         self
     }
 

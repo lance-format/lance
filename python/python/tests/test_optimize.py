@@ -2526,7 +2526,7 @@ def test_maintenance_commit_conflict_is_typed(tmp_path: Path, operation):
         dataset.optimize.compact_files(**options)
         run = stale.optimize.optimize_indices
     else:
-        dataset.update({"c": "'b'"}, where="id < 50")
+        dataset.update({"c": "'b'"}, where="id < 200")
         run = partial(stale.optimize.compact_files, defer_index_remap=True, **options)
 
     with pytest.raises(CommitConflictError) as exc_info:

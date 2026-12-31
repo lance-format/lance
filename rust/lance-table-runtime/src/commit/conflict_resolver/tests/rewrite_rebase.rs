@@ -459,5 +459,216 @@ async fn explicit_mapping_rejects_invalid_deletions(
         .unwrap()
         .with_rewrite_row_mapping(mapping);
     rebase.check_txn(&concurrent, latest.version_id()).unwrap();
-    assert_retryable(rebase.finish(&latest).await.unwrap_err(), reason);
+    let error = rebase.finish(&latest).await.unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidInput { .. }) && error.to_string().contains(reason),
+        "expected invalid input containing {reason:?}, got {error:?}"
+    );
+}
+
+#[test]
+fn folding_property_test_ordered_and_explicit_maps() {
+    use crate::commit::conflict_resolver::rewrite_rebase::{
+        SourceDeletions, ordered_remap, translate_deletions,
+    };
+    use lance_core::utils::fragment_reuse::OrderedCompactionMapping;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+    use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+    use std::collections::BTreeSet;
+
+    type RowLabel = (u32, u32);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dummy = rt.block_on(test_dataset(1, 1));
+
+    // Each source has a unique ID (1..=500) and a list of per-row states:
+    // 0 = deleted before scan, 1 = deleted after scan, 2 = still live.
+    let source_strategy = prop::collection::vec(
+        (1u32..=500u32, prop::collection::vec(0u8..=2u8, 1..=20)),
+        1..=5,
+    )
+    .prop_map(|raw| {
+        let mut used = HashSet::new();
+        raw.into_iter()
+            .filter(|(id, _)| used.insert(*id))
+            .collect::<Vec<_>>()
+    })
+    .prop_filter("need at least one source", |v| !v.is_empty());
+
+    let strategy = (
+        source_strategy,
+        prop::collection::vec(501u32..=1000u32, 1..=5),
+        prop::collection::vec(0usize..=100usize, 0..=4),
+        any::<u64>(),
+    );
+
+    let mut runner = TestRunner::new(Config::with_cases(128));
+    runner
+        .run(
+            &strategy,
+            |(raw_sources, raw_dest_ids, raw_cuts, shuffle_seed)| {
+                let mut sources = Vec::with_capacity(raw_sources.len());
+                let mut scan_survivors: Vec<(u32, u32)> = Vec::new();
+                let mut expected_live: Vec<(u32, u32)> = Vec::new();
+
+                for (frag_id, states) in raw_sources {
+                    let mut scan = RoaringBitmap::new();
+                    let mut delta = RoaringBitmap::new();
+                    for (idx, state) in states.iter().enumerate() {
+                        let offset = idx as u32;
+                        match state {
+                            0 => {
+                                scan.insert(offset);
+                            }
+                            1 => {
+                                delta.insert(offset);
+                                scan_survivors.push((frag_id, offset));
+                            }
+                            _ => {
+                                scan_survivors.push((frag_id, offset));
+                                expected_live.push((frag_id, offset));
+                            }
+                        }
+                    }
+                    sources.push(SourceDeletions {
+                        id: frag_id,
+                        physical_rows: states.len() as u32,
+                        scan,
+                        delta,
+                    });
+                }
+
+                let mut dest_ids = Vec::new();
+                let mut seen_dest = HashSet::new();
+                for id in raw_dest_ids {
+                    if seen_dest.insert(id) {
+                        dest_ids.push(id);
+                    }
+                }
+
+                let total = scan_survivors.len();
+                let split_into_frags = |rows: &[RowLabel]| -> (Vec<RowLabel>, Vec<Vec<RowLabel>>) {
+                    if rows.is_empty() {
+                        return (Vec::new(), Vec::new());
+                    }
+                    let max_frags = dest_ids.len().min(rows.len());
+                    let mut cuts: Vec<usize> = raw_cuts
+                        .iter()
+                        .take(max_frags.saturating_sub(1))
+                        .map(|&c| 1 + (c % (rows.len() - 1).max(1)))
+                        .filter(|&c| c < rows.len())
+                        .collect();
+                    cuts.sort_unstable();
+                    cuts.dedup();
+
+                    let mut bounds = Vec::with_capacity(cuts.len() + 2);
+                    bounds.push(0);
+                    bounds.extend(cuts);
+                    bounds.push(rows.len());
+
+                    let mut new_frags = Vec::with_capacity(bounds.len() - 1);
+                    let mut buckets = Vec::with_capacity(bounds.len() - 1);
+                    for (slot, window) in bounds.windows(2).enumerate() {
+                        let slice = &rows[window[0]..window[1]];
+                        new_frags.push((dest_ids[slot], slice.len() as u32));
+                        buckets.push(slice.to_vec());
+                    }
+                    (new_frags, buckets)
+                };
+
+                // 1. OrderedCompaction path.
+                let (new_frags, ordered_buckets) = split_into_frags(&scan_survivors);
+                let destinations: HashMap<_, _> = new_frags
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &(id, rows))| (id, (slot, rows)))
+                    .collect();
+                let remap = ordered_remap(&dummy, &sources, new_frags).unwrap();
+                let folded = rt
+                    .block_on(translate_deletions(
+                        &dummy,
+                        &OrderedCompactionMapping::new(Arc::new(remap)),
+                        &sources,
+                        &destinations,
+                        false,
+                        false,
+                    ))
+                    .unwrap();
+
+                let mut ordered_remaining = Vec::new();
+                for (bucket, deleted) in ordered_buckets.iter().zip(&folded) {
+                    for (offset, &label) in bucket.iter().enumerate() {
+                        if !deleted.contains(offset as u32) {
+                            ordered_remaining.push(label);
+                        }
+                    }
+                }
+                prop_assert_eq!(ordered_remaining, expected_live.clone());
+
+                // 2. Shuffled Explicit map path.
+                let mut shuffled = scan_survivors.clone();
+                let mut rng = StdRng::seed_from_u64(shuffle_seed);
+                shuffled.shuffle(&mut rng);
+                let (explicit_frags, explicit_buckets) = split_into_frags(&shuffled);
+                let explicit_destinations: HashMap<_, _> = explicit_frags
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &(id, rows))| (id, (slot, rows)))
+                    .collect();
+
+                let mut direct_map = HashMap::with_capacity(
+                    sources
+                        .iter()
+                        .map(|s| s.physical_rows as usize)
+                        .sum::<usize>(),
+                );
+                for source in &sources {
+                    for offset in &source.scan {
+                        direct_map.insert(row_addr(source.id, offset), None);
+                    }
+                }
+                for ((dest_id, _), bucket) in explicit_frags.iter().zip(&explicit_buckets) {
+                    for (dest_offset, &(src_id, src_offset)) in bucket.iter().enumerate() {
+                        direct_map.insert(
+                            row_addr(src_id, src_offset),
+                            Some(row_addr(*dest_id, dest_offset as u32)),
+                        );
+                    }
+                }
+                prop_assert_eq!(total, explicit_buckets.iter().map(Vec::len).sum::<usize>());
+
+                let explicit_remap = RowAddrRemap::direct(direct_map);
+                let explicit_folded = rt
+                    .block_on(translate_deletions(
+                        &dummy,
+                        &OrderedCompactionMapping::new(Arc::new(explicit_remap)),
+                        &sources,
+                        &explicit_destinations,
+                        true,
+                        true,
+                    ))
+                    .unwrap();
+
+                let mut explicit_remaining = Vec::new();
+                for (bucket, deleted) in explicit_buckets.iter().zip(&explicit_folded) {
+                    for (offset, &label) in bucket.iter().enumerate() {
+                        if !deleted.contains(offset as u32) {
+                            explicit_remaining.push(label);
+                        }
+                    }
+                }
+                prop_assert_eq!(explicit_remaining.len(), expected_live.len());
+                prop_assert_eq!(
+                    explicit_remaining.into_iter().collect::<BTreeSet<_>>(),
+                    expected_live.into_iter().collect::<BTreeSet<_>>()
+                );
+
+                Ok(())
+            },
+        )
+        .unwrap();
 }
