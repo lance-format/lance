@@ -294,6 +294,10 @@ name = "minimum_should_match"
 harness = false
 
 [[bench]]
+name = "decode_huge_pages"
+harness = false
+
+[[bench]]
 name = "scalar_prefilter"
 harness = false
 
