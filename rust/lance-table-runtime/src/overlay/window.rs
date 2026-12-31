@@ -11,10 +11,12 @@
 //! its own rows and takes its cells as a slice of its windows' values, so it
 //! assembles exactly what the per-batch read would.
 //!
-//! Routing a window costs work per range of the read and overlay, so only a
-//! read whose ranges average [`MIN_WINDOW_ROWS_PER_RANGE`] rows is read per
-//! window. A read of short ranges, such as the rows a filter rechecks, keeps the
-//! per-batch reads, whose routing costs work per row instead.
+//! Only a read whose ranges average [`MIN_WINDOW_ROWS_PER_RANGE`] rows is read
+//! per window. A read of short ranges, such as the rows a filter rechecks, keeps
+//! the per-batch reads. A window routes each overlay by walking its cells across
+//! the gaps between ranges and skipping only gaps that hold many of them, so an
+//! overlay costs a rank per [`WALKED_CELLS_PER_GAP`] of its cells in the window
+//! at most, plus a step per cell and range.
 //!
 //! A window holds at most [`window_bytes`] of decoded values, or one batch's,
 //! and is freed when the last batch using it has merged. The batches of a read
@@ -54,6 +56,12 @@ const UNKNOWN_CELL_BYTES: u64 = 1024;
 /// leaves ranges of about 100 rows, while a filter's recheck of overlaid rows
 /// reads ranges of a few rows.
 const MIN_WINDOW_ROWS_PER_RANGE: usize = 64;
+/// A window walks a gap between its ranges when, at an overlay's density in the
+/// window, the gap holds at most this many of the overlay's cells. A longer gap
+/// is skipped with a rank and a new iterator, which cost about as much as
+/// walking this many cells, so an overlay skips at most once per this many of
+/// its cells in the window.
+const WALKED_CELLS_PER_GAP: u64 = 32;
 
 /// The decoded values a window may hold when it reads `overlays` overlays,
 /// at most a quarter of an I/O buffer of `io_buffer_bytes` (0: unbounded).
@@ -217,8 +225,9 @@ impl OverlayWindows {
         })
     }
 
-    /// Decoded bytes of every overlay cell of the windowed fields among the
-    /// selected rows `rows`, counting cells a newer overlay shadows.
+    /// Decoded bytes of the overlay cells of the windowed fields in the runs a
+    /// window walks over the selected rows `rows`, counting cells a newer overlay
+    /// shadows and those in walked gaps: at least what the window holds.
     fn bytes(&self, rows: Range<usize>) -> u64 {
         let ranges = self.selection.frag_ranges(rows);
         self.fields
@@ -230,11 +239,7 @@ impl OverlayWindows {
                     .zip(&field.overlays)
             })
             .map(|(overlay, windowed)| {
-                let cells: u64 = ranges
-                    .iter()
-                    .map(|range| overlay.coverage.range_cardinality(range.clone()))
-                    .sum();
-                cells.saturating_mul(windowed.cell_bytes)
+                run_cells(&ranges, &overlay.coverage).saturating_mul(windowed.cell_bytes)
             })
             .fold(0, u64::saturating_add)
     }
@@ -290,24 +295,65 @@ fn route_window(ranges: &[Range<u32>], coverages_newest_first: &[&RoaringBitmap]
     let mut claimed = RoaringBitmap::new();
     let mut winners = Vec::with_capacity(coverages_newest_first.len());
     for (k, coverage) in coverages_newest_first.iter().enumerate() {
+        let claims = k + 1 < coverages_newest_first.len();
         let mut offsets = Vec::new();
-        for range in ranges {
-            let first_offset_in_overlay = range
-                .start
+        let mut covered = Vec::new();
+        for run in runs(ranges, coverage) {
+            let first = run[0].start;
+            let mut offset_in_overlay = first
                 .checked_sub(1)
                 .map_or(0, |before| coverage.rank(before) as u32);
-            for (nth, offset_in_frag) in coverage.range(range.clone()).enumerate() {
-                if !claimed.contains(offset_in_frag) {
-                    offsets.push(first_offset_in_overlay + nth as u32);
+            let mut range = 0;
+            for offset_in_frag in coverage.range(first..run[run.len() - 1].end) {
+                while run[range].end <= offset_in_frag {
+                    range += 1;
                 }
-            }
-            if k + 1 < coverages_newest_first.len() {
-                claimed.extend(coverage.range(range.clone()));
+                if run[range].start <= offset_in_frag {
+                    if !claimed.contains(offset_in_frag) {
+                        offsets.push(offset_in_overlay);
+                    }
+                    if claims {
+                        covered.push(offset_in_frag);
+                    }
+                }
+                offset_in_overlay += 1;
             }
         }
+        claimed.extend(covered);
         winners.push(offsets);
     }
     winners
+}
+
+/// `ranges` (ascending, disjoint) in the runs one walk over `coverage`'s cells
+/// covers: a gap is walked when, at the coverage's density from the first range
+/// to the last, it holds at most [`WALKED_CELLS_PER_GAP`] cells. No runs when
+/// no cell lies in that span.
+fn runs<'a>(
+    ranges: &'a [Range<u32>],
+    coverage: &RoaringBitmap,
+) -> impl Iterator<Item = &'a [Range<u32>]> {
+    let span = span(ranges).unwrap_or_default();
+    let cells = coverage.range_cardinality(span.clone());
+    let max_gap = (WALKED_CELLS_PER_GAP * u64::from(span.end - span.start))
+        .checked_div(cells)
+        .map_or(0, |gap| gap.min(u64::from(u32::MAX)) as u32);
+    let ranges = if cells == 0 { &ranges[..0] } else { ranges };
+    ranges.chunk_by(move |before, after| after.start - before.end <= max_gap)
+}
+
+/// The cells of `coverage` in the runs of `ranges`: at least those among
+/// `ranges`, and at most [`WALKED_CELLS_PER_GAP`] more per walked gap at the
+/// coverage's density.
+fn run_cells(ranges: &[Range<u32>], coverage: &RoaringBitmap) -> u64 {
+    runs(ranges, coverage)
+        .map(|run| coverage.range_cardinality(run[0].start..run[run.len() - 1].end))
+        .sum()
+}
+
+/// The physical rows from the first of ascending `ranges` to the end of the last.
+fn span(ranges: &[Range<u32>]) -> Option<Range<u32>> {
+    Some(ranges.first()?.start..ranges.last()?.end)
 }
 
 /// Splits a read's rows into windows as its batches are created, in order.
@@ -463,6 +509,8 @@ mod tests {
     use arrow_array::{Int32Array, UInt32Array};
     use arrow_schema::{DataType, Field, Fields};
     use lance_io::ReadBatchParams;
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
     use rstest::rstest;
 
     use super::*;
@@ -540,23 +588,25 @@ mod tests {
     }
 
     /// Each batch routed on its own asks for a run of its windows' winning
-    /// cells, including a batch that spans two windows.
+    /// cells, including a batch that spans two windows, and windows whose
+    /// ranges form several runs.
     #[rstest]
     #[case::range(ReadBatchParams::Range(0..500))]
     #[case::ranges(ReadBatchParams::Ranges(vec![3..40, 40..41, 97..300, 450..500].into()))]
+    #[case::runs(ReadBatchParams::Ranges(vec![3..40, 97..300, 700..760, 761..1000].into()))]
     fn batches_slice_the_winning_cells_of_their_windows(
         #[case] params: ReadBatchParams,
         #[values(1, 7, 64)] batch_rows: usize,
     ) {
         let coverages = (0..4_u32)
             .map(|k| {
-                (0..500_u32)
+                (0..1_000_u32)
                     .filter(|row| (row.wrapping_mul(2_654_435_761) >> (k + 3)) % (k + 2) == 0)
                     .collect::<RoaringBitmap>()
             })
             .collect::<Vec<_>>();
         let coverages = coverages.iter().collect::<Vec<_>>();
-        let selection = OverlayReadSelection::new(&params, 500).unwrap();
+        let selection = OverlayReadSelection::new(&params, 1_000).unwrap();
         assert!(selection.is_ascending());
         let num_rows = selection.num_rows();
         // Windows split off the batch boundaries, so some batch spans both.
@@ -598,6 +648,103 @@ mod tests {
         }
         for (k, cells) in all.iter().enumerate() {
             assert_eq!(batch_winners[k], cells.offsets_in_overlay);
+        }
+    }
+
+    /// Over random reads (single rows and long ranges, gaps of 0 to 600 rows,
+    /// sparse to dense overlays), windows split anywhere route exactly the cells
+    /// a row-by-row newest-first lookup does, each batch routed on its own finds
+    /// its cells in them, and a window's cell estimate covers its overlay cells.
+    #[rstest]
+    fn windows_route_what_rows_route_over_random_reads(
+        #[values(1, 2, 3, 4, 5, 6, 7, 8)] seed: u64,
+    ) {
+        const FRAG_ROWS: u32 = 6_000;
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let coverages = (0..rng.random_range(1..=12))
+            .map(|_| {
+                let density = [0.002, 0.05, 0.3, 0.9][rng.random_range(0..4)];
+                let from = rng.random_range(0..FRAG_ROWS);
+                let to = rng.random_range(from..=FRAG_ROWS);
+                (from..to)
+                    .filter(|_| rng.random_bool(density))
+                    .collect::<RoaringBitmap>()
+            })
+            .collect::<Vec<_>>();
+        let coverages = coverages.iter().collect::<Vec<_>>();
+        let mut ranges = Vec::new();
+        let mut start = rng.random_range(0..50_u64);
+        while start < u64::from(FRAG_ROWS) {
+            let len = if rng.random_bool(0.4) {
+                1
+            } else {
+                rng.random_range(1..=400)
+            };
+            let end = (start + len).min(u64::from(FRAG_ROWS));
+            ranges.push(start..end);
+            start = end + rng.random_range(0..=600);
+        }
+        let selection =
+            OverlayReadSelection::new(&ReadBatchParams::Ranges(ranges.into()), FRAG_ROWS).unwrap();
+        let num_rows = selection.num_rows();
+
+        let mut expected = vec![Vec::new(); coverages.len()];
+        for row in selection.frag_ranges(0..num_rows).into_iter().flatten() {
+            if let Some(k) = coverages.iter().position(|coverage| coverage.contains(row)) {
+                expected[k].push(coverages[k].rank(row) as u32 - 1);
+            }
+        }
+        let mut bounds = (0..rng.random_range(0..5))
+            .map(|_| rng.random_range(0..=num_rows))
+            .chain([0, num_rows])
+            .collect::<Vec<_>>();
+        bounds.sort_unstable();
+        bounds.dedup();
+        let windows = bounds
+            .windows(2)
+            .map(|pair| window(&selection, pair[0]..pair[1], &coverages))
+            .collect::<Vec<_>>();
+        for (k, expected) in expected.iter().enumerate() {
+            let routed = windows
+                .iter()
+                .flat_map(|window| window[k].offsets_in_overlay.iter().copied())
+                .collect::<Vec<_>>();
+            assert_eq!(&routed, expected, "overlay {k}");
+        }
+        // The byte estimate counts at least each overlay's cells among the window's rows.
+        for pair in bounds.windows(2) {
+            let window_ranges = selection.frag_ranges(pair[0]..pair[1]);
+            for coverage in &coverages {
+                let among = window_ranges
+                    .iter()
+                    .map(|range| coverage.range_cardinality(range.clone()))
+                    .sum::<u64>();
+                let estimate = run_cells(&window_ranges, coverage);
+                assert!(estimate >= among, "{estimate} < {among}");
+            }
+        }
+
+        let batch_rows = [1, 7, 64, 333][rng.random_range(0..4)];
+        for start in (0..num_rows).step_by(batch_rows) {
+            let len = batch_rows.min(num_rows - start);
+            let routing =
+                route_overlays(&offsets(selection.batch(start, len).unwrap()), &coverages);
+            for (k, offsets_in_overlay) in routing.offsets_in_overlay.iter().enumerate() {
+                let values = slice_window_values(
+                    windows.iter().map(|window| &window[k]),
+                    offsets_in_overlay,
+                    &DataType::UInt32,
+                )
+                .unwrap();
+                assert_eq!(
+                    values
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .unwrap()
+                        .values(),
+                    offsets_in_overlay.as_slice()
+                );
+            }
         }
     }
 
