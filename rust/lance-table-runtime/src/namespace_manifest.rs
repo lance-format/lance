@@ -513,7 +513,7 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         let pages = stream::try_unfold(Some(start), move |cursor| {
             let registry = registry.clone();
             async move {
-                let Some((token, mut previous, mut skipped)) = cursor else {
+                let Some((token, mut previous, mut seen)) = cursor else {
                     return Ok::<_, Error>(None);
                 };
                 let branch = self.branch_for_base(base.as_ref())?;
@@ -544,16 +544,13 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                 )
                 .await?;
                 let next = page.page_token.filter(|t| !t.is_empty());
-                if next.as_ref().is_some_and(|t| {
-                    Some(t) == token.as_ref() || skipped.contains(t) || page.versions.is_empty()
-                }) {
+                if next.as_ref().is_some_and(|t| !seen.insert(t.clone())) {
                     return Err(Error::invalid_input(format!(
                         "Version page did not advance for {base}"
                     )));
                 }
-                page.versions.retain(|record| {
-                    !lance_table::format::is_detached_version(record.version as u64)
-                });
+                page.versions
+                    .retain(|record| !is_detached_table_version(record.version));
                 for record in &page.versions {
                     if record.version <= 0 || previous.is_some_and(|v| record.version >= v) {
                         return Err(Error::invalid_input(format!(
@@ -563,13 +560,7 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                     }
                     previous = Some(record.version);
                 }
-                // Pages with no attached records cannot rely on version order for progress.
-                if page.versions.is_empty() {
-                    skipped.extend(token);
-                } else {
-                    skipped.clear();
-                }
-                let continuation = next.map(|token| (Some(token), previous, skipped));
+                let continuation = next.map(|token| (Some(token), previous, seen));
                 let reads = stream::iter(page.versions).map(move |record| {
                     let branch = branch.clone();
                     let version = record.version as u64;

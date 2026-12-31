@@ -68,6 +68,95 @@ impl LanceNamespace for AsOfHistory {
 }
 
 #[rstest::rstest]
+#[case::staged_sentinel(vec![(vec![-1], None)], Err("version -1"))]
+#[case::zero_version(vec![(vec![0], None)], Err("version 0"))]
+#[case::leading_empty(
+    vec![(vec![], Some("p2")), (vec![3], None)],
+    Ok(vec![3]),
+)]
+#[case::filtered_page(
+    vec![(vec![3], Some("p2")), (vec![], Some("p3")), (vec![2], None)],
+    Ok(vec![3, 2]),
+)]
+#[case::trailing_empty(
+    vec![(vec![3], Some("p2")), (vec![], Some(""))],
+    Ok(vec![3]),
+)]
+#[case::detached_pages(
+    vec![(vec![-2], Some("p2")), (vec![3, -5, 2], None)],
+    Ok(vec![3, 2]),
+)]
+#[case::empty_cycle(
+    vec![(vec![], Some("p2")), (vec![], Some("p3")), (vec![], Some("p2"))],
+    Err("did not advance"),
+)]
+#[case::detached_cycle(
+    vec![(vec![-2], Some("p2")), (vec![-3], Some("p2"))],
+    Err("did not advance"),
+)]
+#[case::cycle_across_nonempty_pages(
+    vec![(vec![3], Some("p2")), (vec![2], Some("p3")), (vec![1], Some("p2"))],
+    Err("did not advance"),
+)]
+#[tokio::test]
+async fn registered_pages_validate_versions_and_tokens(
+    #[case] raw_pages: Vec<(Vec<i64>, Option<&'static str>)>,
+    #[case] expected: std::result::Result<Vec<u64>, &str>,
+) {
+    let uri = "memory:///data/t.lance";
+    let (storage, base) = Storage::from_uri(uri).await.unwrap();
+    let pages = raw_pages
+        .into_iter()
+        .scan(None, |token, (versions, next)| {
+            let records = versions
+                .into_iter()
+                .map(|version| {
+                    TableVersion::new(version, format!("data/t.lance/{version}.manifest"))
+                })
+                .collect();
+            let mut page = ListTableVersionsResponse::new(records);
+            page.page_token = next.map(str::to_string);
+            let request_token = *token;
+            *token = next;
+            Some((request_token, Ok(page)))
+        })
+        .collect();
+    let catalog = Arc::new(AsOfHistory {
+        uri: uri.into(),
+        branch: None,
+        exact: TableVersion::new(1, "unused.manifest".into()),
+        storage: false,
+        options: None,
+        pages: std::sync::Mutex::new(pages),
+    });
+    let store =
+        LanceNamespaceExternalManifestStore::new(catalog.clone(), vec!["t".into()], base.clone());
+    let actual = store
+        .registered_pages(
+            &base,
+            uri,
+            &storage,
+            Arc::new(StorageRegistry::default()),
+            None,
+        )
+        .unwrap()
+        .try_flatten()
+        // Manifest reads stay lazy: these checks only need catalog records.
+        .map_ok(|(version, _)| version)
+        .try_collect::<Vec<_>>()
+        .await;
+    match expected {
+        Ok(versions) => assert_eq!(actual.unwrap(), versions),
+        Err(message) => {
+            let error = actual.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+    assert!(catalog.pages.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
 #[case::managed(false, ("user_agent", "asof-review"), None, false)]
 #[case::explicit(true, ("user_agent", "asof-review"), None, false)]
 #[case::scheduler(true, ("scheduler_error_mode", "fail_fast"), None, false)]
@@ -154,6 +243,7 @@ enum HistoryCase {
     Predicate,
     Storage,
     Token,
+    FilteredPages,
     DetachedPages,
     DetachedCycle,
     Pruned,
@@ -199,6 +289,7 @@ use ManifestNamingScheme::{V1, V2};
 #[case::repeated(HistoryCase::Repeated, None, V2, Err("descending"))]
 #[case::relocated(HistoryCase::Relocated, None, V2, Err("opened location"))]
 #[case::token(HistoryCase::Token, None, V2, Err("did not advance"))]
+#[case::filtered_pages(HistoryCase::FilteredPages, None, V2, Ok(2))]
 #[case::detached_pages(HistoryCase::DetachedPages, None, V2, Ok(2))]
 #[case::detached_cycle(HistoryCase::DetachedCycle, None, V2, Err("did not advance"))]
 #[case::storage(HistoryCase::Storage, None, V2, Ok(1))]
@@ -367,23 +458,25 @@ async fn managed_as_of(
         pages.push_back((Some("older"), Ok(second)));
     } else if matches!(
         case,
-        HistoryCase::DetachedPages | HistoryCase::DetachedCycle
+        HistoryCase::FilteredPages | HistoryCase::DetachedPages | HistoryCase::DetachedCycle
     ) {
         pages.push_back((None, Ok(first)));
-        let detached = |next: &str| {
-            let mut page = ListTableVersionsResponse::new(vec![TableVersion::new(
-                -2,
-                "detached.manifest".into(),
-            )]);
+        let filtered_page = |next: &str| {
+            let versions = if matches!(case, HistoryCase::FilteredPages) {
+                vec![]
+            } else {
+                vec![TableVersion::new(-2, "detached.manifest".into())]
+            };
+            let mut page = ListTableVersionsResponse::new(versions);
             page.page_token = Some(next.into());
             page
         };
-        pages.push_back((Some("older"), Ok(detached("middle"))));
+        pages.push_back((Some("older"), Ok(filtered_page("middle"))));
         if matches!(case, HistoryCase::DetachedCycle) {
             // A fourth request would revisit the first detached page.
-            pages.push_back((Some("middle"), Ok(detached("older"))));
+            pages.push_back((Some("middle"), Ok(filtered_page("older"))));
         } else {
-            pages.push_back((Some("middle"), Ok(detached("attached"))));
+            pages.push_back((Some("middle"), Ok(filtered_page("attached"))));
             pages.push_back((Some("attached"), Ok(second)));
         }
     } else {
@@ -404,6 +497,7 @@ async fn managed_as_of(
     let page_expected = match case {
         HistoryCase::Unboarded => Some((5, 3, 3)),
         HistoryCase::Migrated | HistoryCase::Sparse if branch.is_none() => Some((3, 2, 2)),
+        HistoryCase::FilteredPages => Some((3, 2, 2)),
         HistoryCase::Archive => Some((3, 1, 1)),
         HistoryCase::Shadowed | HistoryCase::Duplicate => Some((3, 2, 4)),
         _ => None,
