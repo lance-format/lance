@@ -33,6 +33,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::format::overlay::DataOverlayFile;
 use lance_table::format::overlay::staleness::field_affects_index;
@@ -54,11 +55,13 @@ use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Dataset, Error, Result};
 
 use super::fts::local_build_version;
+use super::row_id_moves::rewrite_rows_source_fragment_ids;
 
 const MAX_PUBLICATION_SCAN: usize = 64;
 const MAX_HISTORY_CHECK: u64 = 64;
 const MAX_SAFE_UPDATE_LOOKUPS: usize = 64;
 const MAX_DIRECT_UNSAFE_PROBES: usize = 16;
+const MAX_PREDECESSOR_SAFE_PROBES: usize = 16;
 
 pub(crate) type LegacyRowIdIndexStaleness = HashMap<Uuid, LegacyRowIdSegmentStaleness>;
 
@@ -616,45 +619,6 @@ fn overlays_affect_index<'a>(
     })
 }
 
-/// Whether every fragment the `Update` at `version` took rows from was clean at
-/// `watermark` in the pre-image `version - 1`. `last_updated_at` keeps only the
-/// latest update, so a safe update can mask an earlier indexed-column change
-/// that the prefix walk cannot see once history is cleaned up. A clean pre-image
-/// rules that out for the rows this update moved or rewrote, without needing
-/// the commits in between.
-async fn update_sources_clean_at_watermark(
-    dataset: &Dataset,
-    version: u64,
-    watermark: u64,
-    cache: &mut HistoryLookupCache,
-) -> Result<bool> {
-    let Some(Transaction {
-        operation:
-            Operation::Update {
-                removed_fragment_ids,
-                updated_fragments,
-                ..
-            },
-        ..
-    }) = cache.read_transaction(dataset, version).await?
-    else {
-        return Ok(false);
-    };
-    let source_ids: Vec<u64> = removed_fragment_ids
-        .iter()
-        .copied()
-        .chain(updated_fragments.iter().map(|fragment| fragment.id))
-        .collect();
-    let Some(pre_image) = cache.checkout_snapshot(dataset, version - 1).await? else {
-        return Ok(false);
-    };
-    Ok(source_ids.into_iter().all(|id| {
-        pre_image
-            .find_fragment(id)
-            .is_some_and(|fragment| fragment_is_clean_at_watermark(fragment, watermark))
-    }))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step5VersionClass {
     /// Proven unrelated-column `Update` / `Merge` that cannot alter `segment`'s
@@ -1179,6 +1143,237 @@ fn collect_stale_offsets(
     (stale, confirmed_damaged_offsets)
 }
 
+fn extract_predecessor_source_fragment_ids(
+    operation: &Operation,
+    prev: &Dataset,
+) -> Option<Vec<u32>> {
+    match operation {
+        Operation::Update {
+            update_mode: None | Some(UpdateMode::RewriteRows),
+            removed_fragment_ids,
+            updated_fragments,
+            ..
+        } => {
+            let ids = rewrite_rows_source_fragment_ids(removed_fragment_ids, updated_fragments);
+            (!ids.is_empty()).then_some(ids)
+        }
+        Operation::Update {
+            update_mode: Some(UpdateMode::RewriteColumns),
+            updated_fragments,
+            new_fragments,
+            ..
+        } => {
+            if !new_fragments.is_empty() || updated_fragments.is_empty() {
+                return None;
+            }
+            let mut seen = HashSet::with_capacity(updated_fragments.len());
+            let ids: Vec<u32> = updated_fragments
+                .iter()
+                .map(|frag| frag.id as u32)
+                .filter(|id| seen.insert(*id))
+                .collect();
+            (!ids.is_empty()).then_some(ids)
+        }
+        Operation::Merge { fragments, .. } => {
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for next_frag in fragments {
+                let Some(prev_frag) = prev.find_fragment(next_frag.id) else {
+                    continue;
+                };
+                if (prev_frag.files != next_frag.files
+                    || prev_frag.last_updated_at_version_meta
+                        != next_frag.last_updated_at_version_meta)
+                    && seen.insert(next_frag.id as u32)
+                {
+                    ids.push(next_frag.id as u32);
+                }
+            }
+            (!ids.is_empty()).then_some(ids)
+        }
+        Operation::DataOverlay { groups } => {
+            let mut seen = HashSet::with_capacity(groups.len());
+            let ids: Vec<u32> = groups
+                .iter()
+                .map(|group| group.fragment_id as u32)
+                .filter(|id| seen.insert(*id))
+                .collect();
+            (!ids.is_empty()).then_some(ids)
+        }
+        Operation::CompositeOperation(composite) => {
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for action in composite.iter_actions() {
+                let Action::AddOverlays(add) = action else {
+                    return None;
+                };
+                let frag_id = add.fragment().committed()? as u32;
+                if seen.insert(frag_id) {
+                    ids.push(frag_id);
+                }
+            }
+            (!ids.is_empty()).then_some(ids)
+        }
+        _ => None,
+    }
+}
+
+/// Prove that a `SafeUnrelatedUpdate` / `SafeUnrelatedOverlay` at `u_ver`
+/// cannot mask an earlier indexed-column corruption even when older versions
+/// between `wm` and `u_ver - 1` were pruned (or exceed `MAX_SAFE_UPDATE_LOOKUPS`),
+/// by checking the immediate predecessor snapshot `u_ver - 1`:
+/// 1. `segment.uuid` existed in `prev.load_indices()` and covered every source
+///    fragment touched by `tx(u_ver)`.
+/// 2. Every source fragment in `prev` has `overlays.is_empty()`, complete
+///    inline `created_at` (`<= wm`) and `last_updated_at` (`<= wm`, or already
+///    in `outcome.safe_updates`, or recursively proven safe with strict
+///    monotonicity `v < u_ver` within the shared probe budget).
+#[allow(clippy::too_many_arguments)]
+fn prove_safe_update_from_predecessor<'a>(
+    dataset: &'a Dataset,
+    segment: &'a IndexMetadata,
+    wm: u64,
+    segment_watermark: u64,
+    freshly_scanned_pub_watermark: Option<&'a (u64, RoaringBitmap)>,
+    u_ver: u64,
+    outcome: &'a mut Step5Outcome,
+    failed_versions: &'a mut HashSet<u64>,
+    cache: &'a mut HistoryLookupCache,
+    remaining_budget: &'a mut usize,
+) -> BoxFuture<'a, Result<bool>> {
+    Box::pin(async move {
+        if u_ver <= wm || outcome.safe_updates.contains(&u_ver) {
+            return Ok(true);
+        }
+        if u_ver == 0
+            || outcome.confirmed_unsafe_versions.contains(&u_ver)
+            || failed_versions.contains(&u_ver)
+            || *remaining_budget == 0
+        {
+            return Ok(false);
+        }
+        *remaining_budget -= 1;
+
+        match classify_step5_version(dataset, segment, u_ver, cache).await? {
+            Step5VersionClass::ConfirmedDamaging => {
+                outcome.confirmed_unsafe_versions.insert(u_ver);
+                failed_versions.insert(u_ver);
+                return Ok(false);
+            }
+            Step5VersionClass::SafeUnrelatedUpdate | Step5VersionClass::SafeUnrelatedOverlay => {}
+            _ => {
+                failed_versions.insert(u_ver);
+                return Ok(false);
+            }
+        }
+
+        let Some(tx) = cache.read_transaction(dataset, u_ver).await?.cloned() else {
+            failed_versions.insert(u_ver);
+            return Ok(false);
+        };
+        let Some(prev) = cache.checkout_snapshot(dataset, u_ver - 1).await?.cloned() else {
+            failed_versions.insert(u_ver);
+            return Ok(false);
+        };
+        let Some(source_ids) = extract_predecessor_source_fragment_ids(&tx.operation, &prev) else {
+            failed_versions.insert(u_ver);
+            return Ok(false);
+        };
+
+        let prev_indices = prev.load_indices().await?;
+        let Some(prev_coverage) = prev_indices
+            .iter()
+            .find(|idx| idx.uuid == segment.uuid)
+            .and_then(|idx| idx.effective_fragment_bitmap(prev.fragment_bitmap()))
+        else {
+            failed_versions.insert(u_ver);
+            return Ok(false);
+        };
+
+        let mut dep_versions = Vec::new();
+        for &src_id in &source_ids {
+            if !prev_coverage.contains(src_id) {
+                failed_versions.insert(u_ver);
+                return Ok(false);
+            }
+            if wm != segment_watermark {
+                let src_wm = match freshly_scanned_pub_watermark {
+                    Some((pub_wm, n_pub)) if n_pub.contains(src_id) => *pub_wm,
+                    _ => segment_watermark,
+                };
+                if src_wm < wm {
+                    failed_versions.insert(u_ver);
+                    return Ok(false);
+                }
+            }
+            let Some(prev_frag) = prev.find_fragment(u64::from(src_id)) else {
+                failed_versions.insert(u_ver);
+                return Ok(false);
+            };
+            if !prev_frag.overlays.is_empty() {
+                failed_versions.insert(u_ver);
+                return Ok(false);
+            }
+            let Some(physical_rows) = prev_frag.physical_rows else {
+                failed_versions.insert(u_ver);
+                return Ok(false);
+            };
+            if physical_rows == 0 {
+                continue;
+            }
+            let (Some(created), Some(updated)) = (
+                load_complete_inline_versions(&prev_frag.created_at_version_meta, physical_rows),
+                load_complete_inline_versions(
+                    &prev_frag.last_updated_at_version_meta,
+                    physical_rows,
+                ),
+            ) else {
+                failed_versions.insert(u_ver);
+                return Ok(false);
+            };
+            if created.runs.iter().any(|run| run.version() > wm) {
+                failed_versions.insert(u_ver);
+                return Ok(false);
+            }
+            for run in &updated.runs {
+                let v = run.version();
+                if v >= u_ver {
+                    failed_versions.insert(u_ver);
+                    return Ok(false);
+                }
+                if v > wm {
+                    dep_versions.push(v);
+                }
+            }
+        }
+
+        dep_versions.sort_unstable();
+        dep_versions.dedup();
+        for dep_v in dep_versions {
+            if !prove_safe_update_from_predecessor(
+                dataset,
+                segment,
+                wm,
+                segment_watermark,
+                freshly_scanned_pub_watermark,
+                dep_v,
+                outcome,
+                failed_versions,
+                cache,
+                remaining_budget,
+            )
+            .await?
+            {
+                failed_versions.insert(u_ver);
+                return Ok(false);
+            }
+        }
+
+        outcome.safe_updates.insert(u_ver);
+        Ok(true)
+    })
+}
+
 async fn compute_legacy_row_id_staleness(
     dataset: &Dataset,
     name: &str,
@@ -1322,12 +1517,14 @@ async fn compute_legacy_row_id_staleness(
             let end_v = max_u_ver.min(wm.saturating_add(MAX_SAFE_UPDATE_LOOKUPS as u64));
             let mut outcome = Step5Outcome::default();
             let mut seen_indexed_overlay = false;
+            let mut stopped_early = false;
             let mut stopped_at = end_v;
             for v in (wm + 1)..=end_v {
                 let class = classify_step5_version(dataset, segment, v, &mut cache).await?;
                 match class {
                     Step5VersionClass::SafeUnrelatedUpdate => {
                         if seen_indexed_overlay {
+                            stopped_early = true;
                             stopped_at = v;
                             break;
                         }
@@ -1347,16 +1544,19 @@ async fn compute_legacy_row_id_staleness(
                     Step5VersionClass::SafeNonUpdating => {}
                     Step5VersionClass::Rewrite => {
                         if seen_indexed_overlay {
+                            stopped_early = true;
                             stopped_at = v;
                             break;
                         }
                     }
                     Step5VersionClass::Unverified => {
+                        stopped_early = true;
                         stopped_at = v;
                         break;
                     }
                     Step5VersionClass::ConfirmedDamaging => {
                         outcome.confirmed_unsafe_versions.insert(v);
+                        stopped_early = true;
                         stopped_at = v;
                         break;
                     }
@@ -1366,28 +1566,50 @@ async fn compute_legacy_row_id_staleness(
             // stopped safety prefix or beyond the lookup budget) for per-commit
             // positive `ConfirmedDamaging` evidence, without propagating an
             // earlier damaging commit onto unrelated rows touched by later
-            // commits. A probed unrelated-column update is still safe when its
-            // pre-image proves the rows it moved were never changed after `wm`.
+            // commits. Keep this probe budget independent of predecessor proofs.
             if max_u_ver > stopped_at {
                 for &u_ver in observed_u_vers
                     .iter()
                     .filter(|&&v| v > stopped_at)
                     .take(MAX_DIRECT_UNSAFE_PROBES)
                 {
-                    match classify_step5_version(dataset, segment, u_ver, &mut cache).await? {
-                        Step5VersionClass::ConfirmedDamaging => {
-                            outcome.confirmed_unsafe_versions.insert(u_ver);
-                        }
-                        Step5VersionClass::SafeUnrelatedUpdate
-                            if update_sources_clean_at_watermark(
-                                dataset, u_ver, wm, &mut cache,
-                            )
-                            .await? =>
-                        {
-                            outcome.safe_updates.insert(u_ver);
-                        }
-                        _ => {}
+                    if classify_step5_version(dataset, segment, u_ver, &mut cache).await?
+                        == Step5VersionClass::ConfirmedDamaging
+                    {
+                        outcome.confirmed_unsafe_versions.insert(u_ver);
                     }
+                }
+            }
+            // When the ascending prefix stopped (e.g., older history pruned by
+            // `cleanup_old_versions` or > `MAX_SAFE_UPDATE_LOOKUPS` commits),
+            // attempt bounded predecessor-snapshot proofs for remaining
+            // unrelated updates using `u_ver - 1` inline row lineage.
+            if stopped_early || max_u_ver > end_v {
+                let mut remaining_budget = MAX_PREDECESSOR_SAFE_PROBES;
+                let mut failed_versions = HashSet::new();
+                for &u_ver in observed_u_vers.iter().filter(|&&v| {
+                    if stopped_early {
+                        v >= stopped_at
+                    } else {
+                        v > end_v
+                    }
+                }) {
+                    if remaining_budget == 0 {
+                        break;
+                    }
+                    prove_safe_update_from_predecessor(
+                        dataset,
+                        segment,
+                        wm,
+                        recovered.segment_watermark,
+                        recovered.freshly_scanned_pub_watermark.as_ref(),
+                        u_ver,
+                        &mut outcome,
+                        &mut failed_versions,
+                        &mut cache,
+                        &mut remaining_budget,
+                    )
+                    .await?;
                 }
             }
             step5_by_wm.insert(wm, outcome);
