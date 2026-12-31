@@ -47,7 +47,9 @@ use crate::index::frag_reuse::{CompositionPlanner, TaggedHistory, decode_frag_re
 use crate::index::loading::load_all_indices_by_name;
 use crate::index::optimize::OptimizeIndexTask;
 use crate::index::scalar::merge::{
-    MAX_SUMMARY_REMAP_TRANSLATED_ROWS, SummaryRemapOutcome, try_summary_remap_segment_verified,
+    MAX_SUMMARY_REMAP_TRANSLATED_ROWS, SummaryRemapEligibility, SummaryRemapOutcome,
+    inspect_v0_summary_remap_eligibility, try_summary_remap_segment_verified,
+    v0_summary_remap_preconditions_met,
 };
 use crate::index::scalar::{
     SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
@@ -797,12 +799,75 @@ struct InspectedRepairSegment<'a> {
     rewound_physical: RoaringBitmap,
 }
 
+async fn plan_v0_exact_summary_remap_disposition(
+    dataset: &Dataset,
+    source: &IndexMetadata,
+    live_coverage: &RoaringBitmap,
+    destinations: &RoaringBitmap,
+    v0_frag_reuse_index: &mut Option<Option<Arc<CompactFragReuseIndex>>>,
+) -> SegmentRepairDisposition {
+    if !v0_summary_remap_preconditions_met(dataset, source, live_coverage) {
+        return SegmentRepairDisposition::SafeDefer;
+    }
+    dataset
+        .index_cache
+        .without_admission(async {
+            if v0_frag_reuse_index.is_none() {
+                match dataset.frag_reuse_index().await {
+                    Ok(fri) => *v0_frag_reuse_index = Some(fri),
+                    Err(error) => {
+                        log::warn!(
+                            "Could not load fragment reuse index for zoned repair admission of '{}' ({}): {}",
+                            source.name,
+                            source.uuid,
+                            error
+                        );
+                        return SegmentRepairDisposition::FullRebuildOrAbort;
+                    }
+                }
+            }
+            let Some(fri) = v0_frag_reuse_index.as_ref().and_then(Option::as_ref) else {
+                return SegmentRepairDisposition::SafeDefer;
+            };
+            match Box::pin(inspect_v0_summary_remap_eligibility(
+                dataset,
+                source,
+                live_coverage,
+                fri.as_ref(),
+                destinations,
+                MAX_SUMMARY_REMAP_TRANSLATED_ROWS,
+                MAX_NEW_SUMMARY_BYTES,
+            ))
+            .await
+            {
+                Ok(SummaryRemapEligibility::Eligible) => SegmentRepairDisposition::BoundedRepair,
+                Ok(SummaryRemapEligibility::StaleClaim) => {
+                    SegmentRepairDisposition::FullRebuildOrAbort
+                }
+                Ok(SummaryRemapEligibility::FallbackToFragmentRepair) => {
+                    SegmentRepairDisposition::SafeDefer
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Could not verify exact v0 summary remap admission for index '{}' ({}): {}",
+                        source.name,
+                        source.uuid,
+                        error
+                    );
+                    SegmentRepairDisposition::FullRebuildOrAbort
+                }
+            }
+        })
+        .await
+}
+
 async fn plan_v0_segment_disposition(
     dataset: &Dataset,
     segment: &InspectedRepairSegment<'_>,
     index_type: IndexType,
     groups: &[RepairTransition],
     live: &RoaringBitmap,
+    v0_frag_reuse_index: &mut Option<Option<Arc<CompactFragReuseIndex>>>,
 ) -> SegmentRepairDisposition {
     let source = segment.metadata;
     let stored = source.fragment_bitmap.as_ref().expect("verified bitmap");
@@ -842,13 +907,20 @@ async fn plan_v0_segment_disposition(
     let spec = match Box::pin(inspect_segment_spec(dataset, source, index_type)).await {
         Ok(Some(spec)) => spec,
         Ok(None) => {
-            return if index_type == IndexType::BloomFilter
-                && !v0_fragment_scoped_repair_eligible(&live_coverage, physical, &destinations)
-            {
-                SegmentRepairDisposition::FullRebuildOrAbort
-            } else {
-                SegmentRepairDisposition::SafeDefer
-            };
+            if index_type == IndexType::BloomFilter {
+                if !v0_fragment_scoped_repair_eligible(&live_coverage, physical, &destinations) {
+                    return SegmentRepairDisposition::FullRebuildOrAbort;
+                }
+                return plan_v0_exact_summary_remap_disposition(
+                    dataset,
+                    source,
+                    &live_coverage,
+                    &destinations,
+                    v0_frag_reuse_index,
+                )
+                .await;
+            }
+            return SegmentRepairDisposition::SafeDefer;
         }
         Err(error) => {
             log::warn!(
@@ -884,7 +956,14 @@ async fn plan_v0_segment_disposition(
     if refreshed.iter().all(|id| budget.admit(dataset, id)) {
         SegmentRepairDisposition::BoundedRepair
     } else {
-        SegmentRepairDisposition::SafeDefer
+        plan_v0_exact_summary_remap_disposition(
+            dataset,
+            source,
+            &live_coverage,
+            &destinations,
+            v0_frag_reuse_index,
+        )
+        .await
     }
 }
 
@@ -1032,6 +1111,21 @@ pub async fn inspect_zoned_repair_status(
     admit_repair: bool,
     loaded_v0: Option<&FragReuseIndexDetails>,
 ) -> Result<HashMap<String, ZonedRepairStatus>> {
+    dataset
+        .index_cache
+        .without_admission(inspect_zoned_repair_status_inner(
+            dataset,
+            admit_repair,
+            loaded_v0,
+        ))
+        .await
+}
+
+async fn inspect_zoned_repair_status_inner(
+    dataset: &Dataset,
+    admit_repair: bool,
+    loaded_v0: Option<&FragReuseIndexDetails>,
+) -> Result<HashMap<String, ZonedRepairStatus>> {
     let metadata = dataset
         .table_state
         .read_index_metadata(&dataset.manifest)
@@ -1072,6 +1166,7 @@ pub async fn inspect_zoned_repair_status(
         indexes.entry(index.name.as_str()).or_default().push(index);
     }
 
+    let mut v0_frag_reuse_index: Option<Option<Arc<CompactFragReuseIndex>>> = None;
     let mut tagged_history: Option<Option<TaggedHistory>> = None;
     let mut states = HashMap::new();
     for (name, segments) in indexes {
@@ -1148,6 +1243,7 @@ pub async fn inspect_zoned_repair_status(
                     index_type,
                     &groups,
                     live.as_ref(),
+                    &mut v0_frag_reuse_index,
                 )
                 .await
                 {
@@ -1259,7 +1355,7 @@ pub async fn inspect_zoned_repair_status(
     Ok(states)
 }
 
-pub async fn open_budgeted_source_store(
+pub async fn open_budgeted_source_store_for_inspection(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<Option<Arc<LanceIndexStore>>> {
@@ -1272,8 +1368,6 @@ pub async fn open_budgeted_source_store(
     else {
         return Ok(None);
     };
-    // The generic remapper checks process admission before source reads.
-    lance_index::resources::admission::check_unscoped_index_build("index remap")?;
     let details = segment
         .index_details
         .as_deref()
@@ -1295,6 +1389,22 @@ pub async fn open_budgeted_source_store(
         return Ok(None);
     }
     Ok(Some(Arc::new(store)))
+}
+
+pub async fn open_budgeted_source_store(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<Option<Arc<LanceIndexStore>>> {
+    if !supports_repair(segment)
+        || !segment
+            .total_size_bytes()
+            .is_some_and(|bytes| bytes <= MAX_SOURCE_INDEX_BYTES)
+    {
+        return Ok(None);
+    }
+    // The generic remapper checks process admission before source reads.
+    lance_index::resources::admission::check_unscoped_index_build("index remap")?;
+    open_budgeted_source_store_for_inspection(dataset, segment).await
 }
 
 async fn load_raw_from_store(
@@ -1995,32 +2105,12 @@ pub(super) async fn build_v0_segment_repair(
     let Some(store) = open_budgeted_source_store(dataset, source).await? else {
         return Ok(V0ZonedRepairOutcome::SafeDefer);
     };
-    let mut effective_coverage = coverage.clone();
-    remove_overlay_stale_frags(
-        &mut effective_coverage,
-        &dataset.manifest.fragments,
-        source,
-        dataset.schema(),
-    );
-    let destination_rows_within_budget = destinations
-        .iter()
-        .filter(|id| coverage.contains(*id))
-        .try_fold(0u64, |total, id| {
-            let rows = dataset
-                .get_fragment(id as usize)
-                .and_then(|fragment| fragment.metadata().physical_rows)
-                .map(|rows| rows as u64)?;
-            let next = total.saturating_add(rows);
-            (next <= MAX_TRAINING_ROWS).then_some(next)
-        })
-        .is_some();
-    if destination_rows_within_budget
-        && effective_coverage == *coverage
-        && source.clustering_id.is_none()
-        && source.metadata.is_empty()
-        && source.local_fragment_aliases.is_empty()
-        && !coverage.is_empty()
-    {
+    // Exact v0 summary remap translates persisted summaries in memory without
+    // scanning or training on table data, bounded by
+    // `MAX_SUMMARY_REMAP_TRANSLATED_ROWS` and `MAX_NEW_SUMMARY_BYTES`. Only the
+    // fallback fragment-scoped repair path trains destination fragments and is
+    // bounded by `MAX_TRAINING_ROWS`.
+    if v0_summary_remap_preconditions_met(dataset, source, coverage) {
         match Box::pin(try_summary_remap_segment_verified(
             dataset,
             source,
@@ -4223,6 +4313,284 @@ mod tests {
             matches!(outcome, SummaryRemapOutcome::FallbackToFragmentRepair),
             "segment whose stored physical rows exceed translated-row budget must fall back to fragment repair"
         );
+    }
+
+    #[tokio::test]
+    async fn repair_v0_exact_zonemap_remap_above_training_row_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        // 4 x 524,288 = 2,097,152 rows (> MAX_TRAINING_ROWS = 2,000,000,
+        // <= MAX_SUMMARY_REMAP_TRANSLATED_ROWS = 33,554,432). Exact v0 summary
+        // remap requires no training and must advance the segment without
+        // reading destination data files or stalling in SafeDefer.
+        let mut dataset = write_four_int32_fragments(uri, 524_288).await;
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::ZoneMap,
+                Some("key_idx".to_string()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1_048_576,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let before = dataset
+            .load_index_by_name("key_idx")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut cold = DatasetBuilder::from_uri(uri)
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let data_paths: Vec<String> = cold
+            .fragments()
+            .iter()
+            .flat_map(|f| f.files.iter().map(|df| df.path.clone()))
+            .collect();
+        let cache_size_before = cold.index_cache.size().await;
+        let cache_bytes_before = cold.index_cache.size_bytes().await;
+        cold.table_state.storage.io_stats_incremental();
+        let status = inspect_zoned_repair_status(&cold, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            cold.index_cache.size().await,
+            cache_size_before,
+            "cold inspect_zoned_repair_status must not admit FRI or ZoneMap entries into dataset.index_cache"
+        );
+        assert_eq!(
+            cold.index_cache.size_bytes().await,
+            cache_bytes_before,
+            "cold inspect_zoned_repair_status must not grow dataset.index_cache bytes"
+        );
+        assert!(
+            crate::index::scalar::cached_scalar_index_container(&cold, &before.uuid)
+                .await
+                .is_none(),
+            "cold inspect_zoned_repair_status must not admit ZoneMap container into dataset.index_cache"
+        );
+        let entry = status.get("key_idx").unwrap();
+        assert!(
+            entry.has_work(),
+            "inspect_zoned_repair_status must admit exact v0 ZoneMap summary remap above MAX_TRAINING_ROWS"
+        );
+        assert_eq!(entry.target(), Some(("key", IndexType::ZoneMap)));
+        Box::pin(super::super::remap_column_index(
+            &mut cold,
+            &["key"],
+            Some("key_idx".to_string()),
+        ))
+        .await
+        .unwrap();
+        let reads = cold.table_state.storage.io_stats_incremental();
+        let data_reads: Vec<_> = reads
+            .requests
+            .iter()
+            .filter(|req| data_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+            .collect();
+        assert!(
+            data_reads.is_empty(),
+            "exact v0 ZoneMap summary remap above MAX_TRAINING_ROWS must not read destination data files: {data_reads:?}"
+        );
+
+        let after = cold.load_index_by_name("key_idx").await.unwrap().unwrap();
+        assert_ne!(
+            after.uuid, before.uuid,
+            "exact v0 ZoneMap summary remap above MAX_TRAINING_ROWS must advance segment instead of returning SafeDefer"
+        );
+        assert_eq!(
+            after.fragment_bitmap,
+            Some(RoaringBitmap::from_iter([4, 5])),
+            "remapped ZoneMap segment must cover compacted destinations [4, 5]"
+        );
+
+        cleanup_frag_reuse_index(&mut cold).await.unwrap();
+        let fri_meta = cold
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            load_frag_reuse_index_details(&cold, &fri_meta)
+                .await
+                .unwrap()
+                .versions
+                .is_empty(),
+            "FRI history must trim to empty after >MAX_TRAINING_ROWS exact v0 summary remap"
+        );
+        let indexed = cold
+            .scan()
+            .filter("key = 1048576")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let flat = cold
+            .scan()
+            .filter("key = 1048576")
+            .unwrap()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(indexed.num_rows(), 1);
+        assert_eq!(indexed, flat);
+    }
+
+    #[tokio::test]
+    async fn inspect_zoned_repair_status_defers_inexact_zonemap_above_training_row_budget() {
+        use arrow_array::Float64Array;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "key",
+            DataType::Float64,
+            false,
+        )]));
+        // 4 x 524,288 = 2,097,152 rows (> MAX_TRAINING_ROWS = 2,000,000).
+        // Plant a NaN inside fragment 0's first zone and delete one row in that
+        // zone before compacting so ZoneMap V1 summary remap is inexact and
+        // fallback training exceeds MAX_TRAINING_ROWS. Both inspection and
+        // execution must safely defer without reading data files.
+        let mut dataset = None;
+        for frag in 0..4u32 {
+            let start = frag as usize * 524_288;
+            let values =
+                (start..start + 524_288).map(|v| if v == 10 { f64::NAN } else { v as f64 });
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Float64Array::from_iter_values(values))],
+            )
+            .unwrap();
+            let mode = if frag == 0 {
+                WriteMode::Create
+            } else {
+                WriteMode::Append
+            };
+            dataset = Some(
+                Dataset::write(
+                    RecordBatchIterator::new([Ok(batch)], schema.clone()),
+                    uri,
+                    Some(WriteParams {
+                        mode,
+                        max_rows_per_file: 524_288,
+                        enable_stable_row_ids: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let mut dataset = dataset.unwrap();
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+            .with_params(&ZoneMapIndexBuilderParams::new(65_536));
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::ZoneMap,
+                Some("key_idx".to_string()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        dataset.delete("key = 0.0").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1_048_575,
+                defer_index_remap: true,
+                materialize_deletions: true,
+                materialize_deletions_threshold: 0.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2);
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 2_097_151);
+
+        let before = dataset
+            .load_index_by_name("key_idx")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut cold = DatasetBuilder::from_uri(uri)
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let data_paths: Vec<String> = cold
+            .fragments()
+            .iter()
+            .flat_map(|f| f.files.iter().map(|df| df.path.clone()))
+            .collect();
+        let cache_size_before = cold.index_cache.size().await;
+        let cache_bytes_before = cold.index_cache.size_bytes().await;
+        cold.table_state.storage.io_stats_incremental();
+        let status = inspect_zoned_repair_status(&cold, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            cold.index_cache.size().await,
+            cache_size_before,
+            "cold inspect_zoned_repair_status must not admit FRI or ZoneMap entries on inexact deferral"
+        );
+        assert_eq!(
+            cold.index_cache.size_bytes().await,
+            cache_bytes_before,
+            "cold inspect_zoned_repair_status must not grow dataset.index_cache bytes on inexact deferral"
+        );
+        assert!(
+            crate::index::scalar::cached_scalar_index_container(&cold, &before.uuid)
+                .await
+                .is_none(),
+            "cold inspect_zoned_repair_status must not admit ZoneMap container on inexact deferral"
+        );
+        let entry = status.get("key_idx").unwrap();
+        assert!(
+            !entry.has_work(),
+            "inexact >MAX_TRAINING_ROWS ZoneMap compaction must not be admitted by inspect_zoned_repair_status"
+        );
+        assert_eq!(entry.target(), None);
+
+        Box::pin(super::super::remap_column_index(
+            &mut cold,
+            &["key"],
+            Some("key_idx".to_string()),
+        ))
+        .await
+        .unwrap();
+        let reads = cold.table_state.storage.io_stats_incremental();
+        let data_reads: Vec<_> = reads
+            .requests
+            .iter()
+            .filter(|req| data_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+            .collect();
+        assert!(
+            data_reads.is_empty(),
+            "deferred inexact >MAX_TRAINING_ROWS ZoneMap repair must not read destination data files: {data_reads:?}"
+        );
+        let after = cold.load_index_by_name("key_idx").await.unwrap().unwrap();
+        assert_eq!(after.uuid, before.uuid);
     }
 
     #[tokio::test]

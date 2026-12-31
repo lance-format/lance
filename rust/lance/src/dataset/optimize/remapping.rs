@@ -55,7 +55,8 @@ use uuid::Uuid;
 mod zone_repair;
 pub(crate) use zone_repair::{
     MAX_NEW_SUMMARY_BYTES, bloom_filter_geometry, open_budgeted_source_store,
-    stage_zonemap_repair_and_append, supports_repair, total_summary_bytes,
+    open_budgeted_source_store_for_inspection, stage_zonemap_repair_and_append, supports_repair,
+    total_summary_bytes,
 };
 #[doc(hidden)]
 pub use zone_repair::{
@@ -2270,7 +2271,13 @@ mod tests {
         )
         .await
         .unwrap();
-        append_split_fragments(&mut dataset, batch, half).await;
+        // Force the fallback fragment-scoped training path (rather than exact
+        // in-memory v0 summary remap) using a partial physical rewrite group:
+        // index fragments {0, 1}, append fragment 2, claim {0, 1, 2} in the
+        // manifest, and compact {1, 2} -> {3}. `try_summary_remap_segment_verified`
+        // must fall back to fragment-scoped training on destination fragment 3,
+        // where `TrainingBudget` safely defers without reading data files.
+        append_split_fragments(&mut dataset, batch.slice(0, half), half).await;
         let kept_id = dataset.fragments()[0].id;
         dataset
             .create_index(
@@ -2282,6 +2289,18 @@ mod tests {
             )
             .await
             .unwrap();
+        append_split_fragments(&mut dataset, batch.slice(half, half), half).await;
+        let mut damaged = dataset
+            .table_state
+            .read_index_metadata(&dataset.manifest)
+            .await
+            .unwrap();
+        let seg = damaged
+            .iter_mut()
+            .find(|index| index.name == "i_idx")
+            .unwrap();
+        seg.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1, 2]));
+        crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, damaged).await;
         compact_deferred(&mut dataset, 2 * half).await;
         assert_eq!(dataset.fragments().len(), 2);
         assert_eq!(dataset.fragments()[0].id, kept_id);
@@ -2292,6 +2311,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(history.index_version, 0);
+        let status = inspect_zoned_repair_status(&dataset, true, None)
+            .await
+            .unwrap();
+        let entry = status.get("i_idx").unwrap();
+        assert!(
+            !entry.has_work(),
+            "inspect_zoned_repair_status must defer unbounded fallback v0 training"
+        );
+        assert_eq!(entry.target(), None);
         dataset.table_state.storage.io_stats_incremental();
         Box::pin(remap_column_index(&mut dataset, &["i"], None))
             .await

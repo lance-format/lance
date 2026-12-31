@@ -18,10 +18,12 @@ use lance_index::scalar::bloomfilter::{
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::zoned::read_zone_file_fragments;
 use lance_index::scalar::zonemap::{
-    ZONEMAP_INDEX_FILENAME, ZoneMapIndex, merge_zonemap_indices_with_filters,
+    ZONEMAP_INDEX_FILENAME, ZoneMapIndex, collect_zonemap_sources_with_remapping,
+    merge_zonemap_indices_with_filters,
 };
 use lance_index::scalar::{OldIndexDataFilter, TrainingCriteria};
 use lance_select::{RowAddrTreeMap, RowSetOps};
+use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -32,8 +34,8 @@ use super::segment_merge::{
 use super::{TrainingRows, TrainingScanOptions, scan_training_data};
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::optimize::remapping::{
-    MAX_NEW_SUMMARY_BYTES, bloom_filter_geometry, open_budgeted_source_store, supports_repair,
-    total_summary_bytes,
+    MAX_NEW_SUMMARY_BYTES, bloom_filter_geometry, open_budgeted_source_store,
+    open_budgeted_source_store_for_inspection, supports_repair, total_summary_bytes,
 };
 use crate::dataset::overlay::{
     collect_overlay_stale_frags, collect_overlay_stale_rows_for_segment, overlaid_fragments,
@@ -437,8 +439,58 @@ pub enum SummaryRemapOutcome {
     FallbackToFragmentRepair,
 }
 
+/// Dry-run admission result for exact in-memory v0 summary remap, sharing the
+/// exact preflight rules of [`try_summary_remap_segment_verified`] so repair
+/// scheduling and execution stay in lockstep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryRemapEligibility {
+    /// Exact in-memory summary remap is eligible within translation and
+    /// summary-expansion budgets without scanning table data.
+    Eligible,
+    /// The physical file is missing a claimed live fragment outside
+    /// `destinations`, so execution falls back to a full rebuild.
+    StaleClaim,
+    /// Summary remap cannot run purely in memory; execution falls back to
+    /// destination-only fragment repair (or `SafeDefer` when training exceeds
+    /// budget).
+    FallbackToFragmentRepair,
+}
+
+/// Shared segment-level preconditions checked before attempting or admitting
+/// exact in-memory v0 summary remap.
+pub fn v0_summary_remap_preconditions_met(
+    dataset: &Dataset,
+    source: &IndexMetadata,
+    coverage: &RoaringBitmap,
+) -> bool {
+    if coverage.is_empty()
+        || source.clustering_id.is_some()
+        || !source.metadata.is_empty()
+        || !source.local_fragment_aliases.is_empty()
+    {
+        return false;
+    }
+    let mut effective_coverage = coverage.clone();
+    remove_overlay_stale_frags(
+        &mut effective_coverage,
+        &dataset.manifest.fragments,
+        source,
+        dataset.schema(),
+    );
+    effective_coverage == *coverage
+}
+
+enum SummaryRemapPreflight {
+    Ready {
+        is_bloomfilter: bool,
+        owned_store: Option<Arc<LanceIndexStore>>,
+    },
+    StaleClaim,
+    FallbackToFragmentRepair,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn try_summary_remap_segment_inner(
+async fn preflight_summary_remap_segment(
     dataset: &Dataset,
     segment: &IndexMetadata,
     coverage: &RoaringBitmap,
@@ -447,33 +499,41 @@ async fn try_summary_remap_segment_inner(
     existing_store: Option<&LanceIndexStore>,
     max_translated_rows: u64,
     max_bloom_dest_bytes: u64,
-) -> Result<SummaryRemapOutcome> {
+    enforce_build_admission: bool,
+) -> Result<SummaryRemapPreflight> {
     if coverage.is_empty() || !segment.local_fragment_aliases.is_empty() {
-        return Ok(SummaryRemapOutcome::FallbackToFragmentRepair);
+        return Ok(SummaryRemapPreflight::FallbackToFragmentRepair);
     }
     let is_bloomfilter = segment_has_bloomfilter_details(segment);
     let is_zonemap = segment_has_zonemap_details(segment);
     if !is_bloomfilter && !is_zonemap {
-        return Ok(SummaryRemapOutcome::FallbackToFragmentRepair);
+        return Ok(SummaryRemapPreflight::FallbackToFragmentRepair);
     }
     if is_zonemap
         && segment.index_version
             != lance_index::scalar::zonemap::ZoneMapIndexVersion::CURRENT as i32
     {
-        return Ok(SummaryRemapOutcome::FallbackToFragmentRepair);
+        return Ok(SummaryRemapPreflight::FallbackToFragmentRepair);
     }
     let owned_store = match existing_store {
         Some(_) => None,
-        None => match open_budgeted_source_store(dataset, segment).await? {
-            Some(store) => Some(store),
-            None => return Ok(SummaryRemapOutcome::FallbackToFragmentRepair),
-        },
+        None => {
+            let store = if enforce_build_admission {
+                open_budgeted_source_store(dataset, segment).await?
+            } else {
+                open_budgeted_source_store_for_inspection(dataset, segment).await?
+            };
+            match store {
+                Some(store) => Some(store),
+                None => return Ok(SummaryRemapPreflight::FallbackToFragmentRepair),
+            }
+        }
     };
     let source_store = existing_store.unwrap_or_else(|| owned_store.as_deref().unwrap());
     let bloom_summary = if is_bloomfilter {
         let info = read_bloomfilter_file_info(source_store).await?;
         if !info.has_null_rows {
-            return Ok(SummaryRemapOutcome::FallbackToFragmentRepair);
+            return Ok(SummaryRemapPreflight::FallbackToFragmentRepair);
         }
         Some(read_bloomfilter_scan_summary(source_store).await?)
     } else {
@@ -494,15 +554,15 @@ async fn try_summary_remap_segment_inner(
     if let Some(destinations) = destinations
         && !(coverage - &projected_physical).is_subset(destinations)
     {
-        return Ok(SummaryRemapOutcome::StaleClaim);
+        return Ok(SummaryRemapPreflight::StaleClaim);
     }
     if !coverage.is_subset(&projected_physical) {
-        return Ok(SummaryRemapOutcome::FallbackToFragmentRepair);
+        return Ok(SummaryRemapPreflight::FallbackToFragmentRepair);
     }
     if summary_remap_translated_rows(dataset, &stored_physical, frag_reuse_index)
         .is_none_or(|rows| rows > max_translated_rows)
     {
-        return Ok(SummaryRemapOutcome::FallbackToFragmentRepair);
+        return Ok(SummaryRemapPreflight::FallbackToFragmentRepair);
     }
     // Bound BloomFilter output expansion before loading filter blocks: splitting
     // a coarse SBBF across many destination fragments clones the full filter per
@@ -517,8 +577,124 @@ async fn try_summary_remap_segment_inner(
             max_bloom_dest_bytes,
         )
     {
-        return Ok(SummaryRemapOutcome::FallbackToFragmentRepair);
+        return Ok(SummaryRemapPreflight::FallbackToFragmentRepair);
     }
+    Ok(SummaryRemapPreflight::Ready {
+        is_bloomfilter,
+        owned_store,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn inspect_v0_summary_remap_eligibility_inner(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    coverage: &RoaringBitmap,
+    frag_reuse_index: &CompactFragReuseIndex,
+    destinations: &RoaringBitmap,
+    max_translated_rows: u64,
+    max_bloom_dest_bytes: u64,
+) -> Result<SummaryRemapEligibility> {
+    if !v0_summary_remap_preconditions_met(dataset, segment, coverage) {
+        return Ok(SummaryRemapEligibility::FallbackToFragmentRepair);
+    }
+    let (is_bloomfilter, owned_store) = match preflight_summary_remap_segment(
+        dataset,
+        segment,
+        coverage,
+        frag_reuse_index,
+        Some(destinations),
+        None,
+        max_translated_rows,
+        max_bloom_dest_bytes,
+        false,
+    )
+    .await?
+    {
+        SummaryRemapPreflight::Ready {
+            is_bloomfilter,
+            owned_store,
+        } => (is_bloomfilter, owned_store),
+        SummaryRemapPreflight::StaleClaim => return Ok(SummaryRemapEligibility::StaleClaim),
+        SummaryRemapPreflight::FallbackToFragmentRepair => {
+            return Ok(SummaryRemapEligibility::FallbackToFragmentRepair);
+        }
+    };
+    if is_bloomfilter {
+        return Ok(SummaryRemapEligibility::Eligible);
+    }
+    let source_store = owned_store.expect("inspection opens budgeted source store");
+    let segment_slice = [segment];
+    let sources = MergeSources::new(dataset, &segment_slice)?;
+    let opened = open_dyn_source(dataset, sources.field_path(), segment, None).await?;
+    let opened_slice = [opened];
+    let zones = downcast_sources::<ZoneMapIndex>(&opened_slice, &segment_slice, "ZoneMap")?;
+    match collect_zonemap_sources_with_remapping(&[(zones[0], coverage)], source_store.as_ref())
+        .await
+    {
+        Ok(_) => Ok(SummaryRemapEligibility::Eligible),
+        Err(Error::NotSupported { .. }) => Ok(SummaryRemapEligibility::FallbackToFragmentRepair),
+        Err(err) => Err(err),
+    }
+}
+
+/// Check whether an untagged-v0 `BloomFilter` or `ZoneMap` segment is eligible
+/// for exact in-memory summary remap without writing files, polluting
+/// `dataset.index_cache`, or triggering unscoped build admission checks.
+#[allow(clippy::too_many_arguments)]
+pub async fn inspect_v0_summary_remap_eligibility(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    coverage: &RoaringBitmap,
+    frag_reuse_index: &CompactFragReuseIndex,
+    destinations: &RoaringBitmap,
+    max_translated_rows: u64,
+    max_bloom_dest_bytes: u64,
+) -> Result<SummaryRemapEligibility> {
+    dataset
+        .index_cache
+        .without_admission(inspect_v0_summary_remap_eligibility_inner(
+            dataset,
+            segment,
+            coverage,
+            frag_reuse_index,
+            destinations,
+            max_translated_rows,
+            max_bloom_dest_bytes,
+        ))
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_summary_remap_segment_inner(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    coverage: &RoaringBitmap,
+    frag_reuse_index: &CompactFragReuseIndex,
+    destinations: Option<&RoaringBitmap>,
+    existing_store: Option<&LanceIndexStore>,
+    max_translated_rows: u64,
+    max_bloom_dest_bytes: u64,
+) -> Result<SummaryRemapOutcome> {
+    let is_bloomfilter = match preflight_summary_remap_segment(
+        dataset,
+        segment,
+        coverage,
+        frag_reuse_index,
+        destinations,
+        existing_store,
+        max_translated_rows,
+        max_bloom_dest_bytes,
+        true,
+    )
+    .await?
+    {
+        SummaryRemapPreflight::Ready { is_bloomfilter, .. } => is_bloomfilter,
+        SummaryRemapPreflight::StaleClaim => return Ok(SummaryRemapOutcome::StaleClaim),
+        SummaryRemapPreflight::FallbackToFragmentRepair => {
+            return Ok(SummaryRemapOutcome::FallbackToFragmentRepair);
+        }
+    };
 
     let segment_slice = [segment];
     let sources = MergeSources::new(dataset, &segment_slice)?;
