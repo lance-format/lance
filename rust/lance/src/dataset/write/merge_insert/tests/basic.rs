@@ -1793,3 +1793,254 @@ async fn test_merge_insert_with_transaction_properties() {
         Some(&staged_props)
     );
 }
+
+#[rstest::rstest]
+#[case::multiple_fragments(false, false)]
+#[case::after_compaction(true, false)]
+#[case::full_schema(false, true)]
+#[tokio::test]
+async fn test_merge_insert_update_by_stable_row_id(
+    #[case] compact_before_update: bool,
+    #[case] full_schema: bool,
+) {
+    let dataset = create_test_dataset(
+        "memory://merge_insert_row_id_update",
+        LanceFileVersion::Stable,
+        true,
+    )
+    .await;
+    let row_ids = get_row_ids_for_keys(&dataset, &[1, 2, 6]).await;
+    let mut dataset = (*dataset).clone();
+    if compact_before_update {
+        crate::dataset::optimize::compact_files(
+            &mut dataset,
+            crate::dataset::optimize::CompactionOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 1);
+    }
+    let dataset = dataset.delete("key = 2").await.unwrap().new_dataset;
+
+    let mut fields = vec![
+        Field::new(ROW_ID, DataType::UInt64, false),
+        Field::new("value", DataType::UInt32, true),
+    ];
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from(vec![
+            row_ids.value(0),
+            row_ids.value(1),
+            row_ids.value(2),
+            u64::MAX,
+        ])),
+        Arc::new(UInt32Array::from(vec![10, 20, 60, 999])),
+    ];
+    if full_schema {
+        fields.push(Field::new("key", DataType::UInt32, false));
+        fields.push(Field::new("filterme", DataType::Utf8, true));
+        columns.push(Arc::new(UInt32Array::from(vec![1, 2, 6, 7])));
+        columns.push(Arc::new(StringArray::from(vec!["A", "A", "A", "A"])));
+    }
+    let source_schema = Arc::new(Schema::new(fields));
+    let source = RecordBatch::try_new(source_schema.clone(), columns).unwrap();
+    let job = MergeInsertBuilder::try_new(dataset, vec![ROW_ID.to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap();
+    let (dataset, stats) = job
+        .execute_reader(RecordBatchIterator::new([Ok(source)], source_schema))
+        .await
+        .unwrap();
+
+    assert_eq!(stats.num_updated_rows, 2);
+    assert_eq!(stats.num_inserted_rows, 0);
+    assert_eq!(stats.num_deleted_rows, 0);
+    let actual = dataset
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "key".to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = record_batch!(
+        ("key", UInt32, [1, 3, 4, 5, 6]),
+        ("value", UInt32, [10, 1, 1, 1, 60]),
+        ("filterme", Utf8, ["A", "A", "A", "B", "A"])
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        get_row_ids_for_keys(&dataset, &[1, 6]).await,
+        UInt64Array::from(vec![row_ids.value(0), row_ids.value(2)])
+    );
+    assert!(dataset.schema().field(ROW_ID).is_none());
+}
+
+#[tokio::test]
+async fn test_merge_insert_duplicate_stable_row_id_fails() {
+    let dataset = create_test_dataset(
+        "memory://merge_insert_row_id_duplicate",
+        LanceFileVersion::Stable,
+        true,
+    )
+    .await;
+    let row_id = get_row_ids_for_keys(&dataset, &[1]).await.value(0);
+    let source_schema = Arc::new(Schema::new(vec![
+        Field::new(ROW_ID, DataType::UInt64, false),
+        Field::new("value", DataType::UInt32, true),
+    ]));
+    let source = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![
+            Arc::new(UInt64Array::from(vec![row_id, row_id])),
+            Arc::new(UInt32Array::from(vec![10, 20])),
+        ],
+    )
+    .unwrap();
+    let job = MergeInsertBuilder::try_new(dataset, vec![ROW_ID.to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap();
+    let error = job
+        .execute_reader(RecordBatchIterator::new([Ok(source)], source_schema))
+        .await
+        .expect_err("duplicate stable row IDs must fail");
+    assert!(
+        error.to_string().contains("Ambiguous merge inserts"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_merge_insert_row_id_requires_uint64() {
+    let dataset = create_test_dataset(
+        "memory://merge_insert_row_id_int64",
+        LanceFileVersion::Stable,
+        true,
+    )
+    .await;
+    let source_schema = Arc::new(Schema::new(vec![
+        Field::new(ROW_ID, DataType::Int64, false),
+        Field::new("value", DataType::UInt32, true),
+    ]));
+    let source = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![0])),
+            Arc::new(UInt32Array::from(vec![10])),
+        ],
+    )
+    .unwrap();
+    let job = MergeInsertBuilder::try_new(dataset, vec![ROW_ID.to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap();
+    let errors = vec![
+        job.explain_plan(Some(source_schema.as_ref()), false)
+            .await
+            .expect_err("explain_plan accepted a signed _rowid"),
+        job.analyze_plan_batches(vec![source.clone()])
+            .await
+            .expect_err("analyze_plan accepted a signed _rowid"),
+        job.execute_reader(RecordBatchIterator::new([Ok(source)], source_schema))
+            .await
+            .expect_err("execute accepted a signed _rowid"),
+    ];
+    for error in errors {
+        assert!(matches!(&error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("must have type UInt64"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_merge_insert_row_id_validation() {
+    let non_stable = create_test_dataset(
+        "memory://merge_insert_row_id_non_stable",
+        LanceFileVersion::Stable,
+        false,
+    )
+    .await;
+    let error = MergeInsertBuilder::try_new(non_stable, vec![ROW_ID.to_string()])
+        .expect_err("_rowid requires stable row IDs");
+    assert!(matches!(&error, Error::InvalidInput { .. }));
+    assert!(
+        error.to_string().contains("stable row IDs"),
+        "unexpected error: {error}"
+    );
+
+    let dataset = create_test_dataset(
+        "memory://merge_insert_row_id_validation",
+        LanceFileVersion::Stable,
+        true,
+    )
+    .await;
+    let error =
+        MergeInsertBuilder::try_new(dataset.clone(), vec![ROW_ID.to_string(), "key".to_string()])
+            .expect_err("_rowid cannot be part of a composite key");
+    assert!(matches!(&error, Error::InvalidInput { .. }));
+    assert!(
+        error.to_string().contains("only join key"),
+        "unexpected error: {error}"
+    );
+
+    let error = MergeInsertBuilder::try_new(dataset.clone(), vec!["_rowaddr".to_string()])
+        .expect_err("_rowaddr is not a supported merge-insert key");
+    assert!(matches!(&error, Error::InvalidInput { .. }));
+    assert!(
+        error.to_string().contains("does not exist"),
+        "unexpected error: {error}"
+    );
+
+    let mut builder =
+        MergeInsertBuilder::try_new(dataset.clone(), vec![ROW_ID.to_string()]).unwrap();
+    builder.when_matched(WhenMatched::UpdateAll);
+    let error = builder
+        .try_build()
+        .err()
+        .expect("_rowid updates must reject inserts");
+    assert!(matches!(&error, Error::InvalidInput { .. }));
+    assert!(
+        error.to_string().contains("cannot insert"),
+        "unexpected error: {error}"
+    );
+
+    let mut builder =
+        MergeInsertBuilder::try_new(dataset.clone(), vec![ROW_ID.to_string()]).unwrap();
+    builder.when_not_matched(WhenNotMatched::DoNothing);
+    let error = builder
+        .try_build()
+        .err()
+        .expect("_rowid only supports update-all matches");
+    assert!(matches!(&error, Error::InvalidInput { .. }));
+    assert!(
+        error.to_string().contains("UpdateAll"),
+        "unexpected error: {error}"
+    );
+
+    let mut builder = MergeInsertBuilder::try_new(dataset, vec![ROW_ID.to_string()]).unwrap();
+    builder
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete);
+    let error = builder
+        .try_build()
+        .err()
+        .expect("_rowid updates must not delete unmatched target rows");
+    assert!(matches!(&error, Error::InvalidInput { .. }));
+    assert!(
+        error.to_string().contains("UpdateAll"),
+        "unexpected error: {error}"
+    );
+}

@@ -15,10 +15,12 @@
 //! the `analyze_*` reports, and the plan's logical node) reads the same
 //! decision instead of re-deriving it.
 
+use std::borrow::Cow;
+
 use arrow_schema::{DataType, Schema};
 use datafusion::logical_expr::JoinType;
 use lance_core::datatypes::{NullabilityComparison, SchemaCompareOptions};
-use lance_core::{Error, Result};
+use lance_core::{Error, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_table_runtime::blob::prepared_to_logical_blob_schema;
 use lance_table_runtime::write::blob_write_comparison_schemas;
@@ -154,10 +156,49 @@ impl LegacyRoute {
     }
 }
 
+fn is_row_id_key(params: &MergeInsertParams) -> bool {
+    params.on.len() == 1 && params.on[0].as_str() == ROW_ID
+}
+
+/// `_rowid` joins the source and target but is not a persisted source column.
+/// Exclude it only for payload compatibility checks; execution keeps the key.
+fn source_for_schema_validation<'a>(
+    params: &MergeInsertParams,
+    source: &'a Schema,
+) -> Result<Cow<'a, Schema>> {
+    if !is_row_id_key(params) {
+        return Ok(Cow::Borrowed(source));
+    }
+    let row_id_field = source
+        .fields()
+        .iter()
+        .find(|field| field.name() == ROW_ID)
+        .ok_or_else(|| {
+            Error::invalid_input("Merge insert source is missing the '_rowid' join key")
+        })?;
+    if row_id_field.data_type() != &DataType::UInt64 {
+        return Err(Error::invalid_input(format!(
+            "Merge insert source column '{ROW_ID}' must have type UInt64, got {}",
+            row_id_field.data_type()
+        )));
+    }
+    let fields = source
+        .fields()
+        .iter()
+        .filter(|field| field.name() != ROW_ID)
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(Cow::Owned(Schema::new_with_metadata(
+        fields,
+        source.metadata().clone(),
+    )))
+}
+
 /// Whether the parameters allow probing a scalar index on the join keys, and
 /// so whether [`TargetFacts::indexed_keys`] needs to be looked up.
 pub(super) fn may_probe_index(params: &MergeInsertParams) -> bool {
-    params.use_index
+    !is_row_id_key(params)
+        && params.use_index
         && matches!(
             params.delete_not_matched_by_source,
             WhenNotMatchedBySource::Keep
@@ -319,9 +360,11 @@ pub(super) fn classify_source(
     source: &Schema,
     target: &TargetFacts,
 ) -> Result<SourceShape> {
+    let schema_source = source_for_schema_validation(params, source)?;
     // Prepared blobs compare as the logical columns they write.
-    let lance_schema =
-        prepared_to_logical_blob_schema(&lance_core::datatypes::Schema::try_from(source)?)?;
+    let lance_schema = prepared_to_logical_blob_schema(&lance_core::datatypes::Schema::try_from(
+        schema_source.as_ref(),
+    )?)?;
     let target_schema = target.schema;
     let version = target.write_version;
     let options = SchemaCompareOptions {
@@ -433,7 +476,8 @@ fn plan_write(
     source: &Schema,
     target_schema: &lance_core::datatypes::Schema,
 ) -> Result<MergeInsertWriteStrategy> {
-    check_write_mode(params, source, target_schema)?;
+    let source = source_for_schema_validation(params, source)?;
+    check_write_mode(params, source.as_ref(), target_schema)?;
     let deletes_only = params.deletes_only_unmatched_targets()
         || matches!(params.when_matched, WhenMatched::Delete)
             && !params.insert_not_matched
@@ -462,10 +506,11 @@ pub(super) fn validate_source(
     target_schema: &lance_core::datatypes::Schema,
     write_version: ConcreteFileVersion,
 ) -> Result<()> {
+    let source = source_for_schema_validation(params, source)?;
     if params.insert_not_matched || updates_matched(params) {
-        classify_legacy_source(source, target_schema, write_version)?;
+        classify_legacy_source(source.as_ref(), target_schema, write_version)?;
     }
-    check_write_mode(params, source, target_schema)
+    check_write_mode(params, source.as_ref(), target_schema)
 }
 
 /// Rejects an explicit [`MergeInsertWriteMode::RewriteColumns`] that cannot

@@ -12,7 +12,7 @@ use crate::{
 };
 use datafusion::execution::{memory_pool::MemoryLimit, runtime_env::RuntimeEnv};
 use itertools::Itertools;
-use lance_core::{Error, Result};
+use lance_core::{Error, ROW_ID, Result};
 use lance_datafusion::exec::{new_session_context, new_session_context_with_runtime};
 use lance_file::version::LanceFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
@@ -30,16 +30,34 @@ impl MergeInsertBuilder {
     ///
     /// Join keys must identify top-level columns, including when inferred from
     /// the schema's unenforced primary key.
+    ///
+    /// `_rowid` can be the sole key on stable-row-ID datasets for update-only
+    /// jobs. Physical `_rowaddr` values cannot be used as join keys.
     pub fn try_new(dataset: Arc<Dataset>, on: Vec<String>) -> Result<Self> {
         // Determine the join keys to use. If `on` is empty, fall back to the
         // schema's unenforced primary key (if configured).
         let schema = dataset.schema();
+        let is_row_id_key = on.len() == 1 && on[0].as_str() == ROW_ID;
+        if on.iter().any(|key| key.as_str() == ROW_ID) {
+            if !is_row_id_key {
+                return Err(Error::invalid_input(
+                    "Merge insert key '_rowid' must be the only join key",
+                ));
+            }
+            if !dataset.manifest.uses_stable_row_ids() {
+                return Err(Error::invalid_input(
+                    "Merge insert key '_rowid' requires a dataset with stable row IDs enabled",
+                ));
+            }
+        }
         let nested_key = |path: &str| {
             Error::invalid_input(format!(
                 "Merge insert key '{path}' must be a top-level column"
             ))
         };
-        let resolved_on = if on.is_empty() {
+        let resolved_on = if is_row_id_key {
+            on
+        } else if on.is_empty() {
             let primary_key = schema.unenforced_primary_key();
             if primary_key.is_empty() {
                 return Err(Error::invalid_input(
@@ -453,6 +471,23 @@ impl MergeInsertBuilder {
 
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
+        if self.params.on.len() == 1 && self.params.on[0].as_str() == ROW_ID {
+            if self.params.insert_not_matched {
+                return Err(Error::invalid_input(
+                    "Merge insert on '_rowid' cannot insert new rows because row IDs are system-assigned; use when_not_matched(WhenNotMatched::DoNothing)",
+                ));
+            }
+            if self.params.when_matched != WhenMatched::UpdateAll
+                || !matches!(
+                    self.params.delete_not_matched_by_source,
+                    WhenNotMatchedBySource::Keep
+                )
+            {
+                return Err(Error::invalid_input(
+                    "Merge insert on '_rowid' supports only when_matched(WhenMatched::UpdateAll) and when_not_matched_by_source(WhenNotMatchedBySource::Keep)",
+                ));
+            }
+        }
         let write_version = self.params.write_version(&self.dataset);
         versions::validate_write_version(
             self.dataset
