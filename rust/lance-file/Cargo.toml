@@ -75,5 +75,9 @@ harness = false
 name = "writer"
 harness = false
 
+[[bench]]
+name = "wide_columns"
+harness = false
+
 [lints]
 workspace = true
