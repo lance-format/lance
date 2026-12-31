@@ -153,7 +153,8 @@ impl TakeStream {
     async fn do_open_reader(&self, fragment_id: u32) -> DataFusionResult<Arc<FragmentReader>> {
         let fragment = self
             .dataset
-            .get_fragment(fragment_id as usize)
+            .load_file_fragment(fragment_id as usize)
+            .await?
             .ok_or_else(|| {
                 let branch = self
                     .dataset

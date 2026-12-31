@@ -255,32 +255,32 @@ pub(crate) struct ScopedScalarIndexLoader<'a> {
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
-    pub(crate) fn for_expr(
+    pub(crate) async fn for_expr(
         expr: &ScalarIndexExpr,
         dataset: &'a Dataset,
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
-    ) -> Self {
-        Self::for_expr_with_cache(expr, dataset, fragments, segment_uuids, None)
+    ) -> Result<Self> {
+        Self::for_expr_with_cache(expr, dataset, fragments, segment_uuids, None).await
     }
 
-    pub(crate) fn for_expr_with_cache(
+    pub(crate) async fn for_expr_with_cache(
         expr: &ScalarIndexExpr,
         dataset: &'a Dataset,
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
         opened_cache: Option<&'a OpenedScalarIndexCache>,
-    ) -> Self {
-        let leaf_fragments = fragments.filter(|scope| {
-            *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
-        });
-        Self {
+    ) -> Result<Self> {
+        let live = dataset.load_fragment_bitmap().await?;
+        let leaf_fragments =
+            fragments.filter(|scope| *scope != live.as_ref() && !Self::contains_negation(expr));
+        Ok(Self {
             dataset,
             fragments,
             segment_uuids,
             leaf_fragments,
             opened_cache,
-        }
+        })
     }
 
     // NOT can turn leaf hits into exclusions outside the fragment scope.
@@ -690,7 +690,8 @@ impl ScalarIndexExec {
                             fragments,
                             segment_uuids,
                             opened_cache,
-                        );
+                        )
+                        .await?;
                         expr.evaluate_prefilter_with_exactness(&loader, &metrics)
                             .await?
                     }
@@ -786,7 +787,8 @@ impl ScalarIndexExec {
                         fragments,
                         segment_uuids,
                         opened_cache,
-                    );
+                    )
+                    .await?;
                     expr.evaluate(&loader, &metrics).await?
                 }
             }
@@ -1055,23 +1057,24 @@ struct AddressFilterState {
 }
 
 impl AddressFilterState {
-    fn new(
+    async fn new(
         dataset: Arc<Dataset>,
         fragment_bitmap: RoaringBitmap,
         overlay_block: Option<RowAddrMask>,
-    ) -> Self {
+    ) -> Result<Self> {
         let live_fragments = dataset
-            .fragments()
+            .load_all_fragments()
+            .await?
             .iter()
             .map(|frag| (frag.id as u32, frag.clone()))
             .collect();
-        Self {
+        Ok(Self {
             dataset,
             fragment_bitmap,
             live_fragments,
             fragment_cache: tokio::sync::Mutex::new(HashMap::new()),
             overlay_block,
-        }
+        })
     }
 
     async fn load_fragments(
@@ -1487,7 +1490,7 @@ impl MapIndexExec {
                 }
             }
             MaskDomain::RowAddress => MapIndexFilterState::RowAddress(Arc::new(
-                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block),
+                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block).await?,
             )),
         };
 
@@ -1991,7 +1994,8 @@ impl MaterializeIndexExec {
             dataset.as_ref(),
             None,
             segment_uuids.as_deref(),
-        );
+        )
+        .await?;
         let needs_recheck = expr.needs_recheck();
         // This node's contract is a list of row ids (`row_ids_for_mask` below
         // treats the combined mask's values as such), matching `prefilter`'s
@@ -3379,7 +3383,9 @@ mod tests {
             &dataset,
             Some(dataset.fragment_bitmap().as_ref()),
             None,
-        );
+        )
+        .await
+        .unwrap();
         let full_loaded = full_scope_loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -3392,7 +3398,9 @@ mod tests {
         );
 
         // Exercise a loader configured to clip leaf masks to the target fragment.
-        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None);
+        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None)
+            .await
+            .unwrap();
         let scoped_loaded = loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -3823,7 +3831,9 @@ mod tests {
             dataset.clone(),
             fragment_bitmap,
             Some(RowAddrMask::from_block(overlay)),
-        );
+        )
+        .await
+        .unwrap();
 
         // 1. AllowList with `Full` entry (fragment 0) + `Partial` (fragment 1)
         // + out-of-scope fragment 2 + retired fragment 99.

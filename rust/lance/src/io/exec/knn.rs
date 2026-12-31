@@ -1097,6 +1097,9 @@ impl UnseenRowSource {
                 let Ok(indices) = self.dataset.load_indices().await else {
                     return false;
                 };
+                let Ok(live) = self.dataset.load_fragment_bitmap().await else {
+                    return false;
+                };
                 let mut siblings = indices
                     .iter()
                     .filter(|idx| idx.name == first.name)
@@ -1131,7 +1134,7 @@ impl UnseenRowSource {
                         };
                         scope |= bitmap;
                     }
-                    scope & self.dataset.fragment_bitmap().as_ref()
+                    scope & live.as_ref()
                 };
                 let selected: HashSet<_> = self.segments.iter().map(|idx| idx.uuid).collect();
                 let mut claimed = RoaringBitmap::new();

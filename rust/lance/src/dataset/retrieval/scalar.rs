@@ -110,7 +110,8 @@ pub async fn evaluate_scoped_exact_scalar_filter(
     }
 
     let loader =
-        ScopedScalarIndexLoader::for_expr(&index_expr, dataset, scope_fragments, segment_uuids);
+        ScopedScalarIndexLoader::for_expr(&index_expr, dataset, scope_fragments, segment_uuids)
+            .await?;
     let result = index_expr
         .evaluate_nullable(&loader, &NoOpMetricsCollector)
         .await?;
@@ -421,7 +422,8 @@ pub async fn evaluate_assigned_scalar_filter(
         dataset,
         Some(scope_fragments),
         Some(&selected),
-    );
+    )
+    .await?;
     let result = index_expr
         .evaluate_nullable(&loader, &NoOpMetricsCollector)
         .await?;
