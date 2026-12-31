@@ -301,6 +301,27 @@ pub(super) struct OpenedFragmentRead {
 }
 
 impl OpenedFragmentRead {
+    pub(super) fn fragment_id(&self) -> u32 {
+        self.fragment_id as u32
+    }
+
+    /// Returns `true` if `row_offset` is selected by this opened fragment's
+    /// planned physical ranges.
+    pub(super) fn contains_planned_row(&self, row_offset: u64) -> bool {
+        if self.physical_windows.is_some() {
+            return true;
+        }
+        if let Some(selected) = &self.selected_offsets
+            && !u32::try_from(row_offset).is_ok_and(|off| selected.contains(off))
+        {
+            return false;
+        }
+        let idx = self.ranges.partition_point(|r| r.end <= row_offset);
+        self.ranges
+            .get(idx)
+            .is_some_and(|r| row_offset >= r.start && row_offset < r.end)
+    }
+
     pub(super) fn reached_soft_limit(&self) -> bool {
         self.soft_limit
             .is_some_and(|limit| self.rows_read.load(Ordering::Relaxed) >= limit as usize)
