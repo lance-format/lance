@@ -593,6 +593,18 @@ impl DirectoryNamespace {
                 before.map(|v| v as u64),
             )
             .await?;
+        if let Some(pair) = versions
+            .windows(2)
+            .find(|pair| pair[0].version == pair[1].version)
+        {
+            return Err(NamespaceError::Internal {
+                message: format!(
+                    "Multiple manifests for version {}: '{}' and '{}'",
+                    pair[0].version, pair[0].manifest_path, pair[1].manifest_path
+                ),
+            }
+            .into());
+        }
         let page_token = if let Some(limit) = limit
             && versions.len() > limit
         {
