@@ -227,10 +227,16 @@ impl Scanner {
 
         let column_id = self.dataset.schema().field_id(q.column.as_str())?;
         let use_index = q.use_index;
-        let indices = if use_index {
-            self.dataset.load_indices().await?
+        let resident_indices = if use_index {
+            self.dataset.resident_vector_planning_indices().await?
         } else {
-            Arc::new(vec![])
+            None
+        };
+        let can_reuse_listing = resident_indices.is_some();
+        let indices = match resident_indices {
+            Some(indices) => indices,
+            None if use_index => self.dataset.load_indices().await?,
+            None => Arc::new(Vec::new()),
         };
         // The metric of the index chosen for this query. When that index ends up unused
         // because no searched fragment is in its coverage, or the fragment-reuse check drops
@@ -239,6 +245,7 @@ impl Scanner {
         let mut chosen_index_metric = None;
         // Every segment of the index chosen for this query, before fragment scoping.
         let mut chosen_index_segments = Vec::new();
+        let mut reuse_chosen_coverage = false;
         let mut index_and_segments = if use_index {
             if let Some(requested_segments) = self.index_segments.as_ref() {
                 let requested_segment_set =
@@ -295,20 +302,34 @@ impl Scanner {
                 if selected_index_segments.is_empty() {
                     None
                 } else {
-                    let index_metric = if is_definition_only_segment(&selected_index_segments[0]) {
+                    let first_segment = &selected_index_segments[0];
+                    let index_metric = if is_definition_only_segment(first_segment) {
                         // A definition-only index has no files to open.
                         crate::index::vector::details::metric_type_from_index_metadata(
-                            &selected_index_segments[0],
+                            first_segment,
                         ).ok_or_else(|| Error::not_supported(format!(
                             "vector search requires current vector index details for definition-only segment {}",
-                            selected_index_segments[0].uuid
+                            first_segment.uuid
                         )))?
+                    } else if can_reuse_listing {
+                        let mut segment = first_segment.clone();
+                        self.dataset
+                            .verify_fts_coverage(std::slice::from_mut(&mut segment))
+                            .await?;
+                        self.dataset
+                            .open_vector_index_from_metadata(
+                                q.column.as_str(),
+                                &segment,
+                                &NoOpMetricsCollector,
+                            )
+                            .await?
+                            .metric_type()
                     } else {
                         let idx = self
                             .dataset
                             .open_vector_index(
                                 q.column.as_str(),
-                                &selected_index_segments[0].uuid,
+                                &first_segment.uuid,
                                 &NoOpMetricsCollector,
                             )
                             .await?;
@@ -354,6 +375,7 @@ impl Scanner {
                 // on it had exactly the requested metric (issue #9873).
                 let mut selected: Option<(&IndexMetadata, MetricType)> = None;
                 let mut saw_candidate = false;
+                let mut opened_metric = false;
                 for index in candidates {
                     saw_candidate = true;
                     // Resolve the metric from index metadata first (fast path for newer
@@ -363,6 +385,9 @@ impl Scanner {
                     {
                         metric
                     } else {
+                        // The open can suspend even when this index is later
+                        // rejected. Use the guarded lookup after selection.
+                        opened_metric = true;
                         self.dataset
                             .open_vector_index(
                                 q.column.as_str(),
@@ -390,8 +415,33 @@ impl Scanner {
                 match selected {
                     Some((index, index_metric)) => {
                         chosen_index_metric = Some(index_metric);
-                        chosen_index_segments =
-                            self.dataset.load_indices_by_name(&index.name).await?;
+                        chosen_index_segments = if can_reuse_listing && !opened_metric {
+                            self.dataset
+                                .index_segments_by_name_from_listing(&indices, &index.name)
+                                .await?
+                        } else {
+                            let unscoped_coverage = self.fragments.is_none() && !self.fast_search;
+                            let resident_coverage = if opened_metric && unscoped_coverage {
+                                self.dataset
+                                    .resident_vector_segments_for_coverage(&index.name)
+                                    .await?
+                            } else {
+                                None
+                            };
+                            let (segments, can_reuse_coverage) = match resident_coverage {
+                                Some(segments) => (segments, true),
+                                None => {
+                                    self.dataset
+                                        .vector_segments_for_planning(
+                                            &index.name,
+                                            unscoped_coverage,
+                                        )
+                                        .await?
+                                }
+                            };
+                            reuse_chosen_coverage = can_reuse_coverage;
+                            segments
+                        };
                         let index_segments =
                             self.retain_relevant_index_segments(chosen_index_segments.clone());
                         let index_frags = self.get_indexed_frags(&index_segments);
@@ -510,6 +560,9 @@ impl Scanner {
             // can be shared even when the index must search each key separately.
             let fallback_fragments = if self.fast_search {
                 Vec::new()
+            } else if reuse_chosen_coverage {
+                self.dataset
+                    .unindexed_fragments_from_listing(&chosen_index_segments)?
             } else {
                 self.fragments_missing_from_index_segments(&index_name, &index_segments)
                     .await?

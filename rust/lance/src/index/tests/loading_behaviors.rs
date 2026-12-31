@@ -289,6 +289,423 @@ async fn test_recreated_branch_snapshot_does_not_list_new_incarnation_indices() 
     assert_eq!(fresh.load_indices().await.unwrap()[0].uuid, new_uuid);
 }
 
+#[rstest]
+#[case::successful_zone_read(false)]
+#[case::failed_zone_read(true)]
+#[tokio::test]
+async fn test_no_etag_stable_vector_plan_rechecks_branch_after_chosen_zone_read(
+    #[case] fail_read: bool,
+) {
+    use crate::index::lifecycle::{CHOSEN_ZONE_COVERAGE_RACE, ChosenZoneCoverageRace};
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+
+    let dir = TempStrDir::default();
+    let rows = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("vector", array::rand_vec::<Float32Type>(4.into()))
+        .into_reader_rows(RowCount::from(32), BatchCount::from(1));
+    let mut main = Dataset::write(
+        rows,
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    main.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vectors".into()),
+        &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        false,
+    )
+    .await
+    .unwrap();
+    main.create_index(
+        &["id"],
+        IndexType::BloomFilter,
+        Some("unrelated".into()),
+        &ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let version = main.version_id();
+    let named = main.create_branch("dev", version, None).await.unwrap();
+    let mut read = DatasetBuilder::from_uri(named.uri())
+        .with_session(Arc::default())
+        .load()
+        .await
+        .unwrap();
+    read.table_state.manifest_location.e_tag = None;
+    assert!(read.manifest.uses_stable_row_ids());
+    assert!(
+        read.load_indices_by_name("unrelated").await.unwrap()[0]
+            .zone_coverage_requires_verification()
+    );
+
+    let mut scanner = read.scan();
+    scanner
+        .nearest("vector", &Float32Array::from(vec![0.1; 4]), 2)
+        .unwrap()
+        .nprobes(1);
+    let race = Arc::new(ChosenZoneCoverageRace {
+        armed: AtomicBool::new(false),
+        fail_read,
+        completed: AtomicU8::new(0),
+        reached_read: tokio::sync::Notify::new(),
+        resume_read: tokio::sync::Notify::new(),
+    });
+    let replace = async {
+        race.reached_read.notified().await;
+        main.delete_branch("dev").await.unwrap();
+        main.create_branch("dev", version, None).await.unwrap();
+        race.resume_read.notify_one();
+    };
+    let (plan, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(
+            CHOSEN_ZONE_COVERAGE_RACE.scope(race.clone(), scanner.create_plan()),
+            replace
+        )
+    })
+    .await
+    .expect("the chosen-name lookup must reach the unrelated zone file read");
+    let error = plan.unwrap_err();
+    assert_eq!(
+        race.completed.load(Ordering::Relaxed),
+        if fail_read { 2 } else { 1 }
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("branch dev was deleted and recreated"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn test_named_no_etag_vector_planning_reuses_unscoped_coverage() {
+    let dir = TempStrDir::default();
+    let rows = || {
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("vector", array::rand_vec::<Float32Type>(4.into()))
+            .into_reader_rows(RowCount::from(16), BatchCount::from(1))
+    };
+    let mut main = Dataset::write(rows(), dir.as_str(), None).await.unwrap();
+    main.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vectors".into()),
+        &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        false,
+    )
+    .await
+    .unwrap();
+    main.append(rows(), None).await.unwrap();
+    let mut named = main
+        .create_branch("dev", main.version_id(), None)
+        .await
+        .unwrap();
+    named.table_state.manifest_location.e_tag = None;
+
+    let (segments, can_reuse) = named
+        .vector_segments_for_planning("vectors", true)
+        .await
+        .unwrap();
+    assert!(
+        can_reuse,
+        "the complete named no-ETag listing must be eligible"
+    );
+    let expected = named.unindexed_fragments("vectors").await.unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(
+        named
+            .unindexed_fragments_from_listing(&segments)
+            .unwrap()
+            .iter()
+            .map(|fragment| fragment.id)
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|fragment| fragment.id)
+            .collect::<Vec<_>>(),
+    );
+
+    let (scoped, can_reuse) = named
+        .vector_segments_for_planning("vectors", false)
+        .await
+        .unwrap();
+    assert!(!can_reuse);
+    assert_eq!(scoped, segments);
+
+    let mut missing_bitmap = segments;
+    missing_bitmap[0].fragment_bitmap = None;
+    let err = named
+        .unindexed_fragments_from_listing(&missing_bitmap)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Please upgrade lance to 0.8+ to use this function"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_named_resident_vector_coverage_after_metric_open() {
+    let dir = TempStrDir::default();
+    let rows = || {
+        gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(4.into()))
+            .into_reader_rows(RowCount::from(16), BatchCount::from(1))
+    };
+    let mut root = Dataset::write(rows(), dir.as_str(), None).await.unwrap();
+    root.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vectors".into()),
+        &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        false,
+    )
+    .await
+    .unwrap();
+    root.append(rows(), None).await.unwrap();
+    let version = root.version_id();
+    let branch = root.create_branch("dev", version, None).await.unwrap();
+
+    let listing = branch.load_indices().await.unwrap();
+    let index = branch
+        .open_vector_index("vector", &listing[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(index.metric_type(), MetricType::L2);
+
+    let segments = branch
+        .resident_vector_segments_for_coverage("vectors")
+        .await
+        .unwrap()
+        .unwrap();
+    let uncovered = branch.unindexed_fragments("vectors").await.unwrap();
+    assert_eq!(uncovered.len(), 1);
+    assert_eq!(
+        branch.unindexed_fragments_from_listing(&segments).unwrap(),
+        uncovered
+    );
+
+    let supplied = DatasetBuilder::from_uri(branch.uri())
+        .with_serialized_manifest(&prost::Message::encode_to_vec(
+            &lance_table::format::pb::Manifest::from(branch.manifest.as_ref()),
+        ))
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert!(supplied.manifest_location().e_tag.is_some());
+    supplied.load_indices().await.unwrap();
+    assert!(
+        supplied
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        supplied
+            .resident_vector_segments_for_coverage("vectors")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        supplied.unindexed_fragments("vectors").await.unwrap(),
+        uncovered
+    );
+
+    root.delete_branch("dev").await.unwrap();
+    let fresh = root.create_branch("dev", version, None).await.unwrap();
+    let err = branch
+        .resident_vector_segments_for_coverage("vectors")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::RefNotFound { .. }), "{err}");
+    assert!(err.to_string().contains("deleted and recreated"), "{err}");
+
+    let cache = branch
+        .table_state
+        .index_listing_cache(&branch.manifest, &branch.index_cache)
+        .unwrap();
+    let key = QueryIndexListingKey(DerivedIndexListingKey {
+        version: branch.version_id(),
+        store_identity: &branch.table_state.storage.store_prefix,
+        e_tag: branch.table_state.manifest_location.e_tag.as_deref(),
+    });
+    // Unsupported shapes must take the normal fallback before validating the
+    // branch. This stale handle makes any premature validation observable.
+    for version in [0, 1] {
+        let mut fri_marker = listing[0].clone();
+        fri_marker.name = FRAG_REUSE_INDEX_NAME.into();
+        fri_marker.index_version = version;
+        cache
+            .insert_with_key(
+                &key,
+                Arc::new(QueryIndexListing {
+                    indices: Arc::new(vec![listing[0].clone(), fri_marker]),
+                    retry_derivation: false,
+                }),
+            )
+            .await;
+        assert!(
+            branch
+                .resident_vector_segments_for_coverage("vectors")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    for (name, retry_derivation) in [("missing", false), ("vectors", true)] {
+        cache
+            .insert_with_key(
+                &key,
+                Arc::new(QueryIndexListing {
+                    indices: listing.clone(),
+                    retry_derivation,
+                }),
+            )
+            .await;
+        assert!(
+            branch
+                .resident_vector_segments_for_coverage(name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fresh.load_indices().await.unwrap();
+    assert!(
+        fresh
+            .resident_vector_segments_for_coverage("vectors")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn test_resident_vector_listing_validates_named_branch_after_cache_probe() {
+    let dir = TempStrDir::default();
+    let data = gen_batch()
+        .col("value", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(8), BatchCount::from(1));
+    let mut root = Dataset::write(data, dir.as_str(), None).await.unwrap();
+    root.create_index(
+        &["value"],
+        IndexType::BTree,
+        Some("value_idx".into()),
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let version = root.version_id();
+    let branch = root.create_branch("dev", version, None).await.unwrap();
+
+    assert!(
+        branch
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let cache = branch
+        .table_state
+        .index_listing_cache(&branch.manifest, &branch.index_cache)
+        .unwrap();
+    let key = QueryIndexListingKey(DerivedIndexListingKey {
+        version: branch.version_id(),
+        store_identity: &branch.table_state.storage.store_prefix,
+        e_tag: branch.table_state.manifest_location.e_tag.as_deref(),
+    });
+
+    let (started, loading) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let load = cache.get_or_insert_with_key(key, || async move {
+        started.send(()).unwrap();
+        resume.await.unwrap();
+        Err(Error::io("injected query listing failure"))
+    });
+    let probe = async {
+        loading.await.unwrap();
+        let listing = branch.resident_vector_planning_indices().await.unwrap();
+        assert!(
+            listing.is_none(),
+            "the probe must not join an in-flight load"
+        );
+        release.send(()).unwrap();
+    };
+    let (load_result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(load, probe)
+    })
+    .await
+    .expect("the resident probe must complete before the loader is released");
+    assert!(load_result.is_err());
+
+    let listing = branch.load_indices().await.unwrap();
+    let resident = branch
+        .resident_vector_planning_indices()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&resident, &listing));
+    assert_eq!(resident.len(), 1);
+
+    let mut no_etag = branch.clone();
+    no_etag.table_state.manifest_location.e_tag = None;
+    assert!(
+        no_etag
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    cache
+        .insert_with_key(
+            &key,
+            Arc::new(QueryIndexListing {
+                indices: listing.clone(),
+                retry_derivation: true,
+            }),
+        )
+        .await;
+    assert!(
+        branch
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    branch.load_indices().await.unwrap();
+    assert!(
+        branch
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    root.delete_branch("dev").await.unwrap();
+    let fresh = root.create_branch("dev", version, None).await.unwrap();
+
+    let err = branch.resident_vector_planning_indices().await.unwrap_err();
+    assert!(matches!(err, Error::RefNotFound { .. }), "{err}");
+    assert!(err.to_string().contains("deleted and recreated"), "{err}");
+    assert_eq!(fresh.load_indices().await.unwrap()[0].uuid, listing[0].uuid);
+}
+
 #[tokio::test]
 async fn test_load_indices_singleflights_concurrent_cache_misses() {
     let session = Arc::new(Session::default());

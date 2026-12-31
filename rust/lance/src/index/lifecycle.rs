@@ -100,6 +100,22 @@ use crate::session::index_caches::{
 };
 use crate::{Dataset, Error, Result};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static QUERY_LISTING_DERIVED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(crate) static QUERY_LISTING_LOAD_PENDING: Arc<tokio::sync::Notify>;
+    pub(super) static CHOSEN_ZONE_COVERAGE_RACE: Arc<ChosenZoneCoverageRace>;
+}
+
+#[cfg(test)]
+pub(super) struct ChosenZoneCoverageRace {
+    pub(super) armed: std::sync::atomic::AtomicBool,
+    pub(super) fail_read: bool,
+    pub(super) completed: std::sync::atomic::AtomicU8,
+    pub(super) reached_read: tokio::sync::Notify,
+    pub(super) resume_read: tokio::sync::Notify,
+}
+
 pub(super) async fn build_index_metadata_from_segments(
     dataset: &Dataset,
     index_name: &str,
@@ -302,6 +318,130 @@ pub(super) async fn build_index_metadata_from_segments(
 }
 
 impl Dataset {
+    async fn complete_resident_named_index_listing(&self) -> Option<Arc<Vec<IndexMetadata>>> {
+        if self.manifest.branch.is_none() || self.staged_indices.is_some() {
+            return None;
+        }
+        let (cache, key) = self.query_listing_cache()?;
+        let listing = cache.get_resident_with_key(&key).await?;
+        (!listing.retry_derivation).then(|| listing.indices.clone())
+    }
+
+    /// Provide a complete named-branch listing for synchronous vector selection.
+    pub(crate) async fn resident_vector_planning_indices(
+        &self,
+    ) -> Result<Option<Arc<Vec<IndexMetadata>>>> {
+        let Some(indices) = self.complete_resident_named_index_listing().await else {
+            return Ok(None);
+        };
+        // Validate after the probe. A loader may have started under an old
+        // branch generation, and the cache lookup itself can suspend.
+        self.table_view()
+            .ensure_branch_exists_for_index_read()
+            .await?;
+        Ok(Some(indices))
+    }
+
+    /// Re-probe after a file-based metric open, which may have suspended or
+    /// refreshed the listing. Coverage reuse consumes only this guarded view.
+    pub(crate) async fn resident_vector_segments_for_coverage(
+        &self,
+        name: &str,
+    ) -> Result<Option<Vec<IndexMetadata>>> {
+        if !self.table_state.is_stored_manifest(&self.manifest)
+            || self.manifest.uses_stable_row_ids()
+        {
+            return Ok(None);
+        }
+        let Some(indices) = self.complete_resident_named_index_listing().await else {
+            return Ok(None);
+        };
+        if indices
+            .iter()
+            .any(|segment| segment.name == FRAG_REUSE_INDEX_NAME)
+        {
+            return Ok(None);
+        }
+        let segments: Vec<_> = indices
+            .iter()
+            .filter(|segment| segment.name == name)
+            .collect();
+        if segments.is_empty()
+            || !segments.iter().all(|segment| {
+                segment.index_details.is_some() && segment_has_vector_details(segment)
+            })
+        {
+            return Ok(None);
+        }
+        self.table_view()
+            .ensure_branch_exists_for_index_read()
+            .await?;
+        Ok(Some(segments.into_iter().cloned().collect()))
+    }
+
+    /// Resolve an automatic vector choice and indicate whether the unscoped
+    /// coverage calculation can use this exact guarded listing.
+    pub(crate) async fn vector_segments_for_planning(
+        &self,
+        name: &str,
+        allow_coverage_reuse: bool,
+    ) -> Result<(Vec<IndexMetadata>, bool)> {
+        if !allow_coverage_reuse
+            || self.manifest.branch.is_none()
+            || self.manifest_location().e_tag.is_some()
+            || self.manifest.uses_stable_row_ids()
+            || self.staged_indices.is_some()
+        {
+            #[cfg(test)]
+            if let Ok(race) = CHOSEN_ZONE_COVERAGE_RACE.try_with(Clone::clone) {
+                // The preceding candidate scan may already have cached this
+                // zone proof. Force a read only in the chosen-name lookup.
+                self.index_cache.clear().await;
+                race.armed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok((self.load_indices_by_name(name).await?, false));
+        }
+
+        let view = self.table_view();
+        view.ensure_branch_exists_for_index_read().await?;
+        let table = view.to_table();
+        // The raw loader validates the named branch after storage reads.
+        // Gate reuse before derivation, which can perform more asynchronous
+        // reads even when it ultimately returns a complete listing.
+        let raw = table.load_index_metadata().await?;
+        let can_reuse = raw.iter().all(|segment| {
+            segment.name != FRAG_REUSE_INDEX_NAME
+                && !needs_vector_details_inference(segment, self.schema())
+                && (segment.name != name || segment_has_vector_details(segment))
+        });
+        let indices = if can_reuse {
+            raw
+        } else {
+            let hook = crate::io::commit::LanceCommitHook::new(self.session.clone());
+            lance_table_runtime::commit::load_all_indices_from_metadata(&table, raw, Some(&hook))
+                .await?
+        };
+        let listing = self.derive_index_listing(indices).await?;
+        let segments = self
+            .index_segments_by_name_from_listing(&listing.indices, name)
+            .await?;
+        Ok((segments, can_reuse && listing.unverifiable.is_empty()))
+    }
+
+    pub(crate) async fn index_segments_by_name_from_listing(
+        &self,
+        indices: &[IndexMetadata],
+        name: &str,
+    ) -> Result<Vec<IndexMetadata>> {
+        let mut segments: Vec<_> = indices
+            .iter()
+            .filter(|idx| idx.name == name)
+            .cloned()
+            .collect();
+        self.verify_fts_coverage(&mut segments).await?;
+        Ok(segments)
+    }
+
     pub(super) fn query_listing_cache(
         &self,
     ) -> Option<(Cow<'_, LanceCache>, QueryIndexListingKey<'_>)> {
@@ -966,6 +1106,23 @@ impl Dataset {
         self.index_cache
             .get_or_insert_with_key(key, || async {
                 let store = LanceIndexStore::from_dataset_for_existing(self, index).await?;
+                #[cfg(test)]
+                if let Ok(race) = CHOSEN_ZONE_COVERAGE_RACE.try_with(Clone::clone)
+                    && race.armed.swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    race.reached_read.notify_one();
+                    race.resume_read.notified().await;
+                    let loaded = if race.fail_read {
+                        Err(Error::io("injected unrelated zone coverage read failure"))
+                    } else {
+                        read_zone_file_fragments(&store, filename, label).await
+                    };
+                    race.completed.store(
+                        if loaded.is_ok() { 1 } else { 2 },
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    return loaded.map(CachedZoneStoredFragments);
+                }
                 Ok(CachedZoneStoredFragments(
                     read_zone_file_fragments(&store, filename, label).await?,
                 ))
@@ -2610,15 +2767,9 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexMetadata>> {
-        let mut segments: Vec<_> = self
-            .load_indices()
-            .await?
-            .iter()
-            .filter(|idx| idx.name == name)
-            .cloned()
-            .collect();
-        self.verify_fts_coverage(&mut segments).await?;
-        Ok(segments)
+        let indices = self.load_indices().await?;
+        self.index_segments_by_name_from_listing(&indices, name)
+            .await
     }
 
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
@@ -2634,6 +2785,11 @@ impl DatasetIndexExt for Dataset {
                 .iter()
                 .any(|idx| needs_vector_details_inference(idx, self.schema()));
             let listing = self.derive_index_listing(indices).await?;
+            #[cfg(test)]
+            if let Ok((derived, resume)) = QUERY_LISTING_DERIVED.try_with(Clone::clone) {
+                derived.notify_one();
+                resume.notified().await;
+            }
             Ok(QueryIndexListing {
                 indices: listing.indices,
                 retry_derivation: retry_inference || !listing.unverifiable.is_empty(),
@@ -2642,9 +2798,23 @@ impl DatasetIndexExt for Dataset {
         let Some((cache, derived_key)) = self.query_listing_cache() else {
             return Ok(derive().await?.indices);
         };
-        let (listing, was_cached) = cache
-            .get_or_insert_with_key_hit(derived_key, derive)
-            .await?;
+        let load = cache.get_or_insert_with_key_hit(derived_key, derive);
+        #[cfg(test)]
+        let load = async {
+            if let Ok(waiting) = QUERY_LISTING_LOAD_PENDING.try_with(Clone::clone) {
+                let mut load = std::pin::pin!(load);
+                return std::future::poll_fn(|cx| {
+                    let result = std::future::Future::poll(load.as_mut(), cx);
+                    if result.is_pending() {
+                        waiting.notify_one();
+                    }
+                    result
+                })
+                .await;
+            }
+            load.await
+        };
+        let (listing, was_cached) = load.await?;
         if was_cached && listing.retry_derivation {
             let refreshed = Arc::new(derive().await?);
             cache.insert_with_key(&derived_key, refreshed.clone()).await;
