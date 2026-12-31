@@ -147,7 +147,7 @@ async fn rewrite_blob_columns(
     if fields.is_empty() {
         return Ok(updated);
     }
-    for fragment in source.get_fragments() {
+    for fragment in source.load_file_fragments().await? {
         // Neither deleted slots nor values shadowed by overlays participate
         // in the live-row copy. Rewrite them out of the clone's active files.
         let has_blob_overlay = fragment.metadata().overlays.iter().any(|overlay| {
@@ -172,7 +172,8 @@ async fn rewrite_blob_columns(
         let mut projection = columns.clone();
         projection.push(ROW_ADDR);
         let destination_fragment = target
-            .get_fragment(fragment.id())
+            .load_file_fragment(fragment.id())
+            .await?
             .ok_or_else(|| Error::internal("Managed rewrite target fragment is missing"))?;
         let mut updater = destination_fragment
             .updater_with_version(
