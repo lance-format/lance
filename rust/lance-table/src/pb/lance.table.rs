@@ -287,9 +287,10 @@ pub struct DataOverlayFile {
     /// ReplaceOverlays preserves the maximum input version, even on retry.
     ///
     /// This drives two orderings:
-    ///   * Versus index builds: if this value exceeds a segment's `dataset_version`,
-    ///     rows covered by the overlay on fields the segment depends on must be
-    ///     excluded from its results. See the Data Overlay Files specification.
+    ///   * Versus index builds: an index whose `dataset_version` >= this value
+    ///     already incorporates this overlay. Otherwise the overlay's covered cells
+    ///     are excluded from index results for the affected fields and re-evaluated
+    ///     against their current values (see the Data Overlay Files specification).
     ///   * Versus other overlays: when two overlays cover the same (offset, field),
     ///     the one with the higher `committed_version` wins. Overlays that share a
     ///     `committed_version` are ordered by their position in

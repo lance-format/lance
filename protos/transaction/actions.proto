@@ -20,7 +20,7 @@ package lance.transaction;
  * Reading is fail-closed: an action this build does not recognize aborts the
  * load rather than being skipped. Writing is opt-in, for the reason below.
  *
- * COMPATIBILITY. Readers supporting the manifest's features can open the table,
+ * COMPATIBILITY. Any reader can open a table version carrying one of these,
  * since the inline transaction is in a manifest field older readers ignore
  * (#9482). Lance before v14.0.0 fails only when it decodes the transaction
  * itself, to read history or to check a concurrent commit for conflicts.
@@ -49,7 +49,7 @@ package lance.transaction;
  *    the keys a merge-insert inserted (`AssertUniqueKeys`) or the cells an
  *    update read (`AssertCellsUnchanged`).
  *
- * 5. For actions with `data_unchanged`, `true` asserts the action changes no
+ * 5. `data_unchanged` is per action. `true` asserts the action changes no
  *    row's values: the rows it adds, removes, or rebinds are the same
  *    logical rows with the same values before and after (e.g. compaction
  *    moving rows, re-encoding a column file). CDC readers emit rows only
@@ -470,28 +470,22 @@ message AddOverlays {
   bool data_unchanged = 3;
 }
 
-/*
- * Replace a contiguous run of overlays without changing any cell value or
- * row version. Every action in the same CompositeOperation must be a
- * ReplaceOverlays targeting a distinct fragment. This applies across all
- * steps, including after squashing transactions.
- */
+// Merge consecutive overlays in place without changing cell values or row versions.
 message ReplaceOverlays {
   // The fragment must exist at the transaction's read version.
   uint64 fragment_id = 1;
-  // Zero-based position in the fragment's oldest-first overlay list.
-  uint32 start = 2;
-  /* At least two entries in list order. On replay, the same run must still
-   * occupy this position with the same live field mappings and coverage.
-   * The read snapshot supplies the mappings and bitmaps.
+  /* At least two entries in oldest-first order. They must identify a unique
+   * run after preceding actions apply to the read snapshot. On replay the
+   * run may move, but each source must retain its live field mappings and
+   * coverage.
    */
-  repeated Source sources = 3;
+  repeated Source sources = 2;
   /* Required. Each live input field occurs exactly once, with the union of
    * its covered offsets and the last value for each cell. No other fields
-   * are allowed. `committed_version` must equal the maximum input version,
-   * even on retry. Any base_id must name a base present at the read version.
+   * are allowed. Apply ignores the supplied committed_version and sets it
+   * to the maximum source version. Any base_id must exist at the read version.
    */
-  lance.table.DataOverlayFile replacement = 4;
+  lance.table.DataOverlayFile replacement = 3;
 
   message Source {
     // The source overlay's data_file.path as stored in the manifest.

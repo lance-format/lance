@@ -452,8 +452,8 @@ There are four situations to consider:
 4. **A fragment has an updated value in an [overlay file](../table/data_overlay_file.md).**
    This can be detected by checking if any of the fragments in the index's `fragment_bitmap`
    have overlay files. For each overlay whose `committed_version` is greater than the index
-   segment's `dataset_version`, the overlay may carry updates missing from the index,
-   so its covered rows must be excluded from index results. By default, they are re-evaluated
+   segment's `dataset_version`, the overlay carries updated values not reflected in the index,
+   so its covered rows must be excluded from index results. Excluded rows are re-evaluated
    against their current (overlaid) values on the flat path — dropping them without
    re-evaluation would silently lose rows that match under the new value. Exclusion is
    field-aware: only overlays covering a column in the union of the index's `fields` and

@@ -800,29 +800,23 @@ impl ::prost::Name for AddOverlays {
         "/lance.transaction.AddOverlays".into()
     }
 }
-///
-/// Replace a contiguous run of overlays without changing any cell value or
-/// row version. Every action in the same CompositeOperation must be a
-/// ReplaceOverlays targeting a distinct fragment. This applies across all
-/// steps, including after squashing transactions.
+/// Merge consecutive overlays in place without changing cell values or row versions.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReplaceOverlays {
     /// The fragment must exist at the transaction's read version.
     #[prost(uint64, tag = "1")]
     pub fragment_id: u64,
-    /// Zero-based position in the fragment's oldest-first overlay list.
-    #[prost(uint32, tag = "2")]
-    pub start: u32,
-    /// At least two entries in list order. On replay, the same run must still
-    /// occupy this position with the same live field mappings and coverage.
-    /// The read snapshot supplies the mappings and bitmaps.
-    #[prost(message, repeated, tag = "3")]
+    /// At least two entries in oldest-first order. They must identify a unique
+    /// run after preceding actions apply to the read snapshot. On replay the
+    /// run may move, but each source must retain its live field mappings and
+    /// coverage.
+    #[prost(message, repeated, tag = "2")]
     pub sources: ::prost::alloc::vec::Vec<replace_overlays::Source>,
     /// Required. Each live input field occurs exactly once, with the union of
     /// its covered offsets and the last value for each cell. No other fields
-    /// are allowed. `committed_version` must equal the maximum input version,
-    /// even on retry. Any base_id must name a base present at the read version.
-    #[prost(message, optional, tag = "4")]
+    /// are allowed. Apply ignores the supplied committed_version and sets it
+    /// to the maximum source version. Any base_id must exist at the read version.
+    #[prost(message, optional, tag = "3")]
     pub replacement: ::core::option::Option<crate::format::pb::DataOverlayFile>,
 }
 /// Nested message and enum types in `ReplaceOverlays`.

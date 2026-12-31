@@ -119,9 +119,11 @@ A [replacement](transaction.md#replacing-overlays) retains the maximum
 This single value drives every ordering decision:
 
 - **Overlay vs. overlay** (read precedence): higher `committed_version` wins.
-- **Overlay vs. index** (query correctness): an overlay contributes to an
-  index segment's [exclusion set](#index-integration) only if
-  `committed_version > segment.dataset_version`.
+- **Overlay vs. index** (query correctness): an index records the
+  `dataset_version` it was built from. An index whose `dataset_version >=
+  committed_version` already incorporates the overlay. An overlay whose
+  `committed_version > index.dataset_version` is newer than the index and its
+  cells must be excluded from index results and re-evaluated.
 - **Scheduler signal**: the gap between an overlay's `committed_version` and an
   index's `dataset_version`, or between an overlay and the base, is a staleness
   measure the compaction scheduler can use.
@@ -142,50 +144,48 @@ Building an index over a fragment that has overlays does **not** require droppin
 the fragment from the index's coverage. The fragment stays indexed, and the query
 path reconciles overlays at query time using an **exclusion set**.
 
-For each fragment covered by an index segment, the exclusion set is the union
-of the coverage bitmaps for all fields `F` across overlays whose
-`committed_version > segment.dataset_version`. The exclusion is **field-aware**:
-an overlay that touches only unrelated columns excludes no rows.
+The exclusion set for an index on field `F` is the union of the coverage bitmaps,
+restricted to field `F`, of every overlay whose `committed_version >
+index.dataset_version`. The exclusion is **field-aware**: an overlay that touches
+only unrelated columns does not exclude anything from the index on `F`.
 
-`F` ranges over the union of the segment's `fields` and `covering_fields`,
-including their ancestors and descendants
+`F` here ranges over the union of the index's `fields` and `covering_fields`
 (see [Serving carried columns](../index/index.md#serving-carried-columns)).
 An overlay updating a merely-carried column leaves the keyed value correct while
 making the carried value stale, so it must exclude those rows just the same.
-Readers may expand the exclusion set to the entire fragment.
 
 The query then proceeds as:
 
 1. Run the index search as usual, producing candidate rows.
 2. Remove any candidate in the exclusion set. (Its indexed value may be stale.)
-3. **Re-evaluate** every visible row in the set, including rows the index did
-   not return, against its current values on the flat path. For a scalar predicate
+3. **Re-evaluate** the excluded rows against their current values — the same flat
+   path already used for the unindexed tail of fragments. For a scalar predicate
    this re-applies the filter; for a vector query it re-scores the row's current
    vector. Rows that still match are added back to the result.
 
 Step 3 is what makes exclusion correct rather than merely safe: removing a row
 from index candidates without re-evaluating it would silently drop a row that
-should match under its new value. Scalar filters always require this step.
-Vector, full-text and MinHash searches may skip it only when the caller
-explicitly restricts the search to indexed rows, at the cost of recall.
+should match under its new value.
 
-An appended overlay's `committed_version` exceeds the `dataset_version` of any
-pre-existing index segment, so the affected rows enter its exclusion set.
-[Compaction](#compaction) must preserve these exclusions for each segment
-that continues to cover the fragment.
+Exclusion is always *sufficient* because a write changes a cell only by adding an
+overlay, and that overlay's `committed_version` — the version of the commit that
+adds it — necessarily exceeds the `dataset_version` of any pre-existing index. So
+every cell a write changes is guaranteed to fall in that index's exclusion set.
+Compaction must preserve any exclusions still needed by an index
+(see [Compaction](#compaction)).
 
 ## Compaction
 
 Overlays accumulate read cost — every overlay is a bitmap to test, a possible
 file to open, and additional work to interleave values. Compaction bounds that cost in two modes:
 
-- **Overlay → overlay.** Merge a run of overlays into one in place, computing the
+- **Overlay → overlay.** Merge several overlays into fewer, computing the
   post-image per `(offset, field)` by walking the merged overlays newest-first.
   The merged overlay takes the **maximum** `committed_version` of its inputs, so
   if any input exceeds a segment's `dataset_version`, the result does too.
   Taking the union of offsets per field ensures the exclusion set cannot shrink.
-  The run must be **contiguous in the fragment's oldest-first list**, even
-  when versions tie. With overlays at v10, v30, and v50 you cannot merge
+  The merged overlays must be **contiguous in the fragment's oldest-first list**,
+  even when versions tie. With overlays at v10, v30, and v50 you cannot merge
   just v10 and v50, because stamping the result v50 would incorrectly promote
   v10's values above the intervening v30 for any cell v30 also covers. Indexes can
   still be re-used, but they may now need to exclude more rows. This is cheap to

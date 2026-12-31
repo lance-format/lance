@@ -556,8 +556,6 @@ again against the new version, while one that changes data would need new values
 The following operations are retryable conflicts with DataReplacement:
 
 - DataReplacement (only if same field and overlapping fragments)
-- [ReplaceOverlays](#replacing-overlays) (if `data_change` is true or absent
-  and rebasing would change which overlay values DataReplacement supersedes)
 - CreateIndex (only if the field being replaced is being indexed, and `data_change` is not false)
 - Rewrite (only if overlapping fragments)
 - Update (only if it rewrites rows out of a target fragment, or rewrites one of the replaced fields in place)
@@ -661,8 +659,7 @@ same id, name, or path.
 
 !!! note "Readers before v14.0.0 fail on a `CompositeOperation`"
 
-    A reader that supports the manifest's features, including
-    [overlays](data_overlay_file.md) when present, can scan a table committed as a
+    Any reader can open and scan a table version committed as a
     `CompositeOperation`: the inline transaction lives in manifest field 23,
     which older readers ignore
     ([#9482](https://github.com/lance-format/lance/pull/9482), v14.0.0). A
@@ -725,7 +722,7 @@ this has no other visible effect within the operation, and a fragment can claim
 a reserved id only from an earlier commit's reservation. `ResetTable` discards
 objects but never rewinds the id counters.
 
-Where defined, `data_unchanged` defaults to false. `true` asserts the action
+`data_unchanged` is per action and defaults to false. `true` asserts the action
 changes no row's values: the rows it adds, removes, or rebinds are the same
 logical rows with the same values before and after, as when compaction moves
 rows or a column file is re-encoded. Change-data-capture readers emit rows only
@@ -753,56 +750,45 @@ that of the tombstone it re-binds.
 
 `ReplaceOverlays` merges a contiguous run of at least two
 [overlays](data_overlay_file.md#compaction) on a committed fragment into one.
-The `CompositeOperation` may contain only `ReplaceOverlays` actions, at most
-one per fragment across all steps, even after squashing. Each run can then
-be validated independently against the transaction's read snapshot.
+After the preceding actions apply to the read snapshot, `sources` must match
+exactly one run, oldest first, by path, optional `base_id` and effective
+`committed_version`.
 
-At the read version and on every commit attempt, `sources` must match the run
-at the zero-based `start` in the fragment's oldest-first list. Match each entry
-by path, optional base id and effective version, in order. A field is live if
-its id is nonnegative and present in the schema. The live field mappings and
-coverage must match those at the read version. A missing fragment, a shifted
-run or a change to any of these inputs conflicts with the entire operation.
+On replay, apply the preceding actions to the new snapshot. The run may move,
+but `sources` must still match it uniquely and each source must retain its
+live field mappings and coverage.
 
+A field is live if its id is nonnegative and present in the schema.
 The replacement must list each live input field id exactly once and no others.
-For each field, its coverage must equal the union of the input offsets for
-that field. The writer takes the last value in the run for each
-`(physical offset, field id)`, including explicit nulls and values at deleted
-offsets. Any `base_id` must exist at the read version. Apply rejects a missing
-replacement, invalid fields or coverage, or a `committed_version` other than
-the maximum input version, even on retry.
+For each field, take the union of covered physical offsets and the last
+value in the run at each offset, including explicit nulls and values at
+deleted offsets. Preserve the run's effect on ancestor struct validity at
+each offset, even when different overlays cover different children. Any
+`base_id` must exist at the read version.
 
-The replacement takes the run's position. All other entries stay unchanged
-and in order. The source files remain intact for older snapshots. The action
-preserves base files, row addresses, deletion files, row ids and row versions
-and produces no change-data-capture events.
+Apply ignores the supplied `replacement.committed_version` and sets it to the
+maximum effective version of the matched sources, even on retry.
+The replacement takes the run's position. All other overlays, including
+concurrent appends, stay unchanged and in order.
+
+The source files remain intact for older snapshots. The action preserves
+base files, row addresses, deletion files, row ids and row versions and
+produces no change-data-capture events.
 
 #### Concurrent writes and index builds
 
-An overlay append can commit in either order with `ReplaceOverlays`. Appended
-entries stay after the replacement. A [DataReplacement](#datareplacement)
-with `data_change` false can also rebase because it supersedes no overlays.
-If a column write commits first and tombstones an input field, the source
-check above rejects the replacement even if the path and version still match.
+When rebasing over one or more `ReplaceOverlays` actions, a pending write
+must supersede exactly the overlay values it would have superseded without
+those replacements. This applies to each cell, including nested fields.
+If the writer cannot preserve that result, it must return a
+[retryable conflict](#terminology).
 
-If `ReplaceOverlays` commits first, a pending `DataReplacement` or
-`TombstoneFieldData` that changes values must supersede the same overlay
-values as it would without compaction, including for nested fields. When
-the input versions span the writer's original read version
-(`min <= read_version < max`), return a [retryable conflict](#terminology)
-if rebasing cannot preserve that boundary.
+For example, merging a v10 overlay on `x` with a v11 overlay covering only
+`y` gives the merged overlay version 11. If a writer replacing `x` from v10 keeps
+the entire merged overlay, the old `x` value shadows the new base value.
 
-For example, a column replacement reads version 10 and replaces field `x`.
-Overlay A covers `x` at version 10 and B covers only `y` at version 11.
-Merging them gives both fields effective version 11. Keeping the entire
-merged overlay would let A's old value shadow the new base value of `x`.
-
-`ReplaceOverlays` preserves index coverage. Writers may conservatively reject
-a replacement and must treat a segment without a `fragment_bitmap` as
-potentially covering the fragment. No segment's
-[exclusion set](data_overlay_file.md#index-integration) may shrink in either
-commit order. A concurrent index build that commits later must preserve those
-exclusions, omit the affected coverage or fail.
+`ReplaceOverlays` preserves index coverage and cannot shrink any segment's
+[exclusion set](data_overlay_file.md#compaction).
 
 ### Fragment Reuse History
 
@@ -874,9 +860,10 @@ fields) conflicts with it, because a reader cannot tell from the metadata that
 the indexed values changed. Removing a whole fragment does not conflict with
 that requirement. Like a deletion or an overlay, a removal is visible in the
 metadata: a segment naming a removed fragment either reaches its rows through
-the fragment reuse history or loses that coverage.
-
-A data file written into a committed fragment still
+the fragment reuse history or loses that coverage. So neither a removal nor a
+compaction conflicts with building an index, whether or not the compaction
+records a transition, and this does not depend on what else the removing
+operation contains. A data file written into a committed fragment still
 conflicts with that fragment's removal, which destroys the written cells, and
 an `AdjustIndexCoverage` still requires each committed fragment it adds to
 exist.
@@ -898,8 +885,8 @@ same cells both land and the newer wins, an overlay and a re-encode of its
 column both land, and fragment reuse transitions with disjoint sources both
 append to the history. Without
 assertions this is snapshot isolation: concurrent writers that each read a
-value the other overwrites can both commit. A writer deriving new logical
-values must declare its input reads with `AssertCellsUnchanged`. For example,
+value the other overwrites can both commit. A writer whose values depend on
+what it read must declare the read with `AssertCellsUnchanged`. For example,
 `UPDATE t SET a = b` and `UPDATE t SET b = a` from the same snapshot write
 disjoint columns, so without assertions both commit and the columns end up
 swapped, which neither serial order produces (either leaves them equal); each
@@ -912,25 +899,24 @@ table whose latest version was written this way needs no knowledge of the
 feature. Readers are affected in two places:
 
 - A reader that decodes the transaction itself — reading the transaction
-  history, or checking a concurrent commit for conflicts — must reject the
-  entire `CompositeOperation` if it cannot interpret an action such as
-  `ReplaceOverlays`. An unknown top-level operation remains readable and
-  conflicts with every transaction.
+  history, or checking a concurrent commit for conflicts — sees an operation it
+  does not recognize. Implementations must reject it rather than treat it as a
+  no-op, so that a concurrent V2 commit aborts an in-flight commit instead of
+  being silently skipped.
 - Transactions are usually inlined into the manifest. Opening a table never
   requires decoding them (see
   [Inline Transaction Sections](#inline-transaction-sections)), so an
   undecodable inline `CompositeOperation` does not prevent reading data.
 
 Conflict resolution between two `CompositeOperation`s is computed from the
-actions themselves. For a concurrent named operation, compare its effects and
-preconditions with those of the actions. A writer may rebase only if it can
-preserve both transactions' effects and preconditions.
+actions themselves. Between a `CompositeOperation` and any named operation it
+fails closed: the commit is rejected as a conflict rather than compared.
 
 ## Conflict Resolution
 
 ### Terminology
 
-A writer checks for conflicts with commits after the transaction's read version.
+When concurrent transactions attempt to commit against the same read version, Lance employs conflict resolution to determine whether the transactions can coexist.
 Three outcomes are possible:
 
 - **Rebasable**: The transaction can be modified to incorporate concurrent changes while preserving its semantic intent.

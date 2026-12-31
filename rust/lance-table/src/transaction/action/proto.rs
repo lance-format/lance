@@ -582,7 +582,6 @@ mod tests {
         };
         let replace = pb_actions::ReplaceOverlays {
             fragment_id: 6,
-            start: 1,
             sources: vec![
                 Source {
                     path: "first.lance".into(),
