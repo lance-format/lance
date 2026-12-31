@@ -974,7 +974,7 @@ impl Scanner {
         } else if let Some(fragments) = self
             .fragments
             .as_ref()
-            .filter(|fragments| *fragments != dataset_fragments.as_ref())
+            .filter(|fragments| *fragments != dataset_fragments)
         {
             // The node applies the dataset's deletion files, not the list's, and has to
             // skip the index rows of every other fragment, which can be most of the index.

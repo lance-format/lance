@@ -350,7 +350,7 @@ impl Scanner {
             None => dataset.table_view().current_fragment_bitmap().into_owned(),
             Some(fragments) => {
                 let mut scope = RoaringBitmap::new();
-                for fragment in fragments {
+                for fragment in fragments.iter() {
                     let current = dataset.find_fragment(fragment.id).ok_or_else(|| {
                         Error::invalid_input(format!(
                             "cannot plan splits: with_fragments names fragment_id={}, which is \

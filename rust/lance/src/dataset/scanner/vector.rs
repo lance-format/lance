@@ -417,10 +417,7 @@ impl Scanner {
                         } else if !self.fast_search {
                             // `fast_search` skips the flat scan. The estimate uses manifest row
                             // counts (no I/O) and ignores filters, so it is approximate.
-                            let searched_fragments = self
-                                .fragments
-                                .as_deref()
-                                .unwrap_or(self.dataset.fragments().as_slice());
+                            let searched_fragments = self.load_target_fragments().await?;
                             let num_rows: u64 = searched_fragments
                                 .iter()
                                 .filter_map(Fragment::num_rows)
@@ -519,7 +516,7 @@ impl Scanner {
             // These stale rows are blocked from ANN results via the prefilter and re-scored
             // on the targeted flat path below — only the specific stale rows, not the whole
             // fragment, so sparse overlays incur near-zero overhead.
-            let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
+            let stale_rows = self.overlay_stale_vector_rows(&index_segments).await?;
             if self.is_batch_nearest {
                 let mixed = !fallback_fragments.is_empty();
                 if self
@@ -758,7 +755,7 @@ impl Scanner {
                     filter_plan,
                     vector_scan_projection,
                     /*include_deleted_rows=*/ true,
-                    self.fragments.clone().map(Arc::new),
+                    self.fragments.clone(),
                     None,
                     /*is_prefilter= */ true,
                     None,
