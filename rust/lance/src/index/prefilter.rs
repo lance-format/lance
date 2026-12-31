@@ -490,26 +490,23 @@ impl DatasetPreFilter {
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
     ) -> Result<Arc<RowAddrMask>> {
-        let mut fragment_rows = stream::iter(
-            dataset
-                .get_fragments()
-                .into_iter()
-                .filter(|fragment| fragments.contains(fragment.id() as u32)),
-        )
-        .map(|fragment| async move {
-            let id = fragment.id() as u32;
-            // Bound every fragment by its physical row count. Even undeleted
-            // fragments can later intersect with a block filter or overlay;
-            // Full - Partial would expand the entire u32 offset domain.
-            let num_rows = fragment.physical_rows().await?;
-            let mut live_rows = RoaringBitmap::new();
-            live_rows.insert_range(0..num_rows as u32);
-            if let Some(deletions) = fragment.get_deletion_vector().await? {
-                live_rows -= &RoaringBitmap::from(deletions.as_ref());
-            }
-            Ok::<_, crate::Error>((id, live_rows))
-        })
-        .buffer_unordered(dataset.table_state.storage.io_parallelism());
+        let ids: Vec<u32> = fragments.iter().collect();
+        let fragments = dataset.load_file_fragments_by_ids(&ids, false).await?;
+        let mut fragment_rows = stream::iter(fragments)
+            .map(|fragment| async move {
+                let id = fragment.id() as u32;
+                // Bound every fragment by its physical row count. Even undeleted
+                // fragments can later intersect with a block filter or overlay;
+                // Full - Partial would expand the entire u32 offset domain.
+                let num_rows = fragment.physical_rows().await?;
+                let mut live_rows = RoaringBitmap::new();
+                live_rows.insert_range(0..num_rows as u32);
+                if let Some(deletions) = fragment.get_deletion_vector().await? {
+                    live_rows -= &RoaringBitmap::from(deletions.as_ref());
+                }
+                Ok::<_, crate::Error>((id, live_rows))
+            })
+            .buffer_unordered(dataset.table_state.storage.io_parallelism());
         let mut allowed = RowAddrTreeMap::new();
         while let Some((id, rows)) = fragment_rows.try_next().await? {
             allowed.insert_bitmap(id, rows);
@@ -546,12 +543,16 @@ impl DatasetPreFilter {
                 .io_parallelism()
                 .clamp(1, MAX_VISIBILITY_BATCH_FRAGMENTS);
 
-            let mut frags = dataset_clone.get_fragments().into_iter().filter(|f| {
-                restrict_for_load
-                    .as_ref()
-                    .map(|allow| allow.contains(f.id() as u32))
-                    .unwrap_or(true)
-            });
+            let frags = match restrict_for_load.as_ref() {
+                Some(allow) => {
+                    let ids: Vec<u32> = allow.iter().collect();
+                    dataset_clone
+                        .load_file_fragments_by_ids(&ids, false)
+                        .await?
+                }
+                None => dataset_clone.load_file_fragments().await?,
+            };
+            let mut frags = frags.into_iter();
 
             let mut builder = RowIdMapBuilder::new();
             let mut scratch = Vec::new();
