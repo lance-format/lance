@@ -1354,6 +1354,14 @@ same inside an explicit transaction: a no-op stages no pending write.</p>
 <p>Maintenance statements accept either:
 - A dataset path string literal (for example <code>'path/to/dataset.lance'</code>)
 - An attached Lance table name (for example <code>ns.main.my_table</code>)</p>
+<p>For maintenance statements, if normal name resolution finds an attached Lance
+table, a string such as <code>'maint.main.t'</code> or <code>'docs'</code> selects that table;
+otherwise it falls back to opening a dataset path. Use an explicit path such as
+<code>'./docs'</code> or <code>'./docs.lance'</code> to target a relative directory even when an
+attached Lance table shares the name. This differs from index DDL
+(<code>SHOW INDEXES ON '...'</code>), where string literals always open a dataset path. An
+unreadable directory table earlier in the search path stops maintenance instead
+of redirecting to another table.</p>
 <p>In a read-only transaction, you can use <code>SHOW MAINTENANCE</code> and preview
 <code>OPTIMIZE</code> or <code>VACUUM LANCE</code> with <code>dry_run = true</code> on an attached table.
 Running cleanup requires autocommit. Compacting files, optimizing indexes
