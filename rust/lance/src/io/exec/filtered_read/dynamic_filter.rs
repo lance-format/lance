@@ -742,16 +742,16 @@ struct PrunerRefreshState {
 /// [`Self::fragment_may_match`] polls [`DynamicFilterTracker::changed`] under a short-lived
 /// synchronous lock (always dropped before any `.await`) and lazily reuses cached
 /// `PruningIndices` metadata across generation updates.
-pub(super) fn non_manifest_fragment_bitmap(
+pub(super) async fn non_manifest_fragment_bitmap(
     dataset: &Dataset,
     explicit_fragments: Option<&[Fragment]>,
-) -> RoaringBitmap {
+) -> Result<RoaringBitmap> {
     let mut unverified = RoaringBitmap::new();
     let Some(fragments) = explicit_fragments else {
-        return unverified;
+        return Ok(unverified);
     };
-    let current_fragments: HashMap<u64, &Fragment> = dataset
-        .fragments()
+    let current_fragments = dataset.load_all_fragments().await?;
+    let current_fragments: HashMap<u64, &Fragment> = current_fragments
         .iter()
         .map(|fragment| (fragment.id, fragment))
         .collect();
@@ -766,7 +766,7 @@ pub(super) fn non_manifest_fragment_bitmap(
             unverified.insert(fragment.id as u32);
         }
     }
-    unverified
+    Ok(unverified)
 }
 
 pub(super) struct DynamicFragmentPruner {
@@ -786,7 +786,7 @@ pub(super) struct DynamicFragmentPruner {
 impl DynamicFragmentPruner {
     /// Construct a pruner and return `(pruner, is_watching)`.
     /// Subscribes to [`DynamicFilterTracking::classify`] before any snapshot is taken.
-    pub(super) fn new(
+    pub(super) async fn new(
         dataset: Arc<Dataset>,
         output_schema: SchemaRef,
         conjunction: Arc<dyn PhysicalExpr>,
@@ -794,10 +794,10 @@ impl DynamicFragmentPruner {
         ignored_scalar_index_names: Arc<HashSet<String>>,
         explicit_fragments: Option<&[Fragment]>,
         opened_indices: OpenedScalarIndexCache,
-    ) -> (Self, bool) {
+    ) -> Result<(Self, bool)> {
         let dataset_schema = Arc::new(ArrowSchema::from(dataset.schema()));
         let non_manifest_fragments =
-            non_manifest_fragment_bitmap(dataset.as_ref(), explicit_fragments);
+            non_manifest_fragment_bitmap(dataset.as_ref(), explicit_fragments).await?;
         let tracking = DynamicFilterTracking::classify(&conjunction);
         let tracker = match tracking {
             DynamicFilterTracking::Watching(tracker) => Some(tracker),
@@ -819,7 +819,7 @@ impl DynamicFragmentPruner {
                 pruning_cache: None,
             }),
         };
-        (pruner, is_watching)
+        Ok((pruner, is_watching))
     }
 
     async fn evaluate_current_snapshot(

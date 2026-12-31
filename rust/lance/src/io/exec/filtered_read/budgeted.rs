@@ -1694,37 +1694,31 @@ impl RowStreamRead {
         scan: &ScanBudget,
         preferred_fragment_id: Option<u32>,
     ) -> Option<(u64, ReadEstimates)> {
-        let preferred = preferred_fragment_id.and_then(|frag_id| {
-            let descriptor = self.scoped_fragment_descriptor(frag_id)?;
-            let rows = descriptor.physical_rows.unwrap_or(0) as u64;
+        let non_empty = |fragment: &Fragment| {
+            let rows = fragment.physical_rows.unwrap_or(0) as u64;
             (rows > 0).then(|| {
                 (
-                    FileFragment::new(self.dataset.clone(), descriptor.clone()),
+                    FileFragment::new(self.dataset.clone(), fragment.clone()),
                     rows,
                 )
             })
-        });
-        let scoped = || {
-            self.source
-                .read_options
-                .fragments
-                .as_ref()?
-                .iter()
-                .find_map(|meta| {
-                    let rows = meta.physical_rows.unwrap_or(0) as u64;
-                    (rows > 0)
-                        .then(|| (FileFragment::new(self.dataset.clone(), meta.clone()), rows))
-                })
         };
-        let (fragment, physical_rows) = preferred.or_else(scoped).or_else(|| {
-            self.dataset
-                .get_fragments()
-                .into_iter()
-                .find_map(|fragment| {
-                    let rows = fragment.metadata().physical_rows.unwrap_or(0) as u64;
-                    (rows > 0).then_some((fragment, rows))
-                })
-        })?;
+        let preferred =
+            preferred_fragment_id.and_then(|id| non_empty(self.scoped_fragment_descriptor(id)?));
+        let scoped = || {
+            let fragments = self.source.read_options.fragments.as_ref()?;
+            fragments.iter().find_map(non_empty)
+        };
+        let (fragment, physical_rows) = match preferred.or_else(scoped) {
+            Some(found) => found,
+            None => match self.dataset.load_all_fragments().await {
+                Ok(fragments) => fragments.iter().find_map(non_empty)?,
+                Err(err) => {
+                    log::debug!("Row-stream initial estimate skipped: {err}");
+                    return None;
+                }
+            },
+        };
         let schema = crate::dataset::blob::blob_v2_descriptor_schema(
             &self.source.read_options.projection.to_bare_schema(),
         );
@@ -1758,23 +1752,17 @@ impl RowStreamRead {
     ) -> DataFusionResult<PreparedBatchRead> {
         let keys = self.key_array(slice, "input")?;
         let (internal_plan, options) = self.plan_batch(keys).await?;
-        let fragment_count = self
-            .source
-            .read_options
-            .fragments
-            .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments())
-            .len();
+        let fragment_count = self.source.read_options.fragments.as_ref().map_or_else(
+            || self.dataset.count_fragments(),
+            |fragments| fragments.len(),
+        );
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
-        let fragment_descriptors = options
-            .fragments
-            .clone()
-            .unwrap_or_else(|| self.dataset.fragments().clone());
+        let fragments = options.load_fragments(&self.dataset).await?;
         let output_schema =
             options.with_fragment_id_schema(scan_output_schema(&options.projection, false));
         let mut scoped_fragments = FilteredReadStream::plan_to_scoped_fragments(
             &internal_plan,
-            &fragment_descriptors,
+            &fragments,
             &self.dataset,
             &options,
             self.scan_scheduler.clone(),

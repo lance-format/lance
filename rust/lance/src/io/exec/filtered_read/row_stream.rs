@@ -2064,7 +2064,9 @@ impl RowStreamRead {
             )]);
         }
         let (internal_plan, options) = self.plan_batch(self.key_array(&batch, "input")?).await?;
-        let read = self.planned_read(internal_plan, options, batch_index)?;
+        let read = self
+            .planned_read(internal_plan, options, batch_index)
+            .await?;
         let output_schema = read.output_schema.clone();
         let read_batches = read.collect_all(decode_parallelism).await?;
         drop(read);
@@ -2952,7 +2954,7 @@ impl RowStreamRead {
         }
 
         let (plan, options) = self.plan_batch(keys).await?;
-        let read = self.planned_read(plan, options, batch_index)?;
+        let read = self.planned_read(plan, options, batch_index).await?;
         let carried = batch.project_by_schema(self.carried_schema.as_ref())?;
         let budget = self
             .source
