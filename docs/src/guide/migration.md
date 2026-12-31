@@ -61,6 +61,11 @@ To recover, upgrade the writers, then rebuild the index with its original option
   To keep the previous behavior, call `.use_index_join(false)` on the Rust
   staged merge builder before executing the merge.
 
+* If your Rust code sets every field in a `lance_index::pb::VectorIndexDetails`
+  struct literal, add `coarse_routing_identity: None` to keep the previous
+  behavior. This new optional field identifies IVF segments that can share
+  partition selection. You don't need to rebuild existing vector indices.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
