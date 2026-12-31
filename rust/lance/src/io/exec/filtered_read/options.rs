@@ -121,7 +121,7 @@ fn validity_leaf(field: &Field) -> Option<String> {
 
 /// Top-level names of the projected fields, listing a partially projected
 /// nested field by the paths of its projected leaves.
-pub(super) fn projected_column_names(projection: &Projection) -> Vec<String> {
+pub fn projected_column_names(projection: &Projection) -> Vec<String> {
     fn leaf_count(field: &Field) -> usize {
         if field.children.is_empty() {
             1
@@ -169,6 +169,11 @@ pub struct FilteredReadOptions {
     pub(super) scoped_io_stats: Option<Arc<dyn IoStatsRecorder>>,
     /// A terminal ranked page may attach columns in storage or completion order.
     pub(crate) unordered_row_stream: bool,
+    /// Whether `index_input` is an explicitly cost-gated, reconstructible scalar-index
+    /// prefilter eligible for post-evaluation working-set fallback in `FilteredReadExec`.
+    /// Must remain `false` for literal external masks (`with_row_id_prefilter`) and
+    /// `ScalarIndexPolicy::RequireFull`.
+    pub(crate) scalar_index_cost_gated: bool,
     /// Upper bound on already selected, reorderable search hits, when known.
     pub(crate) selected_page_rows: Option<usize>,
     #[cfg(test)]
@@ -291,6 +296,7 @@ impl FilteredReadOptions {
         Self {
             scoped_io_stats: None,
             unordered_row_stream: false,
+            scalar_index_cost_gated: false,
             selected_page_rows: None,
             #[cfg(test)]
             decode_probe: None,

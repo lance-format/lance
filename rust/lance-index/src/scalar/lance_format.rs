@@ -214,30 +214,57 @@ fn legacy_array_encoding_uncompressed_bound(
     }
 }
 
+fn legacy_plain_binary_buffers(
+    encoding: &lance_encoding::format::pb::ArrayEncoding,
+) -> Option<(u64, usize, usize, u64)> {
+    let ArrayEncoding::Binary(bin) = encoding.array_encoding.as_ref()? else {
+        return None;
+    };
+    let idx_flat = unwrap_legacy_no_nulls_flat(bin.indices.as_deref()?)?;
+    let bytes_flat = unwrap_legacy_no_nulls_flat(bin.bytes.as_deref()?)?;
+    if !matches!(idx_flat.bits_per_value, 32 | 64) || bytes_flat.bits_per_value != 8 {
+        return None;
+    }
+    let idx_buf = idx_flat.buffer.as_ref()?;
+    let bytes_buf = bytes_flat.buffer.as_ref()?;
+    if idx_buf.buffer_type != BufferType::Page as i32
+        || bytes_buf.buffer_type != BufferType::Page as i32
+    {
+        return None;
+    }
+    Some((
+        idx_flat.bits_per_value,
+        idx_buf.buffer_index as usize,
+        bytes_buf.buffer_index as usize,
+        bin.null_adjustment,
+    ))
+}
+
 fn legacy_flat_binary_encoding(
     encoding: &lance_encoding::format::pb::ArrayEncoding,
 ) -> Option<(u64, usize, u64)> {
     match encoding.array_encoding.as_ref()? {
-        ArrayEncoding::Binary(bin) => {
-            let idx_flat = unwrap_legacy_no_nulls_flat(bin.indices.as_deref()?)?;
-            let bytes_flat = unwrap_legacy_no_nulls_flat(bin.bytes.as_deref()?)?;
-            if !matches!(idx_flat.bits_per_value, 32 | 64) || bytes_flat.bits_per_value != 8 {
-                return None;
-            }
-            let buf = idx_flat.buffer.as_ref()?;
-            if buf.buffer_type != BufferType::Page as i32 {
-                return None;
-            }
-            Some((
-                idx_flat.bits_per_value,
-                buf.buffer_index as usize,
-                bin.null_adjustment,
-            ))
+        ArrayEncoding::Binary(_) => {
+            let (bits, idx_buf, _, null_adj) = legacy_plain_binary_buffers(encoding)?;
+            Some((bits, idx_buf, null_adj))
         }
         ArrayEncoding::Nullable(nullable) => match nullable.nullability.as_ref()? {
             Nullability::NoNulls(nn) => legacy_flat_binary_encoding(nn.values.as_deref()?),
             Nullability::SomeNulls(sn) => legacy_flat_binary_encoding(sn.values.as_deref()?),
             Nullability::AllNulls(_) => None,
+        },
+        _ => None,
+    }
+}
+
+fn legacy_no_nulls_binary_buffers(
+    encoding: &lance_encoding::format::pb::ArrayEncoding,
+) -> Option<(u64, usize, usize, u64)> {
+    match encoding.array_encoding.as_ref()? {
+        ArrayEncoding::Binary(_) => legacy_plain_binary_buffers(encoding),
+        ArrayEncoding::Nullable(nullable) => match nullable.nullability.as_ref()? {
+            Nullability::NoNulls(nn) => legacy_no_nulls_binary_buffers(nn.values.as_deref()?),
+            Nullability::SomeNulls(_) | Nullability::AllNulls(_) => None,
         },
         _ => None,
     }
@@ -2530,7 +2557,91 @@ impl OpenedIndexFile {
             .collect()
     }
 
-    fn binary_pages(&self, column: &str) -> Option<&[PageInfo]> {
+    pub(super) fn file_size_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Current(reader) => reader.file_size_bytes(),
+            Self::Other(reader) => reader.file_size_bytes(),
+        }
+    }
+
+    /// Returns `(index_pos, index_bytes, index_width, has_leading_zero, null_adjustment)`
+    /// for reading per-row posting byte sizes without touching any bitmap payload bytes.
+    /// Supports both V2.1/V2.2 `FullZipLayout` (Buffer 1 has `num_rows + 1` offsets)
+    /// and V2.0 `Legacy` flat Binary (indices buffer has `num_rows` end offsets).
+    pub(super) fn posting_offset_buffer(page: &PageInfo) -> Option<(u64, u64, u64, bool, u64)> {
+        match &page.encoding {
+            PageEncoding::Structural(layout) => {
+                let Layout::FullZipLayout(layout) = layout.layout.as_ref()? else {
+                    return None;
+                };
+                if u64::from(layout.num_items) != page.num_rows
+                    || layout.num_visible_items != layout.num_items
+                {
+                    return None;
+                }
+                let [_, (index_pos, index_bytes)] = page.buffer_offsets_and_sizes.as_ref() else {
+                    return None;
+                };
+                let entries = page.num_rows.checked_add(1)?;
+                if *index_bytes % entries != 0 {
+                    return None;
+                }
+                let index_width = *index_bytes / entries;
+                if !matches!(index_width, 1 | 2 | 4 | 8) {
+                    return None;
+                }
+                Some((*index_pos, *index_bytes, index_width, true, 0))
+            }
+            PageEncoding::Legacy(enc) => {
+                let (bits_per_offset, idx_buf_idx, null_adjustment) =
+                    legacy_flat_binary_encoding(enc)?;
+                let &(index_pos, index_bytes) = page.buffer_offsets_and_sizes.get(idx_buf_idx)?;
+                let index_width = bits_per_offset / 8;
+                let expected_bytes = page.num_rows.checked_mul(index_width)?;
+                if expected_bytes == 0 || index_bytes < expected_bytes {
+                    return None;
+                }
+                Some((
+                    index_pos,
+                    expected_bytes,
+                    index_width,
+                    false,
+                    null_adjustment,
+                ))
+            }
+            PageEncoding::Planar(_) => None,
+        }
+    }
+
+    /// Returns direct Buffer 0 payload coordinates for a plain, uncompressed
+    /// binary posting page (either V2.0 legacy flat Binary or V2.1/V2.2 plain
+    /// variable-width FullZip), allowing point reads to reuse cached Buffer 1
+    /// offsets without a duplicate Buffer 1 GET.
+    pub(super) fn direct_posting_buffer(page: &PageInfo) -> Option<DirectPostingBuffer> {
+        match &page.encoding {
+            PageEncoding::Structural(_) => {
+                plain_full_zip_index_bytes(page)?;
+                let &[(data_pos, data_bytes), _] = page.buffer_offsets_and_sizes.as_ref() else {
+                    return None;
+                };
+                Some(DirectPostingBuffer::FullZipLenPrefixed32 {
+                    data_pos,
+                    data_bytes,
+                })
+            }
+            PageEncoding::Legacy(enc) => {
+                let (_, _, bytes_buf_idx, _) = legacy_no_nulls_binary_buffers(enc)?;
+                let &(data_pos, data_bytes) = page.buffer_offsets_and_sizes.get(bytes_buf_idx)?;
+                Some(DirectPostingBuffer::LegacyRaw {
+                    data_pos,
+                    data_bytes,
+                })
+            }
+            PageEncoding::Planar(_) => None,
+        }
+    }
+
+    pub(super) fn binary_pages(&self, column: &str) -> Option<&[PageInfo]> {
         let Self::Current(reader) = self else {
             return None;
         };
@@ -2547,6 +2658,34 @@ impl OpenedIndexFile {
             .column_infos
             .get(*column_index as usize)?;
         Some(&column.page_infos)
+    }
+}
+
+/// Direct Buffer 0 payload coordinates for a plain, uncompressed binary
+/// posting page whose per-row offsets are decoded from Buffer 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectPostingBuffer {
+    /// V2.0 legacy flat Binary: slice `data_pos + start .. data_pos + end` is
+    /// raw uncompressed bitmap bytes (no length prefix).
+    LegacyRaw { data_pos: u64, data_bytes: u64 },
+    /// V2.1/V2.2 plain variable-width FullZip (`BitsPerOffset(32)`, no rep/def
+    /// bits, no inner compression): slice begins with a 4-byte LE `u32` length
+    /// prefix followed by the raw bitmap bytes.
+    FullZipLenPrefixed32 { data_pos: u64, data_bytes: u64 },
+}
+
+impl DirectPostingBuffer {
+    pub(super) fn data_pos_and_bytes(self) -> (u64, u64) {
+        match self {
+            Self::LegacyRaw {
+                data_pos,
+                data_bytes,
+            }
+            | Self::FullZipLenPrefixed32 {
+                data_pos,
+                data_bytes,
+            } => (data_pos, data_bytes),
+        }
     }
 }
 
@@ -3400,6 +3539,40 @@ impl LanceIndexStore {
 
     pub(super) async fn open_bitmap_postings(&self, name: &str) -> Result<OpenedIndexFile> {
         self.open_index_file_inner(name, None, false).await
+    }
+
+    pub(super) fn recorded_file_size(&self, name: &str) -> Option<u64> {
+        self.file_sizes.get(name).copied()
+    }
+
+    pub(super) fn has_payload_read_budget(&self) -> bool {
+        self.payload_read_budget.is_some()
+    }
+
+    pub(super) async fn read_file_range(
+        &self,
+        name: &str,
+        range: Range<u64>,
+        known_file_size: Option<u64>,
+    ) -> Result<Bytes> {
+        let path = self.index_file_path(name)?;
+        let reader = if let Some(size) = known_file_size
+            .or_else(|| self.file_sizes.get(name).copied())
+            .filter(|&s| s > 0)
+        {
+            self.storage.open_with_size_u64(&path, size).await?
+        } else {
+            self.storage.open(&path).await?
+        };
+        let file = self
+            .scheduler
+            .open_reader(reader.into())
+            .with_priority(self.io_priority);
+        let file = match active_index_io_stats() {
+            Some(stats) => file.with_io_stats(stats),
+            None => file,
+        };
+        file.submit_single(range, 0).await
     }
 
     pub(crate) fn might_have_file(&self, name: &str) -> bool {
