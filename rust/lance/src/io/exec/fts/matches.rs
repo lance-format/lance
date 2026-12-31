@@ -265,7 +265,7 @@ pub(super) async fn stable_row_id_lookup_for_fragments(
     // across another read or sharing it with a scorer.
     let loads = stream::iter(fragments)
         .map(|id| async move {
-            let Some(fragment) = dataset.get_fragment(id as usize) else {
+            let Some(fragment) = dataset.load_file_fragment(id as usize).await? else {
                 return Result::Ok(None);
             };
             let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;

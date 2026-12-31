@@ -255,32 +255,32 @@ pub(crate) struct ScopedScalarIndexLoader<'a> {
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
-    pub(crate) fn for_expr(
+    pub(crate) async fn for_expr(
         expr: &ScalarIndexExpr,
         dataset: &'a Dataset,
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
-    ) -> Self {
-        Self::for_expr_with_cache(expr, dataset, fragments, segment_uuids, None)
+    ) -> Result<Self> {
+        Self::for_expr_with_cache(expr, dataset, fragments, segment_uuids, None).await
     }
 
-    pub(crate) fn for_expr_with_cache(
+    pub(crate) async fn for_expr_with_cache(
         expr: &ScalarIndexExpr,
         dataset: &'a Dataset,
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
         opened_cache: Option<&'a OpenedScalarIndexCache>,
-    ) -> Self {
-        let leaf_fragments = fragments.filter(|scope| {
-            *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
-        });
-        Self {
+    ) -> Result<Self> {
+        let live = dataset.load_fragment_bitmap().await?;
+        let leaf_fragments =
+            fragments.filter(|scope| *scope != live.as_ref() && !Self::contains_negation(expr));
+        Ok(Self {
             dataset,
             fragments,
             segment_uuids,
             leaf_fragments,
             opened_cache,
-        }
+        })
     }
 
     // NOT can turn leaf hits into exclusions outside the fragment scope.
@@ -690,7 +690,8 @@ impl ScalarIndexExec {
                             fragments,
                             segment_uuids,
                             opened_cache,
-                        );
+                        )
+                        .await?;
                         expr.evaluate_prefilter_with_exactness(&loader, &metrics)
                             .await?
                     }
@@ -786,7 +787,8 @@ impl ScalarIndexExec {
                         fragments,
                         segment_uuids,
                         opened_cache,
-                    );
+                    )
+                    .await?;
                     expr.evaluate(&loader, &metrics).await?
                 }
             }
@@ -1046,8 +1048,6 @@ type FragmentFilterEntry = (u64, Option<Arc<DeletionVector>>);
 struct AddressFilterState {
     dataset: Arc<Dataset>,
     fragment_bitmap: RoaringBitmap,
-    /// Live manifest fragments keyed by fragment_id (last descriptor wins).
-    live_fragments: HashMap<u32, Fragment>,
     /// Lazily loaded `(trusted_physical_rows, deletion_vector)` per touched
     /// fragment, reused across batches within one `MapIndexExec` stream.
     fragment_cache: tokio::sync::Mutex<HashMap<u32, FragmentFilterEntry>>,
@@ -1060,15 +1060,9 @@ impl AddressFilterState {
         fragment_bitmap: RoaringBitmap,
         overlay_block: Option<RowAddrMask>,
     ) -> Self {
-        let live_fragments = dataset
-            .fragments()
-            .iter()
-            .map(|frag| (frag.id as u32, frag.clone()))
-            .collect();
         Self {
             dataset,
             fragment_bitmap,
-            live_fragments,
             fragment_cache: tokio::sync::Mutex::new(HashMap::new()),
             overlay_block,
         }
@@ -1085,7 +1079,7 @@ impl AddressFilterState {
             for &frag_id in fragment_ids {
                 if let Some(entry) = cache.get(&frag_id) {
                     resolved.insert(frag_id, entry.clone());
-                } else if self.live_fragments.contains_key(&frag_id) {
+                } else {
                     missing.push(frag_id);
                 }
             }
@@ -1093,12 +1087,17 @@ impl AddressFilterState {
         if missing.is_empty() {
             return Ok(resolved);
         }
+        let ids: Vec<u64> = missing.iter().copied().map(u64::from).collect();
+        let fragments: Vec<(u32, Fragment)> = missing
+            .into_iter()
+            .zip(self.dataset.load_fragments(&ids).await?)
+            .filter_map(|(frag_id, frag)| Some((frag_id, frag?.into_owned())))
+            .collect();
         let has_writer_version = self.dataset.manifest.writer_version.is_some();
         let io_parallelism = self.dataset.table_state.storage.io_parallelism();
-        let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(missing)
-            .map(|frag_id| {
+        let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(fragments)
+            .map(|(frag_id, frag)| {
                 let dataset = self.dataset.clone();
-                let frag = self.live_fragments[&frag_id].clone();
                 async move {
                     let file_fragment = FileFragment::new(dataset, frag.clone());
                     let physical_rows = match (has_writer_version, frag.physical_rows) {
@@ -1187,10 +1186,11 @@ impl AddressFilterState {
     }
 
     async fn filter_mask(&self, mask: RowAddrMask) -> Result<RowAddrTreeMap> {
+        let live = self.dataset.load_fragment_bitmap().await?;
         let can_fast_path = match &mask {
             RowAddrMask::AllowList(rows) => !rows.iter().any(|(frag_id, sel)| {
                 self.fragment_bitmap.contains(*frag_id)
-                    && self.live_fragments.contains_key(frag_id)
+                    && live.contains(*frag_id)
                     && matches!(sel, RowAddrSelection::Full)
             }),
             RowAddrMask::BlockList(_) => false,
@@ -1204,8 +1204,7 @@ impl AddressFilterState {
                 .iter()
                 .map(|(&frag_id, _)| frag_id)
                 .filter(|frag_id| {
-                    self.fragment_bitmap.contains(*frag_id)
-                        && self.live_fragments.contains_key(frag_id)
+                    self.fragment_bitmap.contains(*frag_id) && live.contains(*frag_id)
                 })
                 .collect();
             rows.retain_fragments(kept);
@@ -1243,7 +1242,7 @@ impl AddressFilterState {
         let covered_live: Vec<u32> = self
             .fragment_bitmap
             .iter()
-            .filter(|frag_id| self.live_fragments.contains_key(frag_id))
+            .filter(|frag_id| live.contains(*frag_id))
             .collect();
         if covered_live.is_empty() {
             return Ok(RowAddrTreeMap::new());
@@ -1991,7 +1990,8 @@ impl MaterializeIndexExec {
             dataset.as_ref(),
             None,
             segment_uuids.as_deref(),
-        );
+        )
+        .await?;
         let needs_recheck = expr.needs_recheck();
         // This node's contract is a list of row ids (`row_ids_for_mask` below
         // treats the combined mask's values as such), matching `prefilter`'s
@@ -3379,7 +3379,9 @@ mod tests {
             &dataset,
             Some(dataset.fragment_bitmap().as_ref()),
             None,
-        );
+        )
+        .await
+        .unwrap();
         let full_loaded = full_scope_loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -3392,7 +3394,9 @@ mod tests {
         );
 
         // Exercise a loader configured to clip leaf masks to the target fragment.
-        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None);
+        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None)
+            .await
+            .unwrap();
         let scoped_loaded = loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
