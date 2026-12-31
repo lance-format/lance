@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use jni::JNIEnv;
-use jni::objects::{JIntArray, JLongArray, JMap, JObject, JString, JValue, JValueGen};
+use jni::objects::{JIntArray, JLongArray, JMap, JObject, JString, JValue, JValueGen, TypeArray};
 
 use crate::error::Result;
 
@@ -202,7 +202,25 @@ where
     import_vec_to_rust(env, &list_obj, extractor)
 }
 
+// Bound each JNI scratch array to 64 KiB of ints or 128 KiB of longs.
+pub(crate) const NUMERIC_BATCH_SIZE: usize = 16_384;
 pub(crate) const JNI_COLLECTIONS: &str = "org/lance/JniCollections";
+
+/// Bind both Java descriptors to the primitive array type used for region copies.
+pub(crate) trait NumericElement: TypeArray + Default + 'static {
+    const UNBOX: (&'static str, &'static str);
+    const BOX: (&'static str, &'static str);
+}
+
+impl NumericElement for i32 {
+    const UNBOX: (&'static str, &'static str) = ("unboxInts", "(Ljava/util/Iterator;[IIZ)Z");
+    const BOX: (&'static str, &'static str) = ("boxInts", "(Ljava/util/List;[II)V");
+}
+
+impl NumericElement for i64 {
+    const UNBOX: (&'static str, &'static str) = ("unboxLongs", "(Ljava/util/Iterator;[JIZ)Z");
+    const BOX: (&'static str, &'static str) = ("boxLongs", "(Ljava/util/List;[JI)V");
+}
 
 pub struct JLance<T>(pub T);
 
@@ -349,12 +367,5 @@ impl FromJObjectWithEnv<Vec<u32>> for JLongArray<'_> {
     fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<Vec<u32>> {
         let ret: Vec<i64> = self.extract_object(env)?;
         Ok(ret.into_iter().map(|val| val as u32).collect())
-    }
-}
-
-impl FromJObjectWithEnv<i32> for JObject<'_> {
-    fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<i32> {
-        let ret = env.call_method(self, "intValue", "()I", &[])?.i()?;
-        Ok(ret)
     }
 }
