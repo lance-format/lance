@@ -183,11 +183,16 @@ where
     import_vec_to_rust(env, &list_obj, extractor)
 }
 
+pub(crate) const JNI_COLLECTIONS: &str = "org/lance/JniCollections";
+
 pub struct JLance<T>(pub T);
 
 impl IntoJava for JLance<Vec<i32>> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let arr = env.new_int_array(self.0.len() as i32)?;
+        let len = i32::try_from(self.0.len()).map_err(|_| {
+            crate::error::Error::runtime_error("Array exceeds Java capacity".into())
+        })?;
+        let arr = env.new_int_array(len)?;
         env.set_int_array_region(&arr, 0, &self.0)?;
         Ok(arr.into())
     }
@@ -195,7 +200,10 @@ impl IntoJava for JLance<Vec<i32>> {
 
 impl IntoJava for JLance<Vec<u32>> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let arr = env.new_long_array(self.0.len() as i32)?;
+        let len = i32::try_from(self.0.len()).map_err(|_| {
+            crate::error::Error::runtime_error("Array exceeds Java capacity".into())
+        })?;
+        let arr = env.new_long_array(len)?;
         let res: Vec<i64> = self.0.iter().map(|val| *val as i64).collect();
         env.set_long_array_region(&arr, 0, &res)?;
         Ok(arr.into())
@@ -204,7 +212,10 @@ impl IntoJava for JLance<Vec<u32>> {
 
 impl IntoJava for JLance<Vec<i64>> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let arr = env.new_long_array(self.0.len() as i32)?;
+        let len = i32::try_from(self.0.len()).map_err(|_| {
+            crate::error::Error::runtime_error("Array exceeds Java capacity".into())
+        })?;
+        let arr = env.new_long_array(len)?;
         env.set_long_array_region(&arr, 0, &self.0)?;
         Ok(arr.into())
     }
@@ -300,11 +311,18 @@ impl FromJObjectWithEnv<Vec<i32>> for JIntArray<'_> {
     }
 }
 
-impl FromJObjectWithEnv<Vec<u32>> for JLongArray<'_> {
-    fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<Vec<u32>> {
+impl FromJObjectWithEnv<Vec<i64>> for JLongArray<'_> {
+    fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<Vec<i64>> {
         let len = env.get_array_length(self)?;
         let mut ret: Vec<i64> = vec![0; len as usize];
         env.get_long_array_region(self, 0, ret.as_mut_slice())?;
+        Ok(ret)
+    }
+}
+
+impl FromJObjectWithEnv<Vec<u32>> for JLongArray<'_> {
+    fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<Vec<u32>> {
+        let ret: Vec<i64> = self.extract_object(env)?;
         Ok(ret.into_iter().map(|val| val as u32).collect())
     }
 }
