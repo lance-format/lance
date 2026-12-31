@@ -1785,6 +1785,29 @@ mod tests {
         ]))
     }
 
+    #[test]
+    fn test_logical_size_counts_view_payload_window_once() {
+        // The payload is a window of a much larger allocation, as in a decoded
+        // IPC message. Only the window counts, not the allocation's capacity.
+        let message = arrow::buffer::Buffer::from(vec![b'x'; 64 * 1024]);
+        let payload = message.slice_with_length(1024, 200);
+        let mut builder = arrow_array::builder::StringViewBuilder::new();
+        let block = builder.append_block(payload);
+        builder.try_append_view(block, 0, 100).unwrap();
+        builder.try_append_view(block, 100, 100).unwrap();
+        let views = Arc::new(builder.finish()) as ArrayRef;
+        let nested = Arc::new(StructArray::new(
+            vec![Arc::new(Field::new("v", DataType::Utf8View, false))].into(),
+            vec![Arc::clone(&views)],
+            None,
+        )) as ArrayRef;
+
+        for column in [views, nested] {
+            let batch = RecordBatch::try_from_iter([("c", column)]).unwrap();
+            assert_eq!(batch_logical_memory_size(&batch), 2 * 16 + 200);
+        }
+    }
+
     fn make_sort_plan(batches: Vec<RecordBatch>, max_input_bytes: usize) -> Arc<dyn ExecutionPlan> {
         let schema = batches[0].schema();
         let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
