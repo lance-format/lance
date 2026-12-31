@@ -210,6 +210,8 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
     /// The default implementation uses put_if_not_exists and put_if_exists to
     /// implement a staging-based workflow. Implementations that can write directly
     /// (e.g., namespace-backed stores) should override this method.
+    /// Return [`Error::CommitConflict`] only when another writer claimed the
+    /// version; preserve other failures so callers can distinguish them from contention.
     #[allow(clippy::too_many_arguments)]
     async fn put(
         &self,
@@ -326,6 +328,9 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
     }
 
     /// Put the manifest path for a given base_uri and version, should fail if the version already exists.
+    ///
+    /// Return [`Error::CommitConflict`] when the version already exists.
+    /// Other errors retain their original type and source.
     ///
     /// The generic staging workflow always passes `None` for `e_tag`. The
     /// parameter remains part of the trait for compatibility with stores that
@@ -700,6 +705,12 @@ impl ExternalManifestCommitHandler {
 
 #[async_trait]
 impl CommitHandler for ExternalManifestCommitHandler {
+    fn propagate_commit_error_after_success(&self) -> bool {
+        // The external store can commit a reservation before its response is lost.
+        // Readback proving that our transaction landed is authoritative.
+        false
+    }
+
     fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
         self.external_manifest_store.version_tag_resolver()
     }
@@ -1370,14 +1381,19 @@ impl ExternalManifestCommitHandler {
             .await;
         if matches!(&recorded_location, Ok(location) if location.path != *staging_path) {
             delete_staging(storage, staging_path, "losing").await;
-            return CommitError::CommitConflict;
+        } else {
+            warn!(
+                "External manifest commit for version {} failed; retaining staging manifest \
+                 '{}' until the commit outcome is resolved: {}",
+                version, staging_path, error
+            );
         }
-        warn!(
-            "External manifest commit for version {} failed; retaining staging manifest \
-             '{}' until the commit outcome is resolved: {}",
-            version, staging_path, error
-        );
-        CommitError::CommitConflict
+        // A different recorded path determines staging cleanup, but does not
+        // turn an unrelated store failure into a retryable conflict.
+        match error {
+            Error::CommitConflict { .. } => CommitError::CommitConflict,
+            error => CommitError::OtherError(error),
+        }
     }
 }
 
@@ -2062,6 +2078,63 @@ mod tests {
         assert_eq!(resolved.e_tag, final_meta.e_tag);
     }
 
+    #[rstest::rstest]
+    #[case::invalid_input(Error::invalid_input("bad request"))]
+    #[case::not_supported(Error::not_supported("unsupported commit"))]
+    #[case::permission_denied(Error::io_source(Box::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "forbidden"
+    ))))]
+    #[case::transport(Error::io("response lost"))]
+    #[case::conflict(Error::commit_conflict_source(1, "version exists".into()))]
+    #[tokio::test]
+    async fn test_store_error_classification_is_independent_of_staging_cleanup(
+        #[case] error: Error,
+        #[values(None, Some(false), Some(true))] recorded_is_ours: Option<bool>,
+    ) {
+        let external_store = Arc::new(TestExternalManifestStore::new(false));
+        let handler = ExternalManifestCommitHandler {
+            external_manifest_store: external_store.clone(),
+        };
+        let storage = Storage::memory();
+        let base_path = Path::from("dataset");
+        let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
+        let staging_path = make_staging_manifest_path(&final_path).unwrap();
+        storage
+            .put_payload(&staging_path, PutPayload::from_static(b"manifest"))
+            .await
+            .unwrap();
+        if let Some(is_ours) = recorded_is_ours {
+            let recorded_path = if is_ours { &staging_path } else { &final_path };
+            external_store
+                .put_if_not_exists("dataset", 1, recorded_path.as_ref(), 8, None)
+                .await
+                .unwrap();
+        }
+
+        let is_conflict = matches!(error, Error::CommitConflict { .. });
+        let error_kind = std::mem::discriminant(&error);
+        let message = error.to_string();
+        let result = handler
+            .lose_or_retain(&base_path, 1, &staging_path, &storage, error)
+            .await;
+        match result {
+            CommitError::CommitConflict => assert!(is_conflict, "lost original error: {message}"),
+            CommitError::OtherError(error) => {
+                assert!(!is_conflict, "{error}");
+                assert_eq!(std::mem::discriminant(&error), error_kind);
+                assert_eq!(error.to_string(), message);
+                assert!(std::error::Error::source(&error).is_some());
+            }
+        }
+        if recorded_is_ours == Some(false) {
+            let error = storage.stat(&staging_path).await.unwrap_err();
+            assert!(matches!(error, StorageError::NotFound { .. }), "{error}");
+        } else {
+            storage.stat(&staging_path).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn test_lost_external_store_response_retains_staging_manifest() {
         let external_store = Arc::new(TestExternalManifestStore::new(true));
@@ -2084,7 +2157,12 @@ mod tests {
             )
             .await
             .expect_err("the simulated response loss must be surfaced");
-        assert!(matches!(commit_error, CommitError::CommitConflict));
+        assert!(
+            matches!(commit_error, CommitError::OtherError(Error::IO { .. })),
+            "{commit_error:?}"
+        );
+        assert!(format!("{commit_error:?}").contains("simulated lost external-store response"));
+        assert!(!handler.propagate_commit_error_after_success());
 
         let staging_path = Path::from(external_store.get("dataset", 1).await.unwrap());
         storage.stat(&staging_path).await.unwrap();
@@ -2248,7 +2326,11 @@ mod tests {
             )
             .await
             .expect_err("the simulated copy failure must be surfaced");
-        assert!(matches!(commit_error, CommitError::CommitConflict));
+        assert!(
+            matches!(commit_error, CommitError::OtherError(_)),
+            "{commit_error:?}"
+        );
+        assert!(format!("{commit_error:?}").contains("simulated copy failure"));
         assert!(
             !fail_next_copy.load(Ordering::SeqCst),
             "the one-shot copy failure must be consumed"
@@ -2311,6 +2393,7 @@ mod tests {
     struct IdentifiedStore {
         rows: Mutex<HashMap<u64, (String, u64, String)>>,
         next_identity: AtomicUsize,
+        next_reservation_error: Mutex<Option<Error>>,
         hold_next_reservation: AtomicBool,
         reservation_held: Notify,
         release_reservation: Notify,
@@ -2487,6 +2570,9 @@ mod tests {
             size: u64,
             predecessor: &PredecessorIdentity,
         ) -> Result<Reservation> {
+            if let Some(error) = self.next_reservation_error.lock().unwrap().take() {
+                return Err(error);
+            }
             if self.hold_next_reservation.swap(false, Ordering::SeqCst) {
                 self.reservation_held.notify_one();
                 self.release_reservation.notified().await;
@@ -2665,6 +2751,37 @@ mod tests {
         assert_eq!(
             versions_dir_files(&storage, &base_path).await,
             v2_names(&[1])
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::invalid_input(Error::invalid_input("bad predecessor request"))]
+    #[case::not_supported(Error::not_supported("unsupported reservation"))]
+    #[tokio::test]
+    async fn test_conditioned_commit_preserves_store_errors(
+        #[case] error: Error,
+        #[values(false, true)] is_taken: bool,
+    ) {
+        let store = Arc::new(IdentifiedStore::default());
+        let (handler, storage, base_path, predecessor) = identified_fixture(&store).await;
+        if is_taken {
+            store
+                .put_if_not_exists("dataset", 2, &v2_path(2), 1, None)
+                .await
+                .unwrap();
+        }
+        let message = error.to_string();
+        *store.next_reservation_error.lock().unwrap() = Some(error);
+        let error = commit_after_v2(&handler, &storage, &base_path, &predecessor)
+            .await
+            .unwrap_err();
+        let CommitError::OtherError(error) = error else {
+            panic!("store failure was misclassified as a conflict");
+        };
+        assert_eq!(error.to_string(), message);
+        assert_eq!(
+            versions_dir_files(&storage, &base_path).await.len(),
+            if is_taken { 1 } else { 2 }
         );
     }
 

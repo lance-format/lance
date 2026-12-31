@@ -11,8 +11,8 @@ use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::RequestId;
 use aws_sdk_dynamodb::operation::{
-    get_item::builders::GetItemFluentBuilder, put_item::builders::PutItemFluentBuilder,
-    query::builders::QueryFluentBuilder,
+    get_item::builders::GetItemFluentBuilder, put_item::PutItemError,
+    put_item::builders::PutItemFluentBuilder, query::builders::QueryFluentBuilder,
 };
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, DeleteRequest, KeyType, WriteRequest,
@@ -91,6 +91,17 @@ where
             );
             Error::from(WrappedSdkError(err))
         })
+    }
+}
+
+fn classify_reservation_error(error: SdkError<PutItemError>, version: u64) -> Error {
+    if error
+        .as_service_error()
+        .is_some_and(PutItemError::is_conditional_check_failed_exception)
+    {
+        Error::commit_conflict_source(version, Box::new(WrappedSdkError(error)))
+    } else {
+        Error::from(WrappedSdkError(error))
     }
 }
 
@@ -630,7 +641,7 @@ impl ExternalManifestStore for DynamoDBExternalManifestStore {
             ))
             .send()
             .await
-            .wrap_err()?;
+            .map_err(|error| classify_reservation_error(error, version))?;
 
         Ok(())
     }
@@ -699,7 +710,57 @@ impl ExternalManifestStore for DynamoDBExternalManifestStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_sdk_dynamodb::config::http::HttpResponse;
     use aws_sdk_dynamodb::types::ScalarAttributeType;
+    use aws_sdk_dynamodb::types::error::{
+        ConditionalCheckFailedException, ResourceNotFoundException,
+    };
+
+    #[rstest::rstest]
+    #[case::conflict(
+        PutItemError::ConditionalCheckFailedException(
+            ConditionalCheckFailedException::builder().message("version exists").build()
+        ), true
+    )]
+    #[case::missing_table(
+        PutItemError::ResourceNotFoundException(
+            ResourceNotFoundException::builder().message("table missing").build()
+        ), false
+    )]
+    fn test_reservation_service_error(
+        #[case] service_error: PutItemError,
+        #[case] is_conflict: bool,
+    ) {
+        let response = HttpResponse::new(400.try_into().unwrap(), "".into());
+        let error =
+            classify_reservation_error(SdkError::service_error(service_error, response), 42);
+        if is_conflict {
+            assert!(
+                matches!(error, Error::CommitConflict { version: 42, .. }),
+                "{error}"
+            );
+        } else {
+            assert!(matches!(error, Error::IO { .. }), "{error}");
+        }
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(
+            source
+                .downcast_ref::<WrappedSdkError<PutItemError>>()
+                .is_some()
+        );
+        assert!(error.to_string().contains("WrappedSdkError"), "{error}");
+    }
+
+    #[test]
+    fn test_reservation_transport_error() {
+        let error = classify_reservation_error(SdkError::timeout_error("response lost"), 42);
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        let source = std::error::Error::source(&error).unwrap();
+        let wrapped = source
+            .downcast_ref::<WrappedSdkError<PutItemError>>()
+            .unwrap();
+        assert!(matches!(wrapped.0, SdkError::TimeoutError(_)));
+    }
 
     fn attr(name: &str, ty: ScalarAttributeType) -> AttributeDefinition {
         AttributeDefinition::builder()

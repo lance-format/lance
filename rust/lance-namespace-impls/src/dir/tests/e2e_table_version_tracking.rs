@@ -2273,6 +2273,21 @@ async fn test_cleanup_staging_manifest_without_version_record(
         .fail_create_table_version
         .store(false, Ordering::SeqCst);
     assert!(error.is_commit_status_unknown(), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("injected create_table_version failure"),
+        "{error}"
+    );
+    let mut source: &(dyn std::error::Error + 'static) = &error;
+    while let Some(cause) = source.source() {
+        source = cause;
+    }
+    assert!(
+        matches!(source.downcast_ref::<NamespaceError>(), Some(NamespaceError::Internal { message })
+            if message == "injected create_table_version failure"),
+        "original namespace error missing from source chain: {error:?}"
+    );
     assert_eq!(dataset.version().version, 1);
     assert_eq!(
         staging_manifests(&dataset).await,

@@ -860,7 +860,20 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
             ..Default::default()
         };
 
-        let response = self.namespace_client.create_table_version(request).await?;
+        let response = self
+            .namespace_client
+            .create_table_version(request)
+            .await
+            .map_err(|error| {
+                if matches!(&error, Error::Namespace { source, .. }
+                    if matches!(source.downcast_ref::<NamespaceError>(),
+                        Some(NamespaceError::ConcurrentModification { .. })))
+                {
+                    Error::commit_conflict_source(version, Box::new(error))
+                } else {
+                    error
+                }
+            })?;
 
         // Get version info from response
         let version_info = response.version.ok_or_else(|| {
@@ -916,7 +929,9 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lance_namespace::models::{DescribeTableVersionResponse, ListTableVersionsResponse};
+    use lance_namespace::models::{
+        CreateTableVersionResponse, DescribeTableVersionResponse, ListTableVersionsResponse,
+    };
 
     #[rstest::rstest]
     #[case::s3("s3", "root", "aws_session_token")]
@@ -970,9 +985,8 @@ mod tests {
         }
     }
 
-    /// A namespace whose list_table_versions and describe_table_version always
-    /// fail with the configured error, to pin how the store classifies
-    /// failures.
+    /// A namespace whose version operations fail with the configured error,
+    /// to pin how the store classifies failures.
     #[derive(Debug)]
     struct FailingNamespace {
         error: fn() -> lance_core::Error,
@@ -997,6 +1011,13 @@ mod tests {
         ) -> Result<DescribeTableVersionResponse> {
             Err((self.error)())
         }
+
+        async fn create_table_version(
+            &self,
+            _request: CreateTableVersionRequest,
+        ) -> Result<CreateTableVersionResponse> {
+            Err((self.error)())
+        }
     }
 
     fn store_with(error: fn() -> lance_core::Error) -> LanceNamespaceExternalManifestStore {
@@ -1005,6 +1026,50 @@ mod tests {
             vec!["t".to_string()],
             Path::parse("data/t.lance").unwrap(),
         )
+    }
+
+    #[rstest::rstest]
+    #[case::conflict(|| NamespaceError::ConcurrentModification { message: "version exists".into() }.into(), true)]
+    #[case::permission_denied(|| NamespaceError::PermissionDenied { message: "forbidden".into() }.into(), false)]
+    #[case::unauthenticated(|| NamespaceError::Unauthenticated { message: "login required".into() }.into(), false)]
+    #[case::table_not_found(|| NamespaceError::TableNotFound { message: "table missing".into() }.into(), false)]
+    #[case::invalid_input(|| Error::invalid_input("bad request"), false)]
+    #[case::not_supported(|| Error::not_supported("unsupported commit"), false)]
+    #[case::internal(|| NamespaceError::Internal { message: "response lost".into() }.into(), false)]
+    #[tokio::test]
+    async fn test_put_classifies_only_namespace_conflicts(
+        #[case] error: fn() -> Error,
+        #[case] is_conflict: bool,
+    ) {
+        let error_message = error().to_string();
+        let result = store_with(error)
+            .put(
+                &Path::from("data/t.lance"),
+                2,
+                &Path::from("data/t.lance/_versions/staging"),
+                8,
+                None,
+                &Storage::memory(),
+                ManifestNamingScheme::V2,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            matches!(result, Error::CommitConflict { version: 2, .. }),
+            is_conflict,
+            "{result}"
+        );
+        if is_conflict {
+            assert!(result.to_string().contains(&error_message), "{result}");
+            assert!(
+                std::error::Error::source(&result)
+                    .unwrap()
+                    .downcast_ref::<Error>()
+                    .is_some()
+            );
+        } else {
+            assert_eq!(result.to_string(), error_message);
+        }
     }
 
     mod as_of;

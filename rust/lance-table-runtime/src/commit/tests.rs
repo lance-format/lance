@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
@@ -2911,6 +2911,7 @@ async fn external_store_detached_commit_does_not_hijack_head_or_break_rebase() {
     #[derive(Debug, Default)]
     struct ListingStore {
         rows: Mutex<HashMap<u64, (String, u64)>>,
+        lose_next_put_response: AtomicBool,
     }
 
     #[lance_derive::async_trait]
@@ -2965,6 +2966,10 @@ async fn external_store_detached_commit_does_not_hijack_head_or_break_rebase() {
                 return Err(Error::commit_conflict_source(version, "exists".into()));
             }
             rows.insert(version, (path.to_string(), size));
+            drop(rows);
+            if self.lose_next_put_response.swap(false, Ordering::SeqCst) {
+                return Err(Error::io("simulated lost external-store response"));
+            }
             Ok(())
         }
 
@@ -3009,13 +3014,16 @@ async fn external_store_detached_commit_does_not_hijack_head_or_break_rebase() {
     let uri = dir.path().to_str().unwrap().to_string();
     let store = Arc::new(ListingStore::default());
     let handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
-        external_manifest_store: store,
+        external_manifest_store: store.clone(),
     });
     let schema = Schema::try_from(&ArrowSchema::new(vec![
         ArrowField::new("a", DataType::Int32, false),
         ArrowField::new("b", DataType::Int32, true),
     ]))
     .unwrap();
+    // Readback must recover a lost reservation response for create, append,
+    // and detached commits, including tables with multiple fragments.
+    store.lose_next_put_response.store(true, Ordering::SeqCst);
     let v1 = CommitBuilder::new(uri.as_str())
         .with_commit_handler(handler.clone())
         .execute(Transaction::new(
@@ -3031,6 +3039,7 @@ async fn external_store_detached_commit_does_not_hijack_head_or_break_rebase() {
         .await
         .unwrap();
     let tx2 = append_transaction(&v1, "v2.lance", &[1, 2]).await;
+    store.lose_next_put_response.store(true, Ordering::SeqCst);
     let v2 = CommitBuilder::new(Arc::new(v1))
         .with_commit_handler(handler.clone())
         .execute(tx2)
@@ -3038,6 +3047,7 @@ async fn external_store_detached_commit_does_not_hijack_head_or_break_rebase() {
         .unwrap();
     let stale_v2 = Arc::new(v2.clone());
     let det_tx = append_transaction(&v2, "det.lance", &[3]).await;
+    store.lose_next_put_response.store(true, Ordering::SeqCst);
     let detached = CommitBuilder::new(Arc::new(v2))
         .with_detached(true)
         .with_commit_handler(handler.clone())
