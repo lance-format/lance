@@ -469,7 +469,8 @@ pub async fn get_row_id_index_with_cache(
 /// The index is keyed by manifest generation. Only sequences identified by
 /// fragment content can be reused across versions; visibility is rebuilt.
 async fn load_row_id_index(table: &Table, with_deletions: bool) -> Result<RowIdIndex> {
-    load_row_id_index_for_fragments(table, &table.manifest.fragments, with_deletions).await
+    let fragments = table.view().load_all_fragments().await?;
+    load_row_id_index_for_fragments(table, &fragments, with_deletions).await
 }
 
 /// Build a row id index covering only `fragments`, not the whole table.
