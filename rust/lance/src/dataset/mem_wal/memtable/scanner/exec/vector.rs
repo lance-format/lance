@@ -4,6 +4,7 @@
 //! VectorIndexExec - a vector search answered by a memtable index, with MVCC
 //! visibility.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use datafusion::physical_plan::{
 };
 use datafusion_physical_expr::EquivalenceProperties;
 use futures::stream::{self, StreamExt};
+use lance_arrow::interleave_batches;
 use lance_core::{Error, Result};
 
 use super::super::builder::VectorQuery;
@@ -212,90 +214,85 @@ impl VectorIndexExec {
         Ok(results)
     }
 
-    /// Materialize rows from batch store with distance column.
+    /// Materialize rows from batch store preserving `results` ranked order,
+    /// with `_distance` (and optional `_rowid`) appended.
     fn materialize_rows(&self, results: &[(f32, u64)]) -> DataFusionResult<Vec<RecordBatch>> {
         if results.is_empty() {
             return Ok(vec![]);
         }
 
-        // Build batch ranges
-        let mut batch_ranges = Vec::new();
-        let mut current_row = 0usize;
-
-        for stored_batch in self.batch_store.iter() {
-            let batch_start = current_row;
-            let batch_end = current_row + stored_batch.num_rows;
-            batch_ranges.push((batch_start, batch_end));
-            current_row = batch_end;
+        let visible_batches = self.batch_store.visible_batches(self.readable_count);
+        if visible_batches.is_empty() {
+            return Ok(vec![]);
         }
 
-        // Group rows by batch, tracking (row_in_batch, distance, row_position)
-        let mut batches_data: std::collections::HashMap<usize, Vec<(usize, f32, u64)>> =
-            std::collections::HashMap::new();
+        let mut row_indices = Vec::with_capacity(results.len());
+        let mut distances = Vec::with_capacity(results.len());
+        let mut row_positions = Vec::with_capacity(results.len());
+        let mut batch_indices = HashMap::new();
+        let mut projected_batches = Vec::new();
 
         for &(distance, pos) in results {
-            let pos_usize = pos as usize;
-            for (batch_id, &(start, end)) in batch_ranges.iter().enumerate() {
-                if pos_usize >= start && pos_usize < end {
-                    batches_data.entry(batch_id).or_default().push((
-                        pos_usize - start,
-                        distance,
-                        pos,
-                    ));
-                    break;
-                }
+            let batch_id = visible_batches.partition_point(|batch| {
+                batch.row_offset.saturating_add(batch.num_rows as u64) <= pos
+            });
+            let Some(stored) = visible_batches.get(batch_id) else {
+                continue;
+            };
+            let batch_end = stored.row_offset.saturating_add(stored.num_rows as u64);
+            if pos < stored.row_offset || pos >= batch_end {
+                continue;
             }
+
+            let batch_index = match batch_indices.entry(batch_id) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let projected = match &self.projection {
+                        Some(proj_indices) => stored.data.project(proj_indices)?,
+                        None => stored.data.clone(),
+                    };
+                    let batch_index = projected_batches.len();
+                    projected_batches.push(projected);
+                    *entry.insert(batch_index)
+                }
+            };
+
+            row_indices.push((batch_index, (pos - stored.row_offset) as usize));
+            distances.push(distance);
+            row_positions.push(pos);
         }
 
-        let mut all_batches = Vec::new();
+        let Some(first) = projected_batches.first() else {
+            return Ok(vec![]);
+        };
 
-        for (batch_id, rows_with_dist) in batches_data {
-            if let Some(stored) = self.batch_store.get(batch_id) {
-                let data = scan_record_batch(&stored.data)?;
-                let rows: Vec<u32> = rows_with_dist.iter().map(|&(r, _, _)| r as u32).collect();
-                let distances: Vec<f32> = rows_with_dist.iter().map(|&(_, d, _)| d).collect();
-                let row_positions: Vec<u64> =
-                    rows_with_dist.iter().map(|&(_, _, pos)| pos).collect();
-
-                let indices = arrow_array::UInt32Array::from(rows);
-
-                let mut columns: Vec<Arc<dyn arrow_array::Array>> = data
-                    .columns()
-                    .iter()
-                    .map(|col| arrow_select::take::take(col.as_ref(), &indices, None).unwrap())
-                    .collect();
-
-                // Add distance column
-                columns.push(Arc::new(Float32Array::from(distances)));
-
-                // Apply projection if needed (excluding distance column which is always included)
-                let source_schema = data.schema();
-                let mut final_columns = if let Some(ref proj_indices) = self.projection {
-                    let mut projected: Vec<_> = take_projected_columns(
-                        &columns,
-                        source_schema.fields(),
-                        proj_indices,
-                        self.output_schema.as_ref(),
-                        row_positions.len(),
-                    )?;
-                    // Always include distance as last column
-                    projected.push(columns.last().unwrap().clone());
-                    projected
-                } else {
-                    columns
-                };
-
-                // Add _rowid column if requested
-                if self.with_row_id {
-                    final_columns.push(Arc::new(UInt64Array::from(row_positions)));
-                }
-
-                let batch = RecordBatch::try_new(self.output_schema.clone(), final_columns)?;
-                all_batches.push(batch);
+        let mut final_columns = if first.num_columns() == 0 {
+            Vec::new()
+        } else {
+            let interleaved = interleave_batches(&projected_batches, &row_indices)?;
+            let interleaved = scan_record_batch(&interleaved)?;
+            if self.projection.is_some() {
+                let projected_indices: Vec<usize> = (0..interleaved.num_columns()).collect();
+                take_projected_columns(
+                    interleaved.columns(),
+                    interleaved.schema().fields(),
+                    &projected_indices,
+                    self.output_schema.as_ref(),
+                    distances.len(),
+                )?
+            } else {
+                interleaved.columns().to_vec()
             }
+        };
+
+        final_columns.push(Arc::new(Float32Array::from(distances)));
+
+        if self.with_row_id {
+            final_columns.push(Arc::new(UInt64Array::from(row_positions)));
         }
 
-        Ok(all_batches)
+        let batch = RecordBatch::try_new(self.output_schema.clone(), final_columns)?;
+        Ok(vec![batch])
     }
 }
 
@@ -411,12 +408,613 @@ impl ExecutionPlan for VectorIndexExec {
 mod tests {
     use super::*;
 
-    // Note: end-to-end tests for VectorIndexExec live next to the in-memory
-    // HNSW index in `dataset/mem_wal/index/hnsw.rs`. The structural tests
-    // here only exercise the MVCC visibility plumbing.
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Float32Type, Int32Type, UInt64Type};
+    use arrow_array::{
+        Array, FixedSizeListArray, Int32Array, RecordBatchOptions, StringArray, StructArray,
+    };
+    use arrow_buffer::NullBuffer;
+    use arrow_schema::Fields;
+    use futures::TryStreamExt;
+    use lance_linalg::distance::DistanceType;
+
+    use crate::dataset::mem_wal::index::{
+        FlushContext, FlushOutcome, MemIndex, MemQuery, RankedMatch, RowPosition, VectorMemQuery,
+    };
+
+    // Note: additional end-to-end tests for VectorIndexExec live next to the
+    // in-memory HNSW index in `dataset/mem_wal/index/hnsw.rs`.
+
+    #[derive(Debug)]
+    struct StubVectorIndex {
+        columns: Vec<String>,
+        matches: Vec<RankedMatch>,
+    }
+
+    impl StubVectorIndex {
+        fn new(column: &str, matches: Vec<RankedMatch>) -> Self {
+            Self {
+                columns: vec![column.to_string()],
+                matches,
+            }
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl MemIndex for StubVectorIndex {
+        fn columns(&self) -> &[String] {
+            &self.columns
+        }
+
+        fn can_answer(&self, query: &dyn MemQuery) -> bool {
+            query.as_any().is::<VectorMemQuery>()
+        }
+
+        fn insert(&self, _batch: &RecordBatch, _row_offset: RowPosition) -> Result<()> {
+            Ok(())
+        }
+
+        fn resident_bytes(&self) -> usize {
+            0
+        }
+
+        fn search(&self, query: &dyn MemQuery, _ctx: &SearchContext) -> Result<Option<MemMatches>> {
+            if !query.as_any().is::<VectorMemQuery>() {
+                return Ok(None);
+            }
+            Ok(Some(MemMatches::Ranked(self.matches.clone())))
+        }
+
+        async fn flush(&self, _ctx: &FlushContext<'_>) -> Result<FlushOutcome> {
+            Err(Error::internal("stub vector index does not flush"))
+        }
+    }
+
+    fn vector_query(column: &str, query: [f32; 2], k: usize) -> VectorQuery {
+        VectorQuery {
+            column: column.to_string(),
+            query_vector: Arc::new(Float32Array::from(query.to_vec())),
+            k,
+            nprobes: 1,
+            maximum_nprobes: None,
+            distance_type: Some(DistanceType::L2),
+            ef: None,
+            refine_factor: None,
+            distance_lower_bound: None,
+            distance_upper_bound: None,
+        }
+    }
+
+    fn make_id_vec_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]))
+    }
+
+    fn make_id_vec_batch(schema: &SchemaRef, ids: &[i32], vectors: &[[f32; 2]]) -> RecordBatch {
+        let id_array = Arc::new(Int32Array::from(ids.to_vec())) as Arc<dyn Array>;
+        let values: Vec<f32> = vectors.iter().flat_map(|v| v.iter().copied()).collect();
+        let inner = Arc::new(Float32Array::from(values));
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let vec_array = Arc::new(FixedSizeListArray::try_new(item, 2, inner, None).unwrap());
+        RecordBatch::try_new(schema.clone(), vec![id_array, vec_array]).unwrap()
+    }
+
+    fn make_stub_indexes(column: &str, matches: Vec<RankedMatch>) -> Arc<IndexStore> {
+        let mut store = IndexStore::new();
+        store.add_index(
+            "vec_idx".to_string(),
+            Arc::new(StubVectorIndex::new(column, matches)),
+        );
+        Arc::new(store)
+    }
 
     #[test]
     fn test_distance_column_name() {
         assert_eq!(DISTANCE_COLUMN, "_distance");
+    }
+
+    #[tokio::test]
+    async fn test_materialize_rows_preserves_cross_batch_order_ties_and_duplicates() {
+        let schema = make_id_vec_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(8));
+
+        // Batch 0: rows 0..2, Batch 1: empty (rows 2..2), Batch 2: rows 2..4, Batch 3: rows 4..6
+        batch_store
+            .append(make_id_vec_batch(
+                &schema,
+                &[10, 11],
+                &[[1.0, 0.0], [2.0, 0.0]],
+            ))
+            .unwrap();
+        batch_store
+            .append(make_id_vec_batch(&schema, &[], &[]))
+            .unwrap();
+        batch_store
+            .append(make_id_vec_batch(
+                &schema,
+                &[20, 21],
+                &[[3.0, 0.0], [4.0, 0.0]],
+            ))
+            .unwrap();
+        batch_store
+            .append(make_id_vec_batch(
+                &schema,
+                &[30, 31],
+                &[[5.0, 0.0], [6.0, 0.0]],
+            ))
+            .unwrap();
+
+        // Interleaved across batches (B2 -> B0 -> B3 -> B0 -> B2(repeat) -> B3 -> B2)
+        // with equal-distance ties ordered differently from row_position and a duplicate pos.
+        let ranked = vec![
+            RankedMatch::new(3, 0.1),
+            RankedMatch::new(0, 0.2),
+            RankedMatch::new(5, 0.2),
+            RankedMatch::new(1, 0.2),
+            RankedMatch::new(3, 0.3),
+            RankedMatch::new(4, 0.4),
+            RankedMatch::new(2, 0.5),
+        ];
+        let indexes = make_stub_indexes("vector", ranked);
+        let exec = VectorIndexExec::new(
+            batch_store,
+            indexes,
+            vector_query("vector", [0.0, 0.0], 7),
+            4,
+            None,
+            schema,
+            true,
+        )
+        .unwrap();
+
+        let batches: Vec<RecordBatch> = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values(),
+            &[21, 10, 31, 11, 21, 30, 20]
+        );
+        assert_eq!(
+            batch[DISTANCE_COLUMN]
+                .as_primitive::<Float32Type>()
+                .values(),
+            &[0.1, 0.2, 0.2, 0.2, 0.3, 0.4, 0.5]
+        );
+        assert_eq!(
+            batch[lance_core::ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values(),
+            &[3, 0, 5, 1, 3, 4, 2]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::without_row_id(false)]
+    #[case::with_row_id(true)]
+    fn test_materialize_rows_projection_nested_struct_and_duplicates(#[case] with_row_id: bool) {
+        let full_meta_fields: Fields = vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Utf8, false),
+        ]
+        .into();
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+            Field::new("meta", DataType::Struct(full_meta_fields.clone()), true),
+        ]));
+
+        let make_batch = |ids: &[i32], a_vals: &[i32], b_vals: &[&str], valid: &[bool]| {
+            let id_col = Arc::new(Int32Array::from(ids.to_vec())) as Arc<dyn Array>;
+            let vec_values: Vec<f32> = ids.iter().flat_map(|&id| [id as f32, 0.0]).collect();
+            let vec_col = Arc::new(
+                FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    2,
+                    Arc::new(Float32Array::from(vec_values)),
+                    None,
+                )
+                .unwrap(),
+            ) as Arc<dyn Array>;
+            let meta_col = Arc::new(
+                StructArray::try_new(
+                    full_meta_fields.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(a_vals.to_vec())) as Arc<dyn Array>,
+                        Arc::new(StringArray::from(b_vals.to_vec())) as Arc<dyn Array>,
+                    ],
+                    Some(NullBuffer::from(valid.to_vec())),
+                )
+                .unwrap(),
+            ) as Arc<dyn Array>;
+            RecordBatch::try_new(source_schema.clone(), vec![id_col, vec_col, meta_col]).unwrap()
+        };
+
+        let batch_store = Arc::new(BatchStore::with_capacity(4));
+        batch_store
+            .append(make_batch(
+                &[10, 11],
+                &[100, 101],
+                &["x", "y"],
+                &[true, false],
+            ))
+            .unwrap();
+        batch_store
+            .append(make_batch(
+                &[20, 21],
+                &[200, 201],
+                &["p", "q"],
+                &[false, true],
+            ))
+            .unwrap();
+
+        let narrowed_meta_fields: Fields = vec![Field::new("a", DataType::Int32, false)].into();
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("meta", DataType::Struct(narrowed_meta_fields), true),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let exec = VectorIndexExec::new(
+            batch_store.clone(),
+            make_stub_indexes("vector", vec![]),
+            vector_query("vector", [0.0, 0.0], 4),
+            2,
+            Some(vec![2, 0]),
+            base_schema,
+            with_row_id,
+        )
+        .unwrap();
+
+        let hits = [(0.1, 3), (0.2, 1), (0.3, 2), (0.4, 0)];
+        let batches = exec.materialize_rows(&hits).unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.num_columns(), if with_row_id { 4 } else { 3 });
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values(),
+            &[21, 11, 20, 10]
+        );
+        let meta = batch["meta"].as_struct();
+        assert_eq!(meta.num_columns(), 1);
+        assert!(!meta.is_null(0));
+        assert!(meta.is_null(1));
+        assert!(meta.is_null(2));
+        assert!(!meta.is_null(3));
+        let a_col = meta.column(0).as_primitive::<Int32Type>();
+        assert_eq!(a_col.value(0), 201);
+        assert_eq!(a_col.value(3), 100);
+        assert_eq!(
+            batch[DISTANCE_COLUMN]
+                .as_primitive::<Float32Type>()
+                .values(),
+            &[0.1, 0.2, 0.3, 0.4]
+        );
+        if with_row_id {
+            assert_eq!(
+                batch[lance_core::ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values(),
+                &[3, 1, 2, 0]
+            );
+        }
+
+        // Duplicate projection indices ([0, 0]) also preserve order without panicking.
+        let dup_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let dup_exec = VectorIndexExec::new(
+            batch_store,
+            make_stub_indexes("vector", vec![]),
+            vector_query("vector", [0.0, 0.0], 2),
+            2,
+            Some(vec![0, 0]),
+            dup_schema,
+            false,
+        )
+        .unwrap();
+        let dup_batches = dup_exec.materialize_rows(&[(0.1, 2), (0.2, 0)]).unwrap();
+        assert_eq!(dup_batches.len(), 1);
+        assert_eq!(
+            dup_batches[0]
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .values(),
+            &[20, 10]
+        );
+        assert_eq!(
+            dup_batches[0]
+                .column(1)
+                .as_primitive::<Int32Type>()
+                .values(),
+            &[20, 10]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::distance_only(false)]
+    #[case::distance_and_row_id(true)]
+    fn test_materialize_rows_zero_column_projection_and_zero_column_batches(
+        #[case] with_row_id: bool,
+    ) {
+        let schema = make_id_vec_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(4));
+        batch_store
+            .append(make_id_vec_batch(
+                &schema,
+                &[1, 2],
+                &[[0.0, 0.0], [1.0, 0.0]],
+            ))
+            .unwrap();
+        batch_store
+            .append(make_id_vec_batch(
+                &schema,
+                &[3, 4],
+                &[[2.0, 0.0], [3.0, 0.0]],
+            ))
+            .unwrap();
+
+        let empty_schema = Arc::new(Schema::empty());
+        let exec = VectorIndexExec::new(
+            batch_store,
+            make_stub_indexes("vector", vec![]),
+            vector_query("vector", [0.0, 0.0], 3),
+            2,
+            Some(vec![]),
+            empty_schema.clone(),
+            with_row_id,
+        )
+        .unwrap();
+
+        let batches = exec
+            .materialize_rows(&[(0.1, 3), (0.2, 0), (0.3, 2)])
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.num_rows(), 3);
+        assert_eq!(batch.num_columns(), if with_row_id { 2 } else { 1 });
+        assert_eq!(
+            batch[DISTANCE_COLUMN]
+                .as_primitive::<Float32Type>()
+                .values(),
+            &[0.1, 0.2, 0.3]
+        );
+        if with_row_id {
+            assert_eq!(
+                batch[lance_core::ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values(),
+                &[3, 0, 2]
+            );
+        }
+
+        // Nonempty zero-column stored batches with projection = None.
+        let zero_col_store = Arc::new(BatchStore::with_capacity(4));
+        for rows in [2usize, 2usize] {
+            let batch = RecordBatch::try_new_with_options(
+                empty_schema.clone(),
+                vec![],
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )
+            .unwrap();
+            zero_col_store.append(batch).unwrap();
+        }
+        let zero_col_exec = VectorIndexExec::new(
+            zero_col_store,
+            make_stub_indexes("vector", vec![]),
+            vector_query("vector", [0.0, 0.0], 3),
+            2,
+            None,
+            empty_schema,
+            with_row_id,
+        )
+        .unwrap();
+        let zero_batches = zero_col_exec
+            .materialize_rows(&[(0.5, 2), (0.6, 1), (0.7, 3)])
+            .unwrap();
+        assert_eq!(zero_batches.len(), 1);
+        assert_eq!(zero_batches[0].num_rows(), 3);
+        assert_eq!(
+            zero_batches[0][DISTANCE_COLUMN]
+                .as_primitive::<Float32Type>()
+                .values(),
+            &[0.5, 0.6, 0.7]
+        );
+        if with_row_id {
+            assert_eq!(
+                zero_batches[0][lance_core::ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values(),
+                &[2, 1, 3]
+            );
+        }
+    }
+
+    #[test]
+    fn test_materialize_rows_empty_unreadable_and_out_of_bounds_positions() {
+        let schema = make_id_vec_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(4));
+        batch_store
+            .append(make_id_vec_batch(
+                &schema,
+                &[10, 11],
+                &[[0.0, 0.0], [1.0, 0.0]],
+            ))
+            .unwrap();
+        batch_store
+            .append(make_id_vec_batch(
+                &schema,
+                &[20, 21],
+                &[[2.0, 0.0], [3.0, 0.0]],
+            ))
+            .unwrap();
+
+        // readable_count = 0 returns empty even for non-empty results.
+        let hidden_exec = VectorIndexExec::new(
+            batch_store.clone(),
+            make_stub_indexes("vector", vec![]),
+            vector_query("vector", [0.0, 0.0], 4),
+            0,
+            None,
+            schema.clone(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            hidden_exec
+                .materialize_rows(&[(0.1, 0)])
+                .unwrap()
+                .is_empty()
+        );
+
+        // readable_count = 1 hides batch 1 (positions 2..4); u64::MAX and out-of-bounds are skipped.
+        let exec = VectorIndexExec::new(
+            batch_store,
+            make_stub_indexes("vector", vec![]),
+            vector_query("vector", [0.0, 0.0], 4),
+            1,
+            None,
+            schema,
+            true,
+        )
+        .unwrap();
+        assert!(exec.materialize_rows(&[]).unwrap().is_empty());
+        assert!(
+            exec.materialize_rows(&[(0.1, 2), (0.2, u64::MAX)])
+                .unwrap()
+                .is_empty()
+        );
+
+        let mixed = exec
+            .materialize_rows(&[(0.1, u64::MAX), (0.2, 1), (0.3, 2), (0.4, 0)])
+            .unwrap();
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(
+            mixed[0]["id"].as_primitive::<Int32Type>().values(),
+            &[11, 10]
+        );
+        assert_eq!(
+            mixed[0][DISTANCE_COLUMN]
+                .as_primitive::<Float32Type>()
+                .values(),
+            &[0.2, 0.4]
+        );
+        assert_eq!(
+            mixed[0][lance_core::ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values(),
+            &[1, 0]
+        );
+    }
+
+    #[test]
+    fn test_materialize_rows_invalid_projection_returns_error() {
+        let schema = make_id_vec_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(2));
+        batch_store
+            .append(make_id_vec_batch(&schema, &[1], &[[0.0, 0.0]]))
+            .unwrap();
+
+        let exec = VectorIndexExec::new(
+            batch_store,
+            make_stub_indexes("vector", vec![]),
+            vector_query("vector", [0.0, 0.0], 1),
+            1,
+            Some(vec![99]),
+            schema,
+            false,
+        )
+        .unwrap();
+
+        assert!(exec.materialize_rows(&[(0.0, 0)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_vector_index_exec_multi_batch_hnsw_order() {
+        let schema = make_id_vec_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(8));
+        let mut indexes = IndexStore::new();
+        indexes.add_hnsw(
+            "vec_hnsw".to_string(),
+            1,
+            "vector".to_string(),
+            DistanceType::L2,
+            16,
+            8,
+        );
+        let indexes = Arc::new(indexes);
+
+        // Interleaved L2^2 distances from [0.0, 0.0] across 3 batches:
+        // pos 0 (id=100, b0): 0.25, pos 1 (id=101, b0): 4.00
+        // pos 2 (id=200, b1): 0.01, pos 3 (id=201, b1): 2.25
+        // pos 4 (id=300, b2): 0.09, pos 5 (id=301, b2): 1.00
+        let b0 = make_id_vec_batch(&schema, &[100, 101], &[[0.5, 0.0], [2.0, 0.0]]);
+        let b1 = make_id_vec_batch(&schema, &[200, 201], &[[0.1, 0.0], [1.5, 0.0]]);
+        let b2 = make_id_vec_batch(&schema, &[300, 301], &[[0.3, 0.0], [1.0, 0.0]]);
+
+        indexes.insert(&b0, 0).unwrap();
+        batch_store.append(b0).unwrap();
+        indexes.insert(&b1, 2).unwrap();
+        batch_store.append(b1).unwrap();
+        indexes.insert(&b2, 4).unwrap();
+        batch_store.append(b2).unwrap();
+
+        let id_only_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let exec = VectorIndexExec::new(
+            batch_store,
+            indexes,
+            vector_query("vector", [0.0, 0.0], 6),
+            3,
+            Some(vec![0]),
+            id_only_schema,
+            true,
+        )
+        .unwrap();
+
+        let batches: Vec<RecordBatch> = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values(),
+            &[200, 300, 100, 301, 201, 101]
+        );
+        assert_eq!(
+            batch[lance_core::ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values(),
+            &[2, 4, 0, 5, 3, 1]
+        );
+        let distances = batch[DISTANCE_COLUMN]
+            .as_primitive::<Float32Type>()
+            .values();
+        let expected_distances = [0.01f32, 0.09, 0.25, 1.0, 2.25, 4.0];
+        assert_eq!(distances.len(), expected_distances.len());
+        for (actual, expected) in distances.iter().zip(expected_distances) {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "expected distance {expected}, got {actual}"
+            );
+        }
+        assert!(distances.windows(2).all(|w| w[0] <= w[1]));
     }
 }
