@@ -6658,4 +6658,334 @@ mod tests {
             DataType::Float64
         );
     }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn merge_flat_rq_stream_writer_matrix_packed_unpacked_colocate_and_reassign(
+        #[values(true, false)] source_packed: bool,
+        #[values(true, false)] transpose_codes: bool,
+        #[values(true, false)] colocate_partition_pages: bool,
+    ) {
+        use lance_index::vector::CENTROID_DIST_COLUMN;
+        use lance_index::vector::bq::RQRotationType;
+        use lance_index::vector::bq::transform::RQTransformer;
+        use lance_index::vector::transform::Transformer;
+
+        type RqRowExpectation = (Vec<u8>, u32, u32, u32);
+
+        let extract_rows =
+            |batch: &RecordBatch, is_packed: bool| -> HashMap<u64, RqRowExpectation> {
+                let ids = batch
+                    .column_by_name(ROW_ID)
+                    .unwrap()
+                    .as_primitive::<UInt64Type>();
+                let raw_codes = batch
+                    .column_by_name(RABIT_CODE_COLUMN)
+                    .unwrap()
+                    .as_fixed_size_list();
+                let codes = if is_packed {
+                    unpack_codes(raw_codes)
+                } else {
+                    raw_codes.clone()
+                };
+                let code_len = codes.value_length() as usize;
+                let code_vals = codes
+                    .values()
+                    .as_primitive::<arrow_array::types::UInt8Type>();
+                let adds = batch
+                    .column_by_name(ADD_FACTORS_COLUMN)
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Float32Type>();
+                let scales = batch
+                    .column_by_name(SCALE_FACTORS_COLUMN)
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Float32Type>();
+                let errs = batch
+                    .column_by_name(ERROR_FACTORS_COLUMN)
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Float32Type>();
+                let mut rows = HashMap::with_capacity(batch.num_rows());
+                for i in 0..batch.num_rows() {
+                    let row_id = ids.value(i);
+                    let start = i * code_len;
+                    let code_bytes = code_vals.values()[start..start + code_len].to_vec();
+                    let prev = rows.insert(
+                        row_id,
+                        (
+                            code_bytes,
+                            adds.value(i).to_bits(),
+                            scales.value(i).to_bits(),
+                            errs.value(i).to_bits(),
+                        ),
+                    );
+                    assert!(prev.is_none(), "duplicate row_id {row_id} in partition");
+                }
+                rows
+            };
+
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let dim = 16usize;
+        let num_rows = 96usize;
+        let mut rng = StdRng::seed_from_u64(4242);
+        let values =
+            Float32Array::from_iter_values((0..num_rows * dim).map(|_| rng.random::<f32>()));
+        let vectors = FixedSizeListArray::try_new_from_values(values, dim as i32).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vec",
+            vectors.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(vectors)]).unwrap();
+        let dataset = Dataset::write(RecordBatchIterator::new([Ok(batch)], schema), uri, None)
+            .await
+            .unwrap();
+
+        let src_id = uuid::Uuid::new_v4();
+        let src_dir = dataset.indices_dir().join(src_id.to_string());
+        let mut rq_params = RQBuildParams::new(1);
+        rq_params.rotation_type = RQRotationType::Fast;
+        let mut builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            dataset.clone(),
+            "vec".to_string(),
+            src_dir,
+            DistanceType::L2,
+            Box::new(lance_index::vector::v3::shuffler::IvfShuffler::new(
+                dataset.indices_dir().join("tmp_shuf"),
+                2,
+            )),
+            Some(IvfBuildParams::new(2)),
+            Some(rq_params),
+            (),
+            None,
+        )
+        .unwrap();
+        builder.with_transpose(source_packed);
+        builder.build().await.unwrap();
+
+        let src_ivf = Arc::new(
+            IVFIndex::<FlatIndex, RabitQuantizer>::try_new(
+                dataset.table_state.storage.clone(),
+                dataset.indices_dir(),
+                src_id,
+                None,
+                dataset.table_state.metadata_cache.as_ref(),
+                LanceCache::no_cache(),
+                HashMap::new(),
+                crate::index::vector::ivf::v2::IvfOpenContext {
+                    disable_resident_columns: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let target_pid = (0..src_ivf.storage().num_partitions())
+            .find(|&p| src_ivf.partition_size(p) >= 8)
+            .expect("source must have a partition with >= 8 rows");
+        let quantizer = match src_ivf.quantizer() {
+            Quantizer::Rabit(rq) => rq,
+            other => panic!(
+                "expected Rabit quantizer, got {:?}",
+                other.quantization_type()
+            ),
+        };
+        let centroids = src_ivf
+            .ivf_model()
+            .centroids
+            .as_ref()
+            .expect("IVF model must carry centroids")
+            .clone();
+
+        // Collect expected surviving old rows with exact unpacked codes and RQ factors.
+        let orig_store = src_ivf
+            .storage()
+            .load_partition(target_pid, None)
+            .await
+            .unwrap();
+        let orig_batches: Vec<RecordBatch> = orig_store.to_batches().unwrap().collect();
+        let orig_batch =
+            arrow::compute::concat_batches(&src_ivf.storage().schema(), orig_batches.iter())
+                .unwrap();
+        // `RabitQuantizationStorage::load_partition` always packs unpacked
+        // inputs on load (`storage.rs`), so `to_batches()` always returns
+        // packed codes regardless of `source_packed`.
+        let orig_rows = extract_rows(&orig_batch, true);
+        let mut orig_row_ids: Vec<u64> = orig_rows.keys().copied().collect();
+        orig_row_ids.sort_unstable();
+
+        let mut reassign_ids = RoaringTreemap::new();
+        for &id in orig_row_ids.iter().step_by(3) {
+            reassign_ids.insert(id);
+        }
+        let mut expected_rows: HashMap<u64, RqRowExpectation> = orig_rows
+            .into_iter()
+            .filter(|(id, _)| !reassign_ids.contains(*id))
+            .collect();
+
+        // Build real RQ-transformed shuffle batches carrying RABIT_CODE + factor columns.
+        let new_count = 11usize;
+        let new_ids: Vec<u64> = (10_000..10_000 + new_count as u64).collect();
+        let centroid_vals = centroids.value(target_pid);
+        let centroid_slice = centroid_vals
+            .as_primitive::<arrow_array::types::Float32Type>()
+            .values();
+        let mut residual_vals = Vec::with_capacity(new_count * dim);
+        let mut dists = Vec::with_capacity(new_count);
+        for _ in 0..new_count {
+            let mut norm_sq = 0.0f32;
+            for &c in centroid_slice {
+                let r = rng.random::<f32>() - c;
+                norm_sq += r * r;
+                residual_vals.push(r);
+            }
+            dists.push(norm_sq);
+        }
+        let residual_vecs =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(residual_vals), dim as i32)
+                .unwrap();
+        let new_parts = arrow_array::UInt32Array::from(vec![target_pid as u32; new_count]);
+        let raw_shuffle_batch = RecordBatch::try_from_iter([
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(new_ids)) as arrow_array::ArrayRef,
+            ),
+            (PART_ID_COLUMN, Arc::new(new_parts) as arrow_array::ArrayRef),
+            (
+                CENTROID_DIST_COLUMN,
+                Arc::new(Float32Array::from(dists)) as arrow_array::ArrayRef,
+            ),
+            ("vec", Arc::new(residual_vecs) as arrow_array::ArrayRef),
+        ])
+        .unwrap();
+        let rq_transformer =
+            RQTransformer::new(quantizer.clone(), DistanceType::L2, centroids, "vec").unwrap();
+        let shuffle_batch = rq_transformer.transform(&raw_shuffle_batch).unwrap();
+        assert!(shuffle_batch.column_by_name(RABIT_CODE_COLUMN).is_some());
+        assert!(shuffle_batch.column_by_name(ADD_FACTORS_COLUMN).is_some());
+        assert!(shuffle_batch.column_by_name(SCALE_FACTORS_COLUMN).is_some());
+        assert!(shuffle_batch.column_by_name(ERROR_FACTORS_COLUMN).is_some());
+        for (row_id, vals) in extract_rows(&shuffle_batch, false) {
+            let prev = expected_rows.insert(row_id, vals);
+            assert!(prev.is_none(), "new row_id {row_id} collided with old row");
+        }
+
+        let mut shuffle_partitions = Vec::new();
+        for p in 0..src_ivf.storage().num_partitions() {
+            if p == target_pid {
+                shuffle_partitions.push(shuffle_batch.clone());
+            } else {
+                shuffle_partitions.push(RecordBatch::new_empty(shuffle_batch.schema()));
+            }
+        }
+        let reader: Arc<dyn ShuffleReader> = Arc::new(PanicOnOversizedWindowReader {
+            partitions: shuffle_partitions,
+            oversized_pid: target_pid,
+            window_calls: AtomicUsize::new(0),
+            direct_read_called: AtomicBool::new(false),
+        });
+
+        let identity_field = Field::new(ROW_ID, DataType::UInt64, true);
+        let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
+        storage_fields.extend(quantizer.extra_fields());
+        let storage_schema = Arc::new(ArrowSchema::new(storage_fields));
+
+        let out_dir = dataset.indices_dir().join(uuid::Uuid::new_v4().to_string());
+        let out_aux = out_dir.join(INDEX_AUXILIARY_FILE_NAME);
+        let store = dataset.table_state.storage.as_ref().clone();
+        let format_version = crate::dataset::index::dataset_format_version(&dataset);
+        let config = FreshFlatStreamConfig {
+            store: store.clone(),
+            storage_path: out_aux.clone(),
+            format_version,
+            transpose_codes,
+            column: "vec".to_string(),
+            quantizer: quantizer.clone(),
+            identity_field: identity_field.clone(),
+            storage_schema: storage_schema.clone(),
+            frag_reuse_index: None,
+            memory_budget_bytes: 16 * 1024,
+            spill_store: None,
+        };
+
+        let pool = lance_index::vector::v3::shuffler::memory::NoGrowMemoryPool::new(512 * 1024);
+        let pool_dyn: Arc<dyn datafusion::execution::memory_pool::MemoryPool> = pool.clone();
+        let broker = MemoryPoolBroker::new(pool_dyn, "test_rq_merge_stream");
+        let sources = Arc::new(vec![ExistingIndex::unfiltered(src_ivf, true)]);
+        let writer_fn = make_merge_flat_stream_writer::<FlatIndex, RabitQuantizer>(
+            target_pid,
+            Some(target_pid),
+            sources,
+            Arc::new(reassign_ids),
+            reader,
+            config,
+            broker,
+        );
+
+        let initial_writer = if transpose_codes {
+            let lance_schema: Schema = storage_schema.as_ref().try_into().unwrap();
+            Some(
+                file_versions::create_writer(
+                    format_version,
+                    store.create(&out_aux).await.unwrap(),
+                    lance_schema,
+                    FileWriterOptions::default(),
+                )
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+
+        let (storage_writer, written_rows, _loss) = writer_fn(
+            initial_writer,
+            colocate_partition_pages,
+            FileWriterOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written_rows, expected_rows.len());
+        assert!(
+            pool.peak_reserved() <= 512 * 1024,
+            "streaming RQ merge peak ({}) must stay within 512 KiB pool",
+            pool.peak_reserved()
+        );
+        assert_eq!(
+            datafusion::execution::memory_pool::MemoryPool::reserved(pool.as_ref()),
+            0,
+            "streaming RQ merge must release all MemoryPool reservations on completion"
+        );
+        let mut storage_writer = storage_writer.expect("storage writer must be created");
+        storage_writer.finish().await.unwrap();
+
+        let scheduler = ScanScheduler::new(Arc::new(store), SchedulerConfig::default_for_testing());
+        let file_reader = FileReader::try_open(
+            scheduler
+                .open_file(&out_aux, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let out_batches: Vec<RecordBatch> = file_reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                1024,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let out_batch =
+            arrow::compute::concat_batches(&storage_schema, out_batches.iter()).unwrap();
+        let actual_rows = extract_rows(&out_batch, transpose_codes);
+        assert_eq!(actual_rows, expected_rows);
+    }
 }

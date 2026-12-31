@@ -454,7 +454,11 @@ pub fn take_scan(
                     .await
                     .map_err(|err| DataFusionError::External(Box::new(err)))
             };
-            async move { lance_core::utils::tokio::spawn(fut).await.unwrap() }
+            async move {
+                lance_core::utils::tokio::spawn(lance_core::cache::with_current_admission(fut))
+                    .await
+                    .unwrap()
+            }
         })
         .buffered(batch_readahead);
 

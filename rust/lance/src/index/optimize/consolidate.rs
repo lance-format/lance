@@ -152,7 +152,7 @@ pub(super) async fn upgrade_units<'a>(
     } else {
         None
     };
-    let reuse = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    let reuse = crate::index::frag_reuse::open_frag_reuse_index_without_admission(dataset).await?;
     let recorded = segments
         .iter()
         .map(|segment| match &derived {
@@ -505,7 +505,8 @@ async fn plan_selection(
             "consolidation requires matching on-disk versions",
         ));
     }
-    if let Some(reuse) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+    if let Some(reuse) =
+        crate::index::frag_reuse::open_frag_reuse_index_without_admission(dataset).await?
         && fragment_reuse_affects_segments(&reuse, selected.iter())
     {
         return Err(Error::not_supported(
@@ -633,7 +634,7 @@ pub(super) async fn validate_commit(
             "consolidation cannot commit across tagged fragment reuse; replan",
         ));
     }
-    let reuse = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    let reuse = crate::index::frag_reuse::open_frag_reuse_index_without_admission(dataset).await?;
     let incomplete = || {
         Error::invalid_input(
             "consolidation result must cover every surviving source fragment exactly",

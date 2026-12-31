@@ -221,6 +221,23 @@ pub(super) async fn update(
     Ok((model, IvfUpdate::Join(Arc::new(assignment))))
 }
 
+fn count_batch_occurrences(
+    batch: &RecordBatch,
+    filter: Option<&OldIndexDataFilter>,
+    reassign_ids: &RoaringTreemap,
+) -> Result<usize> {
+    let ids = row_ids(batch)?;
+    let allowed = filter.map(|filter| filter.filter_row_ids(ids));
+    Ok(ids
+        .values()
+        .iter()
+        .enumerate()
+        .filter(|(i, id)| {
+            reassign_ids.contains(**id) && allowed.as_ref().is_none_or(|allowed| allowed.value(*i))
+        })
+        .count())
+}
+
 async fn count_partition_occurrences(
     source: &ExistingIndex,
     partition: usize,
@@ -233,17 +250,7 @@ async fn count_partition_occurrences(
         .partition_reader(partition, false, &NoOpMetricsCollector)
         .await?;
     while let Some(batch) = batches.try_next().await? {
-        let ids = row_ids(&batch)?;
-        let allowed = filter.map(|filter| filter.filter_row_ids(ids));
-        let batch_count = ids
-            .values()
-            .iter()
-            .enumerate()
-            .filter(|(i, id)| {
-                reassign_ids.contains(**id)
-                    && allowed.as_ref().is_none_or(|allowed| allowed.value(*i))
-            })
-            .count();
+        let batch_count = count_batch_occurrences(&batch, filter, reassign_ids)?;
         count = count
             .checked_add(batch_count)
             .ok_or_else(|| Error::invalid_input("join partition occurrence count overflow"))?;
@@ -260,36 +267,83 @@ async fn subtract_kept_partition_occurrences(
     concurrency: usize,
     retained: &mut [usize],
 ) -> Result<()> {
-    let mut active_idx = 0usize;
-    let mut kept_idx = 0usize;
-    let tasks = std::iter::from_fn(move || {
-        while active_idx < active_sources.len() {
-            let source_idx = active_sources[active_idx];
-            let num_partitions = sources[source_idx].index.ivf_model().num_partitions();
-            while kept_idx < kept.len() {
-                let partition = kept[kept_idx];
-                kept_idx += 1;
-                if partition < num_partitions {
-                    return Some((source_idx, partition));
-                }
-            }
-            active_idx += 1;
-            kept_idx = 0;
-        }
-        None
-    });
-    let mut counts = stream::iter(tasks.map(|(source_idx, partition)| {
+    let mut planner: Option<Arc<RequestPlanner>> = None;
+    for &source_idx in active_sources {
         let source = &sources[source_idx];
         let filter = filters[source_idx];
-        async move {
-            let count =
-                count_partition_occurrences(source, partition, filter, reassign_ids).await?;
-            Ok::<_, Error>((partition, count))
+        let num_partitions = source.index.ivf_model().num_partitions();
+        let source_kept: Vec<usize> = kept
+            .iter()
+            .copied()
+            .filter(|&partition| partition < num_partitions)
+            .collect();
+        if source_kept.is_empty() {
+            continue;
         }
-    }))
-    .buffered(concurrency.max(1));
-    while let Some((partition, count)) = counts.try_next().await? {
-        subtract_entries(retained, partition, count)?;
+
+        if source_kept.len() >= 2
+            && source_kept.windows(2).all(|w| w[0] < w[1])
+            && let Some(storage) = try_non_resident_rq_storage(source)
+        {
+            let planner = match &planner {
+                Some(existing) => existing,
+                None => planner.insert(Arc::new(RequestPlanner::try_new(
+                    RequestPlannerConfig::default(),
+                )?)),
+            };
+            let mut win_start = 0usize;
+            while win_start < source_kept.len() {
+                let mut win_end = win_start;
+                let mut win_rows = 0usize;
+                while win_end < source_kept.len()
+                    && (win_end - win_start) < BATCHED_ROW_ID_MAX_PARTITIONS
+                {
+                    let part_rows = storage.ivf().partition_size(source_kept[win_end]);
+                    if win_end > win_start
+                        && win_rows.saturating_add(part_rows) > BATCHED_ROW_ID_MAX_ROWS
+                    {
+                        break;
+                    }
+                    win_rows = win_rows.saturating_add(part_rows);
+                    win_end += 1;
+                }
+                let win_slice = &source_kept[win_start..win_end];
+                if win_slice.len() >= 2
+                    && let Ok(raw_batches) =
+                        read_rq_partitions_raw_row_ids(storage, win_slice, planner).await
+                {
+                    for (&partition, raw_batch) in win_slice.iter().zip(raw_batches) {
+                        let batch = storage.remap_row_major_batch(raw_batch).await?;
+                        let batch_count = count_batch_occurrences(&batch, filter, reassign_ids)?;
+                        let count = 0usize.checked_add(batch_count).ok_or_else(|| {
+                            Error::invalid_input("join partition occurrence count overflow")
+                        })?;
+                        subtract_entries(retained, partition, count)?;
+                    }
+                } else {
+                    // Per-partition fallback preserves exact source-major, kept-partition-minor
+                    // error ordering on window I/O faults (including earlier `subtract_entries`
+                    // underflow before a later partition I/O error).
+                    for &partition in win_slice {
+                        let count =
+                            count_partition_occurrences(source, partition, filter, reassign_ids)
+                                .await?;
+                        subtract_entries(retained, partition, count)?;
+                    }
+                }
+                win_start = win_end;
+            }
+        } else {
+            let mut counts = stream::iter(source_kept.into_iter().map(|partition| async move {
+                let count =
+                    count_partition_occurrences(source, partition, filter, reassign_ids).await?;
+                Ok::<_, Error>((partition, count))
+            }))
+            .buffered(concurrency.max(1));
+            while let Some((partition, count)) = counts.try_next().await? {
+                subtract_entries(retained, partition, count)?;
+            }
+        }
     }
     Ok(())
 }
@@ -1343,6 +1397,173 @@ mod tests {
             err.to_string()
                 .contains("join partition 0 cannot remove 2 entries"),
             "got: {err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_rq_batched_subtract_kept_occurrences_multiplicity_and_error_order() -> Result<()>
+    {
+        use crate::index::DatasetIndexExt;
+        use crate::index::frag_reuse::{OpenPurpose, ResolvedRemapping};
+        use crate::index::vector::VectorIndexParams;
+        use crate::index::vector::ivf::v2::IvfOpenContext;
+        use arrow_array::{FixedSizeListArray, ListArray};
+        use arrow_buffer::OffsetBuffer;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::IndexType;
+        use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+        use lance_linalg::distance::MetricType;
+
+        // Build a multivector dataset where every row has 3 identical subvectors so
+        // duplicate `_rowid` occurrences land inside the same RQ partition.
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let dim = 16usize;
+        let num_rows = 64usize;
+        let subs_per_row = 3usize;
+        let mut flat_vals = Vec::with_capacity(num_rows * subs_per_row * dim);
+        for r in 0..num_rows {
+            for _ in 0..subs_per_row {
+                for d in 0..dim {
+                    flat_vals.push(((r * 13 + d) % 53) as f32 * 0.1);
+                }
+            }
+        }
+        let sub_vecs = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from(flat_vals),
+            dim as i32,
+        )?;
+        let offsets = OffsetBuffer::from_lengths(vec![subs_per_row; num_rows]);
+        let mv_field = Arc::new(arrow_schema::Field::new(
+            "item",
+            sub_vecs.data_type().clone(),
+            false,
+        ));
+        let mv = ListArray::try_new(mv_field, offsets, Arc::new(sub_vecs), None)?;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "vector",
+            mv.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(mv) as ArrayRef])?;
+        let mut ds = Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
+            dir.as_str(),
+            None,
+        )
+        .await?;
+        let mut rq = RQBuildParams::new(1);
+        rq.rotation_type = RQRotationType::Fast;
+        let params =
+            VectorIndexParams::with_ivf_rq_params(MetricType::Cosine, IvfBuildParams::new(4), rq);
+        ds.create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("mv_rq_idx".into()),
+            &params,
+            true,
+        )
+        .await?;
+        let seg = ds.load_indices_by_name("mv_rq_idx").await?[0].clone();
+        let idx = ds
+            .open_vector_index_from_metadata_with_purpose(
+                "vector",
+                &seg,
+                &NoOpMetricsCollector,
+                OpenPurpose::Maintenance,
+            )
+            .await?;
+        let rq_source = ExistingIndex::unfiltered(idx.clone(), true);
+        assert!(try_non_resident_rq_storage(&rq_source).is_some());
+
+        let kept: Vec<usize> = (0..idx.ivf_model().num_partitions()).collect();
+        let mut reassign_ids = RoaringTreemap::new();
+        for id in 0..num_rows as u64 {
+            if id % 2 == 0 {
+                reassign_ids.insert(id);
+            }
+        }
+        let mut expected_retained = vec![1000usize; kept.len()];
+        for &p in &kept {
+            let c = count_partition_occurrences(&rq_source, p, None, &reassign_ids).await?;
+            subtract_entries(&mut expected_retained, p, c)?;
+        }
+        // Verify multiplicity > 1 actually occurred in at least one partition.
+        assert!(
+            expected_retained
+                .iter()
+                .any(|&r| r < 1000 && (1000 - r) >= subs_per_row),
+            "expected multivector multiplicity >= {subs_per_row}, got {expected_retained:?}"
+        );
+
+        let mut actual_retained = vec![1000usize; kept.len()];
+        subtract_kept_partition_occurrences(
+            std::slice::from_ref(&rq_source),
+            &[None],
+            &[0],
+            &kept,
+            &reassign_ids,
+            4,
+            &mut actual_retained,
+        )
+        .await?;
+        assert_eq!(actual_retained, expected_retained);
+
+        // Verify source-major, kept-partition-minor error ordering against a competing
+        // later-partition remapper fault: underflow on the earlier partition MUST be
+        // reported before the later partition's remapper fault.
+        let matching_parts: Vec<usize> = kept
+            .iter()
+            .copied()
+            .filter(|&p| 1000 - expected_retained[p] > 0)
+            .collect();
+        assert!(
+            matching_parts.len() >= 2,
+            "expected at least 2 partitions with reassign matches"
+        );
+        let underflow_p = matching_parts[0];
+        let fault_p = *matching_parts.last().unwrap();
+        let fault_row_ids = scan_partition_row_ids(&rq_source, fault_p, None).await?;
+        let fault_row_id = fault_row_ids.iter().next().unwrap();
+        let failing_ivf = IVFIndex::<FlatIndex, RabitQuantizer>::try_new(
+            ds.table_state.storage.clone(),
+            ds.indices_dir(),
+            seg.uuid,
+            Some(ResolvedRemapping::V1Translate {
+                remapper: Arc::new(super::super::tests::FailingOnRowIdsRemapper {
+                    faults: vec![(fault_row_id, format!("rq-join-fault-part-{fault_p}"))],
+                }),
+                fingerprint: [0u8; 32],
+            }),
+            ds.table_state.metadata_cache.as_ref(),
+            ds.index_cache.for_index(&seg.uuid, None),
+            HashMap::new(),
+            IvfOpenContext {
+                disable_resident_columns: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let failing_source = ExistingIndex::unfiltered(Arc::new(failing_ivf), true);
+        assert!(try_non_resident_rq_storage(&failing_source).is_some());
+
+        let mut underflow_retained = vec![1000usize; kept.len()];
+        underflow_retained[underflow_p] = 0;
+        let err = subtract_kept_partition_occurrences(
+            &[failing_source],
+            &[None],
+            &[0],
+            &kept,
+            &reassign_ids,
+            4,
+            &mut underflow_retained,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("join partition {underflow_p} cannot remove")),
+            "expected earlier underflow on partition {underflow_p} before later fault on {fault_p}, got: {err}"
         );
         Ok(())
     }

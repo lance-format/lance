@@ -691,14 +691,16 @@ where
         );
         let future = (job.start)(permit);
         self.in_flight
-            .spawn(capture_compute_concurrency(async move {
-                future.await.map(|(value, permit)| Budgeted {
-                    value,
-                    permit: Some(Arc::new(permit)),
-                    entry_permit: None,
-                    output_lease: None,
-                })
-            }));
+            .spawn(lance_core::cache::with_current_admission(
+                capture_compute_concurrency(async move {
+                    future.await.map(|(value, permit)| Budgeted {
+                        value,
+                        permit: Some(Arc::new(permit)),
+                        entry_permit: None,
+                        output_lease: None,
+                    })
+                }),
+            ));
     }
 
     fn fail(&mut self) {

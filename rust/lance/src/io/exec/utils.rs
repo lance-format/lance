@@ -79,7 +79,10 @@ where
 {
     fragments
         .map(move |fragment| {
-            SpawnedTask::spawn(open(fragment).in_current_span()).map(|task_result| {
+            SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                open(fragment).in_current_span(),
+            ))
+            .map(|task_result| {
                 task_result.map_err(|error| DataFusionError::External(Box::new(error)))?
             })
         })

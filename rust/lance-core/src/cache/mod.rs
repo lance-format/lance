@@ -683,8 +683,29 @@ impl DeepSizeOf for LanceCache {
     }
 }
 
+struct NonAdmittingBackends {
+    backend: Arc<dyn CacheBackend>,
+    parent: Option<Arc<Self>>,
+}
+
+impl NonAdmittingBackends {
+    fn contains(&self, backend: &Arc<dyn CacheBackend>) -> bool {
+        if Arc::ptr_eq(&self.backend, backend) {
+            return true;
+        }
+        let mut parent = self.parent.as_deref();
+        while let Some(node) = parent {
+            if Arc::ptr_eq(&node.backend, backend) {
+                return true;
+            }
+            parent = node.parent.as_deref();
+        }
+        false
+    }
+}
+
 tokio::task_local! {
-    static NON_ADMITTING_CACHE: Arc<dyn CacheBackend>;
+    static NON_ADMITTING_CACHE: Arc<NonAdmittingBackends>;
 }
 
 /// Wraps `future` so it keeps the current task's admission policies
@@ -701,7 +722,7 @@ pub fn with_current_admission<F: Future>(future: F) -> impl Future<Output = F::O
             }
         };
         match non_admitting {
-            Some(backend) => NON_ADMITTING_CACHE.scope(backend, future).await,
+            Some(backends) => NON_ADMITTING_CACHE.scope(backends, future).await,
             None => future.await,
         }
     }
@@ -723,9 +744,12 @@ impl LanceCache {
     /// The operation must await its cache work in the current task, or carry
     /// this policy into a spawned task with [`with_current_admission`].
     pub async fn without_admission<T>(&self, operation: impl Future<Output = T>) -> T {
-        NON_ADMITTING_CACHE
-            .scope(self.state.backend.clone(), operation)
-            .await
+        let parent = NON_ADMITTING_CACHE.try_with(Arc::clone).ok();
+        let next = Arc::new(NonAdmittingBackends {
+            backend: self.state.backend.clone(),
+            parent,
+        });
+        NON_ADMITTING_CACHE.scope(next, operation).await
     }
 
     /// During scoped prewarm, read dependencies without admitting them to the
@@ -744,7 +768,7 @@ impl LanceCache {
 
     fn admission_disabled(&self) -> bool {
         NON_ADMITTING_CACHE
-            .try_with(|backend| Arc::ptr_eq(backend, &self.state.backend))
+            .try_with(|backends| backends.contains(&self.state.backend))
             .unwrap_or(false)
     }
 
@@ -4181,6 +4205,97 @@ mod tests {
             vec![Some(0), None, None, Some(50)]
         );
         assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn nested_without_admission_composes_across_distinct_backends() {
+        let index_cache = LanceCache::with_capacity(1024);
+        let metadata_cache = LanceCache::with_capacity(1024);
+
+        index_cache
+            .insert_with_key(&TestKey::new(10), Arc::new(vec![10]))
+            .await;
+        metadata_cache
+            .insert_with_key(&TestKey::new(20), Arc::new(vec![20]))
+            .await;
+
+        index_cache
+            .without_admission(metadata_cache.without_admission(async {
+                assert!(index_cache.admission_disabled());
+                assert!(metadata_cache.admission_disabled());
+
+                // Existing resident entries remain readable.
+                assert_eq!(
+                    index_cache
+                        .get_or_insert_with_key(TestKey::new(10), || async { Ok(vec![999]) })
+                        .await
+                        .unwrap()
+                        .as_slice(),
+                    &[10]
+                );
+                assert_eq!(
+                    metadata_cache
+                        .get_or_insert_with_key(TestKey::new(20), || async { Ok(vec![999]) })
+                        .await
+                        .unwrap()
+                        .as_slice(),
+                    &[20]
+                );
+
+                // Cold misses load without admitting to either backend.
+                assert_eq!(
+                    index_cache
+                        .get_or_insert_with_key(TestKey::new(11), || async { Ok(vec![11]) })
+                        .await
+                        .unwrap()
+                        .as_slice(),
+                    &[11]
+                );
+                assert_eq!(
+                    metadata_cache
+                        .get_or_insert_with_key(TestKey::new(21), || async { Ok(vec![21]) })
+                        .await
+                        .unwrap()
+                        .as_slice(),
+                    &[21]
+                );
+
+                // Spawned tasks wrapped with `with_current_admission` preserve both backends.
+                let idx = index_cache.clone();
+                let meta = metadata_cache.clone();
+                tokio::spawn(with_current_admission(async move {
+                    assert!(idx.admission_disabled());
+                    assert!(meta.admission_disabled());
+                    idx.get_or_insert_with_key(TestKey::new(12), || async { Ok(vec![12]) })
+                        .await
+                        .unwrap();
+                    meta.get_or_insert_with_key(TestKey::new(22), || async { Ok(vec![22]) })
+                        .await
+                        .unwrap();
+                }))
+                .await
+                .unwrap();
+            }))
+            .await;
+
+        assert!(!index_cache.admission_disabled());
+        assert!(!metadata_cache.admission_disabled());
+        assert!(index_cache.get_with_key(&TestKey::new(11)).await.is_none());
+        assert!(index_cache.get_with_key(&TestKey::new(12)).await.is_none());
+        assert!(
+            metadata_cache
+                .get_with_key(&TestKey::new(21))
+                .await
+                .is_none()
+        );
+        assert!(
+            metadata_cache
+                .get_with_key(&TestKey::new(22))
+                .await
+                .is_none()
+        );
+        assert_eq!(index_cache.size().await, 1);
+        assert_eq!(metadata_cache.size().await, 1);
     }
 
     #[rstest::rstest]

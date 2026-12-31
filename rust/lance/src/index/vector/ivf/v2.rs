@@ -1766,18 +1766,44 @@ impl CacheKey for FileMetadataCacheKey {
 }
 
 /// Open a FileReader, reusing cached file metadata if available.
+///
+/// When `read_only_cache` is `Some`, probe it with RAM-only
+/// `get_resident_with_key` (never promoting disk-tier entries and never
+/// inserting misses back into it) and pass `cache` (typically
+/// `LanceCache::no_cache()`) to `FileReader::try_open*`.
 async fn open_reader_cached(
     scheduler: &Arc<ScanScheduler>,
     path: &Path,
     cache: &LanceCache,
+    read_only_cache: Option<&LanceCache>,
     known_file_size: u64,
 ) -> Result<FileReader> {
-    let file_cache = cache.with_key_prefix(path.as_ref());
     // CachedFileSize::new(0) == CachedFileSize::unknown(); passing the raw
     // hint directly is safe — the type already encodes 0 as "unknown".
     let cached_size = CachedFileSize::new(known_file_size);
+    let cached_meta = match read_only_cache {
+        Some(ro_cache) => match ro_cache
+            .with_key_prefix(path.as_ref())
+            .get_resident_with_key(&FileMetadataCacheKey)
+            .await
+        {
+            Some(meta) => Some(meta),
+            None => {
+                cache
+                    .with_key_prefix(path.as_ref())
+                    .get_with_key(&FileMetadataCacheKey)
+                    .await
+            }
+        },
+        None => {
+            cache
+                .with_key_prefix(path.as_ref())
+                .get_with_key(&FileMetadataCacheKey)
+                .await
+        }
+    };
 
-    if let Some(cached_meta) = file_cache.get_with_key(&FileMetadataCacheKey).await {
+    if let Some(cached_meta) = cached_meta {
         let file_scheduler = scheduler.open_file(path, &cached_size).await?;
         let encodings_io = Arc::new(LanceEncodingsIo::new(file_scheduler));
         FileReader::try_open_with_file_metadata(
@@ -1804,11 +1830,14 @@ async fn open_reader_cached(
         // drop retained raw global buffer copies before caching metadata and
         // returning the live reader.
         reader.clear_retained_global_buffers();
-        // File metadata is store-free, so it outlives the reader opened here:
-        // cache it to spare later reconstructions the footer read.
-        file_cache
-            .insert_with_key(&FileMetadataCacheKey, reader.metadata().clone())
-            .await;
+        if read_only_cache.is_none() {
+            // File metadata is store-free, so it outlives the reader opened here:
+            // cache it to spare later reconstructions the footer read.
+            cache
+                .with_key_prefix(path.as_ref())
+                .insert_with_key(&FileMetadataCacheKey, reader.metadata().clone())
+                .await;
+        }
         Ok(reader)
     }
 }
@@ -2046,6 +2075,10 @@ pub(crate) struct IvfOpenContext {
     /// `VectorIndex::quantizer()` on malformed quantizer metadata (e.g.,
     /// `IVF_HNSW_RQ` with `num_bits = 0`).
     pub(crate) validate_quantizer_at_open: bool,
+    /// Optional RAM-only foreground file-metadata cache consulted during
+    /// non-admitting maintenance reconstructions so warm footers avoid extra
+    /// GETs without ever promoting disk tiers or inserting misses.
+    pub(crate) read_only_file_metadata_cache: Option<LanceCache>,
 }
 
 impl IvfOpenContext {
@@ -6547,6 +6580,7 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         &scheduler,
         &index_path,
         file_metadata_cache,
+        context.read_only_file_metadata_cache.as_ref(),
         state.index_file_size,
     )
     .await?;
@@ -6554,6 +6588,7 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         &scheduler,
         &aux_path,
         file_metadata_cache,
+        context.read_only_file_metadata_cache.as_ref(),
         state.aux_file_size,
     )
     .await?;

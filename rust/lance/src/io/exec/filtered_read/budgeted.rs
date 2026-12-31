@@ -414,103 +414,110 @@ impl SharedAdmittedTasks {
                 let decode_metrics = shared_decode_metrics.clone();
                 #[cfg(test)]
                 let probe = decode_probe.clone();
-                let worker = SpawnedTask::spawn(capture_compute_concurrency(
-                    async move {
-                        loop {
-                            let oldest_first = worker_budget
-                                .as_ref()
-                                .is_some_and(|b| b.waiting_readers() > 0);
-                            let Some(item) = pool.pop(oldest_first).await else {
-                                return;
-                            };
-                            let (credit, batch_fut) = match item {
-                                PoolItem::ReadyTask(task) => task,
-                                PoolItem::Stream((unit_seq, credit, mut stream)) => {
-                                    let next_item =
-                                        std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                            stream.next().now_or_never()
-                                        }));
-                                    match next_item {
-                                        Ok(Some(Some(Ok(batch_fut)))) => {
-                                            let credit_for_decode = credit.clone();
-                                            pool.return_stream((unit_seq, credit, stream));
-                                            (credit_for_decode, batch_fut)
-                                        }
-                                        Ok(Some(Some(Err(err)))) => {
-                                            drop(stream);
-                                            drop(credit);
-                                            pool.finish_stream();
-                                            let _ = tx.send(Err(err)).await;
-                                            cancel.cancel();
-                                            return;
-                                        }
-                                        Ok(Some(None)) => {
-                                            drop(stream);
-                                            drop(credit);
-                                            pool.finish_stream();
-                                            continue;
-                                        }
-                                        Ok(None) => {
-                                            if pending_tx.send((unit_seq, credit, stream)).is_err()
-                                            {
+                let worker = SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                    capture_compute_concurrency(
+                        async move {
+                            loop {
+                                let oldest_first = worker_budget
+                                    .as_ref()
+                                    .is_some_and(|b| b.waiting_readers() > 0);
+                                let Some(item) = pool.pop(oldest_first).await else {
+                                    return;
+                                };
+                                let (credit, batch_fut) = match item {
+                                    PoolItem::ReadyTask(task) => task,
+                                    PoolItem::Stream((unit_seq, credit, mut stream)) => {
+                                        let next_item =
+                                            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                                stream.next().now_or_never()
+                                            }));
+                                        match next_item {
+                                            Ok(Some(Some(Ok(batch_fut)))) => {
+                                                let credit_for_decode = credit.clone();
+                                                pool.return_stream((unit_seq, credit, stream));
+                                                (credit_for_decode, batch_fut)
+                                            }
+                                            Ok(Some(Some(Err(err)))) => {
+                                                drop(stream);
+                                                drop(credit);
                                                 pool.finish_stream();
+                                                let _ = tx.send(Err(err)).await;
+                                                cancel.cancel();
                                                 return;
                                             }
-                                            continue;
-                                        }
-                                        Err(_) => {
-                                            drop(stream);
-                                            drop(credit);
-                                            pool.finish_stream();
-                                            let _ = tx
-                                                .send(Err(Error::internal(
-                                                    "polling budgeted unit stream panicked"
-                                                        .to_string(),
-                                                )))
-                                                .await;
-                                            cancel.cancel();
-                                            return;
-                                        }
-                                    }
-                                }
-                            };
-                            #[cfg(test)]
-                            let batch_fut = match &probe {
-                                Some(probe) => probe.clone().observe(batch_fut),
-                                None => batch_fut,
-                            };
-                            let res = {
-                                let _decode_timer =
-                                    decode_metrics.as_ref().map(SharedDecodeMetrics::timer);
-                                AssertUnwindSafe(batch_fut)
-                                    .catch_unwind()
-                                    .await
-                                    .unwrap_or_else(|_| {
-                                        Err(Error::internal(
-                                            "decoding budgeted batch panicked".to_string(),
-                                        ))
-                                    })
-                            };
-                            match res {
-                                Ok(batches) => {
-                                    for batch in batches {
-                                        if batch.batch().num_rows() > 0
-                                            && tx.send(Ok((batch, credit.clone()))).await.is_err()
-                                        {
-                                            cancel.cancel();
-                                            return;
+                                            Ok(Some(None)) => {
+                                                drop(stream);
+                                                drop(credit);
+                                                pool.finish_stream();
+                                                continue;
+                                            }
+                                            Ok(None) => {
+                                                if pending_tx
+                                                    .send((unit_seq, credit, stream))
+                                                    .is_err()
+                                                {
+                                                    pool.finish_stream();
+                                                    return;
+                                                }
+                                                continue;
+                                            }
+                                            Err(_) => {
+                                                drop(stream);
+                                                drop(credit);
+                                                pool.finish_stream();
+                                                let _ = tx
+                                                    .send(Err(Error::internal(
+                                                        "polling budgeted unit stream panicked"
+                                                            .to_string(),
+                                                    )))
+                                                    .await;
+                                                cancel.cancel();
+                                                return;
+                                            }
                                         }
                                     }
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(Err(err)).await;
-                                    cancel.cancel();
-                                    return;
+                                };
+                                #[cfg(test)]
+                                let batch_fut = match &probe {
+                                    Some(probe) => probe.clone().observe(batch_fut),
+                                    None => batch_fut,
+                                };
+                                let res = {
+                                    let _decode_timer =
+                                        decode_metrics.as_ref().map(SharedDecodeMetrics::timer);
+                                    AssertUnwindSafe(batch_fut)
+                                        .catch_unwind()
+                                        .await
+                                        .unwrap_or_else(|_| {
+                                            Err(Error::internal(
+                                                "decoding budgeted batch panicked".to_string(),
+                                            ))
+                                        })
+                                };
+                                match res {
+                                    Ok(batches) => {
+                                        for batch in batches {
+                                            if batch.batch().num_rows() > 0
+                                                && tx
+                                                    .send(Ok((batch, credit.clone())))
+                                                    .await
+                                                    .is_err()
+                                            {
+                                                cancel.cancel();
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(Err(err)).await;
+                                        cancel.cancel();
+                                        return;
+                                    }
                                 }
                             }
                         }
-                    }
-                    .in_current_span(),
+                        .in_current_span(),
+                    ),
                 ));
                 decode_workers.push(worker);
             }
@@ -720,13 +727,13 @@ impl SharedAdmittedTasks {
             }
         });
         let producer_cancel = cancel.clone();
-        let producer = SpawnedTask::spawn(async move {
+        let producer = SpawnedTask::spawn(lance_core::cache::with_current_admission(async move {
             tokio::select! {
                 biased;
                 _ = producer_cancel.cancelled() => {},
                 () = produce => {},
             }
-        });
+        }));
         Self {
             ready_batches: ready_rx,
             completed_batches,
@@ -838,18 +845,20 @@ impl FilteredReadStream {
                 move |(idx, scoped_fragment)| {
                     let scan = scan.clone();
                     let opener = opener.clone();
-                    SpawnedTask::spawn(capture_compute_concurrency(
-                        async move {
-                            let Some((fragment, probe_guard)) =
-                                opener.open_adaptive(scoped_fragment, idx == 0).await?
-                            else {
-                                return Ok::<_, Error>(futures::stream::empty().boxed());
-                            };
-                            fragment
-                                .adaptive_probe_and_tail_units(scan, probe_guard)
-                                .await
-                        }
-                        .in_current_span(),
+                    SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                        capture_compute_concurrency(
+                            async move {
+                                let Some((fragment, probe_guard)) =
+                                    opener.open_adaptive(scoped_fragment, idx == 0).await?
+                                else {
+                                    return Ok::<_, Error>(futures::stream::empty().boxed());
+                                };
+                                fragment
+                                    .adaptive_probe_and_tail_units(scan, probe_guard)
+                                    .await
+                            }
+                            .in_current_span(),
+                        ),
                     ))
                     .map(|thread_result| {
                         thread_result.unwrap_or_else(|e| {
@@ -864,14 +873,16 @@ impl FilteredReadStream {
         let open_tasks = futures::stream::iter(scoped_fragments).map(move |scoped_fragment| {
             let scan = scan.clone();
             let opener = opener.clone();
-            SpawnedTask::spawn(capture_compute_concurrency(
-                async move {
-                    let Some(fragment) = opener.open(scoped_fragment).await? else {
-                        return Ok::<_, Error>(futures::stream::empty().boxed());
-                    };
-                    fragment.all_units(scan).await
-                }
-                .in_current_span(),
+            SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                capture_compute_concurrency(
+                    async move {
+                        let Some(fragment) = opener.open(scoped_fragment).await? else {
+                            return Ok::<_, Error>(futures::stream::empty().boxed());
+                        };
+                        fragment.all_units(scan).await
+                    }
+                    .in_current_span(),
+                ),
             ))
             .map(|thread_result| {
                 thread_result.unwrap_or_else(|e| {
@@ -918,8 +929,10 @@ impl FilteredReadStream {
                 }
             }
         };
-        SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
-            .map(|thread_result| thread_result.unwrap())
+        SpawnedTask::spawn(lance_core::cache::with_current_admission(
+            capture_compute_concurrency(read.in_current_span()),
+        ))
+        .map(|thread_result| thread_result.unwrap())
     }
 
     /// Reads a unit for `SharedAdmittedTasks` with a tracked [`UnitCredit`]
@@ -959,7 +972,9 @@ impl FilteredReadStream {
             });
             (unit_seq, credit, res)
         };
-        SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
+        SpawnedTask::spawn(lance_core::cache::with_current_admission(
+            capture_compute_concurrency(read.in_current_span()),
+        ))
     }
 
     /// Reads the units with up to `readahead` of them admitted ahead, taking

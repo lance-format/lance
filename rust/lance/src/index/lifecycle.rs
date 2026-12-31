@@ -302,6 +302,30 @@ pub(super) async fn build_index_metadata_from_segments(
 }
 
 impl Dataset {
+    pub(crate) fn run_without_foreground_cache_admission<'a, T: 'a>(
+        index_cache: LanceCache,
+        metadata_cache: LanceCache,
+        operation: futures::future::BoxFuture<'a, T>,
+    ) -> futures::future::BoxFuture<'a, T> {
+        crate::index::frag_reuse::run_without_foreground_cache_admission(
+            index_cache,
+            metadata_cache,
+            operation,
+        )
+    }
+
+    pub(crate) fn without_foreground_cache_admission<'a, T: 'a>(
+        &self,
+        operation: futures::future::BoxFuture<'a, T>,
+    ) -> futures::future::BoxFuture<'a, T> {
+        let metadata_cache: &LanceCache = self.table_state.metadata_cache.as_ref();
+        Self::run_without_foreground_cache_admission(
+            self.index_cache.as_ref().0.clone(),
+            metadata_cache.clone(),
+            operation,
+        )
+    }
+
     pub(super) fn query_listing_cache(
         &self,
     ) -> Option<(Cow<'_, LanceCache>, QueryIndexListingKey<'_>)> {
@@ -344,6 +368,22 @@ impl Dataset {
     }
 
     async fn merge_existing_index_segments_inner(
+        &self,
+        source_segments: Vec<IndexMetadata>,
+        local_built_indices: &[IndexMetadata],
+        progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    ) -> Result<IndexMetadata> {
+        self.without_foreground_cache_admission(Box::pin(
+            self.merge_existing_index_segments_inner_scoped(
+                source_segments,
+                local_built_indices,
+                progress,
+            ),
+        ))
+        .await
+    }
+
+    async fn merge_existing_index_segments_inner_scoped(
         &self,
         mut source_segments: Vec<IndexMetadata>,
         local_built_indices: &[IndexMetadata],
@@ -925,7 +965,14 @@ impl Dataset {
                 empty_segments: HashSet::new(),
             }),
             Some(fri) => {
-                let mut listing = frag_reuse_reader::load_indices(self, fri, &indices).await?;
+                let admit_to_cache = !crate::index::frag_reuse::is_maintenance_non_admitting();
+                let mut listing = frag_reuse_reader::load_indices_with_admission(
+                    self,
+                    fri,
+                    &indices,
+                    admit_to_cache,
+                )
+                .await?;
                 listing.unverifiable.extend(zone_unverifiable);
                 if !zone_unverifiable_uuids.is_empty() {
                     listing
@@ -2719,12 +2766,14 @@ impl DatasetIndexExt for Dataset {
         segments_per_task: usize,
         max_segments_to_merge: Option<usize>,
     ) -> Result<crate::index::segment_merge::IndexMergePlan> {
-        crate::index::merge::plan_index_segment_merge(
-            self,
-            index_name,
-            segments_per_task,
-            max_segments_to_merge,
-        )
+        self.without_foreground_cache_admission(Box::pin(
+            crate::index::merge::plan_index_segment_merge(
+                self,
+                index_name,
+                segments_per_task,
+                max_segments_to_merge,
+            ),
+        ))
         .await
     }
 
@@ -2733,7 +2782,10 @@ impl DatasetIndexExt for Dataset {
         plan: &crate::index::segment_merge::IndexMergePlan,
         task_id: u32,
     ) -> Result<crate::index::segment_merge::IndexMergeResult> {
-        crate::index::merge::execute_index_merge_task(self, plan, task_id).await
+        self.without_foreground_cache_admission(Box::pin(
+            crate::index::merge::execute_index_merge_task(self, plan, task_id),
+        ))
+        .await
     }
 
     async fn commit_index_merge_results(
@@ -2741,7 +2793,10 @@ impl DatasetIndexExt for Dataset {
         plan: &crate::index::segment_merge::IndexMergePlan,
         results: Vec<crate::index::segment_merge::IndexMergeResult>,
     ) -> Result<()> {
-        crate::index::merge::commit_index_merge_results(self, plan, results).await
+        crate::index::frag_reuse::with_maintenance_scope(Box::pin(
+            crate::index::merge::commit_index_merge_results(self, plan, results),
+        ))
+        .await
     }
 
     async fn merge_existing_index_segments(
@@ -2991,100 +3046,151 @@ impl DatasetIndexExt for Dataset {
                 })
             })
             .transpose()?;
-        // Planning may train an index too, so keep every stage in the scope.
-        let optimize = async {
-            let scope = OperationScope::start(ObservedOperation::OptimizeIndices, || None)?;
-            let stages = scope.stages();
-            // The builders the optimization runs, the planner's included, report
-            // their stages into it.
-            let options = optimize::observing_options(&stages, options);
+        let index_cache = self.index_cache.as_ref().0.clone();
+        let metadata_cache: &LanceCache = self.table_state.metadata_cache.as_ref();
+        let metadata_cache = metadata_cache.clone();
+        let scope = OperationScope::start(ObservedOperation::OptimizeIndices, || None)?;
+        let stages = scope.stages();
+        // The builders the optimization runs, the planner's included, report
+        // their stages into it.
+        let options = optimize::observing_options(&stages, options);
+        let run = with_local_optimize_coverage(crate::index::frag_reuse::with_maintenance_scope(
+            Box::pin(async {
+                enum PreparedOptimize<S, C> {
+                    Combined(S, C),
+                    Standard(S, Box<Transaction>, Vec<IndexMetadata>),
+                }
 
-            let plan_stage = stages.start("plan");
-            // Grouped from the complete list so a name's segments are all accounted
-            // for. A segment this build cannot read is still coverage, and merging
-            // against a group whose coverage is only partly visible would commit a
-            // new segment claiming fragments an existing one already holds.
-            let indices = load_all_indices(self).await?;
+                let prepared = Self::run_without_foreground_cache_admission(
+                    index_cache,
+                    metadata_cache,
+                    Box::pin(async {
+                        let plan_stage = stages.start("plan");
+                        // Grouped from the complete list so a name's segments are all accounted
+                        // for. A segment this build cannot read is still coverage, and merging
+                        // against a group whose coverage is only partly visible would commit a
+                        // new segment claiming fragments an existing one already holds.
+                        let indices = load_all_indices(self).await?;
 
-            // The stages a distributed optimize runs across workers, run here in
-            // turn: without row bounds every index is one task that does the
-            // whole single-process optimize, and every merge passes it through.
-            let Some(plan) = optimize::plan_optimize_indices_or_skip(
-                self,
-                &indices,
-                &options,
-                optimize::OptimizeExecution::Local,
-            )
-            .await?
-            else {
-                plan_stage.complete();
-                scope.finish();
-                return Ok(());
-            };
-            plan_stage.complete();
-
-            let build_stage = stages.start("build_segments");
-            if let [task] = plan.tasks.as_slice()
-                && let Some(combined) = Box::pin(
-                    crate::dataset::optimize::remapping::stage_zonemap_repair_and_append(
-                        self, &indices, task, &options,
-                    ),
-                )
-                .await?
-            {
-                build_stage.complete();
-                let commit_stage = stages.start("commit");
-                combined.commit(self, &options).await?;
-                commit_stage.complete();
-                scope.finish();
-                return Ok(());
-            }
-            let mut built = Vec::with_capacity(plan.tasks.len());
-            for task in &plan.tasks {
-                built.extend(
-                    task.execute_with_progress(self, options.progress.clone())
+                        // The stages a distributed optimize runs across workers, run here in
+                        // turn: without row bounds every index is one task that does the
+                        // whole single-process optimize, and every merge passes it through.
+                        let Some(plan) = optimize::plan_optimize_indices_or_skip(
+                            self,
+                            &indices,
+                            &options,
+                            optimize::OptimizeExecution::Local,
+                        )
                         .boxed()
-                        .await?,
-                );
-            }
-            build_stage.complete();
+                        .await?
+                        else {
+                            plan_stage.complete();
+                            return Ok::<_, Error>(None);
+                        };
+                        plan_stage.complete();
 
-            let merge_stage = stages.start("merge_segments");
-            let mut merged = Vec::with_capacity(plan.merges.len());
-            for merge in &plan.merges {
-                merged.extend(
-                    merge
-                        .execute_with_progress(self, &built, options.progress.clone())
+                        let build_stage = stages.start("build_segments");
+                        if let [task] = plan.tasks.as_slice()
+                            && let Some(combined) = Box::pin(
+                                crate::dataset::optimize::remapping::stage_zonemap_repair_and_append(
+                                    self, &indices, task, &options,
+                                ),
+                            )
+                            .await?
+                        {
+                            build_stage.complete();
+                            let commit_stage = stages.start("commit");
+                            return Ok::<_, Error>(Some(PreparedOptimize::Combined(
+                                commit_stage,
+                                combined,
+                            )));
+                        }
+                        let mut built = Vec::with_capacity(plan.tasks.len());
+                        for task in &plan.tasks {
+                            built.extend(
+                                task.execute_with_progress(self, options.progress.clone())
+                                    .boxed()
+                                    .await?,
+                            );
+                        }
+                        build_stage.complete();
+
+                        let merge_stage = stages.start("merge_segments");
+                        let mut merged = Vec::with_capacity(plan.merges.len());
+                        for merge in &plan.merges {
+                            merged.extend(
+                                merge
+                                    .execute_with_progress(self, &built, options.progress.clone())
+                                    .boxed()
+                                    .await?,
+                            );
+                        }
+                        let (catchup_results, catchup_local_built, preserve_order_names) =
+                            crate::dataset::optimize::remapping::plan_and_build_frag_reuse_catchup(
+                                self, &options, &merged,
+                            )
+                            .boxed()
+                            .await?;
+                        merged.extend(catchup_results);
+                        merge_stage.complete();
+
+                        // Without results this still commits when MemWAL catch-up needs it.
+                        let commit_stage = stages.start("commit");
+                        let transaction = optimize::prepare_commit_optimize_indices_transaction(
+                            self,
+                            merged,
+                            &options,
+                            &preserve_order_names,
+                        )
                         .boxed()
-                        .await?,
-                );
-            }
-            let (catchup_results, catchup_local_built, preserve_order_names) =
-                crate::dataset::optimize::remapping::plan_and_build_frag_reuse_catchup(
-                    self, &options, &merged,
+                        .await?;
+                        if let Some(transaction) = transaction {
+                            Ok::<_, Error>(Some(PreparedOptimize::Standard(
+                                commit_stage,
+                                Box::new(transaction),
+                                catchup_local_built,
+                            )))
+                        } else {
+                            commit_stage.complete();
+                            Ok::<_, Error>(None)
+                        }
+                    }),
                 )
                 .await?;
-            merged.extend(catchup_results);
-            merge_stage.complete();
 
-            // Without results this still commits when MemWAL catch-up needs it.
-            let commit_stage = stages.start("commit");
-            optimize::commit_optimize_indices_with_local_built(
-                self,
-                merged,
-                catchup_local_built,
-                &preserve_order_names,
-                &options,
-            )
-            .await?;
-            commit_stage.complete();
-            scope.finish();
-            Ok(())
-        };
-        let optimize = with_local_optimize_coverage(optimize);
+                match prepared {
+                    Some(PreparedOptimize::Combined(commit_stage, combined)) => {
+                        combined.commit(self, &options).await?;
+                        commit_stage.complete();
+                    }
+                    Some(PreparedOptimize::Standard(
+                        commit_stage,
+                        transaction,
+                        local_built_indices,
+                    )) => {
+                        // Keep `apply_commit` outside `without_admission` so standard commit
+                        // metadata caching (`ManifestKey` and `IndexMetadataKey` with exact
+                        // `created_at`) runs normally without admitting segment/vector state,
+                        // while remaining inside `with_local_optimize_coverage` so commit hooks
+                        // can verify locally-built coverage receipts.
+                        self.apply_commit_with_local_built(
+                            *transaction,
+                            &Default::default(),
+                            &CommitConfig::default(),
+                            local_built_indices,
+                        )
+                        .await?;
+                        commit_stage.complete();
+                    }
+                    None => {}
+                }
+                scope.finish();
+                Ok::<_, Error>(())
+            }),
+        ));
         match num_threads {
-            Some(num_threads) => Box::pin(with_compute_concurrency(num_threads, optimize)).await,
-            None => Box::pin(optimize).await,
+            Some(num_threads) => Box::pin(with_compute_concurrency(num_threads, run)).await,
+            None => run.await,
         }
     }
 }

@@ -3138,13 +3138,15 @@ impl RowStreamRead {
                             let unit_admission = scan_budget.admission();
                             let decode_parallelism = this.decode_parallelism();
                             DataFusionResult::Ok(
-                                SpawnedTask::spawn(capture_compute_concurrency(
-                                    this.execute_prepared_batch(
-                                        prepared,
-                                        unit_admission,
-                                        decode_parallelism,
-                                    )
-                                    .in_current_span(),
+                                SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                                    capture_compute_concurrency(
+                                        this.execute_prepared_batch(
+                                            prepared,
+                                            unit_admission,
+                                            decode_parallelism,
+                                        )
+                                        .in_current_span(),
+                                    ),
                                 ))
                                 .map(|res| match res {
                                     Ok(result) => result,
@@ -3206,14 +3208,16 @@ impl RowStreamRead {
                             DataFusionResult::Ok(
                                 // SpawnedTask aborts on drop: cancelling the query
                                 // cancels in-flight batches
-                                SpawnedTask::spawn(capture_compute_concurrency(
-                                    this.execute_batch(
-                                        batch,
-                                        batch_index as u32,
-                                        admission,
-                                        decode_parallelism,
-                                    )
-                                    .in_current_span(),
+                                SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                                    capture_compute_concurrency(
+                                        this.execute_batch(
+                                            batch,
+                                            batch_index as u32,
+                                            admission,
+                                            decode_parallelism,
+                                        )
+                                        .in_current_span(),
+                                    ),
                                 ))
                                 .map(|res| match res {
                                     Ok(result) => result,

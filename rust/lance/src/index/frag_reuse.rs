@@ -15,7 +15,7 @@ pub use crate::index::frag_reuse_with_stable_row_ids::{
     ensure_frag_reuse_recording_allowed, is_hidden_by_frag_reuse,
 };
 use lance_core::Error;
-use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_index::frag_reuse::{
     CompactFragReuseIndex, CompactFragReuseIndexHandle, FRAG_REUSE_INDEX_NAME,
@@ -643,7 +643,7 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
         )));
     }
 
-    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
+    let mapping = open_tagged_mapping_for_current_scope(dataset, fri).await?;
     let plan = fri_query_plan(dataset, fri, stored, &mapping, segments).await?;
     tagged_segment_coverages(dataset, segments, stored, &plan).await
 }
@@ -731,7 +731,7 @@ pub(crate) async fn segment_coverage_reason(
     if fri.index_version != 1 {
         return Ok(None);
     }
-    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
+    let mapping = open_tagged_mapping_for_current_scope(dataset, fri).await?;
     let plan = fri_query_plan(dataset, fri, &stored, &mapping, &[index]).await?;
     Ok(match plan.segments.get(&index.uuid) {
         Some(SegmentRemappingPlan::MissingCoverage(reason)) => Some(*reason),
@@ -801,7 +801,7 @@ pub(crate) async fn tagged_merge_claim(
             fri.index_version
         )));
     }
-    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
+    let mapping = open_tagged_mapping_for_current_scope(dataset, fri).await?;
     let members: Vec<_> = stored
         .iter()
         .filter(|entry| entry.name == index_name)
@@ -930,6 +930,15 @@ pub(crate) async fn plan_staged_segments(
     dataset: &Dataset,
     segments: &[IndexMetadata],
 ) -> lance_core::Result<Option<StagedRemappingPlans>> {
+    dataset
+        .without_foreground_cache_admission(Box::pin(plan_staged_segments_inner(dataset, segments)))
+        .await
+}
+
+async fn plan_staged_segments_inner(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+) -> lance_core::Result<Option<StagedRemappingPlans>> {
     let Some(mapping) = open_tagged_history(dataset).await? else {
         return Ok(None);
     };
@@ -1004,7 +1013,7 @@ async fn open_tagged_history(
     let Some(fri) = tagged_history_entry(dataset).await? else {
         return Ok(None);
     };
-    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, &fri).await?;
+    let mapping = open_tagged_mapping_for_current_scope(dataset, &fri).await?;
     Ok(Some(mapping))
 }
 
@@ -1053,8 +1062,7 @@ impl TaggedHistory {
         let planner = match self.planner.take() {
             Some(planner) => planner,
             None => CompositionPlanner {
-                mapping: super::frag_reuse_reader::FragmentReuseIndex::open(dataset, &self.entry)
-                    .await?,
+                mapping: open_tagged_mapping_for_current_scope(dataset, &self.entry).await?,
                 classified: HashSet::new(),
                 exclusions: HashMap::new(),
                 read_errors: HashMap::new(),
@@ -1201,23 +1209,197 @@ pub(crate) async fn open_row_id_remapping(
     open_row_id_remapping_with_plan(dataset, index, None, OpenPurpose::Query, metrics).await
 }
 
-/// Per-decision shared FRI lookup cache used by vector compatibility checks
-/// (both Tier 1 lightweight probing and Tier 2 sequential fallback) so retained
-/// segments reuse a single snapshot `stored` listing and at most one
-/// `FriQueryPlan` without admitting entries into `dataset.index_cache`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SnapshotListingKey {
+    version: u64,
+    store_prefix: String,
+    base: String,
+    e_tag: Option<String>,
+}
+
+impl SnapshotListingKey {
+    pub(crate) fn for_dataset(dataset: &Dataset) -> Self {
+        Self {
+            version: dataset.manifest.version,
+            store_prefix: dataset.table_state.storage.store_prefix.clone(),
+            base: dataset.table_state.base.to_string(),
+            e_tag: dataset.table_state.manifest_location.e_tag.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TaggedMappingKey {
+    uuid: Uuid,
+    index_version: i32,
+    store_prefix: String,
+    directory: String,
+    manifest_version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SnapshotPlanKey {
+    snapshot: SnapshotListingKey,
+    fri_uuid: Uuid,
+    /// `fri_query_plan` loads `fts_withdrawals` only for selected plain-address
+    /// FTS indices on stable-row-ID tables; key by logical FTS index name so
+    /// vector/scalar and distinct FTS indices never share incompatible plans.
+    fts_index_name: Option<String>,
+}
+
+fn local_row_map_cache_bytes() -> usize {
+    use lance_table::system_index::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BYTES;
+    if crate::index::vector::builder::constrained_vector_batch_bytes().is_some() {
+        2 * ROW_MAP_CACHE_CHUNK_BYTES
+    } else {
+        5 * ROW_MAP_CACHE_CHUNK_BYTES
+    }
+}
+
+fn single_flight_cell<K: Eq + std::hash::Hash, V>(
+    map: &std::sync::Mutex<HashMap<K, Arc<tokio::sync::OnceCell<V>>>>,
+    key: K,
+) -> Arc<tokio::sync::OnceCell<V>> {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+        .clone()
+}
+
+type StoredListingCell = Arc<tokio::sync::OnceCell<Arc<Vec<IndexMetadata>>>>;
+type V0HistoryEntry = (Arc<CompactFragReuseIndex>, Arc<V0HistoryDigests>);
+type V0HistoryCell = Arc<tokio::sync::OnceCell<V0HistoryEntry>>;
+type TaggedMappingCell =
+    Arc<tokio::sync::OnceCell<Arc<super::frag_reuse_reader::FragmentReuseIndex>>>;
+type SnapshotPlanCell = Arc<tokio::sync::OnceCell<Arc<FriQueryPlan>>>;
+
+/// Per-decision / per-operation shared FRI lookup cache used by maintenance
+/// operations and vector compatibility checks so retained segments reuse a
+/// single snapshot `stored` listing, a single v0 FRI history & digest table,
+/// a single isolated v1 `FragmentReuseIndex` (with a bounded 8/20 MiB
+/// operation-local row-map chunk cache), and at most one `FriQueryPlan` per
+/// snapshot without admitting entries into foreground caches.
 #[derive(Default)]
 pub(crate) struct CompatibilityFriSession {
-    stored: tokio::sync::OnceCell<Arc<Vec<IndexMetadata>>>,
-    snapshot_plan: tokio::sync::OnceCell<Arc<FriQueryPlan>>,
+    stored_listings: std::sync::Mutex<HashMap<SnapshotListingKey, StoredListingCell>>,
+    v0_histories: std::sync::Mutex<HashMap<Uuid, V0HistoryCell>>,
+    tagged_mappings: std::sync::Mutex<HashMap<TaggedMappingKey, TaggedMappingCell>>,
+    snapshot_plans: std::sync::Mutex<HashMap<SnapshotPlanKey, SnapshotPlanCell>>,
+    local_row_map_cache: std::sync::OnceLock<Arc<LanceCache>>,
 }
 
 impl CompatibilityFriSession {
-    async fn stored(&self, dataset: &Dataset) -> lance_core::Result<&[IndexMetadata]> {
-        let stored = self
-            .stored
-            .get_or_try_init(|| async { super::loading::load_all_indices(dataset).await })
-            .await?;
-        Ok(stored.as_slice())
+    pub(crate) fn local_row_map_cache(&self) -> Arc<LanceCache> {
+        self.local_row_map_cache
+            .get_or_init(|| Arc::new(LanceCache::with_capacity(local_row_map_cache_bytes())))
+            .clone()
+    }
+
+    pub(crate) async fn stored_listing<F, Fut>(
+        &self,
+        dataset: &Dataset,
+        loader: F,
+    ) -> lance_core::Result<Arc<Vec<IndexMetadata>>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = lance_core::Result<Arc<Vec<IndexMetadata>>>>,
+    {
+        let cell = single_flight_cell(
+            &self.stored_listings,
+            SnapshotListingKey::for_dataset(dataset),
+        );
+        cell.get_or_try_init(loader).await.cloned()
+    }
+
+    pub(super) fn stored<'a>(
+        &'a self,
+        dataset: &'a Dataset,
+    ) -> futures::future::BoxFuture<'a, lance_core::Result<Arc<Vec<IndexMetadata>>>> {
+        Box::pin(async move {
+            self.stored_listing(dataset, || {
+                super::loading::load_all_indices_uncached_for_session(dataset, self)
+            })
+            .await
+        })
+    }
+
+    pub(super) fn v0_history<'a>(
+        &'a self,
+        dataset: &'a Dataset,
+        fri: &'a IndexMetadata,
+        metrics: &'a dyn MetricsCollector,
+    ) -> futures::future::BoxFuture<'a, lance_core::Result<V0HistoryEntry>> {
+        Box::pin(async move {
+            let identity = v0_cache_identity(dataset, fri);
+            let cell = single_flight_cell(&self.v0_histories, identity);
+            cell.get_or_try_init(|| async {
+                let legacy = if let Some(cached) = dataset
+                    .index_cache
+                    .get_resident_with_key(&crate::session::index_caches::FragReuseIndexKey {
+                        uuid: &identity,
+                    })
+                    .await
+                {
+                    cached
+                } else {
+                    let details = load_frag_reuse_index_details(dataset, fri).await?;
+                    let index = open_frag_reuse_index(fri.uuid, details.as_ref()).await?;
+                    tracing::info!(
+                        target: lance_core::utils::tracing::TRACE_IO_EVENTS,
+                        index_uuid=%fri.uuid,
+                        r#type=lance_core::utils::tracing::IO_TYPE_OPEN_FRAG_REUSE
+                    );
+                    metrics.record_index_load();
+                    Arc::new(index)
+                };
+                let digests = if let Some(cached) = dataset
+                    .index_cache
+                    .get_resident_with_key(&V0HistoryDigestsKey { history: &identity })
+                    .await
+                {
+                    cached
+                } else {
+                    Arc::new(V0HistoryDigests::new(&legacy.details))
+                };
+                Ok((legacy, digests))
+            })
+            .await
+            .cloned()
+        })
+    }
+
+    pub(crate) fn tagged_mapping<'a>(
+        &'a self,
+        dataset: &'a Dataset,
+        fri: &'a IndexMetadata,
+    ) -> futures::future::BoxFuture<
+        'a,
+        lance_core::Result<Arc<super::frag_reuse_reader::FragmentReuseIndex>>,
+    > {
+        Box::pin(async move {
+            let store = dataset.storage_for_index(fri).await?;
+            let directory = dataset.indice_files_dir(fri)?.to_string();
+            let key = TaggedMappingKey {
+                uuid: fri.uuid,
+                index_version: fri.index_version,
+                store_prefix: store.store_prefix.clone(),
+                directory,
+                manifest_version: dataset.manifest.version,
+            };
+            let cell = single_flight_cell(&self.tagged_mappings, key);
+            cell.get_or_try_init(|| async {
+                super::frag_reuse_reader::FragmentReuseIndex::open_with_admission(
+                    dataset,
+                    fri,
+                    false,
+                    Some(self.local_row_map_cache()),
+                )
+                .await
+            })
+            .await
+            .cloned()
+        })
     }
 
     async fn snapshot_plan(
@@ -1228,23 +1410,185 @@ impl CompatibilityFriSession {
         mapping: &Arc<super::frag_reuse_reader::FragmentReuseIndex>,
         index: &IndexMetadata,
     ) -> lance_core::Result<Arc<FriQueryPlan>> {
-        let plan = self
-            .snapshot_plan
+        let key = SnapshotPlanKey {
+            snapshot: SnapshotListingKey::for_dataset(dataset),
+            fri_uuid: fri.uuid,
+            fts_index_name: (dataset.manifest.uses_stable_row_ids()
+                && super::provenance::is_plain_address_fts(index))
+            .then(|| index.name.clone()),
+        };
+        let cell = single_flight_cell(&self.snapshot_plans, key.clone());
+        let plan = cell
             .get_or_try_init(|| async {
                 #[cfg(test)]
                 let _ = COMPAT_FRI_PLAN_BUILDS
                     .try_with(|count| count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
                 fri_query_plan(dataset, fri, stored, mapping, &[index]).await
             })
-            .await?;
-        Ok(plan.clone())
+            .await?
+            .clone();
+        // Match `fri_query_plan_for_listing`: never freeze a plan containing
+        // an `Unverifiable` segment across calls in the same operation scope.
+        if plan.segments.values().any(|segment| {
+            matches!(
+                segment,
+                SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Unverifiable)
+            )
+        }) {
+            let mut guard = self
+                .snapshot_plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &cell))
+            {
+                guard.remove(&key);
+            }
+        }
+        Ok(plan)
     }
+}
+
+/// Operation-scoped maintenance state carried in a crate-private task-local
+/// while [`Dataset::run_without_foreground_cache_admission`] is active.
+#[derive(Default)]
+pub(crate) struct MaintenanceOperationScope {
+    pub(crate) fri_session: CompatibilityFriSession,
+    /// Ephemeral operation-local data-file metadata cache shared across
+    /// multi-chunk maintenance vector fetches (`take_vectors_stream` and
+    /// `select_vectors`) so repeated `TakeBuilder` calls reuse fragment
+    /// footers/metadata indices without admitting into foreground caches.
+    local_metadata_cache: std::sync::OnceLock<crate::session::caches::GlobalMetadataCache>,
+}
+
+impl MaintenanceOperationScope {
+    pub(crate) fn local_metadata_cache(
+        &self,
+        dataset: &Dataset,
+    ) -> Arc<crate::session::caches::DSMetadataCache> {
+        let global = self.local_metadata_cache.get_or_init(|| {
+            let cap = if lance_core::memory::constrained_cgroup_limit_bytes(
+                lance_core::memory::cgroup_memory_limit_bytes(),
+            )
+            .is_some()
+            {
+                4 * 1024 * 1024
+            } else {
+                8 * 1024 * 1024
+            };
+            let local_session =
+                crate::session::Session::new(0, cap, dataset.session.store_registry());
+            local_session.metadata_cache().clone()
+        });
+        Arc::new(global.for_dataset(&dataset.table_state.uri))
+    }
+}
+
+pub(crate) fn dataset_with_maintenance_metadata_cache(dataset: &Dataset) -> Dataset {
+    let Some(scope) = active_maintenance_scope() else {
+        return dataset.clone();
+    };
+    let mut cloned = dataset.clone();
+    cloned.table_state.metadata_cache = scope.local_metadata_cache(dataset);
+    cloned
+}
+
+tokio::task_local! {
+    static MAINTENANCE_SCOPE: Arc<MaintenanceOperationScope>;
+}
+
+pub(crate) fn active_maintenance_scope() -> Option<Arc<MaintenanceOperationScope>> {
+    MAINTENANCE_SCOPE.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn is_maintenance_non_admitting() -> bool {
+    MAINTENANCE_SCOPE.try_with(|_| ()).is_ok()
+}
+
+pub(crate) fn with_maintenance_scope<'a, T: 'a>(
+    operation: futures::future::BoxFuture<'a, T>,
+) -> futures::future::BoxFuture<'a, T> {
+    Box::pin(async move {
+        let scope = active_maintenance_scope()
+            .unwrap_or_else(|| Arc::new(MaintenanceOperationScope::default()));
+        MAINTENANCE_SCOPE.scope(scope, operation).await
+    })
+}
+
+pub(crate) fn run_without_foreground_cache_admission<'a, T: 'a>(
+    index_cache: LanceCache,
+    metadata_cache: LanceCache,
+    operation: futures::future::BoxFuture<'a, T>,
+) -> futures::future::BoxFuture<'a, T> {
+    with_maintenance_scope(Box::pin(async move {
+        index_cache
+            .without_admission(metadata_cache.without_admission(operation))
+            .await
+    }))
+}
+
+pub(crate) async fn open_tagged_mapping_non_admitting(
+    dataset: &Dataset,
+    fri: &IndexMetadata,
+    session: Option<&CompatibilityFriSession>,
+) -> lance_core::Result<Arc<super::frag_reuse_reader::FragmentReuseIndex>> {
+    let active_scope = active_maintenance_scope();
+    let effective_session = active_scope.as_deref().map(|s| &s.fri_session).or(session);
+    if let Some(session) = effective_session {
+        session.tagged_mapping(dataset, fri).await
+    } else {
+        super::frag_reuse_reader::FragmentReuseIndex::open_with_admission(
+            dataset,
+            fri,
+            false,
+            Some(Arc::new(LanceCache::with_capacity(
+                local_row_map_cache_bytes(),
+            ))),
+        )
+        .await
+    }
+}
+
+async fn open_tagged_mapping_for_current_scope(
+    dataset: &Dataset,
+    fri: &IndexMetadata,
+) -> lance_core::Result<Arc<super::frag_reuse_reader::FragmentReuseIndex>> {
+    if let Some(scope) = active_maintenance_scope() {
+        scope.fri_session.tagged_mapping(dataset, fri).await
+    } else {
+        super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await
+    }
+}
+
+/// Open the legacy v0 fragment reuse index for maintenance helpers without
+/// admitting entries into foreground `index_cache` or `metadata_cache`.
+pub(crate) async fn open_frag_reuse_index_without_admission(
+    dataset: &Dataset,
+) -> lance_core::Result<Option<Arc<CompactFragReuseIndex>>> {
+    use crate::index::DatasetIndexInternalExt;
+    dataset
+        .without_foreground_cache_admission(Box::pin(
+            dataset.open_frag_reuse_index(&lance_index::metrics::NoOpMetricsCollector),
+        ))
+        .await
 }
 
 #[cfg(test)]
 tokio::task_local! {
     static COMPAT_FRI_PLAN_BUILDS: Arc<std::sync::atomic::AtomicUsize>;
     static FRI_QUERY_PLAN_BUILDS: Arc<std::sync::atomic::AtomicUsize>;
+    static V0_FRI_CONSTRUCTIONS: Arc<std::sync::atomic::AtomicUsize>;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_v0_fri_constructions<F, T>(fut: F) -> (T, usize)
+where
+    F: std::future::Future<Output = T>,
+{
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let output = V0_FRI_CONSTRUCTIONS.scope(count.clone(), fut).await;
+    (output, count.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -1283,8 +1627,16 @@ pub(super) async fn open_row_id_remapping_with_plan(
     // listing (whose tagged post-processing recomputes coverage) is only
     // consulted inside the once-per-snapshot plan build.
     let stored = super::loading::load_all_indices(dataset).await?;
+    let admit_to_cache = purpose != OpenPurpose::Maintenance && !is_maintenance_non_admitting();
     open_row_id_remapping_from_metadata_with_session(
-        dataset, index, &stored, staged, purpose, metrics, None,
+        dataset,
+        index,
+        &stored,
+        staged,
+        purpose,
+        metrics,
+        None,
+        admit_to_cache,
     )
     .await
 }
@@ -1301,21 +1653,82 @@ pub(crate) async fn open_row_id_remapping_with_session(
     metrics: &dyn MetricsCollector,
     session: Option<&CompatibilityFriSession>,
 ) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
-    match session {
+    let admit_to_cache = purpose != OpenPurpose::Maintenance && !is_maintenance_non_admitting();
+    open_row_id_remapping_with_session_and_admission(
+        dataset,
+        index,
+        staged,
+        purpose,
+        metrics,
+        session,
+        admit_to_cache,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_row_id_remapping_with_session_and_admission(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    staged: Option<&SegmentRemappingPlan>,
+    purpose: OpenPurpose,
+    metrics: &dyn MetricsCollector,
+    session: Option<&CompatibilityFriSession>,
+    admit_to_cache: bool,
+) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
+    let active_scope = active_maintenance_scope();
+    let effective_session = active_scope.as_deref().map(|s| &s.fri_session).or(session);
+    match effective_session {
         Some(session) => {
             let stored = session.stored(dataset).await?;
-            open_row_id_remapping_from_metadata_with_session(
+            Box::pin(open_row_id_remapping_from_metadata_with_session(
                 dataset,
                 index,
-                stored,
+                &stored,
                 staged,
                 purpose,
                 metrics,
                 Some(session),
-            )
+                admit_to_cache,
+            ))
             .await
         }
-        None => open_row_id_remapping_with_plan(dataset, index, staged, purpose, metrics).await,
+        None if !admit_to_cache => {
+            // Use a short-lived local session to share the cold v0 FRI
+            // external `details.binpb` load between stored listing derivation
+            // and remapper construction without admitting to foreground caches
+            // or creating a CompatibilityFriSession snapshot plan for v1 FRI.
+            let local_v0 = CompatibilityFriSession::default();
+            let stored = local_v0.stored(dataset).await?;
+            let is_v0 = stored
+                .iter()
+                .any(|entry| entry.name == FRAG_REUSE_INDEX_NAME && entry.index_version == 0);
+            Box::pin(open_row_id_remapping_from_metadata_with_session(
+                dataset,
+                index,
+                &stored,
+                staged,
+                purpose,
+                metrics,
+                is_v0.then_some(&local_v0),
+                false,
+            ))
+            .await
+        }
+        None => {
+            let stored = super::loading::load_all_indices(dataset).await?;
+            Box::pin(open_row_id_remapping_from_metadata_with_session(
+                dataset,
+                index,
+                &stored,
+                staged,
+                purpose,
+                metrics,
+                None,
+                admit_to_cache,
+            ))
+            .await
+        }
     }
 }
 
@@ -1328,12 +1741,21 @@ pub(super) async fn open_row_id_remapping_from_metadata(
     purpose: OpenPurpose,
     metrics: &dyn MetricsCollector,
 ) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
+    let admit_to_cache = purpose != OpenPurpose::Maintenance && !is_maintenance_non_admitting();
     open_row_id_remapping_from_metadata_with_session(
-        dataset, index, stored, staged, purpose, metrics, None,
+        dataset,
+        index,
+        stored,
+        staged,
+        purpose,
+        metrics,
+        None,
+        admit_to_cache,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_row_id_remapping_from_metadata_with_session(
     dataset: &Dataset,
     index: &IndexMetadata,
@@ -1342,6 +1764,7 @@ async fn open_row_id_remapping_from_metadata_with_session(
     purpose: OpenPurpose,
     metrics: &dyn MetricsCollector,
     session: Option<&CompatibilityFriSession>,
+    admit_to_cache: bool,
 ) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
     let Some(fri) = stored
         .iter()
@@ -1354,23 +1777,45 @@ async fn open_row_id_remapping_from_metadata_with_session(
         stored,
         index,
     )?;
+    // Prefer any active MaintenanceOperationScope session over ad-hoc per-phase
+    // CompatibilityFriSession instances so listing, prefix validation, descriptor
+    // probes, and full source opens share one v0 history, v1 tagged mapping, and
+    // snapshot plan across the entire maintenance operation.
+    let active_scope = active_maintenance_scope();
+    let effective_session = active_scope.as_deref().map(|s| &s.fri_session).or(session);
+    let admit = admit_to_cache
+        && purpose != OpenPurpose::Maintenance
+        && active_scope.is_none()
+        && session.is_none();
     if fri.index_version == 0 {
-        let legacy = super::loading::open_v0_fri(dataset, fri, metrics).await?;
-        // A cleared v0 history leaves its manifest entry in place. Bloom
-        // queries can use the physical summaries directly and keep the
-        // existing plain cache namespace when there is no remapping.
-        if purpose == OpenPurpose::Query
-            && staged.is_none()
-            && index.fragment_bitmap.is_some()
-            && legacy.details.versions.is_empty()
-            && legacy.is_empty()
-            && index.index_details.as_ref().is_some_and(|details| {
-                IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::BloomFilter)
-            })
-        {
-            return Ok(None);
-        }
         let history = v0_cache_identity(dataset, fri);
+        let (legacy, digests) = if let Some(session) = effective_session {
+            session.v0_history(dataset, fri, metrics).await?
+        } else {
+            let legacy = super::loading::open_v0_fri(dataset, fri, metrics).await?;
+            // A cleared v0 history leaves its manifest entry in place. Bloom
+            // queries can use the physical summaries directly and keep the
+            // existing plain cache namespace when there is no remapping.
+            if purpose == OpenPurpose::Query
+                && staged.is_none()
+                && index.fragment_bitmap.is_some()
+                && legacy.details.versions.is_empty()
+                && legacy.is_empty()
+                && index.index_details.as_ref().is_some_and(|details| {
+                    IndexDetailsType::from_url(&details.type_url)
+                        == Some(IndexDetailsType::BloomFilter)
+                })
+            {
+                return Ok(None);
+            }
+            let digests = dataset
+                .index_cache
+                .get_or_insert_with_key(V0HistoryDigestsKey { history: &history }, || async {
+                    Ok(V0HistoryDigests::new(&legacy.details))
+                })
+                .await?;
+            (legacy, digests)
+        };
         if let Some(SegmentRemappingPlan::V0Merge(physical)) = staged {
             return Ok(Some((
                 history,
@@ -1381,12 +1826,6 @@ async fn open_row_id_remapping_from_metadata_with_session(
                 ),
             )));
         }
-        let digests = dataset
-            .index_cache
-            .get_or_insert_with_key(V0HistoryDigestsKey { history: &history }, || async {
-                Ok(V0HistoryDigests::new(&legacy.details))
-            })
-            .await?;
         let cache_id = v0_segment_cache_id(history, &legacy.details, &digests, index);
         return Ok(Some((
             history,
@@ -1404,12 +1843,16 @@ async fn open_row_id_remapping_from_metadata_with_session(
     }
     // Everything below is v1-only code: legacy-only scopes must never get here.
     lance_index::scalar::check_batch_remapping_entry()?;
-    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
+    let mapping = if admit {
+        super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?
+    } else {
+        open_tagged_mapping_non_admitting(dataset, fri, effective_session).await?
+    };
     let snapshot_plan;
     let plan = match staged {
         Some(plan) => plan,
         None => {
-            snapshot_plan = match session {
+            snapshot_plan = match effective_session {
                 Some(session) => {
                     session
                         .snapshot_plan(dataset, fri, stored, &mapping, index)
@@ -1526,6 +1969,9 @@ pub(crate) async fn open_frag_reuse_index(
     uuid: Uuid,
     details: &FragReuseIndexDetails,
 ) -> lance_core::Result<CompactFragReuseIndex> {
+    #[cfg(test)]
+    let _ = V0_FRI_CONSTRUCTIONS
+        .try_with(|count| count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     CompactFragReuseIndex::try_new(uuid, details.clone())
 }
 

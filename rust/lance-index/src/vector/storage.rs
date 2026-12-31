@@ -2599,8 +2599,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
     ///
     /// Each partition's rows are copied out of the shared read, so a cached
     /// partition does not keep the other partitions' rows alive. A storage
-    /// that reads RaBitQ planes or keeps columns resident loads one partition
-    /// at a time instead.
+    /// that keeps columns resident loads one partition at a time instead.
     pub async fn load_partitions(
         &self,
         part_ids: &[usize],
@@ -2614,11 +2613,10 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             )));
         }
         let schema = self.schema();
-        if self.supports_rabit_planes()
-            || self
-                .resident_store(&schema, io_stats.as_ref())
-                .await?
-                .is_some()
+        if self
+            .resident_store(&schema, io_stats.as_ref())
+            .await?
+            .is_some()
         {
             let mut storages = Vec::with_capacity(part_ids.len());
             for &part_id in part_ids {
@@ -2640,21 +2638,38 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         row_ranges.sort_unstable_by_key(|range| range.start);
         row_ranges.dedup();
         let num_rows: u64 = row_ranges.iter().map(|range| range.end - range.start).sum();
+        let mut merged_ranges: Vec<Range<u64>> = Vec::with_capacity(row_ranges.len());
+        for range in &row_ranges {
+            if let Some(prev) = merged_ranges.last_mut()
+                && prev.end == range.start
+            {
+                prev.end = range.end;
+            } else {
+                merged_ranges.push(range.clone());
+            }
+        }
         // The whole planned read is decoded at once, since its reads cover the
         // partitions together. Partitions are copied straight out of the
         // decoded batches, without first concatenating them, so the read's
         // rows are held at most twice.
-        let batches = if row_ranges.is_empty() {
+        let batches = if merged_ranges.is_empty() {
             Vec::new()
         } else {
             let reader = self
                 .file_reader(io_stats.as_ref(), None)
                 .with_request_planner(planner);
+            let params = if merged_ranges.len() == 1 {
+                let range = &merged_ranges[0];
+                ReadBatchParams::Range(range.start as usize..range.end as usize)
+            } else {
+                ReadBatchParams::Ranges(merged_ranges.into())
+            };
             reader
-                .read_stream(
-                    ReadBatchParams::Ranges(row_ranges.clone().into()),
+                .read_stream_projected(
+                    params,
                     u32::MAX,
                     1,
+                    self.whole_file_projection(),
                     FilterExpression::no_filter(),
                 )
                 .await?
@@ -2688,11 +2703,12 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
                             "partition {part_id} rows {range:?} are missing from the batched read"
                         ))
                     })?;
-                exact_batch(
-                    &schema,
-                    &slice_rows(&batches, offsets[position], range.len()),
-                    true,
-                )?
+                let slices = slice_rows(&batches, offsets[position], range.len());
+                if self.supports_rabit_planes() {
+                    exact_partition_batch(&schema, &slices)?
+                } else {
+                    exact_batch(&schema, &slices, true)?
+                }
             };
             storages.push(self.storage_from_batch(batch).await?);
         }

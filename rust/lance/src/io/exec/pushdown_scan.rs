@@ -357,9 +357,9 @@ impl FragmentScanner {
             })
             .map(move |(batch_id, predicate)| {
                 let scanner_ref = scanner.clone();
-                lance_core::utils::tokio::spawn(async move {
-                    scanner_ref.read_batch(batch_id, predicate).await
-                })
+                lance_core::utils::tokio::spawn(lance_core::cache::with_current_admission(
+                    async move { scanner_ref.read_batch(batch_id, predicate).await },
+                ))
                 .map(|res| match res {
                     Ok(Ok(batch)) => Ok(batch),
                     Ok(Err(err)) => Err(err),

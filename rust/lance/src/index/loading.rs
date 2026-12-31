@@ -566,9 +566,80 @@ pub(crate) fn warn_about_unsupported_indices(manifest: &Manifest, indices: &[Ind
 /// build, including the one that could have read it. Index bookkeeping - name
 /// reservation, replace and removal selection, explicit drop - answers that
 /// second question too: a name it cannot see is a name it will hand out twice.
+/// Single-owner uncached listing loader invoked inside
+/// [`frag_reuse::CompatibilityFriSession::stored`] so `stored_listing`'s
+/// `OnceCell` initialization never re-enters `load_all_indices` or `stored`.
+pub(super) async fn load_all_indices_uncached_for_session(
+    dataset: &Dataset,
+    session: &frag_reuse::CompatibilityFriSession,
+) -> Result<Arc<Vec<IndexMetadata>>> {
+    if let Some(staged) = &dataset.staged_indices {
+        return Ok(staged.metadata.clone());
+    }
+    use lance_table::system_index::frag_reuse::metadata::is_tagged;
+    use lance_table_runtime::commit::CommitIndexHook;
+
+    let table = dataset.table_view().to_table();
+    let hook = crate::io::commit::LanceCommitHook::new(dataset.session.clone());
+    let raw = table.load_index_metadata().await?;
+    let mut entries = raw
+        .iter()
+        .filter(|index| index.name == FRAG_REUSE_INDEX_NAME);
+    let cold_v0_fri = match entries.next() {
+        Some(fri) if !is_tagged(fri) && !entries.clone().any(is_tagged) => {
+            let key = crate::session::index_caches::DerivedIndexListingKey {
+                version: dataset.manifest.version,
+                store_identity: &dataset.table_state.storage.store_prefix,
+                e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
+            };
+            let warm = match dataset
+                .table_state
+                .index_listing_cache(&dataset.manifest, &dataset.index_cache)
+            {
+                Some(cache) => cache.get_resident_with_key(&key).await.is_some(),
+                None => false,
+            };
+            (!warm).then_some(fri)
+        }
+        _ => None,
+    };
+    // Delegate every non-cold-v0 case (no FRI, tagged v1 FRI, or
+    // warm cached listing) directly to the canonical runtime path.
+    let Some(fri) = cold_v0_fri else {
+        return lance_table_runtime::commit::load_all_indices_from_metadata(
+            &table,
+            raw,
+            Some(&hook),
+        )
+        .await;
+    };
+    // Cold v0 FRI only: project coverage via the shared operation
+    // scope so v0 history is constructed once across the whole
+    // maintenance operation, then run legacy detail inference.
+    let (history, _) = session
+        .v0_history(dataset, fri, &NoOpMetricsCollector)
+        .await?;
+    let mut remapped = raw.as_ref().clone();
+    for index in remapped.iter_mut().filter(|index| !is_system_index(index)) {
+        if let Some(bitmap) = &mut index.fragment_bitmap {
+            history.remap_fragment_bitmap_for_index(bitmap, &index.name)?;
+        }
+    }
+    if remapped
+        .iter()
+        .any(|index| hook.needs_legacy_details(&table, index))
+    {
+        hook.infer_legacy_details(&table, &mut remapped).await;
+    }
+    Ok(Arc::new(remapped))
+}
+
 pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
     if let Some(staged) = &dataset.staged_indices {
         return Ok(staged.metadata.clone());
+    }
+    if let Some(scope) = frag_reuse::active_maintenance_scope() {
+        return scope.fri_session.stored(dataset).await;
     }
     let hook = crate::io::commit::LanceCommitHook::new(dataset.session.clone());
     lance_table_runtime::commit::load_all_indices(&dataset.table_view().to_table(), Some(&hook))
@@ -611,6 +682,9 @@ pub(super) async fn open_v0_fri(
     fri: &IndexMetadata,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<CompactFragReuseIndex>> {
+    if let Some(scope) = frag_reuse::active_maintenance_scope() {
+        return Ok(scope.fri_session.v0_history(dataset, fri, metrics).await?.0);
+    }
     let identity = frag_reuse::v0_cache_identity(dataset, fri);
     dataset
         .index_cache
@@ -1514,12 +1588,26 @@ impl Dataset {
         // either, and must not bypass the current segment's visibility rules.
         // Fallback: in-memory cache for legacy indices.
         let vector_cache_key = LegacyVectorIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
-        if let Some(cached) = self.index_cache.get_with_key(&vector_cache_key).await {
+        let cached_vector = if purpose == frag_reuse::OpenPurpose::Maintenance {
+            self.index_cache
+                .get_resident_with_key(&vector_cache_key)
+                .await
+        } else {
+            self.index_cache.get_with_key(&vector_cache_key).await
+        };
+        if let Some(cached) = cached_vector {
             return Ok(cached.0.clone().as_index());
         }
 
         let frag_reuse_cache_key = FragReuseIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
-        if let Some(index) = self.index_cache.get_with_key(&frag_reuse_cache_key).await {
+        let cached_fri = if purpose == frag_reuse::OpenPurpose::Maintenance {
+            self.index_cache
+                .get_resident_with_key(&frag_reuse_cache_key)
+                .await
+        } else {
+            self.index_cache.get_with_key(&frag_reuse_cache_key).await
+        };
+        if let Some(index) = cached_fri {
             return Ok(Arc::new(CompactFragReuseIndexHandle(index)).as_index());
         }
 
@@ -1828,6 +1916,7 @@ impl Dataset {
         }
         // Box the cold/reconstruct path so callers keep small async state
         // machines and the warm live-cache hit above stays zero-allocation.
+        let admit_to_cache = purpose != frag_reuse::OpenPurpose::Maintenance;
         Box::pin(self.open_vector_index_from_metadata_slow(
             column,
             index_meta,
@@ -1839,7 +1928,7 @@ impl Dataset {
             shared_schedulers,
             compatibility_mode,
             fri_session,
-            true,
+            admit_to_cache,
             false,
         ))
         .await
@@ -2047,8 +2136,11 @@ impl Dataset {
         // Translated partitions remain scoped to the dataset and FRI below.
         let file_cache = self.session.index_cache.with_key_prefix("ivf-file");
         let aux_key = aux_file_key(&storage, &index_dir, uuid);
-        let resident_columns_probe = ResidentColumns::shared(&aux_key);
-        let resident_columns_handle = admit_to_cache.then(|| resident_columns_probe.clone());
+        // Never touch RESIDENT_SLOTS or pin ResidentColumnStore allocations on
+        // non-admitting opens so foreground cache eviction releases memory
+        // immediately even while maintenance handles remain alive.
+        let resident_columns_probe = admit_to_cache.then(|| ResidentColumns::shared(&aux_key));
+        let resident_columns_handle = resident_columns_probe.clone();
         let file_cache_for_live = file_cache.clone();
         // What the session declares about the index, for whichever IVF open
         // or reconstruction below runs, and where a reconstruction adds the
@@ -2063,6 +2155,11 @@ impl Dataset {
             .io_stats()
             .filter(|_| !inspection_only)
             .map(|io_stats| Arc::new(OpenReadTimings::new(io_stats.recorder())));
+        let read_only_file_metadata_cache =
+            (!admit_to_cache && !inspection_only && !compatibility_mode).then(|| {
+                let meta: &LanceCache = self.table_state.metadata_cache.as_ref();
+                meta.clone()
+            });
         let open_context = IvfOpenContext {
             rabit_scan_factory: self.session.rabit_scan_factory.clone(),
             origin_latency_hint: self.session.index_origin_latency(),
@@ -2079,10 +2176,19 @@ impl Dataset {
             open_timings: open_timings.clone(),
             disable_resident_columns: compatibility_mode || !admit_to_cache,
             validate_quantizer_at_open: compatibility_mode || inspection_only,
+            read_only_file_metadata_cache,
         };
+        let local_meta_cache = (compatibility_mode || !admit_to_cache)
+            .then(|| {
+                frag_reuse::active_maintenance_scope().map(|scope| scope.local_metadata_cache(self))
+            })
+            .flatten();
         let no_meta_cache = LanceCache::no_cache();
-        let file_metadata_cache = if compatibility_mode || !admit_to_cache {
-            &no_meta_cache
+        let file_metadata_cache: &LanceCache = if compatibility_mode || !admit_to_cache {
+            local_meta_cache
+                .as_deref()
+                .map(std::ops::Deref::deref)
+                .unwrap_or(&no_meta_cache)
         } else {
             self.table_state.metadata_cache.as_ref()
         };
@@ -2091,25 +2197,32 @@ impl Dataset {
         // cannot be reclaimed with the retired segment.
         let resolved = if admit_to_cache {
             self.index_cache
-                .without_admission_during_prewarm(frag_reuse::open_row_id_remapping_with_session(
-                    self,
-                    index_meta,
-                    staged,
-                    purpose,
-                    metrics,
-                    fri_session,
+                .without_admission_during_prewarm(Box::pin(
+                    frag_reuse::open_row_id_remapping_with_session_and_admission(
+                        self,
+                        index_meta,
+                        staged,
+                        purpose,
+                        metrics,
+                        fri_session,
+                        true,
+                    ),
                 ))
                 .await?
         } else {
+            let meta: &LanceCache = self.table_state.metadata_cache.as_ref();
             self.index_cache
-                .without_admission(frag_reuse::open_row_id_remapping_with_session(
-                    self,
-                    index_meta,
-                    staged,
-                    purpose,
-                    metrics,
-                    fri_session,
-                ))
+                .without_admission(meta.without_admission(Box::pin(
+                    frag_reuse::open_row_id_remapping_with_session_and_admission(
+                        self,
+                        index_meta,
+                        staged,
+                        purpose,
+                        metrics,
+                        fri_session,
+                        false,
+                    ),
+                )))
                 .await?
         };
         // Portable file state is independent of this mapping. Legacy live
@@ -2196,13 +2309,16 @@ impl Dataset {
                     open_context,
                 )
                 .await?;
-            if can_reuse_live && admit_to_cache {
+            if can_reuse_live
+                && admit_to_cache
+                && let Some(resident_probe) = resident_columns_probe.as_ref()
+            {
                 self.record_live_vector_index(
                     live_key,
                     &index,
                     &entry,
                     state_admitted,
-                    &resident_columns_probe,
+                    resident_probe,
                     &file_cache_for_live,
                     &aux_key,
                 )
@@ -2790,7 +2906,7 @@ impl Dataset {
             }
             drop(opening);
             drop(ticket);
-            if can_reuse_live {
+            if can_reuse_live && let Some(resident_probe) = resident_columns_probe {
                 if let Some(shared) = shared_schedulers {
                     // Defer live-handle publication until after the batch
                     // flushes shared open-phase I/O stats so concurrent
@@ -2805,7 +2921,7 @@ impl Dataset {
                             state_uuid: *uuid,
                             state_store: storage.store_prefix.clone(),
                             state_path: index_file.as_ref().to_owned(),
-                            resident_probe: resident_columns_probe,
+                            resident_probe,
                             file_cache: file_cache_for_live,
                             aux_key,
                         })
@@ -2822,7 +2938,7 @@ impl Dataset {
                         &index,
                         &entry_arc,
                         state_admitted,
-                        &resident_columns_probe,
+                        &resident_probe,
                         &file_cache_for_live,
                         &aux_key,
                     )

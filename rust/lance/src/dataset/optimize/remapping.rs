@@ -1361,32 +1361,6 @@ pub(crate) async fn plan_and_build_frag_reuse_catchup(
         return Ok((Vec::new(), Vec::new(), HashSet::new()));
     }
 
-    enum FriSnapshot<'a> {
-        V0(lance_index::frag_reuse::CompactFragReuseIndex),
-        Tagged {
-            entry: &'a IndexMetadata,
-            ledger: FragReuseLedger,
-        },
-    }
-
-    let fri_snapshot = if fri_entry.index_version == 0 {
-        let details = load_frag_reuse_index_details(dataset, fri_entry).await?;
-        let fri = open_frag_reuse_index(fri_entry.uuid, details.as_ref()).await?;
-        if fri.is_empty() {
-            return Ok((Vec::new(), Vec::new(), HashSet::new()));
-        }
-        FriSnapshot::V0(fri)
-    } else {
-        let ledger = decode_frag_reuse_ledger(dataset, fri_entry).await?;
-        if ledger.has_unsupported_transitions() {
-            return Ok((Vec::new(), Vec::new(), HashSet::new()));
-        }
-        FriSnapshot::Tagged {
-            entry: fri_entry,
-            ledger,
-        }
-    };
-
     let already_replaced: HashSet<Uuid> = already_merged
         .iter()
         .flat_map(|result| result.replaces.iter().copied())
@@ -1403,6 +1377,35 @@ pub(crate) async fn plan_and_build_frag_reuse_catchup(
     if candidates.is_empty() {
         return Ok((Vec::new(), Vec::new(), HashSet::new()));
     }
+
+    enum FriSnapshot<'a> {
+        V0(Arc<lance_index::frag_reuse::CompactFragReuseIndex>),
+        Tagged {
+            entry: &'a IndexMetadata,
+            ledger: FragReuseLedger,
+        },
+    }
+
+    let fri_snapshot = if fri_entry.index_version == 0 {
+        let Some(fri) =
+            crate::index::frag_reuse::open_frag_reuse_index_without_admission(dataset).await?
+        else {
+            return Ok((Vec::new(), Vec::new(), HashSet::new()));
+        };
+        if fri.is_empty() {
+            return Ok((Vec::new(), Vec::new(), HashSet::new()));
+        }
+        FriSnapshot::V0(fri)
+    } else {
+        let ledger = decode_frag_reuse_ledger(dataset, fri_entry).await?;
+        if ledger.has_unsupported_transitions() {
+            return Ok((Vec::new(), Vec::new(), HashSet::new()));
+        }
+        FriSnapshot::Tagged {
+            entry: fri_entry,
+            ledger,
+        }
+    };
 
     let projected_indices = load_all_indices(dataset).await?;
     let tagged_history = projected_indices
@@ -1523,7 +1526,8 @@ pub(crate) async fn plan_and_build_frag_reuse_catchup(
 
             let built = match &fri_snapshot {
                 FriSnapshot::V0(fri) => {
-                    build_remapped_segments_v0(dataset, segment, fri, zone_has_stale_claim).await
+                    build_remapped_segments_v0(dataset, segment, fri.as_ref(), zone_has_stale_claim)
+                        .await
                 }
                 FriSnapshot::Tagged { entry, ledger } => {
                     build_remapped_segment_tagged_with_snapshot(

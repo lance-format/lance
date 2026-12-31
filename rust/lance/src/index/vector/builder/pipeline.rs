@@ -4,9 +4,371 @@
 use super::input::{RawVectorSource, RecordingInput, bound_raw_input, coalesce_raw_input};
 use super::ivf_update::IvfUpdate;
 use super::*;
+use lance_core::utils::request_planner::{RequestPlanner, RequestPlannerConfig};
+use lance_index::vector::shared::partition_writer::estimate_schema_row_bytes;
 use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+use lance_index::vector::v3::shuffler::memory::MemoryPoolLease;
 use lance_linalg::distance::l2::F32L2Kernel;
 use roaring::RoaringTreemap;
+use tokio::sync::OwnedSemaphorePermit;
+
+const RQ_MERGE_WINDOW_MAX_PARTITIONS: usize = 256;
+const RQ_MERGE_MAX_WINDOW_BYTES: usize = 32 * 1024 * 1024;
+
+/// Returns `true` when every column in an IVF_RQ storage file has fine-grained
+/// per-partition pages (written with `colocate_partition_pages = true`), rather
+/// than multi-partition column-major pages.
+///
+/// Colocated files already pack all columns of a partition into one contiguous
+/// byte range on disk (`SingleGetIndex` fetches each partition in 1 range GET
+/// with 1.00× bytes). Routing colocated files through multi-partition
+/// `load_partitions` + `RequestPlanner` instead triggers per-column
+/// `RequestBatch` flush splits and `RequestPlanner` gap-bridging read
+/// amplification (1.7–4.0× extra bytes). Only non-colocated (legacy
+/// column-major) sources benefit from multi-partition batched `load_partitions`
+/// windows; colocated sources still use `StreamedOversized` when a single
+/// partition exceeds `window_budget`.
+fn storage_has_colocated_partition_pages<Q: Quantization>(
+    storage: &lance_index::vector::storage::IvfQuantizationStorage<Q>,
+) -> bool {
+    let nonempty_partitions = storage.ivf().lengths.iter().filter(|&&len| len > 0).count();
+    if nonempty_partitions < 2 {
+        return false;
+    }
+    let infos = &storage.reader().metadata().column_infos;
+    if infos.len() < 2 {
+        return false;
+    }
+    let min_col_pages = infos
+        .iter()
+        .map(|col| col.page_infos.len())
+        .min()
+        .unwrap_or(0);
+    min_col_pages >= nonempty_partitions
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(in crate::index::vector) struct RqMergeExecStats {
+    pub(in crate::index::vector) batched_windows: std::sync::atomic::AtomicUsize,
+    pub(in crate::index::vector) streamed_partitions: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::index::vector) static RQ_MERGE_WINDOW_BUDGET_OVERRIDE: usize;
+    static RQ_MERGE_EXEC_STATS: Arc<RqMergeExecStats>;
+}
+
+#[cfg(test)]
+pub(in crate::index::vector) async fn with_rq_merge_exec_stats<F, T>(fut: F) -> (T, usize, usize)
+where
+    F: std::future::Future<Output = T>,
+{
+    let stats = Arc::new(RqMergeExecStats::default());
+    let output = RQ_MERGE_EXEC_STATS.scope(stats.clone(), fut).await;
+    (
+        output,
+        stats
+            .batched_windows
+            .load(std::sync::atomic::Ordering::Relaxed),
+        stats
+            .streamed_partitions
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn is_strictly_increasing_old_partitions(old_partition_ids: &[Option<usize>]) -> bool {
+    let mut prev: Option<usize> = None;
+    for &old_p in old_partition_ids {
+        if let Some(p) = old_p {
+            if prev.is_some_and(|last| p <= last) {
+                return false;
+            }
+            prev = Some(p);
+        }
+    }
+    true
+}
+
+fn filter_reassign_ids_from_batches(
+    batches: &mut [RecordBatch],
+    reassign_ids: &RoaringTreemap,
+) -> Result<()> {
+    if reassign_ids.is_empty() {
+        return Ok(());
+    }
+    for batch in batches.iter_mut() {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let ids = batch
+            .column_by_name(ROW_ID)
+            .ok_or_else(|| Error::invalid_input("old partition is missing _rowid"))?
+            .as_primitive::<UInt64Type>();
+        let keep = BooleanArray::from_iter(
+            ids.values()
+                .iter()
+                .map(|id| Some(!reassign_ids.contains(*id))),
+        );
+        if keep.true_count() < batch.num_rows() {
+            *batch = arrow::compute::filter_record_batch(batch, &keep)?;
+        }
+    }
+    Ok(())
+}
+
+type MergePartitionItem = (
+    PartitionBuildResult,
+    Option<OwnedSemaphorePermit>,
+    Option<MemoryPoolLease>,
+);
+type MergeJobStream = BoxStream<'static, Result<MergePartitionItem>>;
+type MergeJobOutput = (std::ops::Range<usize>, MergeJobStream);
+
+/// Reorder completed window streams by partition range (`0..num_partitions`)
+/// before flattening so prefetched window `k + 1` retains its
+/// `BoundedPartitionStream` admission permit without starting CPU builds or
+/// filling `merge_partitions`'s out-of-order reorder map while window `k` is
+/// still writing.
+fn order_merge_window_streams<S>(windows: S) -> BoxStream<'static, Result<Budgeted<MergeJobStream>>>
+where
+    S: futures::Stream<Item = Result<Budgeted<MergeJobOutput>>> + Send + Unpin + 'static,
+{
+    stream::try_unfold(
+        (
+            windows,
+            0usize,
+            std::collections::BTreeMap::<usize, (usize, Budgeted<MergeJobStream>)>::new(),
+        ),
+        |(mut windows, mut next_pid, mut ready)| async move {
+            if let Some((end_pid, budgeted)) = ready.remove(&next_pid) {
+                next_pid = end_pid;
+                return Ok(Some((budgeted, (windows, next_pid, ready))));
+            }
+            while let Some(window) = windows.try_next().await? {
+                let Budgeted {
+                    value: (range, builds),
+                    permit,
+                    entry_permit,
+                    output_lease,
+                } = window;
+                let budgeted = Budgeted {
+                    value: builds,
+                    permit,
+                    entry_permit,
+                    output_lease,
+                };
+                if range.start == next_pid {
+                    next_pid = range.end;
+                    return Ok(Some((budgeted, (windows, next_pid, ready))));
+                }
+                if ready.insert(range.start, (range.end, budgeted)).is_some() {
+                    return Err(Error::internal(format!(
+                        "duplicate merge partition window starting at {}",
+                        range.start
+                    )));
+                }
+            }
+            if !ready.is_empty() {
+                return Err(Error::internal(format!(
+                    "merge partition window stream ended at partition {} with {} buffered out-of-order windows",
+                    next_pid,
+                    ready.len()
+                )));
+            }
+            Ok(None)
+        },
+    )
+    .boxed()
+}
+
+#[cfg(test)]
+fn record_rq_streamed_partition<Q: Quantization>(rq_exec_stats: Option<&Arc<RqMergeExecStats>>) {
+    if Q::quantization_type() == QuantizationType::Rabit
+        && let Some(stats) = rq_exec_stats
+    {
+        stats
+            .streamed_partitions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_single_merge_partition_job<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
+    partition: usize,
+    old_partition: Option<usize>,
+    weight_bytes: usize,
+    decoded_budget_bytes: usize,
+    sources: Arc<Vec<ExistingIndex>>,
+    reassign_ids: Arc<RoaringTreemap>,
+    reader: Arc<dyn ShuffleReader>,
+    build_partition: BuildPartitionFn,
+    broker: Arc<MemoryPoolBroker>,
+    flat_stream_config: Option<streaming::FreshFlatStreamConfig<Q>>,
+    reuse_graphs: bool,
+    compact_shared_outputs: bool,
+    #[cfg(test)] rq_exec_stats: Option<Arc<RqMergeExecStats>>,
+) -> WeightedJob<MergeJobOutput> {
+    if weight_bytes > decoded_budget_bytes
+        && let Some(stream_config) = flat_stream_config.clone()
+    {
+        vector_memory_pool_spill_metrics()
+            .static_oversized_stream_routes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        record_rq_streamed_partition::<Q>(rq_exec_stats.as_ref());
+        return WeightedJob::exclusive_streaming(Box::new(move |admission| {
+            Box::pin(async move {
+                let writer_fn = streaming::make_merge_flat_stream_writer::<S, Q>(
+                    partition,
+                    old_partition,
+                    sources,
+                    reassign_ids,
+                    reader,
+                    stream_config,
+                    broker,
+                );
+                let out: MergeJobStream = stream::once(async move {
+                    Ok((
+                        PartitionBuildResult::streamed(partition, writer_fn),
+                        None,
+                        None,
+                    ))
+                })
+                .boxed();
+                Ok::<_, Error>(((partition..partition + 1, out), admission))
+            })
+        }));
+    }
+
+    let sources_start = Arc::clone(&sources);
+    let reader_start = Arc::clone(&reader);
+    let reassign_start = Arc::clone(&reassign_ids);
+    let broker_start = Arc::clone(&broker);
+    let start =
+        move |mut admission: crate::index::vector::bounded_partition_stream::AdmissionPermit| async move {
+            let mut batches = match old_partition {
+                Some(old_partition) => {
+                    take_partition_batches(old_partition, &sources_start, None)
+                        .await?
+                        .0
+                }
+                None => Vec::new(),
+            };
+            filter_reassign_ids_from_batches(&mut batches, &reassign_start)?;
+            let mut loss = 0.0;
+            if reader_start.partition_size(partition)? > 0 {
+                let read_budget = BoundedReadBudget::PreReserved {
+                    budget_bytes: admission.reserved_bytes(),
+                };
+                let mut partition_data = reader_start
+                    .read_partition_bounded(partition, read_budget)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!("partition {} is empty", partition))
+                    })?;
+                while let Some(batch) = partition_data.try_next().await? {
+                    loss += batch
+                        .metadata()
+                        .get(LOSS_METADATA_KEY)
+                        .map(|s| s.parse::<f64>().unwrap_or(0.0))
+                        .unwrap_or(0.0);
+                    batches.push(batch.drop_column(PART_ID_COLUMN)?);
+                }
+            }
+            let graphs = if let Some(old_partition) = old_partition.filter(|_| reuse_graphs) {
+                load_partition_graphs::<S, Q>(old_partition, &sources_start, &reassign_start)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            let actual_input_bytes: usize =
+                batches.iter().map(RecordBatch::get_array_memory_size).sum();
+            let actual_graph_bytes: usize = graphs
+                .iter()
+                .map(|g| {
+                    g.graph.get_array_memory_size().saturating_add(
+                        g.row_ids
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Option<u64>>()),
+                    )
+                })
+                .sum();
+            admission.reconcile(actual_input_bytes.saturating_add(actual_graph_bytes));
+            let input_guard = admission
+                .take_broker_lease()
+                .map(|lease| Arc::new(memory_pool::WindowInputGuard::new(lease, batches.iter())));
+            let (built, output_lease) = spawn_cpu(move || {
+                let mut built = build_partition(partition, batches, loss, graphs)?;
+                let output_lease = if let Some(built_part) = built.as_mut() {
+                    let extra_bytes = if compact_shared_outputs {
+                        built_part.compact_shared_outputs()?;
+                        drop(input_guard);
+                        built_part.owned_memory_bytes(None)
+                    } else {
+                        let covered = input_guard.as_deref().map(|g| g.covered_memory());
+                        let extra = built_part.owned_memory_bytes(covered);
+                        built_part.attach_shared_input_guard(input_guard);
+                        extra
+                    };
+                    Some(if extra_bytes > 0 {
+                        broker_start.acquire_or_record_debt(extra_bytes)
+                    } else {
+                        broker_start.empty_lease()
+                    })
+                } else {
+                    drop(input_guard);
+                    None
+                };
+                Ok::<_, Error>((built, output_lease))
+            })
+            .await?;
+            let out: MergeJobStream = stream::once(async move {
+                Ok((
+                    PartitionBuildResult::built(partition, built),
+                    None,
+                    output_lease,
+                ))
+            })
+            .boxed();
+            Ok::<_, Error>(((partition..partition + 1, out), admission))
+        };
+
+    if let Some(stream_config) = flat_stream_config {
+        WeightedJob::with_pool_fallback(weight_bytes, start, move || {
+            vector_memory_pool_spill_metrics()
+                .merge_stream_fallbacks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            record_rq_streamed_partition::<Q>(rq_exec_stats.as_ref());
+            PoolFallback::StreamExclusive(Box::new(move |admission| {
+                Box::pin(async move {
+                    let writer_fn = streaming::make_merge_flat_stream_writer::<S, Q>(
+                        partition,
+                        old_partition,
+                        sources,
+                        reassign_ids,
+                        reader,
+                        stream_config,
+                        broker,
+                    );
+                    let out: MergeJobStream = stream::once(async move {
+                        Ok((
+                            PartitionBuildResult::streamed(partition, writer_fn),
+                            None,
+                            None,
+                        ))
+                    })
+                    .boxed();
+                    Ok::<_, Error>(((partition..partition + 1, out), admission))
+                })
+            }))
+        })
+    } else {
+        WeightedJob::with_permit(weight_bytes, start)
+    }
+}
 
 /// Immutable configuration shared by the stages. Models and prepared data are
 /// separate inputs, so an append can reuse a model without merging its source.
@@ -646,9 +1008,9 @@ pub(super) fn select_vectors(
         });
     }
     let dataset = Arc::new(
-        dataset
-            .ok_or_else(|| Error::invalid_input("dataset not set before reading reassigned rows"))?
-            .clone(),
+        crate::index::frag_reuse::dataset_with_maintenance_metadata_cache(dataset.ok_or_else(
+            || Error::invalid_input("dataset not set before reading reassigned rows"),
+        )?),
     );
     let projection = Arc::new(dataset.schema().project(&[column])?);
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
@@ -855,10 +1217,7 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         let broker = MemoryPoolBroker::new(pool, "IvfPartitionBuild");
         let merge_concurrency = limits.partition_concurrency.max(1);
         let merge_max_entries = limits.max_entries.max(1);
-        let estimated_row_bytes =
-            lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(
-                &storage_schema,
-            );
+        let estimated_row_bytes = estimate_schema_row_bytes(&storage_schema);
         // Quantized PQ/RQ merge stages transform/repack buffers (~2x); HNSW
         // builds also hold in-memory graph adjacency + node tables (~256 B/row)
         // plus loaded `OldPartitionGraph` batches (~192 B/old row) when reusing.
@@ -875,22 +1234,25 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         } else {
             0
         });
+        #[cfg(test)]
+        let effective_decoded_budget_bytes = RQ_MERGE_WINDOW_BUDGET_OVERRIDE
+            .try_with(|override_bytes| limits.decoded_budget_bytes.min((*override_bytes).max(1)))
+            .unwrap_or(limits.decoded_budget_bytes);
+        #[cfg(not(test))]
+        let effective_decoded_budget_bytes = limits.decoded_budget_bytes;
         let compact_shared_outputs = memory_pool::should_compact_shared_outputs(
             broker.pool().as_ref(),
             lance_core::memory::cgroup_memory_limit_bytes(),
-            limits.decoded_budget_bytes,
+            effective_decoded_budget_bytes,
         );
-        let broker_for_jobs = Arc::clone(&broker);
-        let jobs = stream::iter((0..ivf.num_partitions()).map(move |partition| {
-            let sources = Arc::clone(&sources);
-            let old_partition = old_partition_ids[partition];
-            let reader = Arc::clone(&reader_for_merge);
-            let reassign_ids = Arc::clone(&reassign_ids);
-            let build_partition = Arc::clone(&build_partition);
-            let broker = Arc::clone(&broker_for_jobs);
-            let flat_stream_config = flat_stream_config.clone();
+        #[cfg(test)]
+        let rq_exec_stats = RQ_MERGE_EXEC_STATS.try_with(Arc::clone).ok();
 
-            let old_rows: usize = match old_partition {
+        let num_partitions = ivf.num_partitions();
+        let mut part_rows = Vec::with_capacity(num_partitions);
+        let mut part_weights = Vec::with_capacity(num_partitions);
+        for partition in 0..num_partitions {
+            let old_rows: usize = match old_partition_ids[partition] {
                 Some(old_p) => sources
                     .iter()
                     .filter(|s| old_p < s.index.ivf_model().num_partitions())
@@ -898,7 +1260,7 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
                     .sum(),
                 None => 0,
             };
-            let new_rows = reader.partition_size(partition).unwrap_or(0);
+            let new_rows = reader_for_merge.partition_size(partition)?;
             let total_rows = old_rows.saturating_add(new_rows);
             let base_weight = if total_rows == 0 {
                 0
@@ -913,190 +1275,558 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             } else {
                 0
             };
-            let weight_bytes = base_weight.saturating_add(old_graph_bytes);
+            part_rows.push(total_rows);
+            part_weights.push(base_weight.saturating_add(old_graph_bytes));
+        }
 
-            // Oversized Flat merge partition: bypass in-memory materialization
-            // and route directly into exclusive streaming merge.
-            if weight_bytes > limits.decoded_budget_bytes
-                && let Some(stream_config) = flat_stream_config.clone()
-            {
-                vector_memory_pool_spill_metrics()
-                    .static_oversized_stream_routes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(WeightedJob::exclusive_streaming(Box::new(
-                    move |admission| {
-                        Box::pin(async move {
-                            let writer_fn = streaming::make_merge_flat_stream_writer::<S, Q>(
-                                partition,
-                                old_partition,
-                                sources,
-                                reassign_ids,
-                                reader,
-                                stream_config,
-                                broker,
-                            );
-                            Ok::<_, Error>((
-                                (PartitionBuildResult::streamed(partition, writer_fn), None),
-                                admission,
-                            ))
+        // Legacy column-major (and mixed-layout) `IVF_RQ` sources benefit from
+        // batched multi-partition `load_partitions` windows to eliminate
+        // repeated per-partition S3 GETs across column-major pages, while still
+        // running inside `#14604`'s unified `MemoryPoolBroker`-enforced
+        // `BoundedPartitionStream` with `PoolFallback::SplitInto` ->
+        // `PoolFallback::StreamExclusive`. Colocated `IVF_RQ` sources already
+        // fetch each partition in 1 contiguous GET and run as ordinary
+        // per-partition jobs.
+        let source_is_colocated: Option<Arc<Vec<bool>>> = if is_flat_subindex
+            && Q::quantization_type() == QuantizationType::Rabit
+            && sources
+                .iter()
+                .all(|source| source.index.as_any().is::<IVFIndex<S, Q>>())
+            && is_strictly_increasing_old_partitions(&old_partition_ids)
+        {
+            let flags: Vec<bool> = sources
+                .iter()
+                .map(|source| {
+                    let ivf_idx = source
+                        .index
+                        .as_any()
+                        .downcast_ref::<IVFIndex<S, Q>>()
+                        .expect("checked IVFIndex<S, Q> downcast");
+                    storage_has_colocated_partition_pages(ivf_idx.storage())
+                })
+                .collect();
+            if !flags.is_empty() && !flags.iter().all(|&c| c) {
+                Some(Arc::new(flags))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (
+            ordered_windows,
+            stream_concurrency,
+            stream_max_entries,
+            stream_memory_budget_bytes,
+            job_list,
+        ): (
+            bool,
+            usize,
+            usize,
+            usize,
+            Vec<Result<WeightedJob<MergeJobOutput>>>,
+        ) = if let Some(source_is_colocated) = source_is_colocated {
+            // Bound legacy column-major `IVF_RQ` batched windows to <= 32 MiB
+            // conservative admission weight (~12.8 MiB decoded Arrow rows) and
+            // <= 25% of any finite `MemoryPool`. On constrained cgroups (e.g.
+            // 512 MiB -> 128 MiB pool -> 32 MiB window, vs 4 MiB in
+            // `limits.window_bytes`), `rq_window_concurrency == 1` keeps
+            // multi-partition `load_partitions` batching active inside the
+            // strict cgroup budget. On ample hosts, capping per-window weight
+            // at 32 MiB avoids glibc multi-arena retention spikes while scaling
+            // concurrent windows (`3` for 1-2 sources, `2` for >=3 sources) to
+            // keep total in-flight source-read streams around 6-8 so both
+            // 2-segment and 4-segment merges beat `base_auto` on latency, S3
+            // GETs, and peak VmHWM.
+            let pool_window_cap = broker
+                .finite_limit()
+                .map_or(RQ_MERGE_MAX_WINDOW_BYTES, |limit| {
+                    (limit / 4).clamp(1, RQ_MERGE_MAX_WINDOW_BYTES)
+                });
+            #[cfg(test)]
+            let rq_window_bytes = RQ_MERGE_WINDOW_BUDGET_OVERRIDE
+                .try_with(|override_bytes| pool_window_cap.min((*override_bytes).max(1)))
+                .unwrap_or(pool_window_cap);
+            #[cfg(not(test))]
+            let rq_window_bytes = pool_window_cap;
+
+            let rq_window_concurrency = if limits.window_concurrency <= 1 {
+                1
+            } else {
+                (6 / sources.len().max(1)).clamp(2, 3)
+            };
+            let source_read_concurrency = if rq_window_concurrency == 1 {
+                1
+            } else {
+                sources.len().clamp(1, 4)
+            };
+            let merge_planner = Arc::new(RequestPlanner::try_new(RequestPlannerConfig::default())?);
+            let cpu_permits = Arc::new(Semaphore::new(merge_concurrency));
+
+            let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut batch_start: Option<usize> = None;
+            let mut batch_rows = 0usize;
+            let mut batch_len = 0usize;
+            for p in 0..num_partitions {
+                let p_weight = part_weights[p];
+                let p_rows = part_rows[p];
+                if p_weight > effective_decoded_budget_bytes || p_weight > rq_window_bytes {
+                    if let Some(start) = batch_start.take() {
+                        ranges.push(start..p);
+                        batch_rows = 0;
+                        batch_len = 0;
+                    }
+                    ranges.push(p..p + 1);
+                    continue;
+                }
+                let next_rows = batch_rows.saturating_add(p_rows);
+                let next_weight = if next_rows == 0 {
+                    0
+                } else {
+                    lance_index::vector::v3::shuffler::conservative_partition_admission_bytes(
+                        next_rows,
+                        per_row_merge_weight,
+                    )?
+                };
+                if let Some(start) = batch_start
+                    && (next_weight > rq_window_bytes
+                        || batch_len >= RQ_MERGE_WINDOW_MAX_PARTITIONS)
+                {
+                    ranges.push(start..p);
+                    batch_start = Some(p);
+                    batch_rows = p_rows;
+                    batch_len = 1;
+                } else {
+                    if batch_start.is_none() {
+                        batch_start = Some(p);
+                    }
+                    batch_rows = next_rows;
+                    batch_len += 1;
+                }
+            }
+            if let Some(start) = batch_start.take() {
+                ranges.push(start..num_partitions);
+            }
+
+            let mut built_jobs = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let kept_non_empty = range
+                    .clone()
+                    .filter(|&p| {
+                        old_partition_ids[p].is_some_and(|old_p| {
+                            sources.iter().any(|s| {
+                                old_p < s.index.ivf_model().num_partitions()
+                                    && s.index.partition_size(old_p) > 0
+                            })
                         })
+                    })
+                    .count();
+                if range.len() < 2 || kept_non_empty < 2 {
+                    for p in range {
+                        built_jobs.push(Ok(make_single_merge_partition_job::<S, Q>(
+                            p,
+                            old_partition_ids[p],
+                            part_weights[p],
+                            effective_decoded_budget_bytes,
+                            Arc::clone(&sources),
+                            Arc::clone(&reassign_ids),
+                            Arc::clone(&reader_for_merge),
+                            Arc::clone(&build_partition),
+                            Arc::clone(&broker),
+                            flat_stream_config.clone(),
+                            reuse_graphs,
+                            compact_shared_outputs,
+                            #[cfg(test)]
+                            rq_exec_stats.clone(),
+                        )));
+                    }
+                    continue;
+                }
+
+                let window_total_rows: usize = range.clone().map(|p| part_rows[p]).sum();
+                let window_weight = if window_total_rows == 0 {
+                    0
+                } else {
+                    lance_index::vector::v3::shuffler::conservative_partition_admission_bytes(
+                        window_total_rows,
+                        per_row_merge_weight,
+                    )?
+                };
+                let range_for_start = range.clone();
+                let sources_win = Arc::clone(&sources);
+                let reassign_win = Arc::clone(&reassign_ids);
+                let reader_win = Arc::clone(&reader_for_merge);
+                let old_pids_win = Arc::clone(&old_partition_ids);
+                let build_partition_win = Arc::clone(&build_partition);
+                let broker_win = Arc::clone(&broker);
+                let merge_planner_win = Arc::clone(&merge_planner);
+                let source_is_colocated_win = Arc::clone(&source_is_colocated);
+                let cpu_permits_win = Arc::clone(&cpu_permits);
+                #[cfg(test)]
+                let rq_exec_stats_win = rq_exec_stats.clone();
+                let window_entry_limit = partition_window_entry_limit(
+                    &range,
+                    num_partitions,
+                    merge_max_entries,
+                    rq_window_concurrency,
+                );
+
+                let start = move |mut admission: crate::index::vector::bounded_partition_stream::AdmissionPermit| async move {
+                    #[cfg(test)]
+                    if let Some(stats) = rq_exec_stats_win.as_ref() {
+                        stats
+                            .batched_windows
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let window_len = range_for_start.len();
+                    let start_pid = range_for_start.start;
+
+                    // Resolve filters once before loading decoded partitions so
+                    // concurrent source tasks never retain decoded data while waiting.
+                    for source in sources_win.iter() {
+                        let num_parts = source.index.ivf_model().num_partitions();
+                        let has_in_bounds = range_for_start.clone().any(|p| {
+                            old_pids_win[p].is_some_and(|old_p| {
+                                old_p < num_parts && source.index.partition_size(old_p) > 0
+                            })
+                        });
+                        if has_in_bounds {
+                            let _ = source.old_data_filter().await?;
+                        }
+                    }
+
+                    type SourceWindowBatches = Vec<(usize, usize, Vec<RecordBatch>)>;
+                    let source_chunks: Vec<SourceWindowBatches> = stream::iter(0..sources_win.len())
+                        .map(|source_idx| {
+                            let sources = Arc::clone(&sources_win);
+                            let old_partition_ids = Arc::clone(&old_pids_win);
+                            let merge_planner = Arc::clone(&merge_planner_win);
+                            let source_is_colocated = Arc::clone(&source_is_colocated_win);
+                            let range = range_for_start.clone();
+                            async move {
+                                let source = &sources[source_idx];
+                                let ivf_idx = source
+                                    .index
+                                    .as_any()
+                                    .downcast_ref::<IVFIndex<S, Q>>()
+                                    .ok_or_else(|| {
+                                        Error::invalid_input("existing index is not IVF index")
+                                    })?;
+                                let storage = ivf_idx.storage();
+                                let num_parts = storage.num_partitions();
+                                let mut local_and_old = Vec::new();
+                                for p in range {
+                                    if let Some(old_p) = old_partition_ids[p]
+                                        && old_p < num_parts
+                                        && storage.ivf().partition_size(old_p) > 0
+                                    {
+                                        local_and_old.push((p - start_pid, old_p));
+                                    }
+                                }
+                                if local_and_old.is_empty() {
+                                    return Ok(Vec::new());
+                                }
+                                let _ = source.old_data_filter().await?;
+                                let part_ids: Vec<usize> =
+                                    local_and_old.iter().map(|&(_, old_p)| old_p).collect();
+                                let loaded = if source_is_colocated[source_idx] {
+                                    let part_concurrency = if rq_window_concurrency == 1 {
+                                        1
+                                    } else {
+                                        merge_concurrency.min(part_ids.len().max(1))
+                                    };
+                                    stream::iter(part_ids)
+                                        .map(|old_p| async move {
+                                            storage.load_partition(old_p, None).await
+                                        })
+                                        .buffered(part_concurrency)
+                                        .try_collect::<Vec<_>>()
+                                        .await?
+                                } else {
+                                    storage
+                                        .load_partitions(&part_ids, merge_planner, None)
+                                        .await?
+                                };
+                                // Defer CPU-bound `unpack_codes` + row filtering to each
+                                // partition's `spawn_cpu` build task so unpacked buffers are
+                                // allocated and freed on the same CPU worker thread rather
+                                // than retaining multi-MiB chunks across Tokio I/O arenas.
+                                let mut out = Vec::with_capacity(loaded.len());
+                                for ((local_idx, _), part_storage) in
+                                    local_and_old.into_iter().zip(loaded)
+                                {
+                                    let part_batches: Vec<RecordBatch> = part_storage
+                                        .to_batches()?
+                                        .filter(|b| b.num_rows() > 0)
+                                        .collect();
+                                    drop(part_storage);
+                                    if !part_batches.is_empty() {
+                                        out.push((local_idx, source_idx, part_batches));
+                                    }
+                                }
+                                Ok::<_, Error>(out)
+                            }
+                        })
+                        .buffered(source_read_concurrency)
+                        .try_collect()
+                        .await?;
+
+                    type TaggedBatch = (Option<usize>, RecordBatch);
+                    type PartitionWindowInput = (usize, Vec<TaggedBatch>, f64);
+                    let mut per_partition_batches: Vec<Vec<TaggedBatch>> =
+                        vec![Vec::new(); window_len];
+                    for chunks in source_chunks {
+                        for (local_idx, source_idx, batches) in chunks {
+                            per_partition_batches[local_idx]
+                                .extend(batches.into_iter().map(|b| (Some(source_idx), b)));
+                        }
+                    }
+
+                    let mut per_partition_loss = vec![0.0f64; window_len];
+                    for (local_idx, p) in range_for_start.clone().enumerate() {
+                        if reader_win.partition_size(p)? > 0 {
+                            let read_budget = BoundedReadBudget::PreReserved {
+                                budget_bytes: admission.reserved_bytes(),
+                            };
+                            let mut partition_data = reader_win
+                                .read_partition_bounded(p, read_budget)
+                                .await?
+                                .ok_or_else(|| {
+                                    Error::invalid_input(format!("partition {} is empty", p))
+                                })?;
+                            while let Some(batch) = partition_data.try_next().await? {
+                                per_partition_loss[local_idx] += batch
+                                    .metadata()
+                                    .get(LOSS_METADATA_KEY)
+                                    .map(|s| s.parse::<f64>().unwrap_or(0.0))
+                                    .unwrap_or(0.0);
+                                per_partition_batches[local_idx]
+                                    .push((None, batch.drop_column(PART_ID_COLUMN)?));
+                            }
+                        }
+                    }
+
+                    let actual_input_bytes = memory_pool::unique_owned_memory_bytes(
+                        per_partition_batches.iter().flatten().map(|(_, b)| b),
+                        None,
+                    );
+                    admission.reconcile(actual_input_bytes);
+                    let input_guard = admission.take_broker_lease().map(|lease| {
+                        Arc::new(memory_pool::WindowInputGuard::new(
+                            lease,
+                            per_partition_batches.iter().flatten().map(|(_, b)| b),
+                        ))
+                    });
+
+                    let inputs: Vec<PartitionWindowInput> = range_for_start
+                        .clone()
+                        .zip(per_partition_batches)
+                        .zip(per_partition_loss)
+                        .map(|((p, batches), loss)| (p, batches, loss))
+                        .collect();
+                    let entry_permits = Arc::new(Semaphore::new(window_entry_limit));
+                    let builds: MergeJobStream = admit_partition_inputs(inputs, entry_permits)
+                        .map_ok(move |((partition, batches, loss), entry_permit)| {
+                            let build_partition = Arc::clone(&build_partition_win);
+                            let cpu_permits = Arc::clone(&cpu_permits_win);
+                            let broker = Arc::clone(&broker_win);
+                            let sources = Arc::clone(&sources_win);
+                            let reassign_ids = Arc::clone(&reassign_win);
+                            let input_guard = input_guard.clone();
+                            async move {
+                                let _cpu_permit =
+                                    cpu_permits.acquire_owned().await.map_err(|_| {
+                                        Error::internal("partition build CPU semaphore was closed")
+                                    })?;
+                                let (built, output_lease) = spawn_cpu(move || {
+                                    let mut unpacked_batches = Vec::with_capacity(batches.len());
+                                    for (source_idx, batch) in batches {
+                                        if let Some(source_idx) = source_idx {
+                                            let mut part_batches = vec![batch];
+                                            unpack_and_filter_rq_batches(
+                                                &mut part_batches,
+                                                sources[source_idx].cached_old_data_filter(),
+                                            )?;
+                                            filter_reassign_ids_from_batches(
+                                                &mut part_batches,
+                                                &reassign_ids,
+                                            )?;
+                                            part_batches.retain(|b| b.num_rows() > 0);
+                                            unpacked_batches.extend(part_batches);
+                                        } else if batch.num_rows() > 0 {
+                                            unpacked_batches.push(batch);
+                                        }
+                                    }
+                                    let mut built = build_partition(
+                                        partition,
+                                        unpacked_batches,
+                                        loss,
+                                        Vec::new(),
+                                    )?;
+                                    let output_lease = if let Some(built_part) = built.as_mut() {
+                                        let extra_bytes = if compact_shared_outputs {
+                                            built_part.compact_shared_outputs()?;
+                                            drop(input_guard);
+                                            built_part.owned_memory_bytes(None)
+                                        } else {
+                                            let covered =
+                                                input_guard.as_deref().map(|g| g.covered_memory());
+                                            let extra = built_part.owned_memory_bytes(covered);
+                                            built_part.attach_shared_input_guard(input_guard);
+                                            extra
+                                        };
+                                        Some(if extra_bytes > 0 {
+                                            broker.acquire_or_record_debt(extra_bytes)
+                                        } else {
+                                            broker.empty_lease()
+                                        })
+                                    } else {
+                                        drop(input_guard);
+                                        None
+                                    };
+                                    Ok::<_, Error>((built, output_lease))
+                                })
+                                .await?;
+                                Ok::<_, Error>((
+                                    PartitionBuildResult::built(partition, built),
+                                    Some(entry_permit),
+                                    output_lease,
+                                ))
+                            }
+                        })
+                        .try_buffered(merge_concurrency)
+                        .boxed();
+                    Ok::<_, Error>(((range_for_start, builds), admission))
+                };
+
+                let child_specs: Vec<(usize, Option<usize>, usize)> = range
+                    .map(|p| (p, old_partition_ids[p], part_weights[p]))
+                    .collect();
+                let sources_fb = Arc::clone(&sources);
+                let reassign_fb = Arc::clone(&reassign_ids);
+                let reader_fb = Arc::clone(&reader_for_merge);
+                let build_partition_fb = Arc::clone(&build_partition);
+                let broker_fb = Arc::clone(&broker);
+                let flat_stream_config_fb = flat_stream_config.clone();
+                #[cfg(test)]
+                let rq_exec_stats_fb = rq_exec_stats.clone();
+                built_jobs.push(Ok(WeightedJob::with_pool_fallback(
+                    window_weight,
+                    start,
+                    move || {
+                        vector_memory_pool_spill_metrics()
+                            .window_split_events
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let children = child_specs
+                            .into_iter()
+                            .map(|(p, old_p, p_weight)| {
+                                make_single_merge_partition_job::<S, Q>(
+                                    p,
+                                    old_p,
+                                    p_weight,
+                                    effective_decoded_budget_bytes,
+                                    Arc::clone(&sources_fb),
+                                    Arc::clone(&reassign_fb),
+                                    Arc::clone(&reader_fb),
+                                    Arc::clone(&build_partition_fb),
+                                    Arc::clone(&broker_fb),
+                                    flat_stream_config_fb.clone(),
+                                    reuse_graphs,
+                                    compact_shared_outputs,
+                                    #[cfg(test)]
+                                    rq_exec_stats_fb.clone(),
+                                )
+                            })
+                            .collect();
+                        PoolFallback::SplitInto(children)
                     },
                 )));
             }
 
-            let sources_start = Arc::clone(&sources);
-            let reader_start = Arc::clone(&reader);
-            let reassign_start = Arc::clone(&reassign_ids);
-            let broker_start = Arc::clone(&broker);
-            let start = move |mut admission: crate::index::vector::bounded_partition_stream::AdmissionPermit| async move {
-                let mut batches = match old_partition {
-                    Some(old_partition) => {
-                        take_partition_batches(old_partition, &sources_start, None)
-                            .await?
-                            .0
-                    }
-                    None => Vec::new(),
-                };
-                if !reassign_start.is_empty() {
-                    for batch in &mut batches {
-                        let ids = batch
-                            .column_by_name(ROW_ID)
-                            .ok_or_else(|| {
-                                Error::invalid_input("old partition is missing _rowid")
-                            })?
-                            .as_primitive::<UInt64Type>();
-                        let keep = BooleanArray::from_iter(
-                            ids.values()
-                                .iter()
-                                .map(|id| Some(!reassign_start.contains(*id))),
-                        );
-                        *batch = arrow::compute::filter_record_batch(batch, &keep)?;
-                    }
-                }
-                let mut loss = 0.0;
-                if reader_start.partition_size(partition)? > 0 {
-                    let read_budget = BoundedReadBudget::PreReserved {
-                        budget_bytes: admission.reserved_bytes(),
-                    };
-                    let mut partition_data = reader_start
-                        .read_partition_bounded(partition, read_budget)
-                        .await?
-                        .ok_or_else(|| {
-                            Error::invalid_input(format!("partition {} is empty", partition))
-                        })?;
-                    while let Some(batch) = partition_data.try_next().await? {
-                        loss += batch
-                            .metadata()
-                            .get(LOSS_METADATA_KEY)
-                            .map(|s| s.parse::<f64>().unwrap_or(0.0))
-                            .unwrap_or(0.0);
-                        batches.push(batch.drop_column(PART_ID_COLUMN)?);
-                    }
-                }
-                let graphs = if let Some(old_partition) = old_partition.filter(|_| reuse_graphs) {
-                    load_partition_graphs::<S, Q>(old_partition, &sources_start, &reassign_start)
-                        .await?
-                } else {
-                    Vec::new()
-                };
-                let actual_input_bytes: usize = batches
-                    .iter()
-                    .map(RecordBatch::get_array_memory_size)
-                    .sum();
-                let actual_graph_bytes: usize = graphs
-                    .iter()
-                    .map(|g| {
-                        g.graph.get_array_memory_size().saturating_add(
-                            g.row_ids
-                                .capacity()
-                                .saturating_mul(std::mem::size_of::<Option<u64>>()),
-                        )
-                    })
-                    .sum();
-                admission.reconcile(actual_input_bytes.saturating_add(actual_graph_bytes));
-                let input_guard = admission
-                    .take_broker_lease()
-                    .map(|lease| Arc::new(memory_pool::WindowInputGuard::new(lease, batches.iter())));
-                let (built, output_lease) = spawn_cpu(move || {
-                    let mut built = build_partition(partition, batches, loss, graphs)?;
-                    let output_lease = if let Some(built_part) = built.as_mut() {
-                        let extra_bytes = if compact_shared_outputs {
-                            built_part.compact_shared_outputs()?;
-                            drop(input_guard);
-                            built_part.owned_memory_bytes(None)
-                        } else {
-                            let covered = input_guard.as_deref().map(|g| g.covered_memory());
-                            let extra = built_part.owned_memory_bytes(covered);
-                            built_part.attach_shared_input_guard(input_guard);
-                            extra
-                        };
-                        Some(if extra_bytes > 0 {
-                            broker_start.acquire_or_record_debt(extra_bytes)
-                        } else {
-                            broker_start.empty_lease()
-                        })
-                    } else {
-                        drop(input_guard);
-                        None
-                    };
-                    Ok::<_, Error>((built, output_lease))
+            (
+                true,
+                rq_window_concurrency,
+                rq_window_concurrency,
+                effective_decoded_budget_bytes.max(rq_window_bytes),
+                built_jobs,
+            )
+        } else {
+            let built_jobs = (0..num_partitions)
+                .map(|partition| {
+                    Ok(make_single_merge_partition_job::<S, Q>(
+                        partition,
+                        old_partition_ids[partition],
+                        part_weights[partition],
+                        effective_decoded_budget_bytes,
+                        Arc::clone(&sources),
+                        Arc::clone(&reassign_ids),
+                        Arc::clone(&reader_for_merge),
+                        Arc::clone(&build_partition),
+                        Arc::clone(&broker),
+                        flat_stream_config.clone(),
+                        reuse_graphs,
+                        compact_shared_outputs,
+                        #[cfg(test)]
+                        rq_exec_stats.clone(),
+                    ))
                 })
-                .await?;
-                Ok::<_, Error>((
-                    (PartitionBuildResult::built(partition, built), output_lease),
-                    admission,
-                ))
-            };
+                .collect();
+            (
+                false,
+                merge_concurrency,
+                merge_max_entries,
+                effective_decoded_budget_bytes,
+                built_jobs,
+            )
+        };
 
-            if let Some(stream_config) = flat_stream_config {
-                Ok(WeightedJob::with_pool_fallback(weight_bytes, start, move || {
-                    vector_memory_pool_spill_metrics()
-                        .merge_stream_fallbacks
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    PoolFallback::StreamExclusive(Box::new(move |admission| {
-                        Box::pin(async move {
-                            let writer_fn = streaming::make_merge_flat_stream_writer::<S, Q>(
-                                partition,
-                                old_partition,
-                                sources,
-                                reassign_ids,
-                                reader,
-                                stream_config,
-                                broker,
-                            );
-                            Ok::<_, Error>((
-                                (PartitionBuildResult::streamed(partition, writer_fn), None),
-                                admission,
-                            ))
-                        })
-                    }))
-                }))
-            } else {
-                Ok(WeightedJob::with_permit(weight_bytes, start))
-            }
-        }));
-        BoundedPartitionStream::try_new_with_memory_pool(
-            jobs,
-            merge_concurrency,
-            limits.decoded_budget_bytes,
-            merge_max_entries,
+        let bounded_windows = BoundedPartitionStream::try_new_with_memory_pool(
+            stream::iter(job_list),
+            stream_concurrency,
+            stream_memory_budget_bytes,
+            stream_max_entries,
             broker,
-        )?
-        .map_ok(|budgeted| {
-            let Budgeted {
-                value: (result, output_lease),
-                permit,
-                entry_permit,
-                output_lease: _,
-            } = budgeted;
-            Budgeted {
-                value: result,
-                permit,
-                entry_permit,
-                output_lease,
-            }
-        })
-        .boxed()
+        )?;
+        if ordered_windows {
+            order_merge_window_streams(bounded_windows)
+                .map_ok(|window| {
+                    let Budgeted {
+                        value: builds,
+                        permit,
+                        entry_permit,
+                        output_lease: _,
+                    } = window;
+                    debug_assert!(entry_permit.is_none());
+                    builds.map_ok(move |(result, entry_permit, output_lease)| Budgeted {
+                        value: result,
+                        permit: permit.clone(),
+                        entry_permit,
+                        output_lease,
+                    })
+                })
+                .try_flatten()
+                .boxed()
+        } else {
+            bounded_windows
+                .map_ok(|window| {
+                    let Budgeted {
+                        value: (_range, builds),
+                        permit,
+                        entry_permit,
+                        output_lease: _,
+                    } = window;
+                    debug_assert!(entry_permit.is_none());
+                    builds.map_ok(move |(result, entry_permit, output_lease)| Budgeted {
+                        value: result,
+                        permit: permit.clone(),
+                        entry_permit,
+                        output_lease,
+                    })
+                })
+                .try_flatten_unordered(Some(stream_concurrency))
+                .boxed()
+        }
     };
     write_partition_stream(options, ivf, quantizer, reader.total_loss(), build_stream).await
 }
@@ -4495,6 +5225,63 @@ pub(in crate::index::vector) mod tests {
             int8_res.values().as_primitive::<Float32Type>().values(),
             &[9.0, 18.0, 27.0, 36.0]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn order_merge_window_streams_reorders_windows_and_defers_later_builds() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let later_window_polled = Arc::new(AtomicBool::new(false));
+        let later_window_polled_for_w2 = Arc::clone(&later_window_polled);
+        let later_window_polled_for_w0 = Arc::clone(&later_window_polled);
+
+        // Window 3..6 finishes first, followed by split singletons 1..2, 0..1, 2..3.
+        let make_window = |range: std::ops::Range<usize>, on_poll: Option<Box<dyn Fn() + Send>>| {
+            let mut on_poll = on_poll;
+            let builds: MergeJobStream =
+                stream::iter(range.clone())
+                    .then(move |pid| {
+                        if let Some(cb) = on_poll.take() {
+                            cb();
+                        }
+                        async move {
+                            Ok::<_, Error>((PartitionBuildResult::built(pid, None), None, None))
+                        }
+                    })
+                    .boxed();
+            Ok::<_, Error>(Budgeted::untracked((range, builds)))
+        };
+
+        let out_of_order = stream::iter(vec![
+            make_window(
+                3..6,
+                Some(Box::new(move || {
+                    later_window_polled_for_w2.store(true, Ordering::SeqCst);
+                })),
+            ),
+            make_window(1..2, None),
+            make_window(
+                0..1,
+                Some(Box::new(move || {
+                    assert!(
+                        !later_window_polled_for_w0.load(Ordering::SeqCst),
+                        "later window builds must not start before earlier windows finish"
+                    );
+                })),
+            ),
+            make_window(2..3, None),
+        ]);
+
+        let yielded_pids: Vec<usize> = order_merge_window_streams(out_of_order)
+            .map_ok(|window| window.value)
+            .try_flatten()
+            .map_ok(|(res, _, _)| res.partition_id)
+            .try_collect()
+            .await?;
+
+        assert_eq!(yielded_pids, vec![0, 1, 2, 3, 4, 5]);
+        assert!(later_window_polled.load(Ordering::SeqCst));
         Ok(())
     }
 }

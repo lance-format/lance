@@ -374,41 +374,49 @@ pub(super) async fn plan_vector_index_write(
             }
         }
 
-        {
-            let mut suffix_stream = stream::iter((merge_start..num_selected).map(|idx| {
-                let ds = dataset.clone();
-                let fp = field_path.to_string();
-                let metadata = selected_metadatas[idx].clone();
-                async move {
-                    let index = ds
-                        .open_vector_index_from_metadata_with_purpose(
-                            &fp,
-                            &metadata,
-                            &NoOpMetricsCollector,
-                            OpenPurpose::Maintenance,
-                        )
-                        .await?;
-                    Ok::<_, Error>((idx, metadata, index))
-                }
-            }))
-            .buffered(io_concurrency);
+        let meta_cache: &lance_core::cache::LanceCache =
+            dataset.table_state.metadata_cache.as_ref();
+        dataset
+            .index_cache
+            .without_admission(meta_cache.without_admission(Box::pin(async {
+                let mut suffix_stream = stream::iter((merge_start..num_selected).map(|idx| {
+                    let ds = dataset.clone();
+                    let fp = field_path.to_string();
+                    let metadata = selected_metadatas[idx].clone();
+                    async move {
+                        let index = ds
+                            .open_vector_index_from_metadata_with_purpose(
+                                &fp,
+                                &metadata,
+                                &NoOpMetricsCollector,
+                                OpenPurpose::Maintenance,
+                            )
+                            .await?;
+                        Ok::<_, Error>((idx, metadata, index))
+                    }
+                }))
+                .buffered(io_concurrency);
 
-            while let Some(item) = suffix_stream.next().await {
-                let (idx, metadata, index) = item?;
-                let summary = VectorQuerySummary::of_index(index.as_ref());
-                if let Some(first) = &first_summary {
-                    validate_vector_query_summary_against_first(first, idx, &summary, COMPAT_OP)?;
-                } else {
-                    first_summary = Some(summary);
+                while let Some(item) = suffix_stream.next().await {
+                    let (idx, metadata, index) = item?;
+                    let summary = VectorQuerySummary::of_index(index.as_ref());
+                    if let Some(first) = &first_summary {
+                        validate_vector_query_summary_against_first(
+                            first, idx, &summary, COMPAT_OP,
+                        )?;
+                    } else {
+                        first_summary = Some(summary);
+                    }
+                    record_legacy_readability(
+                        check_legacy_readability,
+                        &mut first_legacy_unreadable,
+                        index.as_ref(),
+                    );
+                    opened_suffix.push((metadata, index));
                 }
-                record_legacy_readability(
-                    check_legacy_readability,
-                    &mut first_legacy_unreadable,
-                    index.as_ref(),
-                );
-                opened_suffix.push((metadata, index));
-            }
-        }
+                Ok::<_, Error>(())
+            })))
+            .await?;
 
         if let Some(err) = first_legacy_unreadable {
             return Err(err);
