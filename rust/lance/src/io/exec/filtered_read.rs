@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
+mod adaptive_readahead;
 mod budgeted;
 mod dynamic_filter;
 mod filter;
@@ -23,6 +24,10 @@ use stream::{
     consolidated_stream,
 };
 
+use adaptive_readahead::{
+    AdaptiveFlattenBuffered, AdaptiveReadaheadState, ProbeGuard, ProbeWindowStream,
+    split_prefix_ranges,
+};
 use budgeted::{MultipartConsumers, SharedAdmittedTasks};
 use opened_fragment::{FragmentOpener, OpenedFragmentRead};
 use physical_windows::PhysicalReadWindows;

@@ -5,7 +5,8 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, new_null_array};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
 use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::json::{
@@ -15,7 +16,9 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_encoding::encoder::{ArrayFieldEncodingStrategy, FieldEncodingStrategy};
 
-use super::super::reconcile::{Plan, children_of, relabel_to, with_children, without_field_ids};
+use super::super::reconcile::{
+    Plan, children_of, rebind_identity_schema, relabel_to, with_children, without_field_ids,
+};
 use super::super::{TOMBSTONE, relax_non_pk_nullability, schema_with_tombstone};
 use super::config::ShardWriterConfig;
 use crate::blob::logical_to_prepared_blob_schema;
@@ -281,9 +284,217 @@ pub(super) fn conform_to_storage_schema(
 ) -> Result<RecordBatch> {
     let plan = Plan::resolve(batch.schema().as_ref(), storage_schema, pk_columns)?;
     if plan.is_identity() {
-        return Ok(batch);
+        return rebind_identity_schema(batch, storage_schema);
     }
     plan.apply(&batch)
+}
+
+/// Recursive heap size estimate of a `HashMap<String, String>`.
+fn string_map_heap_bytes(map: &std::collections::HashMap<String, String>) -> usize {
+    if map.capacity() == 0 {
+        return 0;
+    }
+    let buckets = map
+        .capacity()
+        .saturating_mul(8)
+        .div_ceil(7)
+        .saturating_add(1)
+        .max(4)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX / 64);
+    let table_bytes = buckets
+        .saturating_mul(std::mem::size_of::<(String, String)>().saturating_add(1))
+        .saturating_add(16);
+    let entries_bytes: usize = map
+        .iter()
+        .map(|(k, v)| k.capacity().saturating_add(v.capacity()))
+        .sum();
+    table_bytes.saturating_add(entries_bytes)
+}
+
+fn arrow_field_heap_bytes(field: &ArrowField) -> usize {
+    const ARC_INNER_BYTES: usize = 24;
+    let mut bytes = ARC_INNER_BYTES
+        .saturating_add(std::mem::size_of::<ArrowField>())
+        .saturating_add(field.name().capacity())
+        .saturating_add(string_map_heap_bytes(field.metadata()));
+    match field.data_type() {
+        arrow_schema::DataType::List(child)
+        | arrow_schema::DataType::LargeList(child)
+        | arrow_schema::DataType::ListView(child)
+        | arrow_schema::DataType::LargeListView(child)
+        | arrow_schema::DataType::FixedSizeList(child, _)
+        | arrow_schema::DataType::Map(child, _) => {
+            bytes = bytes.saturating_add(arrow_field_heap_bytes(child));
+        }
+        arrow_schema::DataType::Struct(fields) => {
+            bytes = bytes.saturating_add(
+                fields
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Arc<ArrowField>>()),
+            );
+            for child in fields {
+                bytes = bytes.saturating_add(arrow_field_heap_bytes(child));
+            }
+        }
+        arrow_schema::DataType::Union(fields, _) => {
+            for (_, child) in fields.iter() {
+                bytes = bytes.saturating_add(arrow_field_heap_bytes(child));
+            }
+        }
+        arrow_schema::DataType::RunEndEncoded(run_ends, values) => {
+            bytes = bytes
+                .saturating_add(arrow_field_heap_bytes(run_ends))
+                .saturating_add(arrow_field_heap_bytes(values));
+        }
+        arrow_schema::DataType::Timestamp(_, Some(tz)) => {
+            bytes = bytes.saturating_add(tz.len().saturating_add(ARC_INNER_BYTES));
+        }
+        _ => {}
+    }
+    bytes
+}
+
+/// Recursive heap size estimate of an Arrow `Schema`, including `Fields` slice,
+/// per-field `ArcInner`/names/metadata `HashMap`s, nested `DataType` children,
+/// and top-level schema metadata.
+pub fn schema_heap_bytes(schema: &ArrowSchema) -> usize {
+    const ARC_INNER_BYTES: usize = 24;
+    let mut bytes = ARC_INNER_BYTES
+        .saturating_add(std::mem::size_of::<ArrowSchema>())
+        .saturating_add(string_map_heap_bytes(schema.metadata()))
+        .saturating_add(
+            schema
+                .fields()
+                .len()
+                .saturating_mul(std::mem::size_of::<Arc<ArrowField>>()),
+        );
+    for field in schema.fields() {
+        bytes = bytes.saturating_add(arrow_field_heap_bytes(field));
+    }
+    bytes
+}
+
+fn lance_field_heap_bytes(field: &lance_core::datatypes::Field) -> usize {
+    let mut bytes = std::mem::size_of::<lance_core::datatypes::Field>()
+        .saturating_add(field.name.capacity())
+        .saturating_add(string_map_heap_bytes(&field.metadata))
+        .saturating_add(
+            field
+                .children
+                .capacity()
+                .saturating_mul(std::mem::size_of::<lance_core::datatypes::Field>()),
+        );
+    for child in &field.children {
+        bytes = bytes.saturating_add(lance_field_heap_bytes(child));
+    }
+    bytes
+}
+
+/// Recursive heap size estimate of a Lance [`Schema`].
+pub fn lance_schema_heap_bytes(schema: &Schema) -> usize {
+    let mut bytes = std::mem::size_of::<Schema>()
+        .saturating_add(string_map_heap_bytes(&schema.metadata))
+        .saturating_add(
+            schema
+                .fields
+                .capacity()
+                .saturating_mul(std::mem::size_of::<lance_core::datatypes::Field>()),
+        );
+    for field in &schema.fields {
+        bytes = bytes.saturating_add(lance_field_heap_bytes(field));
+    }
+    bytes
+}
+
+/// Additional heap bytes `arrow_schema_with_field_ids` + `WriterSchema::try_new`
+/// materialize on top of [`lance_schema_heap_bytes`]:
+/// - Per-field `stamp_field_id` metadata `HashMap` + `"lance:field_id"` key/value
+///   strings allocated even when source field metadata is empty (`384 B` per field),
+/// - Blob v2 logical-to-prepared 2→6 child expansion (`4 * 512 B` per Blob v2 field).
+pub fn schema_stamp_and_blob_expansion_bytes(schema: &Schema) -> usize {
+    const PER_FIELD_STAMP_BYTES: usize = 384;
+    const PER_BLOB_V2_PREPARED_EXPANSION_BYTES: usize = 4 * 512;
+
+    let mut field_count = 0usize;
+    let mut blob_field_count = 0usize;
+    for field in schema.fields_pre_order() {
+        field_count = field_count.saturating_add(1);
+        if field.is_blob_v2() {
+            blob_field_count = blob_field_count.saturating_add(1);
+        }
+    }
+    field_count
+        .saturating_mul(PER_FIELD_STAMP_BYTES)
+        .saturating_add(blob_field_count.saturating_mul(PER_BLOB_V2_PREPARED_EXPANSION_BYTES))
+}
+
+/// Estimate transient heap scratch `MemTable::normalize_batches` may allocate
+/// when `batches` contain `Dictionary` columns (`trim_batch_dictionaries`) or
+/// `Struct` columns (`push_struct_nulls_down`). Returns `0` when neither is
+/// present.
+pub(super) fn estimate_normalization_scratch_bytes(batches: &[RecordBatch]) -> usize {
+    fn field_has_dict_or_struct(dt: &arrow_schema::DataType) -> bool {
+        match dt {
+            arrow_schema::DataType::Dictionary(_, _) | arrow_schema::DataType::Struct(_) => true,
+            arrow_schema::DataType::List(f)
+            | arrow_schema::DataType::LargeList(f)
+            | arrow_schema::DataType::ListView(f)
+            | arrow_schema::DataType::LargeListView(f)
+            | arrow_schema::DataType::FixedSizeList(f, _)
+            | arrow_schema::DataType::Map(f, _) => field_has_dict_or_struct(f.data_type()),
+            arrow_schema::DataType::Union(fields, _) => fields
+                .iter()
+                .any(|(_, f)| field_has_dict_or_struct(f.data_type())),
+            arrow_schema::DataType::RunEndEncoded(_, v) => field_has_dict_or_struct(v.data_type()),
+            _ => false,
+        }
+    }
+
+    fn struct_pushdown_scratch(array: &dyn arrow_array::Array) -> usize {
+        let Some(s) = array.as_any().downcast_ref::<arrow_array::StructArray>() else {
+            return 0;
+        };
+        if s.num_columns() == 0 {
+            return 0;
+        }
+        let rows = s.len();
+        let bitmap_bytes = ((rows.div_ceil(8)).saturating_add(63) & !63).saturating_add(64);
+        let mut total = s
+            .num_columns()
+            .saturating_mul(std::mem::size_of::<ArrayRef>().saturating_add(bitmap_bytes))
+            .saturating_add(256);
+        for child in s.columns() {
+            total = total.saturating_add(struct_pushdown_scratch(child.as_ref()));
+        }
+        total
+    }
+
+    let mut total = 0usize;
+    for batch in batches {
+        let schema = batch.schema_ref();
+        if !schema
+            .fields()
+            .iter()
+            .any(|f| field_has_dict_or_struct(f.data_type()))
+        {
+            continue;
+        }
+        total = total.saturating_add(
+            batch
+                .num_columns()
+                .saturating_mul(std::mem::size_of::<ArrayRef>())
+                .saturating_add(128),
+        );
+        for col in batch.columns() {
+            if col.as_any_dictionary_opt().is_some() {
+                total = total.saturating_add(col.get_array_memory_size().saturating_add(256));
+            } else if matches!(col.data_type(), arrow_schema::DataType::Struct(_)) {
+                total = total.saturating_add(struct_pushdown_scratch(col.as_ref()));
+            }
+        }
+    }
+    total
 }
 
 /// Build a tombstone batch from a key-only `keys` batch: primary keys carried
@@ -517,14 +728,16 @@ impl WriterSchema {
         generation: u64,
         global_offset: usize,
         max_memtable_batches: usize,
+        disable_dictionary_budget: bool,
     ) -> Result<MemTable> {
-        MemTable::with_capacity_at(
+        MemTable::with_capacity_at_read_only(
             self.prepared.clone(),
             generation,
             self.pk_field_ids.clone(),
             CacheConfig::default(),
             max_memtable_batches,
             global_offset,
+            disable_dictionary_budget,
         )
     }
 

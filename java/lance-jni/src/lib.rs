@@ -39,9 +39,11 @@ macro_rules! ok_or_throw_with_return {
     };
 }
 
+#[macro_use]
+mod constructor;
+
 mod arrow_compat;
 mod async_scanner;
-mod batch;
 mod blocking_blob;
 mod blocking_dataset;
 mod blocking_scanner;

@@ -1151,6 +1151,92 @@ impl Dataset {
         self.table_state.commit_handler.clone()
     }
 
+    /// Load fragment metadata for `id` in this snapshot.
+    #[doc(hidden)]
+    pub async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'_, Fragment>>> {
+        self.table_view().load_fragment(id).await
+    }
+
+    /// Load fragment metadata for each requested ID in order, preserving duplicates
+    /// and returning `None` for IDs absent from this snapshot.
+    #[doc(hidden)]
+    pub async fn load_fragments(&self, ids: &[u64]) -> Result<Vec<Option<Cow<'_, Fragment>>>> {
+        self.table_view().load_fragments(ids).await
+    }
+
+    /// Load all live fragments in this snapshot.
+    #[doc(hidden)]
+    pub async fn load_all_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        self.table_view().load_all_fragments().await
+    }
+
+    /// Load the IDs of all fragments in this snapshot.
+    #[doc(hidden)]
+    pub async fn load_fragment_bitmap(&self) -> Result<Cow<'_, RoaringBitmap>> {
+        self.table_view().load_fragment_bitmap().await
+    }
+
+    /// Async counterpart to [`Self::get_fragment`].
+    #[doc(hidden)]
+    pub async fn load_file_fragment(&self, id: usize) -> Result<Option<FileFragment>> {
+        let Some(metadata) = self.load_fragment(id as u64).await? else {
+            return Ok(None);
+        };
+        let dataset = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        Ok(Some(FileFragment::from_table(
+            dataset,
+            table,
+            metadata.into_owned(),
+        )))
+    }
+
+    /// Async counterpart to [`Self::get_fragments`].
+    #[doc(hidden)]
+    pub async fn load_file_fragments(&self) -> Result<Vec<FileFragment>> {
+        let fragments = self.load_all_fragments().await?;
+        let dataset = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        Ok(fragments
+            .iter()
+            .map(|fragment| {
+                FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone())
+            })
+            .collect())
+    }
+
+    pub(crate) async fn load_file_fragments_by_ids(
+        &self,
+        fragment_ids: &[u32],
+        reject_missing: bool,
+    ) -> Result<Vec<FileFragment>> {
+        let ordered_ids = Self::normalize_fragment_ids(fragment_ids);
+        if ordered_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids_u64: Vec<u64> = ordered_ids.iter().copied().map(u64::from).collect();
+        let loaded = self.load_fragments(&ids_u64).await?;
+        let dataset = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        let mut out = Vec::with_capacity(ordered_ids.len());
+        for (expected_id, frag) in ordered_ids.into_iter().zip(loaded) {
+            match frag {
+                Some(frag) => out.push(FileFragment::from_table(
+                    dataset.clone(),
+                    table.clone(),
+                    frag.into_owned(),
+                )),
+                None if reject_missing => {
+                    return Err(Error::invalid_input(format!(
+                        "Unknown fragment id {expected_id} in fragment filter; not part of the current dataset version"
+                    )));
+                }
+                None => {}
+            }
+        }
+        Ok(out)
+    }
+
     pub fn branch_location(&self) -> BranchLocation {
         self.table_view().branch_location()
     }
@@ -3306,7 +3392,7 @@ impl Dataset {
     }
 
     pub(crate) async fn count_rows_in_fragments(&self, fragment_ids: &[u32]) -> Result<usize> {
-        let fragments = self.get_fragments_from_ids(fragment_ids)?;
+        let fragments = self.load_file_fragments_by_ids(fragment_ids, true).await?;
         self.count_rows_in_resolved_fragments(fragments).await
     }
 
@@ -3314,7 +3400,7 @@ impl Dataset {
         &self,
         fragment_ids: &[u32],
     ) -> Result<usize> {
-        let fragments = self.get_existing_fragments_from_ids(fragment_ids);
+        let fragments = self.load_file_fragments_by_ids(fragment_ids, false).await?;
         self.count_rows_in_resolved_fragments(fragments).await
     }
 
@@ -3377,7 +3463,18 @@ impl Dataset {
             .map(|addr| RowAddress::from(*addr).fragment_id())
             .dedup()
             .collect::<Vec<_>>();
-        let frags = self.get_frags_from_ordered_ids(&referenced_frag_ids);
+        let ids_u64: Vec<u64> = referenced_frag_ids.iter().copied().map(u64::from).collect();
+        let loaded = self.load_fragments(&ids_u64).await?;
+        let ds_arc = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        let frags: Vec<Option<FileFragment>> = loaded
+            .into_iter()
+            .map(|opt| {
+                opt.map(|frag| {
+                    FileFragment::from_table(ds_arc.clone(), table.clone(), frag.into_owned())
+                })
+            })
+            .collect();
         let dv_futs = frags
             .iter()
             .map(|frag| {
@@ -3504,7 +3601,10 @@ impl Dataset {
     /// much less efficient than reading a single file because the separate files
     /// split up what would otherwise be single IO requests into multiple.
     pub async fn num_small_files(&self, max_rows_per_group: usize) -> usize {
-        futures::stream::iter(self.get_fragments())
+        let Ok(fragments) = self.load_file_fragments().await else {
+            return 0;
+        };
+        futures::stream::iter(fragments)
             .map(|f| async move { f.physical_rows().await })
             .buffered(self.table_state.storage.io_parallelism())
             .try_filter(|row_count| futures::future::ready(*row_count < max_rows_per_group))
@@ -3513,16 +3613,16 @@ impl Dataset {
     }
 
     pub async fn validate(&self) -> Result<()> {
+        let fragments = self.load_all_fragments().await?;
+
         // All fragments have unique ids
-        let id_counts =
-            self.manifest
-                .fragments
-                .iter()
-                .map(|f| f.id)
-                .fold(HashMap::new(), |mut acc, id| {
-                    *acc.entry(id).or_insert(0) += 1;
-                    acc
-                });
+        let id_counts = fragments
+            .iter()
+            .map(|f| f.id)
+            .fold(HashMap::new(), |mut acc, id| {
+                *acc.entry(id).or_insert(0) += 1;
+                acc
+            });
         for (id, count) in id_counts {
             if count > 1 {
                 return Err(Error::corrupt_file(
@@ -3536,8 +3636,7 @@ impl Dataset {
         }
 
         // Fragments are sorted in increasing fragment id order
-        self.manifest
-            .fragments
+        fragments
             .iter()
             .map(|f| f.id)
             .try_fold(0, |prev, id| {
@@ -3552,7 +3651,7 @@ impl Dataset {
             })?;
 
         // All fragments have equal lengths
-        futures::stream::iter(self.get_fragments())
+        futures::stream::iter(self.load_file_fragments().await?)
             .map(|f| async move { f.validate().await })
             .buffer_unordered(self.table_state.storage.io_parallelism())
             .try_collect::<Vec<()>>()
@@ -3696,7 +3795,7 @@ impl Dataset {
             return Ok(());
         }
 
-        let mut fragments = self.manifest.fragments.as_ref().clone();
+        let mut fragments = self.load_all_fragments().await?.as_ref().clone();
         // Restore carries the high-water mark forward across a version that
         // predates activation, so a re-migration must allocate above it rather
         // than reissue ids the earlier versions still hold.

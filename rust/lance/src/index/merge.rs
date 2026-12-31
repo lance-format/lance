@@ -310,22 +310,19 @@ pub(super) async fn vector_merge_row_filters(
     if has_frag_reuse && !dataset.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
+    let live = dataset.load_fragment_bitmap().await?;
     let mut filters = Vec::with_capacity(segments.len());
     for segment in segments {
-        let effective = segment
-            .effective_fragment_bitmap(dataset.fragment_bitmap())
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Vector merge: segment {} is missing fragment coverage",
-                    segment.uuid
-                ))
-            })?;
+        let effective = segment.effective_fragment_bitmap(&live).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Vector merge: segment {} is missing fragment coverage",
+                segment.uuid
+            ))
+        })?;
         let deleted = if dataset.manifest.uses_stable_row_ids() {
             RoaringBitmap::new()
         } else {
-            segment
-                .deleted_fragment_bitmap(dataset.fragment_bitmap())
-                .unwrap_or_default()
+            segment.deleted_fragment_bitmap(&live).unwrap_or_default()
         };
         filters.push(
             crate::index::append::build_old_data_filter(
@@ -362,7 +359,10 @@ fn require_filters(
 /// version, so publishing here would let `fast_search` mask a row that a newer
 /// source already indexed at its overlay-updated vector. Fail closed until the
 /// distributed path can perform that refresh under its content fence.
-fn ensure_no_stale_overlay_merge(dataset: &Dataset, segments: &[IndexMetadata]) -> Result<()> {
+async fn ensure_no_stale_overlay_merge(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+) -> Result<()> {
     let Some(reference) = segments.first() else {
         return Ok(());
     };
@@ -372,7 +372,7 @@ fn ensure_no_stale_overlay_merge(dataset: &Dataset, segments: &[IndexMetadata]) 
         .min()
         .unwrap_or(dataset.manifest.version);
     let fields = reference.dependency_fields();
-    let stale_overlay = dataset.manifest.fragments.iter().any(|fragment| {
+    let stale_overlay = dataset.load_all_fragments().await?.iter().any(|fragment| {
         fragment.overlays.iter().any(|overlay| {
             overlay_affects_index(overlay, &fields, source_version, dataset.schema())
         })
@@ -794,11 +794,12 @@ pub(super) async fn plan_index_segment_merge(
     // Judge coverage against fragments that still exist. A segment whose fragments
     // were all compacted away is dormant and merging it would resurrect stale
     // vectors, but its raw bitmap still names the removed fragments.
+    let live = dataset.load_fragment_bitmap().await?;
     let mut segments: Vec<IndexMetadata> = all_segments
         .into_iter()
         .filter(|segment| {
             let keep = segment
-                .effective_fragment_bitmap(dataset.fragment_bitmap())
+                .effective_fragment_bitmap(&live)
                 .is_none_or(|bitmap| !bitmap.is_empty());
             if !keep {
                 log::debug!(
@@ -918,7 +919,7 @@ pub(super) async fn execute_index_merge_task(
     };
 
     let segments = resolve_merge_sources(snapshot, plan, task).await?;
-    ensure_no_stale_overlay_merge(snapshot, &segments)?;
+    ensure_no_stale_overlay_merge(snapshot, &segments).await?;
     // A shallow clone's segment files live under the base directory, so the
     // merge needs one resolved source directory per shard, not just one index
     // root for the whole task.
@@ -1068,7 +1069,7 @@ pub(super) async fn commit_index_merge_results(
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        ensure_no_stale_overlay_merge(&validation_dataset, &sources)?;
+        ensure_no_stale_overlay_merge(&validation_dataset, &sources).await?;
         validated_outputs.push(
             validate_merge_output_files(&validation_dataset, &plan.index_name, result, &sources)
                 .await?,

@@ -187,12 +187,10 @@ public final class DataOverlay implements Operation {
 
     private OverlayCoverage(boolean shared, List<byte[]> bitmaps) {
       this.shared = shared;
-      Objects.requireNonNull(bitmaps);
+      this.bitmaps = Objects.requireNonNull(bitmaps);
       if (shared && bitmaps.size() != 1) {
         throw new IllegalArgumentException("shared overlay coverage requires exactly one bitmap");
       }
-      // JNI also calls this constructor directly. Keep shared coverage fixed at one bitmap.
-      this.bitmaps = shared ? Collections.singletonList(bitmaps.get(0)) : bitmaps;
     }
 
     public static OverlayCoverage shared(byte[] bitmap) {

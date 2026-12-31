@@ -3,7 +3,6 @@
 
 use crate::Error;
 use crate::JNIEnvExt;
-use crate::batch::{EncodeResult, Encoder, JavaRecord};
 use crate::block_on;
 use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
@@ -130,17 +129,29 @@ fn export_unsigned_longs<'a>(
     export_vec(env, &values)
 }
 
-impl JavaRecord for &IndexFile {
-    const CLASS: &'static str = "org/lance/index/IndexFile";
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.string(&self.path)?;
-        out.long(u64_to_jlong("newIndexFiles.sizeBytes", self.size_bytes)?)?;
-        out.optional_long(
-            self.file_metadata_size_bytes
-                .map(|size| u64_to_jlong("newIndexFiles.fileMetadataSizeBytes", size.get()))
-                .transpose()?,
-        )?;
-        Ok(())
+impl IntoJava for &IndexFile {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let path = env.new_string(&self.path)?;
+        let metadata_size = match self.file_metadata_size_bytes {
+            Some(size) => env.new_object(
+                "java/lang/Long",
+                "(J)V",
+                &[JValue::Long(u64_to_jlong(
+                    "newIndexFiles.fileMetadataSizeBytes",
+                    size.get(),
+                )?)],
+            )?,
+            None => JObject::null(),
+        };
+        Ok(env.new_object(
+            "org/lance/index/IndexFile",
+            "(Ljava/lang/String;JLjava/lang/Long;)V",
+            &[
+                JValue::Object(&path),
+                JValue::Long(u64_to_jlong("newIndexFiles.sizeBytes", self.size_bytes)?),
+                JValue::Object(&metadata_size),
+            ],
+        )?)
     }
 }
 
@@ -223,11 +234,19 @@ fn export_compacted_sstables<'a>(
     Ok(list)
 }
 
-impl JavaRecord for &RewriteGroup {
-    const CLASS: &'static str = "org/lance/operation/RewriteGroup";
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.list(&self.old_fragments)?;
-        out.list(&self.new_fragments)
+impl IntoJava for &RewriteGroup {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let old_fragments = export_vec(env, &self.old_fragments)?;
+        let new_fragments = export_vec(env, &self.new_fragments)?;
+
+        Ok(env.new_object(
+            "org/lance/operation/RewriteGroup",
+            "(Ljava/util/List;Ljava/util/List;)V",
+            &[
+                JValue::Object(&old_fragments),
+                JValue::Object(&new_fragments),
+            ],
+        )?)
     }
 }
 
@@ -263,11 +282,19 @@ impl IntoJava for &RewrittenIndex {
     }
 }
 
-impl JavaRecord for &DataReplacementGroup {
-    const CLASS: &'static str = "org/lance/operation/DataReplacement$DataReplacementGroup";
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.long(u64_to_jlong("dataReplacement.fragmentId", self.0)?)?;
-        out.record(Some(&self.1))
+impl IntoJava for &DataReplacementGroup {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let fragment_id = self.0;
+        let new_file = self.1.into_java(env)?;
+
+        Ok(env.new_object(
+            "org/lance/operation/DataReplacement$DataReplacementGroup",
+            "(JLorg/lance/fragment/DataFile;)V",
+            &[
+                JValue::Long(u64_to_jlong("dataReplacement.fragmentId", fragment_id)?),
+                JValue::Object(&new_file),
+            ],
+        )?)
     }
 }
 
@@ -482,35 +509,62 @@ fn key_existence_filter_from_java(
     Ok(KeyExistenceFilter { field_ids, filter })
 }
 
-impl JavaRecord for &RoaringBitmap {
-    const CLASS: &'static str = "[B";
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.write_bytes(self.serialized_size(), |writer| self.serialize_into(writer))
-    }
+fn serialize_bitmap(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(bitmap.serialized_size());
+    bitmap.serialize_into(&mut bytes).map_err(|e| {
+        Error::runtime_error(format!("failed to serialize overlay coverage bitmap: {e}"))
+    })?;
+    Ok(bytes)
 }
 
-impl JavaRecord for &DataOverlayFile {
-    const CLASS: &'static str = "org/lance/operation/DataOverlay$DataOverlayFile";
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.record(Some(&self.data_file))?;
-        out.record(Some(&self.coverage))?;
-        out.long(u64_to_jlong(
-            "dataOverlay.committedVersion",
-            self.committed_version,
-        )?)?;
-        Ok(())
-    }
-}
-
-impl JavaRecord for &OverlayCoverage {
-    const CLASS: &'static str = "org/lance/operation/DataOverlay$OverlayCoverage";
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        let (shared, bitmaps) = match self {
-            OverlayCoverage::Shared(bitmap) => (true, std::slice::from_ref(bitmap)),
-            OverlayCoverage::PerField(bitmaps) => (false, bitmaps.as_slice()),
+impl IntoJava for &DataOverlayFile {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let data_file = self.data_file.into_java(env)?;
+        let coverage = match &self.coverage {
+            OverlayCoverage::Shared(bitmap) => {
+                let bytes = serialize_bitmap(bitmap)?;
+                let bytes = env.byte_array_from_slice(&bytes)?;
+                env.call_static_method(
+                    "org/lance/operation/DataOverlay$OverlayCoverage",
+                    "shared",
+                    "([B)Lorg/lance/operation/DataOverlay$OverlayCoverage;",
+                    &[JValue::Object(&bytes)],
+                )?
+                .l()?
+            }
+            OverlayCoverage::PerField(bitmaps) => {
+                let list = env.new_object("java/util/ArrayList", "()V", &[])?;
+                for bitmap in bitmaps {
+                    let bytes = serialize_bitmap(bitmap)?;
+                    let bytes = env.byte_array_from_slice(&bytes)?;
+                    env.call_method(
+                        &list,
+                        "add",
+                        "(Ljava/lang/Object;)Z",
+                        &[JValue::Object(&bytes)],
+                    )?;
+                }
+                env.call_static_method(
+                    "org/lance/operation/DataOverlay$OverlayCoverage",
+                    "perField",
+                    "(Ljava/util/List;)Lorg/lance/operation/DataOverlay$OverlayCoverage;",
+                    &[JValue::Object(&list)],
+                )?
+                .l()?
+            }
         };
-        out.boolean(shared)?;
-        out.list(bitmaps.iter().map(|bitmap| bitmap.as_ref()))
+        Ok(env.new_object(
+            "org/lance/operation/DataOverlay$DataOverlayFile",
+            "(Lorg/lance/fragment/DataFile;Lorg/lance/operation/DataOverlay$OverlayCoverage;J)V",
+            &[
+                JValue::Object(&data_file),
+                JValue::Object(&coverage),
+                JValue::Long(u64_to_jlong(
+                    "dataOverlay.committedVersion",
+                    self.committed_version,
+                )?),
+            ],
+        )?)
     }
 }
 

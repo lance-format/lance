@@ -89,7 +89,7 @@ pub(in crate::index) async fn segments_hold_rewritten_fragments(
     frag_reuse_index: Option<&CompactFragReuseIndex>,
     segments: &[&IndexMetadata],
 ) -> Result<bool> {
-    let mut answering = dataset.fragment_bitmap().as_ref().clone();
+    let mut answering = dataset.load_fragment_bitmap().await?.into_owned();
     if let Some(frag_reuse_index) = frag_reuse_index {
         answering.extend(
             frag_reuse_index

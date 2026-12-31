@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::batch::{EncodeResult, Encoder, JavaRecord};
 use arrow::array::{RecordBatch, RecordBatchIterator, StructArray};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi_and_data_type};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow::record_batch::RecordBatchReader;
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use jni::objects::{JByteArray, JIntArray, JMap, JValueGen};
+use jni::objects::{JByteArray, JIntArray, JMap, JValue, JValueGen};
 use jni::{
     JNIEnv,
     objects::{JClass, JLongArray, JObject, JString},
@@ -44,7 +43,7 @@ use crate::session::session_from_handle;
 use crate::traits::{
     FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec, import_vec_from_method,
 };
-use crate::utils::{extract_storage_options, to_rust_map};
+use crate::utils::{extract_storage_options, to_java_map, to_rust_map};
 use crate::{
     block_on,
     blocking_dataset::{BlockingDataset, NATIVE_DATASET},
@@ -803,11 +802,17 @@ fn inner_add_columns_by_reader<'local>(
 }
 
 const DATA_FILE_CLASS: &str = "org/lance/fragment/DataFile";
+const DATA_FILE_CONSTRUCTOR_SIG: &str =
+    "(Ljava/lang/String;[I[IIILjava/lang/Long;Ljava/lang/Integer;Ljava/lang/Long;)V";
 const DELETE_FILE_CLASS: &str = "org/lance/fragment/DeletionFile";
+const DELETE_FILE_CONSTRUCTOR_SIG: &str = "(JJLjava/lang/Long;Lorg/lance/fragment/DeletionFileType;Ljava/lang/Integer;[BLjava/lang/String;)V";
 const DELETE_FILE_TYPE_CLASS: &str = "org/lance/fragment/DeletionFileType";
 const FRAGMENT_METADATA_CLASS: &str = "org/lance/FragmentMetadata";
+const FRAGMENT_METADATA_CONSTRUCTOR_SIG: &str = "(ILjava/util/List;Ljava/lang/Long;Lorg/lance/fragment/DeletionFile;Lorg/lance/fragment/RowIdMeta;Lorg/lance/fragment/VersionMeta;Lorg/lance/fragment/VersionMeta;Ljava/util/List;Ljava/lang/Long;Ljava/util/Map;Ljava/util/List;)V";
 const ROW_ID_META_CLASS: &str = "org/lance/fragment/RowIdMeta";
+const ROW_ID_META_CONSTRUCTOR_SIG: &str = "(Ljava/lang/String;)V";
 const VERSION_META_CLASS: &str = "org/lance/fragment/VersionMeta";
+const VERSION_META_CONSTRUCTOR_SIG: &str = "(Ljava/lang/String;)V";
 const FRAGMENT_MERGE_RESULT_CLASS: &str = "org/lance/fragment/FragmentMergeResult";
 const FRAGMENT_MERGE_RESULT_CONSTRUCTOR_SIG: &str =
     "(Lorg/lance/FragmentMetadata;Lorg/lance/schema/LanceSchema;)V";
@@ -847,65 +852,168 @@ impl IntoJava for &FragmentUpdateResult {
     }
 }
 
-impl JavaRecord for &DataFile {
-    const CLASS: &'static str = DATA_FILE_CLASS;
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.string(&self.path)?;
-        out.ints(&self.fields)?;
-        out.ints(&self.column_indices)?;
-        out.int(self.file_major_version as i32)?;
-        out.int(self.file_minor_version as i32)?;
-        out.optional_long(self.file_size_bytes.get().map(|v| u64::from(v) as i64))?;
-        out.optional_int(self.base_id.map(|v| v as i32))?;
-        out.optional_long(self.file_metadata_size_bytes.map(|size| size.get() as i64))?;
-        Ok(())
+impl IntoJava for &DataFile {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let path = env.new_string(self.path.clone())?.into();
+        let fields = JLance(self.fields.to_vec()).into_java(env)?;
+        let column_indices = JLance(self.column_indices.to_vec()).into_java(env)?;
+        let file_size_bytes = match self.file_size_bytes.get() {
+            Some(f) => JLance(u64::from(f) as i64).into_java(env)?,
+            None => JObject::null(),
+        };
+        let base_id = convert_to_java_integer(env, self.base_id)?;
+        let file_metadata_size_bytes = match self.file_metadata_size_bytes {
+            Some(size) => JLance(size.get() as i64).into_java(env)?,
+            None => JObject::null(),
+        };
+        Ok(env.new_object(
+            DATA_FILE_CLASS,
+            DATA_FILE_CONSTRUCTOR_SIG,
+            &[
+                JValueGen::Object(&path),
+                JValueGen::Object(&fields),
+                JValueGen::Object(&column_indices),
+                JValueGen::Int(self.file_major_version as i32),
+                JValueGen::Int(self.file_minor_version as i32),
+                JValueGen::Object(&file_size_bytes),
+                JValueGen::Object(&base_id),
+                JValueGen::Object(&file_metadata_size_bytes),
+            ],
+        )?)
     }
 }
 
-impl JavaRecord for &DeletionFile {
-    const CLASS: &'static str = DELETE_FILE_CLASS;
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.long(self.id as i64)?;
-        out.long(self.read_version as i64)?;
-        out.optional_long(self.num_deleted_rows.map(|v| v as i64))?;
-        out.string(match self.file_type {
-            DeletionFileType::Array => "ARRAY",
-            DeletionFileType::Bitmap => "BITMAP",
-        })?;
-        out.optional_int(self.base_id.map(|v| v as i32))?;
-        out.bytes(self.inline.as_deref())?;
-        out.optional_string(self.path.as_deref())
+impl IntoJava for &DeletionFileType {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let name = match self {
+            lance::table::format::DeletionFileType::Array => "ARRAY",
+            lance::table::format::DeletionFileType::Bitmap => "BITMAP",
+        };
+        env.get_static_field(
+            DELETE_FILE_TYPE_CLASS,
+            name,
+            format!("L{};", DELETE_FILE_TYPE_CLASS),
+        )?
+        .l()
+        .map_err(|e| {
+            Error::runtime_error(format!("failed to get {}: {}", DELETE_FILE_TYPE_CLASS, e))
+        })
     }
 }
 
-impl JavaRecord for &RowIdMeta {
-    const CLASS: &'static str = ROW_ID_META_CLASS;
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.json(self)
+impl IntoJava for &DeletionFile {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let num_deleted_rows = match self.num_deleted_rows {
+            Some(f) => JLance(f).into_java(env)?,
+            None => JObject::null(),
+        };
+        let file_type = self.file_type.into_java(env)?;
+        let base_id = convert_to_java_integer(env, self.base_id)?;
+        let inline = match &self.inline {
+            Some(bytes) => env.byte_array_from_slice(bytes)?.into(),
+            None => JObject::null(),
+        };
+        let path = match &self.path {
+            Some(path) => JObject::from(env.new_string(path)?),
+            None => JObject::null(),
+        };
+        Ok(env.new_object(
+            DELETE_FILE_CLASS,
+            DELETE_FILE_CONSTRUCTOR_SIG,
+            &[
+                JValueGen::Long(self.id as i64),
+                JValueGen::Long(self.read_version as i64),
+                JValueGen::Object(&num_deleted_rows),
+                JValueGen::Object(&file_type),
+                JValueGen::Object(&base_id),
+                JValueGen::Object(&inline),
+                JValueGen::Object(&path),
+            ],
+        )?)
     }
 }
 
-impl JavaRecord for &RowDatasetVersionMeta {
-    const CLASS: &'static str = VERSION_META_CLASS;
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.json(self)
+impl IntoJava for &RowIdMeta {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let json_str = serde_json::to_string(self)?;
+        let json = env.new_string(json_str)?.into();
+        Ok(env.new_object(
+            ROW_ID_META_CLASS,
+            ROW_ID_META_CONSTRUCTOR_SIG,
+            &[JValueGen::Object(&json)],
+        )?)
     }
 }
 
-impl JavaRecord for &Fragment {
-    const CLASS: &'static str = FRAGMENT_METADATA_CLASS;
-    fn write(self, out: &mut Encoder) -> EncodeResult {
-        out.int(self.id as i32)?;
-        out.list(&self.files)?;
-        out.optional_long(self.physical_rows.map(|v| v as i64))?;
-        out.record(self.deletion_file.as_ref())?;
-        out.record(self.row_id_meta.as_ref())?;
-        out.record(self.created_at_version_meta.as_ref())?;
-        out.record(self.last_updated_at_version_meta.as_ref())?;
-        out.list(self.referenced_lance_files())?;
-        out.optional_long(self.clustering_id.map(i64::from))?;
-        out.metadata(&self.metadata)?;
-        out.list(&self.overlays)
+impl IntoJava for &RowDatasetVersionMeta {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let json_str = serde_json::to_string(self)?;
+        let json = env.new_string(json_str)?.into();
+        Ok(env.new_object(
+            VERSION_META_CLASS,
+            VERSION_META_CONSTRUCTOR_SIG,
+            &[JValueGen::Object(&json)],
+        )?)
+    }
+}
+
+impl IntoJava for &Fragment {
+    fn into_java<'local>(self, env: &mut JNIEnv<'local>) -> Result<JObject<'local>> {
+        let files = self.files.clone();
+        let files = export_vec::<DataFile>(env, &files)?;
+        let referenced_data_files = self
+            .referenced_lance_files()
+            .cloned()
+            .collect::<Vec<DataFile>>();
+        let referenced_data_files = export_vec::<DataFile>(env, &referenced_data_files)?;
+        let deletion_file = match &self.deletion_file {
+            Some(f) => f.into_java(env)?,
+            None => JObject::null(),
+        };
+        let physical_rows = &JLance(self.physical_rows).into_java(env)?;
+        let row_id_meta = match &self.row_id_meta {
+            Some(m) => m.into_java(env)?,
+            None => JObject::null(),
+        };
+        let created_at = match &self.created_at_version_meta {
+            Some(m) => m.into_java(env)?,
+            None => JObject::null(),
+        };
+        let last_updated_at = match &self.last_updated_at_version_meta {
+            Some(m) => m.into_java(env)?,
+            None => JObject::null(),
+        };
+        // A u32 id fits a Java long losslessly; `int` would fold the upper
+        // half of the range into negative values.
+        let clustering_id = match self.clustering_id {
+            Some(id) => {
+                env.new_object("java/lang/Long", "(J)V", &[JValueGen::Long(i64::from(id))])?
+            }
+            None => JObject::null(),
+        };
+        let metadata = to_java_map(env, &self.metadata)?;
+        let overlays = export_vec(env, &self.overlays)?;
+
+        env.new_object(
+            FRAGMENT_METADATA_CLASS,
+            FRAGMENT_METADATA_CONSTRUCTOR_SIG,
+            &[
+                JValueGen::Int(self.id as i32),
+                JValueGen::Object(&files),
+                JValueGen::Object(physical_rows),
+                JValueGen::Object(&deletion_file),
+                JValueGen::Object(&row_id_meta),
+                JValueGen::Object(&created_at),
+                JValueGen::Object(&last_updated_at),
+                JValueGen::Object(&referenced_data_files),
+                JValueGen::Object(&clustering_id),
+                JValueGen::Object(&metadata),
+                JValueGen::Object(&overlays),
+            ],
+        )
+        .map_err(|e| {
+            Error::runtime_error(format!("failed to get {}: {}", FRAGMENT_METADATA_CLASS, e))
+        })
     }
 }
 
@@ -1159,4 +1267,18 @@ fn get_base_id(env: &mut JNIEnv, obj: &JObject) -> Result<Option<u32>> {
     env.get_optional_from_method(obj, "getBaseId", |env, base_id| {
         env.get_u32_bits_from_method(&base_id, "intValue")
     })
+}
+
+fn convert_to_java_integer<'local>(
+    env: &mut JNIEnv<'local>,
+    value: Option<u32>,
+) -> Result<JObject<'local>> {
+    match value {
+        Some(base_index) => Ok(env.new_object(
+            "java/lang/Integer",
+            "(I)V",
+            &[JValue::Int(base_index as jint)],
+        )?),
+        None => Ok(JObject::null()),
+    }
 }

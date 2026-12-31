@@ -104,11 +104,6 @@ public class FragmentOverlayMetadataTest {
         DataOverlay.DataOverlayFile sparseOverlay = sparseMeta.getOverlays().get(0);
         assertTrue(sharedOverlay.getCoverage().isShared());
         assertFalse(sparseOverlay.getCoverage().isShared());
-        List<byte[]> sharedBitmaps = sharedOverlay.getCoverage().getBitmaps();
-        assertThrows(UnsupportedOperationException.class, sharedBitmaps::clear);
-        assertThrows(UnsupportedOperationException.class, () -> sharedBitmaps.set(0, new byte[0]));
-        List<byte[]> sparseBitmaps = sparseOverlay.getCoverage().getBitmaps();
-        sparseBitmaps.set(0, sparseBitmaps.get(0));
         assertEquals(sharedVersion, sharedOverlay.getCommittedVersion());
         assertEquals(sparseVersion, sparseOverlay.getCommittedVersion());
 

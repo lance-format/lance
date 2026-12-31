@@ -847,7 +847,22 @@ impl MergeInsertJob {
             match frag_id.first() {
                 Some(ScalarValue::UInt64(Some(frag_id))) => {
                     let frag_id = *frag_id;
-                    let Some(fragment) = dataset.get_fragment(frag_id as usize) else {
+                    let loaded = match dataset.load_file_fragment(frag_id as usize).await {
+                        Ok(loaded) => loaded,
+                        Err(e) => {
+                            cleanup_on_failure(
+                                &dataset,
+                                &target_bases_info,
+                                &new_fragments,
+                                &created_blob_payloads,
+                                &mut tasks,
+                                pending_data_uploads.as_ref(),
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                    };
+                    let Some(fragment) = loaded else {
                         error!(
                             fragment_id = frag_id,
                             dataset_uri = %dataset.uri(),
@@ -949,7 +964,23 @@ impl MergeInsertJob {
         // for now.
         let mut all_fields_updated = HashSet::new();
 
-        for rewrite in &mut rewrites {
+        let ids: Vec<u64> = rewrites.iter().map(|rewrite| rewrite.fragment_id).collect();
+        let originals = match dataset.load_fragments(&ids).await {
+            Ok(originals) => originals,
+            Err(e) => {
+                cleanup_on_failure(
+                    &dataset,
+                    &target_bases_info,
+                    &new_fragments,
+                    &created_blob_payloads,
+                    &mut tasks,
+                    pending_data_uploads.as_ref(),
+                )
+                .await;
+                return Err(e);
+            }
+        };
+        for (rewrite, original) in rewrites.iter_mut().zip(originals) {
             if !has_updated_columns {
                 continue;
             }
@@ -958,9 +989,9 @@ impl MergeInsertJob {
                 continue;
             };
             all_fields_updated.extend(updated_fields.iter().map(|&f| f as u32));
-            if let Some(fragment) = dataset.get_fragment(rewrite.fragment_id as usize) {
+            if let Some(original) = original {
                 let mut tombstoned = HashSet::new();
-                for data_file in &fragment.metadata().files {
+                for data_file in &original.files {
                     for field in data_file.fields.iter() {
                         if updated_fields.contains(field) {
                             tombstoned.insert(*field);

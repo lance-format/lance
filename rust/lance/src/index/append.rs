@@ -13,7 +13,7 @@ use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexBuilderParams};
 use lance_index::{
     INDEX_FILE_NAME, IndexType,
-    frag_reuse::CompactFragReuseIndex,
+    frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails},
     metrics::NoOpMetricsCollector,
     optimize::OptimizeOptions,
     progress::IndexBuildProgress,
@@ -375,29 +375,40 @@ pub fn fragment_reuse_affects_segments<'a>(
     })
 }
 
+/// Whether any pending v0 fragment-reuse version at or after `dataset_version`
+/// moved rows out of or into a fragment in `coverage`.
+pub fn fragment_reuse_details_affect_segment(
+    details: &FragReuseIndexDetails,
+    coverage: &RoaringBitmap,
+    dataset_version: u64,
+) -> bool {
+    details.versions.iter().any(|version| {
+        // A segment built at or before `version.dataset_version` predates the
+        // rewrite, even if its coverage already moved onto the new fragments.
+        version.dataset_version >= dataset_version
+            && version.groups.iter().any(|group| {
+                if group.changed_row_addrs.is_empty() {
+                    return false;
+                }
+                let covers_old = group
+                    .old_frags
+                    .iter()
+                    .any(|fragment| coverage.contains(fragment.id as u32));
+                let covers_new = group
+                    .new_frags
+                    .iter()
+                    .any(|fragment| coverage.contains(fragment.id as u32));
+                covers_old || covers_new
+            })
+    })
+}
+
 pub fn fragment_reuse_affects_segment(
     frag_reuse_index: &CompactFragReuseIndex,
     coverage: &RoaringBitmap,
     dataset_version: u64,
 ) -> bool {
-    frag_reuse_index.details.versions.iter().any(|version| {
-        version.groups.iter().any(|group| {
-            if group.changed_row_addrs.is_empty() {
-                return false;
-            }
-            let covers_old = group
-                .old_frags
-                .iter()
-                .any(|fragment| coverage.contains(fragment.id as u32));
-            let covers_new = group
-                .new_frags
-                .iter()
-                .any(|fragment| coverage.contains(fragment.id as u32));
-            // A segment built at or before `version.dataset_version` predates the
-            // rewrite, even if its coverage already moved onto the new fragments.
-            version.dataset_version >= dataset_version && (covers_old || covers_new)
-        })
-    })
+    fragment_reuse_details_affect_segment(&frag_reuse_index.details, coverage, dataset_version)
 }
 
 /// Whether a merge's old-data filters, and so the stale rows subtracted from them, key rows by
@@ -1062,7 +1073,8 @@ async fn merge_scalar_indices<'a>(
         &selected_old_indices,
         tagged_coverage.as_ref(),
         RoaringBitmap::new(),
-    )?;
+    )
+    .await?;
     let row_merge = RowMergeKind::for_segment(reference_idx);
     let summary = matches!(index_type, IndexType::ZoneMap | IndexType::BloomFilter);
     let has_reusable_fragments = if summary {
@@ -1279,7 +1291,7 @@ async fn merge_scalar_indices<'a>(
             )
             .await?
         } else {
-            ScalarMergePlan::summary(&dataset, &sources, &overlay, unindexed)?
+            ScalarMergePlan::summary(&dataset, &sources, &overlay, unindexed).await?
         };
         match plan
             .execute(&dataset, None, new_uuid, options.progress.clone())
@@ -1332,7 +1344,7 @@ async fn merge_scalar_indices<'a>(
             let (stale_rows, scan_selection) = if summary {
                 (
                     RowAddrTreeMap::new(),
-                    TrainingRows::Fragments(overlay.fragments_to_scan(&dataset, unindexed)?),
+                    TrainingRows::Fragments(overlay.fragments_to_scan(&dataset, unindexed).await?),
                 )
             } else {
                 overlay
@@ -1405,7 +1417,7 @@ async fn merge_scalar_indices<'a>(
                     .update(
                         new_data_stream,
                         &new_store,
-                        exclude_stale_rows(&dataset, filter, &stale_rows),
+                        exclude_stale_rows(&dataset, filter, &stale_rows).await?,
                     )
                     .await?
             }
@@ -1893,7 +1905,8 @@ async fn merge_indices_impl<'a>(
                 old_indices,
                 Some(&verified.copyable),
                 RoaringBitmap::new(),
-            )?;
+            )
+            .await?;
             let stale = refresh.affected_fragments();
             // An overlay-only owner must participate even when append would otherwise
             // create a delta. A new segment cannot share its fragment with that owner.
@@ -1946,7 +1959,7 @@ async fn merge_indices_impl<'a>(
         {
             Vec::new()
         } else {
-            super::scalar::merge::overlay_owners(&dataset, old_indices, None)?
+            super::scalar::merge::overlay_owners(&dataset, old_indices, None).await?
         }
     } else {
         Vec::new()
@@ -2721,7 +2734,8 @@ async fn merge_indices_impl<'a>(
                                 &selected_old_indices,
                                 coverage.as_ref(),
                                 RoaringBitmap::new(),
-                            )?;
+                            )
+                            .await?;
                             (coverage, refresh)
                         };
                         let sources = MergeSources::new(&dataset, &selected_old_indices)?;

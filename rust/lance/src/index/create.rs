@@ -497,9 +497,11 @@ fn execute_segment<'a>(
         // subset: `effective_vector_fragments` normalizes it to `None` so a
         // retrain gets the same row floor as a create.
         let vector_fragments_for_validation =
-            is_builtin_vector_index(options.index_type, options.params)
-                .then(|| effective_vector_fragments(dataset, options.fragments.as_deref()))
-                .flatten();
+            if is_builtin_vector_index(options.index_type, options.params) {
+                effective_vector_fragments(dataset, options.fragments.as_deref()).await?
+            } else {
+                None
+            };
         let vector_minimum_rows = match options.params.as_any().downcast_ref::<VectorIndexParams>()
         {
             Some(params) => {
@@ -521,7 +523,7 @@ fn execute_segment<'a>(
         // silently train a different model later.
         if !train
             && options.train
-            && !dataset.fragment_bitmap().is_empty()
+            && dataset.count_fragments() > 0
             && let Some(params) = options.params.as_any().downcast_ref::<VectorIndexParams>()
             && vector_params_have_precomputed_ivf(params)
         {
@@ -707,7 +709,7 @@ fn execute_segment<'a>(
                 let vector_label = name_hint.unwrap_or(column);
 
                 let effective_fragments =
-                    effective_vector_fragments(dataset, options.fragments.as_deref());
+                    effective_vector_fragments(dataset, options.fragments.as_deref()).await?;
                 let (files, built_target) = if train {
                     // Only vector index builds consume the fragment reuse index during build.
                     let fri = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
@@ -812,7 +814,7 @@ fn execute_segment<'a>(
         let fragment_bitmap: Vec<u32> = if train {
             match &options.fragments {
                 Some(fragment_ids) => fragment_ids.clone(),
-                None => dataset.fragment_bitmap().as_ref().iter().collect(),
+                None => dataset.load_fragment_bitmap().await?.iter().collect(),
             }
         } else {
             Vec::new()
@@ -1289,7 +1291,8 @@ impl<'a> CreateIndexBuilder<'a> {
             )));
         }
 
-        let all_fragment_ids: Vec<u32> = self.dataset.fragment_bitmap().as_ref().iter().collect();
+        let all_fragment_ids: Vec<u32> =
+            self.dataset.load_fragment_bitmap().await?.iter().collect();
         if !train || all_fragment_ids.is_empty() {
             let segment_uuid = Uuid::new_v4();
             artifacts
@@ -1530,7 +1533,7 @@ async fn should_train_index(
         return Ok(false);
     }
 
-    if dataset.fragment_bitmap().is_empty() {
+    if dataset.count_fragments() == 0 {
         return Ok(false);
     }
 
@@ -1538,7 +1541,9 @@ async fn should_train_index(
     // fragments, often supplies the IVF model, and owns the row math. Only
     // whole-table builds fall back to a definition-only index.
     if let Some(fragment_ids) = vector_fragments {
-        dataset.get_fragments_from_ids(fragment_ids)?;
+        dataset
+            .load_file_fragments_by_ids(fragment_ids, true)
+            .await?;
         return Ok(true);
     }
 
@@ -1557,10 +1562,17 @@ fn vector_params_have_precomputed_ivf(params: &VectorIndexParams) -> bool {
     )
 }
 
-fn effective_vector_fragments(dataset: &Dataset, fragments: Option<&[u32]>) -> Option<Vec<u32>> {
-    let fragments = Dataset::normalize_fragment_ids(fragments?);
+async fn effective_vector_fragments(
+    dataset: &Dataset,
+    fragments: Option<&[u32]>,
+) -> Result<Option<Vec<u32>>> {
+    let Some(fragments) = fragments else {
+        return Ok(None);
+    };
+    let fragments = Dataset::normalize_fragment_ids(fragments);
     let fragment_bitmap: roaring::RoaringBitmap = fragments.iter().copied().collect();
-    (fragment_bitmap != **dataset.fragment_bitmap()).then_some(fragments)
+    let live = dataset.load_fragment_bitmap().await?;
+    Ok((fragment_bitmap != *live).then_some(fragments))
 }
 
 /// Validate that a user-supplied `index_uuid` is permitted for this build.
