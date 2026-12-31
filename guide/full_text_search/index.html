@@ -631,7 +631,7 @@ physical row address and return stable row IDs when the query projects <code>_ro
 </div>
 </div>
 </div>
-<p>All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.</p>
+<p>All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions or <code>allow_text_fallback</code> fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.</p>
 <p>An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; <code>fast_search</code> skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage.</p>
 <p>Without a name, Lance preserves its existing selection: the first compatible index in the dataset snapshot's metadata order, including indices with empty coverage. There is no preference for newer indices or greater coverage. Named selection applies to ordinary <code>Dataset</code> queries; MemWAL queries do not support this option.</p>
 <h3 id="search-memwal-tables-from-java">Search MemWAL tables from Java<a class="headerlink" href="#search-memwal-tables-from-java" title="Permanent link">&para;</a></h3>
@@ -720,6 +720,7 @@ for per-input rules and rolling upgrades.</p>
 </div>
 </div>
 </div>
+<p>For an occasional phrase query on an index without positions, set <code>allow_text_fallback=True</code> on the <code>PhraseQuery</code> (<code>with_allow_text_fallback(true)</code> in Rust, the <code>allowTextFallback</code> argument of <code>FullTextQuery.phrase</code> in Java). Lance then confirms the phrase on the text of each candidate row, which finds the same matches but is much slower. A phrase query inside a Boolean or Boost query always requires positions, and so do list-element documents and the ngram and JSON tokenizers.</p>
 <p>Stop words affect phrase positions. If phrases must contain stop words, build the index with <code>remove_stop_words=False</code>; otherwise those words are absent from the indexed positions and the exact phrase may not match.</p>
 <h2 id="boolean-and-fuzzy-queries">Boolean and Fuzzy Queries<a class="headerlink" href="#boolean-and-fuzzy-queries" title="Permanent link">&para;</a></h2>
 <p>Use <code>BooleanQuery</code> and <code>Occur</code> when some clauses are required and others are forbidden:</p>
