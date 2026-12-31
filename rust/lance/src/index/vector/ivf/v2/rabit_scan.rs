@@ -50,8 +50,8 @@ use super::{
     global_heap_to_batch, hold_for_scoring, rotated_partition_centroid_slice,
 };
 use crate::index::vector::ivf::search_memory::{
-    AdmittedPartition, PartitionReservation, SegmentSearchMemory, admit_partitions,
-    partition_memory, with_partition_memory,
+    AdmittedPartition, PartitionLoadMode, PartitionReservation, SegmentSearchMemory,
+    admit_partitions, partition_memory, with_partition_memory,
 };
 
 pub(crate) type RabitIndex = IVFIndex<FlatIndex, RabitQuantizer>;
@@ -338,6 +338,16 @@ impl RabitSignPartition {
     }
 }
 
+/// Outcome of preparing a fast-signs probe without nested reservation acquisition.
+pub(super) enum DeclinedFastOutcome {
+    Ready(PreparedPartitionSearch<FlatIndex, RabitQuantizer>),
+    /// Admission already reserved the full `Native` partition upfront.
+    AlreadyNative,
+    /// Tombstones or eager-bytes overflow require releasing sign reservations
+    /// and re-admitting this probe alone under `PartitionLoadMode::Native`.
+    NeedsWholePartition,
+}
+
 impl RabitScanContext {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -409,19 +419,40 @@ impl RabitScanContext {
         let partitions = self.partitions.clone();
         let distances = self.centroid_distances.clone();
         let ids = partitions.clone();
+        let mut next_rank = self.probes.start;
+        let probes_end = self.probes.end;
         admit_partitions(
             stream::iter(self.probes.clone()),
-            self.memory.clone(),
+            self.memory
+                .as_ref()
+                .map(|memory| memory.with_mode(PartitionLoadMode::Strategy)),
             move |rank| ids.value(*rank) as usize,
         )
-        .map(move |admitted| {
-            let AdmittedPartition { probe, reservation } = admitted?;
-            Some(RabitProbeAdmission {
-                rank: probe,
-                partition_id: partitions.value(probe) as usize,
-                centroid_distance: distances.value(probe),
-                reservation: reservation.unwrap_or_else(PartitionReservation::unpooled),
-            })
+        .map(move |admitted| match admitted {
+            Ok(Some(AdmittedPartition { probe, reservation })) => {
+                next_rank = probe.saturating_add(1);
+                Some(RabitProbeAdmission {
+                    rank: probe,
+                    partition_id: partitions.value(probe) as usize,
+                    centroid_distance: distances.value(probe),
+                    reservation: reservation.unwrap_or_else(PartitionReservation::unpooled),
+                })
+            }
+            Ok(None) => None,
+            Err(err) => {
+                // Preserve the exact admission error across the strategy
+                // boundary instead of turning it into a flush `None` signal
+                // that would silently truncate results. `partition_holder`
+                // surfaces this error as soon as the strategy prepares the
+                // probe in `admission.scope(...)`.
+                let rank = next_rank.min(probes_end.saturating_sub(1));
+                Some(RabitProbeAdmission {
+                    rank,
+                    partition_id: partitions.value(rank) as usize,
+                    centroid_distance: distances.value(rank),
+                    reservation: PartitionReservation::failed(err),
+                })
+            }
         })
         .boxed()
     }
@@ -431,6 +462,11 @@ impl RabitScanContext {
     /// `partition_id`, so a reservation never covers another partition.
     fn partition_holder(&self, partition_id: usize) -> Result<Option<Arc<PartitionReservation>>> {
         let holder = partition_memory();
+        if let Some(holder) = &holder
+            && let Some(err) = holder.take_admission_error()
+        {
+            return Err(err.into());
+        }
         let Some(memory) = &self.memory else {
             return Ok(holder);
         };
@@ -500,12 +536,38 @@ impl RabitScanContext {
         partition_id: usize,
     ) -> Result<Option<Arc<PartitionEntry<FlatIndex, RabitQuantizer>>>> {
         let io = self.metrics.io_stats();
-        let reservation = self.reserve_planes(partition_id, &[0]).await;
-        let (index, sign) = tokio::try_join!(
-            self.index.load_sub_index(partition_id, io.clone()),
-            self.storage()
-                .load_fast_sign_stage(partition_id, self.cache(), io),
-        )?;
+        // Enforce strict global lock ordering (`PartitionSearchMemory` before
+        // `ReadMemoryBudget`): pin a RAM-resident sign plane or charge any
+        // eviction miss BEFORE acquiring the `read_budget` reservation.
+        let pinned_sign = self
+            .index
+            .pin_or_charge_plane_entry(partition_id, 0)
+            .await?;
+        let reservation = if pinned_sign.is_some() {
+            None
+        } else {
+            self.reserve_planes(partition_id, &[0]).await
+        };
+        let (index, sign_plane) =
+            tokio::try_join!(self.index.load_sub_index(partition_id, io.clone()), async {
+                if let Some(entry) = pinned_sign {
+                    Ok(entry)
+                } else {
+                    self.storage()
+                        .load_plane_entry(partition_id, 0, self.cache(), io.clone())
+                        .await
+                }
+            },)?;
+        let pinned_cache = super::pinned_plane_cache_from_entries([(
+            self.storage().plane_key(partition_id, 0),
+            sign_plane,
+        )])
+        .await;
+        let pinned_weak = WeakLanceCache::from(&pinned_cache);
+        let sign = self
+            .storage()
+            .load_fast_sign_stage(partition_id, &pinned_weak, io)
+            .await?;
         let Some(sign) = sign else {
             return Ok(None);
         };
@@ -554,25 +616,21 @@ impl RabitScanContext {
         query: Arc<Query>,
         dist_q_c: f32,
         shared_heap: bool,
-    ) -> Result<Option<PreparedPartitionSearch<FlatIndex, RabitQuantizer>>> {
+    ) -> Result<DeclinedFastOutcome> {
         self.index.check_plane_partition_id(partition_id)?;
-        let mut extra_bytes = if shared_heap {
+        let extra_bytes = if shared_heap {
             let Some(bytes) = self.storage().fast_sign_eager_extra_bytes(partition_id) else {
-                return Ok(None);
+                return Ok(DeclinedFastOutcome::AlreadyNative);
             };
             Some(bytes)
         } else {
             None
         };
+        // Native plane loads validate this setting even when only the sign is needed.
+        sequential_plane_loads()?;
         let metrics = self.metrics.as_ref();
-        let load = async {
-            // Native plane loads validate this setting even when only the sign is needed.
-            sequential_plane_loads()?;
-            if let Some(entry) = self.load_fast_sign_entry(partition_id).await? {
-                return Ok(entry);
-            }
-            extra_bytes = None;
-            self.index.load_query_partition(partition_id, metrics).await
+        let Some(entry) = self.load_fast_sign_entry(partition_id).await? else {
+            return Ok(DeclinedFastOutcome::NeedsWholePartition);
         };
         // Keep the partition read and prefilter join on the heap so the
         // preparation stream can hold small futures for in-flight partitions.
@@ -584,17 +642,23 @@ impl RabitScanContext {
             metrics,
             self.raw_query.clone(),
             !shared_heap,
-            load,
+            async move { Ok(entry) },
         ))
         .await?;
-        // Match the eager charge after the partition filter is prepared.
+        // Match the eager charge after the partition filter is prepared using
+        // immutable partition bytes so lazy `coverage_bytes` cannot shift
+        // chunk boundaries or `balanced_byte_ranges` splits.
         if let Some(extra) = extra_bytes {
-            let Some(bytes) = prepared.part_entry.size_bytes().checked_add(extra) else {
-                return Ok(None);
+            let Some(bytes) = prepared
+                .part_entry
+                .immutable_size_bytes()
+                .checked_add(extra)
+            else {
+                return Ok(DeclinedFastOutcome::NeedsWholePartition);
             };
             prepared.scheduling_bytes = Some(bytes);
         }
-        Ok(Some(prepared))
+        Ok(DeclinedFastOutcome::Ready(prepared))
     }
 
     /// Prepare whole ex codes with the same address view as candidate gathers.
@@ -654,10 +718,36 @@ impl RabitScanContext {
             scan_stats::counters().stage1_dispatches.incr();
             let sign = context.prepare_sign_partition(partition_id, dist_q_c);
             let ex = async {
-                let reservation = self.reserve_planes(partition_id, &[1]).await;
+                let io_stats = self.metrics.io_stats();
+                // Enforce strict global lock ordering (`PartitionSearchMemory`
+                // before `ReadMemoryBudget`): pin a RAM-resident ex plane or
+                // charge any eviction miss BEFORE acquiring the read-budget
+                // reservation.
+                let pinned_ex = self
+                    .index
+                    .pin_or_charge_plane_entry(partition_id, 1)
+                    .await?;
+                let reservation = if pinned_ex.is_some() {
+                    None
+                } else {
+                    self.reserve_planes(partition_id, &[1]).await
+                };
+                let ex_plane = if let Some(entry) = pinned_ex {
+                    entry
+                } else {
+                    self.storage()
+                        .load_plane_entry(partition_id, 1, self.cache(), io_stats.clone())
+                        .await?
+                };
+                let pinned_cache = super::pinned_plane_cache_from_entries([(
+                    self.storage().plane_key(partition_id, 1),
+                    ex_plane,
+                )])
+                .await;
+                let pinned_weak = WeakLanceCache::from(&pinned_cache);
                 let ex = self
                     .storage()
-                    .load_plane(partition_id, 1, self.cache(), self.metrics.io_stats())
+                    .load_plane(partition_id, 1, &pinned_weak, io_stats)
                     .await;
                 self.hold_planes(partition_id, &[1], reservation).await;
                 ex
@@ -749,12 +839,40 @@ impl RabitScanContext {
         }
         let loading = Instant::now();
         let io_stats = self.metrics.io_stats();
-        let reservation = self.reserve_planes(partition_id, &[0]).await;
-        let (index, sign) = tokio::try_join!(
+        // Enforce strict global lock ordering (`PartitionSearchMemory` before
+        // `ReadMemoryBudget`): pin a RAM-resident sign plane or charge any
+        // eviction miss BEFORE acquiring the read-budget reservation.
+        let pinned_sign = self
+            .index
+            .pin_or_charge_plane_entry(partition_id, 0)
+            .await?;
+        let reservation = if pinned_sign.is_some() {
+            None
+        } else {
+            self.reserve_planes(partition_id, &[0]).await
+        };
+        let (index, sign_plane) = tokio::try_join!(
             self.index.load_sub_index(partition_id, io_stats.clone()),
-            self.storage()
-                .load_sign_stage(partition_id, self.cache(), io_stats),
+            async {
+                if let Some(entry) = pinned_sign {
+                    Ok(entry)
+                } else {
+                    self.storage()
+                        .load_plane_entry(partition_id, 0, self.cache(), io_stats.clone())
+                        .await
+                }
+            },
         )?;
+        let pinned_cache = super::pinned_plane_cache_from_entries([(
+            self.storage().plane_key(partition_id, 0),
+            sign_plane,
+        )])
+        .await;
+        let pinned_weak = WeakLanceCache::from(&pinned_cache);
+        let sign = self
+            .storage()
+            .load_sign_stage(partition_id, &pinned_weak, io_stats)
+            .await?;
         self.hold_planes(partition_id, &[0], reservation).await;
         scan_stats::counters().sign_load_ns.add_elapsed(loading);
         let mut entry = PartitionEntry::new(index, sign);

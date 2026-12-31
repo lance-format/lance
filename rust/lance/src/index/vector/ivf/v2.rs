@@ -61,7 +61,7 @@ use lance_index::vector::VectorIndexCacheEntry;
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::ex_dot::{blocked_ex_code_bytes, padded_query_len};
 use lance_index::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
-use lance_index::vector::bq::planes::{EntryColumns, PlaneBatch};
+use lance_index::vector::bq::planes::{EntryColumns, PlaneBatch, plane_entry_columns};
 use lance_index::vector::bq::rabit_ex_bits;
 use lance_index::vector::bq::scan_stats;
 use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
@@ -80,7 +80,7 @@ use lance_index::vector::storage::{
     RabitRawQueryContext, ResidentAttach, ResidentColumns, ResidentColumnsSetting,
     ResidentStoreSize, STORAGE_METADATA_KEY, VectorStore, entry_columns_setting,
     origin_latency_setting, resident_columns_setting, resident_lifetime_setting,
-    resident_store_fits, shares_resident_store,
+    resident_store_fits, sequential_plane_loads, shares_resident_store,
 };
 use lance_index::vector::v3::subindex::SubIndexType;
 use lance_index::{
@@ -108,8 +108,9 @@ use tracing::{info, instrument};
 use uuid::Uuid;
 
 use super::search_memory::{
-    PartitionInputs, PartitionReservation, partition_memory, search_memory, with_partition_holder,
-    with_partition_memory,
+    ADMITTED_PLANE_0, ADMITTED_PLANE_1, ADMITTED_WHOLE, PartitionInputs, PartitionLoadMode,
+    PartitionLoadPlan, PartitionReservation, partition_memory, search_memory,
+    with_partition_holder, with_partition_memory,
 };
 use super::{IvfIndexPartitionStatistics, IvfIndexStatistics, maybe_centroids_for_stats};
 
@@ -142,6 +143,133 @@ use rabit_scan::{RabitCacheLayout, RabitScan, RabitScanFactory};
 /// times.
 pub(crate) struct PreparedRqQuantizedQuery {
     raw_query_context: OnceLock<Option<Arc<RabitRawQueryContext>>>,
+}
+
+/// Fixed-slot per-load cache backend holding up to 2 already-accounted
+/// RaBitQ planes. Populated exclusively through `LanceCache::insert_with_key`
+/// so canonical key construction and entry-size accounting stay single-sourced
+/// in `lance-core`.
+#[derive(Debug, Default)]
+pub(super) struct PinnedPlanesBackend {
+    entries: std::sync::RwLock<
+        [Option<(
+            lance_core::cache::InternalCacheKey,
+            lance_core::cache::CacheEntry,
+            usize,
+        )>; 2],
+    >,
+}
+
+impl PinnedPlanesBackend {
+    fn lookup(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+    ) -> Option<lance_core::cache::CacheEntry> {
+        let slots = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .flatten()
+            .find(|(k, _, _)| k == key)
+            .map(|(_, v, _)| v.clone())
+    }
+}
+
+#[async_trait]
+impl lance_core::cache::CacheBackend for PinnedPlanesBackend {
+    fn get_immediate(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+        _codec: Option<lance_core::cache::CacheCodec>,
+    ) -> lance_core::cache::ImmediateCacheRead {
+        lance_core::cache::ImmediateCacheRead::Ready(self.lookup(key))
+    }
+
+    fn plane_admission_gated(&self) -> bool {
+        false
+    }
+
+    async fn get_resident(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+    ) -> Option<lance_core::cache::CacheEntry> {
+        self.lookup(key)
+    }
+
+    async fn get(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+        _codec: Option<lance_core::cache::CacheCodec>,
+    ) -> Option<lance_core::cache::CacheEntry> {
+        self.lookup(key)
+    }
+
+    async fn insert(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+        entry: lance_core::cache::CacheEntry,
+        size_bytes: usize,
+        _codec: Option<lance_core::cache::CacheCodec>,
+    ) {
+        let mut slots = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slots.iter_mut().flatten().find(|(k, _, _)| k == key) {
+            existing.1 = entry;
+            existing.2 = size_bytes;
+            return;
+        }
+        if let Some(slot) = slots.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((*key, entry, size_bytes));
+        } else {
+            debug_assert!(false, "PinnedPlanesBackend holds at most 2 planes");
+        }
+    }
+
+    async fn get_or_insert<'a>(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+        loader: lance_core::cache::CacheLoader<'a>,
+        _codec: Option<lance_core::cache::CacheCodec>,
+    ) -> Result<(lance_core::cache::CacheEntry, bool)> {
+        if let Some(existing) = self.lookup(key) {
+            return Ok((existing, true));
+        }
+        let (entry, _size_bytes) = loader.await?;
+        Ok((entry, false))
+    }
+
+    async fn clear(&self) {}
+
+    async fn num_entries(&self) -> usize {
+        self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flatten()
+            .count()
+    }
+
+    async fn size_bytes(&self) -> usize {
+        self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flatten()
+            .map(|(_, _, sz)| *sz)
+            .sum()
+    }
+}
+
+pub(super) async fn pinned_plane_cache_from_entries<K, V>(
+    entries: impl IntoIterator<Item = (K, Arc<V>)>,
+) -> LanceCache
+where
+    K: CacheKey<ValueType = V>,
+    V: DeepSizeOf + Send + Sync + 'static,
+{
+    let cache = LanceCache::with_backend(Arc::new(PinnedPlanesBackend::default()));
+    for (cache_key, value) in entries {
+        cache.insert_with_key(&cache_key, value).await;
+    }
+    cache
 }
 
 impl PreparedRqQuantizedQuery {
@@ -350,12 +478,14 @@ fn merge_topk_heaps(
 ) -> BinaryHeap<OrderedNode<u64>> {
     let mut heaps = heaps.into_iter();
     let mut merged = heaps.next().unwrap_or_default();
-    for node in heaps.flatten() {
-        if merged.len() < capacity {
-            merged.push(node);
-        } else if merged.peek().is_some_and(|worst| worst.dist > node.dist) {
-            merged.pop();
-            merged.push(node);
+    for sub_heap in heaps {
+        for node in sub_heap {
+            if merged.len() < capacity {
+                merged.push(node);
+            } else if merged.peek().is_some_and(|worst| worst.dist > node.dist) {
+                merged.pop();
+                merged.push(node);
+            }
         }
     }
     merged
@@ -1865,17 +1995,29 @@ impl<S: IvfSubIndex, Q: Quantization> PartitionEntry<S, Q> {
         }
     }
 
-    /// Bytes this entry pins in memory, equal to [`DeepSizeOf::deep_size_of`]
-    /// but memoized: the immutable parts are computed on first use and the
-    /// lazily built partition coverage is added once it exists.
-    fn size_bytes(&self) -> usize {
-        let immutable = *self.immutable_bytes.get_or_init(|| {
+    #[cfg(test)]
+    pub(super) fn set_uncached(&mut self) {
+        self.cache_whole_partition = false;
+    }
+
+    /// Immutable bytes of the partition's index and storage, excluding lazily
+    /// populated partition-row coverage (`coverage_bytes`). Used as the stable
+    /// scheduling weight so concurrent `cache_partition_rows` calls cannot
+    /// shift chunk boundaries or `balanced_byte_ranges` splits.
+    pub(super) fn immutable_size_bytes(&self) -> usize {
+        *self.immutable_bytes.get_or_init(|| {
             let mut context = lance_core::deepsize::Context::new();
             std::mem::size_of::<Self>()
                 + self.index.deep_size_of_children(&mut context)
                 + self.storage.deep_size_of_children(&mut context)
-        });
-        immutable + self.coverage_bytes.get().copied().unwrap_or_default()
+        })
+    }
+
+    /// Bytes this entry pins in memory, equal to [`DeepSizeOf::deep_size_of`]
+    /// but memoized: the immutable parts are computed on first use and the
+    /// lazily built partition coverage is added once it exists.
+    fn size_bytes(&self) -> usize {
+        self.immutable_size_bytes() + self.coverage_bytes.get().copied().unwrap_or_default()
     }
 
     /// Whether the entry's storage holds memory of a resident store, which
@@ -2200,6 +2342,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                     spawn_cpu(move || {
                         let _reservation = reservation;
                         let partition = partition;
+                        #[cfg(test)]
+                        if let Some((entered_tx, release_rx)) =
+                            take_cache_partition_rows_cpu_hook(partition_id)
+                        {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv();
+                        }
                         Ok(partition.storage.row_ids().collect())
                     })
                     .await
@@ -3374,6 +3523,15 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
     ) -> Result<(Arc<PartitionEntry<S, Q>>, Option<Reservation>)> {
         let cache_key = IVFPartitionKey::<S, Q>::new(partition_id);
+        // Only perform a RAM-first eviction check when a pooled reservation has
+        // not yet charged this partition (i.e. it was assumed warm at admission).
+        if Self::needs_eviction_check(ADMITTED_WHOLE) {
+            if let Some(entry) = self.index_cache.get_resident_with_key(&cache_key).await {
+                metrics.record_index_cache_hit();
+                return Ok((entry, None));
+            }
+            self.ensure_partition_charged(partition_id).await?;
+        }
         let estimate = || self.estimate_partition_load(partition_id);
         if write_cache {
             let result = get_or_load(&self.index_cache, cache_key, metrics, estimate, || async {
@@ -3516,20 +3674,36 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         bool,
         Option<Reservation>,
     )> {
+        self.load_partition_codes_with_storage(&self.storage, partition_id, write_cache, metrics)
+            .await
+    }
+
+    pub(super) async fn load_partition_codes_with_storage(
+        &self,
+        storage: &IvfQuantizationStorage<Q>,
+        partition_id: usize,
+        write_cache: bool,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<(
+        Arc<lance_index::vector::bq::partition_codes::PartitionCodes>,
+        bool,
+        Option<Reservation>,
+    )> {
         let key = PartitionCodesKey {
             partition: partition_id,
         };
-        if metrics.read_budget().is_some()
+        let check_eviction = Self::needs_eviction_check(ADMITTED_WHOLE);
+        if (metrics.read_budget().is_some() || check_eviction)
             && let Some(codes) = self.raw_cache.get_resident_with_key(&key).await
         {
             return Ok((codes, true, None));
         }
-        let reservation = reserve_index_load(metrics, || {
-            self.storage.estimate_partition_codes(partition_id)
-        })
-        .await;
-        let (codes, hit) = self
-            .storage
+        if check_eviction {
+            self.ensure_partition_charged(partition_id).await?;
+        }
+        let reservation =
+            reserve_index_load(metrics, || storage.estimate_partition_codes(partition_id)).await;
+        let (codes, hit) = storage
             .load_partition_codes_cached(
                 partition_id,
                 &self.raw_cache,
@@ -3669,15 +3843,49 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             return self.load_partition(partition_id, true, metrics).await;
         }
         self.check_plane_partition_id(partition_id)?;
-        let reservation = self
-            .reserve_planes(partition_id, &RABIT_PARTITION_PLANES, metrics)
-            .await;
+        // Enforce strict global lock ordering (`PartitionSearchMemory` before
+        // `ReadMemoryBudget`): pin any RAM-resident planes and charge any
+        // eviction misses BEFORE acquiring a `read_budget` reservation so no
+        // task can hold a read-budget overdraft while parked on the IVF
+        // admission coordinator.
+        let mut pre_pinned = Vec::with_capacity(RABIT_PARTITION_PLANES.len());
+        let mut planes_to_load = Vec::with_capacity(RABIT_PARTITION_PLANES.len());
+        if sequential_plane_loads()? || self.raw_cache.plane_admission_gated() {
+            for &plane in &RABIT_PARTITION_PLANES {
+                let pinned = self.pin_or_charge_plane_entry(partition_id, plane).await?;
+                if pinned.is_none() {
+                    planes_to_load.push(plane);
+                }
+                pre_pinned.push((plane, pinned));
+            }
+        } else {
+            let results =
+                futures::future::try_join_all(RABIT_PARTITION_PLANES.iter().copied().map(
+                    |plane| async move {
+                        let pinned = self.pin_or_charge_plane_entry(partition_id, plane).await?;
+                        Ok::<_, Error>((plane, pinned))
+                    },
+                ))
+                .await?;
+            for (plane, pinned) in results {
+                if pinned.is_none() {
+                    planes_to_load.push(plane);
+                }
+                pre_pinned.push((plane, pinned));
+            }
+        }
+        let reservation = if planes_to_load.is_empty() {
+            None
+        } else {
+            self.reserve_planes(partition_id, &planes_to_load, metrics)
+                .await
+        };
         let mut entry = self
-            .load_plane_partition_entry(partition_id, metrics.io_stats())
+            .load_plane_partition_entry(partition_id, pre_pinned, metrics.io_stats())
             .await?;
         entry.cache_whole_partition = false;
         hold_for_scoring(
-            self.unless_planes_resident(partition_id, &RABIT_PARTITION_PLANES, reservation)
+            self.unless_planes_resident(partition_id, &planes_to_load, reservation)
                 .await,
         );
         Ok(Arc::new(entry))
@@ -3745,18 +3953,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             bytes += estimate.total_bytes();
         }
         Ok(bytes)
-    }
-
-    /// Use the readers' row estimates when no per-partition payload is
-    /// available, for example when a page spans partitions.
-    async fn whole_partition_load_bytes(&self, partition_id: usize) -> Result<u64> {
-        if let Some(bytes) = self
-            .payload_bytes()?
-            .and_then(|bytes| bytes.get(partition_id).copied())
-        {
-            return Ok(bytes);
-        }
-        self.estimate_partition_load(partition_id).await
     }
 
     async fn load_partition_entry(
@@ -3853,15 +4049,255 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         S::load(S::remap_positions(batch, new_ids, &staged)?)
     }
 
+    async fn full_partition_charge_bytes(&self, partition_id: usize) -> Result<(u64, bool)> {
+        if let Some(bytes) = self
+            .payload_bytes()?
+            .and_then(|bytes| bytes.get(partition_id).copied())
+        {
+            return Ok((bytes, true));
+        }
+        Ok((self.estimate_partition_load(partition_id).await?, false))
+    }
+
+    async fn estimate_missing_planes_bytes(
+        &self,
+        partition_id: usize,
+        missing: &[u8],
+    ) -> Result<u64> {
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let (full_bytes, exact_payload) = self.full_partition_charge_bytes(partition_id).await?;
+        if missing.len() == RABIT_PARTITION_PLANES.len()
+            && RABIT_PARTITION_PLANES
+                .iter()
+                .all(|plane| missing.contains(plane))
+        {
+            return Ok(full_bytes);
+        }
+        let storage_rows = self.storage.ivf().row_range(partition_id);
+        if storage_rows.is_empty() {
+            return Ok(0);
+        }
+        let reader = self.storage.reader();
+        let entry_columns = self.storage.entry_columns();
+        let rows = [storage_rows.start as u64..storage_rows.end as u64];
+        let mut partial = 0u64;
+        for &plane in missing {
+            let columns = plane_entry_columns(plane, entry_columns);
+            if columns.is_empty() {
+                continue;
+            }
+            let projection = lance_file::versions::reader_projection_from_column_names(
+                reader.metadata().version(),
+                self.storage.file_schema(),
+                &columns,
+            )?;
+            let estimate = reader.estimate_read(&rows, Some(projection)).await?;
+            let plane_bytes = if exact_payload {
+                estimate.bytes
+            } else {
+                estimate.total_bytes()
+            };
+            partial = partial.saturating_add(plane_bytes);
+        }
+        Ok(partial.min(full_bytes))
+    }
+
+    pub(super) async fn ensure_plane_charged(&self, partition_id: usize, plane: u8) -> Result<()> {
+        let Some(reservation) = partition_memory() else {
+            return Ok(());
+        };
+        if !reservation.is_pooled() {
+            return Ok(());
+        }
+        let mask = match plane {
+            0 => ADMITTED_PLANE_0,
+            1 => ADMITTED_PLANE_1,
+            _ => ADMITTED_WHOLE,
+        };
+        if reservation.is_charged(mask) {
+            return Ok(());
+        }
+        let extra = self
+            .estimate_missing_planes_bytes(partition_id, &[plane])
+            .await?;
+        reservation
+            .charge_eviction_miss_or_wait(usize::try_from(extra).unwrap_or(usize::MAX), mask)
+            .await
+            .map_err(Error::from)
+    }
+
+    pub(super) async fn ensure_partition_charged(&self, partition_id: usize) -> Result<()> {
+        let Some(reservation) = partition_memory() else {
+            return Ok(());
+        };
+        if !reservation.is_pooled() || reservation.is_charged(ADMITTED_WHOLE) {
+            return Ok(());
+        }
+        let (extra, _) = self.full_partition_charge_bytes(partition_id).await?;
+        reservation
+            .charge_eviction_miss_or_wait(
+                usize::try_from(extra).unwrap_or(usize::MAX),
+                ADMITTED_WHOLE,
+            )
+            .await
+            .map_err(Error::from)
+    }
+
+    pub(super) fn needs_eviction_check(mask: u8) -> bool {
+        partition_memory().is_some_and(|r| r.is_pooled() && !r.is_charged(mask))
+    }
+
+    /// Prepares one RaBitQ plane before acquiring any `read_budget` reservation:
+    /// pins and returns `Ok(Some(entry))` immediately on a RAM-resident hit, or
+    /// charges any uncharged eviction miss so subsequent storage loads never
+    /// park on `PartitionSearchMemory` while holding a `read_budget` overdraft.
+    pub(super) async fn pin_or_charge_plane_entry(
+        &self,
+        partition_id: usize,
+        plane: u8,
+    ) -> Result<Option<Arc<PlaneBatch>>> {
+        let mask = match plane {
+            0 => ADMITTED_PLANE_0,
+            1 => ADMITTED_PLANE_1,
+            _ => ADMITTED_WHOLE,
+        };
+        if Self::needs_eviction_check(mask) {
+            let key = self.storage.plane_key(partition_id, plane);
+            if let Some(entry) = self.raw_cache.get_resident_with_key(&key).await {
+                return Ok(Some(entry));
+            }
+            self.ensure_plane_charged(partition_id, plane).await?;
+        }
+        Ok(None)
+    }
+
+    async fn native_partition_load_plan(
+        &self,
+        partition_id: usize,
+    ) -> Result<Option<PartitionLoadPlan>> {
+        if partition_id >= self.ivf.num_partitions() {
+            return Ok(None);
+        }
+        if self.uses_rabit_plane_cache() {
+            let missing = self
+                .planes_not_resident(partition_id, &RABIT_PARTITION_PLANES)
+                .await;
+            if missing.is_empty() {
+                return Ok(Some(PartitionLoadPlan::resident()));
+            }
+            let mut mask = 0u8;
+            for &plane in &missing {
+                mask |= match plane {
+                    0 => ADMITTED_PLANE_0,
+                    1 => ADMITTED_PLANE_1,
+                    _ => ADMITTED_WHOLE,
+                };
+            }
+            let bytes = self
+                .estimate_missing_planes_bytes(partition_id, &missing)
+                .await?;
+            return Ok(usize::try_from(bytes)
+                .ok()
+                .map(|b| PartitionLoadPlan::cold(b, mask)));
+        }
+        if self.caches_partition_codes() {
+            let key = PartitionCodesKey {
+                partition: partition_id,
+            };
+            if is_resident(&self.raw_cache, &key).await {
+                return Ok(Some(PartitionLoadPlan::resident()));
+            }
+            let (bytes, _) = self.full_partition_charge_bytes(partition_id).await?;
+            return Ok(usize::try_from(bytes)
+                .ok()
+                .map(|b| PartitionLoadPlan::cold(b, ADMITTED_WHOLE)));
+        }
+        if Q::quantization_type() == QuantizationType::Product {
+            let key = PqPartitionKey::<S>::new(partition_id);
+            if is_resident(&self.index_cache, &key).await {
+                return Ok(Some(PartitionLoadPlan::resident()));
+            }
+        } else {
+            let key = IVFPartitionKey::<S, Q>::new(partition_id);
+            if is_resident(&self.index_cache, &key).await {
+                return Ok(Some(PartitionLoadPlan::resident()));
+            }
+        }
+        let (bytes, _) = self.full_partition_charge_bytes(partition_id).await?;
+        Ok(usize::try_from(bytes)
+            .ok()
+            .map(|b| PartitionLoadPlan::cold(b, ADMITTED_WHOLE)))
+    }
+
     async fn load_plane_partition_entry(
         &self,
         partition_id: usize,
+        pre_pinned: Vec<(u8, Option<Arc<PlaneBatch>>)>,
         io_stats: Option<IoStats>,
     ) -> Result<PartitionEntry<S, Q>> {
         let index = self.load_sub_index(partition_id, io_stats.clone()).await?;
+        let effective_io_stats = io_stats;
+        let pinned_planes: Vec<(u8, Arc<PlaneBatch>)> =
+            if sequential_plane_loads()? || self.raw_cache.plane_admission_gated() {
+                let mut iter = pre_pinned.into_iter();
+                let mut out = Vec::with_capacity(RABIT_PARTITION_PLANES.len());
+                if let Some((first_plane, first_pinned)) = iter.next() {
+                    let first_entry = match first_pinned {
+                        Some(entry) => entry,
+                        None => {
+                            self.storage
+                                .load_plane_entry(
+                                    partition_id,
+                                    first_plane,
+                                    &self.raw_cache,
+                                    effective_io_stats.clone(),
+                                )
+                                .await?
+                        }
+                    };
+                    out.push((first_plane, first_entry));
+                }
+                let rest = futures::future::try_join_all(iter.map(|(plane, pinned)| {
+                    let io = effective_io_stats.clone();
+                    async move {
+                        let entry = match pinned {
+                            Some(entry) => entry,
+                            None => {
+                                self.storage
+                                    .load_plane_entry(partition_id, plane, &self.raw_cache, io)
+                                    .await?
+                            }
+                        };
+                        Ok::<_, Error>((plane, entry))
+                    }
+                }))
+                .await?;
+                out.extend(rest);
+                out
+            } else {
+                futures::future::try_join_all(pre_pinned.into_iter().map(|(plane, pinned)| {
+                    let io = effective_io_stats.clone();
+                    async move {
+                        let entry = match pinned {
+                            Some(entry) => entry,
+                            None => {
+                                self.storage
+                                    .load_plane_entry(partition_id, plane, &self.raw_cache, io)
+                                    .await?
+                            }
+                        };
+                        Ok::<_, Error>((plane, entry))
+                    }
+                }))
+                .await?
+            };
+        let plane_entries: Vec<Arc<PlaneBatch>> =
+            pinned_planes.into_iter().map(|(_, entry)| entry).collect();
         let storage = self
             .storage
-            .load_rabit_partition_planes(partition_id, &self.raw_cache, io_stats)
+            .rabit_partition_from_planes(partition_id, &plane_entries, effective_io_stats.as_ref())
             .await?;
         Ok(PartitionEntry::new(index, storage))
     }
@@ -3902,10 +4338,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 if row_range.is_empty() {
                     RecordBatch::new_empty(schema)
                 } else {
-                    // When I/O is being measured, read through a reader whose
-                    // scheduler also records into the per-query sink (a cheap
-                    // clone sharing all cached metadata, no file re-open).
-                    // Otherwise borrow the shared reader as-is, with no clone.
+                    // When I/O is being measured, read through a cheap cloned
+                    // reader with `io_stats` attached.
                     let reader = match &io_stats {
                         Some(io_stats) => {
                             Cow::Owned(self.reader.with_io_stats(io_stats.recorder()))
@@ -5164,30 +5598,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
     }
 
     async fn ivf_partition_load_bytes(&self, partition_id: usize) -> Result<Option<u64>> {
-        // RaBitQ code-only partitions and the plane cache are cached under
-        // other keys, so their residency is unknown here.
-        if self.caches_partition_codes()
-            || self.uses_rabit_plane_cache()
-            || partition_id >= self.ivf.num_partitions()
-        {
-            return Ok(None);
-        }
-        if Q::quantization_type() == QuantizationType::Product {
-            // Product partitions are cached as PQ code bodies, not as full
-            // partition entries, so residency lives under `PqPartitionKey`.
-            let key = PqPartitionKey::<S>::new(partition_id);
-            if is_resident(&self.index_cache, &key).await {
-                return Ok(Some(0));
-            }
-        } else {
-            let key = IVFPartitionKey::<S, Q>::new(partition_id);
-            if is_resident(&self.index_cache, &key).await {
-                return Ok(Some(0));
-            }
-        }
-        self.whole_partition_load_bytes(partition_id)
-            .await
-            .map(Some)
+        Ok(self
+            .native_partition_load_plan(partition_id)
+            .await?
+            .and_then(|plan| plan.bytes.map(|b| b as u64)))
     }
 
     fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
@@ -5477,12 +5891,17 @@ impl<Q: Quantization + 'static> IVFIndex<FlatIndex, Q> {
                 return Ok(ResidentPartition::<Q>::Planes(planes).into());
             }
             // A partial hit pins neither plane for the load. Charge both in
-            // case the cached plane is evicted before loading.
+            // case the cached plane is evicted before loading, and record both
+            // plane masks so the subsequent non-reranking plane loader does
+            // not charge either plane a second time.
             let mut bytes = 0;
             for plane in RABIT_PARTITION_PLANES {
                 bytes += self.storage.estimate_plane(partition_id, plane).await?;
             }
-            return Ok(PartitionInputs::Load(bytes));
+            return Ok(PartitionInputs::Load {
+                bytes,
+                admitted_mask: ADMITTED_PLANE_0 | ADMITTED_PLANE_1,
+            });
         }
         if self.caches_partition_codes() {
             let key = PartitionCodesKey {
@@ -5492,14 +5911,20 @@ impl<Q: Quantization + 'static> IVFIndex<FlatIndex, Q> {
                 return Ok(ResidentPartition::<Q>::Codes(codes).into());
             }
             let bytes = self.storage.estimate_partition_codes(partition_id).await?;
-            return Ok(PartitionInputs::Load(bytes));
+            return Ok(PartitionInputs::Load {
+                bytes,
+                admitted_mask: ADMITTED_WHOLE,
+            });
         }
         let key = IVFPartitionKey::<FlatIndex, Q>::new(partition_id);
         if let Some(entry) = resident_entry(&self.index_cache, &key).await {
             return Ok(ResidentPartition::Entry(entry).into());
         }
-        let bytes = self.whole_partition_load_bytes(partition_id).await?;
-        Ok(PartitionInputs::Load(bytes))
+        let (bytes, _) = self.full_partition_charge_bytes(partition_id).await?;
+        Ok(PartitionInputs::Load {
+            bytes,
+            admitted_mask: ADMITTED_WHOLE,
+        })
     }
 
     async fn load_resident_partition(
@@ -6114,6 +6539,75 @@ impl RabitIndex {
     /// while streaming each partition's `<= query.k` batch to `on_batch` in
     /// partition order so the caller can update `state` and an `O(k)` heap
     /// immediately without retaining all partition batches in memory.
+    /// Loader-aware partition admission sizing for `RabitIndex` across all three
+    /// load modes (`Native`, `FastSigns`, and `QuantizedRerank`).
+    pub(crate) async fn ivf_partition_load_plan(
+        &self,
+        partition_id: usize,
+        mode: PartitionLoadMode,
+    ) -> Result<Option<PartitionLoadPlan>> {
+        if partition_id >= self.ivf.num_partitions() {
+            return Ok(None);
+        }
+        match mode {
+            PartitionLoadMode::Native => self.native_partition_load_plan(partition_id).await,
+            PartitionLoadMode::FastSigns { shared_heap } => {
+                if shared_heap
+                    && self
+                        .storage
+                        .fast_sign_eager_extra_bytes(partition_id)
+                        .is_none()
+                {
+                    return self.native_partition_load_plan(partition_id).await;
+                }
+                if !self.uses_rabit_plane_cache() {
+                    return self.native_partition_load_plan(partition_id).await;
+                }
+                let key = self.storage.plane_key(partition_id, 0);
+                if is_resident(&self.raw_cache, &key).await {
+                    return Ok(Some(PartitionLoadPlan::resident()));
+                }
+                let bytes = self
+                    .estimate_missing_planes_bytes(partition_id, &[0])
+                    .await?;
+                Ok(usize::try_from(bytes)
+                    .ok()
+                    .map(|b| PartitionLoadPlan::cold(b, ADMITTED_PLANE_0)))
+            }
+            PartitionLoadMode::QuantizedRerank => {
+                // Quantized rerank always calls `load_partition` (never `PlaneKey`).
+                if self.caches_partition_codes() {
+                    let key = PartitionCodesKey {
+                        partition: partition_id,
+                    };
+                    if is_resident(&self.raw_cache, &key).await {
+                        return Ok(Some(PartitionLoadPlan::resident()));
+                    }
+                } else {
+                    let key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(partition_id);
+                    if is_resident(&self.index_cache, &key).await {
+                        return Ok(Some(PartitionLoadPlan::resident()));
+                    }
+                }
+                let (bytes, _) = self.full_partition_charge_bytes(partition_id).await?;
+                Ok(usize::try_from(bytes)
+                    .ok()
+                    .map(|b| PartitionLoadPlan::cold(b, ADMITTED_WHOLE)))
+            }
+            PartitionLoadMode::Strategy => {
+                // External `RabitScanStrategy` callers (such as lazy gather)
+                // may read ex-code planes directly through storage after
+                // `prepare_sign_partition`. Charge the whole partition upfront
+                // covering both planes so plane 1 eviction before gather never
+                // triggers an uncharged whole-plane reload.
+                let (bytes, _) = self.full_partition_charge_bytes(partition_id).await?;
+                Ok(usize::try_from(bytes).ok().map(|b| {
+                    PartitionLoadPlan::cold(b, ADMITTED_WHOLE | ADMITTED_PLANE_0 | ADMITTED_PLANE_1)
+                }))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn search_and_refine_quantized_partitions_chunked(
         &self,
@@ -6163,8 +6657,9 @@ impl RabitIndex {
         let lower_bound = query.lower_bound.unwrap_or(f32::MIN);
         let upper_bound = query.upper_bound.unwrap_or(f32::MAX);
 
-        let memory = search_memory();
+        let memory = search_memory().map(|m| m.with_mode(PartitionLoadMode::QuantizedRerank));
         let mut idx = 0;
+        let mut empty_chunk_retries = 0usize;
         while idx < count {
             let mut chunk = Vec::new();
             let mut chunk_bytes = 0usize;
@@ -6176,9 +6671,13 @@ impl RabitIndex {
                 let part_id = partitions.value(idx) as usize;
                 let reservation = match &memory {
                     None => Some(PartitionReservation::unpooled()),
-                    Some(memory) if chunk.is_empty() => Some(memory.reserve(part_id).await),
+                    Some(memory) if chunk.is_empty() => {
+                        Some(memory.reserve(part_id).await.map_err(Error::from)?)
+                    }
                     Some(memory) => {
-                        let Some(reservation) = memory.try_reserve(part_id).await else {
+                        let Some(reservation) =
+                            memory.try_reserve(part_id).await.map_err(Error::from)?
+                        else {
                             break;
                         };
                         Some(reservation)
@@ -6186,7 +6685,7 @@ impl RabitIndex {
                 };
                 let mut part_query = query.clone();
                 part_query.dist_q_c = q_c_dists.value(idx);
-                let loaded = with_partition_memory(
+                let loaded = match with_partition_memory(
                     reservation.clone(),
                     self.load_quantized_partition(
                         part_id,
@@ -6195,7 +6694,34 @@ impl RabitIndex {
                         metrics,
                     ),
                 )
-                .await?;
+                .await
+                {
+                    Ok(loaded) => loaded,
+                    Err(err)
+                        if reservation
+                            .as_deref()
+                            .is_some_and(PartitionReservation::take_eviction_sibling_conflict) =>
+                    {
+                        drop(reservation);
+                        if !chunk.is_empty() {
+                            // Previously loaded partitions in `chunk` hold pool
+                            // capacity. Finish and release the current chunk first,
+                            // then retry `idx` with an empty chunk (`memory.reserve`).
+                            break;
+                        }
+                        // Concurrent delta segments share the same search memory
+                        // pool, so even the first partition in a chunk can hit a
+                        // sibling conflict after eviction; retry with fresh
+                        // blocking admission.
+                        if empty_chunk_retries < 2 {
+                            empty_chunk_retries += 1;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
+                empty_chunk_retries = 0;
                 chunk_bytes = chunk_bytes.saturating_add(loaded.part_entry.size_bytes());
                 chunk.push((loaded, reservation));
                 idx += 1;
@@ -6329,7 +6855,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PreparedPartition
 {
     fn size_bytes(&self) -> usize {
         self.scheduling_bytes
-            .unwrap_or_else(|| self.part_entry.size_bytes())
+            .unwrap_or_else(|| self.part_entry.immutable_size_bytes())
     }
 
     #[cfg(test)]
@@ -6644,6 +7170,41 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     index.rabit_scan = rabit_scan;
     index.request_planner = request_planner;
     Ok(Arc::new(index))
+}
+
+#[cfg(test)]
+type CachePartitionRowsCpuHook = (
+    usize,
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+#[cfg(test)]
+static CACHE_PARTITION_ROWS_CPU_HOOK: std::sync::Mutex<Option<CachePartitionRowsCpuHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn set_cache_partition_rows_cpu_hook(hook: Option<CachePartitionRowsCpuHook>) {
+    *CACHE_PARTITION_ROWS_CPU_HOOK.lock().unwrap() = hook;
+}
+
+#[cfg(test)]
+fn take_cache_partition_rows_cpu_hook(
+    partition_id: usize,
+) -> Option<(
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+)> {
+    let mut guard = CACHE_PARTITION_ROWS_CPU_HOOK.lock().unwrap();
+    if guard
+        .as_ref()
+        .is_some_and(|(pid, _, _)| *pid == partition_id)
+    {
+        let (_, entered_tx, release_rx) = guard.take().unwrap();
+        Some((entered_tx, release_rx))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

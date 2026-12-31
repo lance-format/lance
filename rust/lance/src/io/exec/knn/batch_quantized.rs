@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{Float32Builder, Int32Builder, UInt64Builder};
@@ -31,8 +31,9 @@ use super::refine::{ChunkRefiner, EXACT_WORK_BYTES};
 use super::translate_hits_to_row_ids;
 use super::{
     AnnIndexMetrics, ResultRestriction, SegmentFilter, batch_probe, cached_quantized_partition,
-    capped_cpu_pool_size, check_segment_contract, delta_segment_efs, knn_empty_result_schema,
-    normalize_query_for_index, quantized_top_k, restrict_to_segment,
+    cached_quantized_partition_nonblocking, capped_cpu_pool_size, check_segment_contract,
+    delta_segment_efs, knn_empty_result_schema, normalize_query_for_index, quantized_top_k,
+    restrict_to_segment,
 };
 use crate::Dataset;
 use crate::dataset::rowids::RowAddrToRowId;
@@ -484,33 +485,55 @@ impl QuantizedBatchSearch {
                         } else {
                             let rows = segment.index.partition_size(partition_id);
                             let work = PartitionWork::new(rows, dim, 1);
-                            let _permit = partition_bytes
-                                .acquire_many(work.reserved_bytes as u32)
-                                .instrument(trace_span!(
-                                    "quantized_partition_admission",
-                                    query_index
-                                ))
-                                .await
-                                .map_err(|error| DataFusionError::Internal(error.to_string()))?;
-                            // Take the work permit first so a query never holds
-                            // task memory while waiting for that permit.
-                            let reservation = match &segment.memory {
-                                Some(memory) => Some(memory.reserve(partition_id).await),
-                                None => None,
-                            };
-                            self.metrics.partitions_searched.add(1);
-                            segment
-                                .score(
-                                    partition_id,
-                                    distance,
-                                    query,
-                                    self.options,
-                                    &self.metrics,
-                                    &OnceCell::new(),
-                                    &reservation,
-                                )
-                                .instrument(trace_span!("quantized_query_score", query_index))
-                                .await?
+                            let counted = std::sync::atomic::AtomicBool::new(false);
+                            let batch = cached_quantized_partition(
+                                query.1.as_ref(),
+                                partition_id,
+                                distance,
+                                || async {
+                                    let _permit = partition_bytes
+                                        .acquire_many(work.reserved_bytes as u32)
+                                        .instrument(trace_span!(
+                                            "quantized_partition_admission",
+                                            query_index
+                                        ))
+                                        .await
+                                        .map_err(|error| {
+                                            DataFusionError::Internal(error.to_string())
+                                        })?;
+                                    // Reserve IVF partition memory strictly inside singleflight
+                                    // (and after acquiring the work permit) so a follower never
+                                    // holds pool bytes while waiting on a leader. Increment
+                                    // `partitions_searched` only after admission so pool
+                                    // observers see only earlier granted admissions.
+                                    let reservation = match &segment.memory {
+                                        Some(memory) => Some(memory.reserve(partition_id).await?),
+                                        None => None,
+                                    };
+                                    self.metrics.partitions_searched.add(1);
+                                    counted.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    segment
+                                        .score_uncached(
+                                            partition_id,
+                                            distance,
+                                            &query.0,
+                                            self.options,
+                                            &self.metrics,
+                                            &OnceCell::new(),
+                                            &reservation,
+                                        )
+                                        .instrument(trace_span!(
+                                            "quantized_query_score",
+                                            query_index
+                                        ))
+                                        .await
+                                },
+                            )
+                            .await?;
+                            if !counted.load(std::sync::atomic::Ordering::Relaxed) {
+                                self.metrics.partitions_searched.add(1);
+                            }
+                            batch
                         };
                         batch
                             .column_by_name(ROW_ID)
@@ -798,9 +821,30 @@ impl Segment {
     ) -> DataFusionResult<Vec<(usize, RecordBatch)>> {
         metrics.partitions_searched.add(1);
         // Share one load across assignments that still miss at scoring time.
+        // Group identical refinement-cache keys within this partition so
+        // concurrent `scorers` do not redundantly miss/recompute the same key
+        // under `cached_quantized_partition_nonblocking` (while still never
+        // blocking on global result-cache singleflight with a pooled
+        // reservation held).
+        let mut grouped: Vec<(usize, f32, Vec<usize>)> = Vec::with_capacity(assignments.len());
+        let mut by_key: HashMap<(_, u32), usize> = HashMap::new();
+        for (query_index, dist_q_c) in assignments {
+            if let Some(cache) = queries[query_index].1.as_ref() {
+                let key = (cache.identity, dist_q_c.to_bits());
+                if let Some(&slot) = by_key.get(&key) {
+                    grouped[slot].2.push(query_index);
+                } else {
+                    let slot = grouped.len();
+                    by_key.insert(key, slot);
+                    grouped.push((query_index, dist_q_c, Vec::new()));
+                }
+            } else {
+                grouped.push((query_index, dist_q_c, Vec::new()));
+            }
+        }
         let loaded = OnceCell::new();
-        stream::iter(assignments)
-            .map(|(query_index, dist_q_c)| {
+        let nested: Vec<Vec<(usize, RecordBatch)>> = stream::iter(grouped)
+            .map(|(leader, dist_q_c, followers)| {
                 let loaded = &loaded;
                 let reservation = &reservation;
                 async move {
@@ -808,19 +852,25 @@ impl Segment {
                         .score(
                             partition_id,
                             dist_q_c,
-                            &queries[query_index],
+                            &queries[leader],
                             options,
                             metrics,
                             loaded,
                             reservation,
                         )
                         .await?;
-                    Ok((query_index, batch))
+                    let mut out = Vec::with_capacity(1 + followers.len());
+                    for follower in followers {
+                        out.push((follower, batch.clone()));
+                    }
+                    out.push((leader, batch));
+                    Ok::<_, DataFusionError>(out)
                 }
             })
             .buffer_unordered(scorers)
             .try_collect()
-            .await
+            .await?;
+        Ok(nested.into_iter().flatten().collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -835,36 +885,61 @@ impl Segment {
         reservation: &Option<Arc<PartitionReservation>>,
     ) -> DataFusionResult<RecordBatch> {
         let (query, cache) = query;
-        cached_quantized_partition(cache.as_ref(), partition_id, dist_q_c, || async {
-            let mut query = query.clone();
-            query.dist_q_c = dist_q_c;
-            let rerank = is_reranking(self.index.as_ref(), &query);
-            if self.index.index_type() == IndexType::IvfRq && !rerank {
-                query.approx_mode = ApproxMode::Accurate;
-            }
-            let partition = loaded
-                .get_or_try_init(|| {
-                    load_shared_quantized_partition(
-                        self.index.as_ref(),
-                        partition_id,
-                        self.filter.prefilter.clone(),
-                        &metrics.index_metrics,
-                        rerank.then_some(options.candidate_limit),
-                        reservation.clone(),
-                    )
-                })
-                .await?;
-            let batch = restrict_to_segment(
-                partition.search(&query).await?,
-                self.filter.result_mask.as_deref(),
-            )?;
-            if rerank {
-                Ok(quantized_top_k(&batch, &query)?)
-            } else {
-                Ok(batch)
-            }
+        // Shared batch scoring already holds `reservation` (and shares `loaded`
+        // across assignments), so use the non-blocking cache path instead of
+        // waiting on result-cache singleflight while retaining pool bytes.
+        cached_quantized_partition_nonblocking(cache.as_ref(), partition_id, dist_q_c, || {
+            self.score_uncached(
+                partition_id,
+                dist_q_c,
+                query,
+                options,
+                metrics,
+                loaded,
+                reservation,
+            )
         })
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn score_uncached<'a>(
+        &'a self,
+        partition_id: usize,
+        dist_q_c: f32,
+        query: &Query,
+        options: QuantizedBatchOptions,
+        metrics: &'a AnnIndexMetrics,
+        loaded: &OnceCell<Box<dyn crate::index::vector::ivf::v2::SharedQuantizedPartition + 'a>>,
+        reservation: &Option<Arc<PartitionReservation>>,
+    ) -> DataFusionResult<RecordBatch> {
+        let mut query = query.clone();
+        query.dist_q_c = dist_q_c;
+        let rerank = is_reranking(self.index.as_ref(), &query);
+        if self.index.index_type() == IndexType::IvfRq && !rerank {
+            query.approx_mode = ApproxMode::Accurate;
+        }
+        let partition = loaded
+            .get_or_try_init(|| {
+                load_shared_quantized_partition(
+                    self.index.as_ref(),
+                    partition_id,
+                    self.filter.prefilter.clone(),
+                    &metrics.index_metrics,
+                    rerank.then_some(options.candidate_limit),
+                    reservation.clone(),
+                )
+            })
+            .await?;
+        let batch = restrict_to_segment(
+            partition.search(&query).await?,
+            self.filter.result_mask.as_deref(),
+        )?;
+        if rerank {
+            Ok(quantized_top_k(&batch, &query)?)
+        } else {
+            Ok(batch)
+        }
     }
 }
 
@@ -937,9 +1012,9 @@ async fn run_partition_work<T, R, F: Future<Output = DataFusionResult<R>>>(
                 // here for capacity would stall those same futures.
                 Some(memory) => {
                     let id = partition_id(partition);
-                    match memory.try_reserve(id).await {
+                    match memory.try_reserve(id).await? {
                         Some(reservation) => Some(reservation),
-                        None if active.is_empty() => Some(memory.reserve(id).await),
+                        None if active.is_empty() => Some(memory.reserve(id).await?),
                         None => break,
                     }
                 }
