@@ -281,7 +281,9 @@ async fn test_lone_task_covered_fts_stale_rebuild_emits_receipt() {
         .unwrap();
     assert_eq!(old_before.len(), 1);
     assert!(
-        crate::index::fts_covering::needs_rescan(&dataset, &old_before[0]),
+        crate::index::fts_covering::needs_rescan(&dataset, &old_before[0])
+            .await
+            .unwrap(),
         "deletion must mark covered-FTS segment stale so OptimizeIndexTask enters fts_covering::rebuild_segment"
     );
 

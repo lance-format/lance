@@ -176,10 +176,12 @@ async fn test_optimize_index_merge_multi_segment_covered_fts_rescan_emits_receip
     // digest, forcing merge_existing_index_segments_inner into
     // fts_covering::rebuild_segment.
     dataset.delete("id = 1").await.unwrap();
+    let old_refs: Vec<_> = old_segments.iter().collect();
+    let stale = crate::index::fts_covering::segments_to_rescan(&dataset, &old_refs)
+        .await
+        .unwrap();
     assert!(
-        old_segments
-            .iter()
-            .any(|s| crate::index::fts_covering::needs_rescan(&dataset, s)),
+        !stale.is_empty(),
         "deletion must mark at least one covered-FTS segment stale"
     );
 
@@ -363,7 +365,11 @@ async fn test_merge_existing_index_segments_covered_fts_rescan_with_missing_sour
     assert!(!receipt_exists(&dataset, &seg0).await);
 
     dataset.delete("id = 1").await.unwrap();
-    assert!(crate::index::fts_covering::needs_rescan(&dataset, &seg0));
+    assert!(
+        crate::index::fts_covering::needs_rescan(&dataset, &seg0)
+            .await
+            .unwrap()
+    );
 
     let merged = dataset
         .merge_existing_index_segments(vec![seg0.clone(), seg1.clone()])
@@ -640,7 +646,11 @@ async fn test_merge_existing_index_segments_covered_fts_rejects_colliding_nested
         seg.covering_fields = vec![nested_label_id];
         seg.metadata.remove("lance.fts.covering_population");
     }
-    assert!(crate::index::fts_covering::needs_rescan(&dataset, &seg0));
+    assert!(
+        crate::index::fts_covering::needs_rescan(&dataset, &seg0)
+            .await
+            .unwrap()
+    );
 
     let err = dataset
         .merge_existing_index_segments(vec![seg0, seg1])
