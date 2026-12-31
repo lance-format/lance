@@ -810,3 +810,218 @@ async fn hidden_srid_frag_reuse_exports_end_to_end_with_json_and_compaction() ->
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn hidden_fri_segment_plans_for_ledger_export_end_to_end() -> Result<()> {
+    use lance::index::frag_reuse::segment_plans_for_ledger;
+    use lance::index::frag_reuse_reader::{FragmentReuseIndex, SegmentPlanParts};
+    use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+    use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
+    use roaring::RoaringBitmap;
+
+    // Build a real two-hop deferred-compaction FRI history while `id_btree`
+    // covers all three initial fragments so both groups remain retained:
+    //   hop 0: {f0, f1} -> {mid}
+    //   hop 1: {mid, f2} -> {final_frag}
+    let dir = TempStrDir::default();
+    let initial = record_batch!(("id", Int32, (0..15).collect::<Vec<i32>>()))?;
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(initial.clone())], initial.schema()),
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 5,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::Scalar,
+            Some("id_btree".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await?;
+    let initial_frags: Vec<u32> = dataset.fragment_bitmap().iter().collect();
+    assert_eq!(initial_frags.len(), 3);
+    let (f0, f1, f2) = (initial_frags[0], initial_frags[1], initial_frags[2]);
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 10,
+            defer_index_remap: true,
+            excluded_fragment_ids: vec![f2],
+            ..Default::default()
+        },
+        None,
+    )
+    .await?;
+    let after_hop0 = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(after_hop0.len(), 2);
+    assert!(after_hop0.contains(f2));
+    let mid = (&after_hop0 - RoaringBitmap::from_iter([f2]))
+        .iter()
+        .next()
+        .expect("hop 0 destination fragment");
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 15,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await?;
+
+    let live_fragments = dataset.fragment_bitmap().as_ref();
+    assert_eq!(live_fragments.len(), 1);
+    let final_frag = live_fragments.iter().next().unwrap();
+
+    let post_indices = dataset.load_indices().await?;
+    let fri_entry = post_indices
+        .iter()
+        .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+        .expect("deferred compaction must record a fragment reuse index");
+    let fri_details = fri_entry
+        .index_details
+        .as_ref()
+        .expect("FRI entry must carry index_details");
+    let ledger = FragReuseLedger::decode_inline(fri_entry.index_version, fri_details)?
+        .expect("small compaction FRI should be stored inline");
+    assert_eq!(ledger.transitions().len(), 2);
+
+    let fri_reader = FragmentReuseIndex::open(&dataset, fri_entry).await?;
+
+    // 1. Multi-hop backtracking across both compactions.
+    let multi_hop = [
+        RoaringBitmap::from_iter([f0]),
+        RoaringBitmap::from_iter([f1]),
+        RoaringBitmap::from_iter([f2]),
+    ];
+    let multi_hop_plans = segment_plans_for_ledger(&ledger, live_fragments, &multi_hop);
+    assert_eq!(
+        multi_hop_plans,
+        vec![
+            SegmentPlanParts {
+                coverage: RoaringBitmap::from_iter([final_frag]),
+                excluded: RoaringBitmap::from_iter([f1, f2]),
+                path: vec![0, 1],
+            },
+            SegmentPlanParts {
+                coverage: RoaringBitmap::from_iter([final_frag]),
+                excluded: RoaringBitmap::from_iter([f0, f2]),
+                path: vec![0, 1],
+            },
+            SegmentPlanParts {
+                coverage: RoaringBitmap::from_iter([final_frag]),
+                excluded: RoaringBitmap::from_iter([f0, f1]),
+                path: vec![1],
+            },
+        ]
+    );
+    assert_eq!(multi_hop_plans, fri_reader.segment_plans(&multi_hop));
+
+    // 2. Intermediate-hop direct-coverage-wins takeover with overlapping direct siblings.
+    let intermediate_takeover = [
+        RoaringBitmap::from_iter([f0, f1]),
+        RoaringBitmap::from_iter([mid]),
+        RoaringBitmap::from_iter([mid]),
+        RoaringBitmap::from_iter([f2]),
+    ];
+    let takeover_plans = segment_plans_for_ledger(&ledger, live_fragments, &intermediate_takeover);
+    assert_eq!(
+        takeover_plans,
+        vec![
+            SegmentPlanParts {
+                coverage: RoaringBitmap::new(),
+                excluded: RoaringBitmap::from_iter([mid, f2]),
+                path: vec![],
+            },
+            SegmentPlanParts {
+                coverage: RoaringBitmap::from_iter([final_frag]),
+                excluded: RoaringBitmap::from_iter([f0, f1, f2]),
+                path: vec![1],
+            },
+            SegmentPlanParts {
+                coverage: RoaringBitmap::from_iter([final_frag]),
+                excluded: RoaringBitmap::from_iter([f0, f1, f2]),
+                path: vec![1],
+            },
+            SegmentPlanParts {
+                coverage: RoaringBitmap::from_iter([final_frag]),
+                excluded: RoaringBitmap::from_iter([f0, f1, mid]),
+                path: vec![1],
+            },
+        ]
+    );
+    assert_eq!(
+        takeover_plans,
+        fri_reader.segment_plans(&intermediate_takeover)
+    );
+
+    // 3. Incomplete-source transition rejection (missing `f2`).
+    let incomplete = [
+        RoaringBitmap::from_iter([f0, f1]),
+        RoaringBitmap::from_iter([mid]),
+    ];
+    let incomplete_plans = segment_plans_for_ledger(&ledger, live_fragments, &incomplete);
+    assert_eq!(
+        incomplete_plans,
+        vec![
+            SegmentPlanParts {
+                coverage: RoaringBitmap::new(),
+                excluded: RoaringBitmap::from_iter([mid]),
+                path: vec![],
+            },
+            SegmentPlanParts {
+                coverage: RoaringBitmap::new(),
+                excluded: RoaringBitmap::from_iter([f0, f1]),
+                path: vec![],
+            },
+        ]
+    );
+    assert_eq!(incomplete_plans, fri_reader.segment_plans(&incomplete));
+
+    // 4. Direct coverage on the final live destination wins over all retired sources.
+    let direct_dest = [
+        RoaringBitmap::from_iter([f0, f1]),
+        RoaringBitmap::from_iter([f2]),
+        RoaringBitmap::from_iter([final_frag]),
+    ];
+    let direct_plans = segment_plans_for_ledger(&ledger, live_fragments, &direct_dest);
+    assert_eq!(
+        direct_plans,
+        vec![
+            SegmentPlanParts {
+                coverage: RoaringBitmap::new(),
+                excluded: RoaringBitmap::from_iter([f2, final_frag]),
+                path: vec![],
+            },
+            SegmentPlanParts {
+                coverage: RoaringBitmap::new(),
+                excluded: RoaringBitmap::from_iter([f0, f1, final_frag]),
+                path: vec![],
+            },
+            SegmentPlanParts {
+                coverage: RoaringBitmap::from_iter([final_frag]),
+                excluded: RoaringBitmap::from_iter([f0, f1, f2]),
+                path: vec![],
+            },
+        ]
+    );
+    assert_eq!(direct_plans, fri_reader.segment_plans(&direct_dest));
+    assert_eq!(
+        direct_plans
+            .iter()
+            .map(|plan| plan.coverage.clone())
+            .collect::<Vec<_>>(),
+        fri_reader.segment_coverage(&direct_dest)
+    );
+
+    Ok(())
+}
