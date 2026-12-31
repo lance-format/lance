@@ -368,14 +368,15 @@ impl Dataset {
         let dimension = get_vector_dim(self.schema(), &request.column)?;
         let column_id = self.schema().field_id(request.column.as_str())?;
 
+        let all_fragments = self.load_all_fragments().await?;
         let requested = request.requested_fragments.as_ref().map(|ids| {
-            self.fragments()
+            all_fragments
                 .iter()
                 .filter(|fragment| ids.contains(fragment.id as u32))
                 .cloned()
                 .collect::<Vec<_>>()
         });
-        let fragments = requested.as_deref().unwrap_or_else(|| self.fragments());
+        let fragments = requested.as_deref().unwrap_or(&all_fragments);
         let indices = self.load_indices().await?;
 
         let mut chosen_index_metric = None;

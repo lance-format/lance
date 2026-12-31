@@ -33,6 +33,7 @@ use lance_index::vector::shared::partition_writer::{
 use lance_index::vector::v3::shuffler::ShuffleReader;
 use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_index::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN, VectorIndex};
+use lance_io::spill::SpillStore;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use roaring::RoaringBitmap;
@@ -188,6 +189,7 @@ pub(super) struct FreshFlatStreamConfig<Q: Quantization> {
     pub storage_schema: Arc<ArrowSchema>,
     pub frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     pub memory_budget_bytes: usize,
+    pub spill_store: Option<Arc<dyn SpillStore>>,
 }
 
 /// Build a streaming partition writer for one oversized fresh `FlatIndex`
@@ -291,10 +293,19 @@ pub(super) fn make_fresh_flat_stream_writer<Q: Quantization + 'static>(
                             DEFAULT_MERGE_READ_BATCH_ROWS,
                             1,
                         ) as usize;
-                        let mut transposer = SpillPqPartitionTransposer::try_new(
-                            spill_chunk_bytes,
-                            write_batch_rows,
-                        )?
+                        let mut transposer = match config.spill_store.as_ref() {
+                            Some(spill_store) => {
+                                SpillPqPartitionTransposer::try_new_with_spill_store(
+                                    spill_chunk_bytes,
+                                    write_batch_rows,
+                                    Arc::clone(spill_store),
+                                )?
+                            }
+                            None => SpillPqPartitionTransposer::try_new(
+                                spill_chunk_bytes,
+                                write_batch_rows,
+                            )?,
+                        }
                         .with_colocate_partition_pages(colocate_partition_pages);
                         while let Some(batch) = stream.try_next().await? {
                             loss += batch
@@ -330,7 +341,7 @@ pub(super) fn make_fresh_flat_stream_writer<Q: Quantization + 'static>(
                             }
                             let batch = rename_identity_column(batch, &config.identity_field)?;
                             if batch.num_rows() > 0 {
-                                transposer.push_batch(&batch)?;
+                                transposer.push_batch(&batch).await?;
                             }
                         }
                         let writer = storage_writer.as_mut().ok_or_else(|| {
@@ -1128,6 +1139,7 @@ mod tests {
             storage_schema: Arc::new(ArrowSchema::new(storage_fields)),
             frag_reuse_index: None,
             memory_budget_bytes: limits.decoded_budget_bytes,
+            spill_store: None,
         };
         let stream_oversized: OversizedPartitionStreamFn =
             Arc::new(move |r, pid| make_fresh_flat_stream_writer(r, pid, stream_config.clone()));
@@ -1911,6 +1923,7 @@ mod tests {
                 storage_schema: Arc::new(ArrowSchema::new(storage_fields)),
                 frag_reuse_index: None,
                 memory_budget_bytes: limits.decoded_budget_bytes,
+                spill_store: None,
             };
             let stream_called = Arc::new(AtomicBool::new(false));
             let stream_called_flag = Arc::clone(&stream_called);
@@ -2051,6 +2064,7 @@ mod tests {
                 storage_schema: Arc::new(ArrowSchema::new(storage_fields)),
                 frag_reuse_index: None,
                 memory_budget_bytes: limits.decoded_budget_bytes,
+                spill_store: None,
             };
             let stream_called = Arc::new(AtomicBool::new(false));
             let stream_called_flag = Arc::clone(&stream_called);
@@ -2448,6 +2462,7 @@ mod tests {
                 storage_schema: storage_schema.clone(),
                 frag_reuse_index: None,
                 memory_budget_bytes: 16 * 1024,
+                spill_store: None,
             };
             let writer_fn = make_fresh_flat_stream_writer(reader.clone(), 0, cfg);
             let opts = FileWriterOptions {
@@ -2511,6 +2526,7 @@ mod tests {
             storage_schema: storage_schema.clone(),
             frag_reuse_index: None,
             memory_budget_bytes: limits.decoded_budget_bytes,
+            spill_store: None,
         };
         let streamed_pids = Arc::new(std::sync::Mutex::new(Vec::new()));
         let streamed_pids_cb = Arc::clone(&streamed_pids);
@@ -2584,6 +2600,7 @@ mod tests {
             storage_schema: storage_schema.clone(),
             frag_reuse_index: None,
             memory_budget_bytes: 16 * 1024,
+            spill_store: None,
         };
         let opts_coloc = FileWriterOptions {
             data_cache_bytes: Some(8192),
@@ -3086,6 +3103,7 @@ mod tests {
                 storage_schema: storage_schema.clone(),
                 frag_reuse_index: Some(Arc::clone(&compact_fri)),
                 memory_budget_bytes: limits.decoded_budget_bytes,
+                spill_store: None,
             };
             let stream_called = Arc::new(AtomicBool::new(false));
             let stream_called_flag = Arc::clone(&stream_called);
@@ -3272,6 +3290,7 @@ mod tests {
                 storage_schema,
                 frag_reuse_index: Some(Arc::clone(fri)),
                 memory_budget_bytes: limits.decoded_budget_bytes,
+                spill_store: None,
             };
             let stream_called = Arc::new(AtomicBool::new(false));
             let stream_called_flag = Arc::clone(&stream_called);

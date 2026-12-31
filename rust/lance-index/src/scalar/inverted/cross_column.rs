@@ -12,6 +12,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
@@ -137,9 +138,20 @@ struct StagedWandDocuments<'a> {
     num_docs: usize,
     visibility: &'a DocVisibility,
     scoring_lengths: ScoringLengths<'a>,
+    run_hint: AtomicUsize,
 }
 
 impl StagedWandDocuments<'_> {
+    #[inline]
+    fn is_selected(&self, doc_id: DocId) -> bool {
+        let old_hint = self.run_hint.load(AtomicOrdering::Relaxed);
+        let mut hint = old_hint;
+        let ok = self.visibility.selected_with_hint(doc_id, &mut hint);
+        if hint != old_hint {
+            self.run_hint.store(hint, AtomicOrdering::Relaxed);
+        }
+        ok
+    }
     fn scoring_length(&self, doc_id: u32) -> u32 {
         match self.scoring_lengths {
             ScoringLengths::Missing => 0,
@@ -194,7 +206,7 @@ impl WandDocuments for StagedWandDocuments<'_> {
 
     fn document_key(&self, doc: &DocInfo) -> Option<u64> {
         match doc {
-            DocInfo::Raw(doc) if self.visibility.selected(DocId::new(doc.doc_id)) => {
+            DocInfo::Raw(doc) if self.is_selected(DocId::new(doc.doc_id)) => {
                 Some(u64::from(doc.doc_id))
             }
             DocInfo::Raw(_) => None,
@@ -203,8 +215,7 @@ impl WandDocuments for StagedWandDocuments<'_> {
     }
 
     fn document_key_for_doc_id(&self, doc_id: u32) -> Option<u64> {
-        self.visibility
-            .selected(DocId::new(doc_id))
+        self.is_selected(DocId::new(doc_id))
             .then_some(u64::from(doc_id))
     }
 
@@ -996,6 +1007,7 @@ fn collect_local_generator_candidates(
             num_docs: source.documents.len(),
             visibility: &source.visibility,
             scoring_lengths: ScoringLengths::Missing,
+            run_hint: AtomicUsize::new(0),
         };
         let mut candidate_docs = RoaringBitmap::new();
         let mut collected_leaves = Vec::with_capacity(source.leaves.len());
@@ -1121,6 +1133,7 @@ fn score_generator_candidates(
                 num_docs: source.num_docs,
                 visibility: &visibility,
                 scoring_lengths: ScoringLengths::Sparse(&source.documents),
+                run_hint: AtomicUsize::new(0),
             };
             let expected_matches = leaf.candidate_docs.len();
             let mut actual_matches = 0_u64;
@@ -1241,6 +1254,7 @@ fn score_cross_column_sources(
                     ScoringLengths::Sparse(documents.as_slice())
                 }
             },
+            run_hint: AtomicUsize::new(0),
         })
         .collect::<Vec<_>>();
     let address_projections = source_documents

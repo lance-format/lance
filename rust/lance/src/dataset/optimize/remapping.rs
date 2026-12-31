@@ -10,12 +10,21 @@ use crate::Result;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::dataset::write::CommitBuilder;
 use crate::index::DatasetIndexExt;
+use crate::index::append::is_definition_only_segment;
 use crate::index::frag_reuse::{
     MissingCoverageReason, decode_frag_reuse_ledger, load_frag_reuse_index_details,
     open_frag_reuse_index,
 };
 use crate::index::frag_reuse_reader::{CachedMapping, open_mapping};
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::frag_reuse_with_stable_row_ids::{
+    has_frag_reuse_with_stable_row_ids, is_hidden_by_frag_reuse,
+};
+use crate::index::lifecycle::DerivedIndexListing;
+use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
+use crate::index::optimize::{
+    IndexSegmentResult, is_consolidation, optimizable_indices, optimization_unavailable_reason,
+    verified_zone_coverage,
+};
 use crate::{Dataset, index};
 use lance_core::Error;
 use lance_core::utils::address::RowAddress;
@@ -25,6 +34,7 @@ use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 #[cfg(test)]
 use lance_index::frag_reuse::FragDigest;
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{
     BatchRowIdRemapper, DEFAULT_MATERIALIZATION_BUDGET_BYTES, RemapUnavailable, RowAddrTranslator,
 };
@@ -38,7 +48,7 @@ use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
 use roaring::RoaringBitmap;
 #[cfg(test)]
 use roaring::RoaringTreemap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -128,8 +138,24 @@ async fn remap_index_v0_with_snapshot(
     curr_index_meta: IndexMetadata,
     frag_reuse_index: &lance_index::frag_reuse::CompactFragReuseIndex,
 ) -> Result<()> {
-    let index_id = curr_index_meta.uuid;
-    let index_id = &index_id;
+    let Some(new_index_meta) =
+        build_remapped_segment_v0(dataset, &curr_index_meta, frag_reuse_index, false).await?
+    else {
+        return Ok(());
+    };
+    commit_remapped_segment(dataset, new_index_meta, curr_index_meta).await
+}
+
+/// Build the remapped replacement metadata for a single segment against an
+/// untagged v0 `frag_reuse_index` without committing. Returns `Ok(None)` when
+/// the segment does not need remapping or cannot be remapped/rebuilt.
+async fn build_remapped_segment_v0(
+    dataset: &Dataset,
+    curr_index_meta: &IndexMetadata,
+    frag_reuse_index: &lance_index::frag_reuse::CompactFragReuseIndex,
+    zone_has_stale_claim: bool,
+) -> Result<Option<IndexMetadata>> {
+    let index_id = &curr_index_meta.uuid;
 
     // Compose the coverage (fragment bitmap) remap across every reuse version in
     // one pass. Chaining is automatic: a version inserts its new fragments,
@@ -187,18 +213,18 @@ async fn remap_index_v0_with_snapshot(
     };
 
     if !should_remap {
-        return Ok(());
+        return Ok(None);
     }
 
     if let Some(bitmap) = &mut bitmap_after_remap
-        && index::fts_covering::stored_fields(&curr_index_meta).is_some()
+        && index::fts_covering::stored_fields(curr_index_meta).is_some()
     {
         // Validate both indexed and carried columns on each side of every
         // compact. Withdraw destinations whose source files changed in place.
         let fresh = index::provenance::fresh_fragments(
             dataset,
             frag_reuse_index,
-            std::slice::from_ref(&curr_index_meta),
+            std::slice::from_ref(curr_index_meta),
         )
         .await?;
         *bitmap &= fresh;
@@ -223,8 +249,8 @@ async fn remap_index_v0_with_snapshot(
     if let Some(fragment_bitmap) = &mut bitmap_after_remap {
         remove_overlay_stale_frags(
             fragment_bitmap,
-            &dataset.manifest.fragments,
-            &curr_index_meta,
+            &dataset.load_all_fragments().await?,
+            curr_index_meta,
             dataset.schema(),
         );
     }
@@ -236,38 +262,50 @@ async fn remap_index_v0_with_snapshot(
 
     let new_index_meta = match remap_result {
         RemapResult::Drop => {
-            let can_rebuild = dataset.manifest.uses_stable_row_ids()
-                && matches!(
-                    curr_index_meta
-                        .index_details
-                        .as_ref()
-                        .and_then(|details| IndexDetailsType::from_url(&details.type_url)),
-                    Some(IndexDetailsType::BloomFilter | IndexDetailsType::ZoneMap)
-                );
+            let can_rebuild = matches!(
+                curr_index_meta
+                    .index_details
+                    .as_deref()
+                    .and_then(IndexDetailsType::backing_type),
+                Some(IndexDetailsType::BloomFilter | IndexDetailsType::ZoneMap)
+            );
             let Some(bitmap) = bitmap_after_remap.filter(|_| can_rebuild) else {
-                return Ok(());
+                return Ok(None);
             };
-            // Zones cannot be remapped in place. Leaving the segment untouched
-            // would pin the history even after an explicit remap-and-cleanup
-            // pass. Rebuild only its live coverage, preserving its settings.
-            let coverage = bitmap & dataset.fragment_bitmap().as_ref();
-            let column = dataset.schema().field_path(curr_index_meta.fields[0])?;
-            let scalar_index = dataset
-                .open_scalar_index(&column, index_id, &NoOpMetricsCollector)
-                .await?;
-            let params = scalar_index.derive_index_params()?;
-            let rebuilt = dataset
-                .create_index_builder(&[&column], scalar_index.index_type(), &params)
-                .name(curr_index_meta.name.clone())
-                .replace(true)
-                .fragments(coverage.iter().collect())
-                .execute_uncommitted()
-                .await?;
-            IndexMetadata {
-                created_at: curr_index_meta.created_at,
-                clustering_id: curr_index_meta.clustering_id,
-                metadata: curr_index_meta.metadata.clone(),
-                ..rebuilt
+            // Remap compatible BloomFilter / ZoneMap zones in memory without
+            // rereading already-indexed data files; fall back to rebuilding
+            // live coverage (preserving index settings) when inexact, legacy,
+            // JSON-wrapped, or empty.
+            let coverage = bitmap & dataset.load_fragment_bitmap().await?.as_ref();
+            if let Some(merged) = index::scalar::merge::try_summary_remap_segment(
+                dataset,
+                curr_index_meta,
+                &coverage,
+                zone_has_stale_claim,
+            )
+            .await?
+            {
+                merged
+            } else {
+                let column = dataset.schema().field_path(curr_index_meta.fields[0])?;
+                let scalar_index = dataset
+                    .open_scalar_index_for_maintenance(&column, index_id, &NoOpMetricsCollector)
+                    .await?;
+                let params = scalar_index.derive_index_params()?;
+                let mut ds = dataset.clone();
+                let rebuilt = ds
+                    .create_index_builder(&[&column], scalar_index.index_type(), &params)
+                    .name(curr_index_meta.name.clone())
+                    .replace(true)
+                    .fragments(coverage.iter().collect())
+                    .execute_uncommitted()
+                    .await?;
+                IndexMetadata {
+                    created_at: curr_index_meta.created_at,
+                    clustering_id: curr_index_meta.clustering_id,
+                    metadata: curr_index_meta.metadata.clone(),
+                    ..rebuilt
+                }
             }
         }
         RemapResult::Keep(new_id) => IndexMetadata {
@@ -285,7 +323,7 @@ async fn remap_index_v0_with_snapshot(
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
-            minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
+            minor_version: crate::index::segment::merged_minor_version([curr_index_meta]),
         },
         RemapResult::Remapped(remapped_index) => IndexMetadata {
             uuid: remapped_index.new_id,
@@ -302,11 +340,11 @@ async fn remap_index_v0_with_snapshot(
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: Default::default(),
-            minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
+            minor_version: crate::index::segment::merged_minor_version([curr_index_meta]),
         },
     };
 
-    commit_remapped_segment(dataset, new_index_meta, curr_index_meta).await
+    Ok(Some(new_index_meta))
 }
 
 /// Commits `remapped` in place of `removed`. The remap has already narrowed
@@ -762,7 +800,7 @@ async fn materialize_hops(
         steps,
         admitted,
         claimed,
-        fragment_rows: known_fragment_rows(dataset, ledger),
+        fragment_rows: known_fragment_rows(dataset, ledger).await?,
         materialization_budget_bytes: DEFAULT_MATERIALIZATION_BUDGET_BYTES,
     })))
 }
@@ -771,7 +809,10 @@ async fn materialize_hops(
 /// knows: live fragments from the manifest, retired sources and produced
 /// destinations from the transitions' digests. A digest records the count
 /// at the transition, which is the physical size the fragment keeps.
-fn known_fragment_rows(dataset: &Dataset, ledger: &FragReuseLedger) -> HashMap<u32, u64> {
+async fn known_fragment_rows(
+    dataset: &Dataset,
+    ledger: &FragReuseLedger,
+) -> Result<HashMap<u32, u64>> {
     let mut rows = HashMap::new();
     for transition in ledger.transitions() {
         for digest in transition
@@ -784,13 +825,13 @@ fn known_fragment_rows(dataset: &Dataset, ledger: &FragReuseLedger) -> HashMap<u
             }
         }
     }
-    for fragment in dataset.fragments().iter() {
+    for fragment in dataset.load_all_fragments().await?.iter() {
         if let (Ok(id), Some(physical_rows)) = (u32::try_from(fragment.id), fragment.physical_rows)
         {
             rows.insert(id, physical_rows as u64);
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Remap one segment of a user index through a tagged history's
@@ -826,13 +867,38 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
                 "index {index_id} not found in manifest; it may have been concurrently dropped"
             ))
         })?;
+    let Some(new_index_meta) = build_remapped_segment_tagged_with_snapshot(
+        dataset,
+        &curr_index_meta,
+        entry,
+        &ledger,
+        None,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    commit_remapped_segment(dataset, new_index_meta, curr_index_meta).await
+}
+
+/// Build the remapped replacement metadata for a single segment against a
+/// tagged fragment-reuse history without committing. Returns `Ok(None)` when
+/// the segment is already caught up, blocked, withdrawn, or non-remappable.
+async fn build_remapped_segment_tagged_with_snapshot(
+    dataset: &Dataset,
+    curr_index_meta: &IndexMetadata,
+    entry: &IndexMetadata,
+    ledger: &FragReuseLedger,
+    preloaded_listing: Option<&DerivedIndexListing>,
+) -> Result<Option<IndexMetadata>> {
+    let index_id = &curr_index_meta.uuid;
     // Eligibility is decided at the plan level, before any file is read: a
     // segment the reader derives no coverage for is skipped when it will be
     // replaced anyway (withdrawn, superseded) or cannot be translated by
     // this build (nothing to restamp), and refused when its metadata cannot
     // be interpreted. A remap never publishes a bitmap for rows it did not
     // translate.
-    match crate::index::frag_reuse::segment_coverage_reason(dataset, &curr_index_meta).await? {
+    match crate::index::frag_reuse::segment_coverage_reason(dataset, curr_index_meta).await? {
         None => {}
         Some(
             reason @ (MissingCoverageReason::Withdrawn
@@ -845,7 +911,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
                 curr_index_meta.name,
                 curr_index_meta.uuid
             );
-            return Ok(());
+            return Ok(None);
         }
         // Not a verdict about the segment: the store could not be read. The
         // caller named this index, so it hears that nothing was remapped and
@@ -869,9 +935,16 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     // unreadable marker for the segment it visits. Without this, a readable
     // older segment would be replaced while an unreadable newer sibling of the
     // same logical index is still unaccounted for.
-    let listing = dataset
-        .derived_index_listing(Some(&curr_index_meta.name))
-        .await?;
+    let owned_listing;
+    let listing = match preloaded_listing {
+        Some(listing) => listing,
+        None => {
+            owned_listing = dataset
+                .derived_index_listing(Some(&curr_index_meta.name))
+                .await?;
+            &owned_listing
+        }
+    };
     if listing.unverifiable.contains(&curr_index_meta.name) {
         return Err(Error::index(format!(
             "could not verify the coverage of index {} (segment {}): a segment's index \
@@ -886,21 +959,18 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             curr_index_meta.name,
             curr_index_meta.uuid
         );
-        return Ok(());
+        return Ok(None);
     };
     // A segment that predates a lifted v0 deferred compaction still holds
     // the group's source addresses behind a bitmap v0 swapped to the
     // destinations; plan from the fragments the file really addresses.
-    let provenance = effective_provenance(&ledger, &stored_bitmap, curr_index_meta.dataset_version);
+    let provenance = effective_provenance(ledger, &stored_bitmap, curr_index_meta.dataset_version);
 
     let lineage = entry.fragment_bitmap.clone().unwrap_or_default();
-    let (hops, mut coverage, admitted) = match plan_tagged_remap(
-        &ledger,
-        &provenance,
-        dataset.fragment_bitmap().as_ref(),
-        &lineage,
-    ) {
-        TaggedRemapPlan::Identity => return Ok(()),
+    let live = dataset.load_fragment_bitmap().await?;
+    let plan = plan_tagged_remap(ledger, &provenance, &live, &lineage);
+    let (hops, mut coverage, admitted) = match plan {
+        TaggedRemapPlan::Identity => return Ok(None),
         TaggedRemapPlan::Blocked { fragment } => {
             log::info!(
                 "Skipping remap of index {} ({}): at fragment {} its coverage reaches a \
@@ -912,7 +982,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
                 curr_index_meta.uuid,
                 fragment
             );
-            return Ok(());
+            return Ok(None);
         }
         TaggedRemapPlan::Remap {
             hops,
@@ -948,8 +1018,8 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     // their current values instead (mirrors the v0 path).
     remove_overlay_stale_frags(
         &mut coverage,
-        &dataset.manifest.fragments,
-        &curr_index_meta,
+        &dataset.load_all_fragments().await?,
+        curr_index_meta,
         dataset.schema(),
     );
 
@@ -965,7 +1035,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         // destinations); what the hops leave outside the published coverage
         // is dropped.
         let translator =
-            materialize_hops(dataset, &ledger, hops, admitted, coverage.clone()).await?;
+            materialize_hops(dataset, ledger, hops, admitted, coverage.clone()).await?;
         match index::remap::remap_index(dataset, index_id, &translator, None).await {
             Ok(result) => result,
             // The index only knows the legacy in-memory remap and this build
@@ -982,7 +1052,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
                         curr_index_meta.name,
                         curr_index_meta.uuid
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
                 None => return Err(error),
             },
@@ -1002,7 +1072,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
                 curr_index_meta.name,
                 curr_index_meta.uuid
             );
-            return Ok(());
+            return Ok(None);
         }
         RemapResult::Keep(new_id) => IndexMetadata {
             uuid: new_id,
@@ -1044,9 +1114,255 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             minor_version: 0,
         },
     };
-    new_index_meta.minor_version = crate::index::segment::merged_minor_version([&curr_index_meta]);
+    new_index_meta.minor_version = crate::index::segment::merged_minor_version([curr_index_meta]);
 
-    commit_remapped_segment(dataset, new_index_meta, curr_index_meta).await
+    Ok(Some(new_index_meta))
+}
+
+/// Build per-segment fragment-reuse catch-up results for `optimize_indices()`
+/// against the same `dataset` snapshot so all normal optimize outputs and
+/// catch-up outputs publish in one atomic `Operation::CreateIndex` commit.
+///
+/// Whole-name capability checks (`zone_unverifiable` and
+/// `optimization_unavailable_reason`) enforce exact `options.index_names`
+/// semantics (skip unnamed / `Err(NotSupported)` named). Per-segment remap
+/// failures are unconditionally isolated as best-effort (logged and skipped)
+/// so transient remap faults leave queries accurate via auto-remap, retain
+/// FRI history, and never break indexing jobs while still committing any
+/// normal optimize output atomically.
+pub(crate) async fn plan_and_build_frag_reuse_catchup(
+    dataset: &Dataset,
+    options: &OptimizeOptions,
+    already_merged: &[IndexSegmentResult],
+) -> Result<(Vec<IndexSegmentResult>, Vec<IndexMetadata>, HashSet<String>)> {
+    if options.num_indices_to_merge == Some(0) || is_consolidation(options) {
+        return Ok((Vec::new(), Vec::new(), HashSet::new()));
+    }
+
+    let raw_indices = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?;
+    let Some(fri_entry) = raw_indices
+        .iter()
+        .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+    else {
+        return Ok((Vec::new(), Vec::new(), HashSet::new()));
+    };
+    if has_frag_reuse_with_stable_row_ids(&dataset.manifest, &raw_indices)
+        && raw_indices.iter().any(is_hidden_by_frag_reuse)
+    {
+        log::warn!(
+            "Skipping deferred fragment-reuse catch-up: dataset uses stable row IDs with \
+             incompatible legacy indices hidden by the fragment reuse index"
+        );
+        return Ok((Vec::new(), Vec::new(), HashSet::new()));
+    }
+
+    enum FriSnapshot<'a> {
+        V0(lance_index::frag_reuse::CompactFragReuseIndex),
+        Tagged {
+            entry: &'a IndexMetadata,
+            ledger: FragReuseLedger,
+        },
+    }
+
+    let fri_snapshot = if fri_entry.index_version == 0 {
+        let details = load_frag_reuse_index_details(dataset, fri_entry).await?;
+        let fri = open_frag_reuse_index(fri_entry.uuid, details.as_ref()).await?;
+        if fri.is_empty() {
+            return Ok((Vec::new(), Vec::new(), HashSet::new()));
+        }
+        FriSnapshot::V0(fri)
+    } else {
+        let ledger = decode_frag_reuse_ledger(dataset, fri_entry).await?;
+        if ledger.has_unsupported_transitions() {
+            return Ok((Vec::new(), Vec::new(), HashSet::new()));
+        }
+        FriSnapshot::Tagged {
+            entry: fri_entry,
+            ledger,
+        }
+    };
+
+    let already_replaced: HashSet<Uuid> = already_merged
+        .iter()
+        .flat_map(|result| result.replaces.iter().copied())
+        .collect();
+    let candidates: Vec<(String, Vec<&IndexMetadata>)> =
+        optimizable_indices(raw_indices.as_slice(), options)?
+            .into_iter()
+            .filter(|(_, segments)| {
+                segments
+                    .iter()
+                    .any(|segment| !already_replaced.contains(&segment.uuid))
+            })
+            .collect();
+    if candidates.is_empty() {
+        return Ok((Vec::new(), Vec::new(), HashSet::new()));
+    }
+
+    let projected_indices = load_all_indices(dataset).await?;
+    let tagged_history = projected_indices
+        .iter()
+        .find(|index| lance_table::system_index::frag_reuse::metadata::is_tagged(index));
+    let verified = if dataset.manifest.uses_stable_row_ids()
+        && candidates.iter().any(|(_, segments)| {
+            segments
+                .iter()
+                .any(|segment| segment.zone_coverage_requires_verification())
+        }) {
+        Some(
+            dataset
+                .load_verified_index_listing(&projected_indices)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let v_slice = verified.as_ref().map(|(v, _)| v.as_slice());
+    let named = options.index_names.is_some();
+    let read_version = dataset.manifest.version;
+    let plan_id = already_merged
+        .first()
+        .map(|result| result.plan_id)
+        .unwrap_or_else(Uuid::new_v4);
+
+    let mut catchup_results = Vec::new();
+    let mut local_built = Vec::new();
+    let mut preserve_order_names = HashSet::new();
+
+    for (name, raw_segments) in candidates {
+        let projected_segments: Vec<&IndexMetadata> = projected_indices
+            .iter()
+            .filter(|segment| segment.name == name)
+            .collect();
+        let capability_segments = if projected_segments.is_empty() {
+            &raw_segments
+        } else {
+            &projected_segments
+        };
+        let verified_coverage = verified_zone_coverage(&name, capability_segments, v_slice);
+        let zone_unverifiable = capability_segments
+            .iter()
+            .any(|segment| segment.zone_coverage_requires_verification())
+            && verified
+                .as_ref()
+                .is_some_and(|(_, unverifiable)| unverifiable.contains(&name));
+        let reason = if zone_unverifiable {
+            Some("could not verify segment coverage".to_string())
+        } else {
+            optimization_unavailable_reason(dataset, capability_segments, tagged_history, true)
+                .await?
+        };
+        if let Some(reason) = reason {
+            if named {
+                return Err(Error::not_supported(format!(
+                    "Cannot optimize index '{name}': {reason}"
+                )));
+            }
+            log::warn!("Skipping optimization of index '{name}': {reason}");
+            continue;
+        }
+
+        let tagged_listing = if matches!(fri_snapshot, FriSnapshot::Tagged { .. }) {
+            match dataset.derived_index_listing(Some(&name)).await {
+                Ok(listing) => Some(listing),
+                Err(err) => {
+                    log::warn!(
+                        "Skipping deferred fragment-reuse catch-up for index '{name}': \
+                         could not load derived coverage listing: {err}"
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        let live = dataset.load_fragment_bitmap().await?;
+        let zone_has_stale_claim = verified_coverage.as_ref().is_some_and(|verified| {
+            capability_segments.iter().any(|segment| {
+                segment.zone_coverage_requires_verification()
+                    && segment
+                        .effective_fragment_bitmap(&live)
+                        .is_some_and(|live| !live.is_subset(verified))
+            })
+        });
+
+        for segment in raw_segments {
+            if already_replaced.contains(&segment.uuid) {
+                continue;
+            }
+            if is_definition_only_segment(segment) || segment.fragment_bitmap.is_none() {
+                continue;
+            }
+            match input_field_ids(segment) {
+                Ok(fields) if fields.len() == 1 => {}
+                Ok(fields) => {
+                    log::warn!(
+                        "Skipping deferred fragment-reuse catch-up for index '{}' segment {}: \
+                         expected 1 keyed field, found {:?}",
+                        name,
+                        segment.uuid,
+                        fields
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Skipping deferred fragment-reuse catch-up for index '{}' segment {}: {err}",
+                        name,
+                        segment.uuid
+                    );
+                    continue;
+                }
+            }
+
+            let built = match &fri_snapshot {
+                FriSnapshot::V0(fri) => {
+                    build_remapped_segment_v0(dataset, segment, fri, zone_has_stale_claim).await
+                }
+                FriSnapshot::Tagged { entry, ledger } => {
+                    build_remapped_segment_tagged_with_snapshot(
+                        dataset,
+                        segment,
+                        entry,
+                        ledger,
+                        tagged_listing.as_ref(),
+                    )
+                    .await
+                }
+            };
+
+            match built {
+                Ok(Some(new_meta)) => {
+                    if new_meta.dataset_version == read_version {
+                        local_built.push(new_meta.clone());
+                    }
+                    catchup_results.push(IndexSegmentResult {
+                        plan_id,
+                        read_version,
+                        group: 0,
+                        segment: new_meta,
+                        replaces: vec![segment.uuid],
+                    });
+                    preserve_order_names.insert(name.clone());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!(
+                        "Skipping deferred fragment-reuse catch-up for index '{}' segment {}: \
+                         {err}; keeping existing segment for auto-remap",
+                        name,
+                        segment.uuid
+                    );
+                }
+            }
+        }
+    }
+
+    Ok((catchup_results, local_built, preserve_order_names))
 }
 
 /// Remap every stored segment of the index named `name` (default

@@ -274,6 +274,24 @@ def test_versioned_provider_is_read_only(tmp_path):
         )
 
 
+def test_versioned_provider_invalid_options_raise_value_error(tmp_path):
+    """A provider that rejects its storage options as invalid input surfaces
+    as ValueError rather than an I/O error.
+    """
+    table = pa.table({"i": pa.array([1, 2, 3], type=pa.int64())})
+    lance.write_dataset(table, tmp_path / "table.lance")
+
+    session = _versioned_session(tmp_path)
+    with pytest.raises(
+        ValueError, match="unknown storage option 'local_directory.unknown'"
+    ):
+        lance.dataset(
+            "test-ffi://bucket/table.lance",
+            session=session,
+            storage_options={"local_directory.unknown": "1"},
+        )
+
+
 def test_register_provider_rejects_objects_without_the_protocol():
     registry = _StorageRegistry()
     with pytest.raises(TypeError, match="__lance_object_store_provider__"):

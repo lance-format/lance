@@ -1440,6 +1440,41 @@ def test_validate_vector_index_does_not_read_payload(tmp_path, sample_size):
     assert dataset.io_stats_incremental().read_bytes < width
 
 
+@pytest.mark.parametrize("sample_size", [None, 8], ids=["scan", "take"])
+def test_validate_multivector_index(tmp_path, sample_size, monkeypatch):
+    east, north = [1.0, 0.0], [0.0, 1.0]
+    docs = [
+        [east, north],
+        [[-1.0, 0.0], [0.0, -1.0]],
+        None,
+        [],
+        [None],
+        [[0.0, 0.0]],
+        [None, east, [np.nan, 0.0]],
+        [[None, 1.0], north],
+    ]
+    column = pa.array(docs, type=pa.list_(pa.list_(pa.float32(), 2)))
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(docs)), "v": column}), tmp_path, max_rows_per_file=4
+    )
+    ds.create_index("v", "IVF_FLAT", metric="cosine", num_partitions=1)
+
+    for i, query in enumerate(docs[:2]):
+        found = ds.to_table(columns=["id"], nearest={"column": "v", "q": query, "k": 1})
+        assert found["id"].to_pylist() == [i]
+    to_table = ds.to_table
+    query_sizes = []
+
+    def record_query(**kwargs):
+        if "nearest" in kwargs:
+            query_sizes.append(len(kwargs["nearest"]["q"]))
+        return to_table(**kwargs)
+
+    monkeypatch.setattr(ds, "to_table", record_query)
+    validate_vector_index(ds, "v", sample_size=sample_size)
+    assert sorted(query_sizes) == [1, 1, 2, 2]
+
+
 def test_validate_vector_index_dot_metric(tmp_path):
     # The dot distance of a vector to itself is 1 - |v|^2, so an exact index
     # must still pass the in-sample check.
@@ -2021,6 +2056,9 @@ def _fake_cuvs_training(num_bits, *, num_partitions=2, num_sub_vectors=4):
         # Direct I/O is requested through the dataset URI the backend receives.
         ("cuvs", {"cuvs_direct_io": True}, 131072, True),
         ("cuvs", {"cuvs_direct_io": False}, 131072, False),
+        # The bucket buffer size reaches the backend only when it is set.
+        ("cuvs", {"cuvs_bucket_buffer_rows": 65536}, 131072, False),
+        ("cuvs", {"cuvs_bucket_buffer_rows": None}, 131072, False),
     ],
 )
 def test_create_index_cuvs_hands_artifact_to_native(
@@ -2041,6 +2079,11 @@ def test_create_index_cuvs_hands_artifact_to_native(
     training = _fake_cuvs_training(num_bits=4)
     storage_options = {"scheduler_error_mode": "best_effort", "region": "test"}
     train = Mock(return_value=training)
+    expected_bucket_options = (
+        {"bucket_buffer_rows": batch_options["cuvs_bucket_buffer_rows"]}
+        if batch_options.get("cuvs_bucket_buffer_rows") is not None
+        else {}
+    )
 
     def write_invalid_artifact(dataset_uri, column, *, artifact_uri, **kwargs):
         output = Path(artifact_uri) / "encoded"
@@ -2097,6 +2140,7 @@ def test_create_index_cuvs_hands_artifact_to_native(
         batch_size=batch_size,
         filter_nan=False,
         storage_options=storage_options,
+        **expected_bucket_options,
     )
     assert not Path(artifact_dir).exists()
     assert dataset.version == version
@@ -2276,6 +2320,42 @@ def test_create_index_cuvs_requires_version_aware_backend(
         )
 
 
+def test_create_index_cuvs_requires_bucket_buffer_rows_aware_backend(
+    tmp_path, monkeypatch
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+
+    def build_ivf_pq_artifact(
+        dataset_uri,
+        column,
+        *,
+        dataset_version,
+        training,
+        artifact_uri,
+        batch_size,
+        filter_nan,
+        storage_options,
+    ):
+        pytest.fail("A backend without bucket_buffer_rows must not be called")
+
+    backend = SimpleNamespace(
+        train_ivf_pq=Mock(return_value=_fake_cuvs_training(num_bits=8)),
+        build_ivf_pq_artifact=build_ivf_pq_artifact,
+    )
+    monkeypatch.setitem(sys.modules, "lance_cuvs", backend)
+    with pytest.raises(
+        ImportError, match="Upgrade 'pylance-cuvs'.*'bucket_buffer_rows'"
+    ):
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            accelerator="cuvs",
+            num_partitions=2,
+            num_sub_vectors=4,
+            cuvs_bucket_buffer_rows=65536,
+        )
+
+
 def test_cuvs_direct_io_uri(caplog):
     from lance.cuvs import _direct_io_uri
 
@@ -2325,6 +2405,32 @@ def test_create_index_cuvs_rejects_non_bool_direct_io(tmp_path, monkeypatch):
             num_partitions=2,
             num_sub_vectors=4,
             cuvs_direct_io="yes",
+        )
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (0, ValueError, "cuvs_bucket_buffer_rows must be greater than zero"),
+        (-1, ValueError, "cuvs_bucket_buffer_rows must be greater than zero"),
+        (True, TypeError, "cuvs_bucket_buffer_rows must be an integer, not bool"),
+        ("64", TypeError, "cannot be interpreted as an integer"),
+        (1.5, TypeError, "cannot be interpreted as an integer"),
+    ],
+)
+def test_create_index_cuvs_rejects_invalid_bucket_buffer_rows(
+    tmp_path, monkeypatch, value, error, message
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    monkeypatch.setitem(sys.modules, "lance_cuvs", None)
+    with pytest.raises(error, match=message):
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            accelerator="cuvs",
+            num_partitions=2,
+            num_sub_vectors=4,
+            cuvs_bucket_buffer_rows=value,
         )
 
 

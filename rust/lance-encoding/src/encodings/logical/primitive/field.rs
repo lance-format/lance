@@ -290,6 +290,38 @@ impl CacheKey for PooledPageSchedulerCacheKey {
     }
 }
 
+/// Locates a column's [`SharedColumnPages::deferred_rows`] in the pool's cache.
+#[derive(Debug)]
+struct DeferredRowsCacheKey {
+    column_index: u32,
+    target_data_type_tag: Arc<str>,
+}
+
+impl CacheKey for DeferredRowsCacheKey {
+    type ValueType = Box<[AtomicU64]>;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        format!(
+            "deferred_rows/{}/{}",
+            self.column_index, self.target_data_type_tag
+        )
+        .into()
+    }
+
+    fn type_name() -> &'static str {
+        "DeferredRows"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.encoding.logical.primitive.deferred-rows", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u32(self.column_index);
+        builder.write_str(&self.target_data_type_tag);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PageSchedulerPoolKey {
     column_index: u32,
@@ -321,6 +353,10 @@ struct SharedColumnPages {
     column_index: u32,
     target_data_type_tag: Arc<str>,
     target_data_type_hash: u64,
+    /// Rows that earlier requests read from each page without initializing
+    /// it. See [`SparseInitialization`]. Shared through `cache` because dataset
+    /// reads open a new reader, and so a new pool, for every request.
+    deferred_rows: tokio::sync::OnceCell<Arc<Box<[AtomicU64]>>>,
     #[cfg(test)]
     page_inits: Arc<AtomicU64>,
 }
@@ -364,6 +400,7 @@ impl SharedColumnPages {
             column_index,
             target_data_type_tag: target_data_type_tag.into(),
             target_data_type_hash,
+            deferred_rows: tokio::sync::OnceCell::new(),
             #[cfg(test)]
             page_inits,
         })
@@ -488,13 +525,41 @@ impl SharedColumnPages {
 
         let num_built = built_pages.len();
         let mut page_cached_sizes = vec![0usize; num_built];
-        let mut misses = find_cache_misses_in_slice(
+        let deferred_rows = match requested_ranges {
+            Some(_) => Some(
+                self.deferred_rows
+                    .get_or_try_init(|| {
+                        let num_pages = self.page_row_ends.len();
+                        self.cache.get_or_insert_with_key(
+                            DeferredRowsCacheKey {
+                                column_index: self.column_index,
+                                target_data_type_tag: self.target_data_type_tag.clone(),
+                            },
+                            move || async move {
+                                Ok((0..num_pages).map(|_| AtomicU64::new(0)).collect())
+                            },
+                        )
+                    })
+                    .await?,
+            ),
+            None => None,
+        };
+        let sparse = requested_ranges.map(|ranges| {
+            SparseInitialization::new(
+                &self.page_row_ends,
+                ranges,
+                context.io().as_ref(),
+                deferred_rows.map(|rows| &rows[..]),
+            )
+        });
+        let (mut misses, deferred) = find_cache_misses_in_slice(
             &mut built_pages,
             0..num_built,
             self.column_index,
             &self.target_data_type_tag,
             &self.cache,
             Some(&mut page_cached_sizes),
+            sparse.as_ref(),
         )
         .await?;
         if self.page_source.cache_repetition_index
@@ -554,13 +619,21 @@ impl SharedColumnPages {
         #[cfg(test)]
         self.page_inits
             .fetch_add(built_pages.len() as u64, Ordering::Relaxed);
-        for (page, cached_size_bytes) in built_pages.into_iter().zip(page_cached_sizes) {
+        for (position, (page, cached_size_bytes)) in
+            built_pages.into_iter().zip(page_cached_sizes).enumerate()
+        {
             let page_index = page.page_index;
             let deep_size_bytes = std::mem::size_of::<PageInfoAndScheduler>()
                 .saturating_add(page.scheduler.estimated_size_bytes())
                 .saturating_add(cached_size_bytes);
+            // A deferred page holds no metadata, so rebuilding it is cheap, and
+            // keeping it out of the pool lets a later request initialize it.
+            let is_deferred = deferred.binary_search(&position).is_ok();
             let arc = Arc::new(page);
-            if cache_enabled && let Ok(page_index_u32) = u32::try_from(page_index) {
+            if cache_enabled
+                && !is_deferred
+                && let Ok(page_index_u32) = u32::try_from(page_index)
+            {
                 let cache_key = PooledPageSchedulerCacheKey {
                     column_index: self.column_index,
                     page_index: page_index_u32,
@@ -1486,6 +1559,99 @@ async fn load_cached_page(
     Ok(Some(cached_page))
 }
 
+/// A read costs at least one 4 KiB block, even when the I/O doesn't merge
+/// nearby ranges.
+const MIN_DEFERRED_READ_BYTES: u64 = 4096;
+
+/// Decides when a request reads too few rows of a page to load the page's whole
+/// initialization metadata. Applies to pages whose
+/// [`StructuralPageScheduler::can_defer_initialization`] is true.
+///
+/// A page read without its metadata reads the part it needs for each requested
+/// range, which costs at most one extra read per requested row. Each extra read
+/// is priced at the I/O's coalescing gap ([`EncodingsIo::coalesce_gap`]: the
+/// store's block size, 4 KiB on local disks and 64 KiB on object stores),
+/// because the I/O already reads through a smaller gap rather than issue a
+/// second read. Loading the metadata costs its size once, and then the page's
+/// later reads need no extra reads.
+///
+/// A page is deferred only while all the rows read from it without metadata,
+/// counting rows deferred by earlier requests, cost less than loading it. A page
+/// that keeps getting sparse requests is therefore loaded eventually, and no
+/// sequence of requests pays more than about twice the cheaper of the two
+/// choices (the ski-rental rule).
+struct SparseInitialization<'a> {
+    /// Requested rows of each page the request touches, as `(page index, rows)`
+    /// in page order.
+    rows_per_page: Vec<(usize, u64)>,
+    bytes_per_read: u64,
+    /// Rows that earlier requests read from each page without initializing it.
+    /// `None` when the page schedulers don't outlive the request.
+    deferred_rows: Option<&'a [AtomicU64]>,
+}
+
+impl<'a> SparseInitialization<'a> {
+    fn new(
+        page_row_ends: &[u64],
+        ranges: &[Range<u64>],
+        io: &dyn EncodingsIo,
+        deferred_rows: Option<&'a [AtomicU64]>,
+    ) -> Self {
+        let rows_per_page = page_slices(page_row_ends, ranges)
+            .map(|(page_index, page, ranges)| {
+                let rows = ranges
+                    .iter()
+                    .map(|range| {
+                        range
+                            .end
+                            .min(page.end)
+                            .saturating_sub(range.start.max(page.start))
+                    })
+                    .sum();
+                (page_index, rows)
+            })
+            .collect();
+        Self {
+            rows_per_page,
+            bytes_per_read: io.coalesce_gap().max(MIN_DEFERRED_READ_BYTES),
+            deferred_rows,
+        }
+    }
+
+    /// Whether to read page `page_index` without the metadata `initialization`
+    /// declares. Counts the page's requested rows as deferred when it does.
+    fn defer(&self, page_index: usize, initialization: &PageInitialization) -> bool {
+        let Ok(position) = self
+            .rows_per_page
+            .binary_search_by_key(&page_index, |(index, _)| *index)
+        else {
+            return false;
+        };
+        let rows = self.rows_per_page[position].1;
+        let counter = self
+            .deferred_rows
+            .and_then(|counters| counters.get(page_index));
+        let earlier_rows = counter.map_or(0, |counter| counter.load(Ordering::Relaxed));
+        let init_bytes: u64 = initialization
+            .required_ranges()
+            .map(|range| range.end - range.start)
+            .sum();
+        if earlier_rows
+            .saturating_add(rows)
+            .saturating_mul(self.bytes_per_read)
+            >= init_bytes
+        {
+            return false;
+        }
+        if let Some(counter) = counter {
+            counter.fetch_add(rows, Ordering::Relaxed);
+        }
+        true
+    }
+}
+
+/// Returns the pages that must be read to initialize them, and the positions
+/// of the pages that `sparse` left uninitialized, both in position order.
 async fn find_cache_misses_in_slice(
     page_schedulers: &mut [PageInfoAndScheduler],
     positions: impl ExactSizeIterator<Item = usize>,
@@ -1493,9 +1659,11 @@ async fn find_cache_misses_in_slice(
     target_data_type_tag: &Arc<str>,
     cache: &Arc<LanceCache>,
     mut cached_sizes: Option<&mut [usize]>,
-) -> Result<Vec<PageCacheMiss>> {
+    sparse: Option<&SparseInitialization<'_>>,
+) -> Result<(Vec<PageCacheMiss>, Vec<usize>)> {
     // Serve cache hits in place; the rest are misses we must read.
     let mut misses = Vec::with_capacity(positions.len());
+    let mut deferred = Vec::new();
     for page_idx in positions {
         page_schedulers[page_idx].scheduler.set_cache(cache);
         let page = &page_schedulers[page_idx];
@@ -1523,6 +1691,13 @@ async fn find_cache_misses_in_slice(
             continue;
         }
         let initialization = page.scheduler.init_layout()?;
+        if let Some(sparse) = sparse
+            && page.scheduler.can_defer_initialization()
+            && sparse.defer(page.page_index, &initialization)
+        {
+            deferred.push(page_idx);
+            continue;
+        }
         misses.push(PageCacheMiss {
             page_idx,
             cache_key,
@@ -1530,7 +1705,7 @@ async fn find_cache_misses_in_slice(
             can_prefetch,
         });
     }
-    Ok(misses)
+    Ok((misses, deferred))
 }
 
 async fn initialize_cache_misses_in_slice(
@@ -1633,13 +1808,17 @@ impl StructuralPrimitiveFieldScheduler {
             Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges),
         };
         let positions = self.build_pages(&page_indices)?;
-        let misses = find_cache_misses_in_slice(
+        let sparse = requested_ranges.map(|ranges| {
+            SparseInitialization::new(&self.page_row_ends, ranges, context.io().as_ref(), None)
+        });
+        let (misses, _) = find_cache_misses_in_slice(
             &mut self.page_schedulers,
             positions.into_iter(),
             self.column_index,
             &self.target_data_type_tag,
             &cache,
             None,
+            sparse.as_ref(),
         )
         .await?;
 
@@ -5500,5 +5679,451 @@ mod tests {
             assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
             assert!(error.to_string().contains(expected_message));
         }
+    }
+
+    /// Serves a file from memory, records every requested range, and reports
+    /// `coalesce_gap` as the I/O's coalescing gap. Requests inside a stalled
+    /// range never complete.
+    #[derive(Debug)]
+    struct GapRecordingIo {
+        data: Bytes,
+        coalesce_gap: u64,
+        stalled: Vec<Range<u64>>,
+        requests: std::sync::Mutex<Vec<Range<u64>>>,
+    }
+
+    impl GapRecordingIo {
+        fn new(data: Bytes, coalesce_gap: u64) -> Self {
+            Self {
+                data,
+                coalesce_gap,
+                stalled: Vec::new(),
+                requests: Default::default(),
+            }
+        }
+
+        fn with_stalled_reads(mut self, stalled: Vec<Range<u64>>) -> Self {
+            self.stalled = stalled;
+            self
+        }
+
+        fn take_requests(&self) -> Vec<Range<u64>> {
+            std::mem::take(&mut self.requests.lock().unwrap())
+        }
+    }
+
+    impl EncodingsIo for GapRecordingIo {
+        fn submit_request(
+            &self,
+            ranges: Vec<Range<u64>>,
+            _priority: u64,
+        ) -> futures::future::BoxFuture<'static, Result<Vec<Bytes>>> {
+            use futures::FutureExt;
+
+            let buffers = ranges
+                .iter()
+                .map(|range| self.data.slice(range.start as usize..range.end as usize))
+                .collect();
+            let is_stalled = ranges.iter().any(|range| {
+                self.stalled
+                    .iter()
+                    .any(|stalled| range.start >= stalled.start && range.end <= stalled.end)
+            });
+            self.requests.lock().unwrap().extend(ranges);
+            if is_stalled {
+                return futures::future::pending().boxed();
+            }
+            std::future::ready(Ok(buffers)).boxed()
+        }
+
+        fn coalesce_gap(&self) -> u64 {
+            self.coalesce_gap
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::local_disk(4096, [true, false, false, false])]
+    #[case::no_coalescing(0, [true, false, false, false])]
+    #[case::object_store(64 * 1024, [false, false, false, false])]
+    fn sparse_initialization_prices_reads_at_the_coalescing_gap(
+        #[case] coalesce_gap: u64,
+        // Whether pages 0 and 2, then page 0 again and an unrequested page, defer.
+        #[case] expected: [bool; 4],
+    ) {
+        use std::sync::atomic::AtomicU64;
+
+        use super::{PageInitialization, SparseInitialization};
+
+        let io = GapRecordingIo::new(Bytes::new(), coalesce_gap);
+        let page_row_ends = [100, 200, 300, 400];
+        // Covers the first and last row of page 0, a range across the page 0/1
+        // boundary, and empty ranges inside page 0 and at the start of page 2.
+        let ranges = [0..1, 50..50, 99..101, 199..200, 200..200, 250..260];
+        let deferred_rows: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(0)).collect();
+        let sparse =
+            SparseInitialization::new(&page_row_ends, &ranges, &io, Some(&deferred_rows[..]));
+        assert_eq!(sparse.rows_per_page, [(0, 2), (1, 2), (2, 10)]);
+
+        // Three 4 KiB reads cost less than this; four cost more.
+        let initialization = PageInitialization::new([Some(1_000..1_000 + 3 * 4096 + 1)]);
+        assert_eq!(sparse.defer(0, &initialization), expected[0]);
+        assert_eq!(sparse.defer(2, &initialization), expected[1]);
+        // Page 0 already deferred 2 rows, and 2 more would reach the load cost.
+        assert_eq!(sparse.defer(0, &initialization), expected[2]);
+        assert_eq!(sparse.defer(3, &initialization), expected[3]);
+        let deferred = deferred_rows
+            .iter()
+            .map(|rows| rows.load(Ordering::Relaxed))
+            .collect::<Vec<_>>();
+        let page_0_rows = if expected[0] { 2 } else { 0 };
+        assert_eq!(deferred, [page_0_rows, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn sparse_takes_defer_full_zip_repetition_index() {
+        use std::collections::HashMap;
+
+        use futures::TryStreamExt;
+        use lance_core::cache::LanceCache;
+        use lance_core::datatypes::Schema as LanceSchema;
+
+        use crate::constants::{STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY};
+        use crate::decoder::{
+            ColumnInfo, DecoderConfig, PageEncoding, PageInfo, ReusableStructuralScheduler,
+        };
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::format::pb;
+        use crate::repdef::RepDefBuilder;
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        use super::{MIN_DEFERRED_READ_BYTES, PageSchedulerPool};
+
+        const ROWS_PER_PAGE: u64 = 8192;
+        let values =
+            StringArray::from_iter_values((0..2 * ROWS_PER_PAGE).map(|i| format!("row-{i:06}")));
+        let arrow_schema = arrow_schema::Schema::new(vec![
+            ArrowField::new("s", DataType::Utf8, false).with_metadata(HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_FULLZIP.to_string(),
+            )])),
+        ]);
+        let lance_schema = LanceSchema::try_from(&arrow_schema).unwrap();
+        let encoding_strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+        let encoding_options = EncodingOptions {
+            cache_bytes_per_column: 64 * 1024 * 1024,
+            max_page_bytes: 64 * 1024 * 1024,
+            keep_original_array: false,
+            buffer_alignment: 64,
+        };
+        let mut encoder = create_test_field_encoder(
+            encoding_strategy.as_ref(),
+            &lance_schema.fields[0],
+            &mut ColumnIndexSequence::default(),
+            &encoding_options,
+        )
+        .unwrap();
+        let mut out_of_line = OutOfLineBuffers::new(0, 64);
+        let mut file_bytes = Vec::new();
+        let mut page_infos = Vec::new();
+        for page_start in [0, ROWS_PER_PAGE] {
+            encoder.prepare_for_flush();
+            let tasks = encoder
+                .maybe_encode(
+                    Arc::new(values.slice(page_start as usize, ROWS_PER_PAGE as usize)),
+                    &mut out_of_line,
+                    RepDefBuilder::default(),
+                    page_start,
+                    ROWS_PER_PAGE,
+                )
+                .unwrap();
+            for task in tasks {
+                let page = task.await.unwrap();
+                let mut buffers = Vec::new();
+                for buffer in page.data {
+                    let position = file_bytes.len() as u64;
+                    file_bytes.extend_from_slice(&buffer);
+                    buffers.push((position, buffer.len() as u64));
+                }
+                page_infos.push(PageInfo {
+                    num_rows: page.num_rows,
+                    priority: page.row_number,
+                    encoding: page.description,
+                    buffer_offsets_and_sizes: Arc::from(buffers),
+                });
+            }
+        }
+        let data_ranges = page_infos
+            .iter()
+            .map(|page| {
+                let (position, size) = page.buffer_offsets_and_sizes[0];
+                position..position + size
+            })
+            .collect::<Vec<_>>();
+        // Each page is full-zip with a data buffer and a repetition index.
+        let index_ranges = page_infos
+            .iter()
+            .map(|page| {
+                let PageEncoding::Structural(layout) = &page.encoding else {
+                    panic!("expected a structural page, got {:?}", page.encoding);
+                };
+                assert!(
+                    matches!(
+                        layout.layout,
+                        Some(metadata::page_layout::Layout::FullZipLayout(_))
+                    ),
+                    "expected a full-zip page, got {layout:?}"
+                );
+                assert_eq!(page.num_rows, ROWS_PER_PAGE);
+                let (position, size) = page.buffer_offsets_and_sizes[1];
+                position..position + size
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(index_ranges.len(), 2);
+        let index_bytes = index_ranges[0].end - index_ranges[0].start;
+        // A page is loaded once this many of its rows were requested.
+        let load_rows = index_bytes.div_ceil(MIN_DEFERRED_READ_BYTES);
+        assert!(
+            load_rows > 4,
+            "the index must outweigh the sparse takes below"
+        );
+        let column_infos = vec![Arc::new(ColumnInfo::new(
+            0,
+            Arc::from(page_infos),
+            Vec::new(),
+            pb::ColumnEncoding {
+                column_encoding: Some(pb::column_encoding::ColumnEncoding::Values(())),
+            },
+        ))];
+        let file_bytes = Bytes::from(file_bytes);
+        let config = DecoderConfig {
+            cache_repetition_index: true,
+            ..Default::default()
+        };
+
+        let open = |coalesce_gap: u64| {
+            let io = Arc::new(GapRecordingIo::new(file_bytes.clone(), coalesce_gap));
+            let pool =
+                PageSchedulerPool::new(Arc::new(LanceCache::with_capacity(64 * 1024 * 1024)));
+            let scheduler = ReusableStructuralScheduler::try_new(
+                &lance_schema,
+                &[0],
+                &column_infos,
+                &config,
+                &pool,
+            )
+            .unwrap();
+            (io, pool, scheduler)
+        };
+        // Takes `ranges`, checks the values, and returns the index reads of each
+        // page: (whole-index loads, bytes read from part of the index).
+        let take = |io: Arc<GapRecordingIo>,
+                    scheduler: ReusableStructuralScheduler,
+                    ranges: Vec<Range<u64>>| {
+            let values = values.clone();
+            let index_ranges = index_ranges.clone();
+            async move {
+                let batches = scheduler
+                    .schedule_and_decode_direct(
+                        crate::decoder::RequestedRows::Ranges(ranges.clone()),
+                        FilterExpression::no_filter(),
+                        1024,
+                        None,
+                        io.clone(),
+                    )
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                let actual = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_string::<i32>()
+                            .iter()
+                            .flatten()
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                let expected = ranges
+                    .iter()
+                    .flat_map(|range| range.clone())
+                    .map(|row| values.value(row as usize).to_string())
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "values of {ranges:?}");
+                let requests = io.take_requests();
+                index_ranges
+                    .iter()
+                    .map(|index| {
+                        let loads = requests
+                            .iter()
+                            .filter(|range| range.start <= index.start && range.end >= index.end)
+                            .count();
+                        let partial_bytes = requests
+                            .iter()
+                            .filter(|range| {
+                                range.start >= index.start
+                                    && range.end <= index.end
+                                    && range.end - range.start < index.end - index.start
+                            })
+                            .map(|range| range.end - range.start)
+                            .sum::<u64>();
+                        (loads, partial_bytes)
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let (io, pool, scheduler) = open(4096);
+        // The first, a middle and the last row of page 0 read only the index
+        // entries around them and leave page 1 alone.
+        let reads = take(
+            io.clone(),
+            scheduler.clone(),
+            vec![0..1, 4000..4001, 8191..8192],
+        )
+        .await;
+        assert_eq!(reads[0].0, 0, "a sparse take must not load the whole index");
+        assert!(reads[0].1 > 0 && reads[0].1 <= 6 * 8, "{reads:?}");
+        assert_eq!(reads[1], (0, 0));
+        assert_eq!(
+            pool.live_page_count(),
+            0,
+            "a deferred page must not be cached"
+        );
+
+        // One request mixing a sparse take on page 0 with a dense one on page 1
+        // keeps deferring page 0 and loads page 1.
+        let reads = take(
+            io.clone(),
+            scheduler.clone(),
+            vec![10..11, ROWS_PER_PAGE..ROWS_PER_PAGE + 4096],
+        )
+        .await;
+        assert_eq!(reads[0].0, 0);
+        assert!(reads[0].1 > 0);
+        assert_eq!(reads[1], (1, 0), "a dense take must load the whole index");
+
+        // Page 1's index is cached now, so a sparse take reads no index.
+        let reads = take(
+            io.clone(),
+            scheduler.clone(),
+            vec![ROWS_PER_PAGE + 5..ROWS_PER_PAGE + 6],
+        )
+        .await;
+        assert_eq!(reads[1], (0, 0));
+
+        // Page 0 keeps deferring until its requested rows would have cost as much
+        // as its index, then loads and caches it. Four rows were requested above.
+        let mut requested_rows = 4;
+        loop {
+            let row = 100 + requested_rows;
+            let reads = take(io.clone(), scheduler.clone(), vec![row..row + 1]).await;
+            requested_rows += 1;
+            if requested_rows < load_rows {
+                assert_eq!(reads[0].0, 0, "row {requested_rows} of {load_rows}");
+            } else {
+                assert_eq!(reads[0], (1, 0), "row {requested_rows} of {load_rows}");
+                break;
+            }
+        }
+        let reads = take(io.clone(), scheduler.clone(), vec![7000..7001]).await;
+        assert_eq!(reads[0], (0, 0));
+
+        // Dataset takes open a new reader and pool per request over the same
+        // file-scoped cache, so the rows a page deferred carry over to the next
+        // reader and the page still loads once they would have cost its index.
+        let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
+        let open_reopened = || {
+            let pool = PageSchedulerPool::new_with_file_scoped_cache(cache.clone());
+            let scheduler = ReusableStructuralScheduler::try_new(
+                &lance_schema,
+                &[0],
+                &column_infos,
+                &config,
+                &pool,
+            )
+            .unwrap();
+            (
+                Arc::new(GapRecordingIo::new(file_bytes.clone(), 4096)),
+                scheduler,
+            )
+        };
+        for requested_rows in 1..=load_rows {
+            let (io, scheduler) = open_reopened();
+            let row = 100 + requested_rows;
+            let reads = take(io, scheduler, vec![row..row + 1]).await;
+            if requested_rows < load_rows {
+                assert_eq!(reads[0].0, 0, "reader {requested_rows} of {load_rows}");
+            } else {
+                assert_eq!(reads[0], (1, 0), "reader {requested_rows} of {load_rows}");
+            }
+        }
+        let (io, scheduler) = open_reopened();
+        let reads = take(io, scheduler, vec![7000..7001]).await;
+        assert_eq!(
+            reads[0],
+            (0, 0),
+            "a reopened reader must reuse the cached index"
+        );
+
+        // A deferred page starts its value read once its index entries arrive,
+        // before the decoder reaches the page, so a sparse take over many pages
+        // doesn't read their values one page at a time. The value reads never
+        // complete, so dropping the take must cancel them.
+        let (_, _pool, scheduler) = open(4096);
+        let io = Arc::new(
+            GapRecordingIo::new(file_bytes.clone(), 4096).with_stalled_reads(data_ranges.clone()),
+        );
+        let stream = scheduler
+            .schedule_and_decode_direct(
+                crate::decoder::RequestedRows::Ranges(vec![
+                    3..4,
+                    ROWS_PER_PAGE + 3..ROWS_PER_PAGE + 4,
+                ]),
+                FilterExpression::no_filter(),
+                1024,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap();
+        let reads_values = |page: usize| {
+            io.requests.lock().unwrap().iter().any(|range| {
+                range.start >= data_ranges[page].start && range.end <= data_ranges[page].end
+            })
+        };
+        for _ in 0..100 {
+            if reads_values(0) && reads_values(1) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            reads_values(0) && reads_values(1),
+            "value reads must not wait for the decoder"
+        );
+        drop(stream);
+        for _ in 0..100 {
+            if Arc::strong_count(&io) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            Arc::strong_count(&io),
+            1,
+            "dropping a take must cancel its value reads"
+        );
+
+        // On an object store one extra request outweighs this index, so even a
+        // one-row take loads and caches it.
+        let (io, _pool, scheduler) = open(64 * 1024);
+        let reads = take(io.clone(), scheduler.clone(), vec![3..4]).await;
+        assert_eq!(reads[0], (1, 0));
+        let reads = take(io, scheduler, vec![5..6]).await;
+        assert_eq!(reads[0], (0, 0));
     }
 }

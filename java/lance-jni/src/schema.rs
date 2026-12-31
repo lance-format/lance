@@ -17,7 +17,8 @@ impl IntoJava for Schema {
         let mut next_dictionary_id = 0;
         let jfield_list = convert_fields(env, &self.fields, &mut next_dictionary_id)?;
         let metadata = to_java_map(env, &self.metadata)?;
-        Ok(env.new_object(
+        Ok(cached_object!(
+            env,
             "org/lance/schema/LanceSchema",
             "(Ljava/util/List;Ljava/util/Map;)V",
             &[JValue::Object(&jfield_list), JValue::Object(&metadata)],
@@ -48,17 +49,18 @@ fn convert_to_java_field<'local>(
         data_type => (convert_arrow_type(env, &data_type)?, JObject::null()),
     };
     let children = convert_fields(env, &lance_field.children, next_dictionary_id)?;
-    let ctor_sig = "(IILjava/lang/String;".to_owned()
-        + "ZLjava/lang/String;"
-        + "Lorg/apache/arrow/vector/types/pojo/ArrowType;"
-        + "Lorg/apache/arrow/vector/types/pojo/DictionaryEncoding;"
-        + "Ljava/util/Map;"
-        + "Ljava/util/List;ZIZI)V";
+    const CTOR_SIG: &str = concat!(
+        "(IILjava/lang/String;ZLjava/lang/String;",
+        "Lorg/apache/arrow/vector/types/pojo/ArrowType;",
+        "Lorg/apache/arrow/vector/types/pojo/DictionaryEncoding;",
+        "Ljava/util/Map;Ljava/util/List;ZIZI)V"
+    );
     let pk_position = lance_field.unenforced_primary_key_position.unwrap_or(0) as jint;
     let ck_position = lance_field.unenforced_clustering_key_position.unwrap_or(0) as jint;
-    let field_obj = env.new_object(
+    let field_obj = cached_object!(
+        env,
         "org/lance/schema/LanceField",
-        ctor_sig.as_str(),
+        CTOR_SIG,
         &[
             JValue::Int(lance_field.id as jint),
             JValue::Int(lance_field.parent_id as jint),
@@ -84,15 +86,18 @@ fn convert_fields<'local>(
     fields: &[Field],
     next_dictionary_id: &mut i64,
 ) -> Result<JObject<'local>> {
-    let children_list = env.new_object("java/util/ArrayList", "()V", &[])?;
-    for lance_field in fields {
-        let field = convert_to_java_field(env, lance_field, next_dictionary_id)?;
-        env.call_method(
-            &children_list,
-            "add",
-            "(Ljava/lang/Object;)Z",
-            &[JValue::Object(&field)],
-        )?;
+    let count = i32::try_from(fields.len())
+        .map_err(|_| Error::runtime_error("Too many schema fields".into()))?;
+    let children_list = cached_object!(env, "java/util/ArrayList", "(I)V", &[JValue::Int(count)])?;
+    if !fields.is_empty() {
+        let list = env.get_list(&children_list)?;
+        for lance_field in fields {
+            env.with_local_frame(16, |env| -> Result<()> {
+                let field = convert_to_java_field(env, lance_field, next_dictionary_id)?;
+                list.add(env, &field)?;
+                Ok(())
+            })?;
+        }
     }
     Ok(children_list)
 }
@@ -152,7 +157,8 @@ fn convert_dictionary_encoding<'local>(
     index_type: &DataType,
 ) -> Result<JObject<'local>> {
     let index_type = convert_arrow_type(env, index_type)?;
-    Ok(env.new_object(
+    Ok(cached_object!(
+        env,
         "org/apache/arrow/vector/types/pojo/DictionaryEncoding",
         "(JZLorg/apache/arrow/vector/types/pojo/ArrowType$Int;)V",
         &[
@@ -189,7 +195,8 @@ fn convert_int_type<'local>(
     bit_width: i32,
     is_signed: bool,
 ) -> Result<JObject<'local>> {
-    Ok(env.new_object(
+    Ok(cached_object!(
+        env,
         "org/apache/arrow/vector/types/pojo/ArrowType$Int",
         "(IZ)V",
         &[
@@ -211,7 +218,8 @@ fn convert_floating_point_type<'local>(
         )?
         .l()?;
 
-    Ok(env.new_object(
+    Ok(cached_object!(
+        env,
         "org/apache/arrow/vector/types/pojo/ArrowType$FloatingPoint",
         "(Lorg/apache/arrow/vector/types/FloatingPointPrecision;)V",
         &[JValue::Object(&precision_enum)],
@@ -397,7 +405,8 @@ fn convert_fixed_size_list_type<'local>(
     env: &mut JNIEnv<'local>,
     list_size: i32,
 ) -> Result<JObject<'local>> {
-    Ok(env.new_object(
+    Ok(cached_object!(
+        env,
         "org/apache/arrow/vector/types/pojo/ArrowType$FixedSizeList",
         "(I)V",
         &[JValue::Int(list_size)],
@@ -452,7 +461,8 @@ fn convert_map_type<'local>(
     env: &mut JNIEnv<'local>,
     keys_sorted: bool,
 ) -> Result<JObject<'local>> {
-    Ok(env.new_object(
+    Ok(cached_object!(
+        env,
         "org/apache/arrow/vector/types/pojo/ArrowType$Map",
         "(Z)V",
         &[JValue::Bool(keys_sorted as jboolean)],

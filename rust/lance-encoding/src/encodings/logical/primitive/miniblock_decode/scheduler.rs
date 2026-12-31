@@ -1134,8 +1134,9 @@ impl StructuralPageScheduler for MiniBlockScheduler {
         io: &Arc<dyn EncodingsIo>,
         context: super::super::PageSchedulingContext<'_>,
     ) -> Result<Vec<PageLoadTask>> {
-        let (load_bytes, split_threshold_bytes) =
-            super::super::simple_page_load_policy(super::super::cached_cgroup_memory_limit_bytes());
+        let (load_bytes, split_threshold_bytes) = super::super::simple_page_load_policy(
+            lance_core::memory::cached_cgroup_memory_limit_bytes(),
+        );
         self.schedule_ranges_with_policy(
             ranges,
             io,

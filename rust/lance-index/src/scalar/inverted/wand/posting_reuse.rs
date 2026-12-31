@@ -9,8 +9,6 @@
 
 use smallvec::SmallVec;
 
-use crate::scalar::inverted::PostingList;
-
 use super::posting::PostingIterator;
 
 /// Maps every logical clause onto a physical representative.
@@ -104,12 +102,7 @@ fn same_physical_source(left: &PostingIterator, right: &PostingIterator) -> bool
     left.token_id == right.token_id
         && left.token() == right.token()
         && left.query_weight.to_bits() == right.query_weight.to_bits()
-        && match (&left.list, &right.list) {
-            (PostingList::Compressed(left), PostingList::Compressed(right)) => {
-                left.shares_immutable_payload_with(right)
-            }
-            _ => false,
-        }
+        && left.list.shares_immutable_payload_with(&right.list)
 }
 
 /// Expand physical merge offsets to one offset per logical clause.

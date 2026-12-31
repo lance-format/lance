@@ -467,6 +467,8 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
             let shared_scorer_producer = shared_scorer_producer;
             let result = async {
                 let empty_selection = roaring::RoaringBitmap::new();
+                let skip_index_stats = preset_base_scorer.is_some()
+                    || matches!(stats_scope, FlatStatsScope::WholeCorpus);
                 let CombinedFieldsScan {
                     columns,
                     tokens,
@@ -475,7 +477,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                 } = open_combined_fields_scan(
                     &ds,
                     &query,
-                    preset_base_scorer.as_ref().map(|_| &empty_selection),
+                    skip_index_stats.then_some(&empty_selection),
                     CombinedFieldsIndexSelection {
                         requirement: CombinedFieldsIndexRequirement::AtLeastOneColumn,
                         index_name: index_name.as_deref(),

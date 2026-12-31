@@ -115,6 +115,7 @@ fn join(join: &MergeInsertJoin) -> pb::MergePhysicalJoin {
     let (strategy, partition_mode) = match join.strategy {
         MergeInsertJoinStrategy::Hash(mode) => ("hash", Some(format!("{mode:?}"))),
         MergeInsertJoinStrategy::SortMerge => ("sort_merge", None),
+        MergeInsertJoinStrategy::Index => ("index", None),
     };
     pb::MergePhysicalJoin {
         path: join.path.iter().map(|v| *v as u64).collect(),

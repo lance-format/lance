@@ -344,7 +344,9 @@ fn index_result_input_with_coverage(
     ))))
 }
 
+mod adaptive_readahead;
 mod deletion_scan;
+mod dynamic_filter_pushdown;
 mod filter_eval;
 mod index_and_pruning;
 mod limit_and_range;

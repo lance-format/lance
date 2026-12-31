@@ -413,21 +413,25 @@ fn validate_repack_options(options: &CompactionOptions) -> Result<()> {
 /// task. The data written replaces the snapshot's files under
 /// `data_change: false`, so a task planned against another table, branch,
 /// or version must be refused instead of copying its files' values.
-fn snapshot_fragment<'a>(snapshot: &'a Table, planned: &Fragment) -> Result<&'a Fragment> {
-    let fragment = snapshot.view().find_fragment(planned.id).ok_or_else(|| {
-        Error::invalid_input(format!(
-            "column repack fragment {} is not present in snapshot version {}",
-            planned.id, snapshot.manifest.version
-        ))
-    })?;
-    if fragment != planned {
+async fn snapshot_fragment(snapshot: &Table, planned: &Fragment) -> Result<Fragment> {
+    let fragment = snapshot
+        .view()
+        .load_fragment(planned.id)
+        .await?
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column repack fragment {} is not present in snapshot version {}",
+                planned.id, snapshot.manifest.version
+            ))
+        })?;
+    if fragment.as_ref() != planned {
         return Err(Error::invalid_input(format!(
             "column repack task for fragment {} does not match snapshot version {}; \
              it was planned against a different table, branch, or version",
             planned.id, snapshot.manifest.version
         )));
     }
-    Ok(fragment)
+    Ok(fragment.into_owned())
 }
 
 fn validate_repack_output_base(dataset: &Table, base_id: u32) -> Result<()> {
@@ -597,8 +601,8 @@ pub async fn execute_repack_plan_with_output_bases(
                 task.fragment.id
             )));
         }
-        let fragment = snapshot_fragment(snapshot.as_ref(), &task.fragment)?;
-        validate_repack_fragment_spec(snapshot.as_ref(), fragment, &task.files, &plan.options)?;
+        let fragment = snapshot_fragment(snapshot.as_ref(), &task.fragment).await?;
+        validate_repack_fragment_spec(snapshot.as_ref(), &fragment, &task.files, &plan.options)?;
         base_ids.extend(task.files.iter().filter_map(|spec| spec.output_base_id));
         fragments.push(fragment);
     }
@@ -619,7 +623,7 @@ pub async fn execute_repack_plan_with_output_bases(
 
     let execution_stage = stages.start("repack_files");
     let mut results = Vec::with_capacity(plan.tasks.len());
-    for (task, fragment) in plan.tasks.iter().zip(fragments) {
+    for (task, fragment) in plan.tasks.iter().zip(&fragments) {
         match execute_repack_with_targets(
             snapshot.as_ref(),
             fragment,

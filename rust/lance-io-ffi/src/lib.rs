@@ -45,10 +45,17 @@
 //! provider to stop; the operation still completes exactly once.
 //!
 //! **Threads and runtimes.** All functions are thread-safe and none of them blocks. The
-//! provider runs its I/O on a runtime it owns and that runs on its own threads, since the host
-//! never drives it; the runtime lives until the last reference to the provider and its stores
-//! is released. [`export::ExportedProvider::new`] therefore requires a multi-thread Tokio
-//! runtime.
+//! provider runs its I/O on a runtime that runs on its own threads, since the host never drives
+//! it. [`export::ExportedProvider::new`] takes over a multi-thread Tokio runtime, which lives
+//! until the last reference to the provider and its stores is released.
+//! [`export::ExportedProvider::new_with_handle`] shares a multi-thread runtime its caller already
+//! owns and keeps alive; if that runtime shuts down first, operations in progress and later
+//! operations complete with [`abi::ErrorKind::Cancelled`].
+//!
+//! **Errors.** A provider reports a request it rejects as invalid, such as a malformed URL or
+//! storage option, with [`export::InvalidArgumentError`], which reaches the host as
+//! [`abi::ErrorKind::InvalidArgument`]; Lance reports a store that cannot be opened for this
+//! reason as invalid input.
 //!
 //! **Panics.** No panic crosses the boundary. A panic in provider code completes its operation
 //! with [`abi::ErrorKind::Panicked`].

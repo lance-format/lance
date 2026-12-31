@@ -656,8 +656,15 @@ impl Scanner {
                     };
                     continue;
                 }
-                if !coverage_verifier
-                    .get_or_insert_with(|| OrderedCoverageVerifier::new(&self.dataset))
+                let verifier = match coverage_verifier.as_mut() {
+                    Some(verifier) => verifier,
+                    None => coverage_verifier.insert(
+                        OrderedCoverageVerifier::new(&self.dataset)
+                            .await
+                            .map_err(unreadable)?,
+                    ),
+                };
+                if !verifier
                     .matches_builds(&active_segments, &usable_bitmap)
                     .await
                     .map_err(unreadable)?

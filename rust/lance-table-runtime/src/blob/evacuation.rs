@@ -362,7 +362,7 @@ struct Source<'a> {
     range: Range<u64>,
 }
 
-fn source<'a>(
+async fn source<'a>(
     locator: &mut BlobLocator<'_>,
     addr: u64,
     blob: StoredBlob<'a>,
@@ -374,7 +374,7 @@ fn source<'a>(
             position,
             size,
         } => Some(Source {
-            base: locator.managed_base(base_id, addr)?,
+            base: locator.managed_base(base_id, addr).await?,
             uri: PayloadPath::Managed(uri),
             range: position..position + size,
         }),
@@ -383,7 +383,7 @@ fn source<'a>(
             position,
             size,
         } => {
-            let (base, path) = locator.sidecar(addr, blob_id)?;
+            let (base, path) = locator.sidecar(addr, blob_id).await?;
             Some(Source {
                 base,
                 uri: PayloadPath::Sidecar(path),
@@ -432,13 +432,13 @@ impl SlotRewrite {
             .is_some_and(|dv| dv.contains(addr as u32))
     }
 
-    pub(super) fn replacement(
+    pub(super) async fn replacement(
         &self,
         locator: &mut BlobLocator<'_>,
         addr: u64,
         blob: StoredBlob<'_>,
     ) -> Result<Option<BlobDescriptor>> {
-        let Some(source) = source(locator, addr, blob)? else {
+        let Some(source) = source(locator, addr, blob).await? else {
             return Ok(None);
         };
         let request = self.locations.bases.request(&source)?;
@@ -641,7 +641,7 @@ impl<'a> PinnedScanner<'a> {
         let snapshot_id = self.next_snapshot_id;
         self.next_snapshot_id += 1;
         let mut tasks = Vec::new();
-        for fragment in table.get_fragments() {
+        for fragment in table.load_file_fragments().await? {
             for file in fragment.metadata().referenced_lance_files() {
                 self.pinned
                     .producers
@@ -805,11 +805,20 @@ async fn rewrite_column_isolated(task: RewriteTask) -> RewriteOutcome {
         };
     }
     let (id, field) = task.column;
-    let Some(fragment) = task.table.get_fragment(id as usize) else {
-        return RewriteOutcome {
-            staged: Vec::new(),
-            result: Err(Error::internal(format!("Missing fragment {id}"))),
-        };
+    let fragment = match task.table.load_file_fragment(id as usize).await {
+        Ok(Some(fragment)) => fragment,
+        Ok(None) => {
+            return RewriteOutcome {
+                staged: Vec::new(),
+                result: Err(Error::internal(format!("Missing fragment {id}"))),
+            };
+        }
+        Err(error) => {
+            return RewriteOutcome {
+                staged: Vec::new(),
+                result: Err(error),
+            };
+        }
     };
     let rows = match fragment.physical_rows().await {
         Ok(rows) => rows,
@@ -1026,7 +1035,7 @@ pub async fn stage(
     let mut resolved_stores: HashMap<Option<u32>, Arc<Storage>> = HashMap::new();
     for (idx, column) in columns.iter().copied().enumerate() {
         let mut stores = Vec::new();
-        if let Some(fragment) = table.get_fragment(column.0 as usize) {
+        if let Some(fragment) = table.load_file_fragment(column.0 as usize).await? {
             let mut source_bytes = Some(0u64);
             for file in fragment.metadata().referenced_lance_files() {
                 if file.fields.contains(&column.1) {
@@ -1217,7 +1226,7 @@ async fn scan_target_leaf(
     while let Some(batch) = batches.try_next().await? {
         for row in stored_blob_rows(&batch, ancestry)? {
             let (addr, blob) = row?;
-            let Some(source) = source(&mut locator, addr, blob)? else {
+            let Some(source) = source(&mut locator, addr, blob).await? else {
                 continue;
             };
             let path = match source.uri {
@@ -1337,7 +1346,7 @@ async fn candidates(table: &Table, options: &PackEvacuationOptions) -> Result<Pl
     let limiter = Arc::new(StoreConcurrencyLimiter::default());
     limiter.register(&table.state.storage);
     let mut frag_jobs = Vec::new();
-    for fragment in table.get_fragments() {
+    for fragment in table.load_file_fragments().await? {
         let id = fragment.metadata().id;
         let mut unchanged_ref_jobs = Vec::new();
         let mut target_leaf_jobs = Vec::new();

@@ -93,6 +93,22 @@ fn is_pure_rewrite_row_update_fragment(fragment: &Fragment) -> Result<bool> {
     Ok(existing_row_count == physical_rows)
 }
 
+/// Extract deduplicated source fragment IDs touched by a row-moving `Update`
+/// (`RewriteRows`).
+pub(super) fn rewrite_rows_source_fragment_ids(
+    removed_fragment_ids: &[u64],
+    updated_fragments: &[Fragment],
+) -> Vec<u32> {
+    let mut seen_old = HashSet::with_capacity(removed_fragment_ids.len() + updated_fragments.len());
+    removed_fragment_ids
+        .iter()
+        .copied()
+        .chain(updated_fragments.iter().map(|frag| frag.id))
+        .map(|id| id as u32)
+        .filter(|id| seen_old.insert(*id))
+        .collect()
+}
+
 /// Extract row-id-domain fragment moves from a committed `Operation`,
 /// resolving provisional fragment IDs (`0`) against `next_fragment_id` (the
 /// prior manifest's `max_fragment_id() + 1`).
@@ -134,15 +150,8 @@ pub(super) fn extract_row_id_fragment_moves(
             fields_modified,
             ..
         } => {
-            let mut seen_old =
-                HashSet::with_capacity(removed_fragment_ids.len() + updated_fragments.len());
-            let old_frags: Vec<u32> = removed_fragment_ids
-                .iter()
-                .copied()
-                .chain(updated_fragments.iter().map(|frag| frag.id))
-                .map(|id| id as u32)
-                .filter(|id| seen_old.insert(*id))
-                .collect();
+            let old_frags =
+                rewrite_rows_source_fragment_ids(removed_fragment_ids, updated_fragments);
             if old_frags.is_empty() {
                 return Ok(Vec::new());
             }

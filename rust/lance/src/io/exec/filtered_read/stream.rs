@@ -68,8 +68,8 @@ pub(super) struct FilteredReadStream {
     /// This stream can be shared by multiple partitions
     pub(super) task_stream: Arc<AsyncMutex<BoxStream<'static, Result<MaterializedReadBatchesFut>>>>,
     /// Under a read memory limit with multiple partitions, the partitions
-    /// take units from here instead and `task_stream` is empty.
-    pub(super) budgeted_units: Option<SharedUnits>,
+    /// pull decoded batches from here instead and `task_stream` is empty.
+    pub(super) budgeted_tasks: Option<SharedAdmittedTasks>,
     /// The scan scheduler for the scan
     scan_scheduler: Arc<ScanScheduler>,
     /// The global metrics for the scan
@@ -83,6 +83,8 @@ pub(super) struct FilteredReadStream {
     threading_mode: FilteredReadThreadingMode,
     /// Range to apply to the result stream if not already pushed down in planning phase
     scan_range_after_filter: Option<Range<u64>>,
+    /// Optional adaptive fragment readahead state for unindexed filtered LIMIT scans
+    adaptive: Option<Arc<AdaptiveReadaheadState>>,
     /// Fragments planned non-empty, and their total planned rows; the output
     /// side uses these to detect take-shaped plans (batch size resolves at
     /// execute time, so the detection lives there too)
@@ -265,6 +267,37 @@ pub(super) fn indexed_fragment_window<'a>(
 }
 
 impl FilteredReadStream {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_test_parts(
+        output_schema: SchemaRef,
+        task_stream: BoxStream<'static, Result<MaterializedReadBatchesFut>>,
+        budgeted_tasks: Option<SharedAdmittedTasks>,
+        scan_scheduler: Arc<ScanScheduler>,
+        metrics: Arc<FilteredReadGlobalMetrics>,
+        threading_mode: FilteredReadThreadingMode,
+        scan_range_after_filter: Option<Range<u64>>,
+        adaptive: Option<Arc<AdaptiveReadaheadState>>,
+        touched_fragments: usize,
+        planned_rows: u64,
+        storage: Arc<Storage>,
+    ) -> Self {
+        Self {
+            output_schema,
+            task_stream: Arc::new(AsyncMutex::new(task_stream)),
+            budgeted_tasks,
+            scan_scheduler,
+            metrics,
+            active_partitions_counter: Arc::new(AtomicUsize::new(0)),
+            threading_mode,
+            scan_range_after_filter,
+            adaptive,
+            touched_fragments,
+            planned_rows,
+            storage,
+        }
+    }
+
     /// Create a new FilteredReadStream from a pre-computed internal plan.
     /// Fragment handles are constructed I/O-free from the manifest
     /// descriptors, only for the fragments the plan selects. A `None`
@@ -285,6 +318,9 @@ impl FilteredReadStream {
         materialization_context: Arc<BlobMaterializationContext>,
         materialize_blob_v2_binary: bool,
         scan_budget: Option<ScanBudget>,
+        plan_metrics: Option<&ExecutionPlanMetricsSet>,
+        dynamic_pruner: Option<Arc<dynamic_filter::DynamicFragmentPruner>>,
+        pushed_dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
     ) -> Result<Self> {
         let scan_scheduler =
             scan_scheduler.unwrap_or_else(|| Self::make_scan_scheduler(&dataset, &options));
@@ -343,34 +379,82 @@ impl FilteredReadStream {
             }
         }
 
+        let adaptive = if scan_budget
+            .as_ref()
+            .is_some_and(|budget| budget.is_whole_read())
+        {
+            None
+        } else {
+            AdaptiveReadaheadState::try_new(
+                &options,
+                *DEFAULT_FRAGMENT_READAHEAD,
+                indexed_scan,
+                scan_range_after_filter.as_ref(),
+                &scoped_fragments,
+                fragment_readahead,
+            )
+        };
+
         let opener = FragmentOpener {
             dataset,
             global_metrics: global_metrics.clone(),
             soft_limit: scan_range_after_filter.as_ref().map(|r| r.end),
             materialization_context,
+            dynamic_pruner,
+            pushed_dynamic_filter,
+            adaptive: adaptive.clone(),
         };
-        let (task_stream, budgeted_units) = match scan_budget {
+        #[cfg(test)]
+        let decode_probe = options.decode_probe.clone();
+        let explicit_fragment_readahead =
+            options.fragment_readahead.is_some() || DEFAULT_FRAGMENT_READAHEAD.is_some();
+        let (task_stream, budgeted_tasks) = match scan_budget {
             Some(scan_budget) => Self::budgeted_streams(
                 opener,
                 scoped_fragments,
                 fragment_readahead,
+                explicit_fragment_readahead,
                 threading_mode,
                 scan_budget,
+                plan_metrics,
+                &storage,
+                #[cfg(test)]
+                decode_probe.clone(),
+                adaptive.clone(),
             ),
             None => {
-                let fragment_streams = futures::stream::iter(scoped_fragments)
-                    .map(move |scoped_fragment| {
-                        SpawnedTask::spawn(capture_compute_concurrency(
-                            opener.clone().read(scoped_fragment).in_current_span(),
-                        ))
-                        .map(|thread_result| thread_result.unwrap())
-                    })
-                    .buffered(fragment_readahead);
-                (fragment_streams.try_flatten().boxed(), None)
+                let task_stream = if let Some(state) = adaptive.clone() {
+                    AdaptiveFlattenBuffered::new(
+                        futures::stream::iter(scoped_fragments.into_iter().enumerate()),
+                        move |(idx, scoped_fragment)| {
+                            SpawnedTask::spawn(capture_compute_concurrency(
+                                opener
+                                    .clone()
+                                    .read_adaptive(scoped_fragment, idx == 0)
+                                    .in_current_span(),
+                            ))
+                            .map(|thread_result| thread_result.unwrap())
+                        },
+                        state,
+                    )
+                    .boxed()
+                } else {
+                    futures::stream::iter(scoped_fragments)
+                        .map(move |scoped_fragment| {
+                            SpawnedTask::spawn(capture_compute_concurrency(
+                                opener.clone().read(scoped_fragment).in_current_span(),
+                            ))
+                            .map(|thread_result| thread_result.unwrap())
+                        })
+                        .buffered(fragment_readahead)
+                        .try_flatten()
+                        .boxed()
+                };
+                (task_stream, None)
             }
         };
         #[cfg(test)]
-        let task_stream = match options.decode_probe {
+        let task_stream = match decode_probe {
             Some(probe) => task_stream
                 .map_ok(move |task| probe.clone().observe(task))
                 .boxed(),
@@ -409,12 +493,13 @@ impl FilteredReadStream {
         Ok(Self {
             output_schema,
             task_stream: Arc::new(AsyncMutex::new(task_stream)),
-            budgeted_units,
+            budgeted_tasks,
             scan_scheduler,
             metrics: global_metrics,
             active_partitions_counter: Arc::new(AtomicUsize::new(0)),
             threading_mode,
             scan_range_after_filter,
+            adaptive,
             touched_fragments,
             planned_rows,
             storage,
@@ -568,7 +653,8 @@ impl FilteredReadStream {
         // This is only valid when there is no refine filter left to evaluate.  An exact scalar
         // index result is exact for the indexed predicate, but not for the full predicate if a
         // refine filter can still reject rows.
-        let can_push_down_scan_range_after_filter = options.refine_filter.is_none();
+        let can_push_down_scan_range_after_filter =
+            options.refine_filter.is_none() && options.pushed_dynamic_filters.is_empty();
         let mut scan_planned_with_limit_pushed_down = false;
         let mut to_skip = if can_push_down_scan_range_after_filter {
             options
@@ -1106,11 +1192,11 @@ impl FilteredReadStream {
         let global_metrics = self.metrics.clone();
         let scan_scheduler = self.scan_scheduler.clone();
 
-        let partition_metrics = Arc::new(FilteredReadPartitionMetrics::new(
-            metrics,
-            partition,
-            &self.storage,
-        ));
+        let partition_metrics = Arc::new(if self.budgeted_tasks.is_some() {
+            FilteredReadPartitionMetrics::new_shared_decode(metrics, partition, &self.storage)
+        } else {
+            FilteredReadPartitionMetrics::new(metrics, partition, &self.storage)
+        });
 
         match self.threading_mode {
             FilteredReadThreadingMode::OnePartitionMultipleThreads(num_threads) => {
@@ -1156,7 +1242,12 @@ impl FilteredReadStream {
                     });
 
                 let batch_stream = if let Some(ref range) = self.scan_range_after_filter {
-                    Self::apply_hard_range(base_batch_stream, range.clone()).boxed()
+                    Self::apply_hard_range_with_adaptive(
+                        base_batch_stream,
+                        range.clone(),
+                        self.adaptive.clone(),
+                    )
+                    .boxed()
                 } else {
                     // Need to box here otherwise the if/else returns incompatible types
                     base_batch_stream.boxed()
@@ -1187,10 +1278,16 @@ impl FilteredReadStream {
             FilteredReadThreadingMode::MultiplePartitions(num_partitions) => {
                 assert!(partition < num_partitions);
                 let output_schema = self.output_schema.clone();
-                let task_stream = match &self.budgeted_units {
-                    Some(shared) => Arc::new(AsyncMutex::new(Self::partition_task_stream(shared))),
-                    None => self.task_stream.clone(),
-                };
+                if let Some(shared) = &self.budgeted_tasks {
+                    let batch_stream = Self::partition_batch_stream(
+                        shared,
+                        partition_metrics,
+                        global_metrics,
+                        scan_scheduler,
+                    );
+                    return Box::pin(RecordBatchStreamAdapter::new(output_schema, batch_stream));
+                }
+                let task_stream = self.task_stream.clone();
                 let global_metrics_clone = global_metrics.clone();
                 let scan_scheduler_clone = scan_scheduler.clone();
                 let batch_stream = futures::stream::try_unfold(task_stream, {
@@ -1256,29 +1353,36 @@ impl FilteredReadStream {
         rows_read: Arc<AtomicUsize>,
     ) -> impl Stream<Item = Result<MaterializedReadBatchesFut>>
     where
-        S: Stream<Item = Result<MaterializedReadBatchesFut>>,
+        S: Stream<Item = Result<MaterializedReadBatchesFut>> + Send + 'static,
     {
-        stream
-            .take_while({
-                let rows_read = rows_read.clone();
-                move |_| future::ready(rows_read.load(Ordering::Relaxed) < limit as usize)
-            })
-            .map(move |batch_fut_result| {
-                let rows_read = rows_read.clone();
-                batch_fut_result.map(move |batch_fut| {
+        futures::stream::unfold(
+            (stream.boxed(), rows_read),
+            move |(mut stream, rows_read)| async move {
+                if rows_read.load(Ordering::Relaxed) >= limit as usize {
+                    return None;
+                }
+                let batch_fut_result = stream.next().await?;
+                if rows_read.load(Ordering::Relaxed) >= limit as usize {
+                    return None;
+                }
+                let rows_read_for_batch = rows_read.clone();
+                let wrapped = batch_fut_result.map(move |batch_fut| {
                     batch_fut
                         .map(move |batch_result| {
                             batch_result.inspect(|batches| {
                                 let batch_rows =
                                     batches.iter().map(|b| b.batch().num_rows()).sum::<usize>();
-                                rows_read.fetch_add(batch_rows, Ordering::Relaxed);
+                                rows_read_for_batch.fetch_add(batch_rows, Ordering::Relaxed);
                             })
                         })
                         .boxed()
-                })
-            })
+                });
+                Some((wrapped, (stream, rows_read)))
+            },
+        )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn apply_hard_range<S>(
         stream: S,
         range: Range<u64>,
@@ -1286,15 +1390,30 @@ impl FilteredReadStream {
     where
         S: Stream<Item = Result<RecordBatch>>,
     {
+        Self::apply_hard_range_with_adaptive(stream, range, None)
+    }
+
+    pub(super) fn apply_hard_range_with_adaptive<S>(
+        stream: S,
+        range: Range<u64>,
+        adaptive: Option<Arc<AdaptiveReadaheadState>>,
+    ) -> impl Stream<Item = Result<RecordBatch>>
+    where
+        S: Stream<Item = Result<RecordBatch>>,
+    {
         let take = range.end.saturating_sub(range.start);
         futures::stream::try_unfold(
-            (take > 0).then_some((Box::pin(stream), range.start, take)),
+            (take > 0).then_some((Box::pin(stream), range.start, take, adaptive)),
             |state| async move {
-                let Some((mut stream, mut remaining_skip, mut remaining_take)) = state else {
+                let Some((mut stream, mut remaining_skip, mut remaining_take, adaptive)) = state
+                else {
                     return Ok(None);
                 };
                 while let Some(batch) = stream.try_next().await? {
                     let rows = batch.num_rows() as u64;
+                    if let Some(adaptive) = &adaptive {
+                        adaptive.record_ordered_matched(rows);
+                    }
                     let skip = remaining_skip.min(rows);
                     remaining_skip -= skip;
                     let take = remaining_take.min(rows - skip);
@@ -1308,8 +1427,12 @@ impl FilteredReadStream {
                     };
                     remaining_take -= take;
                     // Release pending I/O as soon as we yield the final batch.
-                    let next =
-                        (remaining_take > 0).then_some((stream, remaining_skip, remaining_take));
+                    let next = (remaining_take > 0).then_some((
+                        stream,
+                        remaining_skip,
+                        remaining_take,
+                        adaptive,
+                    ));
                     return Ok(Some((batch, next)));
                 }
                 Ok(None)

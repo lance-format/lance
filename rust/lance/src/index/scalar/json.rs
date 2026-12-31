@@ -47,8 +47,10 @@ pub(in crate::index) async fn needs_type_rebuild(
             overlay_sources,
             live.as_ref(),
             RoaringBitmap::new(),
-        )?
+        )
+        .await?
         .training_rows(dataset, fragments)
+        .await?
     };
     let data = scan_training_data(
         dataset,

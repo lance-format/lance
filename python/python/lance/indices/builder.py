@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import math
+import operator
 import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
@@ -532,7 +533,8 @@ class IndicesBuilder:
             return self.dataset.count_rows()
 
         num_rows = 0
-        for fragment_id in fragment_ids:
+        # Native training selects each fragment once, even if two subsets overlap.
+        for fragment_id in dict.fromkeys(map(operator.index, fragment_ids)):
             fragment = self.dataset.get_fragment(fragment_id)
             if fragment is None:
                 raise ValueError(f"Fragment id does not exist: {fragment_id}")

@@ -79,14 +79,35 @@ pub(crate) async fn commit_transaction(
     transaction: &Transaction,
     options: CommitTransactionOptions<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
-    let hook = LanceCommitHook::new(dataset.session.clone()).with_read_dataset(
-        matches!(
-            &transaction.operation,
-            lance_table::transaction::Operation::CreateIndex { .. }
+    commit_transaction_with_local_built(
+        dataset,
+        storage,
+        commit_handler,
+        transaction,
+        options,
+        Vec::new(),
+    )
+    .await
+}
+
+pub(crate) async fn commit_transaction_with_local_built(
+    dataset: &Dataset,
+    storage: &Storage,
+    commit_handler: &dyn CommitHandler,
+    transaction: &Transaction,
+    options: CommitTransactionOptions<'_>,
+    local_built_indices: Vec<lance_table::format::IndexMetadata>,
+) -> Result<(Manifest, ManifestLocation)> {
+    let hook = LanceCommitHook::new(dataset.session.clone())
+        .with_read_dataset(
+            matches!(
+                &transaction.operation,
+                lance_table::transaction::Operation::CreateIndex { .. }
+            )
+            .then(|| Arc::new(dataset.clone())),
+            Some(transaction.read_version),
         )
-        .then(|| Arc::new(dataset.clone())),
-        Some(transaction.read_version),
-    );
+        .with_local_built_indices(local_built_indices);
     Box::pin(runtime::commit_transaction(
         &dataset.table_view().to_table(),
         storage,
