@@ -3168,6 +3168,14 @@ impl DatasetIndexInternalExt for Dataset {
             ))?;
         }
         let live = self.load_fragment_bitmap().await?;
+        if live.len() as usize != self.count_fragments() {
+            let all_fragments = self.load_all_fragments().await?;
+            return Ok(all_fragments
+                .iter()
+                .filter(|f| !total_fragment_bitmap.contains(f.id as u32))
+                .cloned()
+                .collect());
+        }
         let uncovered: Vec<u64> = (live.as_ref() - &total_fragment_bitmap)
             .iter()
             .map(u64::from)
