@@ -123,8 +123,7 @@ fn uncovered_row_count(uncovered_fragments: &[&Fragment], key: &LookupIndex) -> 
 
 /// The live fragments `key`'s index does not cover.
 fn uncovered_fragments(key: &LookupIndex) -> Vec<&Fragment> {
-    key.dataset()
-        .fragments()
+    key.fragments
         .iter()
         .filter(|fragment| !key.coverage.contains(fragment.id as u32))
         .collect()

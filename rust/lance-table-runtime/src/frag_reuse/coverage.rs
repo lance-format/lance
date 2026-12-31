@@ -56,12 +56,8 @@ pub async fn undeferrable_rewrite_segments(
         }
         None => None,
     };
-    let live: RoaringBitmap = dataset
-        .manifest
-        .fragments
-        .iter()
-        .filter_map(|fragment| u32::try_from(fragment.id).ok())
-        .collect();
+    let view = dataset.view();
+    let live = view.load_fragment_bitmap().await?;
     undeferrable_segments_covering(
         dataset,
         stored.iter(),

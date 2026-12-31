@@ -1087,7 +1087,8 @@ impl<'a> TableView<'a> {
     /// Returns `Ok(None)` when `id` is absent. Borrows directly from the loaded
     /// manifest without cloning; legacy manifests with out-of-order or duplicate
     /// fragment IDs follow [`Manifest::find_present_fragment`].
-    pub(crate) async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
+    #[doc(hidden)]
+    pub async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
         Ok(self.find_fragment(id).map(Cow::Borrowed))
     }
 
@@ -1112,6 +1113,12 @@ impl<'a> TableView<'a> {
     #[doc(hidden)]
     pub async fn load_all_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
         Ok(self.manifest.fragments.clone())
+    }
+
+    /// Load the IDs of all fragments in this snapshot.
+    #[doc(hidden)]
+    pub async fn load_fragment_bitmap(&self) -> Result<Cow<'a, RoaringBitmap>> {
+        Ok(self.current_fragment_bitmap())
     }
 
     /// Count live rows in this snapshot.
@@ -2108,6 +2115,29 @@ impl Table {
         self.iter_fragments()
             .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
             .collect()
+    }
+
+    /// Async counterpart to [`Self::get_fragments`].
+    #[doc(hidden)]
+    pub async fn load_file_fragments(&self) -> Result<Vec<FileFragment>> {
+        let fragments = self.view().load_all_fragments().await?;
+        let table = Arc::new(self.clone());
+        Ok(fragments
+            .iter()
+            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
+            .collect())
+    }
+
+    /// Async counterpart to [`Self::get_fragment`].
+    #[doc(hidden)]
+    pub async fn load_file_fragment(&self, id: usize) -> Result<Option<FileFragment>> {
+        let Some(fragment) = self.view().load_fragment(id as u64).await? else {
+            return Ok(None);
+        };
+        Ok(Some(FileFragment::new(
+            Arc::new(self.clone()),
+            fragment.into_owned(),
+        )))
     }
 
     /// Get a readable fragment by its persisted id.

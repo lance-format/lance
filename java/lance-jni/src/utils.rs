@@ -670,16 +670,14 @@ pub fn to_java_map<'local>(
     env: &mut JNIEnv<'local>,
     map: &HashMap<String, String>,
 ) -> Result<JObject<'local>> {
-    let java_map = env.new_object("java/util/HashMap", "()V", &[])?;
-    for (k, v) in map {
-        let jkey = env.new_string(k)?;
-        let jval = env.new_string(v)?;
-        env.call_method(
-            &java_map,
-            "put",
-            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            &[JValue::Object(&jkey), JValue::Object(&jval)],
-        )?;
+    let java_map = cached_object!(env, "java/util/HashMap", "()V", &[])?;
+    if !map.is_empty() {
+        let target = env.get_map(&java_map)?;
+        for (key, value) in map {
+            let key = env.auto_local(env.new_string(key)?);
+            let value = env.auto_local(env.new_string(value)?);
+            target.put(env, &key, &value)?;
+        }
     }
     Ok(java_map)
 }

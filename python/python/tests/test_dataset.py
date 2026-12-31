@@ -5853,6 +5853,22 @@ def test_create_from_commit(tmp_path: Path, as_transaction: bool):
     assert reopened.to_table().equals(table, check_metadata=True)
 
 
+def test_overwrite_rejects_invalid_initial_bases(tmp_path: Path):
+    table = pa.table({"id": [1, 2]})
+    dataset = lance.write_dataset(table, tmp_path)
+    base = lance.DatasetBasePath(str(tmp_path / "base"), id=1)
+    operation = lance.LanceOperation.Overwrite(
+        table.schema, [], initial_bases=[base, "invalid"]
+    )
+
+    with pytest.raises(TypeError, match="DatasetBasePath"):
+        lance.LanceDataset.commit(tmp_path, operation, read_version=dataset.version)
+
+    reopened = lance.dataset(tmp_path, session=lance.Session())
+    assert reopened.version == dataset.version
+    assert reopened.to_table() == table
+
+
 def test_strict_overwrite(tmp_path: Path):
     table = pa.Table.from_pydict({"a": range(100), "b": range(100)})
     base_dir = tmp_path / "test"
@@ -17227,6 +17243,20 @@ def test_overlay_writer_finish_without_writes_returns_none(
     assert _overlay_files_on_disk(base_dir, dataset) == set()
     with pytest.raises(RuntimeError, match="already been finished"):
         writer.finish()
+
+
+def test_overlay_writer_drop_discards_staged_file_when_cancelled(
+    tmp_path: Path, enable_unstable_data_overlay_files
+):
+    dataset = _overlay_writer_dataset(tmp_path)
+    writer = dataset.get_fragment(0).write_overlay(["val"])
+    assert _overlay_files_on_disk(tmp_path, dataset)
+
+    token = lance.CancelToken()
+    token.cancel()
+    with token:
+        del writer
+    assert _overlay_files_on_disk(tmp_path, dataset) == set()
 
 
 def test_overlay_writer_abort_discards_staged_file(

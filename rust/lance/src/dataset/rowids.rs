@@ -7,7 +7,7 @@ mod spill;
 #[cfg(test)]
 mod validate;
 
-use super::Dataset;
+use super::{Dataset, fragment::FileFragment};
 use crate::{Error, Result};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
 use lance_core::utils::address::RowAddress;
@@ -23,6 +23,8 @@ use lance_table::{
         RowIdIndex, RowIdSequence, bitmap_builder, segment::U64Segment, version::SpilledRowLineage,
     },
 };
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 pub use lance_table_runtime::rowids::RowVersionKind;
@@ -597,15 +599,24 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
         .storage
         .io_parallelism()
         .clamp(1, MAX_TRANSLATE_BATCH_FRAGMENTS);
+    let ids: Vec<u64> = addrs.iter().map(|(&id, _)| u64::from(id)).collect();
+    let fragments: HashMap<u32, Cow<'_, Fragment>> = dataset
+        .load_fragments(&ids)
+        .await?
+        .into_iter()
+        .flatten()
+        .map(|fragment| (fragment.id as u32, fragment))
+        .collect();
+    let shared = Arc::new(dataset.clone());
     translate_addr_treemap_with_loader(addrs, max_batch_fragments, |fragment_id| {
-        dataset
-            .get_fragment(fragment_id as usize)
-            .map(|file_fragment| async move {
-                let sequence_fut = load_row_id_sequence(dataset, file_fragment.metadata());
-                let deletion_fut = file_fragment.get_deletion_vector();
-                let (sequence, deletion_vector) = tokio::join!(sequence_fut, deletion_fut);
-                Ok((sequence?, deletion_vector?))
-            })
+        let metadata = fragments.get(&fragment_id)?.as_ref().clone();
+        let file_fragment = FileFragment::new(shared.clone(), metadata);
+        Some(async move {
+            let sequence_fut = load_row_id_sequence(dataset, file_fragment.metadata());
+            let deletion_fut = file_fragment.get_deletion_vector();
+            let (sequence, deletion_vector) = tokio::join!(sequence_fut, deletion_fut);
+            Ok((sequence?, deletion_vector?))
+        })
     })
     .await
 }
@@ -782,10 +793,10 @@ pub async fn row_addrs_to_row_ids(
 
     let mut ids: Vec<Option<u64>> = vec![None; addrs.len()];
     for (fragment_id, mut entries) in entries_by_fragment {
-        let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
+        let Some(fragment) = dataset.load_fragment(u64::from(fragment_id)).await? else {
             continue;
         };
-        let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+        let sequence = load_row_id_sequence(dataset, &fragment).await?;
         entries.sort_unstable_by_key(|&(offset, _)| offset);
         let segments = sequence.segments();
         let mut seg_idx = 0usize;
@@ -954,19 +965,15 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
     // Loaded concurrently (bounded by io_parallelism): on a dataset with many
     // fragments, loading each one's row id sequence and deletion vector in
     // turn serializes IO that has no reason to wait on the last one.
-    let to_load: Vec<_> = fragment_ids
-        .into_iter()
-        .filter_map(|fragment_id| {
-            dataset
-                .get_fragment(fragment_id as usize)
-                .map(|fragment| (fragment_id, fragment))
-        })
-        .collect();
+    let fragment_ids: Vec<u32> = fragment_ids.into_iter().collect();
+    let to_load = dataset
+        .load_file_fragments_by_ids(&fragment_ids, false)
+        .await?;
     let loaded: Vec<_> = futures::stream::iter(to_load)
-        .map(|(fragment_id, fragment)| async move {
+        .map(|fragment| async move {
             let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
             let deletion_vector = fragment.get_deletion_vector().await?;
-            Result::Ok((fragment_id, sequence, deletion_vector))
+            Result::Ok((fragment.id() as u32, sequence, deletion_vector))
         })
         .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_collect()

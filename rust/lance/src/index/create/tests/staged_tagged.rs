@@ -2158,11 +2158,10 @@ async fn upgrade_merge_leaves_the_caught_up_segment_alone() {
     assert_eq!(segments[1].fragment_bitmap, caught_up.fragment_bitmap);
     assert_eq!(segments[1].dataset_version, caught_up.dataset_version);
 
-    // A merge selecting only the trailing segment with nothing unindexed
-    // rewrites nothing.
+    // An append-only optimize with nothing unindexed rewrites nothing.
     let version_before = dataset.manifest.version;
     dataset
-        .optimize_indices(&OptimizeOptions::default())
+        .optimize_indices(&OptimizeOptions::append())
         .await
         .unwrap();
     let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
@@ -2172,6 +2171,21 @@ async fn upgrade_merge_leaves_the_caught_up_segment_alone() {
         segments.iter().map(|s| s.uuid).collect::<Vec<_>>(),
         vec![old.uuid, caught_up.uuid]
     );
+
+    // Default optimize catches up the stale segment through the legacy FRI
+    // while leaving the already caught-up trailing segment untouched.
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(dataset.manifest.version, version_before + 1);
+    let segments = stored_segments(&dataset, "i_idx").await;
+    assert_eq!(segments.len(), 2, "{segments:?}");
+    assert_ne!(segments[0].uuid, old.uuid);
+    assert_eq!(segments[1].uuid, caught_up.uuid);
+    assert_eq!(segments[1].fragment_bitmap, caught_up.fragment_bitmap);
+    assert_eq!(segments[1].dataset_version, caught_up.dataset_version);
 
     // The full merge consumes both: the merged bitmap covers the old
     // segment's live coverage and the caught-up segment's fragments.

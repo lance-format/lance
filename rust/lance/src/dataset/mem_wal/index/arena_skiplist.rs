@@ -59,6 +59,54 @@ const FIRST_CHUNK_SIZE: usize = 4 << 10;
 /// How many times the chunk size doubles before it reaches [`MAX_CHUNK_SIZE`].
 const CHUNK_DOUBLINGS: usize = (MAX_CHUNK_SIZE / FIRST_CHUNK_SIZE).trailing_zeros() as usize;
 
+/// Conservative upper bound on the arena bytes consumed by a single skiplist
+/// node (key header + max-height tower pointers + alignment padding).
+///
+/// The largest built-in key is `IndexKey` (`OrderableScalarValue` + `u64`, ~64 B);
+/// `BytesKey` is 32 B and `FixedKey` is 16 B. With `MAX_HEIGHT = 16` pointers
+/// (128 B) worst-case, 224 B conservatively upper-bounds any node layout.
+const MAX_NODE_BYTES_UPPER_BOUND: usize = 96 + MAX_HEIGHT * size_of::<AtomicPtr<u8>>();
+
+/// Estimate the worst-case bump-arena chunk growth (in bytes) when inserting
+/// `rows` new nodes into an arena that currently owns `existing_allocated_bytes`
+/// of chunks.
+///
+/// Mirrors [`Arena::grow`]'s exact chunk ramp (`FIRST_CHUNK_SIZE << idx.min(CHUNK_DOUBLINGS)`):
+/// reconstructs the current chunk index from `existing_allocated_bytes` and
+/// charges every fresh chunk that could be allocated even if the active chunk
+/// has 0 bytes of free slack remaining.
+pub(crate) fn estimate_arena_growth_bytes(existing_allocated_bytes: usize, rows: usize) -> usize {
+    if rows == 0 {
+        return 0;
+    }
+    // Reconstruct how many chunks have been allocated so far under the exact
+    // geometric ramp `4 KiB, 8 KiB, 16 KiB, ..., 1 MiB, 1 MiB, ...`.
+    let mut covered = 0usize;
+    let mut chunk_idx = 0usize;
+    while covered < existing_allocated_bytes && chunk_idx < CHUNK_DOUBLINGS {
+        let size = FIRST_CHUNK_SIZE << chunk_idx;
+        covered = covered.saturating_add(size);
+        chunk_idx += 1;
+    }
+    if covered < existing_allocated_bytes {
+        let extra = existing_allocated_bytes - covered;
+        chunk_idx = chunk_idx.saturating_add(extra.div_ceil(MAX_CHUNK_SIZE));
+    }
+
+    // Worst-case bytes needed by `rows` nodes assuming the active chunk is
+    // already full (0 bytes of slack).
+    let mut needed = rows.saturating_mul(MAX_NODE_BYTES_UPPER_BOUND);
+    let mut growth = 0usize;
+    while needed > 0 {
+        let chunk_size = FIRST_CHUNK_SIZE << chunk_idx.min(CHUNK_DOUBLINGS);
+        growth = growth.saturating_add(chunk_size);
+        needed = needed.saturating_sub(chunk_size);
+        chunk_idx = chunk_idx.saturating_add(1);
+    }
+    // Account for `Arena::chunks` Vec growth (`(NonNull<u8>, Layout)` = 24 B/chunk).
+    growth.saturating_add(128)
+}
+
 /// Node header. The variable-length forward-pointer tower (`height` slots of
 /// `AtomicPtr<Node<K>>`) is laid out immediately after this header in the same
 /// allocation; see [`tower`]. `#[repr(C)]` fixes the field order so the tower

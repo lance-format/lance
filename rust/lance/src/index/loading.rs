@@ -8,6 +8,7 @@
 
 use super::field_dependencies::input_field_ids;
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
@@ -77,6 +78,7 @@ use crate::index::segment::{
     segment_has_vector_details, unsupported_index_version,
 };
 use crate::index::vector;
+use crate::index::vector::open_timings::OpenReadTimings;
 use crate::index::vector::{
     LogicalVectorIndex,
     ivf::v2::{IVFIndex, IvfOpenContext, IvfStateEntryBox, aux_file_key},
@@ -882,6 +884,7 @@ async fn resolve_query_parsers(
         }
     }
 
+    let live = dataset.load_fragment_bitmap().await?;
     let mut indexed_fields = Vec::with_capacity(pending.len());
     for (position, pending) in pending.into_iter().enumerate() {
         // Domain agreement is a property of the whole logical index. Only
@@ -920,6 +923,17 @@ async fn resolve_query_parsers(
             }
             let mut segment = pending.index.clone();
             segment.fragment_bitmap = Some(coverage);
+            if super::provenance::legacy_row_id_coverage_requires_verification(&segment) {
+                dataset
+                    .apply_legacy_row_id_withdrawals(std::slice::from_mut(&mut segment))
+                    .await?;
+                if segment
+                    .effective_fragment_bitmap(&live)
+                    .is_none_or(|b| b.is_empty())
+                {
+                    continue;
+                }
+            }
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
         } else if dataset.manifest().uses_stable_row_ids()
             && super::provenance::plain_fts_coverage_requires_verification(pending.index)
@@ -955,7 +969,40 @@ async fn resolve_query_parsers(
             dataset
                 .verify_fts_coverage(std::slice::from_mut(&mut segment))
                 .await?;
+            if segment
+                .effective_fragment_bitmap(&live)
+                .is_none_or(|b| b.is_empty())
+            {
+                continue;
+            }
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
+        } else if dataset.manifest().uses_stable_row_ids()
+            && super::provenance::legacy_row_id_coverage_requires_verification(pending.index)
+        {
+            if let Some(filter) = filter
+                && !dataset.index_key_referenced(pending.index, &filter.column_refs())
+            {
+                continue;
+            }
+            if matches!(planning, ScalarIndexPlanning::MetadataOnly) {
+                if super::provenance::legacy_row_id_has_suspect_fragments(dataset, pending.index) {
+                    return Ok(None);
+                }
+                union_fragment_bitmap(fragment_bitmaps, &pending.field_path, pending.index);
+            } else {
+                let mut segment = pending.index.clone();
+                dataset
+                    .apply_legacy_row_id_withdrawals(std::slice::from_mut(&mut segment))
+                    .await?;
+                let Some(coverage) = segment
+                    .effective_fragment_bitmap(&live)
+                    .filter(|b| !b.is_empty())
+                else {
+                    continue;
+                };
+                segment.fragment_bitmap = Some(coverage);
+                union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
+            }
         } else {
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, pending.index);
         }
@@ -1105,6 +1152,8 @@ impl Dataset {
                         IndexDetailsType::from_url(&details.type_url)
                             == Some(IndexDetailsType::Json)
                     })
+                    || (self.manifest.uses_stable_row_ids()
+                        && super::provenance::legacy_row_id_coverage_requires_verification(index))
             })
             .map(|index| &index.name)
             .collect();
@@ -1222,6 +1271,7 @@ impl Dataset {
         // other segments registered under the same name, because a search opens
         // every segment of the name a parser reports and asks all of them.
         let mut pending_parsers = Vec::new();
+        let live = self.load_fragment_bitmap().await?;
         for index in indices {
             if ignored_index_names.contains(&index.name) {
                 continue;
@@ -1245,9 +1295,10 @@ impl Dataset {
 
             // Only include indices with non-empty fragment bitmaps: a search needs a
             // segment that covers a fragment of the dataset.
-            let has_non_empty_bitmap = index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                !bitmap.is_empty() && !(bitmap & self.fragment_bitmap().as_ref()).is_empty()
-            });
+            let has_non_empty_bitmap = index
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|bitmap| !bitmap.is_empty() && !(bitmap & live.as_ref()).is_empty());
 
             // Dependencies and carried columns do not add query inputs.
             if input_fields.is_empty() || !has_non_empty_bitmap {
@@ -2005,6 +2056,11 @@ impl Dataset {
             segment: lance_core::cache::InternalCacheKey::from_bytes(*uuid.as_bytes()),
             version: self.version_id(),
         };
+        // An inspection adds no I/O to the query, so it reports no timings either.
+        let open_timings = metrics
+            .io_stats()
+            .filter(|_| !inspection_only)
+            .map(|io_stats| Arc::new(OpenReadTimings::new(io_stats.recorder())));
         let open_context = IvfOpenContext {
             rabit_scan_factory: self.session.rabit_scan_factory.clone(),
             origin_latency_hint: self.session.index_origin_latency(),
@@ -2018,6 +2074,7 @@ impl Dataset {
             file_owner: (admit_to_cache && index_meta.base_id.is_none()).then_some(owner),
             resident_columns_handle,
             io_stats: metrics.io_stats(),
+            open_timings: open_timings.clone(),
             disable_resident_columns: compatibility_mode || !admit_to_cache,
             validate_quantizer_at_open: compatibility_mode || inspection_only,
         };
@@ -2258,6 +2315,7 @@ impl Dataset {
             let scheduler = scheduler.clone();
             let aux_file = aux_file.clone();
             let read_size = aux_meta_read_size(known_size);
+            let open_timings = open_timings.clone();
             let cached_size = known_size
                 .map(CachedFileSize::new)
                 .unwrap_or_else(CachedFileSize::unknown);
@@ -2265,6 +2323,9 @@ impl Dataset {
                 let mut file_scheduler = scheduler.open_file(&aux_file, &cached_size).await?;
                 if let Some(bytes) = read_size {
                     file_scheduler = file_scheduler.with_metadata_read_size(bytes)?;
+                }
+                if let Some(open_timings) = open_timings {
+                    file_scheduler = file_scheduler.with_io_stats(open_timings);
                 }
                 FileReader::try_open(
                     file_scheduler,
@@ -2284,6 +2345,9 @@ impl Dataset {
                 .await?;
             if let Some(bytes) = index_meta_read_size {
                 file_scheduler = file_scheduler.with_metadata_read_size(bytes)?;
+            }
+            if let Some(open_timings) = &open_timings {
+                file_scheduler = file_scheduler.with_io_stats(open_timings.clone());
             }
             FileReader::try_open_for_dispatch(
                 file_scheduler,
@@ -2358,6 +2422,7 @@ impl Dataset {
             }
         };
 
+        let mut opened_file_type: Option<lance_index::IndexType> = None;
         let result: Result<(Arc<dyn VectorIndex>, Option<IvfStateEntryBox>)> =
             match dispatch_outcome? {
                 OpenedFileReader::V1 {
@@ -2476,6 +2541,9 @@ impl Dataset {
                             .get(INDEX_METADATA_SCHEMA_KEY)
                             .ok_or(Error::index("Index Metadata not found".to_owned()))?,
                     )?;
+                    opened_file_type = Some(
+                        vector::ivf::compatibility::index_type_from_file_metadata(&index_metadata)?,
+                    );
 
                     // Resolve the column name and field
                     let (field_path, field) =
@@ -2683,8 +2751,16 @@ impl Dataset {
                 }
             };
         let (index, ivf_entry) = result?;
+        // Before the index is cached below, where other queries can read it.
+        if let Some(open_timings) = &open_timings {
+            open_timings.close();
+        }
         if inspection_only {
             return Ok(index);
+        }
+        if admit_to_cache && !compatibility_mode {
+            self.cache_vector_file_type(&storage, &index_file, opened_file_type)
+                .await;
         }
         metrics.record_index_load();
         // Attribute the one-time index-open I/O (file footers, IVF centroids,
@@ -3091,11 +3167,24 @@ impl DatasetIndexInternalExt for Dataset {
                 "Please upgrade lance to 0.8+ to use this function".to_string(),
             ))?;
         }
-        Ok(self
-            .fragments()
+        let live = self.load_fragment_bitmap().await?;
+        if live.len() as usize != self.count_fragments() {
+            let all_fragments = self.load_all_fragments().await?;
+            return Ok(all_fragments
+                .iter()
+                .filter(|f| !total_fragment_bitmap.contains(f.id as u32))
+                .cloned()
+                .collect());
+        }
+        let uncovered: Vec<u64> = (live.as_ref() - &total_fragment_bitmap)
             .iter()
-            .filter(|f| !total_fragment_bitmap.contains(f.id as u32))
-            .cloned()
+            .map(u64::from)
+            .collect();
+        let fragments = self.load_fragments(&uncovered).await?;
+        Ok(fragments
+            .into_iter()
+            .flatten()
+            .map(Cow::into_owned)
             .collect())
     }
 
@@ -3103,6 +3192,7 @@ impl DatasetIndexInternalExt for Dataset {
         let indices = self
             .load_indices_with_verified_legacy_json_coverage(name)
             .await?;
+        let all_fragments = self.load_all_fragments().await?;
         indices
             .iter()
             .map(|index| {
@@ -3110,7 +3200,7 @@ impl DatasetIndexInternalExt for Dataset {
                     "Please upgrade lance to 0.8+ to use this function".to_string(),
                 ))?;
                 let mut indexed_frags = Vec::with_capacity(fragment_bitmap.len() as usize);
-                for frag in self.fragments().iter() {
+                for frag in all_fragments.iter() {
                     if fragment_bitmap.contains(frag.id as u32) {
                         indexed_frags.push(frag.clone());
                     }

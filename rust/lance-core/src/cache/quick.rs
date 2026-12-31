@@ -531,7 +531,7 @@ impl QuickCacheBackend {
         let mut displaced = Vec::new();
         let mut resized = Vec::new();
         let mut removals = None;
-        let mut charge_removals = false;
+        let mut priority_handoff = false;
         let mut rejected_as_oversized = false;
         if !guarded && (priority > 0 || self.priority_active.load(Ordering::Acquire)) {
             (displaced, rejected_as_oversized) =
@@ -545,7 +545,6 @@ impl QuickCacheBackend {
                 .admit(key, item.clone(), guard, stale_guard, &mut resized)
             {
                 Ok(summary) => {
-                    removals = Some(summary);
                     #[cfg(test)]
                     if guarded
                         && let Some((target, ready, resume)) = &self.handoff_pause
@@ -555,16 +554,19 @@ impl QuickCacheBackend {
                         resume.wait();
                     }
                     if priority > 0 || self.priority_active.load(Ordering::Acquire) {
+                        priority_handoff = true;
                         (displaced, rejected_as_oversized) =
                             self.admit_priority(*key, item.clone(), priority, generation, guarded);
-                    } else {
-                        charge_removals = true;
+                    }
+                    // A synthetic rejection from shared admission has no displaced values.
+                    if !priority_handoff || !summary.retained.is_empty() {
+                        removals = Some(summary);
                     }
                 }
                 Err(_) => self.metrics.lost_placeholder(),
             }
         }
-        if charge_removals
+        if !priority_handoff
             && let Some(summary) = &removals
             && !summary.retained.is_empty()
         {
@@ -586,8 +588,19 @@ impl QuickCacheBackend {
         if rejected_as_oversized {
             self.metrics.oversized_rejection();
         }
-        if charge_removals && let Some(removals) = removals {
-            removals.finish(&self.metrics, Some((*key, submission_id)));
+        if let Some(mut summary) = removals {
+            // The priority tier accounts for the submission's final disposition.
+            // Quick may have evicted other residents before evicting it too.
+            if priority_handoff
+                && summary
+                    .retained
+                    .iter()
+                    .any(|entry| entry.submission_id == submission_id)
+            {
+                summary.count -= 1;
+                summary.bytes -= quick_cache::Weighter::weight(&EntryWeighter, key, &item) as u128;
+            }
+            summary.finish(&self.metrics, Some((*key, submission_id)));
         }
         drop((resized, displaced));
         // Retain the payload until publication unlocks, even if admission rejects it.
@@ -2071,6 +2084,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guarded_priority_handoff_counts_only_displaced_residents() {
+        let cache = QuickCacheBackend::with_shards(1_000, 2);
+        let keys = keys_in_shard(&cache, 0, 3);
+        // Fill the 500-byte shard with a 460-byte hot entry and a 40-byte
+        // cold entry. The 60-byte load evicts both cold entries (including
+        // itself), but the priority tier can retain the load.
+        cache.insert(&keys[0], Arc::new(1u64), 444, None).await;
+        cache.insert(&keys[1], Arc::new(2u64), 24, None).await;
+        assert!(cache.peek_resident(&keys[1]).await);
+        let codec = CacheCodec::new("test.priority", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(1);
+        cache
+            .get_or_insert(
+                &keys[2],
+                Box::pin(async { Ok((Arc::new(3u64) as CacheEntry, 44)) }),
+                Some(codec),
+            )
+            .await
+            .unwrap();
+
+        assert!(cache.peek_resident(&keys[0]).await);
+        assert!(!cache.peek_resident(&keys[1]).await);
+        assert!(cache.peek_resident(&keys[2]).await);
+        let diagnostics = cache.diagnostics();
+        assert_eq!(diagnostics.size_removals, Some(1));
+        assert_eq!(diagnostics.size_removed_bytes, Some(40));
+    }
+
+    #[tokio::test]
     async fn immediately_evicted_load_is_not_reported_as_oversized() {
         let cache = QuickCacheBackend::with_shard_policy(1_000, QuickCacheShardPolicy::Single);
         let resident = InternalCacheKey::from_bytes([0; 16]);
@@ -2170,6 +2212,14 @@ mod tests {
             cache.diagnostics().oversized_write_rejections,
             Some(u64::from(oversized))
         );
+
+        if priority {
+            // Only a final rejection by the priority tier counts as a removal.
+            assert_eq!(
+                cache.diagnostics().size_removals,
+                Some(u64::from(!resident))
+            );
+        }
 
         cache.insert(&key, value, size_bytes, codec).await;
         assert_eq!(cache.peek_resident(&key).await, resident);
