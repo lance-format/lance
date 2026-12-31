@@ -1369,8 +1369,9 @@ impl Scanner {
     /// Returns `Some(exact_max_row_bytes)` when this scanner's projection is
     /// strictly fixed-width, non-blob, and consists solely of direct
     /// non-fallible column passthroughs, allowing `hydrate_ordered_addrs_with_budget`
-    /// to size the full budget-fitting wave upfront in a single hydration plan
-    /// execution (covering both default V2 `FilteredReadExec` and legacy V1 `TakeExec`).
+    /// to hydrate the full page upfront in `max_batch`-sized waves whenever
+    /// `addrs.len() * exact_max_row_bytes` fits within the remaining `max_page_bytes`
+    /// budget (covering both default V2 `FilteredReadExec` and legacy V1 `TakeExec`).
     fn fixed_width_single_wave_row_bytes(
         &self,
         metric_col_name: Option<&str>,
@@ -3074,8 +3075,14 @@ impl Scanner {
             // excluded row whose non-failing output columns already exceed the remaining budget
             // cleanly truncates the current page instead of failing it.
             let max_batch = self.get_batch_size().max(1);
-            let fixed_single_wave_row_bytes =
-                self.fixed_width_single_wave_row_bytes(metric_col.map(|(name, _)| name))?;
+            let fixed_full_page_fits = self
+                .fixed_width_single_wave_row_bytes(metric_col.map(|(name, _)| name))?
+                .is_some_and(|row_bytes| {
+                    addrs
+                        .len()
+                        .checked_mul(row_bytes)
+                        .is_some_and(|total| total <= budget.saturating_sub(initial_used_bytes))
+                });
             let mut offset = 0usize;
             let mut chunk_cap = if self.has_materialized_blob_projection() {
                 // Known-size direct-column Blob projections were already bounded by
@@ -3092,13 +3099,13 @@ impl Scanner {
                     break;
                 }
                 let remaining = addrs.len() - offset;
-                let chunk_len = if let Some(row_bytes) = fixed_single_wave_row_bytes {
-                    let remaining_budget = budget.saturating_sub(cumulative_bytes);
-                    let fit_rows = remaining_budget
-                        .checked_div(row_bytes)
-                        .map(|rows| rows.max(1))
-                        .unwrap_or(remaining);
-                    remaining.min(fit_rows).min(max_batch).max(1)
+                // Only bypass adaptive probing when the entire page is proven to fit
+                // within `max_page_bytes` at worst-case non-null fixed-width schema size.
+                // Otherwise retain the baseline adaptive ramp (`1, 4, 16, 64, ...`) so
+                // tight budgets and sparse nullable `FixedSizeList` columns never regress
+                // in wave count or retained buffer memory.
+                let chunk_len = if fixed_full_page_fits {
+                    remaining.min(max_batch).max(1)
                 } else {
                     let local_bytes = cumulative_bytes.saturating_sub(initial_used_bytes);
                     let est_remaining_rows = local_bytes
@@ -6089,5 +6096,149 @@ mod tests {
         // Materialized blob projection runs via inspect_blob_page_plan (1 chunk_cap=max_batch)
         // or multi-wave; critically fixed_width_single_wave_row_bytes stayed None.
         assert!(probe.waves.load(AtomicOrdering::Relaxed) >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_fixed_width_nullable_fsl_uses_adaptive_growth_instead_of_single_row_waves() {
+        init_test_clock();
+        use arrow_array::{FixedSizeListArray, Float32Array};
+        use arrow_buffer::NullBuffer;
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        let dim = 1536i32;
+        let fsl_item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", DataType::FixedSizeList(fsl_item.clone(), dim), true),
+        ]));
+        let dir = tempfile::tempdir().unwrap();
+
+        async fn run_case(
+            dir: &tempfile::TempDir,
+            name: &str,
+            schema: &Arc<Schema>,
+            fsl_item: &Arc<Field>,
+            dim: i32,
+            max_page_bytes: usize,
+            nulls: NullBuffer,
+        ) -> (Vec<Option<i32>>, Option<String>, usize) {
+            let num_rows = nulls.len();
+            let uri = dir.path().join(name).to_string_lossy().to_string();
+            let values = Arc::new(Float32Array::from(vec![1.0f32; num_rows * dim as usize]));
+            let fsl = Arc::new(
+                FixedSizeListArray::try_new(fsl_item.clone(), dim, values, Some(nulls)).unwrap(),
+            );
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from((0..num_rows as i32).collect::<Vec<_>>())),
+                    fsl,
+                ],
+            )
+            .unwrap();
+            let ds = Arc::new(
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+                    &uri,
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+
+            let probe = Arc::new(TestHydrationProbe::default());
+            let mut scan = ds.scan();
+            scan.batch_size(1024)
+                .project(&["id", "vec"])
+                .unwrap()
+                .paginate(
+                    PageRequest::new(NonZeroUsize::new(num_rows).unwrap())
+                        .with_max_page_bytes(max_page_bytes),
+                );
+            assert_eq!(
+                scan.fixed_width_single_wave_row_bytes(None).unwrap(),
+                Some(4 + dim as usize * 4)
+            );
+            let (ids, next_token) = TEST_HYDRATION_PROBE
+                .scope(probe.clone(), async {
+                    let mut stream = scan
+                        .try_into_stream_with_metadata(MetadataRequest::new())
+                        .await
+                        .unwrap();
+                    let mut batches = Vec::new();
+                    while let Some(b) = stream.try_next().await.unwrap() {
+                        if b.num_rows() > 0 {
+                            batches.push(b);
+                        }
+                    }
+                    let meta = stream.metadata().unwrap();
+                    (
+                        extract_i32_col(&batches, "id"),
+                        meta.next_page_token.clone(),
+                    )
+                })
+                .await;
+            (ids, next_token, probe.waves.load(AtomicOrdering::Relaxed))
+        }
+
+        // Case 1: All-NULL nullable FixedSizeList<Float32, 1536> with max_page_bytes = 8192
+        // and batch_size >= 1000. Non-null schema width is 6,148 B (total 6.1 MiB > 8 KiB),
+        // whereas `approx_array_value_bytes` charges 4 B/row (all 1,000 rows fit in 4,000 B).
+        // Must take 6 adaptive waves (1, 4, 16, 64, 256, 659), never 1,000 1-row waves.
+        let (all_null_ids, all_null_next, all_null_waves) = run_case(
+            &dir,
+            "nullable_fsl_all_null.lance",
+            &schema,
+            &fsl_item,
+            dim,
+            8192,
+            NullBuffer::new_null(1000),
+        )
+        .await;
+        assert_eq!(all_null_ids, (0..1000i32).map(Some).collect::<Vec<_>>());
+        assert!(all_null_next.is_none());
+        assert_eq!(
+            all_null_waves, 6,
+            "all-NULL FixedSizeList must follow 6 adaptive waves (1, 4, 16, 64, 256, 659)"
+        );
+
+        // Case 2: Mixed NULL/non-null — first 25 rows NULL (4 B each = 100 B), rows 25..100
+        // non-null (6,148 B each). Under max_page_bytes = 8192, wave 0 (1), wave 1 (4),
+        // wave 2 (16), and wave 3 (64 -> stops cleanly at row 26 because 100 + 6148 <= 8192
+        // while 100 + 2*6148 > 8192) must deliver exactly 26 rows in 4 waves with a valid cursor.
+        let validity: Vec<bool> = (0..100usize).map(|i| i >= 25).collect();
+        let (mixed_ids, mixed_next, mixed_waves) = run_case(
+            &dir,
+            "nullable_fsl_mixed.lance",
+            &schema,
+            &fsl_item,
+            dim,
+            8192,
+            NullBuffer::from(validity),
+        )
+        .await;
+        assert_eq!(mixed_ids, (0..26i32).map(Some).collect::<Vec<_>>());
+        assert!(mixed_next.is_some());
+        assert_eq!(mixed_waves, 4);
+
+        // Case 3: Sparse-to-dense-to-sparse band — 1,000 rows with max_page_bytes = 1 MiB
+        // where only rows [400, 570) are non-null (total 830*4 + 170*6148 = 1,048,480 <= 1 MiB).
+        // Because full non-null page (6.15 MiB) does not fit upfront, retaining baseline
+        // adaptive sizing completes in 6 waves (1, 4, 16, 64, 256, 659) instead of falling
+        // into 430 waves after hitting the dense band.
+        let band_validity: Vec<bool> = (0..1000usize).map(|i| (400..570).contains(&i)).collect();
+        let (band_ids, band_next, band_waves) = run_case(
+            &dir,
+            "nullable_fsl_sparse_band.lance",
+            &schema,
+            &fsl_item,
+            dim,
+            1024 * 1024,
+            NullBuffer::from(band_validity),
+        )
+        .await;
+        assert_eq!(band_ids, (0..1000i32).map(Some).collect::<Vec<_>>());
+        assert!(band_next.is_none());
+        assert_eq!(band_waves, 6);
     }
 }
