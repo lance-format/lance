@@ -512,9 +512,10 @@ pub async fn hamming_clustering_for_sample(
 
     // Get total row count
     let total_rows: usize = dataset
-        .get_fragments()
+        .load_all_fragments()
+        .await?
         .iter()
-        .filter_map(|f| f.metadata().physical_rows)
+        .filter_map(|f| f.physical_rows)
         .sum();
 
     let use_sampling = sample_size.is_some_and(|s| s < total_rows);
@@ -638,12 +639,10 @@ pub async fn hamming_clustering_for_range(
     validate_hash_column(column, &field.data_type())?;
 
     // Get the fragment
-    let fragment = dataset.get_fragment(fragment_id).ok_or_else(|| {
-        Error::invalid_input(format!("Fragment with ID {} not found", fragment_id))
-    })?;
-
-    // Get fragment metadata for physical row count
-    let fragment_meta = fragment.metadata().clone();
+    let fragment = dataset.load_fragment(fragment_id as u64).await?;
+    let fragment_meta = fragment
+        .ok_or_else(|| Error::invalid_input(format!("Fragment with ID {} not found", fragment_id)))?
+        .into_owned();
     let physical_rows = fragment_meta
         .physical_rows
         .ok_or_else(|| Error::invalid_input("Fragment has no physical_rows metadata"))?;

@@ -1205,7 +1205,7 @@ impl Dataset {
             .collect())
     }
 
-    async fn load_file_fragments_by_ids(
+    pub(crate) async fn load_file_fragments_by_ids(
         &self,
         fragment_ids: &[u32],
         reject_missing: bool,
