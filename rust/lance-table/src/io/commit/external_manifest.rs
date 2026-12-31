@@ -573,6 +573,45 @@ impl ExternalManifestCommitHandler {
         Ok(location)
     }
 
+    /// Finalize the staging manifest a record points at. Another finalizer may
+    /// have removed it since the record was read, in which case the store now
+    /// names the path to use.
+    async fn finalize_staged_location(
+        &self,
+        base_path: &Path,
+        location: ManifestLocation,
+        naming_scheme: ManifestNamingScheme,
+        storage: &Storage,
+    ) -> Result<ManifestLocation> {
+        let ManifestLocation {
+            version,
+            path,
+            size,
+            identity,
+            ..
+        } = location;
+
+        let size = if let Some(size) = size {
+            size
+        } else {
+            match storage.stat(&path).await {
+                Ok(meta) => meta.size,
+                Err(StorageError::NotFound { .. }) => {
+                    return self
+                        .refresh_staged_location(base_path, version, storage)
+                        .await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        let mut final_location = self
+            .finalize_manifest(base_path, &path, version, size, storage, naming_scheme)
+            .await?;
+        final_location.identity = identity;
+        Ok(final_location)
+    }
+
     /// Recording the staging path in the external store reserves the version
     /// for one immutable manifest. The commit becomes authoritative when those
     /// bytes are materialized at the deterministic final object-store path.
@@ -931,36 +970,10 @@ impl CommitHandler for ExternalManifestCommitHandler {
                         .map(|loc| (loc, None));
                 }
 
-                let ManifestLocation {
-                    version,
-                    path,
-                    size,
-                    naming_scheme,
-                    e_tag: _,
-                    identity,
-                    ..
-                } = location;
-
-                let size = if let Some(size) = size {
-                    size
-                } else {
-                    match storage.stat(&path).await {
-                        Ok(meta) => meta.size,
-                        Err(StorageError::NotFound { .. }) => {
-                            return self
-                                .refresh_staged_location(base_path, version, storage)
-                                .await
-                                .map(|loc| (loc, None));
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                };
-
-                let mut final_location = self
-                    .finalize_manifest(base_path, &path, version, size, storage, naming_scheme)
-                    .await?;
-                final_location.identity = identity;
-                Ok((final_location, None))
+                let naming_scheme = location.naming_scheme;
+                self.finalize_staged_location(base_path, location, naming_scheme, storage)
+                    .await
+                    .map(|loc| (loc, None))
             }
             // Dataset not found in the external store, this could be because the dataset did not
             // use external store for commit before. In this case, we search for the latest manifest
@@ -1000,26 +1013,8 @@ impl CommitHandler for ExternalManifestCommitHandler {
         }
 
         let naming_scheme = detect_naming_scheme_from_path(&location.path)?;
-
-        let size = if let Some(size) = location.size {
-            size
-        } else {
-            let meta = storage.stat(&location.path).await?;
-            meta.size
-        };
-
-        let mut final_location = self
-            .finalize_manifest(
-                base_path,
-                &location.path,
-                version,
-                size,
-                storage,
-                naming_scheme,
-            )
-            .await?;
-        final_location.identity = location.identity;
-        Ok(final_location)
+        self.finalize_staged_location(base_path, location, naming_scheme, storage)
+            .await
     }
 
     async fn resolve_version_location_with_tail(
@@ -1064,26 +1059,9 @@ impl CommitHandler for ExternalManifestCommitHandler {
         }
 
         let naming_scheme = detect_naming_scheme_from_path(&location.path)?;
-
-        let size = if let Some(size) = location.size {
-            size
-        } else {
-            let meta = storage.stat(&location.path).await?;
-            meta.size
-        };
-
-        let mut final_location = self
-            .finalize_manifest(
-                base_path,
-                &location.path,
-                version,
-                size,
-                storage,
-                naming_scheme,
-            )
-            .await?;
-        final_location.identity = location.identity;
-        Ok((final_location, None))
+        self.finalize_staged_location(base_path, location, naming_scheme, storage)
+            .await
+            .map(|loc| (loc, None))
     }
 
     async fn resolve_identity(
@@ -2140,6 +2118,106 @@ mod tests {
             indexed.e_tag, None,
             "the external index must remain independent of physical generations"
         );
+    }
+
+    /// Answers the first lookup with a staging path that another finalizer has
+    /// removed by the time it is read, and later lookups with the final path.
+    #[derive(Debug)]
+    struct FinalizedAfterLookupStore {
+        final_path: Path,
+        size: u64,
+        lookups: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ExternalManifestStore for FinalizedAfterLookupStore {
+        async fn get(&self, _base_uri: &str, _version: u64) -> Result<String> {
+            Ok(if self.lookups.fetch_add(1, Ordering::SeqCst) == 0 {
+                format!("{}-{}", self.final_path, uuid::Uuid::new_v4())
+            } else {
+                self.final_path.to_string()
+            })
+        }
+
+        async fn get_manifest_location(
+            &self,
+            base_uri: &str,
+            version: u64,
+        ) -> Result<ManifestLocation> {
+            let path = self.get(base_uri, version).await?;
+            let mut location = ManifestLocation::from_external_path(version, &path)?;
+            location.size =
+                (location.path.extension() == Some(MANIFEST_EXTENSION)).then_some(self.size);
+            Ok(location)
+        }
+
+        async fn get_latest_version(&self, _base_uri: &str) -> Result<Option<(u64, String)>> {
+            Ok(Some((1, self.final_path.to_string())))
+        }
+
+        async fn get_latest_manifest_location(
+            &self,
+            base_uri: &str,
+        ) -> Result<Option<ManifestLocation>> {
+            self.get_manifest_location(base_uri, 1).await.map(Some)
+        }
+
+        async fn put_if_not_exists(
+            &self,
+            _base_uri: &str,
+            _version: u64,
+            _path: &str,
+            _size: u64,
+            _e_tag: Option<String>,
+        ) -> Result<()> {
+            unreachable!("resolving a registered version does not reserve it")
+        }
+
+        async fn put_if_exists(
+            &self,
+            _base_uri: &str,
+            _version: u64,
+            _path: &str,
+            _size: u64,
+            _e_tag: Option<String>,
+        ) -> Result<()> {
+            unreachable!("there is no staging manifest left to finalize")
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_resolve_when_staging_is_finalized_after_lookup(
+        #[values("latest", "version", "version_with_tail")] resolve: &str,
+    ) {
+        let storage = Storage::memory();
+        let base = Path::from("dataset");
+        let final_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
+        let manifest_bytes = Bytes::from_static(b"immutable manifest bytes");
+        storage
+            .put_payload(&final_path, manifest_bytes.clone().into())
+            .await
+            .unwrap();
+        let handler = ExternalManifestCommitHandler {
+            external_manifest_store: Arc::new(FinalizedAfterLookupStore {
+                final_path: final_path.clone(),
+                size: manifest_bytes.len() as u64,
+                lookups: AtomicUsize::new(0),
+            }),
+        };
+
+        let location = match resolve {
+            "latest" => handler.resolve_latest_location(&base, &storage).await,
+            "version" => handler.resolve_version_location(&base, 1, &storage).await,
+            _ => handler
+                .resolve_version_location_with_tail(&base, 1, &storage, true)
+                .await
+                .map(|(location, _)| location),
+        }
+        .unwrap();
+
+        assert_eq!(location.version, 1);
+        assert_eq!(location.path, final_path);
     }
 
     #[tokio::test]
