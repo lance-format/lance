@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::batch::{Encoder, JavaRecord};
+use crate::batch::{EncodeResult, Encoder, JavaRecord};
 use arrow::array::{RecordBatch, RecordBatchIterator, StructArray};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi_and_data_type};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
@@ -849,30 +849,30 @@ impl IntoJava for &FragmentUpdateResult {
 
 impl JavaRecord for &DataFile {
     const CLASS: &'static str = DATA_FILE_CLASS;
-    fn write(self, out: &mut Encoder) -> Result<()> {
+    fn write(self, out: &mut Encoder) -> EncodeResult {
         out.string(&self.path)?;
         out.ints(&self.fields)?;
         out.ints(&self.column_indices)?;
-        out.int(self.file_major_version as i32);
-        out.int(self.file_minor_version as i32);
-        out.optional_long(self.file_size_bytes.get().map(|v| u64::from(v) as i64));
-        out.optional_int(self.base_id.map(|v| v as i32));
-        out.optional_long(self.file_metadata_size_bytes.map(|size| size.get() as i64));
+        out.int(self.file_major_version as i32)?;
+        out.int(self.file_minor_version as i32)?;
+        out.optional_long(self.file_size_bytes.get().map(|v| u64::from(v) as i64))?;
+        out.optional_int(self.base_id.map(|v| v as i32))?;
+        out.optional_long(self.file_metadata_size_bytes.map(|size| size.get() as i64))?;
         Ok(())
     }
 }
 
 impl JavaRecord for &DeletionFile {
     const CLASS: &'static str = DELETE_FILE_CLASS;
-    fn write(self, out: &mut Encoder) -> Result<()> {
-        out.long(self.id as i64);
-        out.long(self.read_version as i64);
-        out.optional_long(self.num_deleted_rows.map(|v| v as i64));
+    fn write(self, out: &mut Encoder) -> EncodeResult {
+        out.long(self.id as i64)?;
+        out.long(self.read_version as i64)?;
+        out.optional_long(self.num_deleted_rows.map(|v| v as i64))?;
         out.string(match self.file_type {
             DeletionFileType::Array => "ARRAY",
             DeletionFileType::Bitmap => "BITMAP",
         })?;
-        out.optional_int(self.base_id.map(|v| v as i32));
+        out.optional_int(self.base_id.map(|v| v as i32))?;
         out.bytes(self.inline.as_deref())?;
         out.optional_string(self.path.as_deref())
     }
@@ -880,35 +880,31 @@ impl JavaRecord for &DeletionFile {
 
 impl JavaRecord for &RowIdMeta {
     const CLASS: &'static str = ROW_ID_META_CLASS;
-    fn write(self, out: &mut Encoder) -> Result<()> {
-        out.string(&serde_json::to_string(self)?)
+    fn write(self, out: &mut Encoder) -> EncodeResult {
+        out.json(self)
     }
 }
 
 impl JavaRecord for &RowDatasetVersionMeta {
     const CLASS: &'static str = VERSION_META_CLASS;
-    fn write(self, out: &mut Encoder) -> Result<()> {
-        out.string(&serde_json::to_string(self)?)
+    fn write(self, out: &mut Encoder) -> EncodeResult {
+        out.json(self)
     }
 }
 
 impl JavaRecord for &Fragment {
     const CLASS: &'static str = FRAGMENT_METADATA_CLASS;
-    fn write(self, out: &mut Encoder) -> Result<()> {
-        out.int(self.id as i32);
+    fn write(self, out: &mut Encoder) -> EncodeResult {
+        out.int(self.id as i32)?;
         out.list(&self.files)?;
-        out.optional_long(self.physical_rows.map(|v| v as i64));
+        out.optional_long(self.physical_rows.map(|v| v as i64))?;
         out.record(self.deletion_file.as_ref())?;
         out.record(self.row_id_meta.as_ref())?;
         out.record(self.created_at_version_meta.as_ref())?;
         out.record(self.last_updated_at_version_meta.as_ref())?;
         out.list(self.referenced_lance_files())?;
-        out.optional_long(self.clustering_id.map(i64::from));
-        out.size(self.metadata.len())?;
-        for (key, value) in &self.metadata {
-            out.string(key)?;
-            out.string(value)?;
-        }
+        out.optional_long(self.clustering_id.map(i64::from))?;
+        out.metadata(&self.metadata)?;
         out.list(&self.overlays)
     }
 }

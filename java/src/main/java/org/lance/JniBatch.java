@@ -134,23 +134,47 @@ final class JniBatch {
         }
       };
 
+  private static final int REFERENCE = -2;
   private final ByteBuffer input;
+  private final Object[] references;
 
-  private JniBatch(byte[] bytes) {
+  private JniBatch(byte[] bytes, Object[] references) {
     input = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+    this.references = references;
   }
 
-  static Object read(Class<?> type, byte[] bytes) throws Throwable {
-    JniBatch batch = new JniBatch(bytes);
-    Object result = READERS.get(type).invokeExact(batch);
+  // A null target requests one object. Nested collections append directly to
+  // their final destination, just like the outer list.
+  @SuppressWarnings("unchecked")
+  static Object decode(Class<?> type, byte[] bytes, int count, Object target, Object[] references)
+      throws Throwable {
+    JniBatch batch = new JniBatch(bytes, references);
+    Object result = null;
+    if (target == null) {
+      if (count != 1) {
+        throw new IllegalArgumentException("Expected one JNI record");
+      }
+      result = READERS.get(type).invokeExact(batch);
+    } else if (type == Map.class) {
+      batch.readEntries((Map<String, String>) target, count);
+    } else {
+      MethodHandle reader =
+          type == byte[].class ? reader("bytes", byte[].class).asType(READER) : READERS.get(type);
+      batch.readItems(reader, batch.checkedLength(count, 1), (List<Object>) target);
+    }
     batch.checkEnd();
     return result;
   }
 
-  static void append(Class<?> type, byte[] bytes, int count, List<Object> result) throws Throwable {
-    JniBatch batch = new JniBatch(bytes);
-    batch.readItems(READERS.get(type), batch.checkedLength(count, 1), result);
-    batch.checkEnd();
+  private <T> T reference(Class<T> type) {
+    int index = integer();
+    if (references == null
+        || index < 0
+        || index >= references.length
+        || !type.isInstance(references[index])) {
+      throw new IllegalArgumentException("Invalid JNI field reference " + index);
+    }
+    return type.cast(references[index]);
   }
 
   private void checkEnd() {
@@ -263,8 +287,11 @@ final class JniBatch {
     }
   }
 
+  @SuppressWarnings("unchecked")
   private List<Object> list(MethodHandle reader) throws Throwable {
-    int count = checkedLength(integer(), 1);
+    int count = integer();
+    if (count == REFERENCE) return reference(List.class);
+    checkedLength(count, 1);
     List<Object> result = new ArrayList<>(count);
     readItems(reader, count, result);
     return result;
@@ -278,7 +305,9 @@ final class JniBatch {
   }
 
   private int[] integers() {
-    int[] values = new int[checkedLength(integer(), Integer.BYTES)];
+    int n = integer();
+    if (n == REFERENCE) return reference(int[].class);
+    int[] values = new int[checkedLength(n, Integer.BYTES)];
     for (int i = 0; i < values.length; i++) {
       values[i] = integer();
     }
@@ -287,6 +316,7 @@ final class JniBatch {
 
   private String string() {
     int n = integer();
+    if (n == REFERENCE) return reference(String.class);
     if (n == -1) return null;
     checkedLength(n, 1);
     int start = input.position();
@@ -300,18 +330,26 @@ final class JniBatch {
 
   private byte[] bytes() {
     int n = integer();
+    if (n == REFERENCE) return reference(byte[].class);
     if (n == -1) return null;
     byte[] bytes = new byte[checkedLength(n, 1)];
     input.get(bytes);
     return bytes;
   }
 
+  @SuppressWarnings("unchecked")
   private Map<String, String> metadata() {
-    int count = checkedLength(integer(), 8);
+    int count = integer();
+    if (count == REFERENCE) return reference(Map.class);
     Map<String, String> values = new HashMap<>();
+    readEntries(values, count);
+    return values;
+  }
+
+  private void readEntries(Map<String, String> values, int count) {
+    checkedLength(count, 8);
     for (int i = 0; i < count; i++) {
       values.put(string(), string());
     }
-    return values;
   }
 }

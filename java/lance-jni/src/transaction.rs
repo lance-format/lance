@@ -3,7 +3,7 @@
 
 use crate::Error;
 use crate::JNIEnvExt;
-use crate::batch::{Encoder, JavaRecord};
+use crate::batch::{EncodeResult, Encoder, JavaRecord};
 use crate::block_on;
 use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
@@ -132,14 +132,14 @@ fn export_unsigned_longs<'a>(
 
 impl JavaRecord for &IndexFile {
     const CLASS: &'static str = "org/lance/index/IndexFile";
-    fn write(self, out: &mut Encoder) -> Result<()> {
+    fn write(self, out: &mut Encoder) -> EncodeResult {
         out.string(&self.path)?;
-        out.long(u64_to_jlong("newIndexFiles.sizeBytes", self.size_bytes)?);
+        out.long(u64_to_jlong("newIndexFiles.sizeBytes", self.size_bytes)?)?;
         out.optional_long(
             self.file_metadata_size_bytes
                 .map(|size| u64_to_jlong("newIndexFiles.fileMetadataSizeBytes", size.get()))
                 .transpose()?,
-        );
+        )?;
         Ok(())
     }
 }
@@ -225,7 +225,7 @@ fn export_compacted_sstables<'a>(
 
 impl JavaRecord for &RewriteGroup {
     const CLASS: &'static str = "org/lance/operation/RewriteGroup";
-    fn write(self, out: &mut Encoder) -> Result<()> {
+    fn write(self, out: &mut Encoder) -> EncodeResult {
         out.list(&self.old_fragments)?;
         out.list(&self.new_fragments)
     }
@@ -265,8 +265,8 @@ impl IntoJava for &RewrittenIndex {
 
 impl JavaRecord for &DataReplacementGroup {
     const CLASS: &'static str = "org/lance/operation/DataReplacement$DataReplacementGroup";
-    fn write(self, out: &mut Encoder) -> Result<()> {
-        out.long(u64_to_jlong("dataReplacement.fragmentId", self.0)?);
+    fn write(self, out: &mut Encoder) -> EncodeResult {
+        out.long(u64_to_jlong("dataReplacement.fragmentId", self.0)?)?;
         out.record(Some(&self.1))
     }
 }
@@ -482,40 +482,35 @@ fn key_existence_filter_from_java(
     Ok(KeyExistenceFilter { field_ids, filter })
 }
 
-fn serialize_bitmap(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(bitmap.serialized_size());
-    bitmap.serialize_into(&mut bytes).map_err(|e| {
-        Error::runtime_error(format!("failed to serialize overlay coverage bitmap: {e}"))
-    })?;
-    Ok(bytes)
+impl JavaRecord for &RoaringBitmap {
+    const CLASS: &'static str = "[B";
+    fn write(self, out: &mut Encoder) -> EncodeResult {
+        out.write_bytes(self.serialized_size(), |writer| self.serialize_into(writer))
+    }
 }
 
 impl JavaRecord for &DataOverlayFile {
     const CLASS: &'static str = "org/lance/operation/DataOverlay$DataOverlayFile";
-    fn write(self, out: &mut Encoder) -> Result<()> {
+    fn write(self, out: &mut Encoder) -> EncodeResult {
         out.record(Some(&self.data_file))?;
         out.record(Some(&self.coverage))?;
         out.long(u64_to_jlong(
             "dataOverlay.committedVersion",
             self.committed_version,
-        )?);
+        )?)?;
         Ok(())
     }
 }
 
 impl JavaRecord for &OverlayCoverage {
     const CLASS: &'static str = "org/lance/operation/DataOverlay$OverlayCoverage";
-    fn write(self, out: &mut Encoder) -> Result<()> {
+    fn write(self, out: &mut Encoder) -> EncodeResult {
         let (shared, bitmaps) = match self {
             OverlayCoverage::Shared(bitmap) => (true, std::slice::from_ref(bitmap)),
             OverlayCoverage::PerField(bitmaps) => (false, bitmaps.as_slice()),
         };
-        out.boolean(shared);
-        out.size(bitmaps.len())?;
-        for bitmap in bitmaps {
-            out.bytes(Some(&serialize_bitmap(bitmap)?))?;
-        }
-        Ok(())
+        out.boolean(shared)?;
+        out.list(bitmaps.iter().map(|bitmap| bitmap.as_ref()))
     }
 }
 

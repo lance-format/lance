@@ -44,7 +44,8 @@ class JniBatchTest {
   @Test
   void testUnregisteredConstructorIsNotInferred() {
     assertThrows(
-        IllegalArgumentException.class, () -> JniBatch.read(Unregistered.class, new byte[4]));
+        IllegalArgumentException.class,
+        () -> JniBatch.decode(Unregistered.class, new byte[4], 1, null, null));
   }
 
   @Test
@@ -55,7 +56,7 @@ class JniBatchTest {
     bytes.putInt(name.length).put(name).putLong(Long.MAX_VALUE).put((byte) 1).putLong(42);
     bytes.putInt(0).putLong(0).put((byte) 0);
     List<Object> results = new ArrayList<>();
-    JniBatch.append(IndexFile.class, bytes.array(), 2, results);
+    JniBatch.decode(IndexFile.class, bytes.array(), 2, results, null);
     assertEquals(List.of(new IndexFile(path, Long.MAX_VALUE, 42L), new IndexFile("", 0)), results);
   }
 
@@ -82,7 +83,8 @@ class JniBatchTest {
       Method read =
           loader
               .loadClass(JniBatch.class.getName())
-              .getDeclaredMethod("read", Class.class, byte[].class);
+              .getDeclaredMethod(
+                  "decode", Class.class, byte[].class, int.class, Object.class, Object[].class);
       read.setAccessible(true);
       ByteBuffer data = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
       data.putInt(42).putInt(0).put((byte) 1).putLong(32); // id, files, physical rows
@@ -91,17 +93,34 @@ class JniBatchTest {
           .put((byte) 0); // four absent records, referenced files, clustering id
       data.putInt(1).putInt(1).put((byte) 'k').putInt(1).put((byte) 'v');
       data.putInt(0); // overlays
-      Object result = read.invoke(null, fragment, data.array());
+      Object result = read.invoke(null, fragment, data.array(), 1, null, null);
       assertEquals(Map.of("k", "v"), fragment.getMethod("getMetadata").invoke(result));
       assertEquals(List.of(), fragment.getMethod("getFiles").invoke(result));
     }
   }
 
   @Test
+  void testExternalFieldReference() throws Throwable {
+    ByteBuffer bytes = ByteBuffer.allocate(17).order(ByteOrder.LITTLE_ENDIAN);
+    bytes.putInt(-2).putInt(0).putLong(25).put((byte) 0);
+    assertEquals(
+        new IndexFile("file", 25),
+        JniBatch.decode(IndexFile.class, bytes.array(), 1, null, new Object[] {"file"}));
+    for (Object[] invalid : List.of(new Object[0], new Object[] {1}, new Object[] {null})) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> JniBatch.decode(IndexFile.class, bytes.array(), 1, null, invalid));
+    }
+  }
+
+  @Test
   void testInvalidBatch() {
     assertThrows(
-        IllegalArgumentException.class, () -> JniBatch.read(IndexFile.class, new byte[14]));
+        IllegalArgumentException.class,
+        () -> JniBatch.decode(IndexFile.class, new byte[14], 1, null, null));
     byte[] oversized = {127, 0, 0, 0};
-    assertThrows(IllegalArgumentException.class, () -> JniBatch.read(IndexFile.class, oversized));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> JniBatch.decode(IndexFile.class, oversized, 1, null, null));
   }
 }
