@@ -58,6 +58,7 @@ impl PreFilter for MaskFilter {
 }
 
 #[rstest::rstest]
+#[case::empty(0, false)]
 #[case::sparse(1, false)]
 #[case::broad(32, false)]
 #[case::translated(32, true)]
@@ -159,12 +160,13 @@ async fn test_prefilter_skips_excluded_partition_postings(
         .unwrap(),
     );
     assert_eq!(counter.posting_rows_read(), 0);
+    let prefilter = Arc::new(MaskFilter(mask));
     let actual = index
         .bm25_search_prepared_documents(
-            prepared,
-            params,
+            prepared.clone(),
+            params.clone(),
             Operator::Or,
-            Arc::new(MaskFilter(mask)),
+            prefilter.clone(),
             Arc::new(NoOpMetricsCollector),
         )
         .await
@@ -175,6 +177,30 @@ async fn test_prefilter_skips_excluded_partition_postings(
         .collect::<Vec<_>>();
     actual.sort_unstable();
     assert_eq!(actual, expected);
+    // The ranked path schedules its own waves and breaks ties by address.
+    expected.sort_unstable_by(|a, b| {
+        f32::from_bits(b.1)
+            .total_cmp(&f32::from_bits(a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let ranked = index
+        .bm25_search_prepared_after(
+            prepared,
+            params,
+            Operator::Or,
+            prefilter,
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(row, score)| (row, score.to_bits()))
+        .collect::<Vec<_>>();
+    assert_eq!(ranked, expected);
     assert_eq!(
         counter.posting_rows_read(),
         0,

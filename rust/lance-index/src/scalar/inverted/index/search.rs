@@ -1979,6 +1979,12 @@ impl InvertedIndex {
         if searched_partitions.is_empty() {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
         }
+        // The mask is shared across all waves. Counting a partial allow list
+        // visits every fragment, including those outside a partition's hull.
+        let mask_len = mask.max_len();
+        if mask_len == Some(0) {
+            return Ok(FtsSearchResults::unaccounted(Vec::new()));
+        }
         let partition_waves = if let Some(cursor) = after
             && cursor_tie_domain_is_row_addr
             && searched_partitions.len() > 1
@@ -2070,9 +2076,6 @@ impl InvertedIndex {
                                         "modern index contains legacy partition documents",
                                     )
                                 })?;
-                                if mask.max_len() == Some(0) {
-                                    return Result::Ok(None);
-                                }
                                 if let (Some(cursor), Some(shared_kth)) =
                                     (after, cursor_tie_kth.as_ref())
                                     && cursor_hull_pruned(
@@ -2087,7 +2090,7 @@ impl InvertedIndex {
                                 // without a retained reverse-lookup permutation.
                                 let materialize_selected = !strict
                                     && operator == Operator::Or
-                                    && mask.max_len().is_some_and(|selected| {
+                                    && mask_len.is_some_and(|selected| {
                                         u128::from(selected).saturating_mul(100)
                                             <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
                                                 .saturating_mul(documents.len() as u128)
@@ -3438,6 +3441,11 @@ impl InvertedIndex {
         if searched_partitions.is_empty() {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
         }
+        // Count the shared allow list once, after ruling out missing terms.
+        let mask_len = mask.max_len();
+        if mask_len == Some(0) {
+            return Ok(FtsSearchResults::unaccounted(Vec::new()));
+        }
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
         let io_parallelism = self.live_store()?.io_parallelism();
@@ -3477,12 +3485,9 @@ impl InvertedIndex {
                             let documents = part.docs.modern().ok_or_else(|| {
                                 Error::internal("modern index contains legacy partition documents")
                             })?;
-                            if mask.max_len() == Some(0) {
-                                return Result::Ok(None);
-                            }
                             let materialize_selected = !strict
                                 && operator == Operator::Or
-                                && mask.max_len().is_some_and(|selected| {
+                                && mask_len.is_some_and(|selected| {
                                     u128::from(selected).saturating_mul(100)
                                         <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
                                             .saturating_mul(documents.len() as u128)

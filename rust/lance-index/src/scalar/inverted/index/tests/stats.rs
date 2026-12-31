@@ -142,7 +142,8 @@ impl DeepSizeOf for CountingStore {
 #[async_trait]
 impl IndexStore for CountingStore {
     fn as_any(&self) -> &dyn std::any::Any {
-        self
+        // Dictionary size bounds are read from the underlying LanceIndexStore.
+        self.inner.as_any()
     }
     fn clone_arc(&self) -> Arc<dyn IndexStore> {
         Arc::new(Self {
@@ -760,6 +761,16 @@ async fn test_bm25_stats_for_terms_is_lazy(#[case] num_tokens: usize) {
         !index.partitions[0].inverted_list.is_legacy_layout(),
         "this test only proves the lazy path for v2 indexes",
     );
+
+    // Exercise strict dictionary admission even on hosts without a cgroup limit.
+    InvertedIndex::load_with_dictionary_budget_for_test(
+        index.live_store().unwrap().clone(),
+        &LanceCache::no_cache(),
+        64 << 20,
+        true,
+    )
+    .await
+    .expect("the posting counter must preserve dictionary size metadata");
 
     // Opening the partition must not pull anything from the posting file.
     // Pre-fix, `PostingListReader::try_new` issued one read_range here for

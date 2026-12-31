@@ -2181,25 +2181,8 @@ impl DocVisibility {
         let Some((minimum, maximum)) = *hull else {
             return Ok(false);
         };
-        Ok(allowed.iter().any(|(&key, selection)| {
-            // These are numeric buckets for both stable IDs and physical
-            // addresses; no physical-fragment ownership is assumed here.
-            let bucket_start = u64::from(RowAddress::new_from_parts(key, 0));
-            let bucket_end = u64::from(RowAddress::new_from_parts(key, u32::MAX));
-            if bucket_end < minimum || bucket_start > maximum {
-                return false;
-            }
-            match selection {
-                RowAddrSelection::Full => true,
-                RowAddrSelection::Partial(rows) => rows
-                    .range(
-                        (minimum.max(bucket_start) - bucket_start) as u32
-                            ..=(maximum.min(bucket_end) - bucket_start) as u32,
-                    )
-                    .next()
-                    .is_some(),
-            }
-        }))
+        // The hull is a numeric interval for both stable IDs and addresses.
+        Ok(allowed.intersects_range(minimum..=maximum))
     }
 
     pub(crate) fn iter(&self) -> Option<impl Iterator<Item = DocId> + '_> {
@@ -4577,7 +4560,10 @@ impl PartitionDocuments {
         reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
         pinned_lookup: Option<Arc<AddressDocIdLookup>>,
     ) -> Result<DocVisibility> {
-        if mask.max_len() == Some(0) {
+        if mask
+            .allow_list()
+            .is_some_and(|rows| !rows.intersects_range(..))
+        {
             return Ok(DocVisibility::Selected(Arc::new(RoaringBitmap::new())));
         }
         if mask.is_select_all() {
@@ -4610,7 +4596,10 @@ impl PartitionDocuments {
         mask: Arc<RowAddrMask>,
         materialize_selected: bool,
     ) -> Option<DocVisibility> {
-        if mask.max_len() == Some(0) {
+        if mask
+            .allow_list()
+            .is_some_and(|rows| !rows.intersects_range(..))
+        {
             return Some(DocVisibility::Selected(Arc::new(RoaringBitmap::new())));
         }
         if mask.is_select_all() && self.remapper.is_none() && self.batch_remapper.is_none() {
@@ -6178,6 +6167,8 @@ mod tests {
     #[case::other_bucket(vec![30, 10], vec![], Some(1), false)]
     #[case::cross_bucket(vec![(1 << 32) + 10, (1 << 32) - 10], vec![1 << 32], None, true)]
     #[case::cross_bucket_miss(vec![(1 << 32) + 10, (1 << 32) - 10], vec![(1 << 32) + 11], None, false)]
+    #[case::interior_bucket(vec![20, 3 << 32], vec![0, 5, (1 << 32) + 2], None, true)]
+    #[case::skip_prefix(vec![3 << 32, (3 << 32) + 10], vec![0, 1 << 32, (3 << 32) + 11], None, false)]
     #[case::last_bucket(vec![u64::MAX - 1], vec![], Some(u32::MAX), true)]
     #[tokio::test]
     async fn visibility_bounds_are_conservative(
