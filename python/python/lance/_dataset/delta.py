@@ -116,6 +116,29 @@ class DatasetDelta:
         """
         return self._delta.get_deleted_row_ids()
 
+    def get_deleted_rows(
+        self, columns: list[str] | None = None
+    ) -> pa.RecordBatchReader:
+        """
+        Stream the deleted rows as of the begin version.
+
+        Pass user column names, e.g. ``delta.get_deleted_rows(columns=["id"])``,
+        to read those columns in the requested order from the begin snapshot.
+        The default, ``None``, reads all user columns. The reader always appends
+        ``_rowid``, ``_row_created_at_version``, and
+        ``_row_last_updated_at_version`` from the begin snapshot. Pass
+        ``columns=[]`` for just these columns.
+
+        The deleted values are no longer in the end snapshot, so the begin
+        version must still be retained while the reader is consumed. Requires
+        stable row ids. Raises ``ValueError`` when creating the reader if a
+        column is unknown in the begin snapshot or the range is invalid.
+
+        The row ids match those from :meth:`get_deleted_row_ids`; output order
+        is not guaranteed.
+        """
+        return self._delta.get_deleted_rows(columns=columns)
+
 
 class _DatasetDeltaBuilder:
     """Internal builder for :class:`DatasetDelta`.

@@ -255,6 +255,7 @@ def test_delta_validation_errors():
         "get_inserted_rows",
         "get_updated_rows",
         "get_deleted_row_ids",
+        "get_deleted_rows",
     ],
 )
 @pytest.mark.parametrize("begin_version", [2, 3], ids=["existing", "missing"])
@@ -340,6 +341,142 @@ def test_delta_get_deleted_row_ids():
         deleted.extend(batch.column("_rowid").to_pylist())
 
     assert sorted(deleted) == sorted([row_ids[1], row_ids[2]])
+
+
+def test_delta_get_deleted_rows_reads_begin_snapshot(tmp_path):
+    payload_size = 2 * 1024 * 1024
+    random_bytes = random.Random(42)
+    ds = write_dataset(
+        pa.table(
+            {
+                "id": pa.array([1, 2, 3, 4], type=pa.int32()),
+                "val": pa.array([10, 10, 10, None], type=pa.int32()),
+                "payload": [
+                    random_bytes.randbytes(payload_size),
+                    b"b",
+                    b"c",
+                    b"d",
+                ],
+            }
+        ),
+        tmp_path,
+        enable_stable_row_ids=True,
+        max_rows_per_file=1,
+    )
+    ds.update({"val": "11"}, where="id = 2")
+    ds.delete("id IN (2, 4)")
+
+    system = ["_rowid", "_row_created_at_version", "_row_last_updated_at_version"]
+    delta = ds.delta(begin_version=1, end_version=3)
+    full = delta.get_deleted_rows().read_all().sort_by("_rowid")
+    assert full.column_names == ["id", "val", "payload", *system]
+    assert full["id"].to_pylist() == [2, 4]
+    assert full["val"].to_pylist() == [10, None]
+    assert full["_rowid"].to_pylist() == sorted(
+        delta.get_deleted_row_ids().read_all().column("_rowid").to_pylist()
+    )
+    assert full["_row_created_at_version"].to_pylist() == [1, 1]
+    assert full["_row_last_updated_at_version"].to_pylist() == [1, 1]
+
+    # The begin snapshot is resolved per range, so an update inside the range
+    # is visible when the range starts after it.
+    later = (
+        ds.delta(begin_version=2, end_version=3)
+        .get_deleted_rows(columns=["id", "val"])
+        .read_all()
+        .sort_by("_rowid")
+    )
+    assert later.column_names == ["id", "val", *system]
+    assert later["id"].to_pylist() == [2, 4]
+    assert later["val"].to_pylist() == [11, None]
+
+    assert (
+        delta.get_deleted_rows(columns=[])
+        .read_all()
+        .sort_by("_rowid")
+        .equals(full.select(system))
+    )
+    reordered = (
+        delta.get_deleted_rows(columns=["val", "id"]).read_all().sort_by("_rowid")
+    )
+    assert reordered.equals(full.select(["val", "id", *system]))
+    assert (
+        delta.get_deleted_rows(columns=None).read_all().sort_by("_rowid").equals(full)
+    )
+
+    # A projection reads only the requested columns from the begin snapshot.
+    ds.io_stats_incremental()
+    projected = delta.get_deleted_rows(columns=["payload"]).read_all()
+    projected_bytes = ds.io_stats_incremental().read_bytes
+    assert projected.num_rows == 2
+    assert projected_bytes < payload_size // 2, projected_bytes
+
+    # Resolve projected columns against the begin snapshot even after a schema
+    # change at the end snapshot.
+    ds.drop_columns(["val"])
+    historical = ds.delta(begin_version=1, end_version=3)
+    assert (
+        historical.get_deleted_rows(columns=["val"])
+        .read_all()
+        .sort_by("_rowid")
+        .equals(full.select(["val", *system]))
+    )
+    ds.add_columns({"tag": "id * 2"})
+    with pytest.raises(
+        ValueError, match=r"Column 'tag' not found in dataset version 1"
+    ):
+        ds.delta(begin_version=1, end_version=3).get_deleted_rows(columns=["tag"])
+
+    # Reading a cleaned-up begin version fails exactly like the id reader.
+    ds.cleanup_old_versions(retain_versions=1)
+    with pytest.raises(Exception) as id_error:
+        ds.delta(begin_version=1, end_version=3).get_deleted_row_ids().read_all()
+    with pytest.raises(type(id_error.value)):
+        ds.delta(begin_version=1, end_version=3).get_deleted_rows(
+            columns=["id"]
+        ).read_all()
+
+
+def test_delta_deleted_rows_take_is_scoped_to_affected_fragments(tmp_path):
+    # A cold poll for one deleted row must not load every begin fragment's
+    # row-id lineage. Spilled sequences make the reads observable; growing the
+    # untouched fragments while keeping the delete fixed keeps them comparable.
+    overheads = []
+    for n in (2, 16, 64):
+        path = tmp_path / f"sparse_{n}"
+        ds = write_dataset(
+            pa.table({"id": list(range(n * 8)), "value": ["value"] * (n * 8)}),
+            path,
+            enable_stable_row_ids=True,
+            max_rows_per_file=2,
+        )
+        ds.update_config(
+            {
+                "lance.row_lineage.spill": "true",
+                "lance.row_lineage.inline_max_bytes": "0",
+            }
+        )
+        ds.optimize.compact_files(target_rows_per_fragment=8)
+        assert len(ds.get_fragments()) == n
+        assert all(
+            f.metadata.row_id_meta.asdict() == "Column" for f in ds.get_fragments()
+        )
+        begin = ds.version
+        ds.delete("id = 0")
+
+        counts = []
+        for method in ("get_deleted_row_ids", "get_deleted_rows"):
+            cold = lance.dataset(
+                path, metadata_cache_size_bytes=0, index_cache_size_bytes=0
+            )
+            cold.io_stats_incremental()
+            delta = cold.delta(begin_version=begin, end_version=ds.version)
+            kwargs = {"columns": ["id"]} if method == "get_deleted_rows" else {}
+            assert getattr(delta, method)(**kwargs).read_all().num_rows == 1
+            counts.append(cold.io_stats_incremental().read_iops)
+        overheads.append(counts[1] - counts[0])
+
+    assert overheads[-1] <= overheads[0] + 4, overheads
 
 
 def test_delta_get_upserted_rows():
