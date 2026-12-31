@@ -32,6 +32,7 @@ trait Shapes {
     async fn plain(&self, value: u32) -> u32;
     async fn wrapped(&self, value: u32) -> u32;
     async fn borrowed(&self) -> &u32;
+    async fn instrumented(&self, value: u32) -> u32;
 }
 
 struct Original(u32);
@@ -49,6 +50,10 @@ impl Shapes for Original {
     async fn borrowed(&self) -> &u32 {
         &self.0
     }
+    #[tracing::instrument(skip_all)]
+    async fn instrumented(&self, value: u32) -> u32 {
+        value + self.0
+    }
 }
 
 #[lance_derive::async_trait]
@@ -62,6 +67,10 @@ impl Shapes for Rewritten {
     }
     async fn borrowed(&self) -> &u32 {
         &self.0
+    }
+    #[tracing::instrument(skip_all)]
+    async fn instrumented(&self, value: u32) -> u32 {
+        value + self.0
     }
 }
 
@@ -89,4 +98,6 @@ fn each_shape_allocates_once_per_call() {
     assert_eq!(allocations(|| rewritten.wrapped(1)), 1);
     assert_eq!(allocations(|| original.borrowed()), 1);
     assert_eq!(allocations(|| rewritten.borrowed()), 1);
+    assert_eq!(allocations(|| original.instrumented(1)), 1);
+    assert_eq!(allocations(|| rewritten.instrumented(1)), 1);
 }

@@ -1471,6 +1471,19 @@ mod tests {
         segment.fields.push(other_field_id);
         segment.covering_fields.push(other_field_id);
         let uuid = segment.uuid;
+        // Drop the pre-mutation build receipt so this synthetic covered-FTS
+        // declaration is not rejected as contradicting the original build.
+        dataset
+            .table_state
+            .storage
+            .delete(
+                &dataset
+                    .indices_dir()
+                    .join(uuid.to_string())
+                    .join(crate::index::provenance::STAGED_COVERAGE_FILE),
+            )
+            .await
+            .unwrap();
         dataset
             .commit_existing_index_segments("covered_fts", "text", vec![segment])
             .await

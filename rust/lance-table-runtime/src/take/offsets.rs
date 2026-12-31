@@ -210,8 +210,9 @@ impl TableView<'_> {
         io_parallelism: usize,
     ) -> Result<Vec<u64>> {
         let ctx = self.read_context();
+        let fragments = self.load_all_fragments().await?;
         map_row_offsets_to_row_addresses(
-            self.manifest.fragments.iter().zip(std::iter::repeat(&ctx)),
+            fragments.iter().zip(std::iter::repeat(&ctx)),
             row_indices,
             io_parallelism,
         )
@@ -223,8 +224,9 @@ impl TableView<'_> {
         &self,
         fragment_ids: Option<&RoaringBitmap>,
     ) -> Result<HashMap<u32, FragmentRowOffset>> {
+        let fragments = self.load_all_fragments().await?;
         self.read_context()
-            .fragment_row_offsets_for(&self.manifest.fragments, fragment_ids)
+            .fragment_row_offsets_for(&fragments, fragment_ids)
             .await
     }
 }

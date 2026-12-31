@@ -64,6 +64,7 @@ mod minimum_should_match;
 #[cfg(test)]
 mod partition_scope_tests;
 mod phrase;
+mod phrase_text;
 mod query_tokens;
 pub(crate) use query_tokens::default_text_tokenizer;
 pub(crate) mod search_after;
@@ -81,6 +82,7 @@ pub use corpus::{FtsCorpusBinding, SharedFtsScorerExec};
 pub(crate) use covering::{FTS_DOC_LOCATION, fts_doc_location, with_fts_doc_locations};
 pub use document::FtsDocumentExec;
 pub use flat_combined_fields::{FlatCombinedFieldsExec, FlatStatsCoverage, FlatStatsScope};
+pub(crate) use flat_match::SharedRerankInputExec;
 pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentBinding};
 pub use match_query::MatchQueryExec;
 pub(crate) use minimum_should_match::MinimumShouldMatchExec;

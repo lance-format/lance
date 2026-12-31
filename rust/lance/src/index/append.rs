@@ -29,7 +29,7 @@ use lance_index::{
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -40,7 +40,10 @@ use super::vector::ivf::{
     IVFIndex, VectorIndexInput, VectorIndexOptimizeResult, inspect_vector_segment_query_summary,
     optimize_vector_indices,
 };
-use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params};
+use super::vector::{
+    LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params,
+    vector_build_stores_row_addrs, vector_rebuild_address_domain,
+};
 use super::{IndexSegmentBuilder, loading::DatasetIndexInternalExt};
 use crate::dataset::Dataset;
 use crate::dataset::index::LanceIndexStoreExt;
@@ -1113,7 +1116,9 @@ async fn merge_scalar_indices<'a>(
             .iter()
             .any(|segment| !segment.local_fragment_aliases.is_empty());
 
-    // Leave tagged and pending-remap maintenance on the existing update/rebuild path.
+    // Leave tagged maintenance on the existing update/rebuild path; untagged v0
+    // pending remaps can merge zones in memory and fall back to rebuild if a
+    // compacted zone shrank inexactly.
     let zonemap_merges_by_zones = index_type == IndexType::ZoneMap
         && !is_remappable
         && !zonemap_has_aliases
@@ -1121,10 +1126,7 @@ async fn merge_scalar_indices<'a>(
         && !effective_old_frags.is_empty()
         && selected_old_indices
             .iter()
-            .all(|segment| segment.fragment_bitmap.is_some())
-        && !frag_reuse_index.as_ref().is_some_and(|reuse| {
-            fragment_reuse_affects_segments(reuse, selected_old_indices.iter().copied())
-        });
+            .all(|segment| segment.fragment_bitmap.is_some());
 
     let zonemap_requires_rebuild = if zonemap_has_aliases || zone_has_stale_claim {
         true
@@ -1163,19 +1165,28 @@ async fn merge_scalar_indices<'a>(
         && !effective_old_frags.is_empty()
         && !label_list::segments_support_merge(dataset.as_ref(), &selected_old_indices)?;
 
-    // Compatible BloomFilter zones can be reused across segments or while
-    // replacing overlaid fragments of one segment. A pending remap needs a rebuild.
+    let oldest_source = selected_old_indices
+        .iter()
+        .map(|index| index.dataset_version)
+        .min()
+        .unwrap_or(dataset.manifest.version);
+    let pending_unmaterialized_remap = !is_remappable
+        && frag_reuse_index.as_ref().is_some_and(|fri| {
+            fragment_reuse_affects_segments(fri, selected_old_indices.iter().copied())
+        });
+
+    // Compatible BloomFilter zones can be reused across segments, while
+    // replacing overlaid fragments of one segment, or while materializing an
+    // untagged v0 fragment-reuse remap in memory without rereading data files.
     let is_bloomfilter_mergeable = if index_type == IndexType::BloomFilter
         && !bloomfilter_requires_rebuild
-        && (selected_old_indices.len() >= 2 || !overlay.is_empty())
+        && (selected_old_indices.len() >= 2 || !overlay.is_empty() || pending_unmaterialized_remap)
         && !is_remappable
         && tagged_coverage.is_none()
         && selected_old_indices
             .iter()
             .all(|segment| segment.fragment_bitmap.is_some())
-        && !frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
-            fragment_reuse_affects_segments(frag_reuse_index, selected_old_indices.iter().copied())
-        }) {
+    {
         let reference = selected_old_indices[0];
         crate::index::scalar::bloomfilter::segments_merge_by_zones(
             dataset.as_ref(),
@@ -1195,33 +1206,34 @@ async fn merge_scalar_indices<'a>(
         false
     };
 
-    let oldest_source = selected_old_indices
-        .iter()
-        .map(|index| index.dataset_version)
-        .min()
-        .unwrap_or(dataset.manifest.version);
-    let pending_unmaterialized_remap = !is_remappable
-        && frag_reuse_index.as_ref().is_some_and(|fri| {
-            fragment_reuse_affects_segments(fri, selected_old_indices.iter().copied())
-        });
-    // A non-remapping merge still needs its old FRI watermark until rebuilt. A
-    // newer overlay anywhere in the output (including an already-current source
-    // or newly indexed fragment) makes that old watermark unsuitable for masking.
-    let needs_remap_rebuild = pending_unmaterialized_remap && {
-        let fields = reference_idx.dependency_fields();
-        dataset.fragments().iter().any(|f| {
-            rebuild_frags.contains(f.id as u32)
-                && f.overlays
-                    .iter()
-                    .any(|o| overlay_affects_index(o, &fields, oldest_source, dataset.schema()))
-        })
-    };
     // Summary indices require compatible zones in addition to plugin support.
     let can_merge_many = match index_type {
         IndexType::ZoneMap => zonemap_merges_by_zones,
         IndexType::BloomFilter => is_bloomfilter_mergeable,
         _ => row_merge.is_some() && segment_has_merge_primitive(reference_idx),
     };
+    let summary_backing = matches!(
+        reference_idx
+            .index_details
+            .as_deref()
+            .and_then(IndexDetailsType::backing_type),
+        Some(IndexDetailsType::BloomFilter | IndexDetailsType::ZoneMap)
+    );
+    // A non-remapping legacy update still needs its old FRI watermark until
+    // rebuilt. A newer overlay anywhere in the output makes that old watermark
+    // unsuitable for masking; for untagged v0 ZoneMap/BloomFilter segments
+    // (including JSON-wrapped ones) that cannot take the remap-aware summary
+    // merge fast path, rebuild in one pass so FRI can drain.
+    let needs_remap_rebuild = pending_unmaterialized_remap
+        && ({
+            let fields = reference_idx.dependency_fields();
+            dataset.fragments().iter().any(|f| {
+                rebuild_frags.contains(f.id as u32)
+                    && f.overlays
+                        .iter()
+                        .any(|o| overlay_affects_index(o, &fields, oldest_source, dataset.schema()))
+            })
+        } || (tagged_coverage.is_none() && summary_backing && !can_merge_many));
     let can_merge_segments = !upgrade
         && has_reusable_fragments
         && !update_criteria.requires_old_data
@@ -1243,6 +1255,7 @@ async fn merge_scalar_indices<'a>(
     // segments were opened, hold live addresses in exactly these fragments.
     let mut frag_bitmap = rebuild_frags.clone();
     let mut copied_minor_version = None;
+    let mut used_legacy_update = false;
     let created_index = if !can_merge_segments {
         rebuild_scalar_segment(
             dataset.as_ref(),
@@ -1268,15 +1281,36 @@ async fn merge_scalar_indices<'a>(
         } else {
             ScalarMergePlan::summary(&dataset, &sources, &overlay, unindexed)?
         };
-        let output = plan
+        match plan
             .execute(&dataset, None, new_uuid, options.progress.clone())
-            .await?;
-        if live_claim.is_none() {
-            frag_bitmap = output.coverage;
+            .await
+        {
+            Ok(output) => {
+                if live_claim.is_none() {
+                    frag_bitmap = output.coverage;
+                }
+                copied_minor_version = output.copied_minor_version;
+                output.index
+            }
+            Err(Error::NotSupported { .. })
+                if pending_unmaterialized_remap && index_type == IndexType::ZoneMap =>
+            {
+                // A partially shrunk ZoneMap zone cannot be remapped exactly in
+                // memory; fall back cleanly to a seed-reusing rebuild.
+                rebuild_scalar_segment(
+                    dataset.as_ref(),
+                    &training_reference,
+                    field_path,
+                    new_uuid,
+                    rebuild_frags.iter().collect(),
+                    options.progress.clone(),
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
         }
-        copied_minor_version = output.copied_minor_version;
-        output.index
     } else {
+        used_legacy_update = true;
         copied_minor_version = Some(merged_minor_version(selected_old_indices.iter().copied()));
         // ZoneMap and BloomFilter updates carry their stored zones forward
         // keyed by the fragments they were built on, retired sources
@@ -1385,7 +1419,7 @@ async fn merge_scalar_indices<'a>(
         }
         super::scalar::BuiltScalarIndex::from_created(created_index, &new_store)
     };
-    let new_dataset_version = if can_merge_segments && pending_unmaterialized_remap {
+    let new_dataset_version = if used_legacy_update && pending_unmaterialized_remap {
         oldest_source
     } else {
         dataset.manifest.version
@@ -1448,20 +1482,25 @@ pub async fn expects_definition_only(
 /// Retrain a whole segment over `fragment_bitmap` from index parameters alone.
 async fn rebuild_vector_segment(
     dataset: &Dataset,
-    name: &str,
+    reference: &IndexMetadata,
     params: &VectorIndexParams,
     field_path: &str,
     fragment_bitmap: &RoaringBitmap,
-    progress: Arc<dyn IndexBuildProgress>,
+    options: &OptimizeOptions,
 ) -> Result<IndexMetadata> {
     let segment = IndexSegmentBuilder::new(dataset, &[field_path], IndexType::Vector, params)
-        .name_hint(name.to_string())
+        .name_hint(reference.name.clone())
+        .with_vector_address_domain(vector_rebuild_address_domain(
+            options,
+            reference.results_are_row_addrs(),
+            vector_build_stores_row_addrs(dataset, params),
+        ))
         .fragments(fragment_bitmap.iter().collect())
-        .progress(progress)
+        .progress(options.progress.clone())
         .without_memory_observation()
         .execute()
         .await?;
-    Ok(segment.into_metadata(name))
+    Ok(segment.into_metadata(&reference.name))
 }
 
 /// True when a segment carries only its definition: nothing to open, nothing
@@ -1527,14 +1566,17 @@ async fn train_from_definition<'a>(
     field_path: &str,
     options: &OptimizeOptions,
 ) -> Result<Option<IndexMergeResults<'a>>> {
-    let params = old_indices
+    let definition = old_indices
         .last()
-        .and_then(|metadata| metadata.index_details.as_deref())
+        .ok_or_else(|| Error::index("Optimize vector index: no definition to train"))?;
+    let params = definition
+        .index_details
+        .as_deref()
         .and_then(details::vector_params_from_details)
         .ok_or_else(|| {
             Error::index(format!(
                 "Optimize vector index: index '{}' awaits training but carries no parameters",
-                old_indices[0].name
+                definition.name
             ))
         })?;
     // Still too few vectors: the definition stands as it is.
@@ -1544,11 +1586,11 @@ async fn train_from_definition<'a>(
     let fragment_bitmap = dataset.fragment_bitmap().as_ref().clone();
     let segment = rebuild_vector_segment(
         dataset.as_ref(),
-        &old_indices[0].name,
+        definition,
         &params,
         field_path,
         &fragment_bitmap,
-        options.progress.clone(),
+        options,
     )
     .await?;
     fresh_vector_segment_result(segment, &fragment_bitmap, old_indices.to_vec(), false).map(Some)
@@ -1790,7 +1832,10 @@ pub fn partition_dormant_vector_segments<'a>(
 
 /// Merge a list of provided unindexed data, with a specific number of previous indices
 /// into a new index, to improve the query performance.
-pub fn merge_indices_with_unindexed_frags<'call, 'index: 'call>(
+//
+// `old_indices` already implies `'index: 'call`. Writing the bound out would stop rustc from
+// caching the future's `Send` proof, which is slow to redo; see `lance_derive::async_trait`.
+pub fn merge_indices_with_unindexed_frags<'call, 'index>(
     dataset: Arc<Dataset>,
     old_indices: &'call [&'index IndexMetadata],
     unindexed: &'call [Fragment],
@@ -1887,7 +1932,7 @@ async fn merge_indices_impl<'a>(
             )
         };
     let unindexed = unindexed_rows.as_ref();
-    let refresh = if !first_is_vector_index
+    let mut refresh = if !first_is_vector_index
         && verified_fts_coverage.is_none()
         && unindexed.is_empty()
         && options.num_indices_to_merge.is_none()
@@ -1906,6 +1951,16 @@ async fn merge_indices_impl<'a>(
     } else {
         Vec::new()
     };
+    if !first_is_vector_index && dataset.manifest.uses_stable_row_ids() {
+        let legacy_stale = dataset
+            .legacy_row_id_stale_segments(&old_indices[0].name, old_indices)
+            .await?;
+        for seg in legacy_stale {
+            if !refresh.iter().any(|existing| existing.uuid == seg.uuid) {
+                refresh.push(seg);
+            }
+        }
+    }
     let mut copied_minor_version = None;
     let (new_uuid, removed_indices, new_fragment_bitmap, created_index, new_dataset_version) =
         if first_is_vector_index {
@@ -1997,6 +2052,12 @@ async fn merge_indices_impl<'a>(
             };
 
             if options.retrain || rebuild_dormant || options.max_rows_to_upgrade.is_some() {
+                let reference_metadata = selected_metadatas.last().ok_or_else(|| {
+                    Error::index(format!(
+                        "Optimize vector index: logical index '{}' has no physical segments",
+                        logical_index_name
+                    ))
+                })?;
                 // Validate maintenance preconditions across every selected
                 // segment before replacing them from source rows (metadata-only;
                 // superseded physical payloads and auxiliary files are skipped
@@ -2012,12 +2073,6 @@ async fn merge_indices_impl<'a>(
                         )
                         .await?;
                     }
-                    let reference_metadata = selected_metadatas.last().ok_or_else(|| {
-                        Error::index(format!(
-                            "Optimize vector index: logical index '{}' has no physical segments",
-                            logical_index_name
-                        ))
-                    })?;
                     let fast_path_params = if let Some(details_params) = reference_metadata
                         .index_details
                         .as_deref()
@@ -2082,11 +2137,11 @@ async fn merge_indices_impl<'a>(
                 };
                 let segment = rebuild_vector_segment(
                     dataset.as_ref(),
-                    &logical_index_name,
+                    reference_metadata,
                     &params,
                     &field_path,
                     &fragment_bitmap,
-                    options.progress.clone(),
+                    options,
                 )
                 .await?;
                 // Only a result that looks degraded is worth confirming; a
@@ -2180,6 +2235,7 @@ async fn merge_indices_impl<'a>(
                             OpenPurpose::Maintenance,
                         )
                         .await?;
+                    let selected_is_legacy = selected_index.as_any().is::<IVFIndex>();
                     let selected_logical_index = LogicalVectorIndex::try_new(
                         logical_index_name,
                         field_path.clone(),
@@ -2234,6 +2290,31 @@ async fn merge_indices_impl<'a>(
                             .unwrap_or_default()
                     };
 
+                    let applied_v0_frag_reuse = if refreshed_at.is_none()
+                        && tagged_coverage.is_none()
+                        && !selected_is_legacy
+                        && removed_segment.local_fragment_aliases.is_empty()
+                    {
+                        dataset
+                            .open_frag_reuse_index(&NoOpMetricsCollector)
+                            .await?
+                            .is_some_and(|fri| {
+                                fragment_reuse_affects_segments(&fri, [removed_segment])
+                                    || fragment_reuse_affects_segment(
+                                        &fri,
+                                        &new_fragment_bitmap,
+                                        removed_segment.dataset_version,
+                                    )
+                            })
+                    } else {
+                        false
+                    };
+                    let new_dataset_version = if applied_v0_frag_reuse {
+                        dataset.manifest.version
+                    } else {
+                        refreshed_at.unwrap_or(removed_segment.dataset_version)
+                    };
+
                     drop(selected_logical_index);
                     Ok((
                         new_uuid,
@@ -2248,7 +2329,7 @@ async fn merge_indices_impl<'a>(
                             removed_segment.index_version as u32,
                             files,
                         ),
-                        refreshed_at.unwrap_or(removed_segment.dataset_version),
+                        new_dataset_version,
                     ))
                 }
                 VectorWritePlan::Merge {
@@ -2319,13 +2400,6 @@ async fn merge_indices_impl<'a>(
 
                     let removed_indices =
                         old_indices[old_indices.len() - indices_merged..].to_vec();
-                    let new_dataset_version = refreshed_at.unwrap_or_else(|| {
-                        removed_indices
-                            .iter()
-                            .map(|index| index.dataset_version)
-                            .min()
-                            .unwrap_or(dataset.manifest.version)
-                    });
                     // Metadata must come from an actual merge source. Older incompatible
                     // segments outside the selected suffix may describe a different model.
                     let (reference_metadata, reference_is_legacy) = {
@@ -2368,6 +2442,40 @@ async fn merge_indices_impl<'a>(
                             frag_bitmap &= dataset.fragment_bitmap().as_ref();
                         }
                     }
+                    let oldest_source_version = removed_indices
+                        .iter()
+                        .map(|index| index.dataset_version)
+                        .min()
+                        .unwrap_or(dataset.manifest.version);
+                    let applied_v0_frag_reuse = if refreshed_at.is_none()
+                        && tagged_coverage.is_none()
+                        && !reference_is_legacy
+                        && !removed_indices.is_empty()
+                        && removed_indices
+                            .iter()
+                            .all(|segment| segment.local_fragment_aliases.is_empty())
+                    {
+                        dataset
+                            .open_frag_reuse_index(&NoOpMetricsCollector)
+                            .await?
+                            .is_some_and(|fri| {
+                                fragment_reuse_affects_segments(
+                                    &fri,
+                                    removed_indices.iter().copied(),
+                                ) || fragment_reuse_affects_segment(
+                                    &fri,
+                                    &frag_bitmap,
+                                    oldest_source_version,
+                                )
+                            })
+                    } else {
+                        false
+                    };
+                    let new_dataset_version = if applied_v0_frag_reuse {
+                        dataset.manifest.version
+                    } else {
+                        refreshed_at.unwrap_or(oldest_source_version)
+                    };
                     drop(merge_logical_index);
                     let index_details = removed_indices
                         .iter()
@@ -4273,9 +4381,8 @@ mod tests {
         assert_eq!(stats["num_unindexed_fragments"], 0);
         let appended_segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
         let expected_version = crate::index::vector::vector_index_version_for(
-            &dataset,
             index_params.index_type(),
-            &index_params,
+            crate::index::vector::vector_build_stores_row_addrs(&dataset, &index_params),
         ) as i32;
         assert!(
             appended_segments

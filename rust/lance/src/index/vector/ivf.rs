@@ -970,7 +970,6 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
         progress: options.progress.clone(),
         optimize_options: Some(options.clone()),
         target_partition_size,
-        address_domain,
         ..BuildOptions::new(
             dataset.clone(),
             column.to_owned(),
@@ -981,6 +980,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
             None,
             sub_index_params,
             frag_reuse_index,
+            address_domain,
         )
     };
     let mut input = BuildInput {
@@ -2807,6 +2807,7 @@ pub(crate) async fn merge_segments(
         Some(row_filters),
         lance_index::progress::noop_progress(),
         merge_lone_segment,
+        Some(dataset.session().shared_spill_store()),
     )
     .await
 }
@@ -2840,6 +2841,7 @@ pub(crate) async fn merge_segments_with_dirs(
         row_filters,
         lance_index::progress::noop_progress(),
         merge_lone_segment,
+        Some(dataset.session().shared_spill_store()),
     )
     .await
 }
@@ -2858,6 +2860,7 @@ pub(crate) async fn merge_remapped_segments(
         None,
         lance_index::progress::noop_progress(),
         false,
+        Some(dataset.session().shared_spill_store()),
     )
     .await
 }
@@ -2894,10 +2897,12 @@ pub(crate) async fn merge_segments_with_progress(
         Some(row_filters),
         progress,
         false,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn merge_segments_inner(
     storage: &Storage,
     indices_dir: &Path,
@@ -2906,6 +2911,7 @@ async fn merge_segments_inner(
     row_filters: Option<Vec<lance_index::scalar::OldIndexDataFilter>>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     merge_lone_segment: bool,
+    spill_store: Option<Arc<dyn lance_io::spill::SpillStore>>,
 ) -> Result<TableIndexMetadata> {
     if segments.is_empty() {
         return Err(Error::index("No segment metadata was provided".to_string()));
@@ -2966,6 +2972,7 @@ async fn merge_segments_inner(
         row_filters.as_deref(),
         None,
         progress,
+        spill_store,
     )
     .await?;
     merged_segment = TableIndexMetadata {
@@ -3076,6 +3083,7 @@ async fn merge_segments_to_dir(
     row_filters: Option<&[lance_index::scalar::OldIndexDataFilter]>,
     _requested_index_type: Option<IndexType>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    spill_store: Option<Arc<dyn lance_io::spill::SpillStore>>,
 ) -> Result<Vec<IndexFile>> {
     reset_final_segment_dir(storage, final_dir).await?;
 
@@ -3099,24 +3107,16 @@ async fn merge_segments_to_dir(
         .enumerate()
         .map(|(index, segment)| source_dir_for(index, segment).join(INDEX_FILE_NAME))
         .collect::<Vec<_>>();
-    let auxiliary_file = if let Some(row_filters) = row_filters {
-        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files_with_row_filters(
+    let auxiliary_file =
+        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files_with_spill_store(
             storage,
             &aux_paths,
             final_dir,
             row_filters,
             progress.clone(),
+            spill_store,
         )
-        .await?
-    } else {
-        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files(
-            storage,
-            &aux_paths,
-            final_dir,
-            progress.clone(),
-        )
-        .await?
-    };
+        .await?;
     let index_file = write_root_vector_index_from_auxiliary(
         storage,
         final_dir,
@@ -10520,9 +10520,8 @@ mod tests {
                 [dataset.schema().field("vector").unwrap().id],
                 Arc::new(vector_index_details(&params, None)),
                 crate::index::vector::vector_index_version_for(
-                    &dataset,
                     params.index_type(),
-                    &params,
+                    crate::index::vector::vector_build_stores_row_addrs(&dataset, &params),
                 ) as i32,
                 dataset.version().version,
                 [],

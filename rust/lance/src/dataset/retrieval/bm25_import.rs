@@ -207,6 +207,16 @@ impl CheckedIndexedBm25 {
         // the complete committed corpus set before any execution.
         let resolved = resolve_named_fts_index(&dataset, expected_index_name).await?;
         resolved.validate_target(&dataset, &field.canonical_path, DocumentGranularity::Row)?;
+        if dataset
+            .fts_segments_have_legacy_withdrawals(&resolved.segments)
+            .await?
+        {
+            return Err(Error::not_supported(format!(
+                "checked BM25 statistics import does not support legacy row-ID-domain FTS \
+                 index '{expected_index_name}' with withdrawn fragment coverage; rebuild the \
+                 index before importing distributed BM25 statistics"
+            )));
+        }
         if validated.index_name != expected_index_name {
             return Err(Error::invalid_input(
                 "FTS global statistics index does not match the expected index",

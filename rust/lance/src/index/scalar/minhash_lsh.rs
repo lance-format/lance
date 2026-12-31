@@ -844,6 +844,7 @@ mod tests {
         let mut dataset = DatasetBuilder::from_uri(uri).load().await.unwrap();
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         let old_uuid = segments[0].uuid;
+        let old_bitmap = segments[0].fragment_bitmap.clone();
         if !bounded {
             // An explicit merge of the deferred segment
             let merged = dataset
@@ -894,7 +895,8 @@ mod tests {
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(segments.len(), if bounded { 3 } else { 1 });
         if bounded {
-            assert!(segments.iter().any(|segment| segment.uuid == old_uuid));
+            assert_eq!(segments[0].fragment_bitmap, old_bitmap);
+            assert_ne!(segments[0].uuid, old_uuid);
         }
         assert_eq!(
             segments

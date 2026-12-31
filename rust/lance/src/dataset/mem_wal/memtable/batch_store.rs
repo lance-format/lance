@@ -1768,6 +1768,55 @@ mod tests {
     }
 
     #[test]
+    fn test_estimated_size_counts_view_payload_once() {
+        use arrow_array::builder::StringViewBuilder;
+
+        let mut builder = StringViewBuilder::new();
+        for _ in 0..100 {
+            builder.append_value("x".repeat(64));
+        }
+        let views = builder.finish();
+        let payload: usize = views.data_buffers().iter().map(|b| b.capacity()).sum();
+        assert!(payload >= 6_400);
+        let views = Arc::new(views) as ArrayRef;
+        let item = Arc::new(Field::new("item", DataType::Utf8View, false));
+
+        // The primary-key estimate passes flat columns through `ArrayData`.
+        assert_eq!(
+            StoredBatch::estimate_array_size(&views.to_data()),
+            100 * 16 + payload
+        );
+        // A slice still pins every payload buffer.
+        assert_eq!(
+            StoredBatch::estimate_array_size(&views.slice(10, 5).to_data()),
+            5 * 16 + payload
+        );
+
+        let in_struct: ArrayRef = Arc::new(StructArray::new(
+            vec![item.clone()].into(),
+            vec![views.clone()],
+            None,
+        ));
+        let in_list: ArrayRef = Arc::new(ListArray::new(
+            item,
+            OffsetBuffer::new(vec![0, 40, 100].into()),
+            views,
+            None,
+        ));
+        for (array, expected) in [
+            (in_struct, 100 * 16 + payload),
+            // Two lists need three i32 offsets.
+            (in_list, 3 * 4 + 100 * 16 + payload),
+        ] {
+            let batch = RecordBatch::try_from_iter([("c", array)]).unwrap();
+            assert_eq!(
+                StoredBatch::estimate_batch_size(&batch),
+                std::mem::size_of::<RecordBatch>() + expected
+            );
+        }
+    }
+
+    #[test]
     fn test_to_vec() {
         let store = BatchStore::with_capacity(10);
 

@@ -1456,6 +1456,13 @@ impl PostingListReader {
         end: u32,
         metrics: &dyn MetricsCollector,
     ) -> Result<QueryPosting> {
+        // Pin one strong metadata Arc across `estimate_read`, `read_range`, and
+        // group packing so weak metadata eviction between estimate and load
+        // cannot change the projected columns or underestimate read bytes.
+        let pinned_v2_meta = self.loaded_v2_metadata().filter(|meta| {
+            (end as usize) <= meta.lengths.len() && (end as usize) <= meta.max_scores.len()
+        });
+        let has_pinned_v2_meta = pinned_v2_meta.is_some();
         let result = get_or_load(
             &self.index_cache,
             posting_list_group_cache_key(start, end, self.has_impacts),
@@ -1466,14 +1473,19 @@ impl PostingListReader {
                     .await?
                     .estimate_read(
                         &[start as usize..end as usize],
-                        Some(&self.posting_group_columns(start, end).await),
+                        Some(
+                            &self
+                                .posting_group_columns(start, end, has_pinned_v2_meta)
+                                .await,
+                        ),
                     )
                     .await
             },
             || async move {
                 metrics.record_part_load();
                 info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=start);
-                self.load_posting_list_group(start, end, metrics).await
+                self.load_posting_list_group(start, end, pinned_v2_meta, metrics)
+                    .await
             },
         )
         .await;
@@ -1628,20 +1640,25 @@ impl PostingListReader {
             .range_for_token_with_bounds(token_id, self.len(), bounds)
     }
 
-    /// The columns a posting group of rows `[start, end)` reads: a single
-    /// token whose metadata is already loaded skips the metadata columns.
-    async fn posting_group_columns(&self, start: u32, end: u32) -> Vec<&'static str> {
-        let skip_metadata_cols = if start + 1 == end {
+    /// The columns a posting group of rows `[start, end)` reads: skips
+    /// `MAX_SCORE_COL` and `LENGTH_COL` whenever pinned bulk V2 metadata covers
+    /// the range (or for a single token whose metadata is already loaded/cached).
+    pub(super) async fn posting_group_columns(
+        &self,
+        start: u32,
+        end: u32,
+        has_pinned_v2_meta: bool,
+    ) -> Vec<&'static str> {
+        let skip_metadata_cols = if has_pinned_v2_meta {
+            true
+        } else if start + 1 == end {
             match &self.metadata {
                 PostingMetadata::LegacyV1 { .. } => true,
-                PostingMetadata::V2 { .. } => {
-                    self.loaded_v2_metadata().is_some()
-                        || self
-                            .index_cache
-                            .get_with_key(&PostingMetadataKey { token_id: start })
-                            .await
-                            .is_some()
-                }
+                PostingMetadata::V2 { .. } => self
+                    .index_cache
+                    .get_with_key(&PostingMetadataKey { token_id: start })
+                    .await
+                    .is_some(),
             }
         } else {
             false
@@ -1664,14 +1681,18 @@ impl PostingListReader {
         &self,
         start: u32,
         end: u32,
+        pinned_v2_meta: Option<Arc<LoadedPostingMetadata>>,
         metrics: &dyn MetricsCollector,
     ) -> Result<PostingListGroup> {
-        let columns = self.posting_group_columns(start, end).await;
-        let single_cached_meta = if start + 1 == end && !columns.contains(&MAX_SCORE_COL) {
-            self.cached_posting_metadata(start).await
-        } else {
-            None
-        };
+        let columns = self
+            .posting_group_columns(start, end, pinned_v2_meta.is_some())
+            .await;
+        let single_cached_meta =
+            if pinned_v2_meta.is_none() && start + 1 == end && !columns.contains(&MAX_SCORE_COL) {
+                self.cached_posting_metadata(start).await
+            } else {
+                None
+            };
         let batch = self
             .reader
             .for_query(Some(metrics))
@@ -1680,13 +1701,21 @@ impl PostingListReader {
             .await?;
         let single_score = single_cached_meta.map(|(score, _)| [score]);
         let single_len = single_cached_meta.map(|(_, len)| [len]);
+        let ext_scores = pinned_v2_meta
+            .as_deref()
+            .map(|meta| &meta.max_scores[start as usize..end as usize])
+            .or(single_score.as_ref().map(|s| s.as_slice()));
+        let ext_lens = pinned_v2_meta
+            .as_deref()
+            .map(|meta| &meta.lengths[start as usize..end as usize])
+            .or(single_len.as_ref().map(|l| l.as_slice()));
         PostingListGroup::new_compact_or_packed(
             batch,
             self.posting_tail_codec,
             self.block_size,
             false,
-            single_score.as_ref().map(|s| s.as_slice()),
-            single_len.as_ref().map(|l| l.as_slice()),
+            ext_scores,
+            ext_lens,
             None,
         )
     }

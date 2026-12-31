@@ -582,6 +582,21 @@ def test_pydantic_passthrough_dump_aliases(tmp_path, write):
 @pytest.mark.parametrize(
     "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
 )
+def test_pydantic_float64_values(tmp_path, write):
+    class Row(BaseModel):
+        value: float
+
+    values = [1.0 + 2**-52, -0.0, sys.float_info.max, float("inf")]
+    rows = [Row(value=v) for v in values]
+    args = () if write is lance.write_dataset else (Row,)
+    ds = write(*args, rows, tmp_path, max_rows_per_file=2)
+    result = ds.to_table()["value"].to_numpy()
+    assert result.tobytes() == np.array(values, dtype=np.float64).tobytes()
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
 @pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
 def test_pydantic_wide_float_overflow(tmp_path, write, dtype):
     from pydantic import field_serializer
@@ -5836,6 +5851,22 @@ def test_create_from_commit(tmp_path: Path, as_transaction: bool):
     reopened = lance.dataset(base_dir, session=lance.Session())
     assert reopened.version == 1
     assert reopened.to_table().equals(table, check_metadata=True)
+
+
+def test_overwrite_rejects_invalid_initial_bases(tmp_path: Path):
+    table = pa.table({"id": [1, 2]})
+    dataset = lance.write_dataset(table, tmp_path)
+    base = lance.DatasetBasePath(str(tmp_path / "base"), id=1)
+    operation = lance.LanceOperation.Overwrite(
+        table.schema, [], initial_bases=[base, "invalid"]
+    )
+
+    with pytest.raises(TypeError, match="DatasetBasePath"):
+        lance.LanceDataset.commit(tmp_path, operation, read_version=dataset.version)
+
+    reopened = lance.dataset(tmp_path, session=lance.Session())
+    assert reopened.version == dataset.version
+    assert reopened.to_table() == table
 
 
 def test_strict_overwrite(tmp_path: Path):
@@ -17212,6 +17243,20 @@ def test_overlay_writer_finish_without_writes_returns_none(
     assert _overlay_files_on_disk(base_dir, dataset) == set()
     with pytest.raises(RuntimeError, match="already been finished"):
         writer.finish()
+
+
+def test_overlay_writer_drop_discards_staged_file_when_cancelled(
+    tmp_path: Path, enable_unstable_data_overlay_files
+):
+    dataset = _overlay_writer_dataset(tmp_path)
+    writer = dataset.get_fragment(0).write_overlay(["val"])
+    assert _overlay_files_on_disk(tmp_path, dataset)
+
+    token = lance.CancelToken()
+    token.cancel()
+    with token:
+        del writer
+    assert _overlay_files_on_disk(tmp_path, dataset) == set()
 
 
 def test_overlay_writer_abort_discards_staged_file(

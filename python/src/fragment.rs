@@ -43,6 +43,7 @@ use pyo3::types::{PyList, PyTuple};
 use pyo3::{exceptions::*, types::PyDict};
 use pyo3::{intern, prelude::*};
 use roaring::RoaringBitmap;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Mutex;
 
 use crate::dataset::write::{PyWriteDest, get_write_params, transforms_from_python};
@@ -237,12 +238,8 @@ impl FileFragment {
 
     #[pyo3(signature=(filter=None))]
     fn count_rows(&self, filter: Option<String>) -> PyResult<usize> {
-        rt().runtime.block_on(async {
-            self.fragment
-                .count_rows(filter)
-                .await
-                .map_err(|e| PyIOError::new_err(e.to_string()))
-        })
+        rt().block_on(None, self.fragment.count_rows(filter))?
+            .map_err(|err| PyIOError::new_err(err.to_string()))
     }
 
     /// On-disk bytes for each current-schema field, as ``(field_id, bytes)``
@@ -770,6 +767,12 @@ impl OverlayWriter {
         }
     }
 
+    async fn discard(inner: &Mutex<Option<LanceOverlayWriter>>) {
+        if let Some(writer) = inner.lock().await.take() {
+            writer.abort().await;
+        }
+    }
+
     fn closed_error() -> PyErr {
         PyRuntimeError::new_err("overlay writer has already been finished or aborted")
     }
@@ -814,22 +817,34 @@ impl OverlayWriter {
     /// Discard the staged file. A no-op once the writer is finished or aborted.
     fn abort(&self, py: Python<'_>) -> PyResult<()> {
         let inner = self.inner.clone();
-        rt().spawn(Some(py), async move {
-            if let Some(writer) = inner.lock().await.take() {
-                writer.abort().await;
-            }
-        })
+        rt().spawn(Some(py), async move { Self::discard(&inner).await })
     }
 }
 
 impl Drop for OverlayWriter {
     fn drop(&mut self) {
-        let inner = self.inner.clone();
-        rt().runtime.block_on(async move {
-            if let Some(writer) = inner.lock().await.take() {
-                writer.abort().await;
+        if self.inner.try_lock().is_ok_and(|writer| writer.is_none()) {
+            return;
+        }
+
+        // An interrupted write or a storage callback may need the GIL. Cleanup
+        // must still run synchronously even when the caller's token is cancelled.
+        let cleanup = || {
+            let abort = || rt().runtime.block_on(Self::discard(&self.inner));
+            // A current-thread runtime cannot hand off its worker to block in place.
+            if Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::CurrentThread)
+            {
+                std::thread::scope(|scope| {
+                    scope.spawn(abort);
+                });
+            } else {
+                tokio::task::block_in_place(abort);
             }
-        });
+        };
+        if Python::try_attach(|py| py.detach(cleanup)).is_none() {
+            cleanup();
+        }
     }
 }
 
@@ -1363,5 +1378,44 @@ impl<'py> IntoPyObject<'py> for PyLance<DataFile> {
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         PyLance(&self.0).into_pyobject(py)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    async fn drop_with_pending_callback() {
+        let pending = Python::attach(|_| {
+            let writer = OverlayWriter {
+                inner: Arc::new(Mutex::new(None)),
+            };
+            // Model an in-flight operation that needs Python before releasing the writer.
+            let inner = writer.inner.clone();
+            let guard = inner.clone().try_lock_owned().unwrap();
+            let pending = rt().runtime.spawn(async move {
+                let callback = tokio::task::spawn_blocking(|| Python::attach(|_| ()));
+                let result = tokio::time::timeout(Duration::from_secs(5), callback).await;
+                drop(guard);
+                result.expect("drop held the GIL").unwrap();
+            });
+            drop(writer);
+            assert!(inner.try_lock().is_ok());
+            pending
+        });
+        pending.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_overlay_writer_drop_on_runtime() {
+        Python::initialize();
+        // Exercise both the current-thread test runtime and a Lance worker.
+        drop_with_pending_callback().await;
+        rt().runtime
+            .spawn(drop_with_pending_callback())
+            .await
+            .unwrap();
     }
 }

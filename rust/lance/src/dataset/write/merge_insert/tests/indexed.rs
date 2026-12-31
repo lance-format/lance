@@ -2,14 +2,21 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::rowids::{
+    INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
+};
+use arrow_array::types::Int64Type;
 use datafusion::execution::{
     disk_manager::{DiskManagerBuilder, DiskManagerMode},
     memory_pool::{FairSpillPool, MemoryConsumer, PeakRecordingPool},
     runtime_env::RuntimeEnvBuilder,
 };
+use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION};
 use lance_datafusion::exec::{ExecutionMetricValue, new_session_context};
 use lance_derive::async_trait;
 use lance_index::optimize::OptimizeOptions;
+use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 #[tokio::test]
 async fn test_indexed_merge_insert_spills_wide_source() {
@@ -2499,8 +2506,11 @@ async fn test_partial_merge_insert_stale_index_ambiguous() {
 // Fix: thread `restrict_to_fragments` into `do_create_deletion_mask_row_id`
 // so the allow-list only contains stable_row_ids whose current physical
 // home is inside the index's fragment_bitmap.
+#[rstest::rstest]
 #[tokio::test]
-async fn test_issue_6877_repeated_merge_insert_stable_row_ids() {
+async fn test_issue_6877_repeated_merge_insert_stable_row_ids(
+    #[values(true, false)] use_index_join: bool,
+) {
     use arrow_array::Int32Array;
 
     let schema = Arc::new(Schema::new(vec![
@@ -2552,6 +2562,7 @@ async fn test_issue_6877_repeated_merge_insert_stable_row_ids() {
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
+        .use_index_join(use_index_join)
         .try_build()
         .unwrap()
         .execute_reader(Box::new(RecordBatchIterator::new(
@@ -2574,6 +2585,7 @@ async fn test_issue_6877_repeated_merge_insert_stable_row_ids() {
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
+        .use_index_join(use_index_join)
         .try_build()
         .unwrap()
         .execute_reader(Box::new(RecordBatchIterator::new(
@@ -3435,7 +3447,7 @@ async fn test_indexed_merge_insert_overlaid_keys(
         )
     )
     .unwrap();
-    let index_join = use_index && !stable_row_ids && on.len() == 1;
+    let index_join = use_index && on.len() == 1;
     let job = MergeInsertBuilder::try_new(Arc::new(dataset), on)
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
@@ -3571,8 +3583,11 @@ async fn test_indexed_merge_insert_update_if_primary_key(#[case] is_nested: bool
     assert_eq!(ds.schema().unenforced_primary_key().len(), 1);
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage() {
+async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage(
+    #[values(true, false)] use_index_join: bool,
+) {
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::rowids::{
         INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
@@ -3702,9 +3717,10 @@ async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage() {
     assert_eq!(untouched_data_files.len(), 3);
 
     // 1. Full-schema upsert (`add_row_addr` carried internally for SRID deletions).
-    // Measure I/O over `execute_uncommitted_batches` (MapIndexExec -> FilteredReadExec ->
-    // SortMergeJoin -> Merger -> write -> apply_deletions), isolating the query/execution
-    // pipeline from CommitBuilder's manifest-level spilled-lineage resolution.
+    // Measure I/O over `execute_uncommitted_batches` (IndexJoinExec, or the legacy
+    // MapIndexExec -> FilteredReadExec -> SortMergeJoin -> Merger, then write ->
+    // apply_deletions), isolating the query/execution pipeline from CommitBuilder's
+    // manifest-level spilled-lineage resolution.
     let io = Arc::new(IOTracker::default());
     let cold = Arc::new(
         DatasetBuilder::from_uri(&uri)
@@ -3725,6 +3741,7 @@ async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage() {
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::InsertAll)
+        .use_index_join(use_index_join)
         .try_build()
         .unwrap()
         .execute_uncommitted_batches(vec![src])
@@ -3820,8 +3837,11 @@ async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage() {
     );
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn srid_v2_indexed_merge_insert_fails_closed_on_oob_index_hit() {
+async fn srid_v2_indexed_merge_insert_fails_closed_on_oob_index_hit(
+    #[values(true, false)] use_index_join: bool,
+) {
     let tmp = TempStrDir::default();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -3872,6 +3892,7 @@ async fn srid_v2_indexed_merge_insert_fails_closed_on_oob_index_hit() {
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::InsertAll)
+        .use_index_join(use_index_join)
         .try_build()
         .unwrap()
         .execute_reader(Box::new(RecordBatchIterator::new(
@@ -4399,8 +4420,9 @@ async fn test_indexed_merge_reduces_remote_io_and_probe_overhead() {
 /// A target for index-join tests: an indexed, nullable `id` and an
 /// unindexed `bucket = id % 4`, over three fragments with a deletion in the
 /// middle one, plus a fourth fragment appended after the index was built.
-async fn index_join_target(index_type: IndexType) -> Dataset {
+async fn index_join_target(index_type: IndexType, stable_row_ids: bool) -> Dataset {
     let write_params = WriteParams {
+        enable_stable_row_ids: stable_row_ids,
         max_rows_per_file: 10,
         ..Default::default()
     };
@@ -4478,6 +4500,7 @@ async fn sorted_rows(ds: &Dataset, columns: &[&str]) -> RecordBatch {
 #[tokio::test]
 async fn test_index_join_matches_hash_join(
     #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+    #[values(false, true)] stable_row_ids: bool,
     #[case] when_matched: WhenMatched,
     #[case] insert: bool,
 ) {
@@ -4511,8 +4534,10 @@ async fn test_index_join_matches_hash_join(
     .unwrap();
 
     let mut results = Vec::new();
-    for use_index in [true, false] {
-        let ds = Arc::new(index_join_target(index_type).await);
+    // The index join, the legacy index probe its kill switch keeps, and the hash join.
+    for (use_index, use_index_join) in [(true, true), (true, false), (false, true)] {
+        let ds = Arc::new(index_join_target(index_type, stable_row_ids).await);
+        let target_fragments = ds.fragments().len();
         let job = MergeInsertBuilder::try_new(ds, vec!["id".to_string()])
             .unwrap()
             .when_matched(when_matched.clone())
@@ -4522,17 +4547,51 @@ async fn test_index_join_matches_hash_join(
                 WhenNotMatched::DoNothing
             })
             .use_index(use_index)
+            .use_index_join(use_index_join)
             .try_build()
             .unwrap();
-        let plan = job.explain_plan(None, false).await.unwrap();
-        assert_eq!(plan.contains("IndexJoin"), use_index, "{plan}");
+        let index_join = use_index && use_index_join;
+        match job.explain_plan(None, false).await {
+            Ok(plan) => assert_eq!(plan.contains("IndexJoin"), index_join, "{plan}"),
+            // Only the legacy index probe cannot be explained.
+            Err(error) => assert!(use_index && !use_index_join, "{error}"),
+        }
         let (ds, stats) = job
             .execute_reader(Box::new(RecordBatchIterator::new(
-                [Ok(source.clone())],
+                // Interleave inserts and updates across probe batches.
+                [
+                    Ok(source.slice(0, 2)),
+                    Ok(source.slice(2, 4)),
+                    Ok(source.slice(6, 1)),
+                ],
                 source.schema(),
             )))
             .await
             .unwrap();
+        if stable_row_ids && matches!(when_matched, WhenMatched::UpdateAll) {
+            // Even without spilling, the index join's bounded splitter writes one
+            // fragment per group. The other paths put all the rows in one. The
+            // legacy path does not report `num_files_written`.
+            let written = if index_join && insert { 2 } else { 1 };
+            assert_eq!(ds.fragments().len(), target_fragments + written);
+            let rows = ds
+                .scan()
+                .project(&["id"])
+                .unwrap()
+                .with_row_id()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let keys = rows["id"].as_primitive::<arrow_array::types::Int64Type>();
+            let ids = rows[ROW_ID].as_primitive::<UInt64Type>();
+            assert_eq!(ids.null_count(), 0);
+            for (key, &id) in keys.iter().zip(ids.values()) {
+                match key {
+                    Some(13 | 50) | None => assert!(id >= 40, "insert reused ID {id}"),
+                    Some(key) => assert_eq!(id, key as u64, "update changed a stable ID"),
+                }
+            }
+        }
         results.push((
             sorted_rows(&ds, &["id", "value"]).await,
             stats.num_updated_rows,
@@ -4541,6 +4600,543 @@ async fn test_index_join_matches_hash_join(
         ));
     }
     assert_eq!(results[0], results[1]);
+    assert_eq!(results[1], results[2]);
+}
+
+/// One source row expands past a normal 8192-row batch. Every copy must carry
+/// the matched target's identity, including across output file boundaries.
+#[tokio::test]
+async fn test_index_join_stable_id_fanout() {
+    const ROWS: usize = 8193;
+    let batch = record_batch!(
+        ("key", Int32, vec![1; ROWS]),
+        ("payload", Utf8, vec!["old"; ROWS])
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.slice(0, 4096))], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 4096,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let created = ds.version().version;
+    ds.append(
+        RecordBatchIterator::new([Ok(batch.slice(4096, ROWS - 4096))], batch.schema()),
+        None,
+    )
+    .await
+    .unwrap();
+    let appended = ds.version().version;
+    ds.update_config([
+        (SPILL_ROW_LINEAGE_CONFIG_KEY, "true"),
+        (INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, "0"),
+    ])
+    .await
+    .unwrap();
+    compact_files(&mut ds, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ds.fragments()[0].row_id_meta,
+        Some(lance_table::format::RowIdMeta::Column)
+    ));
+    ds.create_index(
+        &["key"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let payload = "x".repeat(4096);
+    let source = record_batch!(("key", Int32, [1]), ("payload", Utf8, [payload.as_str()])).unwrap();
+    let job = MergeInsertBuilder::try_new(Arc::new(ds), vec!["key".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .with_params(&WriteParams {
+            max_rows_per_file: 4096,
+            ..Default::default()
+        })
+        .try_build()
+        .unwrap();
+    let plan = job.explain_plan(None, false).await.unwrap();
+    assert!(plan.contains("IndexJoin"), "{plan}");
+    let (merged, stats) = job.execute_batches(vec![source]).await.unwrap();
+    assert_eq!(stats.num_updated_rows, ROWS as u64);
+    assert!(merged.fragments().len() > 1);
+    let mut scan = merged.scan();
+    scan.project(&["payload", ROW_CREATED_AT_VERSION])
+        .unwrap()
+        .with_row_id();
+    let mut stream = scan.try_into_stream().await.unwrap();
+    let mut seen = RoaringBitmap::new();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+        let versions = batch[ROW_CREATED_AT_VERSION].as_primitive::<UInt64Type>();
+        let values = batch["payload"].as_string::<i32>();
+        for row in 0..batch.num_rows() {
+            let id = u32::try_from(ids.value(row)).unwrap();
+            assert!(seen.insert(id));
+            assert_eq!(
+                versions.value(row),
+                if id < 4096 { created } else { appended }
+            );
+            assert_eq!(values.value(row), payload);
+        }
+    }
+    assert_eq!(seen, RoaringBitmap::from_iter(0..ROWS as u32));
+}
+
+/// Commit `overlay`, a row address followed by its replacement key, over the
+/// one fragment that holds the row.
+async fn commit_key_overlay(ds: Arc<Dataset>, overlay: RecordBatch) -> Arc<Dataset> {
+    let addr = RowAddress::from(overlay[ROW_ADDR].as_primitive::<UInt64Type>().value(0));
+    let key = overlay.schema().field(1).name().clone();
+    let schema = ds
+        .schema()
+        .project_by_ids(&[ds.schema().field(&key).unwrap().id], true);
+    let mut writer = ds
+        .get_fragment(addr.fragment_id() as usize)
+        .unwrap()
+        .write_overlay(&schema)
+        .await
+        .unwrap();
+    writer.write_batch(&overlay).await.unwrap();
+    let group = writer.finish().await.unwrap().unwrap();
+    let version = ds.version().version;
+    Arc::new(
+        Dataset::commit(
+            WriteDestination::Dataset(ds),
+            Operation::DataOverlay {
+                groups: vec![group],
+            },
+            Some(version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+/// Randomize both the history and the probe order. The two plans may assign
+/// fresh IDs in different orders, so compare old identities against each
+/// plan's own pre-merge snapshot.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_index_join_randomized_history(#[values(3, 17, 42)] seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut keys: Vec<i64> = (0..30).filter(|&k| k != 13).collect();
+    keys.shuffle(&mut rng);
+    let (deleted, changed, overlaid) = (keys[0], keys[1], keys[2]);
+    let mut source_keys = keys[..8].to_vec();
+    source_keys.extend([13, 35, 40, 100, 101, 102]);
+    source_keys.shuffle(&mut rng);
+    let batch = |keys: Vec<i64>| {
+        let n = keys.len();
+        record_batch!(
+            ("id", Int64, keys),
+            ("bucket", Int32, vec![5; n]),
+            ("value", Utf8, vec!["new"; n])
+        )
+        .unwrap()
+    };
+    let source = batch(source_keys);
+    enum Step {
+        Append,
+        Delete,
+        Update,
+        Compact,
+    }
+    let mut history = [Step::Append, Step::Delete, Step::Update, Step::Compact];
+    history.shuffle(&mut rng);
+    let mut results = Vec::new();
+    for use_index in [true, false] {
+        let mut ds = index_join_target(IndexType::BTree, true).await;
+        for step in &history {
+            match step {
+                Step::Append => {
+                    let append = batch(vec![40, 41]);
+                    let schema = append.schema();
+                    ds.append(RecordBatchIterator::new([Ok(append)], schema), None)
+                        .await
+                        .unwrap();
+                }
+                Step::Delete => {
+                    ds.delete(&format!("id = {deleted}")).await.unwrap();
+                }
+                Step::Update => {
+                    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+                        .update_where(&format!("id = {changed}"))
+                        .unwrap()
+                        .set("id", "100")
+                        .unwrap()
+                        .build()
+                        .unwrap()
+                        .execute()
+                        .await
+                        .unwrap();
+                    ds = Arc::unwrap_or_clone(updated.new_dataset);
+                }
+                Step::Compact => {
+                    compact_files(&mut ds, CompactionOptions::default(), None)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        let ds = Arc::new(ds);
+        let row = ds
+            .scan()
+            .filter(&format!("id = {overlaid}"))
+            .unwrap()
+            .with_row_address()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let addr = row[ROW_ADDR].as_primitive::<UInt64Type>().value(0);
+        let ds = commit_key_overlay(
+            ds,
+            record_batch!((ROW_ADDR, UInt64, [addr]), ("id", Int64, [101])).unwrap(),
+        )
+        .await;
+
+        let before = ds
+            .scan()
+            .project(&["id", ROW_CREATED_AT_VERSION])
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let before_ids = before[ROW_ID].as_primitive::<UInt64Type>();
+        let before_versions = before[ROW_CREATED_AT_VERSION].as_primitive::<UInt64Type>();
+        let original: HashMap<_, _> = before["id"]
+            .as_primitive::<Int64Type>()
+            .values()
+            .iter()
+            .enumerate()
+            .map(|(i, &key)| (key, (before_ids.value(i), before_versions.value(i))))
+            .collect();
+        let next_id = ds.manifest.next_row_id;
+        let job = MergeInsertBuilder::try_new(ds, vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .try_build()
+            .unwrap();
+        let plan = job.explain_plan(None, false).await.unwrap();
+        assert_eq!(plan.contains("IndexJoin"), use_index, "{plan}");
+        let (merged, stats) = job
+            .execute_batches(vec![
+                source.slice(0, 6),
+                source.slice(6, source.num_rows() - 6),
+            ])
+            .await
+            .unwrap();
+        let mut scan = merged.scan();
+        scan.project(&["id", "bucket", "value", ROW_CREATED_AT_VERSION])
+            .unwrap()
+            .with_row_id()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first("id".into())]))
+            .unwrap();
+        let rows = scan.try_into_batch().await.unwrap();
+        let ids = rows[ROW_ID].as_primitive::<UInt64Type>();
+        let created = rows[ROW_CREATED_AT_VERSION].as_primitive::<UInt64Type>();
+        let mut fresh = HashSet::new();
+        for (i, &key) in rows["id"]
+            .as_primitive::<Int64Type>()
+            .values()
+            .iter()
+            .enumerate()
+        {
+            let id = ids.value(i);
+            if let Some(&old) = original.get(&key) {
+                assert_eq!(old, (id, created.value(i)), "seed {seed}, key {key}");
+            } else {
+                assert_eq!(created.value(i), merged.version().version);
+                assert!(id >= next_id && fresh.insert(id));
+            }
+        }
+        assert_eq!(fresh.len(), 5); // deleted, changed, overlaid, 13 and 102
+        results.push((
+            rows.project(
+                &["id", "bucket", "value", ROW_CREATED_AT_VERSION]
+                    .map(|name| rows.schema().index_of(name).unwrap()),
+            )
+            .unwrap(),
+            stats.num_updated_rows,
+            stats.num_inserted_rows,
+        ));
+    }
+    assert_eq!(results[0], results[1], "seed {seed}");
+}
+
+/// Legacy btree segments report row ids, which under stable row ids the
+/// join must translate to addresses. An update first moves the row with
+/// value 9 out of its indexed fragment, and an overlay changes the key of the
+/// row with value 11 in place, so neither old posting may match.
+/// The join resolves matched IDs without building a table-wide row ID index.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_index_join_legacy_row_id_segments(
+    #[values(WhenMatched::UpdateAll, WhenMatched::Delete)] when_matched: WhenMatched,
+) {
+    let source = record_batch!(("value", Int32, [10, 9, 100, 20, 11, 200])).unwrap();
+    let mut results = Vec::new();
+    for use_index in [true, false] {
+        let dir =
+            crate::utils::test::copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance")
+                .unwrap();
+        let mut ds = Dataset::open(&dir.path_str()).await.unwrap();
+        // With two live segments the logical index filters moved postings
+        // before the join sees them. Keep the segment whose IDs differ from addresses.
+        ds.delete("_rowid < 8").await.unwrap();
+        let ds = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+            .update_where("value = 9")
+            .unwrap()
+            .set("value", "100")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let row = ds
+            .scan()
+            .filter("value = 11")
+            .unwrap()
+            .with_row_address()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let addr = row[ROW_ADDR].as_primitive::<UInt64Type>().value(0);
+        let ds = commit_key_overlay(
+            ds,
+            record_batch!((ROW_ADDR, UInt64, [addr]), ("value", Int32, [200])).unwrap(),
+        )
+        .await;
+        let job = MergeInsertBuilder::try_new(ds.clone(), vec!["value".to_string()])
+            .unwrap()
+            .when_matched(when_matched.clone())
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .try_build()
+            .unwrap();
+        let plan = job.explain_plan(None, false).await.unwrap();
+        assert_eq!(plan.contains("IndexJoin"), use_index, "{plan}");
+        if use_index {
+            let report = job
+                .analyze_plan_report_batches(vec![source.clone()])
+                .await
+                .unwrap();
+            assert!(report.execution.error.is_none());
+            assert_eq!(report.join_index_segments, Some(1));
+            let metrics = report.execution.operators.iter().flat_map(|op| &op.metrics);
+            assert!(metrics.clone().any(|m| m.name == "row_id_resolution_time"
+                && matches!(m.value, ExecutionMetricValue::Time(_))));
+            // Only key 10 survives. The old postings for 9 and 11 reached the join.
+            assert!(metrics.clone().any(|m| m.name == "index_candidates"
+                && matches!(m.value, ExecutionMetricValue::Count(3))));
+            assert_eq!(report.mapped_target_rows, Some(1));
+        }
+        let (merged, stats) = job
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                [Ok(source.clone())],
+                source.schema(),
+            )))
+            .await
+            .unwrap();
+        if use_index {
+            let (cache, e_tag) = ds
+                .table_state
+                .row_visibility_cache(&ds.manifest, &ds.index_cache);
+            for with_deletions in [true, false] {
+                let key = crate::session::index_caches::RowIdIndexKey {
+                    version: ds.manifest.version,
+                    with_deletions,
+                    e_tag,
+                };
+                assert!(
+                    cache.get_with_key(&key).await.is_none(),
+                    "the merge built a row id index of the whole table \
+                     (with_deletions={with_deletions})"
+                );
+            }
+        }
+        if matches!(when_matched, WhenMatched::UpdateAll) {
+            let preserved = merged
+                .take_rows(&[10, 9, 11], merged.schema().clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                preserved["value"].as_primitive::<Int32Type>().values(),
+                &[10, 100, 200]
+            );
+        }
+        results.push((
+            sorted_rows(&merged, &["value"]).await,
+            stats.num_updated_rows,
+            stats.num_inserted_rows,
+            stats.num_deleted_rows,
+        ));
+    }
+    assert_eq!(results[0], results[1]);
+    // 10, 100 and 200 match; 9, 11 and 20 are inserted.
+    assert_eq!(results[0].2, 3);
+}
+
+/// On a table that spills row lineage, a merge that rewrites rows carries each
+/// matched row's created-at version. The index join supplies it for indexed
+/// and unindexed matches, including from a compacted fragment whose rows were
+/// created at different versions, and the table ends the same as through the
+/// hash join.
+#[tokio::test]
+async fn test_index_join_carries_created_at_versions() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let batch = |ids: std::ops::Range<i64>, value: i64| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids.clone())),
+                Arc::new(Int64Array::from_iter_values(ids.map(|_| value))),
+            ],
+        )
+        .unwrap()
+    };
+    let params = WriteParams {
+        max_rows_per_file: 10,
+        enable_stable_row_ids: true,
+        ..Default::default()
+    };
+    let mut results = Vec::new();
+    for use_index in [true, false] {
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch(0..20, 0))], schema.clone()),
+            "memory://",
+            Some(params.clone()),
+        )
+        .await
+        .unwrap();
+        ds.update_config([
+            (SPILL_ROW_LINEAGE_CONFIG_KEY, "true"),
+            (INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, "0"),
+        ])
+        .await
+        .unwrap();
+        // Rows created at a later version, inside the index.
+        ds.append(
+            RecordBatchIterator::new([Ok(batch(20..30, 1))], schema.clone()),
+            Some(params.clone()),
+        )
+        .await
+        .unwrap();
+        // One fragment holding rows created at both versions.
+        crate::dataset::optimize::compact_files(
+            &mut ds,
+            crate::dataset::optimize::CompactionOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.get_fragments().len(), 1);
+        ds.create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        ds.delete("id = 3").await.unwrap();
+        // Rows outside the index, created later still.
+        ds.append(
+            RecordBatchIterator::new([Ok(batch(30..35, 2))], schema.clone()),
+            Some(params.clone()),
+        )
+        .await
+        .unwrap();
+
+        let source = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 3, 25, 32, 50])),
+                Arc::new(Int64Array::from(vec![9, 9, 9, 9, 9])),
+            ],
+        )
+        .unwrap();
+        let job = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .try_build()
+            .unwrap();
+        let plan = job.explain_plan(None, false).await.unwrap();
+        assert_eq!(plan.contains("IndexJoin"), use_index, "{plan}");
+        if use_index {
+            let report = job
+                .analyze_plan_report_batches(vec![source.clone()])
+                .await
+                .unwrap();
+            assert!(report.execution.error.is_none());
+            let metrics = report.execution.operators.iter().flat_map(|op| &op.metrics);
+            assert!(metrics.clone().any(|m| m.name == "lineage_take_time"
+                && matches!(m.value, ExecutionMetricValue::Time(_))));
+            assert!(
+                metrics
+                    .into_iter()
+                    .any(|m| m.name == "captured_row_id_segments"
+                        && matches!(m.value, ExecutionMetricValue::Gauge(1..)))
+            );
+        }
+        let (ds, stats) = job
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                [Ok(source.clone())],
+                source.schema(),
+            )))
+            .await
+            .unwrap();
+
+        let mut scanner = ds.scan();
+        scanner
+            .project(&["id", "value", lance_core::ROW_CREATED_AT_VERSION])
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "id".to_string(),
+            )]))
+            .unwrap();
+        results.push((
+            scanner.try_into_batch().await.unwrap(),
+            stats.num_updated_rows,
+            stats.num_inserted_rows,
+        ));
+    }
+    assert_eq!(results[0], results[1]);
+    // 1, 25 and 32 are updated; 3 (deleted) and 50 are inserted.
+    assert_eq!((results[0].1, results[0].2), (3, 2));
+    // Updated rows keep the version they were created at.
+    let rows = &results[0].0;
+    let ids = rows["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let created = rows[lance_core::ROW_CREATED_AT_VERSION].as_primitive::<UInt64Type>();
+    let created_at =
+        |id| created.value(ids.values().iter().position(|&value| value == id).unwrap());
+    assert!(created_at(1) < created_at(25));
+    assert!(created_at(25) < created_at(32));
 }
 
 /// A string key joins through the index, including rows outside it, and

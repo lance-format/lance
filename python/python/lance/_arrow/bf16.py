@@ -298,8 +298,12 @@ if _PANDAS_AVAILABLE:
                 if na_value is no_default:
                     na_value = self.dtype.na_value
                 mask = storage.is_null().to_numpy(zero_copy_only=False)
+                # For short columns the extra NaN scan costs more than boxing.
+                bulk_fill = len(values) >= 1024 and (
+                    type(na_value) is int or type(na_value) is float
+                )
                 if (
-                    na_value is None
+                    (na_value is None or bulk_fill)
                     and dtype is not None
                     and np.dtype(dtype) in (np.float32, np.float64)
                 ):
@@ -308,7 +312,13 @@ if _PANDAS_AVAILABLE:
                         has_nan = np.isnan(values).any()
                     if not has_nan:
                         result = values.astype(dtype)
-                        result[mask] = np.nan
+                        if na_value is None:
+                            result[mask] = np.nan
+                        else:
+                            # Cast the fill once through object to preserve NumPy's
+                            # overflow and underflow behavior under strict settings.
+                            fill = np.array([na_value], dtype=object)
+                            result[mask] = fill.astype(dtype)
                         return result
                 values = values.astype(object)
                 values[mask] = na_value
