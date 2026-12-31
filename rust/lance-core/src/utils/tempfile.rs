@@ -20,8 +20,27 @@ use std::{
     path::{Path as StdPath, PathBuf},
 };
 use tempfile::NamedTempFile;
+use url::Url;
 
 use crate::Result;
+
+/// Convert a temporary path to an object store path.
+///
+/// `TMPDIR` is set by the user and may hold empty, `.` or `..` segments, as in
+/// `/tmp//work`. Object store paths don't allow those, so resolve them first.
+fn to_obj_path(std_path: &StdPath, path_str: &str) -> ObjPath {
+    ObjPath::parse(path_str)
+        .or_else(|_| {
+            let url = Url::from_file_path(std::fs::canonicalize(std_path).unwrap()).unwrap();
+            // An object store path would drop the server of a Windows network path.
+            assert!(
+                url.host().is_none(),
+                "temporary path {path_str} is on a network share"
+            );
+            ObjPath::from_url_path(url.path())
+        })
+        .unwrap()
+}
 
 /// A temporary directory
 ///
@@ -78,7 +97,7 @@ impl TempDir {
     ///
     /// This path will be safe to use as a URI on Windows
     pub fn obj_path(&self) -> ObjPath {
-        ObjPath::parse(self.path_str()).unwrap()
+        to_obj_path(self.std_path(), &self.path_str())
     }
 }
 
@@ -235,7 +254,7 @@ impl TempFile {
     ///
     /// This path will be safe to use as a URI on Windows
     pub fn obj_path(&self) -> ObjPath {
-        ObjPath::parse(self.path_str()).unwrap()
+        to_obj_path(self.std_path(), &self.path_str())
     }
 }
 
@@ -296,7 +315,7 @@ impl std::ops::Deref for TempObjFile {
 impl Default for TempObjFile {
     fn default() -> Self {
         let tempdir = TempDir::default();
-        let path = ObjPath::parse(format!("{}/some_file", tempdir.path_str())).unwrap();
+        let path = tempdir.obj_path().join("some_file");
         Self {
             _tempdir: tempdir,
             path,
@@ -339,5 +358,32 @@ impl Deref for TempStdPath {
 impl AsRef<StdPath> for TempStdPath {
     fn as_ref(&self) -> &StdPath {
         self.path.as_path()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::empty_segment("//work")]
+    #[case::current_dir("/./work")]
+    #[case::parent_dir("/work/../work")]
+    fn test_obj_path_of_unnormalized_temp_root(#[case] suffix: &str) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("work")).unwrap();
+        let temp_root = format!("{}{suffix}", root.path().to_str().unwrap());
+        let expected_root = ObjPath::from_filesystem_path(root.path().join("work")).unwrap();
+
+        let dir = TempDir {
+            tempdir: tempfile::tempdir_in(&temp_root).unwrap(),
+        };
+        assert_eq!(dir.obj_path().parent().unwrap(), expected_root);
+
+        let file = TempFile {
+            temppath: NamedTempFile::new_in(&temp_root).unwrap(),
+        };
+        assert_eq!(file.obj_path().parent().unwrap(), expected_root);
     }
 }

@@ -55,7 +55,7 @@ public class OpenDatasetBuilder {
   private LanceNamespace namespaceClient;
   private List<String> tableId;
   private ReadOptions options = new ReadOptions.Builder().build();
-  private Map<String, Map<String, String>> baseStoreParams = new HashMap<>();
+  private Map<String, Map<String, String>> baseStoreParams;
   private Session session;
 
   /** Creates a new builder instance. Package-private, use Dataset.open() instead. */
@@ -117,12 +117,18 @@ public class OpenDatasetBuilder {
   /**
    * Sets the read options.
    *
+   * <p>Base store parameters in {@code options} replace those set with {@link
+   * #baseStoreParams(Map)}. If {@code options} has none, the earlier ones are kept.
+   *
    * @param options Read options
    * @return this builder instance
    */
   public OpenDatasetBuilder readOptions(ReadOptions options) {
+    Map<String, Map<String, String>> params = options.getBaseStoreParams();
+    if (params != null && !params.isEmpty()) {
+      this.baseStoreParams = null;
+    }
     this.options = options;
-    this.baseStoreParams = options.getBaseStoreParams();
     return this;
   }
 
@@ -196,13 +202,20 @@ public class OpenDatasetBuilder {
     if (hasNamespaceClient) {
       return buildFromNamespaceClient();
     }
-    return Dataset.open(allocator, allocator == null, uri, options, baseStoreParams, session);
+    return Dataset.open(
+        allocator, allocator == null, uri, options, effectiveBaseStoreParams(), session);
+  }
+
+  private Map<String, Map<String, String>> effectiveBaseStoreParams() {
+    return baseStoreParams != null ? baseStoreParams : options.getBaseStoreParams();
   }
 
   private Dataset buildFromNamespaceClient() {
     // Call describe_table to get location and storage options
     DescribeTableRequest request = new DescribeTableRequest();
     request.setId(tableId);
+    // The namespace spec lets a server skip credentials unless they are requested.
+    request.setVendCredentials(true);
     // Do not set the dataset version here. Some namespace implementations only support describing
     // the latest table metadata; the requested version is applied when opening the dataset below.
 
@@ -228,7 +241,7 @@ public class OpenDatasetBuilder {
     options.getRef().ifPresent(optionsBuilder::setRef);
     options.getBlockSize().ifPresent(optionsBuilder::setBlockSize);
     options.getSerializedManifest().ifPresent(optionsBuilder::setSerializedManifest);
-    optionsBuilder.setBaseStoreParams(baseStoreParams);
+    optionsBuilder.setBaseStoreParams(effectiveBaseStoreParams());
 
     Map<String, String> storageOptions = new HashMap<>(options.getStorageOptions());
     if (namespaceStorageOptions != null) {
@@ -246,7 +259,7 @@ public class OpenDatasetBuilder {
         allocator == null,
         location,
         optionsBuilder.build(),
-        baseStoreParams,
+        effectiveBaseStoreParams(),
         session,
         namespaceClient,
         tableId,

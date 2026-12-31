@@ -441,6 +441,82 @@ impl<'a> TransactionRebase<'a> {
             ..
         } = &mut self.transaction.operation
         {
+            // An exact-source commit is a compare-and-swap on its removal set,
+            // and this is the last point that sees the manifest the current
+            // attempt publishes onto. Per-operation checks cannot express it (a
+            // rebased `Merge` shows no evidence an indexed column was rewritten
+            // in place), so re-prove every removed source here, on every attempt.
+            let exact_source_cas = self
+                .transaction
+                .transaction_properties
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key(lance_table::transaction::EXACT_SOURCE_CAS_PROPERTY)
+                });
+            if exact_source_cas {
+                let live = load_all_indices(dataset, index_hook).await?;
+                for removed in removed_indices.iter() {
+                    let current = live.iter().find(|segment| segment.uuid == removed.uuid);
+                    let unchanged = current.is_some_and(|segment| {
+                        segment.fragment_bitmap == removed.fragment_bitmap
+                            && segment.dataset_version == removed.dataset_version
+                            && segment.base_id == removed.base_id
+                    });
+                    if !unchanged {
+                        return Err(Error::invalid_input(format!(
+                            "commit_index_merge_results: source segment {} of index '{}' \
+                             changed while the commit was in flight; a concurrent commit \
+                             replaced or pruned it, so this merge would republish stale \
+                             entries. Re-plan the merge.",
+                            removed.uuid, removed.name
+                        )));
+                    }
+                }
+                // Manifest construction drops any existing entry, in any index,
+                // whose id a new segment reuses, so output freshness must also be
+                // re-proven against the manifest this attempt publishes onto.
+                let removed_ids = removed_indices
+                    .iter()
+                    .map(|segment| segment.uuid)
+                    .collect::<HashSet<_>>();
+                for new_index in new_indices.iter() {
+                    if !removed_ids.contains(&new_index.uuid)
+                        && live.iter().any(|segment| segment.uuid == new_index.uuid)
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "commit_index_merge_results: output segment {} of index '{}' \
+                             is already a committed segment; publishing it would silently \
+                             drop that segment. Re-plan the merge.",
+                            new_index.uuid, new_index.name
+                        )));
+                    }
+                }
+                // The name-conflict rule is waived for this commit, so coverage
+                // overlap with same-name segments that landed in the window
+                // must be re-proven here as well.
+                for new_index in new_indices.iter() {
+                    let Some(new_bitmap) = new_index.fragment_bitmap.as_ref() else {
+                        continue;
+                    };
+                    for segment in live.iter() {
+                        if segment.name == new_index.name
+                            && !removed_ids.contains(&segment.uuid)
+                            && segment
+                                .fragment_bitmap
+                                .as_ref()
+                                .is_some_and(|bitmap| !bitmap.is_disjoint(new_bitmap))
+                        {
+                            return Err(Error::invalid_input(format!(
+                                "commit_index_merge_results: output segment {} of index \
+                                 '{}' overlaps segment {} committed while the merge was \
+                                 in flight. Re-plan the merge.",
+                                new_index.uuid, new_index.name, segment.uuid
+                            )));
+                        }
+                    }
+                }
+            }
+
             // A tagged trim is re-derived against the CURRENT entry whenever
             // this attempt builds on a version newer than the one it read,
             // mirroring the stable-partition rewrite's assemble-at-attempt:
@@ -562,7 +638,7 @@ impl<'a> TransactionRebase<'a> {
                     new_indices,
                     rewrites,
                     dataset.schema(),
-                    dataset.state.fragment_bitmap.as_ref(),
+                    dataset.fragment_bitmap().as_ref(),
                     self.current_lineage.as_ref(),
                 );
 

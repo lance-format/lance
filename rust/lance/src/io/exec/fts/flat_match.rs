@@ -3,11 +3,11 @@
 
 //! Flat Match filtering and query execution nodes.
 
-use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arrow::array::BooleanBuilder;
-use arrow_array::{Array, BooleanArray};
+use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::SchemaRef;
 use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -15,16 +15,19 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::ChildStats;
 use datafusion::physical_plan::StatisticsArgs;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion_physical_plan::ExecutionPlanProperties;
 use datafusion_physical_plan::metrics::BaselineMetrics;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::{self};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::iter_str_array;
-use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
+use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
@@ -33,7 +36,6 @@ use crate::index::scalar::inverted::{
     load_segments_with_index_name, resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::row_addr_mask::apply_mask;
 use crate::io::exec::utils::{FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter};
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
@@ -42,8 +44,9 @@ use lance_index::scalar::inverted::query::{
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, FtsIdentityDomain,
-    MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
-    flat_bm25_search_stream_with_fuzzy_and_scorer, fts_schema,
+    InvertedIndexParams, MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
+    flat_bm25_search_stream_with_fuzzy_scorer_and_emit_mask, fts_schema,
+    prepare_bm25_query_with_operator,
 };
 use lance_select::MaskDomain;
 use tracing::instrument;
@@ -689,6 +692,9 @@ impl ExecutionPlan for FlatMatchFilterExec {
 ///     if let Some(index_name) = exec.index_name() {
 ///         rebuilt = rebuilt.with_index_name(index_name).ok()?;
 ///     }
+///     if let Some(tokenizer_params) = exec.tokenizer_params() {
+///         rebuilt = rebuilt.with_tokenizer_params(tokenizer_params.clone());
+///     }
 ///     if let Some(scorer) = exec.base_scorer() {
 ///         rebuilt = rebuilt.with_base_scorer(scorer.clone());
 ///     }
@@ -710,12 +716,20 @@ pub struct FlatMatchQueryExec {
     /// Optional canonical expanded vocabulary + corpus-wide BM25 scorer.
     /// Mutually exclusive with `base_scorer`.
     prepared_query: Option<Arc<PreparedBm25Query>>,
+    /// When true and indexed segments are opened without an explicit scorer
+    /// override, prepare a canonical scorer from the indexed segments alone so
+    /// already-indexed rerank candidates are not double-counted into corpus stats.
+    score_with_indexed_corpus_only: bool,
     /// Publishes the scorer extended with this flat branch's documents.
     shared_scorer: Option<Arc<SharedFtsScorer>>,
     /// Optional pre-resolved segment list. See
     /// [`MatchQueryExec::new_with_segments`].
     preset_segments: Option<Vec<IndexMetadata>>,
     index_name: Option<String>,
+    /// Explicit tokenizer override used instead of discovering an on-disk
+    /// index on `dataset` (for example, an SSTable whose index is absent or
+    /// superseded by newer table settings).
+    tokenizer_params: Option<InvertedIndexParams>,
     document_granularity: DocumentGranularity,
     document_column: String,
     schema: SchemaRef,
@@ -813,9 +827,11 @@ impl FlatMatchQueryExec {
             candidate_filter: PreFilterSource::None,
             base_scorer: None,
             prepared_query: None,
+            score_with_indexed_corpus_only: false,
             shared_scorer: None,
             preset_segments: None,
             index_name: None,
+            tokenizer_params: None,
             document_granularity,
             document_column,
             schema,
@@ -873,9 +889,11 @@ impl FlatMatchQueryExec {
             unindexed_input,
             base_scorer: None,
             prepared_query: None,
+            score_with_indexed_corpus_only: false,
             shared_scorer: None,
             preset_segments: Some(segments),
             index_name: None,
+            tokenizer_params: None,
             candidate_filter: PreFilterSource::None,
             document_granularity,
             document_column,
@@ -906,6 +924,25 @@ impl FlatMatchQueryExec {
         self
     }
 
+    /// Score input documents against the opened index segments' corpus
+    /// statistics without adding the input rows back into those statistics.
+    ///
+    /// Used by vector-prefiltered BM25 reranking when the entire table is
+    /// already covered by healthy index segments so reranked candidates are
+    /// not double-counted.
+    pub(crate) fn with_indexed_corpus_scoring_only(mut self) -> Self {
+        self.score_with_indexed_corpus_only = true;
+        self
+    }
+
+    /// Tokenize flat documents and queries with `params` directly, ignoring
+    /// any on-disk FTS index on `dataset`.
+    pub fn with_tokenizer_params(mut self, params: InvertedIndexParams) -> Self {
+        self.tokenizer_params = Some(params);
+        self.tokenized_query = Arc::new(OnceLock::new());
+        self
+    }
+
     pub(super) fn uses_shared_scorer(&self, scorer: &Arc<SharedFtsScorer>) -> bool {
         self.shared_scorer
             .as_ref()
@@ -925,9 +962,11 @@ impl FlatMatchQueryExec {
             candidate_filter: self.candidate_filter.clone(),
             base_scorer: self.base_scorer.clone(),
             prepared_query: self.prepared_query.clone(),
+            score_with_indexed_corpus_only: self.score_with_indexed_corpus_only,
             shared_scorer: Some(scorer),
             preset_segments: self.preset_segments.clone(),
             index_name: self.index_name.clone(),
+            tokenizer_params: self.tokenizer_params.clone(),
             document_granularity: self.document_granularity,
             document_column: self.document_column.clone(),
             schema: self.schema.clone(),
@@ -999,6 +1038,10 @@ impl FlatMatchQueryExec {
         self.preset_segments.as_deref()
     }
 
+    pub fn tokenizer_params(&self) -> Option<&InvertedIndexParams> {
+        self.tokenizer_params.as_ref()
+    }
+
     /// Record `limit` in this node's params, keeping its input, candidate filter
     /// and scorers. Flat matching still emits every match, since a later row may
     /// score higher; the enclosing relevance `SortExec.fetch` makes the top-k cut.
@@ -1014,9 +1057,11 @@ impl FlatMatchQueryExec {
             candidate_filter: self.candidate_filter.clone(),
             base_scorer: self.base_scorer.clone(),
             prepared_query: self.prepared_query.clone(),
+            score_with_indexed_corpus_only: self.score_with_indexed_corpus_only,
             shared_scorer: self.shared_scorer.clone(),
             preset_segments: self.preset_segments.clone(),
             index_name: self.index_name.clone(),
+            tokenizer_params: self.tokenizer_params.clone(),
             document_granularity: self.document_granularity,
             document_column: self.document_column.clone(),
             schema: self.schema.clone(),
@@ -1082,9 +1127,11 @@ impl ExecutionPlan for FlatMatchQueryExec {
             candidate_filter,
             base_scorer: self.base_scorer.clone(),
             prepared_query: self.prepared_query.clone(),
+            score_with_indexed_corpus_only: self.score_with_indexed_corpus_only,
             shared_scorer: self.shared_scorer.clone(),
             preset_segments: self.preset_segments.clone(),
             index_name: self.index_name.clone(),
+            tokenizer_params: self.tokenizer_params.clone(),
             document_granularity: self.document_granularity,
             document_column: self.document_column.clone(),
             schema: self.schema.clone(),
@@ -1105,9 +1152,11 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let candidate_filter = self.candidate_filter.clone();
         let preset_base_scorer = self.base_scorer.clone();
         let preset_prepared_query = self.prepared_query.clone();
+        let score_with_indexed_corpus_only = self.score_with_indexed_corpus_only;
         let shared_scorer_producer = self.shared_scorer.clone().map(SharedFtsScorerProducer::new);
         let preset_segments = self.preset_segments.clone();
         let index_name = self.index_name.clone();
+        let tokenizer_params = self.tokenizer_params.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
                 .with_read_budget(&self.dataset.session, &context),
@@ -1146,97 +1195,170 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let stream = stream::once(async move {
             let shared_scorer_producer = shared_scorer_producer;
             let result = async {
-                let segments = match preset_segments {
-                    Some(segments) => Some(segments),
-                    None => {
-                        load_segments_with_index_name(
-                            &ds,
-                            &column,
-                            document_granularity,
-                            index_name.as_deref(),
-                        )
-                        .await?
+                let segments = if tokenizer_params.is_some() {
+                    None
+                } else {
+                    match preset_segments {
+                        Some(segments) => Some(segments),
+                        None => {
+                            load_segments_with_index_name(
+                                &ds,
+                                &column,
+                                document_granularity,
+                                index_name.as_deref(),
+                            )
+                            .await?
+                        }
                     }
+                    .filter(|segments| !segments.is_empty())
                 };
-                let segments = segments.filter(|segments| !segments.is_empty());
-                let (doc_tokenizer, query_tokenizer, opened_indices, base_scorer) = match segments {
-                    None => {
-                        // A residual-only distributed scope must not implicitly
-                        // open every committed segment. Read tokenizer metadata
-                        // from the pinned snapshot without constructing an index
-                        // or borrowing any of its document/term statistics.
-                        let (doc_tokenizer, mut query_tokenizer) = match load_fts_tokenizer_params(
-                            &ds,
-                            &column,
-                            document_granularity,
-                            index_name.as_deref(),
-                        )
-                        .await?
-                        {
-                            Some(params) => {
-                                let tokenizer = params.build()?;
-                                let query_tokenizer = params
-                                    .match_query_tokenizer_override(
-                                        tokenizer.as_ref(),
-                                        query.fuzziness,
+                let (doc_tokenizer, query_tokenizer, opened_indices, base_scorer, prepared_query) =
+                    match segments {
+                        None => {
+                            // A residual-only distributed scope must not implicitly
+                            // open every committed segment. Read tokenizer metadata
+                            // from the pinned snapshot without constructing an index
+                            // or borrowing any of its document/term statistics.
+                            let resolved_params = match tokenizer_params {
+                                Some(params) => Some(params),
+                                None => {
+                                    load_fts_tokenizer_params(
+                                        &ds,
+                                        &column,
+                                        document_granularity,
+                                        index_name.as_deref(),
                                     )
-                                    .unwrap_or_else(|| tokenizer.clone());
-                                (tokenizer, query_tokenizer)
-                            }
-                            None => {
-                                let tokenizer = default_text_tokenizer();
-                                (tokenizer.clone(), tokenizer)
-                            }
-                        };
-                        let query_tokens =
-                            try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
-                        record_tokenized_query(&tokenized_query, &query_tokens);
-                        (
-                            doc_tokenizer,
-                            query_tokenizer,
-                            Vec::new(),
-                            preset_base_scorer.map(|scorer| (*scorer).clone()),
-                        )
-                    }
-                    Some(segments) => {
-                        let _details = load_segment_details(&ds, &column, &segments).await?;
-                        let indices =
-                            open_fts_segments(&ds, &column, &segments, &metrics.index_metrics)
-                                .await?;
-                        metrics.record_parts_searched(
-                            indices.iter().map(|index| index.partition_count()).sum(),
-                        );
-                        let first_index = indices.first().ok_or(DataFusionError::Execution(
-                            format!("FTS index for column {} has no segments", column),
-                        ))?;
-                        let doc_tokenizer = first_index.tokenizer();
-                        let mut query_tokenizer =
-                            first_index.tokenizer_for_match_query(query.fuzziness);
-                        let query_tokens =
-                            try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
-                        record_tokenized_query(&tokenized_query, &query_tokens);
-                        let base_scorer = match preset_base_scorer {
-                            Some(scorer) => Some((*scorer).clone()),
-                            None if is_fuzzy || preset_prepared_query.is_some() => None,
-                            None => {
-                                let scorer_start = std::time::Instant::now();
-                                let scorer = build_global_bm25_scorer(
-                                    &indices,
-                                    &query_tokens,
-                                    &FtsSearchParams::new(),
-                                    Some(metrics.as_ref()),
-                                )
-                                .boxed()
-                                .await?;
-                                metrics.record_scorer_build(scorer_start.elapsed());
-                                Some(scorer)
-                            }
-                        };
-                        (doc_tokenizer, query_tokenizer, indices, base_scorer)
-                    }
+                                    .await?
+                                }
+                            };
+                            let (doc_tokenizer, mut query_tokenizer) = match resolved_params {
+                                Some(params) => {
+                                    let tokenizer = params.build()?;
+                                    let query_tokenizer = params
+                                        .match_query_tokenizer_override(
+                                            tokenizer.as_ref(),
+                                            query.fuzziness,
+                                        )
+                                        .unwrap_or_else(|| tokenizer.clone());
+                                    (tokenizer, query_tokenizer)
+                                }
+                                None => {
+                                    let tokenizer = default_text_tokenizer();
+                                    (tokenizer.clone(), tokenizer)
+                                }
+                            };
+                            let query_tokens =
+                                try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
+                            record_tokenized_query(&tokenized_query, &query_tokens);
+                            (
+                                doc_tokenizer,
+                                query_tokenizer,
+                                Vec::new(),
+                                preset_base_scorer.map(|scorer| (*scorer).clone()),
+                                preset_prepared_query,
+                            )
+                        }
+                        Some(segments) => {
+                            let _details = load_segment_details(&ds, &column, &segments).await?;
+                            let indices =
+                                open_fts_segments(&ds, &column, &segments, &metrics.index_metrics)
+                                    .await?;
+                            metrics.record_parts_searched(
+                                indices.iter().map(|index| index.partition_count()).sum(),
+                            );
+                            let first_index = indices.first().ok_or(DataFusionError::Execution(
+                                format!("FTS index for column {} has no segments", column),
+                            ))?;
+                            let doc_tokenizer = first_index.tokenizer();
+                            let mut query_tokenizer =
+                                first_index.tokenizer_for_match_query(query.fuzziness);
+                            let query_tokens =
+                                try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
+                            record_tokenized_query(&tokenized_query, &query_tokens);
+                            let (base_scorer, prepared_query) = match preset_prepared_query {
+                                Some(prepared) => (None, Some(prepared)),
+                                None if score_with_indexed_corpus_only
+                                    && preset_base_scorer.is_none() =>
+                                {
+                                    let scorer_start = std::time::Instant::now();
+                                    let prepare_params = FtsSearchParams::new()
+                                        .with_fuzziness(query.fuzziness)
+                                        .with_max_expansions(query.max_expansions)
+                                        .with_prefix_length(query.prefix_length)
+                                        .with_last_as_prefix(query.last_as_prefix)
+                                        .with_phrase_slop(phrase_slop);
+                                    let prepared = prepare_bm25_query_with_operator(
+                                        &indices,
+                                        query_tokens,
+                                        &prepare_params,
+                                        query.operator,
+                                        Some(metrics.as_ref()),
+                                        None,
+                                    )
+                                    .boxed()
+                                    .await?;
+                                    metrics.record_scorer_build(scorer_start.elapsed());
+                                    (None, Some(Arc::new(prepared)))
+                                }
+                                None => {
+                                    let base_scorer = match preset_base_scorer {
+                                        Some(scorer) => Some((*scorer).clone()),
+                                        None if is_fuzzy => None,
+                                        None => {
+                                            let scorer_start = std::time::Instant::now();
+                                            let scorer = build_global_bm25_scorer(
+                                                &indices,
+                                                &query_tokens,
+                                                &FtsSearchParams::new(),
+                                                Some(metrics.as_ref()),
+                                            )
+                                            .boxed()
+                                            .await?;
+                                            metrics.record_scorer_build(scorer_start.elapsed());
+                                            Some(scorer)
+                                        }
+                                    };
+                                    (base_scorer, None)
+                                }
+                            };
+                            (
+                                doc_tokenizer,
+                                query_tokenizer,
+                                indices,
+                                base_scorer,
+                                prepared_query,
+                            )
+                        }
+                    };
+
+                // Candidate selection is loaded before scanning the flat corpus so
+                // non-selected rows still contribute to corpus-wide BM25 statistics
+                // without being retained in flat match buffers, and even an empty
+                // selection still publishes the shared corpus scorer.
+                let emit_mask = match candidate_filter {
+                    PreFilterSource::FilteredRowIds(input) => Some(
+                        FilteredRowIdsToPrefilter::new(input.execute(partition, context)?)
+                            .load()
+                            .await?
+                            .into_domain(&ds, MaskDomain::RowAddress)
+                            .await?,
+                    ),
+                    PreFilterSource::ScalarIndexQuery(input) => Some(
+                        SelectionVectorToPrefilter::try_new(
+                            &input,
+                            partition,
+                            context,
+                            ds.clone(),
+                        )?
+                        .load()
+                        .await?
+                        .into_domain(&ds, MaskDomain::RowAddress)
+                        .await?,
+                    ),
+                    PreFilterSource::None => None,
                 };
 
-                flat_bm25_search_stream_with_fuzzy_and_scorer(
+                flat_bm25_search_stream_with_fuzzy_scorer_and_emit_mask(
                     unindexed_input,
                     document_column,
                     query.terms,
@@ -1257,8 +1379,9 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         max_expansions: query.max_expansions,
                         prefix_length: query.prefix_length,
                         last_as_prefix: query.last_as_prefix,
-                        prepared_query: preset_prepared_query,
+                        prepared_query,
                     },
+                    emit_mask,
                 )
                 .await
             }
@@ -1269,38 +1392,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     if let Some(producer) = shared_scorer_producer {
                         producer.publish_with_prepared(Arc::new(scorer), prepared_query);
                     }
-                    // Candidate selection is deliberately inside this node: even
-                    // an empty selection must not remove the corpus producer.
-                    let mask = match candidate_filter {
-                        PreFilterSource::FilteredRowIds(input) => {
-                            FilteredRowIdsToPrefilter::new(input.execute(partition, context)?)
-                                .load()
-                                .await?
-                        }
-                        PreFilterSource::ScalarIndexQuery(input) => {
-                            SelectionVectorToPrefilter::try_new(
-                                &input,
-                                partition,
-                                context,
-                                ds.clone(),
-                            )?
-                            .load()
-                            .await?
-                        }
-                        PreFilterSource::None => return Ok(stream),
-                    };
-                    // This node emits the row addresses the FTS path ranks
-                    // on, so a source that produced row ids is translated.
-                    let mask = mask.into_domain(&ds, MaskDomain::RowAddress).await?;
-                    let schema = stream.schema();
-                    let stream = stream.map(move |batch| {
-                        let _timer = metrics.baseline_metrics.elapsed_compute().timer();
-                        // The mask was translated into the row-address space
-                        // above, which is what this node emits.
-                        apply_mask(&mask, batch?, ROW_ADDR)
-                    });
-                    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream))
-                        as SendableRecordBatchStream)
+                    Ok(stream)
                 }
                 Err(error) => {
                     if let Some(producer) = shared_scorer_producer {
@@ -1339,6 +1431,167 @@ impl ExecutionPlan for FlatMatchQueryExec {
 
     fn supports_limit_pushdown(&self) -> bool {
         false
+    }
+}
+
+type SharedRerankBatchesFuture =
+    Shared<BoxFuture<'static, std::result::Result<Arc<Vec<RecordBatch>>, Arc<str>>>>;
+
+#[derive(Debug)]
+struct SharedRerankEntry {
+    context: Weak<datafusion::execution::TaskContext>,
+    future: SharedRerankBatchesFuture,
+}
+
+#[derive(Debug, Default)]
+struct SharedRerankState {
+    queries: Mutex<HashMap<(usize, usize), SharedRerankEntry>>,
+}
+
+/// Shares one execution of a single-partition vector-candidate plan between
+/// flat BM25 scoring and vector-order tie-break joining in `fts_rerank`.
+#[derive(Debug)]
+pub struct SharedRerankInputExec {
+    input: Arc<dyn ExecutionPlan>,
+    state: Arc<SharedRerankState>,
+    properties: Arc<PlanProperties>,
+}
+
+impl SharedRerankInputExec {
+    pub(crate) fn shares(
+        input: Arc<dyn ExecutionPlan>,
+        count: usize,
+    ) -> Vec<Arc<dyn ExecutionPlan>> {
+        let input: Arc<dyn ExecutionPlan> = if input.output_partitioning().partition_count() > 1 {
+            Arc::new(CoalescePartitionsExec::new(input))
+        } else {
+            input
+        };
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(input.schema()),
+            Partitioning::RoundRobinBatch(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        let state = Arc::new(SharedRerankState::default());
+        (0..count)
+            .map(|_| {
+                Arc::new(Self {
+                    input: input.clone(),
+                    state: state.clone(),
+                    properties: properties.clone(),
+                }) as Arc<dyn ExecutionPlan>
+            })
+            .collect()
+    }
+}
+
+impl DisplayAs for SharedRerankInputExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match t {
+            DisplayFormatType::Default
+            | DisplayFormatType::Verbose
+            | DisplayFormatType::TreeRender => write!(f, "SharedRerankInput"),
+        }
+    }
+}
+
+impl ExecutionPlan for SharedRerankInputExec {
+    fn name(&self) -> &str {
+        "SharedRerankInputExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        vec![Distribution::SinglePartition]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return Err(DataFusionError::Internal(format!(
+                "SharedRerankInputExec expected 1 child, got {}",
+                children.len()
+            )));
+        }
+        let input = children.pop().expect("length checked");
+        Ok(Arc::new(Self {
+            input,
+            state: self.state.clone(),
+            properties: self.properties.clone(),
+        }))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "SharedRerankInputExec only supports partition 0, got {partition}"
+            )));
+        }
+        let future = {
+            let mut queries = self.state.queries.lock().map_err(|_| {
+                DataFusionError::Internal("shared rerank input lock poisoned".to_string())
+            })?;
+            queries.retain(|_, entry| entry.context.strong_count() > 0);
+            let key = (Arc::as_ptr(&context) as usize, partition);
+            if let Some(entry) = queries.get(&key) {
+                entry.future.clone()
+            } else {
+                let input = self.input.clone();
+                let ctx = context.clone();
+                let future: SharedRerankBatchesFuture = async move {
+                    let stream = input
+                        .execute(partition, ctx)
+                        .map_err(|err| Arc::<str>::from(err.to_string()))?;
+                    let batches = stream
+                        .try_collect::<Vec<_>>()
+                        .await
+                        .map_err(|err| Arc::<str>::from(err.to_string()))?;
+                    Ok(Arc::new(batches))
+                }
+                .boxed()
+                .shared();
+                queries.insert(
+                    key,
+                    SharedRerankEntry {
+                        context: Arc::downgrade(&context),
+                        future: future.clone(),
+                    },
+                );
+                future
+            }
+        };
+        let schema = self.input.schema();
+        let stream = stream::once(async move {
+            let batches = future
+                .await
+                .map_err(|message| DataFusionError::Execution(message.to_string()))?;
+            Ok::<_, DataFusionError>(stream::iter(
+                (0..batches.len()).map(move |idx| Ok::<_, DataFusionError>(batches[idx].clone())),
+            ))
+        })
+        .try_flatten();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 }
 

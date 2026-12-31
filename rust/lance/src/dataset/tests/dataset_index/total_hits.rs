@@ -391,3 +391,65 @@ async fn fts_total_hits_stable_id_overlay_committed_after_first_batch() {
         })
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn fts_total_hits_custom_stop_words(#[values(false, true)] with_unindexed_rows: bool) {
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("text", Utf8, ["the red", "the blue", "red", "green"])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    // The custom list replaces the built-in one: "the" is indexed, "red" is not.
+    let params = InvertedIndexParams::default().custom_stop_words(Some(vec!["red".to_owned()]));
+    dataset
+        .create_index(&["text"], IndexType::Inverted, None, &params, true)
+        .await
+        .unwrap();
+    if with_unindexed_rows {
+        let tail = arrow_array::record_batch!(
+            ("id", Int32, [4, 5]),
+            ("text", Utf8, ["the end", "red green"])
+        )
+        .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(!matching_row_ids(&dataset, "the").await.is_empty());
+    assert_fts_membership_and_total(&dataset, "the").await;
+    assert_fts_membership_and_total(&dataset, "green").await;
+
+    // A stop word matches nothing, and the total agrees.
+    let query = FullTextSearchQuery::new("red".to_owned())
+        .with_column("text".into())
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.full_text_search(query).unwrap();
+    let mut result = scan
+        .try_into_stream_with_metadata(MetadataRequest {
+            total_hits: TrackTotalHits::Exact,
+        })
+        .await
+        .unwrap();
+    let batches = result.by_ref().try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+    assert_eq!(
+        result.metadata().unwrap().total_hits,
+        Some(TotalHits {
+            value: 0,
+            relation: HitRelation::Exact
+        })
+    );
+}

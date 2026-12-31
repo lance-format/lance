@@ -129,11 +129,7 @@ async fn test_detached_commit_and_checkout_on_directory_namespace() {
     );
     let store = detached.storage(None).await.unwrap();
     let versions_dir = detached.versions_dir();
-    let files: Vec<_> = store
-        .list(Some(versions_dir.clone()))
-        .try_collect()
-        .await
-        .unwrap();
+    let files: Vec<_> = store.list(Some(&versions_dir)).try_collect().await.unwrap();
     assert!(
         files.iter().all(|m| {
             m.location

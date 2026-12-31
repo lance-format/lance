@@ -15,12 +15,31 @@ def test_construct_from_list():
     assert set(b) == {1, 2, 4}
 
 
-def test_construct_from_range():
-    b = Bitmap(range(1000))
-    assert len(b) == 1000
-    assert 0 in b
-    assert 999 in b
-    assert 1000 not in b
+@pytest.mark.parametrize(
+    "values",
+    [
+        range(1000),
+        range(65_534, 65_539),
+        range(2**32 - 3, 2**32),
+        range(7, 4),
+        range(2**64, 2**64),
+        range(2, 14, 3),
+        range(13, 4, -2),
+    ],
+    ids=[
+        "contiguous",
+        "containers",
+        "max_u32",
+        "empty",
+        "large_empty",
+        "stride",
+        "descending",
+    ],
+)
+def test_construct_from_range(values):
+    bitmap = Bitmap(values)
+    assert len(bitmap) == len(values)
+    assert list(bitmap) == sorted(values)
 
 
 def test_construct_empty():
@@ -112,6 +131,8 @@ def test_construct_rejects_out_of_range_values(value):
     # OverflowError from the u32 conversion.
     with pytest.raises(ValueError, match=str(value)):
         Bitmap([value])
+    with pytest.raises(ValueError, match=str(value)):
+        Bitmap(range(value - 1 if value > 0 else value, value + 1))
 
 
 def test_construct_accepts_max_value():
@@ -301,23 +322,25 @@ def test_remove_pop_clear():
         b.pop()
 
 
+@pytest.mark.parametrize("same_operand", [False, True], ids=["iterable", "self"])
 @pytest.mark.parametrize(
-    ("op", "expected"),
+    ("op", "expected", "self_expected"),
     [
-        ("__iand__", {2, 3}),
-        ("__ior__", {1, 2, 3, 4}),
-        ("__isub__", {1}),
-        ("__ixor__", {1, 4}),
+        ("update", {1, 2, 3, 4}, {1, 2, 3}),
+        ("__iand__", {2, 3}, {1, 2, 3}),
+        ("__ior__", {1, 2, 3, 4}, {1, 2, 3}),
+        ("__isub__", {1}, set()),
+        ("__ixor__", {1, 4}, set()),
     ],
 )
-def test_in_place_set_operators(op, expected):
+def test_in_place_set_operators(op, expected, self_expected, same_operand):
     b = Bitmap([1, 2, 3])
     shared = Bitmap(b)
 
-    getattr(b, op)([2, 3, 4])
+    result = getattr(b, op)(b if same_operand else [2, 3, 4])
 
-    assert b == expected
-    # In-place mutation still copies on write, so the alias is untouched.
+    assert result is (None if op == "update" else b)
+    assert b == (self_expected if same_operand else expected)
     assert shared == {1, 2, 3}
 
 

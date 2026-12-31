@@ -27,10 +27,10 @@ pub mod pb {
     include!("pb/lance.datafusion.rs");
 }
 mod numeric_coercion;
-mod orderable_scalar;
-pub use orderable_scalar::OrderableScalarValue;
 #[doc(hidden)]
 pub mod signed_zero;
+#[doc(hidden)]
+pub mod simplify_expressions;
 pub mod spill;
 pub mod sql;
 #[cfg(feature = "substrait")]

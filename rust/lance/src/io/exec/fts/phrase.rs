@@ -11,7 +11,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning, PhysicalExpr};
@@ -22,9 +22,11 @@ use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
+use crate::dataset::rowids::DomainMask;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 use lance_index::prefilter::PreFilter;
+use lance_index::scalar::inverted::document_tokenizer::DocType;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, Operator, PhraseQuery, try_collect_query_tokens,
 };
@@ -37,6 +39,7 @@ use uuid::Uuid;
 
 use super::corpus::SharedFtsScorer;
 use super::matches::{PreparedMatch, native_scored_documents_batch, native_search_error};
+use super::phrase_text::PhraseTextSearch;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
@@ -105,13 +108,9 @@ pub struct PhraseQueryExec {
     /// Corpus-wide scorer published by the flat branch of a mixed search.
     shared_scorer: Option<Arc<SharedFtsScorer>>,
     segment_selection: FtsSegmentSelection,
-    /// Rows whose indexed values were superseded by newer data overlays.
-    overlay_block: Option<RowAddrMask>,
+    masks: PreFilterMasks,
     document_granularity: DocumentGranularity,
     schema: SchemaRef,
-    /// Optional external row-address mask combined (logical AND) with the BM25
-    /// prefilter so only masked rows are scored (see [`MatchQueryExec::with_external_mask`]).
-    external_mask: Option<Arc<RowAddrMask>>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -217,10 +216,9 @@ impl PhraseQueryExec {
             stable_row_id_tiebreak: false,
             shared_scorer: None,
             segment_selection: FtsSegmentSelection::all_committed(),
-            overlay_block: None,
+            masks: PreFilterMasks::default(),
             document_granularity,
             schema,
-            external_mask: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -274,8 +272,7 @@ impl PhraseQueryExec {
             stable_row_id_tiebreak: false,
             shared_scorer: None,
             segment_selection: FtsSegmentSelection::exact_resolved(Arc::from(segments)),
-            overlay_block: None,
-            external_mask: None,
+            masks: PreFilterMasks::default(),
             document_granularity,
             schema,
             properties,
@@ -345,10 +342,9 @@ impl PhraseQueryExec {
             stable_row_id_tiebreak: false,
             shared_scorer: None,
             segment_selection: FtsSegmentSelection::exact_uuids(segment_uuids),
-            overlay_block: None,
+            masks: PreFilterMasks::default(),
             document_granularity,
             schema,
-            external_mask: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -386,26 +382,30 @@ impl PhraseQueryExec {
             base_scorer: self.base_scorer.clone(),
             shared_scorer: Some(scorer),
             segment_selection: self.segment_selection.clone(),
-            overlay_block: self.overlay_block.clone(),
+            masks: self.masks.clone(),
             document_granularity: self.document_granularity,
             schema: self.schema.clone(),
-            external_mask: self.external_mask.clone(),
             properties: self.properties.clone(),
             metrics: self.metrics.clone(),
         })
     }
 
     /// Exclude rows whose indexed text was superseded by a newer data overlay.
-    /// The mask uses the index's row-id domain, including stable row IDs when
-    /// enabled. Preserve it separately from the candidate prefilter.
+    /// Supply dataset row IDs, including stable IDs when enabled.
+    /// Preserve it separately from the candidate prefilter.
     pub fn with_overlay_block(mut self, overlay_block: RowAddrMask) -> Self {
-        self.overlay_block = Some(overlay_block);
+        self.masks.overlay_block = Some(DomainMask::row_ids(Arc::new(overlay_block)));
+        self
+    }
+
+    pub(crate) fn with_masks(mut self, masks: PreFilterMasks) -> Self {
+        self.masks = masks;
         self
     }
 
     /// See [`super::MatchQueryExec::with_external_mask`].
     pub fn with_external_mask(mut self, mask: Option<Arc<RowAddrMask>>) -> Self {
-        self.external_mask = mask;
+        self.masks.external_mask = mask.map(DomainMask::row_ids);
         self
     }
 
@@ -441,15 +441,15 @@ impl PhraseQueryExec {
         self.base_scorer.as_ref()
     }
 
-    /// Overlay exclusion in the index's row-id domain; `None` adds no exclusion.
+    /// Overlay exclusion by dataset row ID in an exported plan, if present.
     pub fn overlay_block(&self) -> Option<&RowAddrMask> {
-        self.overlay_block.as_ref()
+        self.masks.row_id_overlay_block()
     }
 
-    /// Additional candidate restriction in the index's row-id domain, or `None`.
+    /// Additional candidate restriction by dataset row ID, or `None`.
     /// This mask does not narrow the statistics corpus.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
-        self.external_mask.as_ref()
+        self.masks.external_mask.as_ref().map(|mask| &mask.mask)
     }
 
     pub fn preset_segments(&self) -> Option<&[IndexMetadata]> {
@@ -490,10 +490,9 @@ impl PhraseQueryExec {
             base_scorer: self.base_scorer.clone(),
             shared_scorer: self.shared_scorer.clone(),
             segment_selection: self.segment_selection.clone(),
-            overlay_block: self.overlay_block.clone(),
+            masks: self.masks.clone(),
             document_granularity: self.document_granularity,
             schema: self.schema.clone(),
-            external_mask: self.external_mask.clone(),
             properties: self.properties.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -545,10 +544,9 @@ impl ExecutionPlan for PhraseQueryExec {
                     base_scorer: self.base_scorer.clone(),
                     shared_scorer: self.shared_scorer.clone(),
                     segment_selection: self.segment_selection.clone(),
-                    overlay_block: self.overlay_block.clone(),
+                    masks: self.masks.clone(),
                     document_granularity: self.document_granularity,
                     schema: self.schema.clone(),
-                    external_mask: self.external_mask.clone(),
                     properties: self.properties.clone(),
                     metrics: ExecutionPlanMetricsSet::new(),
                 }
@@ -566,10 +564,9 @@ impl ExecutionPlan for PhraseQueryExec {
                     base_scorer: self.base_scorer.clone(),
                     shared_scorer: self.shared_scorer.clone(),
                     segment_selection: self.segment_selection.clone(),
-                    overlay_block: self.overlay_block.clone(),
+                    masks: self.masks.clone(),
                     document_granularity: self.document_granularity,
                     schema: self.schema.clone(),
-                    external_mask: self.external_mask.clone(),
                     properties: self.properties.clone(),
                     metrics: ExecutionPlanMetricsSet::new(),
                 }
@@ -595,11 +592,10 @@ impl ExecutionPlan for PhraseQueryExec {
         let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
         let ds = self.dataset.clone();
         let prefilter_source = self.prefilter_source.clone();
-        let external_mask = self.external_mask.clone();
         let preset_base_scorer = self.base_scorer.clone();
         let shared_scorer = self.shared_scorer.clone();
         let segment_selection = self.segment_selection.clone();
-        let overlay_block = self.overlay_block.clone();
+        let masks = self.masks.clone();
         let document_granularity = self.document_granularity;
         let schema = self.schema.clone();
         let metrics_set = self.metrics.clone();
@@ -638,7 +634,7 @@ impl ExecutionPlan for PhraseQueryExec {
                 &prefilter_source,
                 ds,
                 &segments,
-                PreFilterMasks::row_ids(overlay_block, external_mask),
+                masks,
                 &metrics_set,
                 // The whole FTS path is address domain
                 // (`fts_segments_are_address_domain`), so the masks pushed into the
@@ -667,6 +663,23 @@ impl ExecutionPlan for PhraseQueryExec {
             let mut tokenizer = first_index.tokenizer();
             let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
             record_tokenized_query(&tokenized_query, &tokens);
+            // With `allow_text_fallback`, segments built without positions confirm the
+            // phrase on its candidates' text; see `phrase_text`.
+            let confirms_on_text = query.allow_text_fallback
+                && indices.iter().any(|index| !index.params().has_positions());
+            if confirms_on_text
+                && (document_granularity.is_list_element()
+                    || tokenizer.query_tokens_are_independent()
+                    || !matches!(tokenizer.doc_type(), DocType::Text)
+                    || params.expands_vocabulary())
+            {
+                return Err(Error::invalid_input(format!(
+                    "allow_text_fallback does not support this phrase query on column '{column}' \
+                     (list-element documents, ngram or JSON tokens, or vocabulary expansion); \
+                     recreate the FTS index with positions"
+                ))
+                .into());
+            }
             let base_scorer = match (preset_base_scorer, shared_scorer) {
                 (Some(scorer), _) => scorer,
                 (None, Some(shared_scorer)) => shared_scorer.wait().await?,
@@ -720,7 +733,38 @@ impl ExecutionPlan for PhraseQueryExec {
             let memory = (stable_bounded || indices.iter().any(|index| !index.is_legacy()))
                 .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
                 .flatten();
-            let mut documents = if stable_bounded {
+            let text_search = if confirms_on_text {
+                if stable_bounded {
+                    return Err(Error::invalid_input(format!(
+                        "allow_text_fallback does not support the stable row id tie-break of a phrase \
+                         query on column '{column}'; recreate the FTS index with positions"
+                    ))
+                    .into());
+                }
+                Some(PhraseTextSearch {
+                    dataset: ds_for_scope.clone(),
+                    column: column.clone(),
+                    indices: indices.clone(),
+                    tokens: tokens.clone(),
+                    tokenizer: tokenizer.clone(),
+                    params: params.clone(),
+                    pre_filter: pre_filter.clone(),
+                    metrics: metrics.clone(),
+                    base_scorer: base_scorer.clone(),
+                    memory: memory.clone(),
+                    address_domain,
+                    rechecks: MetricBuilder::new(&metrics_set)
+                        .counter("phrase_text_rechecks", partition),
+                })
+            } else {
+                None
+            };
+            let mut documents = if let Some(text_search) = &text_search {
+                text_search
+                    .search(params.limit)
+                    .await
+                    .map_err(native_search_error)?
+            } else if stable_bounded {
                 if params.expands_vocabulary() {
                     return Err(Error::invalid_input("fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents").into());
                 }
@@ -776,7 +820,12 @@ impl ExecutionPlan for PhraseQueryExec {
                 .map_err(native_search_error)?;
                 let unresolved = cutoff_tie_unresolved(&scores, requested_limit, params.limit);
                 drop(scores);
-                if unresolved {
+                if let Some(text_search) = text_search.as_ref().filter(|_| unresolved) {
+                    documents = text_search
+                        .search(None)
+                        .await
+                        .map_err(native_search_error)?;
+                } else if unresolved {
                     let mut exact_params = params.as_ref().clone();
                     exact_params.limit = None;
                     documents = search_segments(
@@ -834,13 +883,17 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    use arrow_array::{RecordBatchIterator, record_batch};
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+    use lance_index::IndexType;
+    use lance_index::scalar::InvertedIndexParams;
     use lance_index::scalar::inverted::DocumentGranularity;
     use lance_index::scalar::inverted::query::{FtsSearchParams, PhraseQuery};
     use uuid::Uuid;
 
+    use crate::index::DatasetIndexExt;
     use crate::io::exec::PreFilterSource;
     use crate::io::exec::fts::FTS_SEGMENT_BIND_DURATION_METRIC;
     use crate::io::exec::fts::tests::{
@@ -1078,5 +1131,30 @@ mod tests {
             .unwrap()
             .with_shared_scorer(shared.clone());
         assert!(bound.with_limit(20).uses_shared_scorer(&shared));
+    }
+
+    /// An exec built without the planner needs the flag too.
+    #[tokio::test]
+    async fn test_phrase_query_exec_reads_text_only_with_the_flag() {
+        let batch = record_batch!(("text", Utf8, ["quick brown fox", "brown quick fox"])).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+        let params = InvertedIndexParams::default().with_position(false);
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+        let exec = |allow_text_fallback| {
+            let query = PhraseQuery::new("quick brown".to_string())
+                .with_column(Some("text".to_string()))
+                .with_document_granularity(DocumentGranularity::Row)
+                .with_allow_text_fallback(allow_text_fallback);
+            let params = FtsSearchParams::default();
+            PhraseQueryExec::new(dataset.clone(), query, params, PreFilterSource::None).unwrap()
+        };
+        let error = execute_row_ids(&exec(false)).await.unwrap_err().to_string();
+        assert!(error.contains("position is not found"), "{error}");
+        assert_eq!(execute_row_ids(&exec(true)).await.unwrap(), [0]);
     }
 }

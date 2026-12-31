@@ -1191,52 +1191,74 @@ unsafe fn pack_u128_chunk(bit_width: usize, src: &[u128], dest_u128: &mut [u128]
         U128Kernel::NarrowU32 => {
             // bit_width 1..=32: values below `2^bit_width` have their high 96 bits clear, so
             // casting to `u32` is lossless.
-            let mut narrow = [0u32; ELEMS_PER_CHUNK as usize];
+            let mut narrow = [std::mem::MaybeUninit::<u32>::uninit(); ELEMS_PER_CHUNK as usize];
             for (n, &v) in narrow.iter_mut().zip(src.iter()) {
                 debug_assert!(
                     v >> bit_width == 0,
                     "pack_u128_chunk narrow-u32: value {v:#x} exceeds bit_width={bit_width}"
                 );
-                *n = v as u32;
+                n.write(v as u32);
             }
+            // SAFETY: caller guarantees `src.len() == ELEMS_PER_CHUNK`, so every element of
+            // `narrow` was initialized above. `MaybeUninit<u32>` has the same layout and
+            // alignment as `u32`.
+            let narrow = unsafe {
+                std::slice::from_raw_parts(narrow.as_ptr().cast::<u32>(), ELEMS_PER_CHUNK as usize)
+            };
             let dest_u32 = bytemuck::cast_slice_mut::<u128, u32>(dest_u128);
             // SAFETY: `narrow` is 1024 values, `dest_u32` is `32 * bit_width` words, which
             // is `1024 * bit_width / 32`, and `bit_width <= 32` here.
-            unsafe { BitPacking::unchecked_pack(bit_width, &narrow, dest_u32) };
+            unsafe { BitPacking::unchecked_pack(bit_width, narrow, dest_u32) };
         }
         U128Kernel::NarrowU64 => {
             // bit_width 33..=64: values below `2^bit_width` fit in a `u64`.
-            let mut narrow = [0u64; ELEMS_PER_CHUNK as usize];
+            let mut narrow = [std::mem::MaybeUninit::<u64>::uninit(); ELEMS_PER_CHUNK as usize];
             for (n, &v) in narrow.iter_mut().zip(src.iter()) {
                 debug_assert!(
                     v >> bit_width == 0,
                     "pack_u128_chunk narrow-u64: value {v:#x} exceeds bit_width={bit_width}"
                 );
-                *n = v as u64;
+                n.write(v as u64);
             }
+            // SAFETY: caller guarantees `src.len() == ELEMS_PER_CHUNK`, so every element of
+            // `narrow` was initialized above. `MaybeUninit<u64>` has the same layout and
+            // alignment as `u64`.
+            let narrow = unsafe {
+                std::slice::from_raw_parts(narrow.as_ptr().cast::<u64>(), ELEMS_PER_CHUNK as usize)
+            };
             let dest_u64 = bytemuck::cast_slice_mut::<u128, u64>(dest_u128);
             // SAFETY: `narrow` is 1024 values, `dest_u64` is `16 * bit_width` words, which
             // is `1024 * bit_width / 64`, and `bit_width <= 64` here.
-            unsafe { BitPacking::unchecked_pack(bit_width, &narrow, dest_u64) };
+            unsafe { BitPacking::unchecked_pack(bit_width, narrow, dest_u64) };
         }
         U128Kernel::SplitU64 => {
             // bit_width 65..=127: the first 1024 u64 words hold the low halves; the
             // remaining `16 * (bit_width - 64)` words hold the packed high halves.
             let dest_u64 = bytemuck::cast_slice_mut::<u128, u64>(dest_u128);
             let (low, high) = dest_u64.split_at_mut(ELEMS_PER_CHUNK as usize);
-            let mut high_halves = [0u64; ELEMS_PER_CHUNK as usize];
+            let mut high_halves =
+                [std::mem::MaybeUninit::<u64>::uninit(); ELEMS_PER_CHUNK as usize];
             for ((l, h), &v) in low.iter_mut().zip(high_halves.iter_mut()).zip(src.iter()) {
                 debug_assert!(
                     v >> bit_width == 0,
                     "pack_u128_chunk split-u64: value {v:#x} exceeds bit_width={bit_width}"
                 );
                 *l = v as u64;
-                *h = (v >> 64) as u64;
+                h.write((v >> 64) as u64);
             }
+            // SAFETY: caller guarantees `src.len() == ELEMS_PER_CHUNK`, so every element of
+            // `high_halves` was initialized above. `MaybeUninit<u64>` has the same layout and
+            // alignment as `u64`.
+            let high_halves = unsafe {
+                std::slice::from_raw_parts(
+                    high_halves.as_ptr().cast::<u64>(),
+                    ELEMS_PER_CHUNK as usize,
+                )
+            };
             // SAFETY: `high_halves` is 1024 values and `high` is the remaining
             // `16 * (bit_width - 64)` words, which is `1024 * (bit_width - 64) / 64`, with
             // `bit_width - 64 < 64`.
-            unsafe { BitPacking::unchecked_pack(bit_width - 64, &high_halves, high) };
+            unsafe { BitPacking::unchecked_pack(bit_width - 64, high_halves, high) };
         }
     }
 }
@@ -1246,11 +1268,11 @@ unsafe fn pack_u128_chunk(bit_width: usize, src: &[u128], dest_u128: &mut [u128]
 /// chunk body (after the 16-byte header) and must have length
 /// `bit_width * 1024 / 8`. `dest.len()` must be 1024.
 ///
-/// For each kernel branch the body is staged into a stack-local typed buffer
-/// (no heap allocation) via byte-level `copy_nonoverlapping`, which has no
-/// alignment requirement on the on-disk u8 source — `BitPacking::unchecked_unpack`
-/// is then called on the (now correctly aligned) stack buffer. The narrow
-/// branches zero-extend each lane back to `u128`; unpacked values are below
+/// For each kernel branch, aligned `body_bytes` are borrowed directly without copying;
+/// unaligned slices are staged into an uninitialized stack-local typed buffer (no heap
+/// allocation, no zero-fill) via byte-level `copy_nonoverlapping`. `BitPackingUninit::
+/// unchecked_unpack_uninit` unpacks directly into an uninitialized stack buffer, and the
+/// narrow branches zero-extend each lane back to `u128`; unpacked values are below
 /// `2^bit_width` by construction. The `bit_width == 128` arm short-circuits to a single
 /// byte-level memcpy that mirrors the encoder's `copy_nonoverlapping`
 /// fast-path — no intermediate `Vec`, no second `copy_from_slice`.
@@ -1314,79 +1336,131 @@ unsafe fn unpack_u128_chunk(bit_width: usize, body_bytes: &[u8], dest: &mut [u12
             }
         }
         U128Kernel::NarrowU32 => {
-            // bit_width 1..=32: stage the on-disk packed body into an aligned
-            // stack u32 buffer (no heap alloc), unpack into a second stack
-            // buffer, then zero-extend each lane to u128. `words <= ELEMS_PER_CHUNK`
-            // for `bit_width <= 32`.
+            // bit_width 1..=32: borrow `body_bytes` directly when already u32-aligned;
+            // otherwise stage into an uninitialized stack buffer (no heap alloc, no
+            // zero-fill). Unpack into an uninitialized stack buffer, then zero-extend
+            // each lane to u128. `words <= ELEMS_PER_CHUNK` for `bit_width <= 32`.
             let words = bit_width * (ELEMS_PER_CHUNK as usize / 32);
             debug_assert!(words <= ELEMS_PER_CHUNK as usize);
-            let mut packed = [0u32; ELEMS_PER_CHUNK as usize];
-            // SAFETY: `body_bytes` is `bit_width * 128` bytes (asserted at entry), at most
-            // the 4096 bytes of `packed` for `bit_width <= 32`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    body_bytes.as_ptr(),
-                    packed.as_mut_ptr() as *mut u8,
-                    body_bytes.len(),
-                );
-            }
-            let mut narrow = [0u32; ELEMS_PER_CHUNK as usize];
-            // SAFETY: `packed[..words]` is `1024 * bit_width / 32` words, `narrow` is 1024
-            // values, and `bit_width <= 32`.
-            unsafe { BitPacking::unchecked_unpack(bit_width, &packed[..words], &mut narrow) };
+            let mut packed_buf = [std::mem::MaybeUninit::<u32>::uninit(); ELEMS_PER_CHUNK as usize];
+            let packed: &[u32] =
+                if let Ok(aligned) = bytemuck::try_cast_slice::<u8, u32>(body_bytes) {
+                    aligned
+                } else {
+                    // SAFETY: `body_bytes` is `words * size_of::<u32>()` bytes (asserted at
+                    // entry), with `words <= ELEMS_PER_CHUNK`, so copying into `packed_buf`
+                    // stays in bounds, cannot overlap, and initializes the first `words`
+                    // elements. Only that initialized prefix is exposed as `&[u32]`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            body_bytes.as_ptr(),
+                            packed_buf.as_mut_ptr().cast::<u8>(),
+                            body_bytes.len(),
+                        );
+                        std::slice::from_raw_parts(packed_buf.as_ptr().cast::<u32>(), words)
+                    }
+                };
+            let mut narrow = [std::mem::MaybeUninit::<u32>::uninit(); ELEMS_PER_CHUNK as usize];
+            // SAFETY: `packed` has `words = 1024 * bit_width / 32` initialized elements,
+            // `narrow` has 1024 slots, and `bit_width <= 32`. `unchecked_unpack_uninit`
+            // initializes every element of `narrow` before returning.
+            let narrow = unsafe {
+                BitPackingUninit::unchecked_unpack_uninit(bit_width, packed, &mut narrow);
+                std::slice::from_raw_parts(narrow.as_ptr().cast::<u32>(), ELEMS_PER_CHUNK as usize)
+            };
             for (d, &v) in dest.iter_mut().zip(narrow.iter()) {
                 *d = v as u128;
             }
         }
         U128Kernel::NarrowU64 => {
-            // bit_width 33..=64: same staged-stack pattern with u64 lanes.
+            // bit_width 33..=64: same borrow-or-uninit-stage pattern with u64 lanes.
             let words = bit_width * (ELEMS_PER_CHUNK as usize / 64);
             debug_assert!(words <= ELEMS_PER_CHUNK as usize);
-            let mut packed = [0u64; ELEMS_PER_CHUNK as usize];
-            // SAFETY: `body_bytes` is `bit_width * 128` bytes (asserted at entry), at most
-            // the 8192 bytes of `packed` for `bit_width <= 64`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    body_bytes.as_ptr(),
-                    packed.as_mut_ptr() as *mut u8,
-                    body_bytes.len(),
-                );
-            }
-            let mut narrow = [0u64; ELEMS_PER_CHUNK as usize];
-            // SAFETY: `packed[..words]` is `1024 * bit_width / 64` words, `narrow` is 1024
-            // values, and `bit_width <= 64`.
-            unsafe { BitPacking::unchecked_unpack(bit_width, &packed[..words], &mut narrow) };
+            let mut packed_buf = [std::mem::MaybeUninit::<u64>::uninit(); ELEMS_PER_CHUNK as usize];
+            let packed: &[u64] =
+                if let Ok(aligned) = bytemuck::try_cast_slice::<u8, u64>(body_bytes) {
+                    aligned
+                } else {
+                    // SAFETY: `body_bytes` is `words * size_of::<u64>()` bytes (asserted at
+                    // entry), with `words <= ELEMS_PER_CHUNK`, so copying into `packed_buf`
+                    // stays in bounds, cannot overlap, and initializes the first `words`
+                    // elements. Only that initialized prefix is exposed as `&[u64]`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            body_bytes.as_ptr(),
+                            packed_buf.as_mut_ptr().cast::<u8>(),
+                            body_bytes.len(),
+                        );
+                        std::slice::from_raw_parts(packed_buf.as_ptr().cast::<u64>(), words)
+                    }
+                };
+            let mut narrow = [std::mem::MaybeUninit::<u64>::uninit(); ELEMS_PER_CHUNK as usize];
+            // SAFETY: `packed` has `words = 1024 * bit_width / 64` initialized elements,
+            // `narrow` has 1024 slots, and `bit_width <= 64`. `unchecked_unpack_uninit`
+            // initializes every element of `narrow` before returning.
+            let narrow = unsafe {
+                BitPackingUninit::unchecked_unpack_uninit(bit_width, packed, &mut narrow);
+                std::slice::from_raw_parts(narrow.as_ptr().cast::<u64>(), ELEMS_PER_CHUNK as usize)
+            };
             for (d, &v) in dest.iter_mut().zip(narrow.iter()) {
                 *d = v as u128;
             }
         }
         U128Kernel::SplitU64 => {
-            // bit_width 65..=127: stage the low halves and the packed high halves into
-            // aligned stack u64 buffers, unpack the high halves, then join.
+            // bit_width 65..=127: borrow the low halves and packed high halves directly
+            // when u64-aligned; otherwise stage into uninitialized stack buffers, unpack
+            // the high halves into an uninitialized buffer, then join.
             let low_bytes = ELEMS_PER_CHUNK as usize * 8;
             let high_width = bit_width - 64;
             let high_words = high_width * (ELEMS_PER_CHUNK as usize / 64);
-            let mut low = [0u64; ELEMS_PER_CHUNK as usize];
-            let mut packed = [0u64; ELEMS_PER_CHUNK as usize];
-            // SAFETY: `body_bytes` is `bit_width * 128` bytes (asserted at entry), so its
-            // first 8192 bytes fill `low` and the remaining `(bit_width - 64) * 128` bytes, at
-            // most 8064, fit in `packed`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    body_bytes.as_ptr(),
-                    low.as_mut_ptr() as *mut u8,
-                    low_bytes,
-                );
-                std::ptr::copy_nonoverlapping(
-                    body_bytes[low_bytes..].as_ptr(),
-                    packed.as_mut_ptr() as *mut u8,
-                    body_bytes.len() - low_bytes,
-                );
-            }
-            let mut high = [0u64; ELEMS_PER_CHUNK as usize];
-            // SAFETY: `packed[..high_words]` is `1024 * high_width / 64` words, `high` is
-            // 1024 values, and `high_width < 64`.
-            unsafe { BitPacking::unchecked_unpack(high_width, &packed[..high_words], &mut high) };
+            let (low_src, high_src) = body_bytes.split_at(low_bytes);
+            let mut low_buf = [std::mem::MaybeUninit::<u64>::uninit(); ELEMS_PER_CHUNK as usize];
+            let low: &[u64] = if let Ok(aligned) = bytemuck::try_cast_slice::<u8, u64>(low_src) {
+                aligned
+            } else {
+                // SAFETY: `low_src` is `ELEMS_PER_CHUNK * size_of::<u64>()` bytes
+                // (asserted at entry), cannot overlap the local buffer, and initializes
+                // every element of `low_buf`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        low_src.as_ptr(),
+                        low_buf.as_mut_ptr().cast::<u8>(),
+                        low_bytes,
+                    );
+                    std::slice::from_raw_parts(
+                        low_buf.as_ptr().cast::<u64>(),
+                        ELEMS_PER_CHUNK as usize,
+                    )
+                }
+            };
+            let mut packed_buf = [std::mem::MaybeUninit::<u64>::uninit(); ELEMS_PER_CHUNK as usize];
+            let packed: &[u64] = if let Ok(aligned) = bytemuck::try_cast_slice::<u8, u64>(high_src)
+            {
+                aligned
+            } else {
+                // SAFETY: `high_src` is `high_words * size_of::<u64>()` bytes (asserted
+                // at entry), with `high_words < ELEMS_PER_CHUNK`, so copying into
+                // `packed_buf` stays in bounds, cannot overlap, and initializes the first
+                // `high_words` elements. Only that initialized prefix is exposed as
+                // `&[u64]`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        high_src.as_ptr(),
+                        packed_buf.as_mut_ptr().cast::<u8>(),
+                        high_src.len(),
+                    );
+                    std::slice::from_raw_parts(packed_buf.as_ptr().cast::<u64>(), high_words)
+                }
+            };
+            let mut high = [std::mem::MaybeUninit::<u64>::uninit(); ELEMS_PER_CHUNK as usize];
+            // SAFETY: `packed` has `high_words = 1024 * high_width / 64` initialized
+            // elements, `high` has 1024 slots, and `high_width < 64`.
+            // `unchecked_unpack_uninit` initializes every element of `high` before
+            // returning.
+            let high = unsafe {
+                BitPackingUninit::unchecked_unpack_uninit(high_width, packed, &mut high);
+                std::slice::from_raw_parts(high.as_ptr().cast::<u64>(), ELEMS_PER_CHUNK as usize)
+            };
             for ((d, &l), &h) in dest.iter_mut().zip(low.iter()).zip(high.iter()) {
                 *d = (u128::from(h) << 64) | u128::from(l);
             }
@@ -1831,7 +1905,7 @@ impl OutOfLineBitpacking {
             .map_err(|_| Error::invalid_input("FSL row item count exceeds usize"))?;
         let mut decoded =
             try_vec_with_capacity::<T>(capacity, "FSL out-of-line bitpacking output")?;
-        let mut aligned_words = Vec::new();
+        let mut aligned_words: Vec<std::mem::MaybeUninit<T>> = Vec::new();
         for row in rows {
             if row.len() as u64 != expected_row_bytes {
                 return Err(Error::corrupt_file_named(
@@ -1847,9 +1921,20 @@ impl OutOfLineBitpacking {
             } else {
                 // Per-row validity may leave the leaf at an unaligned byte offset.
                 // Reuse one aligned scratch buffer instead of allocating for each row.
-                aligned_words.resize(row.len() / std::mem::size_of::<T>(), T::zeroed());
-                bytemuck::cast_slice_mut(&mut aligned_words).copy_from_slice(row);
-                &aligned_words
+                // `MaybeUninit` skips zero-filling words that the copy overwrites anyway.
+                let needed = row.len() / std::mem::size_of::<T>();
+                aligned_words.resize(needed, std::mem::MaybeUninit::uninit());
+                // SAFETY: `row` holds `needed * size_of::<T>()` bytes and `aligned_words`
+                // has `needed` slots; copying those bytes in fully initializes every slot
+                // before `from_raw_parts` reads them.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr(),
+                        aligned_words.as_mut_ptr().cast::<u8>(),
+                        row.len(),
+                    );
+                    std::slice::from_raw_parts(aligned_words.as_ptr().cast::<T>(), needed)
+                }
             };
             unpack_out_of_line_into(
                 words,
@@ -2199,7 +2284,7 @@ mod test {
 
     use super::{
         ELEMS_PER_CHUNK, InlineBitpacking, OutOfLineBitpacking, U128Kernel, bitpack_out_of_line,
-        u128_kernel_for, unpack_out_of_line,
+        pack_u128_chunk, u128_kernel_for, unpack_out_of_line, unpack_u128_chunk,
     };
     use crate::{
         buffer::LanceBuffer,
@@ -3861,5 +3946,87 @@ mod test {
                 "fixed u32 mismatch at idx={idx}"
             );
         }
+    }
+
+    #[test]
+    fn test_u128_chunk_roundtrip_aligned_and_unaligned() {
+        let n = ELEMS_PER_CHUNK as usize;
+        // Include 0, 1, alternating high/low patterns, and max-width values.
+        for bit_width in 0usize..=128 {
+            let mask: u128 = match bit_width {
+                0 => 0,
+                128 => u128::MAX,
+                w => (1u128 << w) - 1,
+            };
+            let alt_even = 0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_u128 & mask;
+            let alt_odd = 0x5555_5555_5555_5555_5555_5555_5555_5555_u128 & mask;
+            let src: Vec<u128> = (0..n)
+                .map(|i| match i {
+                    0 => 0,
+                    1 => 1 & mask,
+                    2 => mask,
+                    3 => alt_even,
+                    4 => alt_odd,
+                    _ => {
+                        ((i as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C834)) & mask
+                    }
+                })
+                .collect();
+
+            let packed_words = n * bit_width / 128;
+            let mut packed = vec![0u128; packed_words];
+            // SAFETY: `src.len() == 1024`, `packed.len() == 1024 * bit_width / 128`,
+            // `bit_width <= 128`, and every value in `src` is masked to `bit_width` bits.
+            unsafe { pack_u128_chunk(bit_width, &src, &mut packed) };
+
+            let body_bytes = bytemuck::cast_slice::<u128, u8>(&packed);
+            let mut decoded = vec![0u128; n];
+
+            // Aligned path (backing Vec<u128> is 16-byte aligned).
+            // SAFETY: `body_bytes.len() == bit_width * 1024 / 8`, `decoded.len() == 1024`.
+            unsafe { unpack_u128_chunk(bit_width, body_bytes, &mut decoded) };
+            assert_eq!(decoded, src, "aligned mismatch at bit_width={bit_width}");
+
+            // Unaligned paths (shift by 1, 2, 3, 5, 7 bytes).
+            let mut scratch = vec![0xFFu8; body_bytes.len() + 8];
+            for shift in [1usize, 2, 3, 5, 7] {
+                scratch[shift..shift + body_bytes.len()].copy_from_slice(body_bytes);
+                decoded.fill(0xDEAD_BEEF);
+                // SAFETY: slice length is still `bit_width * 1024 / 8`, `decoded.len() == 1024`.
+                unsafe {
+                    unpack_u128_chunk(
+                        bit_width,
+                        &scratch[shift..shift + body_bytes.len()],
+                        &mut decoded,
+                    )
+                };
+                assert_eq!(
+                    decoded, src,
+                    "unaligned shift={shift} mismatch at bit_width={bit_width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match bit_width=24")]
+    fn test_unpack_u128_chunk_panics_on_truncated_body() {
+        let bit_width = 24usize;
+        let expected = bit_width * ELEMS_PER_CHUNK as usize / 8;
+        let body = vec![0u8; expected - 1];
+        let mut decoded = vec![0u128; ELEMS_PER_CHUNK as usize];
+        // SAFETY: intentionally exercises the hard length assertion at entry.
+        unsafe { unpack_u128_chunk(bit_width, &body, &mut decoded) };
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match bit_width=100")]
+    fn test_unpack_u128_chunk_panics_on_oversized_body() {
+        let bit_width = 100usize;
+        let expected = bit_width * ELEMS_PER_CHUNK as usize / 8;
+        let body = vec![0u8; expected + 1];
+        let mut decoded = vec![0u128; ELEMS_PER_CHUNK as usize];
+        // SAFETY: intentionally exercises the hard length assertion at entry.
+        unsafe { unpack_u128_chunk(bit_width, &body, &mut decoded) };
     }
 }

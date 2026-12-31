@@ -15,7 +15,7 @@ use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::Schema;
 use lance_index::IndexType;
-use lance_linalg::distance::DistanceType;
+use lance_linalg::{distance::DistanceType, kernels::normalize_arrow};
 use log::{info, warn};
 use rand::rngs::SmallRng;
 use rand::seq::{IteratorRandom, SliceRandom};
@@ -1925,6 +1925,18 @@ fn random_ranges(
         let end = ((i + 1) * rows_per_batch) as u64;
         let end = std::cmp::min(end, num_rows as u64);
         start..end
+    })
+}
+
+/// Whether `query` has no direction for a cosine distance, because
+/// [`normalize_arrow`] would divide it by zero.
+pub(crate) fn has_zero_norm(query: &dyn Array) -> bool {
+    // The norm comes back as `f32`, where the norm of a small `f64` vector can round to zero.
+    normalize_arrow(query).is_ok_and(|(_, norm)| {
+        norm == 0.0
+            && query
+                .as_primitive_opt::<Float64Type>()
+                .is_none_or(|query| query.iter().flatten().all(|v| v * v == 0.0))
     })
 }
 

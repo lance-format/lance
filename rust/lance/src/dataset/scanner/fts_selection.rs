@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use lance_index::IndexCriteria;
+use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsQuery, fill_fts_query_column};
 use lance_table::format::IndexMetadata;
@@ -11,9 +12,11 @@ use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use super::Scanner;
+use super::fts::phrase_needs_positions;
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::inverted::{
-    ResolvedFtsIndex, fts_index_fragment_bitmap, load_segments, resolve_named_fts_index,
+    ResolvedFtsIndex, fts_index_fragment_bitmap, load_segments, resolve_fts_field,
+    resolve_named_fts_index,
 };
 use crate::{Error, Result};
 
@@ -78,11 +81,36 @@ impl Scanner {
         }
     }
 
+    /// Bypass any on-disk FTS index on `column` and evaluate queries flat with
+    /// `params`. Used when an SSTable's index is absent or was built with
+    /// different tokenizer or position settings than the table's current index.
+    pub(in crate::dataset) fn with_flat_fts_params(
+        &mut self,
+        column: &str,
+        params: InvertedIndexParams,
+    ) -> Result<&mut Self> {
+        let field = resolve_fts_field(self.dataset.schema(), column, DocumentGranularity::Row)?;
+        Arc::make_mut(self.flat_fts_params.get_or_insert_with(Default::default))
+            .insert(field.final_field_id, params);
+        Ok(self)
+    }
+
+    pub(super) fn flat_fts_params_for(&self, column: &str) -> Result<Option<&InvertedIndexParams>> {
+        let Some(flat_fts_params) = &self.flat_fts_params else {
+            return Ok(None);
+        };
+        let field = resolve_fts_field(self.dataset.schema(), column, DocumentGranularity::Row)?;
+        Ok(flat_fts_params.get(&field.final_field_id))
+    }
+
     pub(super) async fn fts_index_metadata(
         &self,
         column: &str,
         document_granularity: DocumentGranularity,
     ) -> Result<Option<IndexMetadata>> {
+        if self.flat_fts_params_for(column)?.is_some() {
+            return Ok(None);
+        }
         if let Some(index) = self.named_fts_index().await? {
             index.validate_target(&self.dataset, column, document_granularity)?;
             return Ok(index.segments.first().cloned());
@@ -102,6 +130,9 @@ impl Scanner {
         column: &str,
         document_granularity: DocumentGranularity,
     ) -> Result<Option<Vec<IndexMetadata>>> {
+        if self.flat_fts_params_for(column)?.is_some() {
+            return Ok(None);
+        }
         if let Some(index) = self.named_fts_index().await? {
             index.validate_target(&self.dataset, column, document_granularity)?;
             return Ok(Some(index.segments.to_vec()));
@@ -114,6 +145,9 @@ impl Scanner {
         column: &str,
         document_granularity: DocumentGranularity,
     ) -> Result<Option<RoaringBitmap>> {
+        if self.flat_fts_params_for(column)?.is_some() {
+            return Ok(None);
+        }
         if self.fts_index_selection.is_none() {
             return fts_index_fragment_bitmap(&self.dataset, column, document_granularity).await;
         }
@@ -138,10 +172,16 @@ impl Scanner {
             std::slice::from_ref(&index.field.canonical_path),
             false,
         )?;
-        self.bind_named_fts_leaves(query, index)
+        let standalone = matches!(query, FtsQuery::Phrase(_));
+        self.bind_named_fts_leaves(query, index, standalone)
     }
 
-    fn bind_named_fts_leaves(&self, query: &mut FtsQuery, index: &ResolvedFtsIndex) -> Result<()> {
+    fn bind_named_fts_leaves(
+        &self,
+        query: &mut FtsQuery,
+        index: &ResolvedFtsIndex,
+        standalone: bool,
+    ) -> Result<()> {
         match query {
             FtsQuery::Match(query) => {
                 let column = query
@@ -164,11 +204,8 @@ impl Scanner {
                     .document_granularity
                     .unwrap_or(index.field.document_granularity);
                 index.validate_target(&self.dataset, column, granularity)?;
-                if !index.details.with_position {
-                    return Err(Error::invalid_input(format!(
-                        "FTS index '{}' has no positions required by the phrase query on column '{column}'",
-                        index.segments[0].name
-                    )));
+                if !index.details.with_position && !(standalone && query.allow_text_fallback) {
+                    return Err(phrase_needs_positions(&index.segments[0].name, standalone));
                 }
                 query.column = Some(index.field.canonical_path.clone());
                 query.document_granularity = Some(granularity);
@@ -180,12 +217,12 @@ impl Scanner {
                     .chain(&mut query.should)
                     .chain(&mut query.must_not)
                 {
-                    self.bind_named_fts_leaves(child, index)?;
+                    self.bind_named_fts_leaves(child, index, false)?;
                 }
             }
             FtsQuery::Boost(query) => {
-                self.bind_named_fts_leaves(&mut query.positive, index)?;
-                self.bind_named_fts_leaves(&mut query.negative, index)?;
+                self.bind_named_fts_leaves(&mut query.positive, index, false)?;
+                self.bind_named_fts_leaves(&mut query.negative, index, false)?;
             }
             FtsQuery::MultiMatch(query) => {
                 for child in &mut query.match_queries {

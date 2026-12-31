@@ -30,6 +30,9 @@ import java.util.Optional;
  * #updates()} maps a target column name to a SQL expression evaluated for every row that matches
  * the optional {@link #whereClause()}.
  *
+ * <p>A JSON column takes null, JSON text, or bytes that hold JSONB or JSON text. The update fails
+ * on any other value. Cast a number to a string to store it.
+ *
  * <p>The {@code where} clause accepts the dataset columns as well as the system columns {@code
  * _rowid}, {@code _rowaddr}, and {@code _rowoffset}, which is useful for targeting specific rows by
  * stable row id.

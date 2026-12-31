@@ -108,19 +108,23 @@ pub(crate) fn build_column_alterations(
             if let Some(data_type) = &entry.data_type
                 && !data_type.is_null()
             {
-                let type_str = data_type.as_str().ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "data_type for column '{}' must be a JSON string, got: {}",
-                        entry.path, data_type
-                    ))
-                })?;
-                let json_type =
-                    lance_namespace::models::JsonArrowDataType::new(type_str.to_string());
+                // The spec's form is a type object. A bare string is only its type name.
+                let json_type = match data_type.as_str() {
+                    Some(type_name) => {
+                        lance_namespace::models::JsonArrowDataType::new(type_name.to_string())
+                    }
+                    None => serde_json::from_value(data_type.clone()).map_err(|e| {
+                        Error::invalid_input(format!(
+                            "data_type for column '{}' must be a JSON Arrow data type, got {}: {}",
+                            entry.path, data_type, e
+                        ))
+                    })?,
+                };
                 let dt =
                     lance_namespace::schema::convert_json_arrow_type(&json_type).map_err(|e| {
                         Error::invalid_input(format!(
-                            "Failed to parse data_type '{}' for column '{}': {}",
-                            type_str, entry.path, e
+                            "Failed to parse data_type {} for column '{}': {}",
+                            data_type, entry.path, e
                         ))
                     })?;
                 alteration = alteration.cast_to(dt);

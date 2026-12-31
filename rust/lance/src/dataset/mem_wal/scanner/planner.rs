@@ -259,8 +259,9 @@ impl LsmScanPlanner {
         // Cross-generation block-list keyed by source: a hit drops any row
         // whose PK lives in a newer generation, applied before the union.
         // `Box::pin` keeps the future off `clippy::large_futures`.
-        let block_lists = Box::pin(super::block_list::compute_source_block_lists(
+        let block_lists = Box::pin(super::block_list::source_block_lists(
             &sources,
+            &self.pk_columns,
             self.session.as_ref(),
             self.store_params.as_ref(),
             self.sstable_cache.as_ref(),
@@ -672,6 +673,9 @@ impl LsmScanPlanner {
                 let cols =
                     build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
 
+                // Before the projection, which may name no column at all.
+                scanner.with_row_address();
+
                 let mut generation = self.memtable_generation(schema, cols.clone());
                 let (stored_filter, above) = match &mut generation {
                     Some(generation) => generation.split_filter(filter),
@@ -686,7 +690,6 @@ impl LsmScanPlanner {
                         scanner.project(&cols.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
                     }
                 }
-                scanner.with_row_address();
 
                 // Filter after dedup: filtering the raw scan would bring back an
                 // older version of a key whose newest version fails the filter.

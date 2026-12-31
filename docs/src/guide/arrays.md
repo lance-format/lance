@@ -166,10 +166,12 @@ created by calling `lance.arrow.ImageArray.from_array` and passing in a
 `pyarrow.FixedShapeTensorArray`.
 
 It can be encoded into to `lance.arrow.EncodedImageArray` by calling
-`lance.arrow.FixedShapeImageTensorArray.to_encoded` and passing custom encoder
+`lance.arrow.FixedShapeImageTensorArray.to_encoded` and passing custom encoder.
 If encoder is not provided it will attempt to use
 [Pillow](https://pillow.readthedocs.io/en/stable/). The default encoder will encode
 to PNG. If neither Pillow nor a custom encoder is available it will raise an exception.
+The default encoder only accepts uint8 images that are 2-D or have 2, 3 or 4
+channels and 2-D uint16 images; pass a custom encoder for other images.
 
 ```python
 from lance.arrow import ImageURIArray

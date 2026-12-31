@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod fragment_lookup;
 mod offset_deletions;
 
 use std::num::NonZeroU32;
@@ -31,6 +32,7 @@ use super::{
 use crate::Table;
 use crate::test_util::{publish_manifest, write_file};
 
+mod row_ids;
 mod scan;
 
 async fn number_table(
@@ -243,9 +245,9 @@ async fn test_stable_point_take_reads_candidate_deletions() {
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(
-            error
-                .to_string()
-                .contains(&format!("first missing row ID {missing}")),
+            error.to_string().contains(&format!(
+                "1 of 1 requested row IDs are deleted or unknown; first missing: [{missing}]"
+            )),
             "{error}"
         );
     }
@@ -475,14 +477,7 @@ async fn test_take_shares_scheduler_across_fragments_without_deadlock() {
         .collect();
     let view = table.view();
     let batch = view
-        .take_fragment_groups(
-            &row_addrs,
-            Arc::new(table.schema().clone()),
-            read_config,
-            8,
-            false,
-            None,
-        )
+        .take_fragment_groups(&row_addrs, table.schema(), read_config, 8, false, None)
         .await
         .unwrap();
     assert_eq!(values(&batch), expected.as_slice());

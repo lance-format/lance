@@ -4,10 +4,9 @@ import json
 import multiprocessing
 import pickle
 import random
-import re
 import shutil
-import threading
 import uuid
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Optional
@@ -55,6 +54,81 @@ def test_dataset_optimize(tmp_path: Path):
     assert metrics.files_added == 1
 
     assert dataset.version == 3
+
+
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("in_struct", [False, True])
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_compact_deleted_rows_beside_required_list_child(
+    tmp_path: Path, batch_size, in_struct, large
+):
+    # The file with the new child has null lists for the deleted rows, and the stored
+    # file still has their items. The live lists line up.
+    def lists(name, nullable, values):
+        item = pa.struct([pa.field(name, pa.int64(), nullable=nullable)])
+        array = pa.array(values, pa.large_list(item) if large else pa.list_(item))
+        return pa.StructArray.from_arrays([array], ["l"]) if in_struct else array
+
+    def stored(name):
+        values = [None if name == "null" else [{"p": 1}], [{"p": 2}, {"p": 3}], None]
+        return pa.table({"id": range(3), "s": lists("p", True, values)})
+
+    for name, new in [("null", [None, None]), ("items", [[{"z": 1}], None])]:
+        dataset = lance.write_dataset(
+            stored(name), tmp_path / name, data_storage_version="2.2"
+        )
+        dataset.delete("id = 1")
+        dataset.add_columns(pa.table({"s": lists("z", False, new)}).to_reader())
+        expected = dataset.to_table()
+
+        options = {} if batch_size is None else {"batch_size": batch_size}
+        dataset.optimize.compact_files(**options)
+        assert dataset.get_fragments()[0].num_deletions == 0
+        assert dataset.to_table() == expected
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_compact_deleted_rows_beside_required_struct_child(tmp_path: Path, nested):
+    # The new child is stored under a null struct for the deleted row, because the first
+    # live row is null. The stored file still has a valid struct there.
+    def structs(name, nullable, values):
+        fields = [pa.field(name, pa.int64(), nullable=nullable)]
+        array = pa.array(values, pa.struct(fields))
+        return pa.StructArray.from_arrays([array], ["inner"]) if nested else array
+
+    stored = structs("p", True, [None, {"p": 2}, {"p": 3}])
+    dataset = lance.write_dataset(
+        pa.table({"id": range(3), "s": stored}), tmp_path, data_storage_version="2.2"
+    )
+    dataset.delete("id = 1")
+    new = structs("z", False, [None, {"z": 3}])
+    dataset.add_columns(pa.table({"s": new}).to_reader())
+    expected = dataset.to_table()
+
+    dataset.optimize.compact_files()
+    assert dataset.get_fragments()[0].num_deletions == 0
+    assert dataset.to_table() == expected
+
+
+def test_compact_deleted_null_struct_after_partial_merge_insert(tmp_path: Path):
+    # The update stores its own null flags for the struct, and the deleted row is valid
+    # in them. The stored file has a null struct there.
+    fields = [pa.field("p", pa.int64(), nullable=False), pa.field("z", pa.int64())]
+    values = [{"p": 1, "z": 1}, None, {"p": 3, "z": 3}]
+    dataset = lance.write_dataset(
+        pa.table({"id": range(3), "s": pa.array(values, pa.struct(fields))}),
+        tmp_path,
+        data_storage_version="2.2",
+    )
+    dataset.delete("id = 1")
+    updates = pa.table({"id": [0], "s": pa.array([{"z": 10}], pa.struct(fields[1:]))})
+    dataset.merge_insert("id").when_matched_update_all().execute(updates)
+    expected = dataset.to_table()
+    assert expected["s"].to_pylist() == [{"p": 1, "z": 10}, {"p": 3, "z": 3}]
+
+    dataset.optimize.compact_files()
+    assert dataset.get_fragments()[0].num_deletions == 0
+    assert dataset.to_table() == expected
 
 
 def test_compaction_options_keys_are_optional():
@@ -1115,44 +1189,42 @@ def create_table(min, max, nvec, ndim=8):
     return tbl
 
 
+def _append_during_compaction(path):
+    writer = lance.write_dataset(pa.table({"id": [2]}), path, mode="append")
+    # The rewrite hasn't replaced the two source fragments yet.
+    _, _, appended = writer.get_fragments()
+    return appended.fragment_id
+
+
 def test_compact_with_write(tmp_path: Path):
-    # This test creates a dataset with a manifest containing fragments
-    # that are not in sorted order (by id)
-    #
-    # We do this by running compaction concurrently with append
-    #
-    # This is because compaction first reserves a fragment id.  Then the
-    # concurrent writes grab later ids and commit them.  Then the compaction
-    # commits with its earlier id.
-    #
-    # In the next compaction we should detect this, and reorder the fragments
-    # when writing the compacted file.
-    base_dir = tmp_path / "dataset"
-    NUM_FRAGS = 5
-    ROWS_PER_FRAG = 300
+    base = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path, max_rows_per_file=1)
+    reservation_version = base.version + 1
+    appended_id = None
 
-    # First, create some data
-    data = create_table(min=0, max=1, nvec=ROWS_PER_FRAG)
-    dataset = lance.write_dataset(data, base_dir)
-    for _ in range(NUM_FRAGS):
-        lance.write_dataset(data, base_dir, mode="append")
+    @contextmanager
+    def commit_lock(version):
+        nonlocal appended_id
+        yield
+        # The first commit reserves the output ID. Append before the rewrite
+        # publishes it, using a separate process to avoid re-entering Lance.
+        if version == reservation_version:
+            appended_id = pool.apply_async(_append_during_compaction, (tmp_path,)).get(
+                timeout=30
+            )
 
-    # Now, run compaction at the same time as creating new data
-    def do_compaction():
-        dataset = lance.dataset(base_dir)
+    with multiprocessing.get_context("spawn").Pool(1) as pool:
+        dataset = lance.dataset(tmp_path, commit_lock=commit_lock)
         dataset.optimize.compact_files()
 
-    compact_thread = threading.Thread(target=do_compaction)
-    compact_thread.start()
-    for _ in range(NUM_FRAGS):
-        lance.write_dataset(data, base_dir, mode="append")
-    compact_thread.join()
+    dataset = lance.dataset(tmp_path)
+    compacted, appended = dataset.get_fragments()
+    assert compacted.fragment_id < appended.fragment_id == appended_id
+    expected = pa.table({"id": [0, 1, 2]})
+    assert dataset.to_table() == expected
 
-    # Now, run compaction again, this should succeed
-    dataset = lance.dataset(base_dir)
     dataset.optimize.compact_files()
-
-    assert dataset.to_table().num_rows == ROWS_PER_FRAG * (NUM_FRAGS * 2 + 1)
+    assert len(dataset.get_fragments()) == 1
+    assert dataset.to_table() == expected
 
 
 def test_index_remapping(tmp_path: Path):
@@ -1692,9 +1764,9 @@ def test_dataset_distributed_optimize(tmp_path: Path, version):
         for fragment in result.new_fragments
         for file in fragment.files
     } == {exact}
-    assert re.match(
-        r"RewriteResult\(read_version=1, new_fragments=\[.+\], old_fragments=\[.+\]\)",
-        repr(result),
+    assert repr(result) == (
+        f"RewriteResult(read_version=1, new_fragments={result.new_fragments!r}, "
+        f"old_fragments={task.fragments!r})"
     )
 
     metrics = Compaction.commit(dataset, [result])

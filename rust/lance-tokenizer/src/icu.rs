@@ -5,6 +5,7 @@ use icu_segmenter::iterators::WordBreakIterator;
 use icu_segmenter::scaffold::Utf8;
 use icu_segmenter::{WordSegmenter, WordSegmenterBorrowed, options::WordBreakInvariantOptions};
 
+use crate::word_marks::is_mark;
 use crate::{TextAnalyzer, TextAnalyzerBuilder, Token, TokenStream, Tokenizer};
 
 #[derive(Clone)]
@@ -77,6 +78,12 @@ fn push_token(tokens: &mut Vec<Token>, text: &str, offset_from: usize, offset_to
     }
 }
 
+/// Combining marks belong to the character before them, so they only delimit
+/// when there is no such character in the token.
+fn is_split_delimiter(c: char, is_token_start: bool) -> bool {
+    !c.is_alphanumeric() && (is_token_start || !is_mark(c))
+}
+
 fn push_tokens_split_on_non_alphanumeric(
     tokens: &mut Vec<Token>,
     text: &str,
@@ -85,8 +92,8 @@ fn push_tokens_split_on_non_alphanumeric(
 ) {
     let mut part_start = offset_from;
     for (relative_offset, c) in text[offset_from..offset_to].char_indices() {
-        if !c.is_alphanumeric() {
-            let delimiter_offset = offset_from + relative_offset;
+        let delimiter_offset = offset_from + relative_offset;
+        if is_split_delimiter(c, delimiter_offset == part_start) {
             push_token(tokens, text, part_start, delimiter_offset);
             part_start = delimiter_offset + c.len_utf8();
         }
@@ -172,7 +179,7 @@ impl TokenStream for IcuStreamingTokenStream<'_> {
             self.offset = self.segment_end;
             if self.split_on_non_alphanumeric {
                 for (relative, character) in self.text[start..end].char_indices() {
-                    if !character.is_alphanumeric() {
+                    if is_split_delimiter(character, relative == 0) {
                         end = start + relative;
                         self.offset = end + character.len_utf8();
                         break;
@@ -244,6 +251,7 @@ mod tests {
     #[case::greek("ΟΣ ΟΣΑ Σίσυφος", false)]
     #[case::empty("", false)]
     #[case::punctuation(" !🙂__---\n", true)]
+    #[case::combining_marks("हिन्दी_ที่นี่ cafe\u{301}.mp3 _\u{301}\u{302}x", true)]
     fn test_streaming_icu_matches_owned(#[case] text: &str, #[case] split: bool) {
         let expected = collect_tokens_with_split(text, split);
         let tokenizer = if split {
@@ -362,6 +370,46 @@ mod tests {
                 .map(|token| token.text.as_str())
                 .collect::<Vec<_>>(),
             vec!["hello", "world", "こんにちは", "世界"]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::hindi("हिन्दी", &["हिन्दी"])]
+    #[case::thai("ที่นี่", &["ที่", "นี่"])]
+    #[case::decomposed_latin("cafe\u{301}", &["cafe\u{301}"])]
+    fn test_icu_tokenizer_split_keeps_combining_marks(
+        #[case] text: &str,
+        #[case] expected: &[&str],
+    ) {
+        let tokens = collect_tokens_with_split(text, true);
+
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| token.text.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(tokens, collect_tokens(text));
+    }
+
+    #[test]
+    fn test_icu_tokenizer_split_drops_marks_without_a_word() {
+        let tokens = collect_tokens_with_split("हिन्दी_\u{301}\u{302}गीत.mp3", true);
+
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| {
+                    (
+                        token.text.as_str(),
+                        token.offset_from,
+                        token.offset_to,
+                        token.position,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![("हिन्दी", 0, 18, 0), ("गीत", 23, 32, 1), ("mp3", 33, 36, 2)]
         );
     }
 }

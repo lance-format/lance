@@ -170,6 +170,7 @@ pub fn vector_index_details(
         hnsw_index_config,
         compression,
         runtime_hints,
+        coarse_routing_identity: None,
     };
     prost_types::Any::from_msg(&details).unwrap()
 }
@@ -523,6 +524,24 @@ pub fn vector_index_distance_scales<'a>(
     }
 }
 
+/// Whether `lower_bound` must not be applied to the scores of an index with
+/// these physical `index_types`.
+///
+/// An RQ score is an estimate, which can be below zero. No exact L2 or cosine
+/// distance is, so a lower bound of zero or less excludes no row by its exact
+/// distance and must not exclude one by its estimate.
+pub fn rq_ignores_lower_bound(
+    metric: DistanceType,
+    lower_bound: Option<f32>,
+    index_types: impl IntoIterator<Item = IndexType>,
+) -> bool {
+    lower_bound.is_some_and(|lower| lower <= 0.0)
+        && matches!(metric, DistanceType::L2 | DistanceType::Cosine)
+        && index_types
+            .into_iter()
+            .any(|ty| matches!(ty, IndexType::IvfRq | IndexType::IvfHnswRq))
+}
+
 /// Serialize VectorIndexDetails as a JSON string.
 pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
     let Some(details) = decode_vector_details(details)? else {
@@ -653,6 +672,7 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
         hnsw_index_config: None,
         compression,
         runtime_hints: Default::default(),
+        coarse_routing_identity: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
@@ -793,6 +813,7 @@ async fn convert_v3_metadata_to_details(
         hnsw_index_config,
         compression,
         runtime_hints: Default::default(),
+        coarse_routing_identity: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
@@ -842,6 +863,7 @@ mod tests {
             hnsw_index_config: hnsw,
             compression,
             runtime_hints: Default::default(),
+            coarse_routing_identity: None,
         };
         prost_types::Any::from_msg(&details).unwrap()
     }
@@ -991,6 +1013,7 @@ mod tests {
                 hnsw_index_config: None,
                 compression: None,
                 runtime_hints: Default::default(),
+                coarse_routing_identity: None,
             };
             prost_types::Any::from_msg(&d).unwrap()
         };
@@ -1165,6 +1188,27 @@ mod tests {
         );
         assert_eq!(
             vector_index_distance_scales(metric, index_types.iter().copied(), [&metadata]),
+            expected
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::rq_zero(DistanceType::L2, Some(0.0), IndexType::IvfRq, true)]
+    #[case::rq_negative_zero(DistanceType::Cosine, Some(-0.0), IndexType::IvfRq, true)]
+    #[case::hnsw_rq_negative(DistanceType::Cosine, Some(-1.0), IndexType::IvfHnswRq, true)]
+    #[case::rq_unbounded(DistanceType::L2, None, IndexType::IvfRq, false)]
+    #[case::rq_positive(DistanceType::L2, Some(f32::MIN_POSITIVE), IndexType::IvfRq, false)]
+    #[case::rq_nan(DistanceType::L2, Some(f32::NAN), IndexType::IvfRq, false)]
+    #[case::rq_dot(DistanceType::Dot, Some(0.0), IndexType::IvfRq, false)]
+    #[case::pq(DistanceType::L2, Some(0.0), IndexType::IvfPq, false)]
+    fn test_rq_ignores_lower_bound(
+        #[case] metric: DistanceType,
+        #[case] lower_bound: Option<f32>,
+        #[case] index_type: IndexType,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            rq_ignores_lower_bound(metric, lower_bound, [index_type]),
             expected
         );
     }

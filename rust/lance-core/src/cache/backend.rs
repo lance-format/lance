@@ -72,7 +72,8 @@ pub enum CacheTier {
 pub enum ImmediateCacheRead {
     /// The complete result of a read, including a definitive cache miss.
     Ready(Option<CacheEntry>),
-    /// The caller must use [`CacheBackend::get`] to finish the read.
+    /// The caller must use the corresponding asynchronous read method (such as
+    /// [`CacheBackend::get`] or [`CacheBackend::get_resident`]) to finish the read.
     Deferred,
 }
 
@@ -152,8 +153,15 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
     /// Complete a read synchronously when the backend supports it.
     ///
     /// A ready result must have the same access/priority accounting as
-    /// [`get`](Self::get). Return `Deferred` if reading a lower tier or any
-    /// asynchronous work may be necessary; `Ready(None)` is a final miss.
+    /// [`get`](Self::get) and bypasses [`get_with_context`](Self::get_with_context)
+    /// on read-only lookups. [`LanceCache`](super::LanceCache) also uses this as
+    /// a resident-hit fast path for `get_or_insert*` lookups: `Ready(Some(_))`
+    /// bypasses [`get_or_insert_with_context_outcome`](Self::get_or_insert_with_context_outcome)
+    /// and reports [`CacheLoadOutcome::ResidentHit`], while `Ready(None)` and
+    /// `Deferred` fall through to the asynchronous load path. Return `Deferred`
+    /// if reading a lower tier, recording a [`CacheOperationContext`] /
+    /// [`HolderProbe`], or any asynchronous work may be necessary;
+    /// `Ready(None)` is a final miss for read-only lookups.
     /// The default preserves the asynchronous path for existing backends.
     ///
     /// ```
@@ -170,6 +178,16 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
         _key: &InternalCacheKey,
         _codec: Option<CacheCodec>,
     ) -> ImmediateCacheRead {
+        ImmediateCacheRead::Deferred
+    }
+
+    /// Complete a RAM-resident read synchronously when the backend supports it.
+    ///
+    /// A ready result must have the same access/priority accounting as
+    /// [`get_resident`](Self::get_resident) and must not read or promote from
+    /// persistent tiers. Return `Deferred` when asynchronous work is required;
+    /// `Ready(None)` is a final resident miss.
+    fn get_resident_immediate(&self, _key: &InternalCacheKey) -> ImmediateCacheRead {
         ImmediateCacheRead::Deferred
     }
 

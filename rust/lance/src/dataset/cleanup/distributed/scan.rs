@@ -221,7 +221,7 @@ impl Output<'_> {
                 return Ok(());
             }
             Scan::List(dir) => {
-                let mut listing = store.read_dir_all(&dir, None);
+                let mut listing = store.list(Some(&dir));
                 let blobs_dir = dataset.table_state.base.clone().join("_blobs");
                 let is_blobs = dir == blobs_dir;
                 let limited = dir == dataset.transactions_dir()

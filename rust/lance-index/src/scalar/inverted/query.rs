@@ -732,6 +732,16 @@ pub struct PhraseQuery {
     pub terms: String,
     #[serde(default = "u32::default")]
     pub slop: u32,
+    /// Confirm the phrase on the text of each candidate row if the index
+    /// stores no positions, instead of failing.
+    ///
+    /// The rows and scores are those of an index with positions, but reading
+    /// and tokenizing the text is much slower. The flag has no effect when the
+    /// index has positions. A phrase inside a Boolean or Boost query always
+    /// needs positions, and so do list-element documents and the ngram and JSON
+    /// tokenizers. Defaults to false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_text_fallback: bool,
     /// The requested logical document unit.
     ///
     /// When absent, query planning uses the granularity stored by the unique
@@ -748,6 +758,7 @@ impl PhraseQuery {
             column: None,
             terms,
             slop: 0,
+            allow_text_fallback: false,
             document_granularity: None,
         }
     }
@@ -759,6 +770,12 @@ impl PhraseQuery {
 
     pub fn with_slop(mut self, slop: u32) -> Self {
         self.slop = slop;
+        self
+    }
+
+    /// See [`Self::allow_text_fallback`].
+    pub fn with_allow_text_fallback(mut self, allow_text_fallback: bool) -> Self {
+        self.allow_text_fallback = allow_text_fallback;
         self
     }
 
@@ -1994,6 +2011,17 @@ mod tests {
             .with_slop(2);
         let query: PhraseQuery = serde_json::from_value(query).unwrap();
         assert_eq!(query, expected);
+
+        assert!(!query.allow_text_fallback);
+        let serialized = serde_json::to_value(&query).unwrap();
+        assert!(serialized.get("allow_text_fallback").is_none());
+        let fallback = query.clone().with_allow_text_fallback(true);
+        let serialized = serde_json::to_value(&fallback).unwrap();
+        assert_eq!(serialized["allow_text_fallback"], true);
+        assert_eq!(
+            serde_json::from_value::<PhraseQuery>(serialized).unwrap(),
+            fallback
+        );
 
         let query = query.with_document_granularity(DocumentGranularity::ListElement);
         let serialized = serde_json::to_value(&query).unwrap();

@@ -132,7 +132,9 @@ const LIGHTWEIGHT_IVF_SAMPLE_RATE: usize = 16;
 const LIGHTWEIGHT_PQ_ROWS: usize = 256;
 const LIGHTWEIGHT_PQ_SUB_VECTORS: usize = 4;
 
+mod identity_domain;
 mod pq_cache_tests;
+mod segment_merge_tests;
 
 /// How many partitions `rows` supports when each one is trained on
 /// `sample_rate` vectors. At least 1, and never more than `requested`.
@@ -785,7 +787,11 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
 
     let key = IvfIndexStateCacheKey::new(&uuid, &storage.store_prefix, &index_path);
     for entry in [exported, decoded] {
-        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        // Quick drops entries during clear(). Moka can defer their destruction
+        // until unrelated readers leave the current epoch.
+        let cache = LanceCache::with_backend(Arc::new(
+            lance_core::cache::QuickCacheBackend::with_shared_capacity(64 * 1024 * 1024),
+        ));
         cache.insert_with_key(&key, entry).await;
         let charged = cache.size_bytes().await;
         let entry = cache.get_with_key(&key).await.unwrap();
@@ -820,8 +826,6 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         );
         cache.clear().await;
         assert!(cache.get_with_key(&key).await.is_none());
-        // Dropping Moka also flushes deferred reclamation of invalidated entries.
-        drop(cache);
         assert!(pool.upgrade().is_none());
     }
 }
@@ -2628,6 +2632,29 @@ async fn write_dataset_from_batches_with_max_rows(
         .unwrap()
 }
 
+fn fixed_ivf_pq_params() -> VectorIndexParams {
+    // Fix both models so random training cannot introduce a tie at K.
+    // Each segment's heap can keep a different row at a tied cutoff.
+    let centers = generate_random_array_with_seed::<Float32Type>(
+        TWO_FRAG_NUM_PARTITIONS * TWO_FRAG_DIM,
+        [7; 32],
+    );
+    let centers = FixedSizeListArray::try_new_from_values(centers, TWO_FRAG_DIM as i32).unwrap();
+    let ivf_params =
+        IvfBuildParams::try_with_centroids(TWO_FRAG_NUM_PARTITIONS, Arc::new(centers)).unwrap();
+    let codebook = generate_random_array_with_seed::<Float32Type>(
+        TWO_FRAG_DIM * (1 << TWO_FRAG_NUM_BITS),
+        [8; 32],
+    );
+    let residuals: Float32Array = codebook.unary(|x| x - 0.5);
+    let pq_params = PQBuildParams::with_codebook(
+        TWO_FRAG_NUM_SUBVECTORS,
+        TWO_FRAG_NUM_BITS,
+        Arc::new(residuals),
+    );
+    VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
+}
+
 async fn prepare_global_ivf_pq(
     dataset: &Dataset,
     vector_column: &str,
@@ -2756,18 +2783,11 @@ async fn build_segments_for_fragment_groups(
 async fn build_ivfpq_for_fragment_groups(
     dataset: &mut Dataset,
     fragment_groups: Vec<Vec<u32>>, // each group is a set of fragment ids
-    ivf_params: &IvfBuildParams,
-    pq_params: &PQBuildParams,
+    params: &VectorIndexParams,
     index_name: &str,
 ) {
-    let params = VectorIndexParams::with_ivf_pq_params(
-        DistanceType::L2,
-        ivf_params.clone(),
-        pq_params.clone(),
-    );
-
     let segments =
-        build_segments_for_fragment_groups(dataset, fragment_groups, &params, index_name).await;
+        build_segments_for_fragment_groups(dataset, fragment_groups, params, index_name).await;
     let committed_segments =
         build_distributed_segments(dataset, segments, params.index_type(), index_name).await;
     assert!(!committed_segments.is_empty());
@@ -2889,31 +2909,17 @@ async fn test_ivfpq_recall_performance_on_two_frags_single_vs_split() {
         fragments_split.len()
     );
 
-    let (ivf_params, pq_params) = prepare_global_ivf_pq(&ds_single, "vector").await;
+    let params = fixed_ivf_pq_params();
 
     let group_single = vec![
         fragments_single[0].id() as u32,
         fragments_single[1].id() as u32,
     ];
-    build_ivfpq_for_fragment_groups(
-        &mut ds_single,
-        vec![group_single],
-        &ivf_params,
-        &pq_params,
-        INDEX_NAME,
-    )
-    .await;
+    build_ivfpq_for_fragment_groups(&mut ds_single, vec![group_single], &params, INDEX_NAME).await;
 
     let group0 = vec![fragments_split[0].id() as u32];
     let group1 = vec![fragments_split[1].id() as u32];
-    build_ivfpq_for_fragment_groups(
-        &mut ds_split,
-        vec![group0, group1],
-        &ivf_params,
-        &pq_params,
-        INDEX_NAME,
-    )
-    .await;
+    build_ivfpq_for_fragment_groups(&mut ds_split, vec![group0, group1], &params, INDEX_NAME).await;
 
     let stats_single_json = ds_single.index_statistics(INDEX_NAME).await.unwrap();
     let stats_split_json = ds_split.index_statistics(INDEX_NAME).await.unwrap();
@@ -3022,10 +3028,7 @@ async fn test_distributed_vector_build_commits_multiple_segments_and_preserves_q
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf_params)
         }
-        IndexType::IvfPq => {
-            let (ivf_params, pq_params) = prepare_global_ivf_pq(&ds_single, "vector").await;
-            VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
-        }
+        IndexType::IvfPq => fixed_ivf_pq_params(),
         IndexType::IvfSq => {
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_sq_params(
@@ -3192,30 +3195,7 @@ async fn test_distributed_vector_grouped_build_allows_concurrent_group_execution
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf_params)
         }
-        IndexType::IvfPq => {
-            // Fix both models so random training cannot introduce a tie at K.
-            // Each segment's heap can keep a different row at a tied cutoff.
-            let centers = generate_random_array_with_seed::<Float32Type>(
-                TWO_FRAG_NUM_PARTITIONS * TWO_FRAG_DIM,
-                [7; 32],
-            );
-            let centers =
-                FixedSizeListArray::try_new_from_values(centers, TWO_FRAG_DIM as i32).unwrap();
-            let ivf_params =
-                IvfBuildParams::try_with_centroids(TWO_FRAG_NUM_PARTITIONS, Arc::new(centers))
-                    .unwrap();
-            let codebook = generate_random_array_with_seed::<Float32Type>(
-                TWO_FRAG_DIM * (1 << TWO_FRAG_NUM_BITS),
-                [8; 32],
-            );
-            let residuals: Float32Array = codebook.unary(|x| x - 0.5);
-            let pq_params = PQBuildParams::with_codebook(
-                TWO_FRAG_NUM_SUBVECTORS,
-                TWO_FRAG_NUM_BITS,
-                Arc::new(residuals),
-            );
-            VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
-        }
+        IndexType::IvfPq => fixed_ivf_pq_params(),
         IndexType::IvfSq => {
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_sq_params(
@@ -4801,6 +4781,143 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
         dataset.vector_index_types("vector", &[rq_uuid]).await,
         Err(lance_core::Error::IndexNotFound { .. })
     ));
+}
+
+#[tokio::test]
+async fn test_cosine_warm_open_and_state_cache_avoid_lazy_index_idx_get() {
+    let mut dataset = write_small_vector_dataset("memory://").await;
+    let rq = VectorIndexParams::ivf_rq(2, 5, DistanceType::Cosine);
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".into()),
+            &rq,
+            true,
+        )
+        .await
+        .unwrap();
+    let segment = dataset
+        .load_indices_by_name("vec_idx")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let uuid = segment.uuid;
+    let index_path_suffix = format!("/{uuid}/{}", lance_index::INDEX_FILE_NAME);
+
+    // 1. Opening the index populates both `IvfIndexStateCacheKey` and `VectorFileTypeKey`.
+    let _opened = dataset
+        .open_vector_index_for_query("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let _ = dataset.table_state.storage.io_stats_incremental();
+
+    // Calling `vector_index_types` AND planning/executing a Cosine nearest scan must issue
+    // ZERO lazy `index.idx` GETs.
+    assert_eq!(
+        dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
+        vec![IndexType::IvfRq]
+    );
+    let query = Float32Array::from(vec![0.1f32; 16]);
+    let mut scan = dataset.scan();
+    scan.nearest("vector", &query, 4).unwrap();
+    let _batches = scan.try_into_batch().await.unwrap();
+    let warm_io = dataset.table_state.storage.io_stats_incremental();
+    assert!(
+        warm_io
+            .requests
+            .iter()
+            .all(|r| !r.path.as_ref().ends_with(&index_path_suffix)),
+        "expected 0 lazy index.idx GETs after warm open, saw {:?}",
+        warm_io.requests
+    );
+
+    // 2. Evicting `metadata_cache` while `IvfIndexStateCacheKey` remains RAM-resident must
+    //    still satisfy `vector_index_types` with ZERO `index.idx` GETs and repopulate
+    //    `VectorFileTypeKey`.
+    dataset.table_state.metadata_cache.clear().await;
+    let _ = dataset.table_state.storage.io_stats_incremental();
+    assert_eq!(
+        dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
+        vec![IndexType::IvfRq]
+    );
+    let state_hit_io = dataset.table_state.storage.io_stats_incremental();
+    assert!(
+        state_hit_io
+            .requests
+            .iter()
+            .all(|r| !r.path.as_ref().ends_with(&index_path_suffix)),
+        "expected 0 index.idx GETs when IvfIndexStateCacheKey is resident, saw {:?}",
+        state_hit_io.requests
+    );
+
+    // 3. Clearing both caches forces a physical `index.idx` read (never trusting stale/unverified
+    //    metadata), and opening with `index_cache_size == 0` (`!admit_to_cache`) does not admit
+    //    into `metadata_cache`.
+    dataset.table_state.metadata_cache.clear().await;
+    dataset.index_cache.clear().await;
+    let _ = dataset.table_state.storage.io_stats_incremental();
+    assert_eq!(
+        dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
+        vec![IndexType::IvfRq]
+    );
+    let cold_io = dataset.table_state.storage.io_stats_incremental();
+    assert!(
+        cold_io
+            .requests
+            .iter()
+            .any(|r| r.path.as_ref().ends_with(&index_path_suffix)),
+        "expected physical index.idx read when both caches are empty"
+    );
+
+    // 4. Opening via `open_vector_index_without_cache_admission` (`!admit_to_cache`) must NOT
+    //    populate `VectorFileTypeKey` or `IvfIndexStateCacheKey`.
+    let no_admit_dir = lance_core::utils::tempfile::TempStrDir::default();
+    let mut disk_ds = write_small_vector_dataset(no_admit_dir.as_str()).await;
+    disk_ds
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".into()),
+            &rq,
+            true,
+        )
+        .await
+        .unwrap();
+    let disk_segment = disk_ds
+        .load_indices_by_name("vec_idx")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let disk_uuid = disk_segment.uuid;
+    let disk_suffix = format!("/{disk_uuid}/{}", lance_index::INDEX_FILE_NAME);
+    let no_admit_ds = crate::DatasetBuilder::from_uri(no_admit_dir.as_str())
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let _ = no_admit_ds
+        .open_vector_index_without_cache_admission("vector", &disk_segment, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let _ = no_admit_ds.table_state.storage.io_stats_incremental();
+    assert_eq!(
+        no_admit_ds
+            .vector_index_types("vector", &[disk_uuid])
+            .await
+            .unwrap(),
+        vec![IndexType::IvfRq]
+    );
+    let no_admit_io = no_admit_ds.table_state.storage.io_stats_incremental();
+    assert!(
+        no_admit_io
+            .requests
+            .iter()
+            .any(|r| r.path.as_ref().ends_with(&disk_suffix)),
+        "opening with !admit_to_cache must not populate VectorFileTypeKey"
+    );
 }
 
 #[rstest]
@@ -9153,7 +9270,8 @@ async fn test_compaction_remaps_second_delta_with_shared_partition_topology() {
     compact_files(
         &mut dataset,
         CompactionOptions {
-            target_rows_per_fragment: 5_000,
+            // Leave out the base fragment, so that only the delta is remapped.
+            target_rows_per_fragment: 4_000,
             ..Default::default()
         },
         None,
@@ -10970,77 +11088,6 @@ async fn test_vector_index_stays_in_row_id_domain_without_opt_in() {
     );
 }
 
-/// An address-domain index keeps its domain after the opt-in is withdrawn:
-/// the delta an append adds and the segments compaction remaps take the
-/// existing segments' domain, not the key's. Otherwise one index would mix
-/// row ids and row addresses.
-#[tokio::test]
-async fn test_vector_index_keeps_row_addr_domain_after_opt_in_withdrawn() {
-    const ROWS: usize = 64;
-    let dir = TempStrDir::default();
-    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
-    dataset
-        .create_index(
-            &["vector"],
-            IndexType::Vector,
-            Some("vec_idx".to_owned()),
-            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
-            false,
-        )
-        .await
-        .unwrap();
-    dataset
-        .update_config([(
-            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
-            None,
-        )])
-        .await
-        .unwrap();
-
-    async fn assert_all_segments_are_row_addr_domain(dataset: &Dataset, stage: &str) {
-        let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
-        assert!(!segments.is_empty());
-        for segment in &segments {
-            assert_eq!(
-                segment.index_version,
-                lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32,
-                "{stage}: segment {}",
-                segment.uuid
-            );
-            assert!(segment.results_are_row_addrs(), "{stage}: {}", segment.uuid);
-            let columns = aux_file_columns(dataset, &segment.uuid.to_string()).await;
-            assert!(
-                columns.contains(&lance_core::ROW_ADDR.to_string()),
-                "{stage}: segment {} names its identity {columns:?}",
-                segment.uuid
-            );
-        }
-    }
-
-    dataset
-        .append(
-            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
-            None,
-        )
-        .await
-        .unwrap();
-    dataset
-        .optimize_indices(&OptimizeOptions::append())
-        .await
-        .unwrap();
-    assert_eq!(
-        dataset.load_indices_by_name("vec_idx").await.unwrap().len(),
-        2,
-        "the append should add a delta segment"
-    );
-    assert_all_segments_are_row_addr_domain(&dataset, "after optimize").await;
-
-    compact_files(&mut dataset, CompactionOptions::default(), None)
-        .await
-        .unwrap();
-    assert_all_segments_are_row_addr_domain(&dataset, "after compact").await;
-}
-
 /// A segment whose auxiliary file names its identity column for one domain
 /// while its `index_version` declares the other is refused when it is opened,
 /// rather than read as the wrong numbering system.
@@ -11214,6 +11261,7 @@ async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
 }
 
 mod empty_prefilter_tests;
+mod legacy_part_id_tests;
 mod multivector_filter_tests;
 mod native_fast_cache_tests;
 mod native_prewarm_tests;

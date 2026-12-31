@@ -148,6 +148,20 @@ The `reference` parameter works the same as for Tags (see above).
 
     `"main"` is reserved for the default branch. Use `"main"` or `None` when referring to the default branch in reference tuples or checkout APIs, but choose a different name when creating, deleting, or updating branches.
 
+### Opening a managed branch from Rust
+
+A namespace that manages table versions must keep branch references under
+`_refs/branches/` at the table root to support direct reads from the Rust SDK.
+`DatasetBuilder::from_namespace(...)` uses the catalog to locate the
+manifest. For a non-main branch, the SDK also reads the branch reference to
+distinguish a branch from one later created under the same name.
+
+For example, if `_refs/branches/dev.json` is missing, loading a dataset with
+`with_branch("dev", Some(2))` fails with `RefNotFound` even if the catalog
+returns a readable manifest for version 2. Opening the latest version with
+`with_branch("dev", None)` requires the same reference. Delegated
+`QueryTable` requests are outside the scope of this requirement.
+
 ### Create and checkout branches
 
 === "Python"

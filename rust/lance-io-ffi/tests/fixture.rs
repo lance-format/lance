@@ -20,7 +20,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance::session::Session;
 use lance_datagen::{BatchCount, ByteCount, RowCount, array, gen_batch};
-use lance_io::storage::Path;
+use lance_io::storage::{ListOptions, Path};
 use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 use lance_io_ffi::abi::{FfiProvider, FfiStr};
 use lance_io_ffi::host::ForeignProvider;
@@ -146,7 +146,7 @@ async fn test_reads_cross_the_library_boundary() {
         b"hello world"
     );
     assert_eq!(
-        store.read_one_range(&small, 6..11).await.unwrap().as_ref(),
+        store.read_range(&small, 6..11).await.unwrap().as_ref(),
         b"world"
     );
     assert_eq!(store.size(&small).await.unwrap(), 11);
@@ -250,7 +250,7 @@ async fn test_registry_instruments_foreign_stores_once(#[values(false, true)] un
     assert_eq!(stats.read_iops, 2);
     assert_eq!(stats.read_bytes, 5);
     assert_eq!(
-        store.read_one_range(&path, 1..4).await.unwrap().as_ref(),
+        store.read_range(&path, 1..4).await.unwrap().as_ref(),
         b"ell"
     );
     let stats = store.io_stats_snapshot();
@@ -267,7 +267,10 @@ async fn test_registry_instruments_foreign_stores_once(#[values(false, true)] un
     assert_eq!(stats.read_iops, 5);
     assert_eq!(stats.read_bytes, 8);
     let listed: Vec<_> = store
-        .list_with_offset(None, &Path::from("before"))
+        .list_with_options(
+            None,
+            ListOptions::default().with_offset(Path::from("before")),
+        )
         .try_collect()
         .await
         .unwrap();
@@ -377,24 +380,32 @@ async fn test_dropping_a_read_cancels_it_in_the_provider() {
     });
 }
 
+#[rstest::rstest]
+#[case::permission_denied("fixture.deny", "denied by the fixture: for this test", false)]
+#[case::invalid_argument("fixture.invalid", "rejected by the fixture: for this test", true)]
 #[tokio::test]
-async fn test_open_errors_cross_the_library_boundary() {
+async fn test_open_errors_cross_the_library_boundary(
+    #[case] option: &str,
+    #[case] expected: &str,
+    #[case] is_invalid_input: bool,
+) {
     let loaded = load_provider();
     let params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-            HashMap::from([("fixture.deny".to_string(), "for this test".to_string())]),
+            HashMap::from([(option.to_string(), "for this test".to_string())]),
         ))),
         ..Default::default()
     };
     let error =
         Storage::from_uri_and_params(registry(loaded.provider), "fixture://bucket", &params)
             .await
-            .unwrap_err()
-            .to_string();
-    assert!(
-        error.contains("denied by the fixture: for this test"),
-        "{error}"
+            .unwrap_err();
+    assert_eq!(
+        matches!(error, lance_io::storage::Error::InvalidInput { .. }),
+        is_invalid_input,
+        "{error:?}"
     );
+    assert!(error.to_string().contains(expected), "{error}");
 }
 
 fn rows(first_id: i64, batches: u32) -> impl RecordBatchReader + Send + 'static {

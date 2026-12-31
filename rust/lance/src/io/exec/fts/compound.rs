@@ -344,7 +344,7 @@ impl CompoundQueryExec {
         }
     }
 
-    /// Additional candidate mask in the indices' row-id domain, or `None` for
+    /// Additional candidate mask by dataset row ID, or `None` for
     /// no external restriction. It does not narrow the statistics corpus.
     /// See [`Self`] for a reconstruction example.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
@@ -2224,7 +2224,7 @@ impl CrossColumnCompoundQueryExec {
             .map(|selection| (selection.column.as_str(), selection.segments.as_ref()))
     }
 
-    /// Additional candidate restriction in the indices' row-id domain, or
+    /// Additional candidate restriction by dataset row ID, or
     /// `None` for no external mask. Corpus statistics remain independent of it.
     /// See [`Self::column_segments`] for a reconstruction example.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
@@ -2551,7 +2551,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 let mut exact_params = params.clone();
                 // This collector rejects an unbounded limit, so bound the
                 // replay by every row the dataset holds instead.
-                exact_params.limit = Some(exhaustive_limit(&dataset));
+                exact_params.limit = Some(exhaustive_limit(&dataset).await?);
                 run_cross_column_compound_search(
                     &search_columns,
                     &query,

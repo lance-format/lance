@@ -77,7 +77,8 @@ public class LsmVectorSearchPlanner implements AutoCloseable {
    * @param distanceType distance metric, one of {@code "l2"}, {@code "cosine"}, {@code "dot"},
    *     {@code "hamming"}; defaults to {@code "l2"} when {@code null}
    * @param filter SQL predicate applied as a prefilter to every LSM source before vector candidate
-   *     selection; pass {@code null} for no predicate
+   *     selection; pass {@code null} for no predicate. Column names resolve as in {@link
+   *     LsmScanner#filter}
    */
   public LsmVectorSearchPlanner(
       Dataset dataset,
@@ -151,18 +152,27 @@ public class LsmVectorSearchPlanner implements AutoCloseable {
           nativeVectorPlannerHandle != 0, "LsmVectorSearchPlanner is closed");
       try (ArrowArray array = ArrowArray.allocateNew(allocator);
           ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportVector(allocator, query, null, array, schema);
-        ExecutionPlan plan =
-            nativePlanSearch(
-                array.memoryAddress(),
-                schema.memoryAddress(),
-                k,
-                nprobes,
-                Optional.ofNullable(columns),
-                refineBaseTable,
-                overfetchFactor);
-        plan.allocator = allocator;
-        return plan;
+        try {
+          Data.exportVector(allocator, query, null, array, schema);
+          ExecutionPlan plan =
+              nativePlanSearch(
+                  array.memoryAddress(),
+                  schema.memoryAddress(),
+                  k,
+                  nprobes,
+                  Optional.ofNullable(columns),
+                  refineBaseTable,
+                  overfetchFactor);
+          plan.allocator = allocator;
+          return plan;
+        } finally {
+          if (array.snapshot().release != 0) {
+            array.release();
+          }
+          if (schema.snapshot().release != 0) {
+            schema.release();
+          }
+        }
       }
     }
   }

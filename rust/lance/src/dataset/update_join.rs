@@ -16,30 +16,37 @@ use arrow_array::{
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_row::{OwnedRow, RowConverter, SortField};
+#[cfg(test)]
+use arrow_schema::SortOptions;
 use arrow_schema::{
     ArrowError, DataType, Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaRef,
-    SortOptions,
 };
 use arrow_select::filter::filter_record_batch;
-use datafusion::common::{JoinType, NullEquality, config::ConfigNonZeroUsize};
+use datafusion::common::config::ConfigNonZeroUsize;
+#[cfg(test)]
+use datafusion::common::{JoinType, NullEquality};
 use datafusion::error::DataFusionError;
+use datafusion::execution::SessionState;
+#[cfg(test)]
+use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::TaskContext;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryReservation,
 };
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::execution::{SessionState, SessionStateBuilder};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
-use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
+#[cfg(test)]
+use datafusion_physical_expr::PhysicalExpr;
+#[cfg(test)]
 use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
+#[cfg(test)]
 use datafusion_physical_plan::joins::SortMergeJoinExec;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_arrow::deepcopy::deep_copy_batch;
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::memory::{RetainedBatchMemory, batch_reference_bytes};
 use lance_arrow::{FieldExt, SchemaExt, interleave_batches};
 use lance_core::datatypes::{
@@ -49,8 +56,8 @@ use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::{
-    ExecutionStatsCallback, ExecutionSummaryCounts, HardCapBatchSizeExec, LanceExecutionOptions,
-    OneShotExec, collect_execution_metrics, new_session_context, new_session_context_with_runtime,
+    ExecutionSummaryCounts, HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec,
+    collect_execution_metrics, new_session_context, new_session_context_with_runtime,
 };
 use lance_datafusion::spill::{
     materialize_stream, materialize_stream_with_reservation, reserved_batch_stream,
@@ -62,12 +69,20 @@ use roaring::RoaringBitmap;
 use super::fragment::{FileFragment, FragReadConfig, FragmentUpdateColumnsResult};
 use super::hash_joiner::HashJoiner;
 use super::merge_join::accounting::{expanded_key_bytes, merged_output_row_bytes};
+use super::merge_join::common::{
+    EXECUTION_BATCH_SIZE, EXTERNAL_JOIN_PARTITIONS, ExternalJoinKind, MAX_SORT_MERGE_RESERVATION,
+    POOL_SLICE_FRACTION, RhsPreparationStats, SortedPatchStream, WideSortTaskContext,
+    build_isolated_runtime, build_patch_mapping_plan, build_wide_sort_task_context,
+    collect_metric_set, collect_spill_metrics, encode_left_key_stream, external_input_batch_cap,
+    fragment_id, record_strategy_selection as record_common_strategy_selection,
+    report_strategy_selection, sort_by_column, validate_key_types, wide_payload_sort_reservation,
+};
 use super::merge_join::spill::{
-    build_stage6_runtime_env, maybe_trim_allocator_after_wide_chunk,
-    release_new_fragment_data_files_page_cache, should_sync_dirty_page_cache,
+    maybe_trim_allocator_after_wide_chunk, release_new_fragment_data_files_page_cache,
+    should_sync_dirty_page_cache,
 };
 use super::merge_join::{
-    HASH_JOINER_ROW_OVERHEAD_BYTES, SplitRhsResult, cgroup_default_pool_size, encode_key_column,
+    HASH_JOINER_ROW_OVERHEAD_BYTES, SplitRhsResult, cgroup_default_pool_size,
     materialize_split_rhs_stream,
 };
 use super::updater::Updater;
@@ -77,21 +92,6 @@ use budgeted_pool::BudgetedMemoryPool;
 use late_materialize::{materialize_payloads_allowing_oversized_row, unique_column_name};
 use skip_null::{interleave_skipping_nulls, null_mask, null_mask_allocation_bytes};
 
-/// Row count used by scans, DataFusion operators, and the physical updater.
-const EXECUTION_BATCH_SIZE: usize = 256;
-/// Upper bound for the default merge reservation before adjusting for wide payloads.
-const MAX_SORT_MERGE_RESERVATION: usize = 10 * 1024 * 1024;
-/// Target byte limit for sort inputs. A single oversized row can exceed it.
-const MAX_INPUT_BATCH_BYTES: usize = 25 * 1024 * 1024;
-/// Fraction of the external pool available to one input batch.
-const INPUT_BATCH_POOL_FRACTION: usize = 8;
-/// Fraction of the external pool used to retain one materialized pipeline stage in memory.
-const MATERIALIZATION_POOL_FRACTION: usize = 8;
-/// Number of partitions used by the current external update plan.
-///
-/// TODO: Parallelize the key sorts and sort-merge join, then merge their output into the
-/// single globally row-address-ordered patch stream required by [`SortedPatchCursor`].
-const EXTERNAL_UPDATE_PARTITIONS: usize = 1;
 /// Base name for the synthetic ordinal used to recover RHS payloads after narrow-key sorts.
 const RHS_ROW_ID_BASE: &str = "__lance_update_rhs_row_id";
 /// Base name for the canonical `RowConverter`-encoded join key column.
@@ -135,7 +135,7 @@ impl UpdateColumnsOptions {
             use_spilling: true,
             mem_pool_size: options.external_memory_pool_bytes(),
             max_temp_directory_size: options.max_temp_directory_bytes(),
-            target_partition: Some(EXTERNAL_UPDATE_PARTITIONS),
+            target_partition: Some(EXTERNAL_JOIN_PARTITIONS),
             batch_size: Some(EXECUTION_BATCH_SIZE),
             ..Default::default()
         };
@@ -229,12 +229,6 @@ enum PreparedRhs {
         Option<MemoryReservation>,
     ),
     External(SendableRecordBatchStream, RhsPreparationStats),
-}
-
-#[derive(Clone, Copy)]
-struct RhsPreparationStats {
-    rows_at_selection: usize,
-    estimated_bytes_at_selection: usize,
 }
 
 struct ExternalUpdateOptions {
@@ -787,7 +781,19 @@ pub(super) async fn update_columns_with_options(
     let right_reader = SchemaAdapter::new(original_right_schema).to_physical_reader(right_reader);
     let right_reader = canonicalize_blob_reader(right_reader)?;
     let right_schema = right_reader.schema();
-    validate_key_types(fragment, left_on, &right_schema, right_on)?;
+    validate_key_types(
+        fragment.schema(),
+        left_on,
+        &right_schema,
+        right_on,
+        ExternalJoinKind::Update,
+    )?;
+    // Arrow panics on a dictionary with more entries than its keys address when the filter
+    // or the join below rebuilds the rows.
+    let right_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+        right_reader.map(|batch| batch.map(trim_batch_dictionaries)),
+        right_schema.clone(),
+    ));
     let right_reader = if options.skip_null {
         drop_all_null_rows(right_reader, right_on)?
     } else {
@@ -798,6 +804,7 @@ pub(super) async fn update_columns_with_options(
         PreparedRhs::Empty(stats) => {
             report_strategy_selection(
                 options.execution_options.execution_stats_callback.as_ref(),
+                ExternalJoinKind::Update,
                 "empty",
                 stats,
             );
@@ -825,6 +832,7 @@ pub(super) async fn update_columns_with_options(
             if result.is_ok() {
                 report_strategy_selection(
                     options.execution_options.execution_stats_callback.as_ref(),
+                    ExternalJoinKind::Update,
                     "hash",
                     stats,
                 );
@@ -871,35 +879,9 @@ pub(super) async fn update_columns_with_options(
     }
 }
 
-fn validate_key_types(
-    fragment: &FileFragment,
-    left_on: &str,
-    right_schema: &ArrowSchema,
-    right_on: &str,
-) -> Result<()> {
-    let left_type = match left_on {
-        ROW_ID | ROW_ADDR => DataType::UInt64,
-        _ => fragment
-            .schema()
-            .fields
-            .iter()
-            .find(|f| f.name == left_on)
-            .ok_or_else(|| Error::invalid_input(format!("Column {} does not exist", left_on)))?
-            .data_type(),
-    };
-    let right_type = right_schema.field_with_name(right_on)?.data_type();
-    if &left_type != right_type {
-        return Err(Error::invalid_input(format!(
-            "Join key type mismatch: left key '{}' has type {}, but right key '{}' has type {}",
-            left_on, left_type, right_on, right_type
-        )));
-    }
-    Ok(())
-}
-
 fn update_batch_budgets(pool_size: usize, constrained_memory: bool) -> (usize, usize) {
     if constrained_memory {
-        let output_batch_budget = (pool_size / MATERIALIZATION_POOL_FRACTION).max(1);
+        let output_batch_budget = (pool_size / POOL_SLICE_FRACTION).max(1);
         let lhs_read_budget = (output_batch_budget / 2).max(1);
         (output_batch_budget, lhs_read_budget)
     } else {
@@ -1305,15 +1287,7 @@ async fn run_isolated<T: Send + 'static>(
 ) -> Result<T> {
     let (cancel_on_drop, cancelled) = tokio::sync::oneshot::channel::<()>();
     let result = tokio::task::spawn_blocking(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|err| {
-                Error::internal(format!(
-                    "Failed to build single-thread external update runtime: {err}"
-                ))
-            })?;
+        let rt = build_isolated_runtime(ExternalJoinKind::Update)?;
         let mut update = Box::pin(update);
         let result = rt.block_on(async {
             tokio::select! {
@@ -1350,10 +1324,13 @@ async fn run_external_update_inner(
         preparation_stats,
     } = options;
     execution_options.batch_size = Some(execution_batch_size);
-    execution_options.target_partition = Some(EXTERNAL_UPDATE_PARTITIONS);
+    execution_options.target_partition = Some(EXTERNAL_JOIN_PARTITIONS);
     let pool_size = usize::try_from(execution_options.mem_pool_size()).unwrap_or(usize::MAX);
-    let sort_spill_reservation_bytes = sort_spill_reservation_bytes
-        .unwrap_or_else(|| MAX_SORT_MERGE_RESERVATION.min(pool_size / 8).max(1));
+    let sort_spill_reservation_bytes = sort_spill_reservation_bytes.unwrap_or_else(|| {
+        MAX_SORT_MERGE_RESERVATION
+            .min(pool_size / POOL_SLICE_FRACTION)
+            .max(1)
+    });
     if sort_spill_reservation_bytes >= pool_size {
         return Err(Error::invalid_input(format!(
             "UpdateColumnsOptions.sort_spill_reservation_bytes must be smaller than the external \
@@ -1361,7 +1338,7 @@ async fn run_external_update_inner(
         )));
     }
     let input_batch_cap = external_input_batch_cap(pool_size);
-    let materialization_memory_limit = (pool_size / MATERIALIZATION_POOL_FRACTION).max(1);
+    let materialization_memory_limit = (pool_size / POOL_SLICE_FRACTION).max(1);
     let sync_dirty = should_sync_dirty_page_cache(Some(pool_size));
     let (output_batch_budget, lhs_read_budget) = update_batch_budgets(pool_size, sync_dirty);
 
@@ -1495,45 +1472,13 @@ async fn run_external_update_inner(
             None,
         ),
     };
-    let left_key_index = join_left.schema().index_of(&key_row_name)?;
-    let right_key_index = join_right.schema().index_of(&key_row_name)?;
-    let left_column_count = join_left.schema().fields().len();
-    let left_address_index = join_left.schema().index_of(ROW_ADDR)?;
-    let right_row_id_index = join_right.schema().index_of(&rhs_row_id_name)?;
-    let join = Arc::new(SortMergeJoinExec::try_new(
+    let (join, capped_patch_mappings) = build_patch_mapping_plan(
         join_left,
         Arc::new(OneShotExec::new(join_right)),
-        vec![(
-            Arc::new(Column::new(&key_row_name, left_key_index)) as Arc<dyn PhysicalExpr>,
-            Arc::new(Column::new(&key_row_name, right_key_index)) as Arc<dyn PhysicalExpr>,
-        )],
-        None,
-        JoinType::Inner,
-        vec![SortOptions {
-            descending: false,
-            nulls_first: true,
-        }],
-        NullEquality::NullEqualsNull,
-    )?);
-    let patch_mapping_projection = vec![
-        (
-            Arc::new(Column::new(ROW_ADDR, left_address_index)) as Arc<dyn PhysicalExpr>,
-            ROW_ADDR.to_string(),
-        ),
-        (
-            Arc::new(Column::new(
-                &rhs_row_id_name,
-                left_column_count + right_row_id_index,
-            )) as Arc<dyn PhysicalExpr>,
-            rhs_row_id_name.clone(),
-        ),
-    ];
-    let projected_patch_mappings = Arc::new(ProjectionExec::try_new(
-        patch_mapping_projection,
-        join.clone(),
-    )?) as Arc<dyn ExecutionPlan>;
-    let capped_patch_mappings =
-        HardCapBatchSizeExec::new(projected_patch_mappings, input_batch_cap);
+        &key_row_name,
+        &rhs_row_id_name,
+        input_batch_cap,
+    )?;
     let unsorted_patch_mappings = capped_patch_mappings.execute(0, join_context)?;
     let (unsorted_patch_mappings, patch_materialization_metrics) = materialize_stage(
         unsorted_patch_mappings,
@@ -1578,53 +1523,26 @@ async fn run_external_update_inner(
             .map(MemoryReservation::new_empty),
     )?;
 
-    let wide_sort_output_budget = (materialization_memory_limit / 2).max(1);
-    let wide_sort_batch_size =
-        (wide_sort_output_budget / max_payload_row_bytes.max(1)).clamp(1, execution_batch_size);
-    let mut wide_sort_state = session.state();
     // A larger upfront request for wide rows can exceed a sort's share of a caller's pool.
     let wide_sort_reservation = sort_spill_reservation_bytes.max(
         if max_payload_row_bytes >= 64 * 1024 && materialization_reservation.is_none() {
-            (pool_size / 2)
-                .min(
-                    pool_size
-                        .saturating_sub(max_payload_row_bytes)
-                        .max(pool_size / MATERIALIZATION_POOL_FRACTION),
-                )
-                .max(1)
+            wide_payload_sort_reservation(pool_size, max_payload_row_bytes)
         } else {
             sort_spill_reservation_bytes
         },
     );
-    wide_sort_state
-        .config_mut()
-        .options_mut()
-        .execution
-        .sort_spill_reservation_bytes = wide_sort_reservation;
-    wide_sort_state
-        .config_mut()
-        .options_mut()
-        .execution
-        .batch_size = ConfigNonZeroUsize::try_new(wide_sort_batch_size).map_err(|_| {
-        Error::internal(format!(
-            "Derived wide_sort_batch_size must be greater than zero, got {wide_sort_batch_size}"
-        ))
-    })?;
-    let flush_interval_bytes =
-        materialization_memory_limit.clamp(16 * 1024 * 1024, 32 * 1024 * 1024);
-    let stage6_runtime = if sync_dirty {
-        build_stage6_runtime_env(
-            &task_context.runtime_env(),
-            flush_interval_bytes,
-            sync_dirty,
-        )?
-    } else {
-        task_context.runtime_env()
-    };
-    let wide_sort_task_context = SessionStateBuilder::new_from_existing(wide_sort_state)
-        .with_runtime_env(stage6_runtime)
-        .build()
-        .task_ctx();
+    let WideSortTaskContext {
+        task_context: wide_sort_task_context,
+        ..
+    } = build_wide_sort_task_context(
+        &session,
+        &task_context.runtime_env(),
+        materialization_memory_limit,
+        max_payload_row_bytes,
+        execution_batch_size,
+        wide_sort_reservation,
+        sync_dirty,
+    )?;
 
     let unsorted_patches = Arc::new(OneShotExec::new(patches)) as Arc<dyn ExecutionPlan>;
     let sorted_patches = sort_by_column(unsorted_patches, ROW_ADDR, input_batch_cap)?;
@@ -1743,40 +1661,74 @@ async fn run_external_update_inner(
         let mut counts = ExecutionSummaryCounts::default();
         record_strategy_selection(&mut counts, "sort_merge", preparation_stats);
         // Report both halves of the RHS split under the same materialization stage.
-        collect_metric_set(&narrow_metrics, &mut counts, "rhs_payload_materialization");
-        collect_metric_set(&payload_metrics, &mut counts, "rhs_payload_materialization");
+        collect_metric_set(
+            &narrow_metrics,
+            &mut counts,
+            ExternalJoinKind::Update,
+            "rhs_payload_materialization",
+        );
+        collect_metric_set(
+            &payload_metrics,
+            &mut counts,
+            ExternalJoinKind::Update,
+            "rhs_payload_materialization",
+        );
         collect_execution_metrics(sorted_right.as_ref(), &mut counts);
-        collect_spill_metrics(sorted_right.as_ref(), &mut counts, "rhs_sort");
+        collect_spill_metrics(
+            sorted_right.as_ref(),
+            &mut counts,
+            ExternalJoinKind::Update,
+            "rhs_sort",
+        );
         collect_metric_set(
             &right_materialization_metrics,
             &mut counts,
+            ExternalJoinKind::Update,
             "rhs_materialization",
         );
         collect_execution_metrics(&capped_patch_mappings, &mut counts);
-        collect_spill_metrics(&capped_patch_mappings, &mut counts, "join_pipeline");
+        collect_spill_metrics(
+            &capped_patch_mappings,
+            &mut counts,
+            ExternalJoinKind::Update,
+            "join_pipeline",
+        );
         if materialization_reservation.is_some() {
             // The reserved join reads the left sort as a stream, so its plan omits the sort.
             collect_execution_metrics(sorted_left.as_ref(), &mut counts);
-            collect_spill_metrics(sorted_left.as_ref(), &mut counts, "join_pipeline");
+            collect_spill_metrics(
+                sorted_left.as_ref(),
+                &mut counts,
+                ExternalJoinKind::Update,
+                "join_pipeline",
+            );
         }
         collect_metric_set(
             &patch_materialization_metrics,
             &mut counts,
+            ExternalJoinKind::Update,
             "patch_materialization",
         );
         collect_execution_metrics(sorted_patch_mappings.as_ref(), &mut counts);
         collect_spill_metrics(
             sorted_patch_mappings.as_ref(),
             &mut counts,
+            ExternalJoinKind::Update,
             "patch_mapping_sort",
         );
         collect_metric_set(
             &patch_mapping_materialization_metrics,
             &mut counts,
+            ExternalJoinKind::Update,
             "patch_mapping_materialization",
         );
         collect_execution_metrics(sorted_patches.as_ref(), &mut counts);
-        collect_spill_metrics(sorted_patches.as_ref(), &mut counts, "patch_sort");
+        collect_spill_metrics(
+            sorted_patches.as_ref(),
+            &mut counts,
+            ExternalJoinKind::Update,
+            "patch_sort",
+        );
         callback(&counts);
     }
 
@@ -1927,51 +1879,17 @@ async fn scan_left_encoded_keys(
             "UpdateColumnsOptions.execution_batch_size exceeds u32: {execution_batch_size}"
         ))
     })?;
-    let left_stream = reader.read_all(batch_size).await?.buffered(1);
-    let out_schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new(key_row_name, DataType::LargeBinary, false),
+    let left_stream = reader
+        .read_all(batch_size)
+        .await?
+        .buffered(1)
+        .map(|batch| batch.map_err(|err| DataFusionError::External(Box::new(err))));
+    Ok(encode_left_key_stream(
+        left_stream,
+        left_on,
+        key_row_name,
         ArrowField::new(ROW_ADDR, DataType::UInt64, true),
-    ]));
-    let out_schema_clone = out_schema.clone();
-    let left_on_owned = left_on.to_string();
-    let mapped = left_stream.map(move |batch| {
-        let batch = batch.map_err(|err| DataFusionError::External(Box::new(err)))?;
-        let key_col = batch.column_by_name(&left_on_owned).ok_or_else(|| {
-            DataFusionError::External(Box::new(Error::internal(format!(
-                "Left key scan missing join column '{left_on_owned}'"
-            ))))
-        })?;
-        let addr_col = batch.column_by_name(ROW_ADDR).ok_or_else(|| {
-            DataFusionError::External(Box::new(Error::internal(format!(
-                "Left key scan missing '{ROW_ADDR}'"
-            ))))
-        })?;
-        let encoded =
-            encode_key_column(key_col).map_err(|err| DataFusionError::External(Box::new(err)))?;
-        Ok(RecordBatch::try_new(
-            out_schema_clone.clone(),
-            vec![encoded, addr_col.clone()],
-        )?)
-    });
-    Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, mapped)))
-}
-
-fn external_input_batch_cap(pool_size: usize) -> usize {
-    MAX_INPUT_BATCH_BYTES
-        .min(pool_size / INPUT_BATCH_POOL_FRACTION)
-        .max(1)
-}
-
-fn report_strategy_selection(
-    callback: Option<&ExecutionStatsCallback>,
-    strategy: &str,
-    stats: RhsPreparationStats,
-) {
-    if let Some(callback) = callback {
-        let mut counts = ExecutionSummaryCounts::default();
-        record_strategy_selection(&mut counts, strategy, stats);
-        callback(&counts);
-    }
+    ))
 }
 
 fn record_strategy_selection(
@@ -1979,86 +1897,7 @@ fn record_strategy_selection(
     strategy: &str,
     stats: RhsPreparationStats,
 ) {
-    counts
-        .all_counts
-        .insert(format!("update_join_strategy_{strategy}"), 1);
-    counts.all_counts.insert(
-        "update_join_rhs_rows_at_selection".to_string(),
-        stats.rows_at_selection,
-    );
-    counts.all_counts.insert(
-        "update_join_rhs_estimated_bytes_at_selection".to_string(),
-        stats.estimated_bytes_at_selection,
-    );
-}
-
-fn sort_by_column(
-    input: Arc<dyn ExecutionPlan>,
-    column_name: &str,
-    input_batch_cap: usize,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let capped = Arc::new(HardCapBatchSizeExec::new(input, input_batch_cap));
-    sort_by_column_without_cap(capped, column_name)
-}
-
-fn sort_by_column_without_cap(
-    input: Arc<dyn ExecutionPlan>,
-    column_name: &str,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let column_index = input.schema().index_of(column_name)?;
-    let sort_expression = PhysicalSortExpr {
-        expr: Arc::new(Column::new(column_name, column_index)),
-        options: SortOptions {
-            descending: false,
-            nulls_first: true,
-        },
-    };
-    Ok(Arc::new(SortExec::new([sort_expression].into(), input)))
-}
-
-fn collect_spill_metrics(
-    plan: &dyn ExecutionPlan,
-    counts: &mut ExecutionSummaryCounts,
-    stage: &str,
-) {
-    if let Some(metrics) = plan.metrics() {
-        for metric in metrics.iter() {
-            let (name, value) = match metric.value() {
-                MetricValue::SpillCount(value) => ("spill_count", value.value()),
-                MetricValue::SpilledBytes(value) => ("spilled_bytes", value.value()),
-                MetricValue::SpilledRows(value) => ("spilled_rows", value.value()),
-                _ => continue,
-            };
-            record_spill_metric(counts, stage, name, value);
-        }
-    }
-    for child in plan.children() {
-        collect_spill_metrics(child.as_ref(), counts, stage);
-    }
-}
-
-fn collect_metric_set(
-    metrics: &ExecutionPlanMetricsSet,
-    counts: &mut ExecutionSummaryCounts,
-    stage: &str,
-) {
-    for metric in metrics.clone_inner().iter() {
-        let (name, value) = match metric.value() {
-            MetricValue::SpillCount(value) => ("spill_count", value.value()),
-            MetricValue::SpilledBytes(value) => ("spilled_bytes", value.value()),
-            MetricValue::SpilledRows(value) => ("spilled_rows", value.value()),
-            _ => continue,
-        };
-        record_spill_metric(counts, stage, name, value);
-    }
-}
-
-fn record_spill_metric(counts: &mut ExecutionSummaryCounts, stage: &str, name: &str, value: usize) {
-    *counts.all_counts.entry(name.to_string()).or_default() += value;
-    *counts
-        .all_counts
-        .entry(format!("update_join_{stage}_{name}"))
-        .or_default() += value;
+    record_common_strategy_selection(counts, ExternalJoinKind::Update, strategy, stats);
 }
 
 struct DedupState {
@@ -2115,16 +1954,11 @@ fn deduplicate_sorted_stream(
 }
 
 struct SortedPatchCursor {
-    input: SendableRecordBatchStream,
+    stream: SortedPatchStream,
     payload_schema: SchemaRef,
     fragment_id: u32,
     /// Keep the original value wherever a matched patch value is null.
     skip_null: bool,
-    current_batch: Option<RecordBatch>,
-    current_position: usize,
-    current_batch_id: u64,
-    last_patch_address: Option<u64>,
-    last_original_address: Option<u64>,
 }
 
 impl SortedPatchCursor {
@@ -2134,87 +1968,19 @@ impl SortedPatchCursor {
         skip_null: bool,
     ) -> Result<Self> {
         let input_schema = input.schema();
-        let address_index = input_schema.index_of(ROW_ADDR)?;
-        if address_index != 0 {
-            return Err(Error::internal(format!(
-                "Sorted patch address column must be at position 0, got {address_index}"
-            )));
-        }
+        let stream =
+            SortedPatchStream::try_new(input, ExternalJoinKind::Update, Some(fragment_id)).await?;
         let payload_fields: Vec<FieldRef> = input_schema.fields().iter().skip(1).cloned().collect();
         let payload_schema = Arc::new(ArrowSchema::new_with_metadata(
             payload_fields,
             input_schema.metadata().clone(),
         ));
-        let mut cursor = Self {
-            input,
+        Ok(Self {
+            stream,
             payload_schema,
             fragment_id,
             skip_null,
-            current_batch: None,
-            current_position: 0,
-            current_batch_id: 0,
-            last_patch_address: None,
-            last_original_address: None,
-        };
-        cursor.load_next_batch().await?;
-        Ok(cursor)
-    }
-
-    async fn load_next_batch(&mut self) -> Result<()> {
-        loop {
-            let Some(batch) = self.input.next().await else {
-                self.current_batch = None;
-                self.current_position = 0;
-                return Ok(());
-            };
-            let batch = batch?;
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let addresses = batch
-                .column_by_name(ROW_ADDR)
-                .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "Sorted patch column '{ROW_ADDR}' must be a UInt64 array"
-                    ))
-                })?;
-            for row_index in 0..addresses.len() {
-                if addresses.is_null(row_index) {
-                    return Err(Error::internal(format!(
-                        "Sorted patch address is null at row {row_index}"
-                    )));
-                }
-                let value = addresses.value(row_index);
-                let address = RowAddress::from(value);
-                if address.fragment_id() != self.fragment_id {
-                    return Err(Error::internal(format!(
-                        "Sorted patch address {address} belongs to fragment {}, expected fragment {}",
-                        address.fragment_id(),
-                        self.fragment_id
-                    )));
-                }
-                if let Some(previous) = self.last_patch_address {
-                    if value == previous {
-                        return Err(Error::internal(format!(
-                            "Sorted patch stream contains duplicate address {address}"
-                        )));
-                    }
-                    if value < previous {
-                        return Err(Error::internal(format!(
-                            "Sorted patch addresses are out of order: {value} follows {previous}"
-                        )));
-                    }
-                }
-                self.last_patch_address = Some(value);
-            }
-            self.current_batch_id = self.current_batch_id.checked_add(1).ok_or_else(|| {
-                Error::internal("Sorted patch batch identifier overflowed".to_string())
-            })?;
-            self.current_batch = Some(batch);
-            self.current_position = 0;
-            return Ok(());
-        }
+        })
     }
 
     async fn merge_batch(
@@ -2264,69 +2030,38 @@ impl SortedPatchCursor {
                 )));
             }
             let original_value = original_addresses.value(row_index);
-            let original_address = RowAddress::from(original_value);
-            if original_address.fragment_id() != self.fragment_id {
-                return Err(Error::internal(format!(
-                    "Updater address {original_address} belongs to fragment {}, expected fragment {}",
-                    original_address.fragment_id(),
-                    self.fragment_id
-                )));
-            }
-            if let Some(previous) = self.last_original_address
-                && original_value <= previous
-            {
-                return Err(Error::internal(format!(
-                    "Updater addresses must be strictly increasing: {original_value} follows {previous}"
-                )));
-            }
-            self.last_original_address = Some(original_value);
+            let original_address = self
+                .stream
+                .validate_original_address(self.fragment_id, original_value)?;
 
-            let mut matched_source: Option<(usize, usize)> = None;
-            if let Some(patch_batch) = self.current_batch.as_ref() {
-                let patch_addresses = patch_batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<UInt64Array>()
-                    .ok_or_else(|| {
-                        Error::internal(format!(
-                            "Sorted patch column '{ROW_ADDR}' must be a UInt64 array"
-                        ))
-                    })?;
-                let patch_value = patch_addresses.value(self.current_position);
-                if patch_value < original_value {
-                    return Err(Error::internal(format!(
-                        "Sorted patch address {} precedes the current live fragment row {}",
-                        RowAddress::from(patch_value),
-                        original_address
-                    )));
-                }
-                if patch_value == original_value {
-                    let source_index = match local_patch_source {
-                        Some((batch_id, source_index)) if batch_id == self.current_batch_id => {
-                            source_index
+            let matched_source = if let Some((patch_batch, batch_id, patch_pos)) = self
+                .stream
+                .check_patch_match(original_value, original_address)?
+            {
+                let source_index = match local_patch_source {
+                    Some((id, source_index)) if id == batch_id => source_index,
+                    _ => {
+                        let payload_indices = (1..patch_batch.num_columns()).collect::<Vec<_>>();
+                        let payload = patch_batch.project(&payload_indices)?;
+                        retained_source_bytes =
+                            retained_source_bytes.saturating_add(payload.get_array_memory_size());
+                        if retained_source_bytes > v1_output_budget {
+                            return Err(Error::not_supported(format!(
+                                "Legacy V1 row group patch sources (~{retained_source_bytes} bytes) \
+                                 exceed memory budget {v1_output_budget} bytes. Migrate the dataset to \
+                                 Lance V2 format to stream wide updates."
+                            )));
                         }
-                        _ => {
-                            let payload_indices =
-                                (1..patch_batch.num_columns()).collect::<Vec<_>>();
-                            let payload = patch_batch.project(&payload_indices)?;
-                            retained_source_bytes = retained_source_bytes
-                                .saturating_add(payload.get_array_memory_size());
-                            if retained_source_bytes > v1_output_budget {
-                                return Err(Error::not_supported(format!(
-                                    "Legacy V1 row group patch sources (~{retained_source_bytes} bytes) \
-                                     exceed memory budget {v1_output_budget} bytes. Migrate the dataset to \
-                                     Lance V2 format to stream wide updates."
-                                )));
-                            }
-                            source_batches.push(payload);
-                            let source_index = source_batches.len() - 1;
-                            local_patch_source = Some((self.current_batch_id, source_index));
-                            source_index
-                        }
-                    };
-                    matched_source = Some((source_index, self.current_position));
-                }
-            }
+                        source_batches.push(payload);
+                        let source_index = source_batches.len() - 1;
+                        local_patch_source = Some((batch_id, source_index));
+                        source_index
+                    }
+                };
+                Some((source_index, patch_pos))
+            } else {
+                None
+            };
 
             let out_row_bytes = merged_output_row_bytes(
                 &source_batches[0],
@@ -2357,9 +2092,7 @@ impl SortedPatchCursor {
                 indices.push((source_index, patch_pos));
                 matched_rows.push(true);
                 matched_offsets.insert(original_address.row_offset());
-                self.current_position += 1;
-                if self.current_position == self.current_batch.as_ref().unwrap().num_rows() {
-                    self.load_next_batch().await?;
+                if self.stream.advance().await? {
                     local_patch_source = None;
                 }
             } else {
@@ -2497,62 +2230,23 @@ impl SortedPatchCursor {
                 )));
             }
             let original_value = original_addresses.value(row_index);
-            let original_address = RowAddress::from(original_value);
-            if original_address.fragment_id() != self.fragment_id {
-                return Err(Error::internal(format!(
-                    "Updater address {original_address} belongs to fragment {}, expected fragment {}",
-                    original_address.fragment_id(),
-                    self.fragment_id
-                )));
-            }
-            if let Some(previous) = self.last_original_address
-                && original_value <= previous
-            {
-                return Err(Error::internal(format!(
-                    "Updater addresses must be strictly increasing: {original_value} follows {previous}"
-                )));
-            }
-            self.last_original_address = Some(original_value);
-
+            let original_address = self
+                .stream
+                .validate_original_address(self.fragment_id, original_value)?;
             let cur_offset = original_address.row_offset();
             let gap = prev_offset
                 .map(|prev| cur_offset.saturating_sub(prev.saturating_add(1)) as usize)
                 .unwrap_or(0);
 
-            // Check whether current patch matches this live row.
-            let is_match = if let Some(patch_batch) = self.current_batch.as_ref() {
-                let patch_addresses = patch_batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<UInt64Array>()
-                    .ok_or_else(|| {
-                        Error::internal(format!(
-                            "Sorted patch column '{ROW_ADDR}' must be a UInt64 array"
-                        ))
-                    })?;
-                let patch_value = patch_addresses.value(self.current_position);
-                if patch_value < original_value {
-                    return Err(Error::internal(format!(
-                        "Sorted patch address {} precedes the current live fragment row {}",
-                        RowAddress::from(patch_value),
-                        original_address
-                    )));
-                }
-                patch_value == original_value
-            } else {
-                false
-            };
-
+            let matched_patch = self
+                .stream
+                .check_patch_match(original_value, original_address)?;
             let row_bytes = merged_output_row_bytes(
                 &original_payload,
                 &lhs_col_indices,
                 row_index,
-                is_match.then(|| {
-                    (
-                        self.current_batch.as_ref().unwrap(),
-                        rhs_col_indices.as_slice(),
-                        self.current_position,
-                    )
+                matched_patch.map(|(patch_batch, _, patch_pos)| {
+                    (patch_batch, rhs_col_indices.as_slice(), patch_pos)
                 }),
                 self.skip_null,
             );
@@ -2576,33 +2270,28 @@ impl SortedPatchCursor {
             }
             prev_offset = Some(cur_offset);
 
-            if !is_match {
-                indices.push((0, row_index - chunk_start));
-                matched_rows.push(false);
-            } else {
-                let patch_batch = self.current_batch.as_ref().unwrap();
+            if let Some((patch_batch, batch_id, patch_pos)) = matched_patch {
                 let source_index = match local_patch_source {
-                    Some((batch_id, source_index)) if batch_id == self.current_batch_id => {
-                        source_index
-                    }
+                    Some((id, source_index)) if id == batch_id => source_index,
                     _ => {
                         let payload_indices = (1..patch_batch.num_columns()).collect::<Vec<_>>();
                         let payload = patch_batch.project(&payload_indices)?;
                         patch_sources.push(payload);
                         // Offset by +1 because source 0 is `original_payload.slice(...)`.
                         let source_index = patch_sources.len();
-                        local_patch_source = Some((self.current_batch_id, source_index));
+                        local_patch_source = Some((batch_id, source_index));
                         source_index
                     }
                 };
-                indices.push((source_index, self.current_position));
+                indices.push((source_index, patch_pos));
                 matched_rows.push(true);
                 matched_offsets.insert(cur_offset);
-                self.current_position += 1;
-                if self.current_position == patch_batch.num_rows() {
-                    self.load_next_batch().await?;
+                if self.stream.advance().await? {
                     local_patch_source = None;
                 }
+            } else {
+                indices.push((0, row_index - chunk_start));
+                matched_rows.push(false);
             }
         }
 
@@ -2615,32 +2304,8 @@ impl SortedPatchCursor {
     }
 
     fn ensure_exhausted(&self) -> Result<()> {
-        if let Some(batch) = self.current_batch.as_ref() {
-            let addresses = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "Sorted patch column '{ROW_ADDR}' must be a UInt64 array"
-                    ))
-                })?;
-            let address = RowAddress::from(addresses.value(self.current_position));
-            return Err(Error::internal(format!(
-                "Sorted patch stream still contains address {address} after the updater was exhausted"
-            )));
-        }
-        Ok(())
+        self.stream.ensure_exhausted()
     }
-}
-
-fn fragment_id(fragment: &FileFragment) -> Result<u32> {
-    u32::try_from(fragment.metadata().id).map_err(|_| {
-        Error::invalid_input(format!(
-            "Fragment id {} does not fit RowAddress fragment id",
-            fragment.metadata().id
-        ))
-    })
 }
 
 fn finalize_update(

@@ -464,7 +464,9 @@ impl Schema {
             // The row count of a fixed-size list is derived by dividing the
             // number of items by the dimension, so a zero dimension would
             // panic with a divide-by-zero further down the write path.
-            validate_fixed_size_list_dimensions(&field.name, &field.data_type())?;
+            if field.logical_type.as_str().starts_with("fixed_size_list:") {
+                validate_fixed_size_list_dimensions(&field.name, &field.data_type())?;
+            }
         }
 
         Ok(())
@@ -721,7 +723,8 @@ impl Schema {
         })?;
         let mut fields = vec![];
         for field in self.fields.iter() {
-            if let Some(other_field) = other.field(&field.name) {
+            // Schema fields carry literal root names, not field paths.
+            if let Some(other_field) = other.fields.iter().find(|f| f.name == field.name) {
                 if field.data_type().is_nested()
                     && let Some(f) = field.exclude(other_field)
                 {
@@ -987,23 +990,26 @@ impl Schema {
         self.fields.iter_mut().for_each(|f| f.reset_id());
     }
 
-    /// Create a new schema by adding fields to the end of this schema
+    /// Append fields in the supplied order, leaving the schema unchanged on error.
     pub fn extend(&mut self, fields: &[ArrowField]) -> Result<()> {
         let new_fields = fields
             .iter()
             .map(Field::try_from)
             .collect::<Result<Vec<_>>>()?;
-        self.fields.extend(new_fields);
-        // Validate this addition does not create any duplicate field names
-        let field_names = self.fields.iter().map(|f| &f.name).collect::<HashSet<_>>();
-        if field_names.len() != self.fields.len() {
-            Err(Error::internal(format!(
+        let mut names = HashSet::with_capacity(self.fields.len() + new_fields.len());
+        if self
+            .fields
+            .iter()
+            .chain(&new_fields)
+            .any(|field| !names.insert(&field.name))
+        {
+            return Err(Error::internal(format!(
                 "Attempt to add fields [{:?}] would lead to duplicate field names",
                 fields.iter().map(|f| f.name()).collect::<Vec<_>>()
-            )))
-        } else {
-            Ok(())
+            )));
         }
+        self.fields.extend(new_fields);
+        Ok(())
     }
 
     /// Merge this schema from the other schema.
@@ -1017,7 +1023,8 @@ impl Schema {
 
         let mut merged_fields: Vec<Field> = vec![];
         for mut field in self.fields.iter().cloned() {
-            if let Some(other_field) = other.field(&field.name) {
+            // Schema fields carry literal root names, not field paths.
+            if let Some(other_field) = other.fields.iter().find(|f| f.name == field.name) {
                 // if both are struct types, then merge the fields
                 field.merge(other_field)?;
             }
@@ -1367,6 +1374,12 @@ pub enum OnMissing {
 /// A trait for something that we can project fields from.
 pub trait Projectable: Debug + Send + Sync {
     fn schema(&self) -> &Schema;
+
+    /// Whether scalar list predicates may automatically read only their needed
+    /// element fields. Sources that merge whole list values must opt out.
+    fn supports_list_element_pruning(&self) -> bool {
+        true
+    }
 }
 
 impl Projectable for Schema {
@@ -1563,6 +1576,11 @@ impl Projection {
     pub fn full(base: Arc<dyn Projectable>) -> Self {
         let schema = base.schema().clone();
         Self::empty(base).union_schema(&schema)
+    }
+
+    /// The source the projection selects from.
+    pub fn base(&self) -> &dyn Projectable {
+        self.base.as_ref()
     }
 
     /// The schema the projection selects from
@@ -3156,6 +3174,184 @@ mod tests {
 
     #[rstest]
     #[case::plain("plain")]
+    #[case::embedded_backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    #[case::unclosed_backtick("`a")]
+    fn test_merge_preserves_literal_names(#[case] name: &str) {
+        let left_arrow = ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                "x",
+                DataType::Int32,
+                true,
+            )])),
+            true,
+        )]);
+        let right_arrow = ArrowSchema::new(vec![
+            ArrowField::new(
+                name,
+                DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                    "y",
+                    DataType::Int32,
+                    true,
+                )])),
+                true,
+            ),
+            // Unrelated top-level column that would collide if "`a`" were unquoted.
+            ArrowField::new("a", DataType::Utf8, true),
+        ]);
+        let left = Schema::try_from(&left_arrow).unwrap();
+        let right = Schema::try_from(&right_arrow).unwrap();
+        left.validate_writable().unwrap();
+        right.validate_writable().unwrap();
+        let merged = left.merge(&right).unwrap();
+        let target = merged.fields.iter().find(|f| f.name == name).unwrap();
+        let child_names: Vec<&str> = target.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(child_names, vec!["x", "y"]);
+        assert!(merged.fields.iter().any(|f| f.name == "a"));
+
+        // Merging incompatible types on the same literal column name must fail.
+        let int_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Int32,
+            true,
+        )]))
+        .unwrap();
+        let str_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Utf8,
+            true,
+        )]))
+        .unwrap();
+        assert!(int_schema.merge(&str_schema).is_err());
+
+        // Merging disjoint literal column `name` (Int32) and "a" (Utf8) must keep both.
+        let plain_str = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Utf8,
+            true,
+        )]))
+        .unwrap();
+        let disjoint = int_schema.merge(&plain_str).unwrap();
+        let names: Vec<&str> = disjoint.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec![name, "a"]);
+    }
+
+    #[rstest]
+    #[case::plain("plain")]
+    #[case::embedded_backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    #[case::unclosed_backtick("`a")]
+    fn test_exclude_preserves_literal_names(#[case] name: &str) {
+        // Primitive column: excluding itself drops it; excluding unrelated "a" keeps it.
+        let primitive_base = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new(name, DataType::Int32, true),
+            ArrowField::new("keep", DataType::Int32, true),
+        ]))
+        .unwrap();
+        primitive_base.validate_writable().unwrap();
+
+        let drop_primitive = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Int32,
+            true,
+        )]))
+        .unwrap();
+        let excluded_primitive = primitive_base.exclude(&drop_primitive).unwrap();
+        let remaining_primitive: Vec<&str> = excluded_primitive
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(remaining_primitive, vec!["keep"]);
+
+        let unrelated_primitive = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Int32,
+            true,
+        )]))
+        .unwrap();
+        let untouched_primitive = primitive_base.exclude(&unrelated_primitive).unwrap();
+        let untouched_primitive_names: Vec<&str> = untouched_primitive
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(untouched_primitive_names, vec![name, "keep"]);
+
+        // Nested struct column: full drop, partial child drop, and non-collision with "a".
+        let base = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new(
+                name,
+                DataType::Struct(ArrowFields::from(vec![
+                    ArrowField::new("x", DataType::Int32, true),
+                    ArrowField::new("y", DataType::Int32, true),
+                ])),
+                true,
+            ),
+            ArrowField::new("keep", DataType::Int32, true),
+        ]))
+        .unwrap();
+        base.validate_writable().unwrap();
+
+        let drop_all = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Struct(ArrowFields::from(vec![
+                ArrowField::new("x", DataType::Int32, true),
+                ArrowField::new("y", DataType::Int32, true),
+            ])),
+            true,
+        )]))
+        .unwrap();
+        let excluded_all = base.exclude(&drop_all).unwrap();
+        let remaining: Vec<&str> = excluded_all
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["keep"]);
+
+        let drop_child = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                "y",
+                DataType::Int32,
+                true,
+            )])),
+            true,
+        )]))
+        .unwrap();
+        let excluded_child = base.exclude(&drop_child).unwrap();
+        let target = excluded_child
+            .fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap();
+        let children: Vec<&str> = target.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(children, vec!["x"]);
+
+        let unrelated_struct = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                "y",
+                DataType::Int32,
+                true,
+            )])),
+            true,
+        )]))
+        .unwrap();
+        let untouched = base.exclude(&unrelated_struct).unwrap();
+        let untouched_target = untouched.fields.iter().find(|f| f.name == name).unwrap();
+        let untouched_children: Vec<&str> = untouched_target
+            .children
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(untouched_children, vec!["x", "y"]);
+    }
+
+    #[rstest]
+    #[case::plain("plain")]
     #[case::backtick("a`b")]
     #[case::quoted_name("`a`")]
     fn test_intersection(#[case] name: &str) {
@@ -3385,6 +3581,20 @@ mod tests {
             field.id = id;
         }
         assert!(schema.try_assign_new_table_field_ids().is_err());
+    }
+
+    #[rstest]
+    #[case::existing_field("a")]
+    #[case::incoming_field("b")]
+    fn test_extend_preserves_schema_on_duplicate_name(#[case] duplicate: &str) {
+        let field = |name: &str| ArrowField::new(name, DataType::Int32, false);
+        let mut schema = Schema::try_from(&ArrowSchema::new(vec![field("a")])).unwrap();
+        let before = schema.clone();
+
+        let err = schema.extend(&[field("b"), field(duplicate)]).unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("duplicate field names"));
+        assert_eq!(schema, before);
     }
 
     #[test]
@@ -3713,10 +3923,11 @@ mod tests {
         let out_of_order = Schema::try_from(&out_of_order).unwrap();
         assert!(!out_of_order.compare_with_options(&expected, &options));
         assert_eq!(
-            subschema.explain_difference(&expected, &options),
+            out_of_order.explain_difference(&expected, &options),
             Some(
-                "fields did not match, missing=[a], unexpected=[], `b` had mismatched \
-                 children: fields did not match, missing=[b.f3], unexpected=[]"
+                "fields in different order, expected: [a, b, c], actual: [c, b, a], \
+                 `b` had mismatched children: fields in different order, \
+                 expected: [f1, f2, f3], actual: [f3, f2, f1]"
                     .to_string()
             )
         );

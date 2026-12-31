@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::new_empty_array;
+use lance_core::datatypes::format_field_path;
 use lance_index::IndexCriteria;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::ScalarIndex;
@@ -31,7 +32,10 @@ use crate::io::exec::column_width;
 pub struct LookupIndex {
     // Coverage and stale rows are valid only for the snapshot used during discovery.
     dataset: Arc<Dataset>,
+    /// Literal top-level name used in Arrow batches and DataFusion joins.
     pub column: String,
+    /// Escaped field path used for schema and index resolution.
+    pub column_path: String,
     pub index_name: String,
     pub index: Arc<dyn ScalarIndex>,
     /// Number of index segments the lookups search.
@@ -58,13 +62,14 @@ pub async fn load_lookup_index(
     dataset: &Arc<Dataset>,
     column: &str,
 ) -> Result<Option<LookupIndex>> {
-    let Some(field) = dataset.schema().field(column) else {
+    let column_path = format_field_path(&[column]);
+    let Some(field) = dataset.schema().field(&column_path) else {
         return Ok(None);
     };
     let Some(metadata) = dataset
         .load_scalar_index(
             IndexCriteria::default()
-                .for_column(column)
+                .for_column(&column_path)
                 .supports_exact_equality(),
         )
         .await?
@@ -80,12 +85,13 @@ pub async fn load_lookup_index(
     {
         return Ok(None);
     }
-    let segments = load_named_scalar_segments(dataset, column, &metadata.name).await?;
+    let segments = load_named_scalar_segments(dataset, &column_path, &metadata.name).await?;
     if segments.is_empty() {
         return Ok(None);
     }
     let index =
-        open_named_scalar_index(dataset, column, &metadata.name, &NoOpMetricsCollector).await?;
+        open_named_scalar_index(dataset, &column_path, &metadata.name, &NoOpMetricsCollector)
+            .await?;
     // Exact-equality indices do not all implement lookup, and the trait has no
     // capability flag. A failed probe only rules out this optimization.
     if let Err(err) = index.lookup(new_empty_array(&field.data_type()), &NoOpMetricsCollector) {
@@ -113,6 +119,24 @@ pub async fn load_lookup_index(
             dataset.schema(),
         )?;
     }
+    if dataset.manifest().uses_stable_row_ids()
+        && segments
+            .iter()
+            .any(crate::index::provenance::legacy_row_id_coverage_requires_verification)
+    {
+        let staleness = dataset
+            .legacy_row_id_scalar_staleness(&metadata.name)
+            .await?;
+        for segment in &segments {
+            if let Some(seg_staleness) = staleness.get(&segment.uuid) {
+                for (&frag_id, offsets) in &seg_staleness.stale_rows {
+                    if coverage.contains(frag_id) {
+                        *stale_rows.entry(frag_id).or_default() |= offsets;
+                    }
+                }
+            }
+        }
+    }
 
     let key_field = arrow_schema::Field::from(field);
     let measured_key_bytes = column_width::resolve(
@@ -127,6 +151,7 @@ pub async fn load_lookup_index(
     Ok(Some(LookupIndex {
         dataset: dataset.clone(),
         column: column.to_string(),
+        column_path,
         index_name: metadata.name,
         index,
         segments: segments.len(),

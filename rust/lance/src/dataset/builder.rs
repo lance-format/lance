@@ -10,7 +10,7 @@ use lance_io::storage::{Storage, StorageOptionsAccessor, StorageOptionsProvider,
 use lance_namespace::LanceNamespace;
 use lance_table::{
     format::Manifest,
-    io::commit::{CommitHandler, ManifestLocation},
+    io::commit::{CommitHandler, ManifestLocation, ManifestNamingScheme},
 };
 use lance_table_runtime::TableBuilder;
 
@@ -169,8 +169,12 @@ impl DatasetBuilder {
         self
     }
 
-    /// Sets `version` for the builder using a branch and optional version number
-    /// If version_number is null, checkout the latest version
+    /// Selects a branch and a version to load. Pass `None` for the latest version.
+    ///
+    /// When [`Self::from_namespace`] uses a catalog to locate the manifest,
+    /// the SDK also needs the reference under `_refs/branches/` at the table
+    /// root to identify a non-main branch. This applies to both pinned and
+    /// latest versions.
     pub fn with_branch(mut self, branch: &str, version_number: Option<u64>) -> Self {
         self.table = self.table.with_branch(branch, version_number);
         self
@@ -199,6 +203,18 @@ impl DatasetBuilder {
     /// This is common when transferring a dataset across IPC boundaries.
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
         self.table = self.table.with_serialized_manifest(manifest)?;
+        Ok(self)
+    }
+
+    /// See [`TableBuilder::with_serialized_manifest_naming_scheme`].
+    pub(crate) fn with_serialized_manifest_naming_scheme(
+        mut self,
+        manifest: &[u8],
+        naming_scheme: ManifestNamingScheme,
+    ) -> Result<Self> {
+        self.table = self
+            .table
+            .with_serialized_manifest_naming_scheme(manifest, naming_scheme)?;
         Ok(self)
     }
 

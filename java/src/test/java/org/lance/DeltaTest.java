@@ -623,12 +623,43 @@ public class DeltaTest {
 
         // 1-nanosecond shift past t1 excludes v1, resolving to (1, 2].
         try (DatasetDelta delta =
-            new DatasetDeltaBuilder(ds).withBeginDate(t1.plusNanos(1)).withEndDate(t2).build()) {
+            new DatasetDeltaBuilder(ds)
+                .withBeginDate(t1.plusNanos(1))
+                .withEndDate(t2)
+                .withExpectedBeginVersion(1)
+                .withExpectedEndVersion(2)
+                .build()) {
           Assertions.assertEquals(1, delta.listTransactions().size());
           try (ArrowReader reader = delta.getUpsertedRows()) {
             Assertions.assertEquals(Map.of(2, "b"), readIdToValMap(reader));
           }
         }
+
+        try (DatasetDelta delta =
+            new DatasetDeltaBuilder(ds).withBeginDate(t1).withExpectedBeginVersion(1).build()) {
+          IllegalArgumentException error =
+              Assertions.assertThrows(IllegalArgumentException.class, delta::listTransactions);
+          Assertions.assertTrue(
+              error.getMessage().contains("begin date resolved to version 0, expected 1"));
+        }
+        try (DatasetDelta delta =
+            new DatasetDeltaBuilder(ds)
+                .withBeginDate(t1)
+                .withEndDate(t2)
+                .withExpectedEndVersion(3)
+                .build()) {
+          IllegalArgumentException error =
+              Assertions.assertThrows(IllegalArgumentException.class, delta::getInsertedRows);
+          Assertions.assertTrue(
+              error.getMessage().contains("end date resolved to version 2, expected 3"));
+        }
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new DatasetDeltaBuilder(ds)
+                    .comparedAgainstVersion(1)
+                    .withExpectedEndVersion(1)
+                    .build());
 
         // Narrow window strictly between v1 and v2 resolves to (1, 1] (empty).
         try (DatasetDelta delta =

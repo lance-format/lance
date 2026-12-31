@@ -225,7 +225,7 @@ fn test_observed_operations_report_memory_peaks() {
             // alongside the rest of the workload.
             let retried = tokio::spawn(run_retried_flush());
             build_indices().await;
-            run_nested_scalar_builds(&events).await;
+            Box::pin(run_nested_scalar_builds(&events)).await;
             Box::pin(run_maintenance()).await;
             Box::pin(run_writes()).await;
             retried.await.unwrap();

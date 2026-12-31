@@ -532,7 +532,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 state.rep.as_deref(),
                 state.def.as_deref(),
                 drain_inst.preamble_action,
-            );
+            )?;
             if item_range.end > chunk.items_in_chunk {
                 return Err(Error::corrupt_file_named(
                     "miniblock",
@@ -644,6 +644,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
             num_buffers: self.num_buffers,
             max_visible_level,
             has_large_chunk: self.has_large_chunk,
+            variable_plan: std::sync::OnceLock::new(),
         }))
     }
 

@@ -626,6 +626,7 @@ pub async fn build_pq_model(
     params: &PQBuildParams,
     ivf: Option<&IvfModel>,
 ) -> Result<ProductQuantizer> {
+    lance_index::resources::admission::check_unscoped_index_build("PQ training")?;
     build_pq_model_in_fragments(dataset, column, dim, metric_type, params, ivf, None).await
 }
 
@@ -638,6 +639,7 @@ pub async fn build_pq_model_in_fragments(
     ivf: Option<&IvfModel>,
     fragment_ids: Option<&[u32]>,
 ) -> Result<ProductQuantizer> {
+    lance_index::resources::admission::check_unscoped_index_build("fragment PQ training")?;
     reject_hamming_metric("PQ", metric_type)?;
 
     if let Some(codebook) = &params.codebook {

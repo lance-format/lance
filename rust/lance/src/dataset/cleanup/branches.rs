@@ -113,17 +113,7 @@ impl<'a> CleanupTask<'a> {
                 } else if version == self.dataset.manifest.version {
                     Ok(self.dataset.manifest.clone())
                 } else {
-                    async {
-                        let location = state
-                            .commit_handler
-                            .resolve_version_location(&state.base, version, &state.storage)
-                            .await?;
-                        super::telemetry::record_manifest_open();
-                        read_manifest(&state.storage, &location.path, location.size)
-                            .await
-                            .map(Arc::new)
-                    }
-                    .await
+                    self.read_retention_version(version).await.map(Arc::new)
                 };
                 match manifest {
                     Ok(manifest) => {

@@ -13,11 +13,13 @@ use datafusion::common::{
 };
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::{MemTable, TableProvider, source_as_provider};
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
 use datafusion::logical_expr::{
     Expr as LogicalExpr, LogicalPlan,
     logical_plan::{Projection, TableScan, TableScanBuilder},
 };
+use datafusion::optimizer::Optimizer;
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::{
@@ -30,7 +32,9 @@ use datafusion::sql::{
     },
 };
 use futures::TryStreamExt;
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::{ROW_ADDR, ROW_ID, datatypes::BlobHandling};
+use lance_datafusion::simplify_expressions::replace_simplify_expressions_rule;
 use lance_datafusion::udf::register_functions;
 use std::{convert::Infallible, ops::ControlFlow, sync::Arc};
 
@@ -187,6 +191,9 @@ impl SqlQueryBuilder {
                  (received {n_batches} batches); use register_table with a MemTable for an empty relation"
             ))
         })?;
+        // Arrow panics on a dictionary with more entries than its keys address when the
+        // query filters, sorts or joins the rows.
+        let batches = batches.into_iter().map(trim_batch_dictionaries).collect();
         Ok(self.register_table(name, Arc::new(MemTable::try_new(schema, vec![batches])?)))
     }
 
@@ -276,11 +283,18 @@ impl SqlQueryBuilder {
             validate_batch_size(batch_size)?;
         }
 
-        let ctx = if let Some(batch_size) = self.batch_size {
-            SessionContext::new_with_config(SessionConfig::new().with_batch_size(batch_size))
+        let session_config = if let Some(batch_size) = self.batch_size {
+            SessionConfig::new().with_batch_size(batch_size)
         } else {
-            SessionContext::new()
+            SessionConfig::new()
         };
+        let state = SessionStateBuilder::new()
+            .with_config(session_config)
+            .with_runtime_env(Arc::new(RuntimeEnv::default()))
+            .with_default_features()
+            .with_optimizer_rules(replace_simplify_expressions_rule(Optimizer::new().rules))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
         let columns = [(self.with_row_id, ROW_ID), (self.with_row_addr, ROW_ADDR)];
         // DataFusion parses a table name as a SQL identifier, lowercasing the unquoted parts, and
         // resolves it to a catalog.schema.table slot. Resolve names the same way here so the

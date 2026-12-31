@@ -46,10 +46,12 @@ mod planar;
 pub(crate) mod sparse;
 
 mod all_null;
+mod blob_layers;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
 mod repetition_index;
+mod streaming_dict;
 mod structural_encoder;
 mod structure;
 mod wide_value_split;
@@ -66,6 +68,8 @@ pub use field::{
 pub use fullzip_decode::FullZipScheduler;
 pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
 pub use structural_encoder::{PrimitivePageEncoding, PrimitiveStructuralEncoder};
+#[doc(hidden)]
+pub use structure::new_valid_placeholder;
 
 const FILL_BYTE: u8 = 0xFE;
 const DEFAULT_DICT_DIVISOR: u64 = 2;
@@ -256,6 +260,15 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
     /// Whether this page requires initialized metadata before scheduling.
     fn needs_initialization(&self) -> bool {
         true
+    }
+
+    /// Whether this page can schedule reads without the state declared by
+    /// [`Self::init_layout`], reading only the metadata each request needs.
+    ///
+    /// The field scheduler then leaves the page uninitialized when a request
+    /// reads too few of its rows for loading that state to pay off.
+    fn can_defer_initialization(&self) -> bool {
+        false
     }
 
     /// Describes the file byte ranges this page must read to initialize its

@@ -35,6 +35,9 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
             "num_indices_to_merge" => {
                 options.num_indices_to_merge = value.extract()?;
             }
+            "segment_size_ratio" => {
+                options.segment_size_ratio = value.extract()?;
+            }
             "enable_partition_rebalancing" => {
                 options.enable_partition_rebalancing =
                     value.extract::<Option<bool>>()?.unwrap_or_default();

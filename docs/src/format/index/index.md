@@ -417,11 +417,21 @@ A segment is **behind** when its minor version is lower than the latest one the 
 produces for its `version` and details. An engine may rebuild a behind segment, keeping its
 `version` and details, and should bound how much it rebuilds at a time.
 
-Recording minor versions is opt-in per table, because it refuses older writers. A table
-opts in by setting `FLAG_INDEX_MINOR_VERSIONS` (`1 << 25`) in `writer_feature_flags`,
-which refuses writers that do not record minor versions. A writer sets the flag only when
-the application asks for it, and does not clear it. In a manifest without the flag,
+A table records minor versions when `FLAG_INDEX_MINOR_VERSIONS` (`1 << 25`) is set in
+`writer_feature_flags`, which refuses writers that do not record minor versions. A writer
+sets the flag when the application asks for it, and also in every commit that leaves a
+table with stable row IDs holding a full text search or vector segment that stores
+physical row addresses. A writer does not clear the flag. In a manifest without the flag,
 writers leave `minor_version` absent and maintenance does not use it.
+
+The second condition does not concern minor versions. Lance 15 writers accept
+`FLAG_ROW_ADDR_INDICES` (`1 << 18`), but treat full text search and vector segments as
+storing stable row IDs at every index version. On such a table they extend a segment's
+`fragment_bitmap` to rewritten fragments without remapping the addresses it stores, so
+queries silently lose those rows. Lance 15 writers refuse `FLAG_INDEX_MINOR_VERSIONS`
+and Lance 16 writers accept it, so the flag keeps Lance 15 writers out of the table
+without spending a new feature bit. A commit that sets the flag for this reason records
+the minor versions of the segments it writes, as any commit to a table with the flag does.
 
 ## Handling deleted and invalidated rows
 

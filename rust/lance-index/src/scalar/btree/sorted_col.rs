@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Compact sorted-column binary-search kernels shared by the BTree directory
-//! (`BTreeLookup`) and leaf pages (`FlatIndex`) when a page's `ids` are already
-//! sorted so the page stays in value order without copying.
+//! (`BTreeLookup`) and leaf pages (`FlatIndex`). Pages with verified value
+//! order stay in that order without copying, even when their IDs are unsorted.
 //!
 //! Only non-float total-order types are handled here; floats, booleans, decimals,
 //! and dictionaries fall through to Arrow/DataFusion so signed-zero / NaN / 3VL

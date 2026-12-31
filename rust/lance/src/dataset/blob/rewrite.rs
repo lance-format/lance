@@ -35,6 +35,23 @@ impl BlobV2BatchRewritePlan {
         RuntimeRewritePlan::try_new(schema, input_schema, keep_row_addr, preserve_managed).map(Self)
     }
 
+    /// Build a plan whose output another dataset can be written from.
+    ///
+    /// The input is as for [`Self::try_new`], but scan legacy blobs as descriptors as
+    /// well. They become binary columns that keep their legacy blob metadata.
+    ///
+    /// With `refuse_links`, [`Self::transform_batch`] fails for the descriptor of an External
+    /// blob: another dataset could find another object under the same URI.
+    pub fn try_new_for_copy(
+        schema: &Schema,
+        input_schema: &ArrowSchema,
+        keep_row_addr: bool,
+        refuse_links: bool,
+    ) -> Result<Self> {
+        RuntimeRewritePlan::try_new_for_copy(schema, input_schema, keep_row_addr, refuse_links)
+            .map(Self)
+    }
+
     /// Build a plan converting scanned descriptor batches (with `_rowaddr`) from `source`
     /// into writer-prepared batches for `target`, rebinding matching managed bases zero-copy.
     pub fn try_new_for_target(
@@ -65,6 +82,12 @@ impl BlobV2BatchRewritePlan {
     /// Schema of rewritten batches, for opening the destination writer.
     pub fn output_schema(&self) -> &SchemaRef {
         self.0.output_schema()
+    }
+
+    /// Split a scanned batch, without copying it, so that [`Self::transform_batch`] reads
+    /// at most `max_bytes` of payloads for each part. A part has at least one row.
+    pub fn split_by_payload(&self, batch: RecordBatch, max_bytes: u64) -> Result<Vec<RecordBatch>> {
+        self.0.split_by_payload(batch, max_bytes)
     }
 
     /// Rewrite a batch using Blob payloads from `dataset`.

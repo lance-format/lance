@@ -3,6 +3,7 @@
 
 """Bfloat16 support."""
 
+import sys
 from typing import Any, Optional, Union
 
 import pyarrow as pa
@@ -92,13 +93,11 @@ class BFloat16Scalar(pa.ExtensionScalar):
             return BFloat16.from_bytes(self.value.as_py(**kwargs))
 
     def __eq__(self, other: Any):
-        from ml_dtypes import bfloat16
-
         if isinstance(other, BFloat16):
             return self.as_py() == other
         elif isinstance(other, BFloat16Scalar):
             return self.as_py() == other.as_py()
-        elif isinstance(other, bfloat16):
+        elif isinstance(other, getattr(sys.modules.get("ml_dtypes"), "bfloat16", ())):
             return self.as_py() == BFloat16.from_bytes(other.tobytes())
         else:
             return False
@@ -216,24 +215,28 @@ if _PANDAS_AVAILABLE:
         def take(self, indices, *, allow_fill=False, fill_value=None):
             indices = np.asarray(indices, dtype=np.intp)
             n = len(self)
+            minimum = indices.min(initial=0)
+            maximum = indices.max(initial=-1)
             if allow_fill:
                 if not isna(fill_value):
                     raise ValueError(
                         "PandasBFloat16Array only supports null as fill_value"
                     )
-                if (indices < -1).any():
+                if minimum < -1:
                     raise ValueError(
                         "Invalid value in 'indices'. Must be all >= -1 "
                         "when allow_fill is True"
                     )
-                mask = indices == -1
-                if (indices >= n).any():
+                if maximum >= n:
                     raise IndexError("indices are out-of-bounds")
+                mask = indices == -1 if minimum < 0 else None
                 take_indices = pa.array(indices, mask=mask)
             else:
-                if ((indices < -n) | (indices >= n)).any():
+                if minimum < -n or maximum >= n:
                     raise IndexError("indices are out-of-bounds")
-                take_indices = pa.array(np.where(indices < 0, indices + n, indices))
+                if minimum < 0:
+                    indices = np.where(indices < 0, indices + n, indices)
+                take_indices = pa.array(indices)
             return PandasBFloat16Array(self.data.take(take_indices))
 
         def copy(self):
@@ -260,13 +263,17 @@ if _PANDAS_AVAILABLE:
                 and dtype in (np.float32, np.float64)
             ):
                 try:
-                    # Scalar conversion quiets signaling NaNs. Only use the bulk
-                    # result when all its NaNs came from Arrow nulls.
                     with np.errstate(invalid="ignore"):
                         result = self.to_numpy(dtype=dtype)
-                        if np.count_nonzero(np.isnan(result)) == self.data.null_count:
-                            return result
-                        del result
+                        nans = np.isnan(result)
+                        num_nans = np.count_nonzero(nans)
+                        if num_nans != self.data.null_count:
+                            # Scalar conversion quiets signaling NaNs. Keep the
+                            # bulk result for the other feature values.
+                            result[nans] = np.fromiter(
+                                self[nans], dtype, count=num_nans
+                            )
+                        return result
                 except ImportError:
                     # pandas casts also work without the optional ml_dtypes.
                     pass
@@ -291,8 +298,12 @@ if _PANDAS_AVAILABLE:
                 if na_value is no_default:
                     na_value = self.dtype.na_value
                 mask = storage.is_null().to_numpy(zero_copy_only=False)
+                # For short columns the extra NaN scan costs more than boxing.
+                bulk_fill = len(values) >= 1024 and (
+                    type(na_value) is int or type(na_value) is float
+                )
                 if (
-                    na_value is None
+                    (na_value is None or bulk_fill)
                     and dtype is not None
                     and np.dtype(dtype) in (np.float32, np.float64)
                 ):
@@ -301,7 +312,13 @@ if _PANDAS_AVAILABLE:
                         has_nan = np.isnan(values).any()
                     if not has_nan:
                         result = values.astype(dtype)
-                        result[mask] = np.nan
+                        if na_value is None:
+                            result[mask] = np.nan
+                        else:
+                            # Cast the fill once through object to preserve NumPy's
+                            # overflow and underflow behavior under strict settings.
+                            fill = np.array([na_value], dtype=object)
+                            result[mask] = fill.astype(dtype)
                         return result
                 values = values.astype(object)
                 values[mask] = na_value
@@ -311,7 +328,7 @@ if _PANDAS_AVAILABLE:
                     is_nan = isinstance(na_value, float) and np.isnan(na_value)
                     dtype = bfloat16 if is_nan else object
             if dtype is not None:
-                values = values.astype(dtype, copy=False)
+                return values.astype(dtype, copy=copy)
             if copy:
                 values = values.copy()
             return values

@@ -97,6 +97,7 @@ pub async fn read_range_chunked_scheduler(
     if scheduler.has_payload_read_budget()
         || total < PARALLEL_CHUNK_MIN_BYTES
         || !parallel_tail_read_enabled()
+        || scheduler.supports_whole_page_reads()
     {
         let bytes = scheduler.submit_single(range.clone(), priority).await?;
         verify_chunk_len(&range, &bytes)?;
@@ -135,6 +136,7 @@ pub(super) async fn read_range_chunked_io(
     if io.has_payload_read_budget()
         || total < PARALLEL_CHUNK_MIN_BYTES
         || !parallel_tail_read_enabled()
+        || io.supports_whole_page_reads()
     {
         let mut out = io.submit_request(vec![range.clone()], priority).await?;
         let bytes = out
@@ -183,6 +185,37 @@ mod tests {
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Restores an environment variable on drop so a panicking assertion cannot
+    /// leak the test-only value into later tests in this process.
+    struct EnvVarGuard {
+        key: &'static str,
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var_os(key);
+            // SAFETY: callers hold ENV_LOCK while the guard is alive.
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: the guard is declared after the ENV_LOCK guard, so it drops
+            // before the lock is released.
+            unsafe {
+                match &self.old {
+                    Some(old) => std::env::set_var(self.key, old),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
     #[derive(Debug)]
     struct MockChunkIo {
         data: Bytes,
@@ -192,6 +225,8 @@ mod tests {
         submissions: Arc<AtomicUsize>,
         fail_at_offset: Option<u64>,
         short_read_at_offset: Option<u64>,
+        whole_page_reads: bool,
+        payload_read_budget: bool,
     }
 
     impl MockChunkIo {
@@ -208,11 +243,21 @@ mod tests {
                 submissions: Arc::new(AtomicUsize::new(0)),
                 fail_at_offset: None,
                 short_read_at_offset: None,
+                whole_page_reads: false,
+                payload_read_budget: false,
             }
         }
     }
 
     impl EncodingsIo for MockChunkIo {
+        fn has_payload_read_budget(&self) -> bool {
+            self.payload_read_budget
+        }
+
+        fn supports_whole_page_reads(&self) -> bool {
+            self.whole_page_reads
+        }
+
         fn submit_request(
             &self,
             ranges: Vec<Range<u64>>,
@@ -438,5 +483,60 @@ mod tests {
         }
         assert_eq!(scheduler.stats().iops, 0);
         assert_eq!(store.io_stats_incremental().read_iops, 0);
+    }
+
+    #[tokio::test]
+    async fn test_whole_page_reads_skips_tail_chunking_io_and_budget_priority() {
+        let _guard = ENV_LOCK.lock().await;
+        let _env = EnvVarGuard::set("LANCE_PARALLEL_TAIL_READ", "1");
+        let size = 3 * 1024 * 1024 + 17;
+        let mock = Arc::new(MockChunkIo {
+            whole_page_reads: true,
+            ..MockChunkIo::new(size)
+        });
+        let io: Arc<dyn EncodingsIo> = mock.clone();
+        let got = read_range_chunked_io(&io, 0..(size as u64), 0)
+            .await
+            .unwrap();
+        assert_eq!(got, mock.data);
+        assert_eq!(mock.submissions.load(Ordering::SeqCst), 1);
+
+        let mock = Arc::new(MockChunkIo {
+            whole_page_reads: true,
+            payload_read_budget: true,
+            ..MockChunkIo::new(size)
+        });
+        let io: Arc<dyn EncodingsIo> = mock.clone();
+        let got = read_range_chunked_io(&io, 0..(size as u64), 0)
+            .await
+            .unwrap();
+        assert_eq!(got, mock.data);
+        assert_eq!(mock.submissions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_whole_page_reads_skips_tail_chunking_scheduler() {
+        let _guard = ENV_LOCK.lock().await;
+        let _env = EnvVarGuard::set("LANCE_PARALLEL_TAIL_READ", "1");
+        let dir = TempStdDir::default();
+        let file_path = dir.join("whole_page_tail.bin");
+        let size = 3 * 1024 * 1024 + 5;
+        let payload: Vec<u8> = (0..size)
+            .map(|i| (((i >> 20) ^ (i >> 12) ^ (i * 23 + 7)) & 0xff) as u8)
+            .collect();
+        std::fs::write(&file_path, &payload).unwrap();
+        let store = Arc::new(Storage::local().with_whole_page_reads_for_test(true));
+        let obj_path = ObjPath::from(file_path.to_str().unwrap());
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+        let file_sched = scheduler
+            .open_file(&obj_path, &CachedFileSize::new(size as u64))
+            .await
+            .unwrap();
+        assert!(file_sched.supports_whole_page_reads());
+        let got = read_range_chunked_scheduler(&file_sched, 0..(size as u64), 0)
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), payload.as_slice());
+        assert_eq!(scheduler.stats().iops, 1);
     }
 }

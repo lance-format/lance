@@ -21,7 +21,6 @@ use arrow_schema::DataType;
 use lance_core::ROW_ID;
 use lance_core::cache::{
     CacheKey, CacheKeySchema, CacheNamespace, InternalCacheKey, KeyBuilder, LanceCache,
-    UnsizedCacheKey,
 };
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_index::scalar::inverted::InvertedIndexParams;
@@ -31,6 +30,7 @@ use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
 pub use lance_table_runtime::caches::{IndexMetadataKey, RowIdIndexKey};
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 /// Owned partition results only: no resident buffers, prefilters or dataset handles.
@@ -418,175 +418,6 @@ pub(crate) fn write_index_identity(builder: &mut KeyBuilder, uuid: &Uuid, fri_uu
 
 // Cache key types for type-safe cache access
 
-/// Raw row-ID bounds, independent of deletion visibility and prepared graphs.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RowIdFragmentSpanKey {
-    pub source: InternalCacheKey,
-}
-
-impl CacheKey for RowIdFragmentSpanKey {
-    type ValueType = crate::dataset::rowids::resolve::FragmentSpan;
-
-    fn key(&self) -> Cow<'_, str> {
-        Cow::Borrowed("row_id_fragment_span")
-    }
-
-    fn type_name() -> &'static str {
-        "RowIdFragmentSpan"
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.row-id-fragment-span", 1)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        builder.write_fixed_bytes(self.source.as_bytes());
-    }
-}
-
-/// A distinct fragment mapping, keyed by the deletions actually applied to it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PreparedRowIdFragmentKey {
-    pub source: InternalCacheKey,
-    pub deletion: Option<InternalCacheKey>,
-}
-
-impl CacheKey for PreparedRowIdFragmentKey {
-    type ValueType = crate::dataset::rowids::resolve::PreparedFragment;
-
-    fn key(&self) -> Cow<'_, str> {
-        Cow::Borrowed("row_id_fragment")
-    }
-
-    fn type_name() -> &'static str {
-        "PreparedRowIdFragment"
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.prepared-row-id-fragment", 3)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        builder.write_fixed_bytes(self.source.as_bytes());
-        if let Some(deletion) = self.deletion {
-            builder.write_some();
-            builder.write_fixed_bytes(deletion.as_bytes());
-        } else {
-            builder.write_none();
-        }
-    }
-}
-
-/// Weak latest-source or validated-snapshot view of a charged fragment mapping.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RowIdFragmentAliasKey(pub PreparedRowIdFragmentKey);
-
-impl CacheKey for RowIdFragmentAliasKey {
-    type ValueType = crate::dataset::rowids::resolve::FragmentAlias;
-
-    fn key(&self) -> Cow<'_, str> {
-        Cow::Borrowed("row_id_fragment_alias")
-    }
-
-    fn type_name() -> &'static str {
-        "RowIdFragmentAlias"
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.row-id-fragment-alias", 1)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        self.0.write_key(builder);
-    }
-}
-
-/// Snapshot deletion visibility, charged separately from shared row-ID lookups.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RowIdFragmentDeletionKey {
-    pub deletion: InternalCacheKey,
-}
-
-impl UnsizedCacheKey for RowIdFragmentDeletionKey {
-    type ValueType = lance_core::utils::deletion::DeletionVector;
-
-    fn key(&self) -> Cow<'_, str> {
-        Cow::Borrowed("row_id_fragment_deletion")
-    }
-
-    fn type_name() -> &'static str {
-        "RowIdFragmentDeletion"
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.row-id-fragment-deletion", 1)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        builder.write_fixed_bytes(self.deletion.as_bytes());
-    }
-}
-
-/// Shared deletion-free lookup merged across a high-overlap set of immutable
-/// fragment row-ID sources.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MergedRowIdGroupKey {
-    pub group: InternalCacheKey,
-}
-
-impl CacheKey for MergedRowIdGroupKey {
-    type ValueType = crate::dataset::rowids::group::MergedSourceGroup;
-
-    fn key(&self) -> Cow<'_, str> {
-        Cow::Borrowed("row_id_merged_group")
-    }
-
-    fn type_name() -> &'static str {
-        "MergedRowIdGroup"
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.merged-row-id-group", 1)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        builder.write_fixed_bytes(self.group.as_bytes());
-    }
-}
-
-/// Lightweight per-snapshot route pointing weakly to a cached
-/// [`crate::dataset::rowids::group::MergedSourceGroup`] plus snapshot deletion
-/// metadata and uncovered delta fragments.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SnapshotRowIdRouteKey<'a> {
-    pub version: u64,
-    pub e_tag: &'a str,
-}
-
-impl CacheKey for SnapshotRowIdRouteKey<'_> {
-    type ValueType = crate::dataset::rowids::group::SnapshotRowIdRoute;
-
-    fn key(&self) -> Cow<'_, str> {
-        Cow::Owned(format!(
-            "row_id_snapshot_route/{}/{}",
-            self.version, self.e_tag
-        ))
-    }
-
-    fn type_name() -> &'static str {
-        "SnapshotRowIdRoute"
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.snapshot-row-id-route", 1)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        builder.write_u64(self.version);
-        builder.write_str(self.e_tag);
-    }
-}
-
 pub use lance_table_runtime::caches::{FragReuseDetailsKey, FragReuseIndexKey};
 
 /// Restricted deletion mask of a vector index segment at one dataset version
@@ -677,6 +508,54 @@ impl CacheKey for QueryIndexListingKey<'_> {
     }
 
     // Reader compatibility depends on the current build, so keep this memory-only.
+}
+
+/// Physical fragment IDs read from a ZoneMap or BloomFilter segment's
+/// `fragment_id` column, before applying `local_fragment_aliases` or FRI.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedZoneStoredFragments(pub(crate) RoaringBitmap);
+
+impl DeepSizeOf for CachedZoneStoredFragments {
+    fn deep_size_of_children(&self, _context: &mut Context) -> usize {
+        self.0.serialized_size()
+    }
+}
+
+/// Cache key for stored physical fragment IDs of a ZoneMap or BloomFilter file.
+/// Immutable per segment UUID and path, so it stays warm across versions.
+#[derive(Debug)]
+pub(crate) struct ZoneStoredFragmentsKey<'a> {
+    pub(crate) uuid: &'a Uuid,
+    pub(crate) store_prefix: &'a str,
+    pub(crate) file_path: &'a str,
+}
+
+impl CacheKey for ZoneStoredFragmentsKey<'_> {
+    type ValueType = CachedZoneStoredFragments;
+
+    fn key(&self) -> Cow<'_, str> {
+        Cow::Owned(format!(
+            "zone_stored_fragments/{}/{}:{}/{}",
+            self.uuid,
+            self.store_prefix.len(),
+            self.store_prefix,
+            self.file_path
+        ))
+    }
+
+    fn type_name() -> &'static str {
+        "ZoneStoredFragments"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.index.zone-stored-fragments-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_fixed_bytes(self.uuid.as_bytes());
+        builder.write_str(self.store_prefix);
+        builder.write_str(self.file_path);
+    }
 }
 
 pub struct ProstAny(pub Arc<prost_types::Any>);

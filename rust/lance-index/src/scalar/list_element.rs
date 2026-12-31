@@ -9,7 +9,7 @@
 //! any_element(detections, 'label = ''car'' AND confidence > 0.9')
 //! ```
 //!
-//! (see [`lance_datafusion::udf::ANY_ELEMENT`]) from an index, keeping one row
+//! (see [`AnyElementUdf`]) from an index, keeping one row
 //! per list. It holds one entry per list element: the key is a tuple of the
 //! element's `keys` fields, here `(label, confidence)`, encoded with Arrow's row
 //! format (ascending, nulls first), whose bytes compare like the tuples they
@@ -76,10 +76,10 @@ use lance_core::{
     Error, ROW_ADDR, Result, cache::LanceCache, datatypes::LogicalType, deepsize::DeepSizeOf,
     utils::row_addr_remap::RowAddrRemap,
 };
-use lance_datafusion::udf::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
 use lance_datafusion_exec::exec::{
     LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
 };
+use lance_datafusion_exec::udf::element::{ANY_ELEMENT, AnyElementUdf, any_element_predicate};
 use lance_derive::async_trait;
 use lance_index_core::remapping::{BatchRowIdRemapper, RowAddrTranslator};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
@@ -868,6 +868,16 @@ impl ListElementQueryParser {
         if func.name() != ANY_ELEMENT {
             return None;
         }
+        // Every session registers this type under the name, so another type is
+        // a bug: the query is still right, but it scans every row.
+        let Some(any_element) = func.inner().downcast_ref::<AnyElementUdf>() else {
+            log::warn!(
+                "index '{}' cannot answer {ANY_ELEMENT}: the function is {:?}, not AnyElementUdf",
+                self.index_name,
+                func.inner()
+            );
+            return None;
+        };
         let [_, predicate] = args else {
             return None;
         };
@@ -883,7 +893,7 @@ impl ListElementQueryParser {
         }
         // A predicate that does not parse is left to `any_element`, which
         // reports the same error.
-        let predicate = plan_element_predicate(data_type, predicate).ok()?;
+        let predicate = any_element.plan_predicate(data_type, predicate).ok()?;
         let call = Expr::ScalarFunction(ScalarFunction::new_udf(
             Arc::new(func.clone()),
             args.to_vec(),
@@ -1000,6 +1010,40 @@ impl ListElementIndex {
         dest_store: &dyn IndexStore,
         filters: &[Option<OldIndexDataFilter>],
     ) -> Result<CreatedIndex> {
+        Self::merge_segments_with_new_data(
+            segments,
+            None,
+            dest_store,
+            filters,
+            &crate::progress::NoopIndexBuildProgress,
+        )
+        .await
+    }
+
+    /// Like [`Self::merge_segments`], but also index unencoded lists and their
+    /// row addresses from `new_data`. Pass `None` to merge only retained entries.
+    /// The underlying B-tree merge does not report progress yet.
+    ///
+    /// ```
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # use lance_index::scalar::{IndexStore, list_element::ListElementIndex};
+    /// # use lance_index::progress::NoopIndexBuildProgress;
+    /// # async fn example(source: &ListElementIndex, rows: SendableRecordBatchStream,
+    /// #                  dest: &dyn IndexStore) -> lance_core::Result<()> {
+    /// ListElementIndex::merge_segments_with_new_data(
+    ///     &[source], Some(rows), dest, &[None], &NoopIndexBuildProgress,
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn merge_segments_with_new_data(
+        segments: &[&Self],
+        new_data: Option<SendableRecordBatchStream>,
+        dest_store: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
+        _progress: &dyn crate::progress::IndexBuildProgress,
+    ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element segment merge")?;
         let first = segments.first().ok_or_else(|| {
             Error::invalid_input("cannot merge a list-element index without source segments")
         })?;
@@ -1035,10 +1079,13 @@ impl ListElementIndex {
                 Ok(Arc::new(target.clone()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let new_data = Box::pin(RecordBatchStreamAdapter::new(
-            training_schema(),
-            futures::stream::empty(),
-        ));
+        let new_data = match new_data {
+            Some(data) => sort_by_key(data, first.codec.clone()).await?,
+            None => Box::pin(RecordBatchStreamAdapter::new(
+                training_schema(),
+                futures::stream::empty(),
+            )),
+        };
         let merged = BTreeIndex::merge_segments(&targets, new_data, dest_store, filters).await?;
         first.wrap_target(merged)
     }
@@ -1188,6 +1235,7 @@ impl ScalarIndex for ListElementIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ListElement remap")?;
         let target = self.target.remap(mapping, dest_store).await?;
         self.wrap_target(target)
     }
@@ -1197,6 +1245,7 @@ impl ScalarIndex for ListElementIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ListElement remap")?;
         let target = self.target.remap_streaming(translator, dest_store).await?;
         self.wrap_target(target)
     }
@@ -1211,6 +1260,7 @@ impl ScalarIndex for ListElementIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element index update")?;
         let new_data = sort_by_key(new_data, self.codec.clone()).await?;
         let target = self
             .target
@@ -1325,6 +1375,7 @@ impl BasicTrainer for ListElementIndexPlugin {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<ListElementTrainingRequest>()
             .map_err(|_| Error::internal("list-element training got a foreign request"))?;
@@ -1460,6 +1511,10 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         INDEX_TYPE_NAME
     }
 
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
+    }
+
     fn provides_exact_answer(&self) -> bool {
         // It cannot serve equality on the list column itself (merge-insert joins).
         false
@@ -1534,6 +1589,10 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
 
     fn row_address_version(&self) -> Option<u32> {
         Some(0)
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
     }
 
     fn supports_eager_remap(&self) -> bool {
@@ -2101,6 +2160,28 @@ mod tests {
             let query = parse(&q(pred)).unwrap_or_else(|| panic!("{pred} not planned"));
             assert!(!query.is_exact(), "{pred}: {query:?}");
         }
+    }
+
+    /// Only the `any_element` Lance registers can plan its predicate, so another
+    /// function of that name is left to the scan.
+    #[test]
+    fn test_unknown_any_element_implementation_declines() {
+        let func = datafusion_expr::create_udf(
+            ANY_ELEMENT,
+            vec![list_type(), DataType::Utf8],
+            DataType::Boolean,
+            datafusion_expr::Volatility::Immutable,
+            Arc::new(|_| unreachable!("the function is only planned")),
+        );
+        let args = [
+            Expr::Column("detections".into()),
+            datafusion_expr::lit("label = 'car'"),
+        ];
+        let parser = ListElementQueryParser {
+            index_name: "det_idx".to_string(),
+            codec: codec(),
+        };
+        assert!(parser.plan(&list_type(), &func, &args).is_none());
     }
 
     #[test]

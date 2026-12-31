@@ -740,7 +740,7 @@ async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, br
     let versions_dir = branch_ds.versions_dir();
     let store = branch_ds.storage(None).await.unwrap();
     let existing = store
-        .list_objects(Some(&versions_dir))
+        .list(Some(&versions_dir))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -864,7 +864,7 @@ async fn test_external_manifest_store_resolves_branch_from_base_path() {
     let versions_dir = branch_ds.versions_dir();
     let obj = branch_ds.storage(None).await.unwrap();
     let existing = obj
-        .list(Some(versions_dir.clone()))
+        .list(Some(&versions_dir))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -1099,7 +1099,7 @@ async fn test_branch_ops_reject_zombie_branch() {
     let dataset = open_dataset(&namespace, "users").await;
     let store = dataset.storage(None).await.unwrap();
     let manifest = store
-        .list_objects(Some(&dataset.versions_dir()))
+        .list(Some(&dataset.versions_dir()))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -1744,7 +1744,7 @@ async fn test_managed_branch_open_and_commit() {
     let store = branch_ds.storage(None).await.unwrap();
     let branch_data = branch_base.clone().join("data");
     let branch_files = store
-        .list_objects(Some(&branch_data))
+        .list(Some(&branch_data))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();

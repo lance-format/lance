@@ -283,7 +283,7 @@ async fn open_fts_segment_with_partitions(
     };
     let (inverted, allowed_rows) = futures::try_join!(open, allowed_rows)?;
     let result = match allowed_rows {
-        Some(allowed_rows) => Arc::new((*inverted).clone().with_allowed_rows(allowed_rows)),
+        Some(allowed_rows) => inverted.with_allowed_rows_shared(allowed_rows),
         None => inverted,
     };
     Ok(result)
@@ -421,17 +421,18 @@ pub fn cutoff_tie_unresolved(
 /// exceed instead. Read from the manifest, with no per-fragment I/O; a legacy
 /// fragment that does not record its row count falls back to no bound at all
 /// rather than to an undercount that would silently truncate the tie again.
-pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
+pub(super) async fn exhaustive_limit(dataset: &Dataset) -> Result<usize> {
+    let fragments = dataset.table_view().load_all_fragments().await?;
     let mut total: usize = 0;
-    for fragment in dataset.manifest.fragments.iter() {
+    for fragment in fragments.iter() {
         let Some(physical_rows) = fragment.physical_rows else {
-            return usize::MAX;
+            return Ok(usize::MAX);
         };
         total = total.saturating_add(physical_rows);
     }
     // A zero limit means "no results"; a dataset with no rows has none to
     // return anyway, and the collectors reject 0.
-    total.max(1)
+    Ok(total.max(1))
 }
 
 /// Whether a query's results are re-ranked onto the plan's sort key before
@@ -699,17 +700,12 @@ pub async fn open_fts_segment_without_coverage_shared(
     let index =
         open_scalar_index_for_pruning(dataset, column, segment, stored, None, Some(schedulers))
             .await?;
-    let inverted = index
-        .as_any()
-        .downcast_ref::<InvertedIndex>()
-        .cloned()
-        .ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Index for column {} and segment {} is not an inverted index",
-                column, segment.uuid
-            ))
-        })?;
-    Ok(Arc::new(inverted))
+    lance_index::scalar::downcast_scalar_index::<InvertedIndex>(index).map_err(|_| {
+        Error::invalid_input(format!(
+            "Index for column {} and segment {} is not an inverted index",
+            column, segment.uuid
+        ))
+    })
 }
 
 /// The segments whose candidate search the prefilter cannot rule out, in
@@ -950,7 +946,8 @@ pub(super) type SegmentSearch<D = ScoredDoc> =
 ///
 /// Backed by IEEE-754 float bits with a CAS loop rather than `AtomicU32::fetch_max`
 /// because negative floats invert unsigned integer ordering.
-pub(super) struct SharedScoreFloor(AtomicU32);
+#[derive(Clone)]
+pub(super) struct SharedScoreFloor(Arc<AtomicU32>);
 
 impl SharedScoreFloor {
     fn new(initial: Option<f32>) -> Self {
@@ -958,7 +955,11 @@ impl SharedScoreFloor {
             .filter(|v| v.is_finite())
             .unwrap_or(f32::NEG_INFINITY)
             .to_bits();
-        Self(AtomicU32::new(bits))
+        Self(Arc::new(AtomicU32::new(bits)))
+    }
+
+    fn shared_atomic(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.0)
     }
 
     fn load(&self) -> Option<f32> {
@@ -1001,32 +1002,99 @@ pub async fn search_prepared_segments(
     memory: Option<Arc<FtsSearchMemory>>,
 ) -> Result<FtsSearchResults<ScoredDoc>> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
-    let shared_floor = Arc::new(SharedScoreFloor::new(initial_score_floor));
-    let searches = indices
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(ordinal, index)| -> SegmentSearch {
+    if let [index] = indices {
+        let mut documents = index
+            .bm25_search_prepared_documents_with_memory(
+                prepared.query.clone(),
+                prepared.params.clone(),
+                prepared.operator,
+                pre_filter,
+                metrics,
+                initial_score_floor,
+                memory,
+            )
+            .await?;
+        documents.rows.truncate(limit);
+        return Ok(documents);
+    }
+
+    let shared_floor = SharedScoreFloor::new(initial_score_floor);
+    // `Wand` multiplies `shared_threshold` by `params.wand_factor`, so only
+    // enable UB ordering, pre-I/O pruning, and dynamic floor sharing when
+    // `wand_factor == 1.0` and any caller floor is finite. Skip bound planning
+    // completely when `limit == 0` or there is neither a bounded limit nor a
+    // caller floor.
+    let bounded_limit = limit > 0 && limit < usize::MAX;
+    let dynamic_enabled = prepared.params.wand_factor == 1.0
+        && initial_score_floor.is_none_or(|v| v.is_finite())
+        && limit != 0
+        && (bounded_limit || initial_score_floor.is_some());
+    let dynamic_floor = dynamic_enabled.then_some(&shared_floor);
+    let live_threshold_enabled = dynamic_enabled && bounded_limit;
+
+    let mut plan: Vec<(usize, Arc<InvertedIndex>, Option<f32>)> = Vec::with_capacity(indices.len());
+    for (ordinal, index) in indices.iter().cloned().enumerate() {
+        let bound = if dynamic_enabled {
+            index
+                .cached_bm25_upper_bound(
+                    &prepared.query,
+                    &prepared.params,
+                    prepared.operator,
+                    memory.as_deref(),
+                )
+                .await
+        } else {
+            None
+        };
+        plan.push((ordinal, index, bound));
+    }
+    if dynamic_enabled {
+        plan.sort_unstable_by(|(ord_a, _, bound_a), (ord_b, _, bound_b)| {
+            match (bound_a, bound_b) {
+                (Some(a), Some(b)) => b.total_cmp(a).then_with(|| ord_a.cmp(ord_b)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => ord_a.cmp(ord_b),
+            }
+        });
+    }
+
+    let searches: Vec<SegmentSearch> = plan
+        .into_iter()
+        .map(|(ordinal, index, segment_ub)| -> SegmentSearch {
             let prepared = prepared.clone();
             let pre_filter = pre_filter.clone();
             let metrics = metrics.clone();
             let memory = memory.clone();
             let shared_floor = shared_floor.clone();
             async move {
-                let score_floor =
-                    if index.is_legacy() || initial_score_floor.is_some_and(|v| !v.is_finite()) {
-                        initial_score_floor
-                    } else {
-                        shared_floor.load()
-                    };
+                // Strict `<` preserves equal-score ties from lower ordinals.
+                if let Some(ub) = segment_ub
+                    && let Some(floor) = shared_floor.load()
+                    && ub < floor
+                {
+                    return Ok((ordinal, FtsSearchResults::unaccounted(Vec::new())));
+                }
+                let is_legacy_or_non_finite =
+                    index.is_legacy() || initial_score_floor.is_some_and(|v| !v.is_finite());
+                let (score_floor, shared_threshold) = if is_legacy_or_non_finite {
+                    (initial_score_floor, None)
+                } else if live_threshold_enabled {
+                    // Keep the caller floor separate from the live sibling cutoff
+                    // carried via `shared_threshold`.
+                    (initial_score_floor, Some(shared_floor.shared_atomic()))
+                } else {
+                    (shared_floor.load(), None)
+                };
                 let documents = index
-                    .bm25_search_prepared_documents_with_memory(
+                    .bm25_search_prepared_documents_with_shared_floor(
                         prepared.query.clone(),
                         prepared.params.clone(),
                         prepared.operator,
                         pre_filter,
                         metrics,
                         score_floor,
+                        shared_threshold,
                         memory,
                     )
                     .await?;
@@ -1034,10 +1102,8 @@ pub async fn search_prepared_segments(
             }
             .boxed()
         })
-        .collect::<Vec<_>>();
-    // `Wand` multiplies `shared_threshold` by `params.wand_factor`, so only
-    // propagate the dynamic top-k floor when `wand_factor == 1.0`.
-    let dynamic_floor = (prepared.params.wand_factor == 1.0).then_some(shared_floor.as_ref());
+        .collect();
+
     merge_segment_results(
         searches.into_iter(),
         limit,
@@ -1133,7 +1199,7 @@ pub(super) async fn search_segments(
     memory: Option<Arc<FtsSearchMemory>>,
 ) -> Result<FtsSearchResults<ScoredDoc>> {
     let limit = params.limit.unwrap_or(usize::MAX);
-    let shared_floor = Arc::new(SharedScoreFloor::new(initial_score_floor));
+    let shared_floor = SharedScoreFloor::new(initial_score_floor);
     let searches = indices
         .iter()
         .cloned()
@@ -1172,7 +1238,7 @@ pub(super) async fn search_segments(
         .collect::<Vec<_>>();
     // `Wand` multiplies `shared_threshold` by `params.wand_factor`, so only
     // propagate the dynamic top-k floor when `wand_factor == 1.0`.
-    let dynamic_floor = (params.wand_factor == 1.0).then_some(shared_floor.as_ref());
+    let dynamic_floor = (params.wand_factor == 1.0).then_some(&shared_floor);
     merge_segment_results(
         searches.into_iter(),
         limit,
@@ -1434,6 +1500,41 @@ mod tests {
         assert!(!super::cutoff_tie_unresolved(&unordered, Some(2), Some(4)));
     }
 
+    #[tokio::test]
+    async fn test_exhaustive_limit_reads_via_table_view() {
+        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+        let dataset = lance_datagen::gen_batch()
+            .col(
+                "i",
+                lance_datagen::array::step::<arrow_array::types::Int32Type>(),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(5))
+            .await
+            .unwrap();
+        assert_eq!(super::exhaustive_limit(&dataset).await.unwrap(), 10);
+
+        let mut restricted = (*dataset.manifest).clone();
+        restricted.fragments = Arc::new(vec![dataset.fragments()[0].clone()]);
+        let detached = dataset.with_manifest_view(Arc::new(restricted));
+        assert_eq!(super::exhaustive_limit(&detached).await.unwrap(), 5);
+
+        let mut missing_rows = (*dataset.manifest).clone();
+        let mut frag = dataset.fragments()[0].clone();
+        frag.physical_rows = None;
+        missing_rows.fragments = Arc::new(vec![frag]);
+        let missing_ds = dataset.with_manifest_view(Arc::new(missing_rows));
+        assert_eq!(
+            super::exhaustive_limit(&missing_ds).await.unwrap(),
+            usize::MAX
+        );
+
+        let mut empty = (*dataset.manifest).clone();
+        empty.fragments = Arc::new(Vec::new());
+        let empty_ds = dataset.with_manifest_view(Arc::new(empty));
+        assert_eq!(super::exhaustive_limit(&empty_ds).await.unwrap(), 1);
+    }
+
     fn segment(name: &str, index_version: i32) -> IndexMetadata {
         IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
@@ -1563,7 +1664,7 @@ mod tests {
 
     #[tokio::test]
     async fn merge_segment_results_raises_floor_with_next_down_for_ties() {
-        let floor = Arc::new(SharedScoreFloor::new(None));
+        let floor = SharedScoreFloor::new(None);
         let floor_reader = floor.clone();
         // Segment 1 is enqueued first so it completes and fills the top-2 heap
         // with score 5.0 even when `segment_parallelism == 1`. Segment 0 runs
@@ -1956,5 +2057,473 @@ mod tests {
             assert_matches_oracle(&signed_zeros, limit, "signed_zeros");
             assert_matches_oracle(&nans, limit, "nans");
         }
+    }
+
+    fn assert_send<F: std::future::Future + Send>(_: &F) {}
+
+    async fn build_multi_segment_fts_dataset(
+        uri: &str,
+        texts_per_segment: Vec<Vec<String>>,
+    ) -> (Arc<Dataset>, Vec<Arc<InvertedIndex>>) {
+        use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+        use lance_index::IndexType;
+        use lance_index::scalar::InvertedIndexParams;
+        use lance_index::scalar::inverted::DocumentGranularity;
+
+        use crate::dataset::WriteParams;
+        use crate::index::DatasetIndexExt;
+        use crate::io::exec::utils::IndexMetrics;
+
+        let max_rows = texts_per_segment.iter().map(Vec::len).max().unwrap_or(1);
+        let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+        let batches = texts_per_segment
+            .into_iter()
+            .map(|texts| {
+                Ok(
+                    RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(texts))])
+                        .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(batches, schema),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: max_rows,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let frag_ids: Vec<u32> = ds.get_fragments().iter().map(|f| f.id() as u32).collect();
+        let index_params = InvertedIndexParams::default()
+            .stem(false)
+            .with_position(true);
+        let mut metas = Vec::new();
+        for fid in frag_ids {
+            let mut builder = ds
+                .create_index_builder(&["text"], IndexType::Inverted, &index_params)
+                .name("text_idx".to_string())
+                .fragments(vec![fid]);
+            metas.push(builder.execute_uncommitted().await.unwrap());
+        }
+        ds.commit_existing_index_segments("text_idx", "text", metas)
+            .await
+            .unwrap();
+        let ds = Arc::new(ds);
+        let segments =
+            crate::index::scalar::inverted::load_segments(&ds, "text", DocumentGranularity::Row)
+                .await
+                .unwrap()
+                .unwrap();
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let index_metrics = Arc::new(IndexMetrics::new(&metrics_set, 0));
+        let indices = open_fts_segments(&ds, "text", &segments, index_metrics.as_ref())
+            .await
+            .unwrap();
+        (ds, indices)
+    }
+
+    fn doc_keys(results: &FtsSearchResults<ScoredDoc>) -> Vec<(u64, u32)> {
+        results
+            .iter()
+            .map(|d| (d.row_id, d.score.0.to_bits()))
+            .collect()
+    }
+
+    async fn oracle_search_segments(
+        indices: &[Arc<InvertedIndex>],
+        prepared: &Arc<PreparedMatch>,
+        pre_filter: &Arc<dyn PreFilter>,
+        metrics: &Arc<dyn MetricsCollector>,
+        floor: Option<f32>,
+        memory: Option<Arc<FtsSearchMemory>>,
+    ) -> FtsSearchResults<ScoredDoc> {
+        let searches = indices
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(ordinal, idx)| -> SegmentSearch {
+                let (p, pf, m, mem) = (
+                    prepared.clone(),
+                    pre_filter.clone(),
+                    metrics.clone(),
+                    memory.clone(),
+                );
+                async move {
+                    let docs = idx
+                        .bm25_search_prepared_documents_with_memory(
+                            p.query.clone(),
+                            p.params.clone(),
+                            p.operator,
+                            pf,
+                            m,
+                            floor,
+                            mem,
+                        )
+                        .await?;
+                    Ok((ordinal, docs))
+                }
+                .boxed()
+            })
+            .collect::<Vec<_>>();
+        let limit = prepared.params.limit.unwrap_or(usize::MAX);
+        merge_segment_results(
+            searches.into_iter(),
+            limit,
+            false,
+            memory.as_deref(),
+            None,
+            |d| d,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn search_prepared_segments_ub_pruning_parity_matrix() {
+        use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+        use lance_index::prefilter::NoFilter;
+        use lance_index::scalar::inverted::prepare_bm25_query;
+
+        use crate::io::exec::fts::matches::PreparedMatch;
+        use crate::io::exec::utils::IndexMetrics;
+
+        // 6 segments covering skewed hot, uniform, equal-score ties, separated/missing
+        // terms (so phrase0/phrase1 reject candidates), and negative caller floor.
+        let per_seg = (0..6usize)
+            .map(|seg| {
+                (0..64usize)
+                    .map(|doc| match seg {
+                        5 if doc < 12 => "alpha beta alpha beta alpha beta alpha beta common",
+                        5 if doc < 16 => "alpha gap beta common",
+                        2 | 3 if doc < 10 => "alpha beta common",
+                        2 | 3 if doc < 12 => "alpha common",
+                        _ => "alpha beta common filler filler filler filler filler filler filler filler",
+                    })
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect();
+        let (_ds, indices) =
+            build_multi_segment_fts_dataset("memory://fts_ub_parity_matrix", per_seg).await;
+        let pre_filter: Arc<dyn PreFilter> = Arc::new(NoFilter);
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let index_metrics = Arc::new(IndexMetrics::new(&metrics_set, 0));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+
+        // Put equal-score tie segments (2, 3) before hot tail (5) so tiebreak
+        // must keep lower original ordinals even though segment 5 runs first.
+        let layouts: &[(&str, &[usize])] = &[
+            ("tail_hot_with_ties", &[2, 3, 0, 1, 4, 5]),
+            ("early_hot_with_ties", &[5, 2, 3, 0, 1, 4]),
+            ("uniform_ties", &[0, 1, 2, 3]),
+        ];
+        type ParityCase<'a> = (
+            &'a str,
+            &'a [&'a str],
+            Operator,
+            Option<u32>,
+            Option<usize>,
+            f32,
+            Option<f32>,
+            bool,
+        );
+        #[rustfmt::skip]
+        let cases: &[ParityCase<'_>] = &[
+            ("or_top5",     &["alpha", "beta"],  Operator::Or,  None,    Some(5), 1.0, None,        false),
+            ("or_top1_tie", &["alpha", "beta"],  Operator::Or,  None,    Some(1), 1.0, None,        false),
+            ("and_top5",    &["alpha", "beta"],  Operator::And, None,    Some(5), 1.0, None,        false),
+            ("phrase0",     &["alpha", "beta"],  Operator::And, Some(0), Some(5), 1.0, None,        false),
+            ("phrase1",     &["alpha", "beta"],  Operator::And, Some(1), Some(5), 1.0, None,        false),
+            ("repeated_or", &["alpha", "alpha"], Operator::Or,  None,    Some(5), 1.0, None,        false),
+            ("neg_floor",   &["common"],         Operator::Or,  None,    Some(5), 1.0, Some(-10.0), false),
+            ("pos_floor",   &["alpha", "beta"],  Operator::Or,  None,    Some(5), 1.0, Some(0.5),   false),
+            ("limit_zero",  &["alpha", "beta"],  Operator::Or,  None,    Some(0), 1.0, None,        false),
+            ("unbounded",   &["alpha", "beta"],  Operator::Or,  None,    None,    1.0, None,        false),
+            ("wand_factor", &["alpha", "beta"],  Operator::Or,  None,    Some(5), 1.5, None,        false),
+            ("mem_or",      &["alpha", "beta"],  Operator::Or,  None,    Some(5), 1.0, None,        true),
+        ];
+
+        let metrics_dyn: Arc<dyn MetricsCollector> = index_metrics.clone();
+        for &(layout_name, order) in layouts {
+            let ordered: Vec<Arc<InvertedIndex>> =
+                order.iter().map(|&i| indices[i].clone()).collect();
+            for &(name, terms, operator, slop, limit, wand_factor, floor, use_mem) in cases {
+                let mut params = FtsSearchParams::new()
+                    .with_limit(limit)
+                    .with_wand_factor(wand_factor);
+                params.phrase_slop = slop;
+                let tokens = Tokens::new(
+                    terms.iter().map(|s| (*s).to_string()).collect(),
+                    ordered[0].tokenizer().doc_type(),
+                );
+                let query = Arc::new(
+                    prepare_bm25_query(&ordered, tokens, &params, None, None)
+                        .await
+                        .unwrap(),
+                );
+                let prepared = Arc::new(PreparedMatch {
+                    query,
+                    params: Arc::new(params),
+                    operator,
+                });
+                let memory = use_mem.then(|| FtsSearchMemory::for_pool(&pool).unwrap());
+                let fut = search_prepared_segments(
+                    &ordered,
+                    prepared.clone(),
+                    pre_filter.clone(),
+                    index_metrics.clone(),
+                    floor,
+                    false,
+                    memory.clone(),
+                );
+                assert_send(&fut);
+                let actual = fut.await.unwrap();
+                let oracle = oracle_search_segments(
+                    &ordered,
+                    &prepared,
+                    &pre_filter,
+                    &metrics_dyn,
+                    floor,
+                    memory,
+                )
+                .await;
+                assert_eq!(
+                    doc_keys(&actual),
+                    doc_keys(&oracle),
+                    "layout={layout_name} case={name}"
+                );
+            }
+        }
+
+        // Deterministic k=1 tie: higher ordinal publishes exact score first; lower ordinal wins.
+        let tie_params = Arc::new(FtsSearchParams::new().with_limit(Some(1)));
+        let tie_tokens = Tokens::new(vec!["alpha".to_string()], indices[2].tokenizer().doc_type());
+        let tie_q = Arc::new(
+            prepare_bm25_query(&indices[2..=3], tie_tokens, &tie_params, None, None)
+                .await
+                .unwrap(),
+        );
+        let tie_floor = SharedScoreFloor::new(None);
+        let hi_hits = indices[3]
+            .bm25_search_prepared_documents_with_shared_floor(
+                tie_q.clone(),
+                tie_params.clone(),
+                Operator::Or,
+                pre_filter.clone(),
+                index_metrics.clone(),
+                None,
+                Some(tie_floor.shared_atomic()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tie_floor.load(), Some(hi_hits[0].score.0));
+        let lo_hits = indices[2]
+            .bm25_search_prepared_documents_with_shared_floor(
+                tie_q,
+                tie_params,
+                Operator::Or,
+                pre_filter.clone(),
+                index_metrics.clone(),
+                None,
+                Some(tie_floor.shared_atomic()),
+                None,
+            )
+            .await
+            .unwrap();
+        let lo_row = lo_hits[0].row_id;
+        assert_eq!(hi_hits[0].score.0.to_bits(), lo_hits[0].score.0.to_bits());
+        let merged = merge_segment_results(
+            vec![
+                std::future::ready(Ok((1, hi_hits))).boxed(),
+                std::future::ready(Ok((0, lo_hits))).boxed(),
+            ]
+            .into_iter(),
+            1,
+            false,
+            None,
+            Some(&tie_floor),
+            |d| d,
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged[0].row_id, lo_row);
+
+        // Non-finite caller floor must still return InvalidInput rather than skipping.
+        let params = Arc::new(FtsSearchParams::new().with_limit(Some(5)));
+        let tokens = Tokens::new(vec!["alpha".to_string()], indices[0].tokenizer().doc_type());
+        let query = Arc::new(
+            prepare_bm25_query(&indices[..2], tokens, &params, None, None)
+                .await
+                .unwrap(),
+        );
+        let prepared = Arc::new(PreparedMatch {
+            query,
+            params,
+            operator: Operator::Or,
+        });
+        assert!(matches!(
+            search_prepared_segments(
+                &indices[..2],
+                prepared,
+                pre_filter,
+                index_metrics,
+                Some(f32::NAN),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err(),
+            Error::InvalidInput { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn search_prepared_segments_prunes_cold_segments_before_io() {
+        use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+        use lance_index::prefilter::NoFilter;
+        use lance_index::scalar::inverted::prepare_bm25_query;
+
+        use crate::io::exec::fts::matches::PreparedMatch;
+        use crate::io::exec::utils::IndexMetrics;
+
+        // Ensure segment count always exceeds default parallelism so cold segments
+        // are deterministically queued behind the hot segments on any core count.
+        let total_segments = segment_parallelism(None) + 6;
+        let hot_start = total_segments - 2;
+        let make_docs = || -> Vec<Vec<String>> {
+            (0..total_segments)
+                .map(|seg| {
+                    let text = if seg >= hot_start {
+                        "alpha alpha alpha alpha alpha alpha"
+                    } else {
+                        "alpha filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler filler"
+                    };
+                    vec![text.to_string(); 48]
+                })
+                .collect()
+        };
+        let pre_filter: Arc<dyn PreFilter> = Arc::new(NoFilter);
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let index_metrics = Arc::new(IndexMetrics::new(&metrics_set, 0));
+        let metrics_dyn: Arc<dyn MetricsCollector> = index_metrics.clone();
+        let params = Arc::new(FtsSearchParams::new().with_limit(Some(5)));
+
+        async fn prepare(
+            indices: &[Arc<InvertedIndex>],
+            p: &Arc<FtsSearchParams>,
+        ) -> Arc<PreparedMatch> {
+            let tokens = Tokens::new(vec!["alpha".to_string()], indices[0].tokenizer().doc_type());
+            Arc::new(PreparedMatch {
+                query: Arc::new(
+                    prepare_bm25_query(indices, tokens, p, None, None)
+                        .await
+                        .unwrap(),
+                ),
+                params: p.clone(),
+                operator: Operator::Or,
+            })
+        }
+
+        let (ds, indices) =
+            build_multi_segment_fts_dataset("memory://fts_pre_io_pruning", make_docs()).await;
+        let prepared = prepare(&indices, &params).await;
+        let pruned = search_prepared_segments(
+            &indices,
+            prepared,
+            pre_filter.clone(),
+            index_metrics.clone(),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (_oracle_ds, oracle_indices) =
+            build_multi_segment_fts_dataset("memory://fts_pre_io_oracle", make_docs()).await;
+        let oracle_prepared = prepare(&oracle_indices, &params).await;
+        let oracle = oracle_search_segments(
+            &oracle_indices,
+            &oracle_prepared,
+            &pre_filter,
+            &metrics_dyn,
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(doc_keys(&pruned), doc_keys(&oracle));
+        let _ = ds;
+
+        // Isolate pre-I/O pruning from live WAND threshold sharing: with
+        // `limit = None` and a finite caller floor strictly between the cold
+        // segment upper bound and the hot segment score, both paths pass the
+        // exact same cutoff to WAND (`shared_threshold == None`), so fewer reads
+        // can only come from skipping cold segments before native search starts.
+        let floor_params = Arc::new(FtsSearchParams::new().with_limit(None));
+        let (iso_ds, iso_indices) =
+            build_multi_segment_fts_dataset("memory://fts_pre_io_isolated", make_docs()).await;
+        let iso_prepared = prepare(&iso_indices, &floor_params).await;
+        let cold_ub = iso_indices[0]
+            .cached_bm25_upper_bound(&iso_prepared.query, &floor_params, Operator::Or, None)
+            .await
+            .unwrap();
+        let hot_ub = iso_indices[hot_start]
+            .cached_bm25_upper_bound(&iso_prepared.query, &floor_params, Operator::Or, None)
+            .await
+            .unwrap();
+        assert!(
+            cold_ub < hot_ub,
+            "expected cold_ub ({cold_ub}) < hot_ub ({hot_ub})"
+        );
+        let caller_floor = (cold_ub + hot_ub) * 0.5;
+        assert!(cold_ub < caller_floor && caller_floor < hot_ub);
+
+        let _ = iso_ds.io_stats_incremental();
+        let iso_pruned = search_prepared_segments(
+            &iso_indices,
+            iso_prepared,
+            pre_filter.clone(),
+            index_metrics,
+            Some(caller_floor),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let iso_pruned_io = iso_ds.io_stats_incremental();
+
+        let (iso_oracle_ds, iso_oracle_indices) =
+            build_multi_segment_fts_dataset("memory://fts_pre_io_isolated_oracle", make_docs())
+                .await;
+        let iso_oracle_prepared = prepare(&iso_oracle_indices, &floor_params).await;
+        let _ = iso_oracle_ds.io_stats_incremental();
+        let iso_oracle = oracle_search_segments(
+            &iso_oracle_indices,
+            &iso_oracle_prepared,
+            &pre_filter,
+            &metrics_dyn,
+            Some(caller_floor),
+            None,
+        )
+        .await;
+        let iso_oracle_io = iso_oracle_ds.io_stats_incremental();
+
+        assert_eq!(doc_keys(&iso_pruned), doc_keys(&iso_oracle));
+        assert!(
+            !iso_pruned.is_empty(),
+            "expected hot segment hits above caller_floor ({caller_floor})"
+        );
+        assert!(
+            iso_pruned_io.read_iops < iso_oracle_io.read_iops,
+            "expected isolated pre-I/O pruning read_iops ({}) < unpruned ({})",
+            iso_pruned_io.read_iops,
+            iso_oracle_io.read_iops
+        );
     }
 }

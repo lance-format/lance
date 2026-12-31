@@ -22,6 +22,7 @@ use crate::format::{pb23, planar::sparse_values_from_execution};
 use arrow_array::{cast::AsArray, new_null_array};
 use arrow_buffer::ArrowNativeType;
 use arrow_data::transform::MutableArrayData;
+use lance_arrow::dictionary::trim_dictionaries;
 
 pub(in crate::encodings::logical::primitive) fn materialize_sparse_values(
     arrays: &[ArrayRef],
@@ -35,9 +36,10 @@ pub(in crate::encodings::logical::primitive) fn materialize_sparse_values(
 }
 
 fn gather_materialized_values(arrays: &[ArrayRef], positions: &LeafPositions) -> Result<ArrayRef> {
+    // A packed struct can hold a dictionary with entries no key addresses, which panics below.
     let data = arrays
         .iter()
-        .map(|array| array.to_data())
+        .map(|array| trim_dictionaries(array).to_data())
         .collect::<Vec<_>>();
     let mut selected = MutableArrayData::new(
         data.iter().collect(),
@@ -876,6 +878,7 @@ pub(in crate::encodings::logical::primitive) fn finalize_sparse_page(
 pub(in crate::encodings::logical::primitive) fn encode(
     ctx: &PrimitiveEncodeContext,
     arrays: Vec<ArrayRef>,
+    pre_encoded: Option<super::super::streaming_dict::PreEncodedPage>,
     plan: SparseStructuralPlan,
     constant: Option<Vec<u8>>,
     row_number: u64,
@@ -912,10 +915,15 @@ pub(in crate::encodings::logical::primitive) fn encode(
         }
     };
     // Avoid materializing wide tensor pages for a probe with too few valid rows.
-    let probe_vectors =
-        is_fsl && positions.len() >= PrimitiveStructuralEncoder::dictionary_min_values();
+    let probe_vectors = compression.allows_dictionary()
+        && is_fsl
+        && positions.len() >= PrimitiveStructuralEncoder::dictionary_min_values();
     let has_omitted_slots = positions.len() < plan.num_visible_items;
-    let data = if (wide_fixed && !probe_vectors) || scalar.is_some() || positions.is_empty() {
+    let data = if pre_encoded.is_some()
+        || (wide_fixed && !probe_vectors)
+        || scalar.is_some()
+        || positions.is_empty()
+    {
         None
     } else {
         let data = match build_block(&arrays, plan.num_visible_items) {
@@ -936,17 +944,22 @@ pub(in crate::encodings::logical::primitive) fn encode(
         }
     };
 
-    let dictionary = if let Some(data) = &data {
-        PrimitiveStructuralEncoder::try_dictionary_encode(
-            data,
-            &ctx.field,
-            DictionaryEncodingPolicy::Planar,
-            positions.len(),
-            &mut None,
-        )?
-    } else {
-        None
-    };
+    let dictionary =
+        if let Some(super::super::streaming_dict::PreEncodedPage::Dictionary(pre)) = pre_encoded {
+            Some((pre.indices, pre.dictionary))
+        } else if compression.allows_dictionary()
+            && let Some(data) = &data
+        {
+            PrimitiveStructuralEncoder::try_dictionary_encode(
+                data,
+                &ctx.field,
+                DictionaryEncodingPolicy::Planar,
+                positions.len(),
+                &mut None,
+            )?
+        } else {
+            None
+        };
     let (values, mut buffers) = if positions.is_empty()
         || matches!(ctx.field.data_type(), DataType::Struct(fields) if fields.is_empty())
     {
@@ -1067,15 +1080,18 @@ pub(in crate::encodings::logical::primitive) fn encode(
         let encoded = if let Some(list_page) = list_page {
             list_page
         } else if dictionary.is_some() || flat_is_chunked {
-            let data = data.ok_or_else(|| Error::internal("Chunked planar values are missing"))?;
             let (data, dictionary) = if let Some((indices, dictionary)) = dictionary {
                 (indices, Some(dictionary))
-            } else if let DataBlock::Dictionary(dictionary) = data {
-                let (mut indices, values) = dictionary.into_parts();
-                indices.compute_stat();
-                (indices, Some(values))
             } else {
-                (data, None)
+                let data =
+                    data.ok_or_else(|| Error::internal("Chunked planar values are missing"))?;
+                if let DataBlock::Dictionary(dictionary) = data {
+                    let (mut indices, values) = dictionary.into_parts();
+                    indices.compute_stat();
+                    (indices, Some(values))
+                } else {
+                    (data, None)
+                }
             };
             let data = if data.num_values() == positions.len() {
                 data
@@ -2666,6 +2682,22 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    #[test]
+    fn gathers_a_packed_struct_of_a_dictionary_with_more_entries_than_its_keys_address() {
+        let entries = StringArray::from_iter_values((0..130).map(|i| format!("tag-{i}")));
+        let tags = DictionaryArray::new(Int8Array::from(vec![0, 1]), Arc::new(entries));
+        let field = ArrowField::new("tag", tags.data_type().clone(), true);
+        let array: ArrayRef = Arc::new(arrow_array::StructArray::new(
+            vec![field].into(),
+            vec![Arc::new(tags)],
+            None,
+        ));
+
+        let all = LeafPositions::Set(SparsePositionPlan::all(2));
+        let gathered = gather_materialized_values(std::slice::from_ref(&array), &all).unwrap();
+        assert_eq!(gathered.as_ref(), array.as_ref());
+    }
+
     #[derive(Debug)]
     struct RecordingIo {
         data: Bytes,
@@ -2714,7 +2746,7 @@ mod tests {
             Field::try_from(&ArrowField::new("values", array.data_type().clone(), true)).unwrap();
         let ctx = PrimitiveEncodeContext {
             column_idx: 0,
-            field: field.clone(),
+            field: Arc::new(field.clone()),
             encoding_metadata: Arc::new(HashMap::new()),
             is_simple_validity: true,
             has_repdef_info: true,
@@ -2726,6 +2758,7 @@ mod tests {
         let PrimitiveEncodeAttempt::Encoded(encoded) = encode(
             &ctx,
             vec![array],
+            None,
             plan,
             None,
             0,

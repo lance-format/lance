@@ -19,10 +19,13 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -78,6 +81,7 @@ public class FullTextQueryTest {
     assertEquals("exact match", q.getQueryText());
     assertEquals("content", q.getColumn());
     assertEquals(0, q.getSlop());
+    assertFalse(q.isAllowTextFallback());
     assertEquals(Optional.empty(), q.getDocumentGranularity());
   }
 
@@ -249,6 +253,14 @@ public class FullTextQueryTest {
     FullTextQuery a = FullTextQuery.phrase("hello world", "body", 1);
     FullTextQuery b = FullTextQuery.phrase("hello world", "body", 2);
     assertFalse(a.equals(b), "PhraseQuery instances with different slop must not be equal");
+  }
+
+  @Test
+  void testPhraseQueryAllowTextFallback() {
+    FullTextQuery a = FullTextQuery.phrase("hello world", "body", 1, true);
+    assertTrue(((FullTextQuery.PhraseQuery) a).isAllowTextFallback());
+    assertEquals(a, FullTextQuery.phrase("hello world", "body", 1, true));
+    assertFalse(a.equals(FullTextQuery.phrase("hello world", "body", 1)));
   }
 
   @Test
@@ -433,5 +445,26 @@ public class FullTextQueryTest {
     assertFalse(
         match.equals(phrase),
         "MatchQuery and PhraseQuery must not be equal even with same text/column");
+  }
+
+  @Test
+  void testCompoundQueryEqualsAndHashCode() {
+    var m1 = FullTextQuery.match("a", "b");
+    var m2 = FullTextQuery.match("a", "b");
+    var c1 = new FullTextQuery.BooleanClause(FullTextQuery.Occur.MUST, m1);
+    var c2 = new FullTextQuery.BooleanClause(FullTextQuery.Occur.MUST, m2);
+    var c3 = new FullTextQuery.BooleanClause(FullTextQuery.Occur.SHOULD, m1);
+    var b1 = FullTextQuery.boost(m1, m2, 0.5f);
+    var b2 = FullTextQuery.boost(m2, m1, 0.5f);
+    var b3 = FullTextQuery.boost(m1, m2, 0.2f);
+    var q1 = FullTextQuery.booleanQuery(List.of(c1));
+    var q2 = FullTextQuery.booleanQuery(List.of(c2));
+    var q3 = FullTextQuery.booleanQuery(List.of(c3));
+    for (Object[] p : new Object[][] {{c1, c2, c3}, {b1, b2, b3}, {q1, q2, q3}}) {
+      assertEquals(p[0], p[1]);
+      assertEquals(p[0].hashCode(), p[1].hashCode());
+      assertTrue(new HashSet<>(List.of(p[0])).contains(p[1]));
+      assertNotEquals(p[0], p[2]);
+    }
   }
 }

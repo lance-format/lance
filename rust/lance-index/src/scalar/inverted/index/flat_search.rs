@@ -1393,11 +1393,50 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     doc_col: String,
     query: String,
     doc_tokenizer: Box<dyn LanceTokenizer>,
+    query_tokenizer: Box<dyn LanceTokenizer>,
+    indexed_segments: &[Arc<InvertedIndex>],
+    base_scorer: Option<MemBM25Scorer>,
+    options: FlatBm25SearchOptions,
+    fuzzy: FlatBm25FuzzyOptions,
+) -> DataFusionResult<(
+    SendableRecordBatchStream,
+    MemBM25Scorer,
+    Option<Arc<PreparedBm25Query>>,
+)> {
+    flat_bm25_search_stream_with_fuzzy_scorer_and_emit_mask(
+        input,
+        doc_col,
+        query,
+        doc_tokenizer,
+        query_tokenizer,
+        indexed_segments,
+        base_scorer,
+        options,
+        fuzzy,
+        None,
+    )
+    .await
+}
+
+/// Workspace-internal entry point for [`flat_bm25_search_stream_with_fuzzy_and_scorer`]
+/// that also accepts an optional `emit_mask`.
+///
+/// Every live row in `input` still contributes to corpus-wide BM25 statistics
+/// and fuzzy vocabulary expansion, while only rows selected by `emit_mask`
+/// are retained in memory and emitted for scoring.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn flat_bm25_search_stream_with_fuzzy_scorer_and_emit_mask(
+    input: SendableRecordBatchStream,
+    doc_col: String,
+    query: String,
+    doc_tokenizer: Box<dyn LanceTokenizer>,
     mut query_tokenizer: Box<dyn LanceTokenizer>,
     indexed_segments: &[Arc<InvertedIndex>],
     base_scorer: Option<MemBM25Scorer>,
     options: FlatBm25SearchOptions,
     fuzzy: FlatBm25FuzzyOptions,
+    emit_mask: Option<Arc<RowAddrMask>>,
 ) -> DataFusionResult<(
     SendableRecordBatchStream,
     MemBM25Scorer,
@@ -1447,6 +1486,45 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                     .to_string(),
             ));
         }
+        let input = if let Some(emit_mask) = emit_mask {
+            let filter_schema = input_schema.clone();
+            let filter_elapsed = elapsed_compute.clone();
+            let filtered = input.try_filter_map(move |batch| {
+                let emit_mask = emit_mask.clone();
+                let filter_elapsed = filter_elapsed.clone();
+                async move {
+                    let start = std::time::Instant::now();
+                    let out = if batch.num_rows() == 0 {
+                        None
+                    } else {
+                        let row_ids =
+                            batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
+                        let keep = BooleanArray::from_iter(
+                            row_ids
+                                .values()
+                                .iter()
+                                .map(|row_id| emit_mask.selected(*row_id)),
+                        );
+                        let true_count = keep.true_count();
+                        if true_count == 0 {
+                            None
+                        } else if true_count == batch.num_rows() {
+                            Some(batch)
+                        } else {
+                            Some(arrow::compute::filter_record_batch(&batch, &keep)?)
+                        }
+                    };
+                    if let Some(t) = &filter_elapsed {
+                        t.add_duration(start.elapsed());
+                    }
+                    Ok::<_, datafusion_common::DataFusionError>(out)
+                }
+            });
+            Box::pin(RecordBatchStreamAdapter::new(filter_schema, filtered))
+                as SendableRecordBatchStream
+        } else {
+            input
+        };
         const ACCUMULATE_BYTES: usize = 256 * 1024;
         const SLICE_BYTES: usize = 512 * 1024;
         let chunked = lance_arrow::stream::rechunk_stream_by_size(
@@ -1497,13 +1575,14 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
 
     // 2. Exact flat search: delegate straight to the existing fast path.
     if !uses_fuzzy_expansion(fuzzy.fuzziness) && !fuzzy.last_as_prefix {
-        let (stream, scorer) = flat_bm25_search_stream_with_options_and_scorer(
+        let (stream, scorer) = flat_bm25_search_stream_with_options_scorer_and_emit_mask(
             input,
             doc_col,
             query,
             doc_tokenizer,
             base_scorer,
             options,
+            emit_mask,
         )
         .await?;
         return Ok((stream, scorer, None));
@@ -1603,6 +1682,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
             .map(move |batch| {
                 let mut tokenizer = doc_tokenizer.box_clone();
                 let group_automatons = group_automatons.clone();
+                let emit_mask = emit_mask.clone();
                 let elapsed_compute = elapsed_compute.clone();
                 spawn_cpu(move || {
                     let start = std::time::Instant::now();
@@ -1680,21 +1760,31 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                                 accum.doc_count += 1;
                                 accum.total_tokens += all_tokens;
                                 if !doc_term_freqs.is_empty() {
-                                    let mut term_freqs = Vec::with_capacity(doc_term_freqs.len());
+                                    let retain_doc =
+                                        emit_mask.as_ref().is_none_or(|mask| mask.selected(row_id));
+                                    let mut term_freqs = if retain_doc {
+                                        Vec::with_capacity(doc_term_freqs.len())
+                                    } else {
+                                        Vec::new()
+                                    };
                                     for (term, freq) in doc_term_freqs.drain() {
                                         *accum.term_df.entry(term.clone()).or_insert(0) += 1;
-                                        term_freqs.push((term, freq));
+                                        if retain_doc {
+                                            term_freqs.push((term, freq));
+                                        }
                                     }
-                                    let doc_indices = input_doc_indices
-                                        .iter()
-                                        .map(|col| col.value(row_index))
-                                        .collect();
-                                    accum.matched_docs.push(FuzzyMatchedDoc {
-                                        row_id,
-                                        doc_indices,
-                                        all_tokens,
-                                        term_freqs,
-                                    });
+                                    if retain_doc {
+                                        let doc_indices = input_doc_indices
+                                            .iter()
+                                            .map(|col| col.value(row_index))
+                                            .collect();
+                                        accum.matched_docs.push(FuzzyMatchedDoc {
+                                            row_id,
+                                            doc_indices,
+                                            all_tokens,
+                                            term_freqs,
+                                        });
+                                    }
                                 }
                             } else {
                                 doc_term_freqs.clear();
@@ -1847,7 +1937,12 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     if !indexed_segments.is_empty() && base_scorer.is_none() {
         let io_parallelism = indexed_segments
             .iter()
-            .map(|segment| segment.store.io_parallelism().max(1))
+            .map(|segment| {
+                segment
+                    .store_ref()
+                    .map_or(1, |store| store.io_parallelism())
+                    .max(1)
+            })
             .min()
             .unwrap_or(1)
             .min(tokio::sync::Semaphore::MAX_PERMITS);
@@ -1998,6 +2093,27 @@ pub async fn flat_bm25_search_stream_with_options_and_scorer(
     base_scorer: Option<MemBM25Scorer>,
     options: FlatBm25SearchOptions,
 ) -> DataFusionResult<(SendableRecordBatchStream, MemBM25Scorer)> {
+    flat_bm25_search_stream_with_options_scorer_and_emit_mask(
+        input,
+        doc_col,
+        query,
+        tokenizer,
+        base_scorer,
+        options,
+        None,
+    )
+    .await
+}
+
+async fn flat_bm25_search_stream_with_options_scorer_and_emit_mask(
+    input: SendableRecordBatchStream,
+    doc_col: String,
+    query: String,
+    tokenizer: Box<dyn LanceTokenizer>,
+    base_scorer: Option<MemBM25Scorer>,
+    options: FlatBm25SearchOptions,
+    emit_mask: Option<Arc<RowAddrMask>>,
+) -> DataFusionResult<(SendableRecordBatchStream, MemBM25Scorer)> {
     let FlatBm25SearchOptions {
         target_batch_size,
         elapsed_compute,
@@ -2098,13 +2214,20 @@ pub async fn flat_bm25_search_stream_with_options_and_scorer(
                     .map(|column| column.as_boolean())
             })
             .transpose()?;
+        let row_ids = emit_mask
+            .as_ref()
+            .map(|_| batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>());
         let matches = BooleanArray::from_iter(
             counts
                 .values()
                 .chunks_exact(query_tokens.len())
                 .enumerate()
                 .map(|(row, counts)| {
-                    counts.iter().any(|count| *count > 0)
+                    emit_mask
+                        .as_ref()
+                        .zip(row_ids)
+                        .is_none_or(|(mask, ids)| mask.selected(ids.value(row)))
+                        && counts.iter().any(|count| *count > 0)
                         && (operator != Operator::And
                             || query_groups
                                 .iter()
@@ -2112,8 +2235,8 @@ pub async fn flat_bm25_search_stream_with_options_and_scorer(
                         && phrase_matches.is_none_or(|matches| matches.value(row))
                 }),
         );
-        let batch = arrow::compute::filter_record_batch(&batch, &matches)?;
-        if batch.num_rows() > 0 {
+        if matches.true_count() > 0 {
+            let batch = arrow::compute::filter_record_batch(&batch, &matches)?;
             retained_bytes += batch.get_array_memory_size() as u64;
             if retained_bytes > BYTES_ACCUMULATED_WARNING_THRESHOLD && !warned {
                 tracing::warn!(

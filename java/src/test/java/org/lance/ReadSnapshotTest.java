@@ -60,6 +60,27 @@ public class ReadSnapshotTest {
     allocator.close();
   }
 
+  @Test
+  void deleteOnlyInspectedBranchGeneration() {
+    try (Dataset main = createTable(false)) {
+      Branch before;
+      try (Dataset old = createBranchWithRows(main, 2)) {
+        before = main.branches().list().get(0);
+        main.branches().deleteIfMatches(before);
+      }
+      try (Dataset replacement = createBranchWithRows(main, 3)) {
+        RuntimeException error =
+            assertThrows(RuntimeException.class, () -> main.branches().deleteIfMatches(before));
+        assertMessageContains(error, "branch x no longer matches");
+        try (Dataset fresh = main.checkout(Ref.ofBranch("x"))) {
+          assertEquals(replacement.countRows(), fresh.countRows());
+        }
+      }
+      main.branches().deleteIfMatches(main.branches().list().get(0));
+      assertTrue(main.branches().list().isEmpty());
+    }
+  }
+
   // https://github.com/lance-format/lance/issues/12957
   @ParameterizedTest
   @CsvSource({"false, false", "true, false", "false, true", "true, true"})

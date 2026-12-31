@@ -3,12 +3,13 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::{FutureExt, TryFutureExt, future::Either};
 use lance_core::memory::{OperationScope, StageReporter};
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
+use tokio::time::Instant;
 
 /// Reload a write operation's snapshot before retrying a conflict.
 pub trait RetrySnapshot: Clone {
@@ -24,7 +25,8 @@ impl RetrySnapshot for crate::Table {
 
 /// Wall-clock budget for conflict retry backoff when callers do not override it.
 /// It starts once the commit has caught up with the versions committed since
-/// its read version, so how far behind the writer started does not count.
+/// its read version, so how far behind the writer started does not count. The
+/// retries share it equally, so that none is left over when it ends.
 pub const DEFAULT_COMMIT_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Env var overriding [`DEFAULT_COMMIT_RETRY_TIMEOUT`] process-wide, in
@@ -197,7 +199,10 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
                     backoff = backoff.with_unit(slot_backoff_unit(start.elapsed()));
                 }
 
-                let sleep_fut = tokio::time::sleep(backoff.next_backoff());
+                let sleep_fut = tokio::time::sleep(backoff.next_backoff_within(
+                    config.retry_timeout.saturating_sub(start.elapsed()),
+                    config.max_retries - backoff.attempt(),
+                ));
                 let sleep_fut =
                     maybe_timeout(backoff.attempt(), start, config.retry_timeout, sleep_fut);
                 sleep_fut.await?;
@@ -332,25 +337,27 @@ mod tests {
     #[derive(Clone, Default)]
     struct ConflictingWrite {
         executions: Arc<AtomicUsize>,
+        latency: Duration,
     }
 
-    impl RetryExecutor<Refresh> for ConflictingWrite {
+    impl<S: RetrySnapshot + Send + Sync> RetryExecutor<S> for ConflictingWrite {
         type Data = ();
         type Result = ();
 
         async fn execute_impl(&self) -> Result<()> {
             self.executions.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
             Ok(())
         }
 
-        async fn commit(&self, _: Arc<Refresh>, _: ()) -> Result<()> {
+        async fn commit(&self, _: Arc<S>, _: ()) -> Result<()> {
             Err(Error::retryable_commit_conflict_source(
                 2,
                 "another writer committed".into(),
             ))
         }
 
-        fn update_dataset(&mut self, _: Arc<Refresh>) {}
+        fn update_dataset(&mut self, _: Arc<S>) {}
     }
 
     #[rstest::rstest]
@@ -384,5 +391,23 @@ mod tests {
         }
         assert_eq!(snapshot.calls.load(Ordering::SeqCst), 1);
         assert_eq!(write.executions.load(Ordering::SeqCst), 1);
+    }
+
+    /// Waits that double until the deadline would leave most retries unused.
+    #[tokio::test(start_paused = true)]
+    async fn every_retry_gets_a_share_of_the_time() {
+        let write = ConflictingWrite {
+            latency: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let config = RetryConfig::default();
+        let err = execute_with_retry(write.clone(), Arc::new(Snapshot(1)), config.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Attempted 10 retries"), "{err}");
+        assert_eq!(
+            write.executions.load(Ordering::SeqCst),
+            config.max_retries as usize + 1
+        );
     }
 }

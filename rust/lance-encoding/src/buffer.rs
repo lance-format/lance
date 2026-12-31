@@ -271,17 +271,22 @@ impl LanceBuffer {
     ///
     /// Unlike concat_into_one this "zips" the buffers, interleaving the values
     pub fn zip_into_one(buffers: Vec<(Self, u64)>, num_values: u64) -> Result<Self> {
-        let bytes_per_value = buffers.iter().map(|(_, bits_per_value)| {
-            if bits_per_value % 8 == 0 {
-                Ok(bits_per_value / 8)
-            } else {
-                Err(Error::invalid_input_source(format!("LanceBuffer::zip_into_one only supports full-byte buffers currently and received a buffer with {} bits per value", bits_per_value).into()))
+        for (_, bits_per_value) in &buffers {
+            if bits_per_value % 8 != 0 {
+                return Err(Error::invalid_input_source(
+                    format!(
+                        "LanceBuffer::zip_into_one only supports full-byte buffers currently \
+                         and received a buffer with {} bits per value",
+                        bits_per_value
+                    )
+                    .into(),
+                ));
             }
-        }).collect::<Result<Vec<_>>>()?;
-        // The copy loop below reads `num_values` values from every buffer through raw pointers.
-        for (index, ((buffer, _), bytes_per_value)) in
-            buffers.iter().zip(&bytes_per_value).enumerate()
-        {
+        }
+        // The copy loops below read `num_values` values from every buffer through raw pointers.
+        let mut row_bytes = Some(0_u64);
+        for (index, (buffer, bits_per_value)) in buffers.iter().enumerate() {
+            let bytes_per_value = bits_per_value / 8;
             if bytes_per_value
                 .checked_mul(num_values)
                 .is_none_or(|needed| needed > buffer.len() as u64)
@@ -292,10 +297,9 @@ impl LanceBuffer {
                     buffer.len()
                 )));
             }
+            row_bytes = row_bytes.and_then(|acc| acc.checked_add(bytes_per_value));
         }
-        let total_bytes = bytes_per_value
-            .iter()
-            .try_fold(0_u64, |row_bytes, bytes| row_bytes.checked_add(*bytes))
+        let total_bytes = row_bytes
             .and_then(|row_bytes| row_bytes.checked_mul(num_values))
             .and_then(|total_bytes| usize::try_from(total_bytes).ok())
             .ok_or_else(|| {
@@ -305,26 +309,114 @@ impl LanceBuffer {
                 ))
             })?;
 
-        let mut zipped = vec![0_u8; total_bytes];
-        let mut buffer_ptrs = buffers
-            .iter()
-            .zip(bytes_per_value)
-            .map(|((buffer, _), bytes_per_value)| (buffer.as_ptr(), bytes_per_value as usize))
-            .collect::<Vec<_>>();
+        if total_bytes == 0 {
+            return Ok(Self::empty());
+        }
 
-        let mut zipped_ptr = zipped.as_mut_ptr();
-        // SAFETY: `zipped` is a fresh allocation of exactly `num_values` rows, each holding one
-        // value of every buffer, which is what the loop writes, and every source holds at least
-        // the `num_values` values the loop reads from it (checked above).
+        if buffers.len() == 1 {
+            let (buffer, _) = buffers.into_iter().next().unwrap();
+            return Ok(buffer.slice_with_length(0, total_bytes));
+        }
+
+        // Since `total_bytes > 0`, `num_values` fits in `usize`.
+        let num_values_usize = num_values as usize;
+        let mut zipped = Vec::<u8>::with_capacity(total_bytes);
+        let dst = zipped.as_mut_ptr();
+
+        // SAFETY: `zipped` is a fresh allocation with capacity `total_bytes = row_bytes *
+        // num_values`, so it cannot overlap any input buffer. Every source buffer was checked
+        // above to hold at least `num_values * bytes_per_value` bytes. Each branch below writes
+        // every byte in `0..total_bytes` exactly once before `set_len(total_bytes)`.
         unsafe {
-            let end = zipped_ptr.add(total_bytes);
-            while zipped_ptr < end {
-                for (buf, bytes_per_value) in buffer_ptrs.iter_mut() {
-                    std::ptr::copy_nonoverlapping(*buf, zipped_ptr, *bytes_per_value);
-                    zipped_ptr = zipped_ptr.add(*bytes_per_value);
-                    *buf = buf.add(*bytes_per_value);
-                }
+            match buffers.as_slice() {
+                [(b0, w0), (b1, w1)] => match (*w0 / 8, *w1 / 8) {
+                    (1, 1) => zip_two::<1, 1>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (1, 2) => zip_two::<1, 2>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (1, 4) => zip_two::<1, 4>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (1, 8) => zip_two::<1, 8>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (2, 1) => zip_two::<2, 1>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (2, 2) => zip_two::<2, 2>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (2, 4) => zip_two::<2, 4>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (2, 8) => zip_two::<2, 8>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (4, 1) => zip_two::<4, 1>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (4, 2) => zip_two::<4, 2>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (4, 4) => zip_two::<4, 4>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (4, 8) => zip_two::<4, 8>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (8, 1) => zip_two::<8, 1>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (8, 2) => zip_two::<8, 2>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (8, 4) => zip_two::<8, 4>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    (8, 8) => zip_two::<8, 8>(b0.as_ptr(), b1.as_ptr(), dst, num_values_usize),
+                    _ => zip_generic(&buffers, dst, num_values_usize),
+                },
+                [(b0, w0), (b1, w1), (b2, w2)] => match (*w0 / 8, *w1 / 8, *w2 / 8) {
+                    (1, 1, 1) => zip_three::<1, 1, 1>(
+                        b0.as_ptr(),
+                        b1.as_ptr(),
+                        b2.as_ptr(),
+                        dst,
+                        num_values_usize,
+                    ),
+                    (1, 2, 4) => zip_three::<1, 2, 4>(
+                        b0.as_ptr(),
+                        b1.as_ptr(),
+                        b2.as_ptr(),
+                        dst,
+                        num_values_usize,
+                    ),
+                    (1, 4, 4) => zip_three::<1, 4, 4>(
+                        b0.as_ptr(),
+                        b1.as_ptr(),
+                        b2.as_ptr(),
+                        dst,
+                        num_values_usize,
+                    ),
+                    (2, 2, 2) => zip_three::<2, 2, 2>(
+                        b0.as_ptr(),
+                        b1.as_ptr(),
+                        b2.as_ptr(),
+                        dst,
+                        num_values_usize,
+                    ),
+                    (2, 2, 4) => zip_three::<2, 2, 4>(
+                        b0.as_ptr(),
+                        b1.as_ptr(),
+                        b2.as_ptr(),
+                        dst,
+                        num_values_usize,
+                    ),
+                    (2, 4, 4) => zip_three::<2, 4, 4>(
+                        b0.as_ptr(),
+                        b1.as_ptr(),
+                        b2.as_ptr(),
+                        dst,
+                        num_values_usize,
+                    ),
+                    (4, 4, 4) => zip_three::<4, 4, 4>(
+                        b0.as_ptr(),
+                        b1.as_ptr(),
+                        b2.as_ptr(),
+                        dst,
+                        num_values_usize,
+                    ),
+                    (4, 4, 8) => zip_three::<4, 4, 8>(
+                        b0.as_ptr(),
+                        b1.as_ptr(),
+                        b2.as_ptr(),
+                        dst,
+                        num_values_usize,
+                    ),
+                    (8, 8, 8) => zip_three::<8, 8, 8>(
+                        b0.as_ptr(),
+                        b1.as_ptr(),
+                        b2.as_ptr(),
+                        dst,
+                        num_values_usize,
+                    ),
+                    _ => zip_generic(&buffers, dst, num_values_usize),
+                },
+                _ => zip_generic(&buffers, dst, num_values_usize),
             }
+            zipped.set_len(total_bytes);
         }
 
         Ok(Self::from(Buffer::from_vec(zipped)))
@@ -383,6 +475,88 @@ impl LanceBuffer {
     /// Get a pointer to the underlying data
     pub fn as_ptr(&self) -> *const u8 {
         self.0.as_ptr()
+    }
+}
+
+/// Copies `num_values` interleaved rows from two fixed-width source buffers into `dst`.
+///
+/// # Safety
+/// - `a` must be valid for reads of `num_values * A` bytes.
+/// - `b` must be valid for reads of `num_values * B` bytes.
+/// - `dst` must be valid for writes of `num_values * (A + B)` bytes and must not overlap `a` or `b`.
+/// - `num_values * (A + B)` must not overflow `usize`.
+unsafe fn zip_two<const A: usize, const B: usize>(
+    mut a: *const u8,
+    mut b: *const u8,
+    mut dst: *mut u8,
+    num_values: usize,
+) {
+    for _ in 0..num_values {
+        // SAFETY: caller guarantees `a`, `b`, and `dst` are non-overlapping and large enough for
+        // `num_values` rows of widths `A`, `B`, and `A + B`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(a, dst, A);
+            std::ptr::copy_nonoverlapping(b, dst.add(A), B);
+            a = a.add(A);
+            b = b.add(B);
+            dst = dst.add(A + B);
+        }
+    }
+}
+
+/// Copies `num_values` interleaved rows from three fixed-width source buffers into `dst`.
+///
+/// # Safety
+/// - `a`, `b`, and `c` must be valid for reads of `num_values * A`, `num_values * B`, and
+///   `num_values * C` bytes respectively.
+/// - `dst` must be valid for writes of `num_values * (A + B + C)` bytes and must not overlap
+///   `a`, `b`, or `c`.
+/// - `num_values * (A + B + C)` must not overflow `usize`.
+unsafe fn zip_three<const A: usize, const B: usize, const C: usize>(
+    mut a: *const u8,
+    mut b: *const u8,
+    mut c: *const u8,
+    mut dst: *mut u8,
+    num_values: usize,
+) {
+    for _ in 0..num_values {
+        // SAFETY: caller guarantees `a`, `b`, `c`, and `dst` are non-overlapping and large enough
+        // for `num_values` rows of widths `A`, `B`, `C`, and `A + B + C`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(a, dst, A);
+            std::ptr::copy_nonoverlapping(b, dst.add(A), B);
+            std::ptr::copy_nonoverlapping(c, dst.add(A + B), C);
+            a = a.add(A);
+            b = b.add(B);
+            c = c.add(C);
+            dst = dst.add(A + B + C);
+        }
+    }
+}
+
+/// Copies `num_values` interleaved rows from arbitrary full-byte source buffers into `dst`.
+///
+/// # Safety
+/// - Every `bits_per_value` must be a multiple of 8.
+/// - Every buffer must hold at least `num_values * (bits_per_value / 8)` bytes.
+/// - `dst` must be valid for writes of `num_values * sum(bits_per_value / 8)` bytes and must not
+///   overlap any source buffer.
+unsafe fn zip_generic(buffers: &[(LanceBuffer, u64)], mut dst: *mut u8, num_values: usize) {
+    let mut buffer_ptrs = buffers
+        .iter()
+        .map(|(buffer, bits_per_value)| (buffer.as_ptr(), (*bits_per_value / 8) as usize))
+        .collect::<Vec<_>>();
+
+    for _ in 0..num_values {
+        for (buf, bytes_per_value) in &mut buffer_ptrs {
+            // SAFETY: caller guarantees every source buffer holds at least `num_values` values and
+            // `dst` is non-overlapping with space for all `num_values` interleaved rows.
+            unsafe {
+                std::ptr::copy_nonoverlapping(*buf, dst, *bytes_per_value);
+                dst = dst.add(*bytes_per_value);
+                *buf = buf.add(*bytes_per_value);
+            }
+        }
     }
 }
 
@@ -568,6 +742,183 @@ mod tests {
                 .to_string()
                 .contains("buffer 1 has 4 bytes, too few for 3 values of 2 bytes"),
             "unexpected message: {error}"
+        );
+    }
+
+    fn reference_zip(buffers: &[(Vec<u8>, u64)], num_values: usize) -> Vec<u8> {
+        let widths: Vec<usize> = buffers.iter().map(|(_, b)| (*b / 8) as usize).collect();
+        let row_bytes: usize = widths.iter().sum();
+        let mut out = Vec::with_capacity(row_bytes * num_values);
+        for row in 0..num_values {
+            for ((data, _), &w) in buffers.iter().zip(&widths) {
+                out.extend_from_slice(&data[row * w..(row + 1) * w]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_zip_matches_reference_across_widths() {
+        let num_values = 17_usize;
+        let make_buf = |seed: u8, width: usize, offset: usize| -> (Vec<u8>, LanceBuffer) {
+            let len = num_values * width;
+            let raw: Vec<u8> = (0..(len + offset))
+                .map(|i| seed.wrapping_mul(31).wrapping_add(i as u8))
+                .collect();
+            let expected = raw[offset..offset + len].to_vec();
+            let buf = LanceBuffer::from(raw).slice_with_length(offset, len);
+            (expected, buf)
+        };
+
+        // All specialized 2-buffer width combinations (including unaligned slices at offset 1).
+        let widths2 = [1_usize, 2, 4, 8];
+        for &a in &widths2 {
+            for &b in &widths2 {
+                let (data_a, buf_a) = make_buf(a as u8, a, 1);
+                let (data_b, buf_b) = make_buf(b as u8 + 10, b, 1);
+                let zipped = LanceBuffer::zip_into_one(
+                    vec![(buf_a, (a * 8) as u64), (buf_b, (b * 8) as u64)],
+                    num_values as u64,
+                )
+                .unwrap();
+                let expected = reference_zip(
+                    &[(data_a, (a * 8) as u64), (data_b, (b * 8) as u64)],
+                    num_values,
+                );
+                assert_eq!(
+                    zipped.as_ref(),
+                    expected.as_slice(),
+                    "mismatch for ({a}, {b})"
+                );
+            }
+        }
+
+        // Specialized and fallback 3-buffer combinations.
+        let triples = [
+            (1, 1, 1),
+            (1, 2, 4),
+            (1, 4, 4),
+            (2, 2, 2),
+            (2, 2, 4),
+            (2, 4, 4),
+            (4, 4, 4),
+            (4, 4, 8),
+            (8, 8, 8),
+            (3, 5, 7),
+            (1, 3, 2),
+            (0, 2, 4),
+        ];
+        for (a, b, c) in triples {
+            let (data_a, buf_a) = make_buf(1, a, 1);
+            let (data_b, buf_b) = make_buf(2, b, 1);
+            let (data_c, buf_c) = make_buf(3, c, 1);
+            let zipped = LanceBuffer::zip_into_one(
+                vec![
+                    (buf_a, (a * 8) as u64),
+                    (buf_b, (b * 8) as u64),
+                    (buf_c, (c * 8) as u64),
+                ],
+                num_values as u64,
+            )
+            .unwrap();
+            let expected = reference_zip(
+                &[
+                    (data_a, (a * 8) as u64),
+                    (data_b, (b * 8) as u64),
+                    (data_c, (c * 8) as u64),
+                ],
+                num_values,
+            );
+            assert_eq!(
+                zipped.as_ref(),
+                expected.as_slice(),
+                "mismatch for ({a}, {b}, {c})"
+            );
+        }
+
+        // 4+ buffer fallback with mixed odd and even widths.
+        let widths4 = [1_usize, 3, 4, 5];
+        let mut ref_in = Vec::new();
+        let mut zip_in = Vec::new();
+        for (i, &w) in widths4.iter().enumerate() {
+            let (d, b) = make_buf(i as u8 + 7, w, 1);
+            ref_in.push((d, (w * 8) as u64));
+            zip_in.push((b, (w * 8) as u64));
+        }
+        let zipped = LanceBuffer::zip_into_one(zip_in, num_values as u64).unwrap();
+        assert_eq!(
+            zipped.as_ref(),
+            reference_zip(&ref_in, num_values).as_slice()
+        );
+    }
+
+    #[test]
+    fn test_zip_edge_and_error_cases() {
+        // Empty buffers list.
+        assert_eq!(
+            LanceBuffer::zip_into_one(vec![], 0).unwrap(),
+            LanceBuffer::empty()
+        );
+        assert_eq!(
+            LanceBuffer::zip_into_one(vec![], 10).unwrap(),
+            LanceBuffer::empty()
+        );
+
+        // num_values == 0 with non-empty buffer list (including empty source buffers).
+        assert_eq!(
+            LanceBuffer::zip_into_one(
+                vec![(LanceBuffer::empty(), 16), (LanceBuffer::empty(), 32)],
+                0
+            )
+            .unwrap(),
+            LanceBuffer::empty()
+        );
+
+        // All buffers have bits_per_value == 0.
+        assert_eq!(
+            LanceBuffer::zip_into_one(
+                vec![(LanceBuffer::empty(), 0), (LanceBuffer::empty(), 0)],
+                5
+            )
+            .unwrap(),
+            LanceBuffer::empty()
+        );
+
+        // Single buffer: exact length and oversized buffer are truncated to num_values * width.
+        let single = LanceBuffer::from(vec![10_u8, 20, 30, 40]);
+        assert_eq!(
+            LanceBuffer::zip_into_one(vec![(single.clone(), 16)], 2)
+                .unwrap()
+                .as_ref(),
+            &[10, 20, 30, 40]
+        );
+        assert_eq!(
+            LanceBuffer::zip_into_one(vec![(single, 16)], 1)
+                .unwrap()
+                .as_ref(),
+            &[10, 20]
+        );
+
+        // Non-byte-aligned bits_per_value error takes precedence over short buffer error.
+        let err = LanceBuffer::zip_into_one(
+            vec![(LanceBuffer::empty(), 8), (LanceBuffer::empty(), 12)],
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains("only supports full-byte buffers currently and received a buffer with 12 bits per value"),
+            "unexpected message: {err}"
+        );
+
+        // Overflow in `bytes_per_value * num_values` is reported as a short buffer error.
+        let err =
+            LanceBuffer::zip_into_one(vec![(LanceBuffer::empty(), u64::MAX - 7)], 2).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string().contains("too few for 2 values"),
+            "unexpected message: {err}"
         );
     }
 

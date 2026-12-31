@@ -213,7 +213,7 @@ async fn test_index_segment_builder_skips_manifest_collision_and_frag_reuse_for_
         .unwrap();
     assert_eq!(
         segment.fragment_bitmap(),
-        fallible.table_state.fragment_bitmap.as_ref()
+        fallible.fragment_bitmap().as_ref()
     );
 }
 

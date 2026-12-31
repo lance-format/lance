@@ -88,7 +88,7 @@ jobs:
         run: uv lock --check
       - name: Install linting tools
         run: |
-          uv pip install --system ruff==0.11.2 tensorflow tqdm ray[data] ty==1.4.0 datasets polars[pyarrow,pandas] lance-namespace pytest==8.4.2 pillow==11.3.0
+          uv pip install --system ruff==0.11.2 tensorflow tqdm ray[data] ty==1.4.0 datasets polars[pyarrow,pandas] lance-namespace pytest==8.4.2 pillow==13.0.0
           uv pip install --system torch --index-url https://download.pytorch.org/whl/cpu
       - name: Lint Python
         run: |

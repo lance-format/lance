@@ -135,6 +135,70 @@ async fn prepared_managed_sharing_reuses_physical_ranges(
 }
 
 #[tokio::test]
+async fn streamed_managed_payloads_read_back_across_fragments_and_compaction() {
+    let dir = TempStrDir::default();
+    let root = Path::from_absolute_path(dir.to_string()).unwrap();
+    let streamed = (0..150_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let mut writer = ManagedBlobWriter::try_new(Storage::local(), root, None)
+        .await
+        .unwrap();
+    writer.write_blob(b"head").await.unwrap();
+    let written = writer
+        .write_blob_from_async_read(streamed.as_slice())
+        .await
+        .unwrap();
+    assert_eq!(written, streamed.len() as u64);
+    writer.write_blobs([None]).await.unwrap();
+    writer
+        .write_blob_from_async_read(tokio::io::empty())
+        .await
+        .unwrap();
+    let values = writer.finish().await.unwrap();
+
+    let mut builder = BlobDescriptorArrayBuilder::new("blob");
+    builder
+        .extend([1, 0, 3, 2, 1].map(|i| values[i].clone()))
+        .unwrap();
+    let (field, array) = builder.finish().unwrap().into_parts();
+    let schema = Arc::new(managed_blob_schema(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+
+    for compacted in [false, true] {
+        if compacted {
+            compact_files(&mut dataset, Default::default(), None)
+                .await
+                .unwrap();
+            assert_eq!(dataset.get_fragments().len(), 1);
+        }
+        let blobs = Arc::new(dataset.clone())
+            .take_blobs_by_indices(&[0, 1, 2, 3, 4], "blob")
+            .await
+            .unwrap();
+        assert_eq!(
+            blobs[1].as_ref().unwrap().read().await.unwrap(),
+            b"head"[..]
+        );
+        assert!(blobs[2].as_ref().unwrap().read().await.unwrap().is_empty());
+        assert!(blobs[3].is_none());
+        for i in [0, 4] {
+            assert_eq!(blobs[i].as_ref().unwrap().read().await.unwrap(), streamed);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_blob_v1_files_read_source_base_after_shallow_clone() {
     let source_dir = TempStrDir::default();
     let clone_dir = TempStrDir::default();

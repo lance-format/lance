@@ -261,7 +261,7 @@ async fn cleanup_old_replaced_segment_keeps_still_referenced_segments() {
     let retired_files = dataset
         .table_state
         .storage
-        .list(Some(dataset.indices_dir().join(seg_a.to_string())))
+        .list(Some(&dataset.indices_dir().join(seg_a.to_string())))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();

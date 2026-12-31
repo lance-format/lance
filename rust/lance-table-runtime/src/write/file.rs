@@ -246,11 +246,11 @@ impl FilePromotion {
         let descriptor_range = descriptor_start..descriptor_end;
         let staged = self
             .storage
-            .read_range(&self.staging_path, descriptor_range.clone())
+            .read_range_raw(&self.staging_path, descriptor_range.clone())
             .await?;
         let existing = self
             .storage
-            .read_range(&self.final_path, descriptor_range)
+            .read_range_raw(&self.final_path, descriptor_range)
             .await?;
         if !file_descriptors_match(&staged, &existing) {
             return Err(conflict());
@@ -265,11 +265,11 @@ impl FilePromotion {
             let end = range.end.min(start.saturating_add(CHUNK_SIZE));
             let staged = self
                 .storage
-                .read_range(&self.staging_path, start..end)
+                .read_range_raw(&self.staging_path, start..end)
                 .await?;
             let existing = self
                 .storage
-                .read_range(&self.final_path, start..end)
+                .read_range_raw(&self.final_path, start..end)
                 .await?;
             if staged != existing {
                 return Ok(false);

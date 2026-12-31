@@ -2014,15 +2014,12 @@ async fn vector_index_live_only_remainder_is_withdrawn_whole_and_agrees_with_the
     crate::index::frag_reuse_reader::tests::install(&mut dataset, content, destinations, false)
         .await;
     // Fragment 2 is untouched by the partition and stays live.
-    Arc::make_mut(&mut dataset.manifest).fragments = live.into();
-    dataset.table_state.fragment_bitmap = Arc::new(
-        dataset
-            .manifest
-            .fragments
-            .iter()
-            .map(|f| f.id as u32)
-            .collect(),
-    );
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.fragments = live.into();
+    let location = dataset.manifest_location().clone();
+    dataset
+        .table_state
+        .set_manifest(&mut dataset.manifest, Arc::new(manifest), location);
     let indices = crate::index::loading::load_all_indices(&dataset)
         .await
         .unwrap()

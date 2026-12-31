@@ -111,7 +111,7 @@ async fn test_posting_data_size_bytes_uses_file_length() {
         Arc::new(LanceCache::no_cache()),
     ));
     let (index, _cache) = build_multi_partition_index(&store, 3).await;
-    for part in &index.partitions {
+    for part in index.partitions.iter() {
         // File length is reported by object metadata at open time; it must be
         // non-trivial for a partition that actually holds postings.
         let est = part.inverted_list.posting_data_size_bytes();
@@ -243,7 +243,7 @@ async fn test_update_preserves_v2_format_version() -> Result<()> {
     assert_eq!(updated.index_version(), INVERTED_INDEX_VERSION_V2);
     // Consolidating the two tiny partitions must preserve their V2 format.
     assert_eq!(updated.partitions.len(), 1);
-    for partition in &updated.partitions {
+    for partition in updated.partitions.iter() {
         assert_eq!(
             partition.inverted_list.posting_tail_codec(),
             posting_tail_codec
@@ -488,7 +488,7 @@ async fn test_maintenance_preserves_format_version(
         Some(reopened.format_version().index_version())
     );
 
-    for partition in &reopened.partitions {
+    for partition in reopened.partitions.iter() {
         let reader = dest_store
             .open_index_file(&posting_file_path(partition.id()))
             .await?;
@@ -665,6 +665,95 @@ async fn test_merge_segments_uses_memory_limit_for_old_partitions() -> Result<()
     Ok(())
 }
 
+fn anchored_doc_stream(row_addrs: std::ops::Range<u64>) -> SendableRecordBatchStream {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("doc", DataType::Utf8, true),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let docs = StringArray::from_iter_values(row_addrs.clone().map(|row| {
+        std::iter::once("anchor".to_owned())
+            .chain((0..16).map(|word| format!("tok{row}w{word}")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }));
+    let row_addrs = UInt64Array::from_iter_values(row_addrs);
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(docs), Arc::new(row_addrs)]).unwrap();
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::iter(vec![Ok(batch)]),
+    ))
+}
+
+/// A byte-sized budget splits a few dozen documents into several partitions,
+/// and merging such segments with new rows keeps every partition's documents.
+#[tokio::test]
+async fn test_merge_segments_preserves_multi_partition_sources() -> Result<()> {
+    const MEMORY_LIMIT_BYTES: u64 = 16 << 10;
+    let params = InvertedIndexParams::default()
+        .with_position(true)
+        .num_workers(1);
+    let memory_store = |name: &str| {
+        Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::memory()),
+            lance_io::storage::Path::from(name),
+            Arc::new(LanceCache::no_cache()),
+        ))
+    };
+    let builder =
+        || InvertedIndexBuilder::new(params.clone()).with_memory_limit_bytes(MEMORY_LIMIT_BYTES);
+    let build_segment = |name: &'static str, row_addrs: std::ops::Range<u64>| {
+        let store = memory_store(name);
+        let mut builder = builder();
+        async move {
+            builder
+                .update(anchored_doc_stream(row_addrs), store.as_ref(), None)
+                .await?;
+            InvertedIndex::load(store, None, &LanceCache::no_cache()).await
+        }
+    };
+
+    let first = build_segment("first", 0..60).await?;
+    assert!(
+        first.partitions.len() >= 2,
+        "expected a multi-partition source, got {}",
+        first.partitions.len()
+    );
+    let second = build_segment("second", 60..70).await?;
+
+    let dest_store = memory_store("merged");
+    builder()
+        .update_from_segments(
+            anchored_doc_stream(70..75),
+            dest_store.as_ref(),
+            &[first, second],
+            &[None, None],
+        )
+        .await?;
+    let merged = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+    assert!(
+        merged.partitions.len() >= 2,
+        "merging must not collapse sources past the memory limit, got {}",
+        merged.partitions.len()
+    );
+
+    let tokens = Arc::new(Tokens::new(vec!["anchor".to_owned()], DocType::Text));
+    let search_params = Arc::new(FtsSearchParams::new().with_limit(Some(1000)));
+    let (mut row_addrs, _) = merged
+        .bm25_search(
+            tokens,
+            search_params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await?;
+    row_addrs.sort_unstable();
+    assert_eq!(row_addrs, (0..75).collect::<Vec<u64>>());
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_modern_index_without_deleted_col_has_empty_bitmap() {
     // An index created before the deleted_fragments feature was added
@@ -746,7 +835,9 @@ async fn fts_total_hits_resident_evidence_and_overlapping_partitions() -> Result
         Some(5)
     );
     let mut overlapping = index.as_ref().clone();
-    overlapping.partitions.push(part.clone());
+    let mut parts = index.partitions.as_ref().clone();
+    parts.push(part.clone());
+    overlapping.partitions = Arc::new(parts);
     assert_eq!(
         overlapping
             .try_count_term_rows(&terms, &RowAddrMask::default(), 6)
@@ -821,7 +912,7 @@ async fn train_names_the_identity_column_for_its_version(#[case] legacy: bool) -
     assert_eq!(index.index_version(), expected_version);
     // Read the column off the file rather than the loaded index, whose own
     // name is derived from the declared version and so would agree either way.
-    for partition in &index.partitions {
+    for partition in index.partitions.iter() {
         let reader = store
             .open_index_file(&crate::scalar::inverted::builder::doc_file_path(
                 partition.id(),

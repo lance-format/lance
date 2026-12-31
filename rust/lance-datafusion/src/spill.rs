@@ -678,7 +678,11 @@ impl SpillReader {
         }
     }
 
-    async fn wait_for_more_data(&mut self) -> Result<Option<Arc<[RecordBatch]>>, DataFusionError> {
+    /// Waits for the next batch, or for the end of the data.
+    ///
+    /// Returns the next item of the stream while the data is in memory, and `None`
+    /// once it has to be read from the spill file.
+    async fn next_buffered(&mut self) -> Result<Option<Option<RecordBatch>>, DataFusionError> {
         let status = self
             .receiver
             .wait_for(|status| {
@@ -699,7 +703,7 @@ impl SpillReader {
         }
 
         if let DataLocation::Buffered { batches } = &status.data_location {
-            Ok(Some(batches.clone()))
+            Ok(Some(batches.get(self.batches_read).cloned()))
         } else {
             Ok(None)
         }
@@ -730,24 +734,14 @@ impl SpillReader {
     }
 
     async fn read(&mut self) -> Result<Option<RecordBatch>, DataFusionError> {
-        let maybe_data = self.wait_for_more_data().await?;
-
-        if let Some(batches) = maybe_data {
-            if self.batches_read < batches.len() {
-                let batch = batches[self.batches_read].clone();
-                self.batches_read += 1;
-                Ok(Some(batch))
-            } else {
-                Ok(None)
-            }
-        } else {
-            let reader = self.get_reader().await?;
-            let batch = reader.read().await?;
-            if batch.is_some() {
-                self.batches_read += 1;
-            }
-            Ok(batch)
+        let batch = match self.next_buffered().await? {
+            Some(batch) => batch,
+            None => self.get_reader().await?.read().await?,
+        };
+        if batch.is_some() {
+            self.batches_read += 1;
         }
+        Ok(batch)
     }
 }
 
@@ -767,32 +761,28 @@ pub struct SpillSender {
 
 enum SpillState {
     Buffering {
-        batches: Vec<RecordBatch>,
         memory_accumulator: MemoryAccumulator,
     },
     Spilling {
         writer: AsyncStreamWriter,
         batches_written: usize,
     },
-    Finished {
-        batches: Option<Arc<[RecordBatch]>>,
-        batches_written: usize,
-    },
-    Errored {
-        error: Arc<Mutex<SpillError>>,
-    },
+    Finished,
+    Errored,
 }
 
 impl Default for SpillState {
     fn default() -> Self {
         Self::Buffering {
-            batches: Vec::new(),
             memory_accumulator: MemoryAccumulator::default(),
         }
     }
 }
 
-#[derive(Clone, Debug, Default)]
+/// What readers know about the spill. It holds the only list of the buffered
+/// batches, which the sender extends in place: publishing a copy of the list for
+/// every batch would take time quadratic in the number of batches.
+#[derive(Debug, Default)]
 struct WriteStatus {
     error: Option<Arc<Mutex<SpillError>>>,
     finished: bool,
@@ -810,16 +800,16 @@ impl WriteStatus {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum DataLocation {
-    Buffered { batches: Arc<[RecordBatch]> },
+    Buffered { batches: Vec<RecordBatch> },
     Spilled { batches_written: usize },
 }
 
 impl Default for DataLocation {
     fn default() -> Self {
         Self::Buffered {
-            batches: Arc::new([]),
+            batches: Vec::new(),
         }
     }
 }
@@ -857,53 +847,6 @@ impl From<&mut SpillError> for DataFusionError {
     }
 }
 
-impl From<&SpillState> for WriteStatus {
-    fn from(state: &SpillState) -> Self {
-        match state {
-            SpillState::Buffering { batches, .. } => Self {
-                finished: false,
-                data_location: DataLocation::Buffered {
-                    batches: batches.clone().into(),
-                },
-                error: None,
-            },
-            SpillState::Spilling {
-                batches_written, ..
-            } => Self {
-                finished: false,
-                data_location: DataLocation::Spilled {
-                    batches_written: *batches_written,
-                },
-                error: None,
-            },
-            SpillState::Finished {
-                batches_written,
-                batches,
-            } => {
-                let data_location = if let Some(batches) = batches {
-                    DataLocation::Buffered {
-                        batches: batches.clone(),
-                    }
-                } else {
-                    DataLocation::Spilled {
-                        batches_written: *batches_written,
-                    }
-                };
-                Self {
-                    finished: true,
-                    data_location,
-                    error: None,
-                }
-            }
-            SpillState::Errored { error } => Self {
-                finished: true,
-                data_location: DataLocation::default(), // Doesn't matter.
-                error: Some(error.clone()),
-            },
-        }
-    }
-}
-
 impl SpillSender {
     /// Write a batch to the spill.  
     ///  
@@ -913,23 +856,20 @@ impl SpillSender {
     /// If we are already spilling then the batch will be written to disk as part of this  
     /// call.
     pub async fn write(&mut self, batch: RecordBatch) -> Result<(), DataFusionError> {
-        if let SpillState::Finished { .. } = self.state {
+        if let SpillState::Finished = self.state {
             return Err(DataFusionError::Execution(
                 "Spill has already been finished".to_string(),
             ));
         }
 
-        if let SpillState::Errored { .. } = &self.state {
+        if let SpillState::Errored = &self.state {
             return Err(DataFusionError::Execution(
                 "Spill has sent an error".to_string(),
             ));
         }
 
         let (writer, batches_written) = match &mut self.state {
-            SpillState::Buffering {
-                batches,
-                memory_accumulator,
-            } => {
+            SpillState::Buffering { memory_accumulator } => {
                 memory_accumulator.record_batch(&batch);
 
                 if memory_accumulator.total() > self.memory_limit {
@@ -940,8 +880,14 @@ impl SpillSender {
                         self.metrics.clone(),
                     )
                     .await?;
-                    let batches_written = batches.len();
-                    for batch in batches.drain(..) {
+                    // Readers use the buffered batches until the status says that
+                    // the file has them.
+                    let buffered = match &self.status_sender.borrow().data_location {
+                        DataLocation::Buffered { batches } => batches.clone(),
+                        DataLocation::Spilled { .. } => unreachable!(),
+                    };
+                    let batches_written = buffered.len();
+                    for batch in buffered {
                         writer.write(batch).await?;
                     }
                     self.state = SpillState::Spilling {
@@ -958,9 +904,11 @@ impl SpillSender {
                         unreachable!()
                     }
                 } else {
-                    batches.push(batch);
                     self.status_sender
-                        .send_replace(WriteStatus::from(&self.state));
+                        .send_modify(|status| match &mut status.data_location {
+                            DataLocation::Buffered { batches } => batches.push(batch),
+                            DataLocation::Spilled { .. } => unreachable!(),
+                        });
                     return Ok(());
                 }
             }
@@ -973,8 +921,11 @@ impl SpillSender {
 
         writer.write(batch).await?;
         *batches_written += 1;
+        let data_location = DataLocation::Spilled {
+            batches_written: *batches_written,
+        };
         self.status_sender
-            .send_replace(WriteStatus::from(&self.state));
+            .send_modify(|status| status.data_location = data_location);
 
         Ok(())
     }
@@ -982,55 +933,33 @@ impl SpillSender {
     /// Send an error to the spill. This will be sent to all readers of the
     /// spill.
     pub fn send_error(&mut self, err: DataFusionError) {
-        let error = Arc::new(Mutex::new(err.into()));
-        self.state = SpillState::Errored { error };
-        self.status_sender
-            .send_replace(WriteStatus::from(&self.state));
+        self.state = SpillState::Errored;
+        self.status_sender.send_replace(WriteStatus {
+            error: Some(Arc::new(Mutex::new(err.into()))),
+            finished: true,
+            data_location: DataLocation::default(), // Doesn't matter.
+        });
     }
 
     /// Complete the spill write. This will finalize the Arrow IPC stream file.
     /// The file will remain available for reading until the spill is dropped.
     pub async fn finish(&mut self) -> Result<(), DataFusionError> {
-        // We create a temporary state to get an owned copy of current state.
-        // Since we hold an exclusive reference to `self`, no one should be
-        // able to see this temporary state.
-        let tmp_state = SpillState::Finished {
-            batches_written: 0,
-            batches: None,
-        };
-        match std::mem::replace(&mut self.state, tmp_state) {
-            SpillState::Buffering { batches, .. } => {
-                let batches_written = batches.len();
-                self.state = SpillState::Finished {
-                    batches_written,
-                    batches: Some(batches.into()),
-                };
-                self.status_sender
-                    .send_replace(WriteStatus::from(&self.state));
-            }
-            SpillState::Spilling {
-                writer,
-                batches_written,
-            } => {
-                writer.finish().await?;
-                self.state = SpillState::Finished {
-                    batches_written,
-                    batches: None,
-                };
-                self.status_sender
-                    .send_replace(WriteStatus::from(&self.state));
-            }
-            SpillState::Finished { .. } => {
+        match std::mem::replace(&mut self.state, SpillState::Finished) {
+            SpillState::Buffering { .. } => {}
+            SpillState::Spilling { writer, .. } => writer.finish().await?,
+            SpillState::Finished => {
                 return Err(DataFusionError::Execution(
                     "Spill has already been finished".to_string(),
                 ));
             }
-            SpillState::Errored { .. } => {
+            SpillState::Errored => {
                 return Err(DataFusionError::Execution(
                     "Spill has sent an error".to_string(),
                 ));
             }
         };
+        self.status_sender
+            .send_modify(|status| status.finished = true);
 
         Ok(())
     }
@@ -1164,7 +1093,7 @@ impl AsyncStreamReader {
 #[cfg(test)]
 mod tests {
     use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
-    use arrow_array::{Int32Array, RecordBatchIterator, record_batch};
+    use arrow_array::{ArrayRef, Int32Array, RecordBatchIterator, record_batch};
     use arrow_schema::{DataType, Field};
     use datafusion::execution::{
         disk_manager::DiskManagerBuilder,
@@ -1612,6 +1541,57 @@ mod tests {
         assert_eq!(metrics.snapshot(), ReplaySpillUsage::default());
 
         assert!(!std::fs::exists(&path).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_buffered_batches_are_listed_once() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let path = TempStdPath::default();
+        let (mut spill, receiver) = create_replay_spill(path.clone(), schema.clone(), 1024 * 1024);
+        let column: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let num_batches = 100;
+        for _ in 0..num_batches {
+            let batch = RecordBatch::try_new(schema.clone(), vec![column.clone()]).unwrap();
+            spill.write(batch).await.unwrap();
+        }
+        // A copy of the list for the readers would make writing n batches take n^2 time.
+        assert_eq!(Arc::strong_count(&column), 1 + num_batches);
+
+        spill.finish().await.unwrap();
+        for _ in 0..2 {
+            let batches: Vec<_> = receiver.read().try_collect().await.unwrap();
+            assert_eq!(batches.len(), num_batches);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_spill_while_a_reader_is_behind() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let path = TempStdPath::default();
+        let batches: Vec<_> = (0..5)
+            .map(|value| {
+                let column = Arc::new(Int32Array::from(vec![value; 100]));
+                RecordBatch::try_new(schema.clone(), vec![column]).unwrap()
+            })
+            .collect();
+        // Three batches of 400 bytes stay in memory, the fourth moves them to the file.
+        let (mut spill, receiver) = create_replay_spill(path.clone(), schema.clone(), 1200);
+        let mut behind = receiver.read();
+        for batch in &batches[..3] {
+            spill.write(batch.clone()).await.unwrap();
+        }
+        assert!(!std::fs::exists(&path).unwrap());
+        assert_eq!(behind.try_next().await.unwrap().as_ref(), batches.first());
+        for batch in &batches[3..] {
+            spill.write(batch.clone()).await.unwrap();
+        }
+        assert!(std::fs::exists(&path).unwrap());
+        spill.finish().await.unwrap();
+
+        let rest: Vec<_> = behind.try_collect().await.unwrap();
+        assert_eq!(rest, batches[1..]);
+        let from_start: Vec<_> = receiver.read().try_collect().await.unwrap();
+        assert_eq!(from_start, batches);
     }
 
     #[tokio::test]

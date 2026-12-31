@@ -663,8 +663,9 @@ public class VectorIndexTest {
   @ParameterizedTest
   @EnumSource(
       value = IndexType.class,
-      names = {"IVF_RQ", "IVF_HNSW_RQ"})
-  public void testCreateIvfRqIndex(IndexType indexType, @TempDir Path tempDir) throws Exception {
+      names = {"IVF_RQ", "IVF_HNSW_RQ", "IVF_HNSW_FLAT"})
+  public void testCreateIvfRqAndHnswFlatIndex(IndexType indexType, @TempDir Path tempDir)
+      throws Exception {
     Path datasetPath = tempDir.resolve(indexType.name().toLowerCase());
 
     try (TestVectorDataset testVectorDataset = new TestVectorDataset(datasetPath)) {
@@ -676,11 +677,13 @@ public class VectorIndexTest {
                 .setRotationType(RQRotationType.MATRIX)
                 .build();
 
+        HnswBuildParams hnsw = new HnswBuildParams.Builder().build();
         VectorIndexParams vectorIndexParams =
-            indexType == IndexType.IVF_HNSW_RQ
-                ? VectorIndexParams.withIvfHnswRqParams(
-                    DistanceType.L2, ivf, new HnswBuildParams.Builder().build(), rq)
-                : VectorIndexParams.withIvfRqParams(DistanceType.L2, ivf, rq);
+            indexType == IndexType.IVF_HNSW_FLAT
+                ? VectorIndexParams.withIvfHnswFlatParams(DistanceType.L2, ivf, hnsw)
+                : indexType == IndexType.IVF_HNSW_RQ
+                    ? VectorIndexParams.withIvfHnswRqParams(DistanceType.L2, ivf, hnsw, rq)
+                    : VectorIndexParams.withIvfRqParams(DistanceType.L2, ivf, rq);
         IndexParams indexParams =
             IndexParams.builder().setVectorIndexParams(vectorIndexParams).build();
 
@@ -718,9 +721,11 @@ public class VectorIndexTest {
                 + actualIndexType);
         Map<String, Object> stats = dataset.getIndexStatistics(TestVectorDataset.indexName);
         assertEquals(indexType.name(), stats.get("index_type"));
-        List<?> segments = (List<?>) stats.get("segments");
-        Map<?, ?> segment = (Map<?, ?>) segments.get(0);
-        assertEquals("matrix", ((Map<?, ?>) segment.get("sub_index")).get("rotation_type"));
+        if (indexType != IndexType.IVF_HNSW_FLAT) {
+          List<?> segments = (List<?>) stats.get("segments");
+          Map<?, ?> segment = (Map<?, ?>) segments.get(0);
+          assertEquals("matrix", ((Map<?, ?>) segment.get("sub_index")).get("rotation_type"));
+        }
 
         float[] key = new float[32];
         for (int i = 0; i < key.length; i++) {

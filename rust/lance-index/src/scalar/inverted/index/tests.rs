@@ -171,16 +171,18 @@ async fn write_test_metadata(
 /// for the lazily iterated group.
 fn with_eager_same_position_union(index: &InvertedIndex) -> Arc<InvertedIndex> {
     let mut eager = index.clone();
-    eager.partitions = index
-        .partitions
-        .iter()
-        .map(|partition| {
-            Arc::new(InvertedPartition {
-                is_same_position_union_eager: true,
-                ..partition.as_ref().clone()
+    eager.partitions = Arc::new(
+        index
+            .partitions
+            .iter()
+            .map(|partition| {
+                Arc::new(InvertedPartition {
+                    is_same_position_union_eager: true,
+                    ..partition.as_ref().clone()
+                })
             })
-        })
-        .collect();
+            .collect(),
+    );
     Arc::new(eager)
 }
 
@@ -188,8 +190,10 @@ mod flat_search;
 mod format_and_builder;
 mod grouping;
 mod lifecycle;
+mod physical_handle;
 mod position_cache;
 mod prewarm_cache;
+mod prewarm_cache_size;
 mod query;
 mod same_position_union;
 mod scoring;

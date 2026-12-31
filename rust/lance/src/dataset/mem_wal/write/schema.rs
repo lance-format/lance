@@ -6,11 +6,16 @@
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, new_null_array};
-use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
+use lance_arrow::dictionary::trim_batch_dictionaries;
+use lance_arrow::json::{
+    arrow_json_to_lance_json, convert_json_columns, has_json_fields, is_json_field, json_field,
+};
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
+use lance_encoding::encoder::{ArrayFieldEncodingStrategy, FieldEncodingStrategy};
 
-use super::super::reconcile::{Plan, without_field_ids};
+use super::super::reconcile::{Plan, children_of, relabel_to, with_children, without_field_ids};
 use super::super::{TOMBSTONE, relax_non_pk_nullability, schema_with_tombstone};
 use super::config::ShardWriterConfig;
 use crate::blob::logical_to_prepared_blob_schema;
@@ -19,6 +24,8 @@ use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec, validate_index_sp
 use crate::dataset::mem_wal::memtable::{CacheConfig, MemTable, pk_bloom_filter_bytes};
 use crate::dataset::mem_wal::wal::WriterCursors;
 use crate::dataset::write::dictionary_budget::DictionaryValueBudget;
+
+mod views;
 
 /// Whether two maintained sets describe the same indexes.
 pub(super) fn same_index_set(current: &[MemIndexSpec], next: &[MemIndexSpec]) -> bool {
@@ -47,17 +54,26 @@ fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> Vec<(String,
         .collect()
 }
 
-/// Reject caller input whose columns or types differ from the logical schema,
-/// or that holds a null in a non-nullable column.
+/// Validate and encode JSON, reporting whether any views still need materializing.
 ///
-/// This is the only nullability check: nothing later rejects a bad null. It
-/// must run before the WAL append, or a bad batch would fail every replay.
-pub(super) fn validate_against_logical_schema(
+/// Check nullability here before appending, or a bad batch would fail every replay.
+pub(super) fn prepare_logical_batches(
     logical_schema: &Arc<ArrowSchema>,
-    batches: &[RecordBatch],
-) -> Result<()> {
-    for (i, batch) in batches.iter().enumerate() {
-        validate_logical_batch(logical_schema, i, batch)?;
+    v2_0_schema: Option<&Schema>,
+    batches: &mut [RecordBatch],
+) -> Result<bool> {
+    let mut pending = false;
+    for (i, batch) in batches.iter_mut().enumerate() {
+        let (_, has_views) = prepare_logical_batch(logical_schema, v2_0_schema, i, batch)?;
+        pending |= has_views;
+    }
+    Ok(pending)
+}
+
+/// Expand the validated view columns only after admission.
+pub(super) fn materialize_views(batches: &mut [RecordBatch], target: &ArrowSchema) -> Result<()> {
+    for (i, batch) in batches.iter_mut().enumerate() {
+        views::materialize(batch, target, i, false)?;
     }
     Ok(())
 }
@@ -84,16 +100,20 @@ pub(super) fn validate_wal_only_batch_schemas(batches: &[RecordBatch]) -> Result
     Ok(())
 }
 
-fn validate_logical_batch(
+fn prepare_logical_batch(
     logical_schema: &Arc<ArrowSchema>,
+    v2_0_schema: Option<&Schema>,
     i: usize,
-    batch: &RecordBatch,
-) -> Result<RecordBatch> {
+    batch: &mut RecordBatch,
+) -> Result<(RecordBatch, bool)> {
+    let mut view_fields = None;
+    let schema = batch.schema();
+    let mut json_columns = Vec::new();
     // Later steps match columns by position, so check names here too.
     for (col, (expected, actual)) in logical_schema
         .fields()
         .iter()
-        .zip(batch.schema().fields())
+        .zip(schema.fields())
         .enumerate()
     {
         if expected.name() != actual.name() {
@@ -104,12 +124,106 @@ fn validate_logical_batch(
                 expected.name()
             )));
         }
+        let expected = if expected.data_type() != actual.data_type()
+            && super::writer::contains_views(actual.data_type())
+        {
+            let input = views::input_field(expected, actual.data_type());
+            if input == *expected {
+                expected
+            } else {
+                // Arrow can skip checking nested names and metadata. Rebuilding
+                // this column would silently replace a conflicting declaration.
+                let array_type = batch.column(col).data_type();
+                if actual.data_type() != array_type {
+                    return Err(Error::invalid_input(format!(
+                        "batch {i} column '{}' declares {} but its array has type {array_type}",
+                        actual.name(),
+                        actual.data_type()
+                    )));
+                }
+                let fields = view_fields.get_or_insert_with(|| logical_schema.fields().to_vec());
+                fields[col] = input;
+                &fields[col]
+            }
+        } else {
+            expected
+        };
+        // The table stores JSON as JSONB and a caller sends Arrow JSON text.
+        // Encode a column only when that gives the type the table declares.
+        // Every other column is left for the check below, so a string column
+        // that the caller marked as Arrow JSON is stored as it is.
+        if expected.data_type() != actual.data_type() && has_json_fields(expected) {
+            let jsonb = arrow_json_to_lance_json(actual);
+            if with_plain_json_fields(&jsonb).data_type()
+                == with_plain_json_fields(expected).data_type()
+            {
+                json_columns.push((col, jsonb));
+            }
+        }
     }
-    RecordBatch::try_new(logical_schema.clone(), batch.columns().to_vec()).map_err(|e| {
+    let pending = view_fields.is_some();
+    let logical_schema = match view_fields {
+        Some(fields) => Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            logical_schema.metadata().clone(),
+        )),
+        None => logical_schema.clone(),
+    };
+    // Keep the encoded columns so the memtable and WAL store the same values
+    // we validate here.
+    if !json_columns.is_empty() && schema.fields().len() == logical_schema.fields().len() {
+        let mut fields = schema.fields().to_vec();
+        let mut columns = batch.columns().to_vec();
+        for (col, jsonb) in json_columns {
+            let data_type = logical_schema.field(col).data_type();
+            let column = RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![fields[col].clone()])),
+                vec![columns[col].clone()],
+            )
+            .and_then(|column| convert_json_columns(&column))
+            .map_err(|e| Error::invalid_input(format!("batch {i}: {e}")))?;
+            columns[col] = relabel_to(column.column(0), data_type)?;
+            fields[col] = Arc::new(jsonb.with_data_type(data_type.clone()));
+        }
+        let schema = ArrowSchema::new_with_metadata(fields, schema.metadata().clone());
+        *batch = RecordBatch::try_new(Arc::new(schema), columns)
+            .map_err(|e| Error::invalid_input(format!("batch {i}: {e}")))?;
+    }
+    let logical = RecordBatch::try_new(logical_schema, batch.columns().to_vec()).map_err(|e| {
         Error::invalid_input(format!(
             "batch {i} does not match the base table schema: {e}"
         ))
-    })
+    })?;
+    if let Some(lance_schema) = v2_0_schema {
+        // File version 2.0 cannot store a null struct, so the flush would fail.
+        let strategy = ArrayFieldEncodingStrategy::new();
+        for (column, field) in logical.columns().iter().zip(&lance_schema.fields) {
+            strategy.validate_array(column.as_ref(), field)?;
+        }
+    }
+    Ok((logical, pending))
+}
+
+/// `field` with each JSON field in it reduced to its name and nullability.
+///
+/// Producers label a JSON field differently: PyArrow sends an empty
+/// `ARROW:extension:metadata`, `json_field` sends none. Below the top level
+/// those labels are part of the column's type, so two columns that hold the
+/// same JSON can differ in them.
+fn with_plain_json_fields(field: &ArrowField) -> ArrowField {
+    if is_json_field(field) {
+        return json_field(field.name(), field.is_nullable());
+    }
+    let Some(children) = children_of(field.data_type()) else {
+        return field.clone();
+    };
+    let children = children
+        .iter()
+        .map(|child| Arc::new(with_plain_json_fields(child)))
+        .collect();
+    field
+        .clone()
+        .with_data_type(with_children(field.data_type(), children))
 }
 
 // The outgoing generation's dictionary values do not count against a fresh
@@ -233,6 +347,7 @@ pub(in crate::dataset::mem_wal) struct WriterSchema {
     /// Primary-key column names, for each memtable's PK-position index.
     pub(super) pk_columns: Vec<String>,
     pub(super) index_specs: Arc<[MemIndexSpec]>,
+    pub(super) v2_0_schema: Option<Schema>,
 }
 
 impl WriterSchema {
@@ -281,7 +396,10 @@ impl WriterSchema {
 
     /// Derive the writer's schemas from the caller's, which should carry field
     /// ids under `lance:field_id`.
-    pub(super) fn try_new(schema: &ArrowSchema, index_specs: Vec<MemIndexSpec>) -> Result<Self> {
+    pub(in crate::dataset::mem_wal) fn try_new(
+        schema: &ArrowSchema,
+        index_specs: Vec<MemIndexSpec>,
+    ) -> Result<Self> {
         // lance owns `_tombstone` and appends it here — idempotent across reopens.
         let tombstoned = schema_with_tombstone(schema);
         let pk_fields = Schema::try_from(tombstoned.as_ref())?;
@@ -302,6 +420,7 @@ impl WriterSchema {
             pk_field_ids,
             pk_columns,
             index_specs: Arc::from([]),
+            v2_0_schema: None,
         }
         .with_index_specs(index_specs)
     }
@@ -390,12 +509,58 @@ impl WriterSchema {
         }
         Ok(indexes)
     }
+
+    /// Construct a read-only `MemTable` shell for WAL recovery before attaching
+    /// its recovery `IndexStore` under the shared index gate.
+    pub(super) fn new_read_only_memtable_shell(
+        &self,
+        generation: u64,
+        global_offset: usize,
+        max_memtable_batches: usize,
+    ) -> Result<MemTable> {
+        MemTable::with_capacity_at(
+            self.prepared.clone(),
+            generation,
+            self.pk_field_ids.clone(),
+            CacheConfig::default(),
+            max_memtable_batches,
+            global_offset,
+        )
+    }
+
+    /// Construct a read-only `IndexStore` (with `durability = None`, so
+    /// `visible_count() == indexed_count()`) for WAL recovery, invoking
+    /// `before_each` and `after_each` around each plugin construction.
+    pub(super) fn new_read_only_index_store<FBefore, FAfter>(
+        &self,
+        max_rows: usize,
+        max_batches: usize,
+        before_each: FBefore,
+        after_each: FAfter,
+    ) -> Result<IndexStore>
+    where
+        FBefore: FnMut(&str) -> Result<()>,
+        FAfter: FnMut(&IndexStore, &str) -> Result<()>,
+    {
+        let mut indexes = IndexStore::from_specs_for_recovery(
+            &self.index_specs,
+            &self.lance_schema,
+            max_rows,
+            max_batches,
+            before_each,
+            after_each,
+        )?;
+        if !self.pk_columns.is_empty() {
+            indexes.enable_pk_index(&pk_index_columns(&self.pk_columns, &self.pk_field_ids));
+        }
+        Ok(indexes)
+    }
 }
 
 /// A memtable-mode write, before it is shaped to its memtable's schema.
 ///
-/// Shaped under the writer lock, so a write checked against one schema cannot
-/// land in a memtable with another.
+/// The writer checks the schema under its lock before using the shaped rows.
+#[derive(Clone)]
 pub(super) enum Incoming {
     /// Rows in the logical schema.
     Rows(Vec<RecordBatch>),
@@ -420,15 +585,36 @@ impl Incoming {
         }
     }
 
+    /// Drop the dictionary entries no key addresses. Arrow panics on a dictionary with
+    /// more entries than its keys address when a Blob write rebuilds the rows, which
+    /// comes before the memtable drops them.
+    pub(super) fn trim_dictionaries(&mut self) {
+        match self {
+            Self::Rows(batches) | Self::Tombstones(batches) => {
+                for batch in batches {
+                    *batch = trim_batch_dictionaries(batch.clone());
+                }
+            }
+        }
+    }
+
     /// Validate a write before a pressure-driven freeze. The schema can change
-    /// during admission, so the eventual insert still shapes under the lock.
-    pub(super) fn validate_before_freeze(&self, schema: &WriterSchema) -> Result<()> {
+    /// during admission, so the eventual insert still checks the current schema.
+    pub(super) fn validate_before_freeze(&mut self, schema: &WriterSchema) -> Result<()> {
         match self {
             Self::Rows(batches) => {
                 let has_blobs = schema.has_blob_v2();
-                for (i, batch) in batches.iter().enumerate() {
+                for (i, batch) in batches.iter_mut().enumerate() {
                     // The caller may omit the field metadata identifying a Blob.
-                    let logical = validate_logical_batch(&schema.logical, i, batch)?;
+                    let (mut logical, pending) = prepare_logical_batch(
+                        &schema.logical,
+                        schema.v2_0_schema.as_ref(),
+                        i,
+                        batch,
+                    )?;
+                    if pending {
+                        views::materialize(&mut logical, &schema.logical, i, true)?;
+                    }
                     if has_blobs {
                         BlobPreprocessor::validate_mem_wal_batch(&logical)?;
                     }
@@ -447,7 +633,7 @@ impl Incoming {
                     .cloned()
                     .collect::<Vec<_>>();
                 let key_schema = Arc::new(ArrowSchema::new(fields));
-                for batch in keys {
+                for batch in keys.iter() {
                     build_tombstone_batch(batch, &key_schema, pk)?;
                 }
                 validate_fresh_dictionary_capacity(&key_schema, keys)
@@ -458,8 +644,14 @@ impl Incoming {
     /// The batches to insert, under `schema`'s storage schema.
     pub(super) fn shape(self, schema: &WriterSchema) -> Result<Vec<RecordBatch>> {
         match self {
-            Self::Rows(batches) => {
-                validate_against_logical_schema(&schema.logical, &batches)?;
+            Self::Rows(mut batches) => {
+                if prepare_logical_batches(
+                    &schema.logical,
+                    schema.v2_0_schema.as_ref(),
+                    &mut batches,
+                )? {
+                    materialize_views(&mut batches, &schema.logical)?;
+                }
                 // Callers pass logical-shaped batches and never name
                 // `_tombstone`.
                 batches

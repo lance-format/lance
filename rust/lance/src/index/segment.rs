@@ -186,6 +186,10 @@ pub(crate) fn index_details_have_reader(type_url: &str) -> bool {
     if IndexDetailsType::from_url(type_url) == Some(IndexDetailsType::RTree) {
         return true;
     }
+    #[cfg(test)]
+    if super::scalar::legacy_no_batch_test::is_legacy_no_batch_test_details_type(type_url) {
+        return true;
+    }
     false
 }
 
@@ -302,6 +306,10 @@ fn details_index_version(type_url: &str) -> Option<u32> {
     #[cfg(feature = "geo")]
     if plugin_name == "rtree" {
         return Some(lance_geo::rtree::RTREE_ROW_ADDR_DOMAIN_VERSION);
+    }
+    #[cfg(test)]
+    if super::scalar::legacy_no_batch_test::is_legacy_no_batch_test_details_type(type_url) {
+        return Some(0);
     }
     version
 }
@@ -443,13 +451,15 @@ pub(crate) fn merged_minor_version<'a>(
 ) -> u32 {
     sources
         .into_iter()
-        .map(|source| {
-            current_minor_version(source).map_or(source.minor_version, |latest| {
-                source.minor_version.min(latest)
-            })
-        })
+        .map(copied_minor_version)
         .min()
-        .unwrap_or(0)
+        .unwrap_or_default()
+}
+
+pub(super) fn copied_minor_version(source: &IndexMetadata) -> u32 {
+    current_minor_version(source).map_or(source.minor_version, |latest| {
+        source.minor_version.min(latest)
+    })
 }
 
 /// Lets a test advance the minor version its own thread writes.

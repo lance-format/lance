@@ -3,7 +3,8 @@
 
 //! Lance Physical Optimizer Rules
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::sync::{Arc, LazyLock};
 
 use super::TakeExec;
 use super::filtered_read::FilteredReadExec;
@@ -26,6 +27,9 @@ use datafusion::{
     physical_plan::{ExecutionPlan, projection::ProjectionExec},
 };
 use datafusion_physical_expr::{PhysicalExpr, expressions::Column};
+use lance_core::utils::tokio::{
+    get_global_num_compute_intensive_cpus, get_num_compute_intensive_cpus,
+};
 
 /// Rule that eliminates take nodes that are immediately followed by another
 /// take node, fetching the union of the columns in a single node instead.
@@ -256,7 +260,7 @@ impl PhysicalOptimizerRule for EnforceDistribution {
     }
 }
 
-pub fn get_physical_optimizer() -> PhysicalOptimizer {
+static PHYSICAL_OPTIMIZER: LazyLock<PhysicalOptimizer> = LazyLock::new(|| {
     PhysicalOptimizer::with_rules(vec![
         // Rewrite `COUNT(*)`-style aggregates into CountFromMaskExec so they
         // can be answered without scanning column data. Runs before the
@@ -271,8 +275,55 @@ pub fn get_physical_optimizer() -> PhysicalOptimizer {
         Arc::new(EnforceDistribution),
         // Strip the `OutputRequirementExec` a plan may state its ordering with;
         // it cannot execute
-        Arc::new(datafusion::physical_optimizer::output_requirements::OutputRequirements::new_remove_mode()),
+        Arc::new(
+            datafusion::physical_optimizer::output_requirements::OutputRequirements::new_remove_mode(),
+        ),
     ])
+});
+
+static DEFAULT_OPTIMIZER_CONFIGS: LazyLock<[[ConfigOptions; 2]; 2]> = LazyLock::new(|| {
+    let default_partitions = get_global_num_compute_intensive_cpus();
+    let make = |enable_round_robin_repartition: bool, prefer_existing_sort: bool| {
+        let mut options = ConfigOptions::default();
+        options.execution.target_partitions = default_partitions;
+        options.optimizer.enable_round_robin_repartition = enable_round_robin_repartition;
+        options.optimizer.prefer_existing_sort = prefer_existing_sort;
+        options
+    };
+    [
+        [make(false, false), make(false, true)],
+        [make(true, false), make(true, true)],
+    ]
+});
+
+/// Shared static [`PhysicalOptimizer`] instance for internal scanner callers,
+/// avoiding per-query rule `Vec` and `Arc` allocations.
+pub fn physical_optimizer() -> &'static PhysicalOptimizer {
+    &PHYSICAL_OPTIMIZER
+}
+
+/// Borrow a cached [`ConfigOptions`] when the effective partition count matches
+/// the process-wide default, or clone a template when an explicit
+/// `target_parallelism` or task-local `with_compute_concurrency` scope differs.
+pub fn optimizer_config(
+    target_parallelism: Option<usize>,
+    enable_round_robin_repartition: bool,
+    prefer_existing_sort: bool,
+) -> Cow<'static, ConfigOptions> {
+    let cached = &DEFAULT_OPTIMIZER_CONFIGS[usize::from(enable_round_robin_repartition)]
+        [usize::from(prefer_existing_sort)];
+    let effective_partitions = target_parallelism.unwrap_or_else(get_num_compute_intensive_cpus);
+    if effective_partitions == cached.execution.target_partitions {
+        Cow::Borrowed(cached)
+    } else {
+        let mut options = cached.clone();
+        options.execution.target_partitions = effective_partitions;
+        Cow::Owned(options)
+    }
+}
+
+pub fn get_physical_optimizer() -> PhysicalOptimizer {
+    PHYSICAL_OPTIMIZER.clone()
 }
 
 #[cfg(test)]
@@ -465,5 +516,53 @@ mod tests {
         assert_eq!(count_takes(&optimized), 1);
         assert_eq!(optimized.schema(), expected_schema);
         assert_eq!(run(&optimized).await, expected);
+    }
+
+    #[test]
+    fn cached_optimizer_and_configs_match_defaults() {
+        let shared = physical_optimizer();
+        let cloned = get_physical_optimizer();
+        assert_eq!(shared.rules.len(), cloned.rules.len());
+        for (a, b) in shared.rules.iter().zip(cloned.rules.iter()) {
+            assert_eq!(a.name(), b.name());
+        }
+        for enable_rr in [false, true] {
+            for prefer_sort in [false, true] {
+                let cfg = optimizer_config(None, enable_rr, prefer_sort);
+                assert!(matches!(cfg, Cow::Borrowed(_)));
+                assert_eq!(cfg.optimizer.enable_round_robin_repartition, enable_rr);
+                assert_eq!(cfg.optimizer.prefer_existing_sort, prefer_sort);
+                assert_eq!(
+                    cfg.execution.target_partitions,
+                    get_num_compute_intensive_cpus()
+                );
+            }
+        }
+        let custom_partitions = get_num_compute_intensive_cpus() + 1;
+        let owned = optimizer_config(Some(custom_partitions), false, true);
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(owned.execution.target_partitions, custom_partitions);
+        assert!(!owned.optimizer.enable_round_robin_repartition);
+        assert!(owned.optimizer.prefer_existing_sort);
+    }
+
+    #[tokio::test]
+    async fn cached_optimizer_config_respects_compute_concurrency_scope() {
+        use lance_core::utils::tokio::with_compute_concurrency;
+        use std::num::NonZeroUsize;
+
+        let global_default = get_global_num_compute_intensive_cpus();
+        with_compute_concurrency(NonZeroUsize::new(1).unwrap(), async {
+            let scoped = optimizer_config(None, true, false);
+            assert_eq!(scoped.execution.target_partitions, 1);
+            if global_default > 1 {
+                assert!(matches!(scoped, Cow::Owned(_)));
+            }
+        })
+        .await;
+
+        let unscoped = optimizer_config(None, true, false);
+        assert!(matches!(unscoped, Cow::Borrowed(_)));
+        assert_eq!(unscoped.execution.target_partitions, global_default);
     }
 }

@@ -13,7 +13,12 @@ from ._dataset.cleanup import CleanupPolicy, CleanupRule, KeepOne, RemoveAll
 from ._dataset.index import Index, IndexFile
 from ._dataset.merge_insert import MergeInsertBuilder
 from ._dataset.optimize import AutoCleanupConfig
-from ._dataset.scanner import AggregateSplitPlan, LanceScanner, serialize_row_addrs
+from ._dataset.scanner import (
+    AggregateSplitPlan,
+    LanceScanner,
+    scan_partial_state,
+    serialize_row_addrs,
+)
 from ._dataset.stats import DataStatistics, FieldStatistics
 from ._dataset.transaction import LanceOperation, Transaction
 from .blob import (
@@ -141,6 +146,7 @@ __all__ = [
     "io",
     "iops_counter",
     "json_to_schema",
+    "scan_partial_state",
     "schema_to_json",
     "serialize_row_addrs",
     "set_logger",

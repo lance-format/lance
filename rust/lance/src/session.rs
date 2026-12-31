@@ -97,8 +97,6 @@ pub struct Session {
 
     pub(crate) table_session: Arc<TableSession>,
 
-    pub(crate) row_id_fragment_registry: Arc<crate::dataset::rowids::cache::RowIdFragmentRegistry>,
-
     pub(crate) index_extensions: HashMap<(IndexType, String), Arc<dyn IndexExtension>>,
 
     /// The origin latency class the process declares for the IVF_RQ indexes
@@ -139,7 +137,10 @@ impl DeepSizeOf for Session {
         // Measure the actual cache contents through the wrapper types
         size += self.index_cache.deep_size_of_children(context);
         size += self.metadata_cache().deep_size_of_children(context);
-        size += self.row_id_fragment_registry.deep_size_of_children(context);
+        size += self
+            .table_session
+            .row_id_fragment_registry()
+            .deep_size_of_children(context);
         for ext in self.index_extensions.values() {
             size += ext.deep_size_of_children(context);
         }
@@ -326,8 +327,10 @@ impl Session {
     /// columns of their storage files (row ids and factors) resident in a
     /// store charged in the index cache, so that reads fetch only the code
     /// columns from the files. [`ResidentColumnsSetting::Auto`] (the default)
-    /// keeps them when the store's charge fits the cache entry limit,
-    /// whatever the origin;
+    /// requires the store's charge to fit the cache entry limit. For remote
+    /// native plane scans, Auto may instead read the small columns with
+    /// each partition when the file groups its pages by partition and
+    /// loading just the small columns would require many separate reads.
     /// [`ResidentColumnsSetting::On`] keeps them always and
     /// [`ResidentColumnsSetting::Off`] never. Each index resolves the setting
     /// when it opens; results do not depend on it. Other index types ignore
@@ -529,6 +532,17 @@ impl Session {
         self.table_session.spill_store()
     }
 
+    /// Share the configured scratch store with a resource-owned operation.
+    ///
+    /// ```
+    /// # fn example(session: &lance::session::Session) {
+    /// let scratch = session.shared_spill_store();
+    /// # }
+    /// ```
+    pub fn shared_spill_store(&self) -> Arc<dyn SpillStore> {
+        self.table_session.shared_spill_store()
+    }
+
     /// Create a session with custom backends for both caches.
     ///
     /// Each [`CacheSpec`] controls one tier. [`CacheSpec::Default`] uses that
@@ -574,7 +588,7 @@ impl Session {
         let metadata_cache = Self::build_cache(
             metadata_cache,
             DEFAULT_METADATA_CACHE_SIZE,
-            QuickCacheBackend::with_capacity,
+            QuickCacheBackend::with_shared_capacity,
             CacheMetricsKind::Metadata,
         );
         let index_cache = GlobalIndexCache(index_cache);
@@ -591,7 +605,6 @@ impl Session {
             vector_index_opens: Default::default(),
             fts_covering_fill_bytes: Arc::default(),
             table_session: Arc::new(table_session),
-            row_id_fragment_registry: Default::default(),
             index_extensions: HashMap::new(),
             index_origin_latency: None,
             index_resident_columns: ResidentColumnsSetting::Auto,
@@ -713,10 +726,6 @@ impl Session {
         let mut session = self.clone();
         session.index_cache = GlobalIndexCache(table_session.index_cache().clone());
         session.table_session = Arc::new(table_session);
-        if identity.is_none() {
-            // Disabled caches start at the root namespace on a fresh backend.
-            session.row_id_fragment_registry = Arc::default();
-        }
         session
     }
 
@@ -1073,6 +1082,36 @@ mod tests {
                 .get_with_key(&TestKey("shared-session"))
                 .await
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_metadata_caches_use_one_shared_weight_budget() {
+        let session = Session::new(0, 8 << 30, Default::default());
+        for (index, gibibytes) in [3usize, 2, 2].into_iter().enumerate() {
+            session
+                .file_metadata_cache()
+                .insert_with_key(
+                    &WeightedKey(index as u64),
+                    Arc::new(DeclaredWeight(gibibytes << 30)),
+                )
+                .await;
+        }
+        for index in 0..3u64 {
+            assert!(
+                session
+                    .file_metadata_cache()
+                    .get_with_key(&WeightedKey(index))
+                    .await
+                    .is_some(),
+                "metadata entry {index} should remain resident under shared budget"
+            );
+        }
+
+        let default_session = Session::default();
+        assert_eq!(
+            default_session.file_metadata_cache().capacity_bytes(),
+            Some(DEFAULT_METADATA_CACHE_SIZE)
         );
     }
 

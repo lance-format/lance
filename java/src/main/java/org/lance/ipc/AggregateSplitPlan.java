@@ -145,6 +145,7 @@ public final class AggregateSplitPlan implements AutoCloseable {
     private final ArrowReader source;
     private final Map<Long, Field> dictionaryFields = new HashMap<>();
     private Schema schema;
+    private VectorSchemaRoot copiedRoot;
 
     StateReader(BufferAllocator allocator, ArrowReader source) {
       super(allocator);
@@ -159,7 +160,14 @@ public final class AggregateSplitPlan implements AutoCloseable {
       } else if (!schema.getFields().equals(root.getSchema().getFields())) {
         throw new IOException("Aggregate split input schema changed between batches");
       }
-      return root;
+      if (copiedRoot == null) {
+        VectorSchemaRoot exportable = Utils.inAllocatorTree(root, allocator);
+        if (exportable == root) {
+          return root;
+        }
+        copiedRoot = exportable;
+      }
+      return copiedRoot;
     }
 
     @Override
@@ -169,6 +177,7 @@ public final class AggregateSplitPlan implements AutoCloseable {
 
     @Override
     public boolean loadNextBatch() throws IOException {
+      closeCopiedRoot();
       return source.loadNextBatch();
     }
 
@@ -201,7 +210,18 @@ public final class AggregateSplitPlan implements AutoCloseable {
 
     @Override
     protected void closeReadSource() throws IOException {
-      source.close();
+      try {
+        closeCopiedRoot();
+      } finally {
+        source.close();
+      }
+    }
+
+    private void closeCopiedRoot() {
+      if (copiedRoot != null) {
+        copiedRoot.close();
+        copiedRoot = null;
+      }
     }
   }
 

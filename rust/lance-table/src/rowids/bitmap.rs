@@ -212,13 +212,35 @@ impl Bitmap {
         let mut out = if shift == 0 {
             self.data[first_byte..first_byte + out_bytes].to_vec()
         } else {
+            let inv_shift = 8 - shift;
+            let inv_word_shift = 64 - shift;
+            let src = &self.data[first_byte..];
             let mut out = Vec::with_capacity(out_bytes);
-            for j in 0..out_bytes {
-                let i = first_byte + j;
-                let lo = u16::from(self.data[i]);
-                let hi = self.data.get(i + 1).copied().unwrap_or(0);
-                let combined = lo | (u16::from(hi) << 8);
-                out.push((combined >> shift) as u8);
+            let mut j = 0;
+            let full_words = (out_bytes / 8).min(src.len().saturating_sub(1) / 8);
+            if full_words > 0 {
+                let mut cur = u64::from_le_bytes(src[..8].try_into().unwrap());
+                let pair_words = full_words.min(src.len().saturating_sub(8) / 8);
+                let (next_words, _) = src[8..8 + pair_words * 8].as_chunks::<8>();
+                for chunk in next_words {
+                    let next = u64::from_le_bytes(*chunk);
+                    out.extend_from_slice(
+                        &((cur >> shift) | (next << inv_word_shift)).to_le_bytes(),
+                    );
+                    cur = next;
+                }
+                j = pair_words * 8;
+                if pair_words < full_words {
+                    let hi = u64::from(src[j + 8]);
+                    out.extend_from_slice(&((cur >> shift) | (hi << inv_word_shift)).to_le_bytes());
+                    j += 8;
+                }
+            }
+            while j < out_bytes {
+                let lo = src[j];
+                let hi = src.get(j + 1).copied().unwrap_or(0);
+                out.push((lo >> shift) | (hi << inv_shift));
+                j += 1;
             }
             out
         };
@@ -643,5 +665,127 @@ mod tests {
         let flat: Vec<u64> = chunks.iter().flat_map(|c| c.iter()).collect();
         assert_eq!(flat.len(), 3_072);
         assert_eq!(flat, seq.iter().collect::<Vec<_>>());
+    }
+
+    fn copy_window_byte_oracle(bitmap: &Bitmap, start: usize, len: usize) -> Bitmap {
+        let out_bytes = len.div_ceil(8);
+        if out_bytes == 0 {
+            return Bitmap::from_parts(Vec::new(), 0);
+        }
+        let first_byte = start / 8;
+        let shift = start % 8;
+        let mut out = if shift == 0 {
+            bitmap.data[first_byte..first_byte + out_bytes].to_vec()
+        } else {
+            let mut out = Vec::with_capacity(out_bytes);
+            for j in 0..out_bytes {
+                let i = first_byte + j;
+                let lo = u16::from(bitmap.data[i]);
+                let hi = bitmap.data.get(i + 1).copied().unwrap_or(0);
+                let combined = lo | (u16::from(hi) << 8);
+                out.push((combined >> shift) as u8);
+            }
+            out
+        };
+        let remainder = len % 8;
+        if remainder != 0 {
+            let tail_mask = (1_u8 << remainder) - 1;
+            if let Some(last) = out.last_mut() {
+                *last &= tail_mask;
+            }
+        }
+        Bitmap::from_parts(out, len)
+    }
+
+    #[test]
+    fn test_copy_window_matches_byte_oracle() {
+        // Non-multiple-of-8 total length so trailing source padding bits exist.
+        let total_len: usize = 70_005;
+        let data: Vec<u8> = (0..total_len.div_ceil(8))
+            .map(|i| (i as u8).wrapping_mul(131).wrapping_add(17))
+            .collect();
+        let mut bm = Bitmap::from_parts(data, total_len);
+        // Zero trailing padding bits in the source bitmap so it is valid.
+        let rem = total_len % 8;
+        if rem != 0 {
+            *bm.data.last_mut().unwrap() &= (1_u8 << rem) - 1;
+        }
+        assert!(bm.has_valid_padding());
+
+        for shift in 0..8 {
+            let start = 16 + shift;
+            for len in 0..=260 {
+                let actual = bm.copy_window(start, len);
+                let expected = copy_window_byte_oracle(&bm, start, len);
+                assert!(
+                    actual.has_valid_padding(),
+                    "invalid padding for shift={shift} len={len}"
+                );
+                assert_eq!(actual.data, expected.data, "shift={shift} len={len}");
+                assert_eq!(actual.len, expected.len, "shift={shift} len={len}");
+            }
+            for len in [4096, 65537] {
+                let actual = bm.copy_window(start, len);
+                let expected = copy_window_byte_oracle(&bm, start, len);
+                assert!(
+                    actual.has_valid_padding(),
+                    "invalid padding for shift={shift} len={len}"
+                );
+                assert_eq!(actual.data, expected.data, "shift={shift} len={len}");
+                assert_eq!(actual.len, expected.len, "shift={shift} len={len}");
+            }
+        }
+
+        // Exact end-of-bitmap boundary across all shifts and tail lengths.
+        for tail_len in [0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 255, 256, 4096] {
+            for shift in 0..8 {
+                let start = total_len - tail_len;
+                let adjusted_start = start.saturating_sub((start % 8 + 8 - shift) % 8);
+                let len = total_len - adjusted_start;
+                let actual = bm.copy_window(adjusted_start, len);
+                let expected = copy_window_byte_oracle(&bm, adjusted_start, len);
+                assert!(
+                    actual.has_valid_padding(),
+                    "invalid padding at end for start={adjusted_start} len={len}"
+                );
+                assert_eq!(
+                    actual.data, expected.data,
+                    "end boundary start={adjusted_start} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_copy_window_exact_source_tail_cases() {
+        // Exercise pair_words < full_words (src.len() == out_bytes + 1) and
+        // exact-end src.len() == out_bytes.
+        for out_bytes in [1usize, 7, 8, 9, 15, 16, 17, 24] {
+            let len = out_bytes * 8;
+            for extra in [0usize, 1, 7, 8] {
+                let src_len = len + extra;
+                let data: Vec<u8> = (0..src_len.div_ceil(8))
+                    .map(|i| (i as u8).wrapping_mul(73).wrapping_add(29))
+                    .collect();
+                let mut bm = Bitmap::from_parts(data, src_len);
+                let rem = src_len % 8;
+                if rem != 0 {
+                    *bm.data.last_mut().unwrap() &= (1_u8 << rem) - 1;
+                }
+                for shift in 1..=extra.min(7) {
+                    let window_len = src_len - shift;
+                    let actual = bm.copy_window(shift, window_len);
+                    let expected = copy_window_byte_oracle(&bm, shift, window_len);
+                    assert!(
+                        actual.has_valid_padding(),
+                        "out_bytes={out_bytes} extra={extra} shift={shift}"
+                    );
+                    assert_eq!(
+                        actual.data, expected.data,
+                        "out_bytes={out_bytes} extra={extra} shift={shift}"
+                    );
+                }
+            }
+        }
     }
 }

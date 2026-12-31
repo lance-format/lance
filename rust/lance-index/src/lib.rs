@@ -60,6 +60,7 @@ macro_rules! arch_dispatch {
 pub(crate) use arch_dispatch;
 
 // Re-export core traits from lance-index-core
+pub use lance_index_core::resources;
 pub use lance_index_core::{Index, IndexParams, IndexType, VECTOR_ROW_ADDR_DOMAIN_VERSION};
 
 pub const INDEX_FILE_NAME: &str = "index.idx";

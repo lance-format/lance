@@ -1954,3 +1954,304 @@ async fn test_binary_copy_column_buffers_uncapped_vs_constrained() {
         assert_eq!(got_b.as_ref(), buf_b.as_slice());
     }
 }
+
+fn make_incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    for chunk in out.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    out
+}
+
+fn make_incompressible_utf8(seed: u64, len: usize) -> String {
+    // 64-char ASCII alphabet with high entropy per byte (~6 bits/byte) so general
+    // block compressors cannot collapse it while remaining 100% valid UTF-8.
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let mut word = state;
+        for _ in 0..10 {
+            if out.len() == len {
+                break;
+            }
+            out.push(ALPHABET[(word & 0x3f) as usize]);
+            word >>= 6;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+async fn total_table_stored_bytes(table: &Table) -> u64 {
+    let mut total = 0u64;
+    for frag in table.get_fragments() {
+        for df in &frag.metadata().files {
+            if let Some(sz) = df.file_size_bytes.get() {
+                total += sz.get();
+            } else {
+                let (store, path) = table.view().resolve_data_file_location(df).await.unwrap();
+                total += store.size(&path).await.unwrap() as u64;
+            }
+        }
+    }
+    total
+}
+
+async fn read_ordered_id_var_payloads(table: &Table) -> Vec<(i64, Vec<u8>)> {
+    let mut rows = Vec::new();
+    for fragment in table.get_fragments() {
+        let reader = fragment
+            .open(table.schema(), Default::default())
+            .await
+            .unwrap();
+        let stream = reader.read_all(1024).await.unwrap();
+        let batches: Vec<RecordBatch> = stream.buffered(1).try_collect().await.unwrap();
+        for batch in batches {
+            let ids = batch["id"].as_primitive::<Int64Type>();
+            match batch["payload"].data_type() {
+                DataType::Binary => {
+                    let col = batch["payload"].as_binary::<i32>();
+                    for i in 0..batch.num_rows() {
+                        rows.push((ids.value(i), col.value(i).to_vec()));
+                    }
+                }
+                DataType::LargeBinary => {
+                    let col = batch["payload"].as_binary::<i64>();
+                    for i in 0..batch.num_rows() {
+                        rows.push((ids.value(i), col.value(i).to_vec()));
+                    }
+                }
+                DataType::Utf8 => {
+                    let col = batch["payload"].as_string::<i32>();
+                    for i in 0..batch.num_rows() {
+                        rows.push((ids.value(i), col.value(i).as_bytes().to_vec()));
+                    }
+                }
+                DataType::LargeUtf8 => {
+                    let col = batch["payload"].as_string::<i64>();
+                    for i in 0..batch.num_rows() {
+                        rows.push((ids.value(i), col.value(i).as_bytes().to_vec()));
+                    }
+                }
+                other => panic!("unexpected payload data type: {other:?}"),
+            }
+        }
+    }
+    rows
+}
+
+fn make_dict_var_batch(
+    data_type: &DataType,
+    start_id: i64,
+    rows: usize,
+    b0: &[u8],
+    b1: &[u8],
+    s0: &str,
+    s1: &str,
+) -> RecordBatch {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int64, false),
+        ArrowField::new("payload", data_type.clone(), false),
+    ]));
+    let ids: Vec<i64> = (start_id..start_id + rows as i64).collect();
+    let payload: ArrayRef = match data_type {
+        DataType::Binary => Arc::new(BinaryArray::from_iter_values((0..rows).map(|i| {
+            if (start_id as usize + i).is_multiple_of(2) {
+                b0
+            } else {
+                b1
+            }
+        }))),
+        DataType::LargeBinary => Arc::new(arrow_array::LargeBinaryArray::from_iter_values(
+            (0..rows).map(|i| {
+                if (start_id as usize + i).is_multiple_of(2) {
+                    b0
+                } else {
+                    b1
+                }
+            }),
+        )),
+        DataType::Utf8 => Arc::new(StringArray::from_iter_values((0..rows).map(|i| {
+            if (start_id as usize + i).is_multiple_of(2) {
+                s0
+            } else {
+                s1
+            }
+        }))),
+        DataType::LargeUtf8 => Arc::new(arrow_array::LargeStringArray::from_iter_values(
+            (0..rows).map(|i| {
+                if (start_id as usize + i).is_multiple_of(2) {
+                    s0
+                } else {
+                    s1
+                }
+            }),
+        )),
+        other => panic!("unsupported variable-width type: {other:?}"),
+    };
+    RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ids)), payload]).unwrap()
+}
+
+#[rstest]
+#[case::large_binary_384m(DataType::LargeBinary, 384 << 20)]
+#[case::binary_384m(DataType::Binary, 384 << 20)]
+#[case::utf8_1024m(DataType::Utf8, 1024 << 20)]
+#[case::large_binary_1536m(DataType::LargeBinary, 1536 << 20)]
+#[case::binary_1536m(DataType::Binary, 1536 << 20)]
+#[case::utf8_1536m(DataType::Utf8, 1536 << 20)]
+#[case::large_utf8_1536m(DataType::LargeUtf8, 1536 << 20)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_constrained_v22_compaction_preserves_wide_dictionary_storage(
+    #[case] data_type: DataType,
+    #[case] host_budget_bytes: u64,
+) {
+    // 4 fragments x 180 rows = 720 rows of alternating 256 KiB incompressible values
+    // (mirrors one `dict_compact_52` task under `< 2 GiB` ConstrainedCompactionPolicy).
+    // Before LD-1981, V2.2 compaction blew up stored bytes ~89x (~2 MiB -> ~180 MiB).
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let b0 = make_incompressible_bytes(101, 256 * 1024);
+    let b1 = make_incompressible_bytes(202, 256 * 1024);
+    let s0 = make_incompressible_utf8(303, 256 * 1024);
+    let s1 = make_incompressible_utf8(404, 256 * 1024);
+
+    let batches: Vec<RecordBatch> = (0..4)
+        .map(|f| make_dict_var_batch(&data_type, f * 180, 180, &b0, &b1, &s0, &s1))
+        .collect();
+    let seeded = write_fragments_table(uri, batches, LanceFileVersion::V2_2, false).await;
+    let pre_stored = total_table_stored_bytes(&seeded).await;
+    let expected = read_ordered_id_var_payloads(&seeded).await;
+
+    let policy = ConstrainedCompactionPolicy::from_cgroup_limit(Some(host_budget_bytes))
+        .expect("< 2 GiB host budget must activate ConstrainedCompactionPolicy");
+    let read_budget = Arc::new(ReadMemoryBudget::new(policy.batch_size_bytes * 8));
+    let session = Arc::new(TableSession::default().with_read_budget(read_budget.clone()));
+    let table = TableBuilder::from_uri(uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+
+    let task = TaskData {
+        fragments: table.manifest.fragments.as_ref().clone(),
+        kind: CompactionTaskKind::RewriteFragments,
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let opts = CompactionOptions {
+        target_rows_per_fragment: 720,
+        ..Default::default()
+    };
+
+    let rewrite = rewrite_files_with_policy(
+        &table,
+        &task,
+        &opts,
+        &CompactionHooks::default(),
+        None,
+        None,
+        Some(policy),
+    )
+    .await
+    .unwrap();
+    let mut compacted = table.clone();
+    commit_compaction(&mut compacted, vec![rewrite], &opts)
+        .await
+        .unwrap();
+
+    assert_eq!(compacted.count_fragments(), 1);
+    let post_stored = total_table_stored_bytes(&compacted).await;
+    assert!(
+        post_stored <= pre_stored.saturating_mul(2),
+        "expected post_stored ({post_stored}) <= 2 * pre_stored ({pre_stored}) for {data_type:?} under {} MiB",
+        host_budget_bytes >> 20
+    );
+    assert_eq!(read_ordered_id_var_payloads(&compacted).await, expected);
+    assert_released_eventually(&read_budget).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_constrained_v22_compaction_cardinality_shift_and_incompressible() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let b0 = make_incompressible_bytes(701, 256 * 1024);
+    let b1 = make_incompressible_bytes(702, 256 * 1024);
+
+    // Fragment 0..1: low-cardinality alternating 256 KiB values (2 x 120 rows).
+    // Fragment 2: high-cardinality unique 64 KiB incompressible values (32 rows).
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int64, false),
+        ArrowField::new("payload", DataType::LargeBinary, false),
+    ]));
+    let f0 = make_dict_var_batch(&DataType::LargeBinary, 0, 120, &b0, &b1, "", "");
+    let f1 = make_dict_var_batch(&DataType::LargeBinary, 120, 120, &b0, &b1, "", "");
+    let unique_payloads: Vec<Vec<u8>> = (0..32)
+        .map(|i| make_incompressible_bytes(9000 + i as u64, 64 * 1024))
+        .collect();
+    let f2 = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values(240..272)),
+            Arc::new(arrow_array::LargeBinaryArray::from_iter_values(
+                unique_payloads.iter().map(Vec::as_slice),
+            )),
+        ],
+    )
+    .unwrap();
+
+    let seeded = write_fragments_table(uri, vec![f0, f1, f2], LanceFileVersion::V2_2, false).await;
+    let pre_stored = total_table_stored_bytes(&seeded).await;
+    let expected = read_ordered_id_var_payloads(&seeded).await;
+
+    let policy = ConstrainedCompactionPolicy::from_cgroup_limit(Some(384 << 20)).unwrap();
+    let read_budget = Arc::new(ReadMemoryBudget::new(policy.batch_size_bytes * 8));
+    let session = Arc::new(TableSession::default().with_read_budget(read_budget.clone()));
+    let table = TableBuilder::from_uri(uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+
+    let task = TaskData {
+        fragments: table.manifest.fragments.as_ref().clone(),
+        kind: CompactionTaskKind::RewriteFragments,
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let opts = CompactionOptions {
+        target_rows_per_fragment: 500,
+        ..Default::default()
+    };
+
+    let rewrite = rewrite_files_with_policy(
+        &table,
+        &task,
+        &opts,
+        &CompactionHooks::default(),
+        None,
+        None,
+        Some(policy),
+    )
+    .await
+    .unwrap();
+    let mut compacted = table.clone();
+    commit_compaction(&mut compacted, vec![rewrite], &opts)
+        .await
+        .unwrap();
+
+    let post_stored = total_table_stored_bytes(&compacted).await;
+    assert!(
+        post_stored <= pre_stored.saturating_mul(2),
+        "cardinality shift post_stored ({post_stored}) exceeded 2x pre_stored ({pre_stored})"
+    );
+    assert_eq!(read_ordered_id_var_payloads(&compacted).await, expected);
+    assert_released_eventually(&read_budget).await;
+}

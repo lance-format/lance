@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::tracing::{
@@ -744,6 +745,142 @@ impl CommitHandler for ExternalManifestCommitHandler {
             Err(error) if error.is_not_found() => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    fn list_cleanup_manifests<'a>(
+        &'a self,
+        base: &'a Path,
+        storage: &'a Storage,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        let store = &self.external_manifest_store;
+        futures::stream::once(async move {
+            if let Some(rows) = store.list_versions(base.as_ref(), None).await? {
+                return Ok::<_, Error>(futures::stream::iter(rows.into_iter().map(Ok)).boxed());
+            }
+            // A failed COPY can leave the only live manifest at its staging key.
+            // Inspect those references in the same listing as canonical objects.
+            let versions = base.clone().join(super::VERSIONS_DIR);
+            Ok(storage
+                .list(Some(&versions))
+                .map_err(Error::from)
+                .try_filter_map(move |meta| async move {
+                    let Some(version) = meta
+                        .location
+                        .filename()
+                        .and_then(ManifestNamingScheme::parse_staging_version)
+                        .filter(|v| !is_detached_version(*v))
+                    else {
+                        return Ok(ManifestLocation::try_from(meta).ok());
+                    };
+                    match store.get_manifest_location(base.as_ref(), version).await {
+                        Ok(mut loc) if loc.path == meta.location => {
+                            loc.size = Some(meta.size);
+                            loc.last_modified = Some(meta.last_modified);
+                            loc.e_tag = meta.e_tag;
+                            Ok(Some(loc))
+                        }
+                        // Finalization can move the registration after the listing
+                        // has passed its canonical key. Include the selected copy
+                        // even if it was not visible to that listing.
+                        Ok(loc) if loc.path == loc.naming_scheme.manifest_path(base, version) => {
+                            Ok(Some(loc))
+                        }
+                        Ok(_) => Ok(None),
+                        Err(error) if error.is_not_found() => Ok(None),
+                        Err(error) => Err(error),
+                    }
+                })
+                .boxed())
+        })
+        .try_flatten()
+        .boxed()
+    }
+
+    async fn resolve_cleanup_location(
+        &self,
+        base: &Path,
+        version: Option<u64>,
+        storage: &Storage,
+    ) -> Result<ManifestLocation> {
+        let store = &self.external_manifest_store;
+        let mut location = match version {
+            Some(version) => match store.get_manifest_location(base.as_ref(), version).await {
+                Ok(location) => location,
+                // Unlike checkout, never register an older version on a read.
+                Err(Error::NotFound { .. }) => {
+                    return default_resolve_version(base, version, storage).await;
+                }
+                Err(error) => return Err(error),
+            },
+            None => match store.get_latest_manifest_location(base.as_ref()).await? {
+                Some(location) if is_detached_version(location.version) => {
+                    return Err(Error::invalid_input(format!(
+                        "Detached version {} cannot be the latest version of {base}",
+                        location.version
+                    )));
+                }
+                Some(location) => location,
+                None => return current_manifest_path(storage, base).await,
+            },
+        };
+        if location.identity.is_some() {
+            return recorded_as_final(location, storage).await;
+        }
+        if location.path.extension() == Some(MANIFEST_EXTENSION) {
+            return Self::verify_finalized_manifest_location(base, location, storage).await;
+        }
+        // Read staging in place. Its token cannot identify the canonical copy
+        // and a cache keyed only by version could contain that other object.
+        location.size = None;
+        location.e_tag = None;
+        Ok(location)
+    }
+
+    fn cleanup_manifest<'a>(
+        &'a self,
+        base: &'a Path,
+        listed: &'a ManifestLocation,
+        storage: &'a Storage,
+    ) -> BoxFuture<'a, Result<Option<ManifestLocation>>> {
+        Box::pin(async move {
+            let version = listed.version;
+            let record = match self
+                .external_manifest_store
+                .get_manifest_location(base.as_ref(), version)
+                .await
+            {
+                Ok(record) => record,
+                // Numbered checkout also falls back to storage for versions
+                // predating registration. Maintenance must not register them.
+                Err(Error::NotFound { .. }) => {
+                    default_resolve_version(base, version, storage).await?
+                }
+                Err(error) => return Err(error),
+            };
+            if record.path == listed.path {
+                return Ok(Some(record));
+            }
+            if record.identity.is_some()
+                || listed.path != listed.naming_scheme.manifest_path(base, version)
+            {
+                return Ok(None);
+            }
+            if record.path.extension() == Some(MANIFEST_EXTENSION) {
+                // A naming migration can leave the registry pointing at V1.
+                let resolved =
+                    Self::verify_finalized_manifest_location(base, record, storage).await?;
+                return Ok((resolved.path == listed.path).then_some(resolved));
+            }
+            // COPY may have succeeded without updating the registry. Return
+            // the selected staging source so the caller checks both manifests.
+            let copied = record
+                .path
+                .as_ref()
+                .strip_prefix(listed.path.as_ref())
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+            Ok(copied.then_some(record))
+        })
     }
 
     async fn resolve_latest_location(
@@ -2443,7 +2580,7 @@ mod tests {
 
     async fn versions_dir_files(storage: &Storage, base_path: &Path) -> Vec<String> {
         let mut files: Vec<String> = storage
-            .list_objects(Some(&base_path.clone().join(VERSIONS_DIR)))
+            .list(Some(&base_path.clone().join(VERSIONS_DIR)))
             .map_ok(|meta| meta.location.filename().unwrap().to_string())
             .try_collect()
             .await

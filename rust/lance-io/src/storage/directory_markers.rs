@@ -207,7 +207,7 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
 
     use super::*;
-    use crate::storage::{BackendWrapper, Path, StorageBackend};
+    use crate::storage::{BackendWrapper, ListOptions, Path, StorageBackend};
     use crate::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
     use crate::utils::tracking_store::{IoStats, IoTrackingBackend};
 
@@ -400,7 +400,7 @@ mod tests {
         .await
         .unwrap();
         let files: Vec<_> = store
-            .list(Some(Path::from("dataset")))
+            .list(Some(&Path::from("dataset")))
             .map_ok(|meta| meta.location)
             .try_collect()
             .await
@@ -413,10 +413,9 @@ mod tests {
             ]
         );
         let files: Vec<_> = store
-            .inner
-            .list_with_offset(
+            .list_with_options(
                 Some(&Path::from("dataset")),
-                &Path::from("dataset/data/empty"),
+                ListOptions::default().with_offset(Path::from("dataset/data/empty")),
             )
             .map_ok(|meta| meta.location)
             .try_collect()

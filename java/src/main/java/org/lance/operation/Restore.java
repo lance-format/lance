@@ -51,6 +51,11 @@ public class Restore implements Operation {
     return version == that.version;
   }
 
+  @Override
+  public int hashCode() {
+    return Long.hashCode(version);
+  }
+
   public static Builder builder() {
     return new Builder();
   }

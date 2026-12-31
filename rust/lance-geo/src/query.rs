@@ -110,7 +110,7 @@ impl ScalarQueryParser for GeoQueryParser {
     fn visit_scalar_function(
         &self,
         column: &str,
-        _data_type: &DataType,
+        data_type: &DataType,
         func: &ScalarUDF,
         args: &[Expr],
     ) -> Option<IndexedExpression> {
@@ -126,8 +126,9 @@ impl ScalarQueryParser for GeoQueryParser {
         {
             let left_arg = &args[0];
             let right_arg = &args[1];
+            let is_column = |expr: &Expr| self.is_valid_reference(expr, data_type).is_some();
             return match (left_arg, right_arg) {
-                (Expr::Literal(left_value, metadata), Expr::Column(_)) => {
+                (Expr::Literal(left_value, metadata), reference) if is_column(reference) => {
                     let mut field = Field::new("_geo", left_value.data_type(), false);
                     if let Some(metadata) = metadata {
                         field = field.with_metadata(metadata.to_hashmap());
@@ -144,7 +145,7 @@ impl ScalarQueryParser for GeoQueryParser {
                         true,
                     ))
                 }
-                (Expr::Column(_), Expr::Literal(right_value, metadata)) => {
+                (reference, Expr::Literal(right_value, metadata)) if is_column(reference) => {
                     let mut field = Field::new("_geo", right_value.data_type(), false);
                     if let Some(metadata) = metadata {
                         field = field.with_metadata(metadata.to_hashmap());
@@ -173,7 +174,7 @@ mod tests {
     use std::collections::HashMap;
 
     use datafusion_common::metadata::FieldMetadata;
-    use datafusion_expr::{ColumnarValue, Volatility, col, create_udf};
+    use datafusion_expr::{ColumnarValue, Volatility, col, create_udf, lit};
     use lance_index::scalar::expression::{ScalarIndexExpr, ScalarIndexSearch};
     use rstest::rstest;
 
@@ -185,19 +186,28 @@ mod tests {
         GeoQueryParser::new("geom_idx".to_string(), "RTree".to_string())
     }
 
-    fn visit(function: &str, args: &[Expr]) -> Option<IndexedExpression> {
-        let udf = create_udf(
-            function,
+    fn udf(name: &str, return_type: DataType) -> ScalarUDF {
+        create_udf(
+            name,
             vec![DataType::Binary, DataType::Binary],
-            DataType::Boolean,
+            return_type,
             Volatility::Immutable,
             Arc::new(
                 |_: &[ColumnarValue]| -> datafusion_common::Result<ColumnarValue> {
                     unreachable!("the parser never runs the function")
                 },
             ),
-        );
+        )
+    }
+
+    fn visit(function: &str, args: &[Expr]) -> Option<IndexedExpression> {
+        let udf = udf(function, DataType::Boolean);
         parser().visit_scalar_function("geom", &DataType::Binary, &udf, args)
+    }
+
+    /// A reference to a geometry inside a struct column.
+    fn nested_geometry_column() -> Expr {
+        udf("get_field", DataType::Binary).call(vec![col("place"), lit("geom")])
     }
 
     fn geometry() -> Expr {
@@ -232,6 +242,7 @@ mod tests {
             "st_coveredby"
         )]
         function: &str,
+        #[values(col("geom"), nested_geometry_column())] column: Expr,
         #[values(false, true)] is_literal_first: bool,
     ) {
         let value = ScalarValue::Binary(Some(vec![1, 2, 3]));
@@ -241,9 +252,9 @@ mod tests {
         )]));
         let literal = Expr::Literal(value.clone(), Some(metadata));
         let args = if is_literal_first {
-            [literal, col("geom")]
+            [literal, column]
         } else {
-            [col("geom"), literal]
+            [column, literal]
         };
 
         let search = rechecked_search(visit(function, &args).unwrap());

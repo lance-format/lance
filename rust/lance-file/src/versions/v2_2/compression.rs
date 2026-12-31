@@ -23,14 +23,32 @@ use lance_encoding::{
 #[derive(Debug, Clone)]
 pub(super) struct Strategy {
     params: CompressionParams,
+    bounded: bool,
 }
 
 impl Strategy {
     pub(super) fn new(params: CompressionParams) -> Self {
-        Self { params }
+        Self {
+            params,
+            bounded: false,
+        }
+    }
+
+    pub(super) fn bounded() -> Self {
+        Self {
+            params: CompressionParams::default(),
+            bounded: true,
+        }
     }
 
     fn field_params(&self, field: &Field) -> CompressionFieldParams {
+        if self.bounded {
+            return CompressionFieldParams {
+                compression: Some("none".into()),
+                axis_delta: Some(lance_encoding::compression_config::AxisDeltaMode::Off),
+                ..Default::default()
+            };
+        }
         let mut params = self
             .params
             .get_field_params(&field.name, &field.data_type());
@@ -74,6 +92,10 @@ impl Strategy {
 }
 
 impl CompressionStrategy for Strategy {
+    fn allows_dictionary(&self) -> bool {
+        !self.bounded
+    }
+
     fn minichunk_size(&self, field: &Field) -> Result<Option<u64>> {
         self.params.minichunk_size(field, None)
     }

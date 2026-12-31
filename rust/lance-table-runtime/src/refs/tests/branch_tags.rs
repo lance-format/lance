@@ -25,12 +25,12 @@ async fn publish_branch(table: &crate::Table, name: &str) {
 async fn delete_rechecks_tags_after_inspection() {
     let table = branch_table().await;
     let branches = table.branches();
-    let blockers = branches.deletion_blockers("dev").await.unwrap();
+    let (id, blockers) = branches.inspect_deletion("dev").await.unwrap();
     assert!(blockers.branches.is_empty() && blockers.tags.is_empty());
 
     let peer = table.checkout_branch("dev").await.unwrap();
     peer.tags().create("release", ("dev", 1)).await.unwrap();
-    let err = branches.delete("dev", false).await.unwrap_err();
+    let err = branches.delete_if_matches("dev", &id).await.unwrap_err();
     assert!(matches!(err, Error::RefConflict { .. }));
     assert!(err.to_string().contains("release"));
     assert_eq!(
@@ -41,6 +41,70 @@ async fn delete_rechecks_tags_after_inspection() {
             .version_id(),
         1
     );
+}
+
+#[tokio::test]
+async fn checked_branch_delete_rechecks_generation_and_children() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    let (old, _) = branches.inspect_deletion("dev").await.unwrap();
+    branches.delete_if_matches("dev", &old).await.unwrap();
+    assert!(matches!(
+        branches.delete_if_matches("dev", &old).await,
+        Err(Error::RefConflict { .. })
+    ));
+    publish_branch(&table, "dev").await;
+    let (current, _) = branches.inspect_deletion("dev").await.unwrap();
+    assert_ne!(old, current);
+    let error = branches.delete_if_matches("dev", &old).await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }));
+    assert!(error.to_string().contains("dev"), "{error}");
+    assert_eq!(branches.get("dev").await.unwrap().identifier, current);
+
+    branches.create("child", 1, Some("dev")).await.unwrap();
+    let error = branches
+        .delete_if_matches("dev", &current)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }));
+    assert!(error.to_string().contains("child"), "{error}");
+    branches.delete("child", false).await.unwrap();
+    branches
+        .replace_metadata("dev", HashMap::from([("status".into(), "done".into())]))
+        .await
+        .unwrap();
+    branches.delete_if_matches("dev", &current).await.unwrap();
+}
+
+#[tokio::test]
+async fn checked_branch_delete_requires_a_stored_generation_only_for_the_target() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    let path = branch_contents_path(table.refs.base(), "dev");
+    let mut legacy = serde_json::to_value(branches.get("dev").await.unwrap()).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("identifier")
+        .unwrap();
+    table
+        .refs
+        .storage
+        .put(&path, &serde_json::to_vec(&legacy).unwrap())
+        .await
+        .unwrap();
+
+    let (id, _) = branches.inspect_deletion("dev").await.unwrap();
+    let err = branches.delete_if_matches("dev", &id).await.unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(err.to_string().contains("dev"), "{err}");
+
+    let child = branches.create("child", 1, Some("dev")).await.unwrap();
+    branches
+        .delete_if_matches("child", &child.identifier)
+        .await
+        .unwrap();
+    branches.delete("dev", false).await.unwrap();
 }
 
 #[tokio::test]
@@ -131,7 +195,12 @@ async fn reject_target_from_previous_branch_generation() {
     let refs = &table.refs;
     let tags = refs.tags();
     let (contents, target) = tags
-        .build_tag_content_by_ref(("dev", 1), None, None, HashMap::new())
+        .build_tag_content_by_ref(
+            Selector::Explicit(("dev", 1).into()),
+            None,
+            None,
+            HashMap::new(),
+        )
         .await
         .unwrap();
     refs.branches().delete("dev", false).await.unwrap();
@@ -168,7 +237,7 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
         .await
         .unwrap();
     let directory = refs.base().clone().join(REFS_DIR).join("intents");
-    let mut files = refs.storage.list(Some(directory));
+    let mut files = refs.storage.list(Some(&directory));
     let marker = files.try_next().await.unwrap().unwrap().location;
     assert!(files.try_next().await.unwrap().is_none());
     assert!(futures::poll!(Box::pin(intent.write(std::future::pending()))).is_pending());

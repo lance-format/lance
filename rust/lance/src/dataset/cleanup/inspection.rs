@@ -10,6 +10,7 @@ use super::locations::{DataFileSink, remove_prefix};
 use super::telemetry;
 use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
 use crate::dataset::TRANSACTIONS_DIR;
+use crate::dataset::version_retention::{check_cleanup_snapshot, invalid_cleanup_snapshot};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::spawn_cpu;
@@ -423,6 +424,30 @@ impl CleanupInspection {
 }
 
 impl<'a> CleanupTask<'a> {
+    pub(super) async fn read_retention_version(&self, version: u64) -> Result<Manifest> {
+        let state = &self.dataset.table_state;
+        let location = state
+            .commit_handler
+            .resolve_cleanup_location(&state.base, Some(version), &state.storage)
+            .await?;
+        telemetry::record_manifest_open();
+        let manifest = match read_manifest(&state.storage, &location.path, location.size).await {
+            // A finalizer can move a registered staging object while we read it.
+            // Its disappearance does not prove that the version expired.
+            Err(error) if error.is_not_found() && location.path.extension() != Some("manifest") => {
+                return Err(Error::Cleanup {
+                    message: format!(
+                        "Cannot verify staging manifest {} for version {version}",
+                        location.path
+                    ),
+                });
+            }
+            result => result?,
+        };
+        ensure_can_read_manifest(&manifest)?;
+        Ok(manifest)
+    }
+
     /// The commit `KeepOne` ages are measured from.
     pub(super) async fn resolve_thinning_anchor(&self) -> Result<ThinningAnchor> {
         // Other readers can use a durable hint even when this process disables it.
@@ -436,29 +461,7 @@ impl<'a> CleanupTask<'a> {
             None
         };
         let hinted_manifest = if let Some(version) = hinted_version {
-            let result = async {
-                let location = self
-                    .dataset
-                    .table_state
-                    .commit_handler
-                    .resolve_version_location(
-                        &self.dataset.table_state.base,
-                        version,
-                        self.dataset.table_state.storage.as_ref(),
-                    )
-                    .await?;
-                telemetry::record_manifest_open();
-                let manifest = read_manifest(
-                    &self.dataset.table_state.storage,
-                    &location.path,
-                    location.size,
-                )
-                .await?;
-                ensure_can_read_manifest(&manifest)?;
-                Ok::<_, Error>(manifest)
-            }
-            .await;
-            match result {
+            match self.read_retention_version(version).await {
                 Ok(manifest) => Some(manifest),
                 // Explicit expiration can remove an old hint target. Discovery
                 // also falls back to listing when that target no longer exists.
@@ -495,9 +498,10 @@ impl<'a> CleanupTask<'a> {
                 |location| {
                     let (inspection, survivors, recorded) = (&inspection, &survivors, &recorded);
                     async move {
+                        let version = location.version;
                         if let Some(candidate) = self
                             .process_manifest_file_into(
-                                location.clone(),
+                                location,
                                 inspection,
                                 expiry,
                                 verification_threshold,
@@ -506,17 +510,33 @@ impl<'a> CleanupTask<'a> {
                             )
                             .await?
                         {
-                            survivors.lock().unwrap().offer(candidate, location);
+                            survivors.lock().unwrap().offer(candidate, version);
                         }
                         Ok(())
                     }
                 },
             )
             .await?;
-        // Survivors are only known once every manifest has been seen. Re-read
-        // one manifest per occupied bucket, keeping the planning pass bounded by
-        // bucket count rather than retaining large manifests in memory.
-        stream::iter(survivors.into_inner().unwrap().into_survivors().map(Ok))
+        if !inspection.lock().unwrap().verified_read_version {
+            return Err(invalid_cleanup_snapshot(self.dataset));
+        }
+        self.dataset.table_view().ensure_branch_exists().await?;
+        // Keep every copy of a winning version. Either the registered staging
+        // object or the canonical copy can finish its read first.
+        let winners: HashSet<_> = survivors.into_inner().unwrap().into_survivors().collect();
+        let mut retained = Vec::new();
+        if !winners.is_empty() {
+            let inspection = inspection.lock().unwrap();
+            for expired in inspection.old_manifests.values() {
+                if winners.contains(&expired.version) {
+                    let location = expired.cache_location.as_ref().ok_or_else(|| {
+                        Error::internal("Missing local manifest location for thinning")
+                    })?;
+                    retained.push(location.clone());
+                }
+            }
+        }
+        stream::iter(retained.into_iter().map(Ok))
             .try_for_each_concurrent(
                 self.dataset.table_state.storage.io_parallelism(),
                 |location| {
@@ -586,10 +606,13 @@ impl<'a> CleanupTask<'a> {
                         ..location
                     }))
             });
-        let listed = commit_handler
-            .list_manifest_locations(base, storage, false)
-            .chain(detached)
-            .boxed();
+        // Distributed discovery already reconciles the physical listing.
+        let attached = if matches!(self.action, super::CleanupAction::DistributedScan) {
+            commit_handler.list_manifest_locations(base, storage, false)
+        } else {
+            commit_handler.list_cleanup_manifests(base, storage)
+        };
+        let listed = attached.chain(detached).boxed();
         self.tags.include_manifests(branch, listed)
     }
 
@@ -708,7 +731,10 @@ impl<'a> CleanupTask<'a> {
                 return Ok(None);
             }
             Err(error)
-                if location.version < self.read_version && !tagged && error.is_not_found() =>
+                if location.version < self.read_version
+                    && location.path.extension() == Some("manifest")
+                    && !tagged
+                    && error.is_not_found() =>
             {
                 // Another cleanup may remove an old manifest after this cleanup lists it.
                 // The current manifest is never safe to skip because it anchors our snapshot.
@@ -735,6 +761,11 @@ impl<'a> CleanupTask<'a> {
         };
         telemetry::record_manifest("read");
         telemetry::record_indexes(indexes.len());
+        if location.version == self.read_version
+            && check_cleanup_snapshot(self.dataset, &location, Some(&manifest)).await?
+        {
+            inspection.lock().unwrap().verified_read_version = true;
+        }
         let manifest = Arc::new(manifest);
         if (tagged || matches!(self.action, super::CleanupAction::DistributedScan))
             && (manifest.version != location.version

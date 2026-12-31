@@ -7,11 +7,11 @@ use datafusion_common::DataFusionError;
 use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
 
 use super::*;
-use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::compound::compound_search;
 use crate::scalar::inverted::index::partition::PostingLoadOptions;
 use crate::scalar::inverted::query::{BooleanQuery, FtsQuery, MatchQuery, Occur};
 use crate::scalar::inverted::wand::{MemberSplit, PostingIterator};
+use crate::scalar::inverted::{FtsSearchMemory, PhraseTextMatcher};
 
 /// Identifier surfaces whose analyzed forms share or almost share tokens. With
 /// the default `lower_case`, `hashmap` and `datatype` index the originals of
@@ -215,27 +215,30 @@ fn ranked(mut hits: RankedHits) -> RankedHits {
 /// the seeks that find the group split.
 fn with_member_split_probe(index: &InvertedIndex, probe: &Arc<AtomicUsize>) -> Arc<InvertedIndex> {
     let mut probed = index.clone();
-    probed.partitions = index
-        .partitions
-        .iter()
-        .map(|partition| {
-            Arc::new(InvertedPartition {
-                member_split_probe: Some(probe.clone()),
-                ..partition.as_ref().clone()
+    probed.partitions = Arc::new(
+        index
+            .partitions
+            .iter()
+            .map(|partition| {
+                Arc::new(InvertedPartition {
+                    member_split_probe: Some(probe.clone()),
+                    ..partition.as_ref().clone()
+                })
             })
-        })
-        .collect();
+            .collect(),
+    );
     Arc::new(probed)
 }
 
 /// Index `generate_same_position_corpus(seed)` as code with identifiers split
 /// and their originals kept, in `num_partitions` partitions of postings in
-/// blocks of `block_size`.
+/// blocks of `block_size`. The index holds its posting cache weakly, so the
+/// returned cache must outlive the searches.
 async fn same_position_index(
     seed: u64,
     num_partitions: u64,
     block_size: usize,
-) -> (Arc<InvertedIndex>, InvertedIndexParams) {
+) -> (Arc<InvertedIndex>, InvertedIndexParams, LanceCache) {
     let docs = generate_same_position_corpus(seed);
     let params = InvertedIndexParams::code()
         .split_identifiers(true)
@@ -253,7 +256,7 @@ async fn same_position_index(
     // the sweep's searches would decode them from the store again.
     let cache = LanceCache::with_capacity(1 << 24);
     let index = InvertedIndex::load(store, None, &cache).await.unwrap();
-    (index, params)
+    (index, params, cache)
 }
 
 /// Compare the lazily iterated same-position group with the eager union on
@@ -266,7 +269,7 @@ async fn assert_same_position_union_matches_eager(
     block_size: usize,
     phrase_slop: Option<u32>,
 ) -> usize {
-    let (lazy, params) = same_position_index(seed, num_partitions, block_size).await;
+    let (lazy, params, _cache) = same_position_index(seed, num_partitions, block_size).await;
     let eager = with_eager_same_position_union(&lazy);
 
     let mut tokenizer = params.build().unwrap();
@@ -415,7 +418,7 @@ async fn compound_hits(
 #[case::two_partitions(2)]
 #[tokio::test]
 async fn test_member_split_matches_eager_union_under_a_boolean_query(#[case] num_partitions: u64) {
-    let (index, _) = same_position_index(2, num_partitions, 128).await;
+    let (index, _, _cache) = same_position_index(2, num_partitions, 128).await;
     let probe = Arc::new(AtomicUsize::new(0));
     let split = with_member_split_probe(&index, &probe);
     let eager = with_eager_same_position_union(&index);
@@ -668,4 +671,113 @@ async fn test_unlimited_and_over_many_alternatives_fits_a_small_pool() {
     assert_eq!(hits.len(), docs.len());
     assert_eq!(hits, search(None).await);
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Prose rows for the text matcher: stemming, stop-word gaps, case, and the
+/// sloppy alignments the positional check skips (`alpha` at 1, `beta` at 4,
+/// `gamma` at 7 is within slop 2 of each pair but not found by it).
+const PHRASE_TEXT_DOCS: &[&str] = &[
+    "zeta alpha beta zeta beta zeta zeta gamma",
+    "alpha beta gamma",
+    "alpha zeta beta zeta gamma",
+    "alpha zeta zeta zeta beta gamma",
+    "gamma beta alpha",
+    "The Machine Learning algorithms are running",
+    "a machine learned the algorithm",
+    "University of California, Berkeley",
+    "the university in california",
+    "",
+];
+const PHRASE_TEXT_QUERIES: &[&str] = &[
+    "alpha beta gamma",
+    "beta alpha",
+    "machine learning algorithm",
+    "university of california",
+    "berkeley",
+];
+
+/// Check that [`PhraseTextMatcher`] on the documents' text, with the index's
+/// own tokenizer, accepts exactly the rows the positional phrase search returns.
+async fn assert_text_matcher_agrees_with_positions(
+    index: &InvertedIndex,
+    params: &InvertedIndexParams,
+    docs: &[String],
+    queries: &[&str],
+    phrase_slop: u32,
+) -> usize {
+    let mut tokenizer = params.build().unwrap();
+    let mut num_hits = 0;
+    for text in queries {
+        let tokens = try_collect_query_tokens(text, &mut tokenizer).unwrap();
+        let matcher = PhraseTextMatcher::new(&tokens, phrase_slop);
+        let search_params = FtsSearchParams::new().with_phrase_slop(Some(phrase_slop));
+        let mut expected = search_hits(index, Arc::new(tokens), Arc::new(search_params))
+            .await
+            .into_iter()
+            .map(|(row_id, _)| row_id)
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        let matched = docs
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| matcher.matches(tokenizer.as_mut(), doc).unwrap())
+            .map(|(row_id, _)| row_id as u64)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matched, expected,
+            "phrase slop {phrase_slop}, query {text:?}: the text matcher must accept the \
+             positional index's rows"
+        );
+        num_hits += expected.len();
+    }
+    num_hits
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_phrase_text_matcher_agrees_with_positions_on_code(#[values(0, 2)] phrase_slop: u32) {
+    let mut num_hits = 0;
+    for seed in SAME_POSITION_SEEDS {
+        let docs = generate_same_position_corpus(seed);
+        let (index, params) = same_position_index(seed, 2, 128).await;
+        num_hits += assert_text_matcher_agrees_with_positions(
+            &index,
+            &params,
+            &docs,
+            SAME_POSITION_QUERIES,
+            phrase_slop,
+        )
+        .await;
+    }
+    assert!(num_hits > 0);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_phrase_text_matcher_agrees_with_positions_on_prose(
+    #[values(0, 1, 2, 3)] phrase_slop: u32,
+) {
+    let docs = PHRASE_TEXT_DOCS
+        .iter()
+        .map(|doc| doc.to_string())
+        .collect::<Vec<_>>();
+    let params = InvertedIndexParams::default().with_position(true);
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(Storage::memory()),
+        "index".into(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_analyzed_partitions(&store, &params, &docs, 1).await;
+    let index = InvertedIndex::load(store, None, &LanceCache::no_cache())
+        .await
+        .unwrap();
+    let num_hits = assert_text_matcher_agrees_with_positions(
+        &index,
+        &params,
+        &docs,
+        PHRASE_TEXT_QUERIES,
+        phrase_slop,
+    )
+    .await;
+    assert!(num_hits > 0);
 }

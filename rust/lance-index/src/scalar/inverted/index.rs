@@ -114,6 +114,7 @@ mod posting_builder;
 mod posting_list;
 mod posting_prewarm;
 mod posting_reader;
+pub(super) mod posting_remap;
 mod prewarm;
 mod residual_text;
 #[doc(hidden)]
@@ -121,7 +122,7 @@ pub use residual_text::{
     AdmittedFtsDocument, AdmittedFtsVocabulary, AdmittedResidualDocView, AdmittedResidualScanner,
 };
 mod scan_statistics;
-mod scheduling;
+pub(super) mod scheduling;
 mod search;
 pub use search::FtsRankedDocumentHeap;
 mod search_candidates;
@@ -140,14 +141,17 @@ pub(super) use posting_batch_builder::*;
 pub use posting_builder::*;
 pub use posting_list::*;
 pub use posting_reader::*;
-pub(super) use prewarm::POSTING_READ_CHUNK_TARGET_BYTES;
 use prewarm::*;
+pub(super) use prewarm::{POSTING_READ_CHUNK_TARGET_BYTES, POSTING_READ_MAX_CHUNK_TOKENS};
 pub use scan_statistics::*;
 pub(super) use search::expand_fuzzy_vocabulary;
 pub(super) use search_candidates::*;
 #[cfg(test)]
 use token_set::TokenBacking;
 pub use token_set::*;
+pub(in crate::scalar::inverted) use token_set::{
+    DictionaryOpenBudget, fst_builder_workspace_bytes,
+};
 
 /// Walk `posting` as `(row_id, frequency)` over the rows that still exist,
 /// translating each posting's key into a row id.
@@ -166,11 +170,12 @@ pub(in crate::scalar::inverted) fn live_posting_rows<'a>(
     docs: &'a AddressKeyedDocuments,
     is_legacy: bool,
 ) -> impl Iterator<Item = (u64, u32)> + 'a {
+    let mut run_hint = 0usize;
     posting.iter().filter_map(move |(posting_doc_id, freq, _)| {
         let row_id = if is_legacy {
             posting_doc_id
         } else {
-            docs.row_address(posting_doc_id as u32)
+            docs.row_address_with_hint(posting_doc_id as u32, &mut run_hint)
         };
         (row_id != RowAddress::TOMBSTONE_ROW).then_some((row_id, freq))
     })

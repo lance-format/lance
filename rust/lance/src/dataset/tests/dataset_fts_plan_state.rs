@@ -1106,34 +1106,35 @@ async fn indexed_fts_state_overlay_and_masks(
         )))
         .full_text_search(FullTextSearchQuery::new_query(query))
         .unwrap();
-    let native = scanner.create_plan().await.unwrap();
+    let exported = scanner.create_plan().await.unwrap();
+    let stale_ids = RowAddrTreeMap::from_iter([row_id(2, is_stable)]);
     let mut checked = false;
-    native
+    exported
         .apply(|node| {
             let state = if let Some(exec) = node.downcast_ref::<MatchQueryExec>() {
                 Some((
-                    exec.overlay_block().is_some(),
+                    exec.overlay_block().and_then(RowAddrMask::block_list),
                     exec.external_mask().is_some(),
                     matches!(exec.prefilter_source(), PreFilterSource::None),
                 ))
             } else {
                 node.downcast_ref::<PhraseQueryExec>().map(|exec| {
                     (
-                        exec.overlay_block().is_some(),
+                        exec.overlay_block().and_then(RowAddrMask::block_list),
                         exec.external_mask().is_some(),
                         matches!(exec.prefilter_source(), PreFilterSource::None),
                     )
                 })
             };
             if let Some(state) = state {
-                assert_eq!(state, (true, true, false));
+                assert_eq!(state, (Some(&stale_ids), true, false));
                 checked = true;
             }
             Ok(TreeNodeRecursion::Continue)
         })
         .unwrap();
     assert!(checked);
-    let expected = results(native).await;
+    let expected = results(exported).await;
     let actual = results(restore_plan(scanner.create_plan().await.unwrap())).await;
     assert_eq!(actual, expected);
     let mut ids = actual
@@ -1814,6 +1815,61 @@ async fn needle_matches(dataset: &Dataset, fast_search: bool) -> Vec<(u64, i32)>
     matches
 }
 
+#[tokio::test]
+async fn fts_merge_rescans_unverified_legacy_coverage() {
+    let dir = TempStrDir::default();
+    let (mut dataset, _) =
+        fts_after_unrelated_update(dir.as_str(), &[Some("other"), Some("needle")], "other = 1")
+            .await;
+    // PyLance 15.0.0 claimed the update destination without indexing the moved document.
+    let mut stored = load_all_indices(&dataset).await.unwrap().as_ref().clone();
+    let index = stored.iter_mut().find(|s| s.name == "text_idx").unwrap();
+    assert!(
+        index
+            .fragment_bitmap
+            .as_mut()
+            .unwrap()
+            .insert(dataset.fragment_bitmap().max().unwrap())
+    );
+    persist_fixture(&mut dataset, stored).await;
+
+    // A refresh on the other fragment advances the merged segment's watermark.
+    dataset = commit_overlay(
+        dataset,
+        "refresh",
+        0,
+        &[0],
+        OverlayCoverage::dense([0].into_iter().collect()),
+        vec![Arc::new(StringArray::from(vec!["fresh"]))],
+    )
+    .await;
+    assert_eq!(needle_matches(&dataset, false).await, [(1, 8)]);
+    assert!(needle_matches(&dataset, true).await.is_empty());
+
+    let raw = dataset
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .find(|s| s.name == "text_idx")
+        .unwrap()
+        .clone();
+    let merged = dataset
+        .merge_existing_index_segments(vec![raw])
+        .await
+        .unwrap();
+    assert_eq!(
+        merged.fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
+    );
+    dataset
+        .commit_existing_index_segments("text_idx", "text", vec![merged])
+        .await
+        .unwrap();
+    assert_eq!(needle_matches(&dataset, false).await, [(1, 8)]);
+    assert_eq!(needle_matches(&dataset, true).await, [(1, 8)]);
+}
+
 #[rstest]
 #[case::default_optimize("other = 1", false, [(0, 0), (1, 8)])]
 #[case::append_then_merge("other = 1", true, [(0, 0), (1, 8)])]
@@ -1882,12 +1938,14 @@ async fn fts_reopens_merge_with_an_old_watermark(
     assert_eq!(sources.len(), 2);
     assert_eq!(needle_matches(&dataset, true).await, expected);
     let source_uuids: Vec<_> = sources.iter().map(|source| source.uuid).collect();
-    let merged = dataset
+    let mut merged = dataset
         .merge_existing_index_segments(sources)
         .await
         .unwrap();
     assert!(!source_uuids.contains(&merged.uuid));
-    assert_eq!(merged.dataset_version, build_version);
+    assert_eq!(merged.dataset_version, dataset.version_id());
+    // Reproduce a historical merge that recorded the oldest source version.
+    merged.dataset_version = build_version;
     dataset
         .commit_existing_index_segments("text_idx", "text", vec![merged])
         .await

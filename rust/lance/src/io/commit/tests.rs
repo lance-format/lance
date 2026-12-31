@@ -821,6 +821,182 @@ async fn test_schema_dependent_commit_rejects_cleaned_history(#[case] concurrent
     assert_eq!(latest.latest_version_id().await.unwrap(), 3);
 }
 
+/// A cleaned-up version hides its transaction from the conflict rules for
+/// config and metadata updates, so a late update is refused when the field or
+/// the key it names is not what it read. Field metadata is keyed by field id,
+/// and the overwrites here give the ids of `id` and `grp`, or of the structs
+/// `a` and `b` with their children, to each other. A list keeps its id when
+/// its item is cast, and a struct when one of its fields is, so the fields
+/// nested in the updated one are compared as well. A hidden change to another
+/// column, to the metadata of a nested field or to another key still commits.
+#[rstest::rstest]
+#[case::primary_key_after_column_swap("overwrite_swap", "id_primary_key", true)]
+#[case::nested_field_metadata_after_parent_swap("overwrite_nested_swap", "a.x", true)]
+#[case::field_metadata_after_drop("drop_val", "val", true)]
+#[case::field_metadata_after_cast("cast_val", "val", true)]
+#[case::list_metadata_after_item_cast("cast_item", "tags", true)]
+#[case::struct_metadata_after_child_cast("cast_child", "a", true)]
+#[case::config_after_same_key("config_k", "config_k", true)]
+#[case::field_metadata_after_other_column_dropped("drop_val", "grp", false)]
+#[case::struct_metadata_after_child_metadata("child_metadata", "a", false)]
+#[case::config_after_other_key("config_other", "config_k", false)]
+// The version that set `k` can still be read, so its own rule answers.
+#[case::config_after_readable_same_key("config_other_then_k", "config_k", true)]
+#[tokio::test]
+async fn test_metadata_update_over_cleaned_history(
+    #[case] concurrent: &str,
+    #[case] late: &str,
+    #[case] conflicts: bool,
+) {
+    // Not nullable, so that a primary key marker is valid on every column.
+    let batch = |names: [&str; 3]| {
+        let fields = names.map(|name| ArrowField::new(name, DataType::Int32, false));
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(fields.to_vec())),
+            vec![Arc::new(Int32Array::from(vec![1, 1])) as arrow_array::ArrayRef; 3],
+        )
+        .unwrap()
+    };
+    let structs = ["overwrite_nested_swap", "child_metadata", "cast_child"];
+    let (initial, swapped) = if structs.contains(&concurrent) {
+        (
+            struct_pair_batch(["a", "b"], [0, 1]),
+            struct_pair_batch(["b", "a"], [5, 6]),
+        )
+    } else if concurrent == "cast_item" {
+        let tags =
+            arrow_array::ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([
+                Some([Some(1)]),
+            ]);
+        let tags = RecordBatch::try_from_iter([("tags", Arc::new(tags) as arrow_array::ArrayRef)])
+            .unwrap();
+        (tags.clone(), tags)
+    } else {
+        (batch(["id", "grp", "val"]), batch(["grp", "id", "val"]))
+    };
+    let mut stale = crate::dataset::InsertBuilder::new("memory://")
+        .execute(vec![initial])
+        .await
+        .unwrap();
+    let mut latest = stale.clone();
+    match concurrent {
+        "overwrite_swap" | "overwrite_nested_swap" => {
+            latest = crate::dataset::InsertBuilder::new(Arc::new(latest))
+                .with_params(&WriteParams {
+                    mode: WriteMode::Overwrite,
+                    ..Default::default()
+                })
+                .execute(vec![swapped])
+                .await
+                .unwrap();
+        }
+        "drop_val" => latest.drop_columns(&["val"]).await.unwrap(),
+        "cast_val" | "cast_item" | "cast_child" => {
+            let path = match concurrent {
+                "cast_val" => "val",
+                "cast_item" => "tags.item",
+                _ => "a.x",
+            };
+            let cast = ColumnAlteration::new(path.into()).cast_to(DataType::Int64);
+            latest.alter_columns(&[cast]).await.unwrap();
+        }
+        "child_metadata" => {
+            latest
+                .update_field_metadata()
+                .update("a.x", [("owner", "hidden")])
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        "config_k" => {
+            latest.update_config([("k", "hidden")]).await.unwrap();
+        }
+        "config_other" | "config_other_then_k" => {
+            latest.update_config([("other", "hidden")]).await.unwrap();
+        }
+        _ => unreachable!(),
+    }
+    // Version 3 stays readable. It is unrelated except in the last case.
+    let latest = if concurrent == "config_other_then_k" {
+        latest.update_config([("k", "readable")]).await.unwrap();
+        latest
+    } else {
+        CommitBuilder::new(Arc::new(latest))
+            .execute(Transaction::new(
+                2,
+                Operation::ReserveFragments { num_fragments: 1 },
+                None,
+            ))
+            .await
+            .unwrap()
+    };
+    let stats = latest
+        .cleanup(
+            CleanupPolicyBuilder::default()
+                .versions(vec![2])
+                .unwrap()
+                .build(),
+        )
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(stats.old_versions, 1);
+
+    let result = match late {
+        "config_k" => stale.update_config([("k", "late")]).await.map(|_| ()),
+        "id_primary_key" => stale
+            .update_field_metadata()
+            .update("id", [(LANCE_UNENFORCED_PRIMARY_KEY, "true")])
+            .unwrap()
+            .await
+            .map(|_| ()),
+        column => stale
+            .update_field_metadata()
+            .update(column, [("owner", "late")])
+            .unwrap()
+            .await
+            .map(|_| ()),
+    };
+
+    if conflicts {
+        let error = result.unwrap_err();
+        if concurrent == "config_other_then_k" {
+            assert!(
+                matches!(error, Error::IncompatibleTransaction { .. }),
+                "{error}"
+            );
+            let expected = "concurrent transaction UpdateConfig at version 3";
+            assert!(error.to_string().contains(expected), "{error}");
+        } else {
+            assert!(
+                matches!(error, Error::RetryableCommitConflict { .. }),
+                "{error}"
+            );
+            assert!(error.to_string().contains("versions [2]"), "{error}");
+        }
+        assert_eq!(latest.latest_version_id().await.unwrap(), 3);
+    } else {
+        result.unwrap();
+        assert_eq!(stale.version_id(), 4);
+        if late == "config_k" {
+            assert_eq!(stale.manifest.config["k"], "late");
+            assert_eq!(stale.manifest.config["other"], "hidden");
+        } else {
+            assert_eq!(
+                stale.schema().field(late).unwrap().metadata["owner"],
+                "late"
+            );
+            // The hidden change is kept as well.
+            if concurrent == "child_metadata" {
+                let child = stale.schema().field("a.x").unwrap();
+                assert_eq!(child.metadata["owner"], "hidden");
+            } else {
+                assert!(stale.schema().field("val").is_none());
+            }
+        }
+    }
+}
+
 /// One row with two `struct<x: int32>` columns.
 fn struct_pair_batch(names: [&str; 2], values: [i32; 2]) -> RecordBatch {
     let column = |value: i32| -> arrow_array::ArrayRef {
