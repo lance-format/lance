@@ -197,32 +197,36 @@ impl Automaton for AsciiFuzzyAutomaton {
     }
 }
 
-pub(in crate::scalar::inverted) enum FuzzyAutomaton {
+enum FuzzyAutomatonInner {
     Ascii(AsciiFuzzyAutomaton),
     Unicode(UnicodeLevenshtein),
     /// Accepts every term that starts with these bytes.
     Prefix(Vec<u8>),
 }
 
-pub(in crate::scalar::inverted) enum FuzzyAutomatonState {
+enum FuzzyAutomatonState {
     Ascii(AsciiFuzzyState),
     Unicode(Option<usize>),
     /// Bytes of the prefix matched so far, `None` once a byte differs.
     Prefix(Option<usize>),
 }
 
+/// Compiled fuzzy/prefix matcher matching FST dictionary traversal byte-for-byte.
+#[doc(hidden)]
+pub struct FuzzyAutomaton(FuzzyAutomatonInner);
+
 impl FuzzyAutomaton {
     /// The automaton for one query token. With `as_prefix` it accepts every
     /// term that starts with `token`, as `last_as_prefix` asks for the last
     /// query position. Otherwise it applies the fuzzy options in `params`.
-    pub(in crate::scalar::inverted) fn new(
+    pub fn new(
         token: &str,
         token_type: &DocType,
         params: &FtsSearchParams,
         as_prefix: bool,
     ) -> Result<Self> {
         if as_prefix {
-            return Ok(Self::Prefix(token.as_bytes().to_vec()));
+            return Ok(Self(FuzzyAutomatonInner::Prefix(token.as_bytes().to_vec())));
         }
         let fuzzy = fuzzy_term_options(token, token_type, params.fuzziness, params.prefix_length);
         if token.is_ascii() {
@@ -233,10 +237,10 @@ impl FuzzyAutomaton {
                         fuzzy.edit_distance
                     ))
                 })?;
-            Ok(Self::Ascii(AsciiFuzzyAutomaton {
+            Ok(Self(FuzzyAutomatonInner::Ascii(AsciiFuzzyAutomaton {
                 levenshtein,
                 exact_prefix: fuzzy.exact_prefix.as_bytes().to_vec(),
-            }))
+            })))
         } else {
             let levenshtein = UnicodeLevenshtein::new(
                 fuzzy.fuzzy_suffix,
@@ -249,26 +253,26 @@ impl FuzzyAutomaton {
                     fuzzy.edit_distance
                 ))
             })?;
-            Ok(Self::Unicode(levenshtein))
+            Ok(Self(FuzzyAutomatonInner::Unicode(levenshtein)))
         }
     }
 
     /// Whether `candidate` is accepted by this fuzzy automaton (exact prefix +
     /// bounded edit distance), matching FST dictionary traversal byte-for-byte.
     #[inline]
-    pub(in crate::scalar::inverted) fn matches_str(&self, candidate: &str) -> bool {
-        let mut state = self.start();
+    pub fn matches_str(&self, candidate: &str) -> bool {
+        let mut state = self.0.start();
         for &byte in candidate.as_bytes() {
-            state = self.accept(&state, byte);
-            if !self.can_match(&state) {
+            state = self.0.accept(&state, byte);
+            if !self.0.can_match(&state) {
                 return false;
             }
         }
-        self.is_match(&state)
+        self.0.is_match(&state)
     }
 }
 
-impl Automaton for FuzzyAutomaton {
+impl Automaton for FuzzyAutomatonInner {
     type State = FuzzyAutomatonState;
 
     #[inline]
@@ -1197,15 +1201,15 @@ impl InvertedPartition {
     /// lossless for that selection because any term among the merged
     /// lexicographically-smallest `limit` is also among its own partition's
     /// smallest `limit`.
-    pub(super) fn collect_fuzzy_candidates_with_automaton<A: Automaton>(
+    pub(super) fn collect_fuzzy_candidates_with_automaton(
         &self,
-        automaton: &A,
+        automaton: &FuzzyAutomaton,
         limit: usize,
         candidates: &mut BTreeSet<String>,
     ) -> Result<()> {
         if let TokenMap::Fst(map) = self.tokens.token_map() {
             let mut expanded = Vec::new();
-            take_fst_keys(map.search(automaton), &mut expanded, limit);
+            take_fst_keys(map.search(&automaton.0), &mut expanded, limit);
             candidates.extend(expanded);
             Ok(())
         } else {
@@ -3904,8 +3908,8 @@ mod tests {
             .with_prefix_length(1);
         let automaton = FuzzyAutomaton::new("cafe", &DocType::Text, &params, false).unwrap();
 
-        assert!(automaton_accepts(&automaton, "café".as_bytes()));
-        assert!(!automaton_accepts(&automaton, "dafé".as_bytes()));
+        assert!(automaton_accepts(&automaton.0, "café".as_bytes()));
+        assert!(!automaton_accepts(&automaton.0, "dafé".as_bytes()));
     }
 
     #[rstest]
