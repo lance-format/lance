@@ -167,8 +167,8 @@ pub async fn cleanup_frag_reuse_index_with_transaction_properties(
     // records this version cannot interpret, which must refuse the trim.
     let content = load_raw_frag_reuse_content(dataset, frag_reuse_index_meta).await?;
     let history = FragReuseHistory::decode(format, content.into())?;
-    let live_fragments = dataset.fragment_bitmap().as_ref();
-    let Some(trimmed) = history.trim(&RetentionContext::new(&indices, live_fragments))? else {
+    let live_fragments = dataset.load_fragment_bitmap().await?;
+    let Some(trimmed) = history.trim(&RetentionContext::new(&indices, &live_fragments))? else {
         return Ok(());
     };
     // The entry is kept even when every version is removed; the commit
@@ -274,7 +274,8 @@ pub(crate) async fn derive_superseded_segments(
                 .map(|bitmap| (idx.uuid, bitmap))
         })
         .collect();
-    let live = dataset.fragment_bitmap().as_ref();
+    let live = dataset.load_fragment_bitmap().await?;
+    let live = live.as_ref();
 
     let mut groups: HashMap<&str, Vec<&IndexMetadata>> = HashMap::new();
     for index in stored.iter() {
