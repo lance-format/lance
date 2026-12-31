@@ -67,13 +67,12 @@ pub(crate) fn resolve_missing_index_details(
 
 /// Build a `java.util.List<Integer>`.
 ///
-/// Not `JLance<Vec<i32>>`'s `IntoJava`: that produces a primitive `int[]`, while
-/// the Java constructors here take `List`.
+/// The Java constructors here take a boxed list instead of the primitive `int[]`.
 pub(crate) fn int_list<'a>(
     env: &mut JNIEnv<'a>,
     ids: impl IntoIterator<Item = i32>,
 ) -> Result<JObject<'a>> {
-    let array = JLance(ids.into_iter().collect::<Vec<_>>()).into_java(env)?;
+    let array = JLance(ids.into_iter().collect::<Vec<_>>().as_slice()).into_java(env)?;
     let array = env.auto_local(array);
     Ok(env
         .call_static_method(
