@@ -542,7 +542,7 @@ impl<'a> GlobalDeferredState<'a> {
     }
 
     fn push_score(&mut self, score: f32) -> Result<()> {
-        if !score.is_finite() || self.limit == 0 {
+        if score.is_nan() || self.limit == 0 {
             return Ok(());
         }
         let wrapped = crate::vector::graph::OrderedFloat(score);
@@ -2508,6 +2508,45 @@ impl InvertedIndex {
         stable_resolver: Option<FtsStableRowIdResolver>,
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         memory: Option<Arc<FtsSearchMemory>>,
+        output: impl FnMut(ScoredDoc, u64) -> T + Send,
+    ) -> Result<FtsSearchResults<T>> {
+        Box::pin(self.bm25_search_modern_after_inner(
+            prepared,
+            params,
+            operator,
+            mask,
+            metrics,
+            impact_scorer,
+            limit,
+            term_ids,
+            after,
+            boost,
+            resolve_rank_key,
+            stable_resolver,
+            memory_pool,
+            memory,
+            output,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bm25_search_modern_after_inner<T: Send>(
+        &self,
+        prepared: Arc<PreparedBm25Query>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        mask: Arc<RowAddrMask>,
+        metrics: Arc<dyn MetricsCollector>,
+        impact_scorer: Arc<MemBM25Scorer>,
+        limit: usize,
+        term_ids: Option<SegmentTermIds<'_>>,
+        after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
+        boost: f32,
+        resolve_rank_key: Option<RowIdToAddrFn>,
+        stable_resolver: Option<FtsStableRowIdResolver>,
+        memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        memory: Option<Arc<FtsSearchMemory>>,
         mut output: impl FnMut(ScoredDoc, u64) -> T + Send,
     ) -> Result<FtsSearchResults<T>> {
         let tokens = prepared.tokens();
@@ -3004,7 +3043,7 @@ impl InvertedIndex {
                                             .iter()
                                             .filter(|&&(_, raw)| {
                                                 let s = canonical_score(raw);
-                                                s.is_finite()
+                                                !s.is_nan()
                                                     && s.total_cmp(&overflow_tier_boosted)
                                                         == std::cmp::Ordering::Greater
                                             })
@@ -3017,7 +3056,7 @@ impl InvertedIndex {
                                         let mut coord_bytes = 0usize;
                                         for (doc_id, raw_score) in scored_rows {
                                             let score = canonical_score(raw_score);
-                                            if !score.is_finite()
+                                            if score.is_nan()
                                                 || score.total_cmp(&overflow_tier_boosted)
                                                     != std::cmp::Ordering::Greater
                                             {
@@ -3068,7 +3107,7 @@ impl InvertedIndex {
                                         drop(single_part_seeds);
                                         let valid_count = scored_rows
                                             .iter()
-                                            .filter(|&&(_, raw)| canonical_score(raw).is_finite())
+                                            .filter(|&&(_, raw)| !canonical_score(raw).is_nan())
                                             .count();
                                         if valid_count > 0 {
                                             let docs_res = FtsSearchResults::with_capacity(
@@ -3079,7 +3118,7 @@ impl InvertedIndex {
                                             let mut coord_bytes = 0usize;
                                             for (doc_id, raw_score) in scored_rows {
                                                 let score = canonical_score(raw_score);
-                                                if !score.is_finite() {
+                                                if score.is_nan() {
                                                     continue;
                                                 }
                                                 let mut doc_index =
@@ -6040,11 +6079,11 @@ mod tests {
                 vec![0, 2],
                 "exact ingestion order {ingestion_order:?} must keep ordinals [0, 2]"
             );
-            let thr = shared_threshold.load(Ordering::Acquire);
+            let threshold = shared_threshold.load(Ordering::Acquire);
             if let Some(prev) = expected_threshold_bits {
-                assert_eq!(thr, prev);
+                assert_eq!(threshold, prev);
             } else {
-                expected_threshold_bits = Some(thr);
+                expected_threshold_bits = Some(threshold);
             }
             drop((candidates, overflows, state_memory));
             assert_eq!(pool.reserved(), 0);

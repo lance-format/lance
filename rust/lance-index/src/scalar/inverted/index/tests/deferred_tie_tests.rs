@@ -298,7 +298,7 @@ fn oracle_top_k(
             }
             let boosted = if boost == 1.0 { sum } else { sum * boost };
             let canonical = normalize_fts_score(boosted);
-            if canonical.is_finite() {
+            if !canonical.is_nan() {
                 scored.push((doc.row_addr, canonical));
             }
         }
@@ -3500,4 +3500,100 @@ async fn legacy_v2_0_and_v2_1_large_cold_partitions_succeed_under_finite_pool_an
         assert_eq!(actual, expected, "{label}: deferred search parity mismatch");
         assert_eq!(search_pool.reserved(), 0, "{label}: search pool leaked");
     }
+}
+
+#[tokio::test]
+async fn boost_overflow_to_infinity_matches_resident_path() {
+    let mut docs = Vec::with_capacity(256);
+    for i in 0..256u64 {
+        let terms = if i < 25 {
+            vec![("rare_inf", 1u32)]
+        } else {
+            vec![("filler", 1u32)]
+        };
+        docs.push(SyntheticDoc {
+            row_addr: 10_000 - i,
+            doc_len: 1,
+            terms,
+        });
+    }
+    let (storage, base_path) = Storage::from_uri("memory://ld3078_boost_overflow_inf")
+        .await
+        .unwrap();
+    let write_cache = Arc::new(LanceCache::no_cache());
+    let write_store = Arc::new(LanceIndexStore::new(
+        storage.clone(),
+        base_path.clone(),
+        write_cache,
+    ));
+    write_synthetic_partition(&write_store, 0, &docs).await;
+    write_test_metadata(&write_store, vec![0], InvertedIndexParams::default()).await;
+
+    // Cold deferred path with `boost = f32::MAX` (raw score > 1.0 -> `+inf`).
+    let cold_cache = Arc::new(LanceCache::no_cache());
+    let cold_store = Arc::new(LanceIndexStore::new(
+        storage.clone(),
+        base_path.clone(),
+        cold_cache.clone(),
+    ));
+    let cold_index = InvertedIndex::load(cold_store, None, &cold_cache)
+        .await
+        .unwrap();
+    let (cold_actual, prepared, _stats) = run_stored_ids_search(
+        &cold_index,
+        &["rare_inf"],
+        Operator::Or,
+        10,
+        f32::MAX,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Warm resident path on a prewarmed cache for exact parity.
+    let warm_cache = Arc::new(LanceCache::with_backend(Arc::new(
+        QuickCacheBackend::with_capacity(64 << 20),
+    )));
+    let warm_store = Arc::new(LanceIndexStore::new(storage, base_path, warm_cache.clone()));
+    let warm_index = InvertedIndex::load(warm_store, None, &warm_cache)
+        .await
+        .unwrap();
+    warm_index.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .address_projection_for_search(None, None)
+        .await
+        .unwrap();
+    let (warm_actual, _, _) = run_stored_ids_search(
+        &warm_index,
+        &["rare_inf"],
+        Operator::Or,
+        10,
+        f32::MAX,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let expected = oracle_top_k(
+        &[&docs],
+        &["rare_inf"],
+        Operator::Or,
+        10,
+        f32::MAX,
+        prepared.scorer(),
+    );
+    assert_eq!(cold_actual.len(), 10);
+    assert!(
+        cold_actual
+            .iter()
+            .all(|&(_, bits)| f32::from_bits(bits).is_infinite()
+                && f32::from_bits(bits).is_sign_positive()),
+        "all top-10 boosted hits should preserve +inf parity"
+    );
+    assert_eq!(cold_actual, warm_actual);
+    assert_eq!(cold_actual, expected);
 }

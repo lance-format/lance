@@ -148,15 +148,16 @@ pub(in crate::scalar::inverted) fn unboosted_floor(kth_boosted: f32, boost: f32)
 /// inside a partition (never published to sibling partitions or Inclusive replay).
 #[inline]
 pub(in crate::scalar::inverted) fn unboosted_exclusive_floor(kth_boosted: f32, boost: f32) -> f32 {
-    if !kth_boosted.is_finite() || kth_boosted < 0.0 || !boost.is_finite() || boost <= 0.0 {
+    if !kth_boosted.is_finite()
+        || kth_boosted <= 0.0
+        || kth_boosted.is_subnormal()
+        || !boost.is_finite()
+        || boost <= 0.0
+    {
         return 0.0;
     }
     if boost == 1.0 {
-        return if kth_boosted.is_subnormal() {
-            0.0
-        } else {
-            kth_boosted
-        };
+        return kth_boosted;
     }
     if kth_boosted == f32::MAX {
         return if boost <= 1.0 {
@@ -165,12 +166,7 @@ pub(in crate::scalar::inverted) fn unboosted_exclusive_floor(kth_boosted: f32, b
             unboosted_floor(kth_boosted, boost)
         };
     }
-    let next_above = if kth_boosted == 0.0 || kth_boosted.is_subnormal() {
-        f32::MIN_POSITIVE
-    } else {
-        kth_boosted.next_up()
-    };
-    crate::scalar::inverted::compound::exclusive_scaled_score_floor(next_above, boost)
+    crate::scalar::inverted::compound::exclusive_scaled_score_floor(kth_boosted.next_up(), boost)
         .unwrap_or(0.0)
 }
 
@@ -395,6 +391,7 @@ impl FrequencySlots {
 struct DeferredTieSidecar {
     config: DeferredTieConfig,
     entries: Vec<HeapCandidate>,
+    per_entry_bytes: usize,
     incomplete_tier: Option<(f32, SidecarOverflowReason)>,
     overflow_count: usize,
     fresh_slots_cap: usize,
@@ -474,6 +471,7 @@ impl<'a> TopKCollector<'a> {
             deferred_tie: deferred_tie.map(|config| DeferredTieSidecar {
                 config,
                 entries: Vec::new(),
+                per_entry_bytes: 0,
                 incomplete_tier: None,
                 overflow_count: 0,
                 fresh_slots_cap: 0,
@@ -502,29 +500,9 @@ impl<'a> TopKCollector<'a> {
             .capacity()
             .saturating_sub(self.limit)
             .saturating_mul(size_of::<Vec<(u32, u32)>>());
-        let per_entry_bytes: usize = sidecar
-            .entries
-            .iter()
-            .map(|entry| {
-                let freq_cap = self
-                    .frequency_slots
-                    .slots
-                    .get(entry.frequency_slot as usize)
-                    .map_or(0, Vec::capacity);
-                freq_cap
-                    .saturating_mul(size_of::<(u32, u32)>())
-                    .saturating_add(
-                        entry
-                            .document
-                            .doc_index
-                            .capacity()
-                            .saturating_mul(size_of::<u32>()),
-                    )
-            })
-            .sum();
         entries_bytes
             .saturating_add(extra_outer_slots)
-            .saturating_add(per_entry_bytes)
+            .saturating_add(sidecar.per_entry_bytes)
     }
 
     /// Complete-transaction preflight before mutating `sidecar` or
@@ -586,6 +564,7 @@ impl<'a> TopKCollector<'a> {
             return;
         }
         let mut drained = std::mem::take(&mut sidecar.entries);
+        sidecar.per_entry_bytes = 0;
         let entries_cap_bytes = drained
             .capacity()
             .saturating_mul(size_of::<HeapCandidate>());
@@ -822,6 +801,13 @@ impl<'a> TopKCollector<'a> {
                         return Ok(true);
                     }
                 };
+                let entry_bytes = self
+                    .frequency_slots
+                    .slots
+                    .get(frequency_slot as usize)
+                    .map_or(0, Vec::capacity)
+                    .saturating_mul(size_of::<(u32, u32)>())
+                    .saturating_add(doc.doc_index.capacity().saturating_mul(size_of::<u32>()));
                 {
                     let sidecar = self.deferred_tie.as_mut().unwrap();
                     sidecar.entries.push(HeapCandidate {
@@ -831,6 +817,7 @@ impl<'a> TopKCollector<'a> {
                         doc_length,
                         frequency_slot,
                     });
+                    sidecar.per_entry_bytes = sidecar.per_entry_bytes.saturating_add(entry_bytes);
                 }
                 debug_assert!(
                     self.sidecar_current_bytes(self.deferred_tie.as_ref().unwrap())
@@ -972,6 +959,8 @@ impl<'a> TopKCollector<'a> {
                     {
                         let sidecar = self.deferred_tie.as_mut().unwrap();
                         sidecar.entries.push(evicted);
+                        sidecar.per_entry_bytes =
+                            sidecar.per_entry_bytes.saturating_add(evicted_slot_bytes);
                     }
                     self.heap.push(Reverse(HeapCandidate {
                         document: doc,
@@ -1390,5 +1379,24 @@ impl<'a> TopKCollector<'a> {
     #[cfg(test)]
     pub(super) fn frequency_slots_capacity(&self) -> usize {
         self.frequency_slots.slots.capacity()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subnormal_exclusive_floor_never_prunes_higher_subnormal_winner() {
+        let boost = f32::MIN_POSITIVE;
+        let kth_boosted = 0.5 * boost;
+        assert!(kth_boosted.is_subnormal());
+        let floor = unboosted_exclusive_floor(kth_boosted, boost);
+        assert_eq!(floor, 0.0, "subnormal cutoff must never over-prune");
+        assert!(
+            0.75_f32 > floor && normalize_fts_score(0.75_f32 * boost) > kth_boosted,
+            "raw score 0.75 must survive local overflow-to-exclusive pruning"
+        );
+        assert_eq!(unboosted_exclusive_floor(0.0, boost), 0.0);
     }
 }
