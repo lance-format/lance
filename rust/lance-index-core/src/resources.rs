@@ -605,15 +605,16 @@ impl Drop for SpillJob {
 
 /// Fair shares alone allow over-admission when consumers register after an
 /// existing consumer has grown. Serialize the aggregate check with pool growth.
+#[doc(hidden)]
 #[derive(Debug)]
-struct BuildMemoryPool {
+pub struct BuildMemoryPool {
     inner: FairSpillPool,
     limit: usize,
     admission: Mutex<()>,
 }
 
 impl BuildMemoryPool {
-    fn new(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self {
             inner: FairSpillPool::new(limit),
             limit,
