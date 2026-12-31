@@ -433,6 +433,22 @@ impl FilteredReadOptions {
             .fragments
             .clone()
             .unwrap_or_else(|| dataset.fragments().clone());
+        self.retain_selected_fragments(fragments)
+    }
+
+    /// [`Self::selected_fragments`], loading the fragments if the options name none.
+    pub(crate) async fn load_selected_fragments(
+        &self,
+        dataset: &Dataset,
+    ) -> crate::Result<Arc<Vec<Fragment>>> {
+        let fragments = match &self.fragments {
+            Some(fragments) => fragments.clone(),
+            None => dataset.load_all_fragments().await?,
+        };
+        Ok(self.retain_selected_fragments(fragments))
+    }
+
+    fn retain_selected_fragments(&self, fragments: Arc<Vec<Fragment>>) -> Arc<Vec<Fragment>> {
         match &self.physical_row_addr_prefilter {
             Some(rows) => Arc::new(
                 fragments

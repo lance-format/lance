@@ -1522,7 +1522,7 @@ impl Scanner {
                 fallback_fragments = self
                     .fragments_missing_from_index_segments(&index_name, &non_def_segments)
                     .await?;
-                stale_rows = self.overlay_stale_vector_rows(&non_def_segments)?;
+                stale_rows = self.overlay_stale_vector_rows(&non_def_segments).await?;
                 (native_distance_scale, ann_score_scale) = self
                     .indexed_distance_scales(&resolved_query, &non_def_segments)
                     .await?;
@@ -1653,17 +1653,14 @@ impl Scanner {
                 global_partitions = tier0_floor_partitions;
                 global_partitions.extend(tier1_rest_partitions);
             } else if let Some(target_frags) = &self.fragments {
-                fallback_fragments = target_frags.clone();
+                fallback_fragments = target_frags.to_vec();
             } else if self.index_segments.is_none() {
                 // Automatic selection with only definition-only segment(s) falls back to flat scan;
                 // explicit `with_index_segments` preserves its empty scope (0 rows).
-                fallback_fragments = self.dataset.fragments().as_ref().clone();
+                fallback_fragments = self.dataset.load_all_fragments().await?.to_vec();
             }
         } else {
-            fallback_fragments = self
-                .fragments
-                .clone()
-                .unwrap_or_else(|| self.dataset.fragments().as_ref().clone());
+            fallback_fragments = self.load_target_fragments().await?.to_vec();
         }
 
         let is_quantized = resolved_segments

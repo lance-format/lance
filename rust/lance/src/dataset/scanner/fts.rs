@@ -2135,7 +2135,7 @@ impl Scanner {
             .fragments
             .as_deref()
             .unwrap_or_else(|| self.dataset.fragments());
-        if self.fragments.as_ref().is_some_and(Vec::is_empty) {
+        if self.fragments.as_deref().is_some_and(Vec::is_empty) {
             return Ok(Arc::new(EmptyExec::new(output_schema)));
         }
         let flat_query = MatchQuery::new(query.terms.clone())
@@ -2347,7 +2347,7 @@ impl Scanner {
         }
         if params.limit == Some(0)
             || self.dataset.fragments().is_empty()
-            || self.fragments.as_ref().is_some_and(Vec::is_empty)
+            || self.fragments.as_deref().is_some_and(Vec::is_empty)
         {
             return Ok(Some(Arc::new(EmptyExec::new(fts_schema(
                 DocumentGranularity::Row,
@@ -2508,7 +2508,7 @@ impl Scanner {
             .fragments
             .as_deref()
             .unwrap_or_else(|| self.dataset.fragments());
-        if self.fragments.as_ref().is_some_and(Vec::is_empty) {
+        if self.fragments.as_deref().is_some_and(Vec::is_empty) {
             return Ok(Arc::new(EmptyExec::new(output_schema)));
         }
 
@@ -3061,7 +3061,7 @@ impl Scanner {
         // already reject every row, but without this the fully covered branch below
         // still opens the segments, builds the scorer and runs a full scan to return
         // nothing. `plan_match_query` and `plan_phrase_query` short-circuit the same way.
-        if self.fragments.as_ref().is_some_and(Vec::is_empty) {
+        if self.fragments.as_deref().is_some_and(Vec::is_empty) {
             return Ok(Arc::new(EmptyExec::new(fts_schema(
                 DocumentGranularity::Row,
                 FtsIdentityDomain::RowAddr,
