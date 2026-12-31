@@ -22,6 +22,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeListArray, GenericListArray, RecordBatch,
     RecordBatchOptions, StructArray,
 };
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef};
 use lance_core::datatypes::{BlobV2Layout, LANCE_FIELD_ID_KEY};
 use lance_core::{Error, Result};
@@ -172,21 +173,70 @@ impl Plan {
         target: &SchemaRef,
         pk_columns: &[String],
     ) -> Result<Self> {
+        if source.fields() == target.fields() {
+            return Ok(Self {
+                target: Arc::clone(target),
+                sources: Vec::new(),
+                identity: true,
+            });
+        }
         // An id match takes its source column; a name match may then only take
         // one nothing has claimed. A rename frees a name for another column to
         // use, and it is the id that says which column is really which.
         let claimed = claimed_by_id(source.fields(), target.fields());
-        let sources = target
-            .fields()
-            .iter()
-            .map(|field| resolve_field(field, source.fields(), &claimed, pk_columns, true))
-            .collect::<Result<Vec<_>>>()?;
-        let identity = source.fields() == target.fields();
+        let mut sources = Vec::with_capacity(target.fields().len());
+        for field in target.fields() {
+            sources.push(resolve_field(
+                field,
+                source.fields(),
+                &claimed,
+                pk_columns,
+                true,
+            )?);
+        }
         Ok(Self {
             target: Arc::clone(target),
             sources,
-            identity,
+            identity: false,
         })
+    }
+
+    /// Conservative upper bound on heap bytes allocated by [`Self::resolve`]
+    /// for a single non-identity plan (`claimed_by_id` map/vector across
+    /// `source` fields + exact-capacity recursive `Vec<Source>` slots and
+    /// `DataType` clone allocations across `target` fields). Identity plans
+    /// allocate `0` bytes.
+    pub(crate) fn estimate_resolve_bytes(source: &ArrowSchema, target: &ArrowSchema) -> usize {
+        if source.fields() == target.fields() {
+            return 0;
+        }
+        fn source_scratch_bytes(fields: &[arrow_schema::FieldRef]) -> usize {
+            let base = claimed_by_id_bytes(fields);
+            fields.iter().fold(base, |acc, f| {
+                acc.saturating_add(child_field_refs(f.data_type()).map_or(0, source_scratch_bytes))
+            })
+        }
+        fn datatype_clone_bytes(dt: &DataType) -> usize {
+            match dt {
+                DataType::Dictionary(k, v) => std::mem::size_of::<DataType>()
+                    .saturating_mul(2)
+                    .saturating_add(datatype_clone_bytes(k))
+                    .saturating_add(datatype_clone_bytes(v)),
+                _ => 0,
+            }
+        }
+        fn target_source_bytes(dt: &DataType) -> usize {
+            let base = std::mem::size_of::<Source>().saturating_add(datatype_clone_bytes(dt));
+            child_field_refs(dt).map_or(base, |children| {
+                children.iter().fold(base, |acc, f| {
+                    acc.saturating_add(target_source_bytes(f.data_type()))
+                })
+            })
+        }
+        let target_bytes = target.fields().iter().fold(0usize, |acc, f| {
+            acc.saturating_add(target_source_bytes(f.data_type()))
+        });
+        source_scratch_bytes(source.fields()).saturating_add(target_bytes)
     }
 
     /// The schema a batch has after [`Self::apply`].
@@ -200,8 +250,56 @@ impl Plan {
         self.identity
     }
 
+    /// Estimate newly materialized buffer bytes (null arrays + `_tombstone`
+    /// bitmap) that [`Self::apply`] will allocate for `batch`.
+    ///
+    /// Used on the default internal-budget path (`memory_budget: None`) so
+    /// wide-column schema evolution rejects oversized null-array materialization
+    /// before allocating, without charging non-buffer struct headers against
+    /// cooperative `max_resident_bytes`.
+    pub(crate) fn estimate_buffer_allocated_bytes(&self, batch: &RecordBatch) -> usize {
+        if self.identity {
+            return 0;
+        }
+        let rows = batch.num_rows();
+        self.sources.iter().fold(0usize, |acc, source| {
+            acc.saturating_add(estimate_source_bytes(source, batch.columns(), rows, false))
+        })
+    }
+
+    /// Estimate full heap-inclusive newly allocated bytes (64B-aligned buffers,
+    /// `64 B` buffer owners, Arrow array structs, nested container rebuilds,
+    /// `FixedSizeList` null-expansion scratch, `Dictionary` struct scratch, and
+    /// output `RecordBatch` `Vec<ArrayRef>`) that [`Self::apply`] (or identity
+    /// schema rebinding) will allocate for `batch`.
+    pub(crate) fn estimate_allocated_bytes(&self, batch: &RecordBatch) -> usize {
+        let rows = batch.num_rows();
+        let col_vec_bytes = self
+            .target
+            .fields()
+            .len()
+            .saturating_mul(std::mem::size_of::<ArrayRef>());
+        if self.identity {
+            return if Arc::ptr_eq(batch.schema_ref(), &self.target) {
+                0
+            } else {
+                // Rebinding outer SchemaRef + nested container Arc<Fields>/FieldRef
+                // allocates only new container structs & `Vec<ArrayRef>`, zero buffers.
+                col_vec_bytes.saturating_add(self.target.fields().iter().fold(0usize, |acc, f| {
+                    acc.saturating_add(rebind_container_overhead(f.data_type()))
+                }))
+            };
+        }
+        self.sources.iter().fold(col_vec_bytes, |acc, source| {
+            acc.saturating_add(estimate_source_bytes(source, batch.columns(), rows, true))
+        })
+    }
+
     /// `batch` under the target schema.
     pub(crate) fn apply(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        if self.identity {
+            return rebind_identity_schema(batch.clone(), &self.target);
+        }
         let rows = batch.num_rows();
         let columns = self
             .sources
@@ -218,9 +316,455 @@ impl Plan {
     }
 }
 
+/// Rebind an identity-schema `batch` (where `batch.schema().fields() == target.fields()`)
+/// onto `target`'s shared `Arc<Schema>` and nested container `Fields`/`FieldRef`
+/// `Arc`s without copying any backing Arrow buffers.
+///
+/// Drops per-entry IPC decoded `Schema`/`Fields` immediately so `BatchStore`
+/// does not retain `O(entries)` redundant schema copies.
+pub fn rebind_identity_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+    if Arc::ptr_eq(batch.schema_ref(), target) {
+        return Ok(batch);
+    }
+    let rows = batch.num_rows();
+    let (_schema, columns, _) = batch.into_parts();
+    let rebound_columns = columns
+        .into_iter()
+        .zip(target.fields().iter())
+        .map(|(col, field)| rebind_column_type(col, field.data_type()))
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new_with_options(
+        Arc::clone(target),
+        rebound_columns,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .map_err(|e| Error::invalid_input(format!("rebind batch to shared schema: {e}")))
+}
+
+fn rebind_column_type(col: ArrayRef, target: &DataType) -> Result<ArrayRef> {
+    match target {
+        DataType::Struct(target_fields) => {
+            let s = col
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| Error::invalid_input("expected StructArray during schema rebind"))?;
+            let children = s
+                .columns()
+                .iter()
+                .zip(target_fields.iter())
+                .map(|(c, f)| rebind_column_type(Arc::clone(c), f.data_type()))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(
+                StructArray::try_new(target_fields.clone(), children, s.nulls().cloned())
+                    .map_err(|e| Error::invalid_input(format!("rebind StructArray: {e}")))?,
+            ))
+        }
+        DataType::List(target_elem) => {
+            let l = col
+                .as_any()
+                .downcast_ref::<GenericListArray<i32>>()
+                .ok_or_else(|| Error::invalid_input("expected ListArray during schema rebind"))?;
+            let child = rebind_column_type(Arc::clone(l.values()), target_elem.data_type())?;
+            Ok(Arc::new(
+                GenericListArray::<i32>::try_new(
+                    Arc::clone(target_elem),
+                    l.offsets().clone(),
+                    child,
+                    l.nulls().cloned(),
+                )
+                .map_err(|e| Error::invalid_input(format!("rebind ListArray: {e}")))?,
+            ))
+        }
+        DataType::LargeList(target_elem) => {
+            let l = col
+                .as_any()
+                .downcast_ref::<GenericListArray<i64>>()
+                .ok_or_else(|| {
+                    Error::invalid_input("expected LargeListArray during schema rebind")
+                })?;
+            let child = rebind_column_type(Arc::clone(l.values()), target_elem.data_type())?;
+            Ok(Arc::new(
+                GenericListArray::<i64>::try_new(
+                    Arc::clone(target_elem),
+                    l.offsets().clone(),
+                    child,
+                    l.nulls().cloned(),
+                )
+                .map_err(|e| Error::invalid_input(format!("rebind LargeListArray: {e}")))?,
+            ))
+        }
+        DataType::FixedSizeList(target_elem, size) => {
+            let l = col
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| {
+                    Error::invalid_input("expected FixedSizeListArray during schema rebind")
+                })?;
+            let child = rebind_column_type(Arc::clone(l.values()), target_elem.data_type())?;
+            Ok(Arc::new(
+                FixedSizeListArray::try_new(
+                    Arc::clone(target_elem),
+                    *size,
+                    child,
+                    l.nulls().cloned(),
+                )
+                .map_err(|e| Error::invalid_input(format!("rebind FixedSizeListArray: {e}")))?,
+            ))
+        }
+        DataType::Map(target_entries, sorted) => {
+            let m = col
+                .as_any()
+                .downcast_ref::<arrow_array::MapArray>()
+                .ok_or_else(|| Error::invalid_input("expected MapArray during schema rebind"))?;
+            let entries_ref: ArrayRef = Arc::new(m.entries().clone());
+            let rebound = rebind_column_type(entries_ref, target_entries.data_type())?;
+            let rebound_struct = rebound
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| Error::invalid_input("rebound MapArray entries not StructArray"))?
+                .clone();
+            Ok(Arc::new(
+                arrow_array::MapArray::try_new(
+                    Arc::clone(target_entries),
+                    m.offsets().clone(),
+                    rebound_struct,
+                    m.nulls().cloned(),
+                    *sorted,
+                )
+                .map_err(|e| Error::invalid_input(format!("rebind MapArray: {e}")))?,
+            ))
+        }
+        _ => Ok(col),
+    }
+}
+
+fn rebind_container_overhead(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::Struct(fields) => 160usize
+            .saturating_add(fields.len().saturating_mul(std::mem::size_of::<ArrayRef>()))
+            .saturating_add(fields.iter().fold(0usize, |acc, f| {
+                acc.saturating_add(rebind_container_overhead(f.data_type()))
+            })),
+        DataType::List(elem)
+        | DataType::LargeList(elem)
+        | DataType::FixedSizeList(elem, _)
+        | DataType::Map(elem, _) => {
+            160usize.saturating_add(rebind_container_overhead(elem.data_type()))
+        }
+        _ => 0,
+    }
+}
+
+#[inline]
+fn align_64_buf(bytes: usize, include_overhead: bool) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    if include_overhead {
+        ((bytes.saturating_add(63)) & !63).saturating_add(64)
+    } else {
+        (bytes.saturating_add(63)) & !63
+    }
+}
+
+fn estimate_null_array_bytes(data_type: &DataType, rows: usize, include_overhead: bool) -> usize {
+    let struct_hdr = if include_overhead { 160 } else { 0 };
+    let validity = align_64_buf(rows.div_ceil(8), include_overhead);
+    match data_type {
+        DataType::Null => struct_hdr,
+        DataType::Boolean => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(rows.div_ceil(8), include_overhead)),
+        DataType::Int8 | DataType::UInt8 => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(rows, include_overhead)),
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(rows.saturating_mul(2), include_overhead)),
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Decimal32(_, _)
+        | DataType::Interval(arrow_schema::IntervalUnit::YearMonth) => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(rows.saturating_mul(4), include_overhead)),
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Decimal64(_, _)
+        | DataType::Interval(arrow_schema::IntervalUnit::DayTime) => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(rows.saturating_mul(8), include_overhead)),
+        DataType::Decimal128(_, _)
+        | DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(rows.saturating_mul(16), include_overhead)),
+        DataType::Decimal256(_, _) => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(rows.saturating_mul(32), include_overhead)),
+        DataType::FixedSizeBinary(w) => {
+            struct_hdr
+                .saturating_add(validity)
+                .saturating_add(align_64_buf(
+                    rows.saturating_mul((*w).max(0) as usize),
+                    include_overhead,
+                ))
+        }
+        DataType::Utf8 | DataType::Binary => {
+            struct_hdr
+                .saturating_add(validity)
+                .saturating_add(align_64_buf(
+                    rows.saturating_add(1).saturating_mul(4),
+                    include_overhead,
+                ))
+        }
+        DataType::LargeUtf8 | DataType::LargeBinary => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(
+                rows.saturating_add(1).saturating_mul(8),
+                include_overhead,
+            )),
+        DataType::Utf8View | DataType::BinaryView => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(rows.saturating_mul(16), include_overhead)),
+        DataType::List(elem) | DataType::Map(elem, _) => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(
+                rows.saturating_add(1).saturating_mul(4),
+                include_overhead,
+            ))
+            .saturating_add(estimate_null_array_bytes(
+                elem.data_type(),
+                0,
+                include_overhead,
+            )),
+        DataType::LargeList(elem) => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(align_64_buf(
+                rows.saturating_add(1).saturating_mul(8),
+                include_overhead,
+            ))
+            .saturating_add(estimate_null_array_bytes(
+                elem.data_type(),
+                0,
+                include_overhead,
+            )),
+        DataType::ListView(elem) => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(
+                align_64_buf(rows.saturating_mul(4), include_overhead).saturating_mul(2),
+            )
+            .saturating_add(estimate_null_array_bytes(
+                elem.data_type(),
+                0,
+                include_overhead,
+            )),
+        DataType::LargeListView(elem) => struct_hdr
+            .saturating_add(validity)
+            .saturating_add(
+                align_64_buf(rows.saturating_mul(8), include_overhead).saturating_mul(2),
+            )
+            .saturating_add(estimate_null_array_bytes(
+                elem.data_type(),
+                0,
+                include_overhead,
+            )),
+        DataType::FixedSizeList(elem, size) => {
+            let child_rows = rows.saturating_mul((*size).max(0) as usize);
+            // `arrow_array::new_null_array` expands `nulls.expand(*size)` for
+            // non-nullable child structs (`child_rows.div_ceil(8)` bitmap).
+            let expand_scratch = if include_overhead && !elem.is_nullable() {
+                align_64_buf(child_rows.div_ceil(8), true)
+            } else {
+                0
+            };
+            struct_hdr
+                .saturating_add(validity)
+                .saturating_add(expand_scratch)
+                .saturating_add(estimate_null_array_bytes(
+                    elem.data_type(),
+                    child_rows,
+                    include_overhead,
+                ))
+        }
+        DataType::Struct(fields) => {
+            let vec_bytes = if include_overhead {
+                fields.len().saturating_mul(std::mem::size_of::<ArrayRef>())
+            } else {
+                0
+            };
+            fields.iter().fold(
+                struct_hdr
+                    .saturating_add(validity)
+                    .saturating_add(vec_bytes),
+                |acc, f| {
+                    acc.saturating_add(estimate_null_array_bytes(
+                        f.data_type(),
+                        rows,
+                        include_overhead,
+                    ))
+                },
+            )
+        }
+        DataType::Dictionary(key_dt, val_dt) => struct_hdr
+            .saturating_add(estimate_null_array_bytes(key_dt, rows, include_overhead))
+            .saturating_add(estimate_null_array_bytes(val_dt, 0, include_overhead)),
+        DataType::RunEndEncoded(run_ends, values) => struct_hdr
+            .saturating_add(estimate_null_array_bytes(
+                run_ends.data_type(),
+                1,
+                include_overhead,
+            ))
+            .saturating_add(estimate_null_array_bytes(
+                values.data_type(),
+                1,
+                include_overhead,
+            )),
+        DataType::Union(fields, mode) => {
+            let type_ids = align_64_buf(rows, include_overhead);
+            let offsets = match mode {
+                arrow_schema::UnionMode::Dense => {
+                    align_64_buf(rows.saturating_mul(4), include_overhead)
+                }
+                arrow_schema::UnionMode::Sparse => 0,
+            };
+            fields.iter().fold(
+                struct_hdr.saturating_add(type_ids).saturating_add(offsets),
+                |acc, (_, f)| {
+                    acc.saturating_add(estimate_null_array_bytes(
+                        f.data_type(),
+                        rows,
+                        include_overhead,
+                    ))
+                },
+            )
+        }
+    }
+}
+
+fn estimate_source_bytes(
+    source: &Source,
+    columns: &[ArrayRef],
+    rows: usize,
+    include_overhead: bool,
+) -> usize {
+    match source {
+        Source::Take(_) => 0,
+        Source::Live => {
+            let struct_hdr: usize = if include_overhead { 160 } else { 0 };
+            struct_hdr.saturating_add(align_64_buf(rows.div_ceil(8), include_overhead))
+        }
+        Source::Null(dt) => estimate_null_array_bytes(dt, rows, include_overhead),
+        Source::Nested(i, children, to) => {
+            let hdr: usize = if include_overhead { 160 } else { 0 };
+            match to {
+                DataType::List(_) => {
+                    let child_rows = columns
+                        .get(*i)
+                        .and_then(|c| c.as_any().downcast_ref::<GenericListArray<i32>>())
+                        .map_or(0, |l| l.values().len());
+                    let child_slice = columns
+                        .get(*i)
+                        .and_then(|c| c.as_any().downcast_ref::<GenericListArray<i32>>())
+                        .map(|l| std::slice::from_ref(l.values()))
+                        .unwrap_or(&[]);
+                    hdr.saturating_add(estimate_source_bytes(
+                        &children[0],
+                        child_slice,
+                        child_rows,
+                        include_overhead,
+                    ))
+                }
+                DataType::LargeList(_) => {
+                    let child_rows = columns
+                        .get(*i)
+                        .and_then(|c| c.as_any().downcast_ref::<GenericListArray<i64>>())
+                        .map_or(0, |l| l.values().len());
+                    let child_slice = columns
+                        .get(*i)
+                        .and_then(|c| c.as_any().downcast_ref::<GenericListArray<i64>>())
+                        .map(|l| std::slice::from_ref(l.values()))
+                        .unwrap_or(&[]);
+                    hdr.saturating_add(estimate_source_bytes(
+                        &children[0],
+                        child_slice,
+                        child_rows,
+                        include_overhead,
+                    ))
+                }
+                DataType::FixedSizeList(_, _) => {
+                    let child_rows = columns
+                        .get(*i)
+                        .and_then(|c| c.as_any().downcast_ref::<FixedSizeListArray>())
+                        .map_or(0, |l| l.values().len());
+                    let child_slice = columns
+                        .get(*i)
+                        .and_then(|c| c.as_any().downcast_ref::<FixedSizeListArray>())
+                        .map(|l| std::slice::from_ref(l.values()))
+                        .unwrap_or(&[]);
+                    hdr.saturating_add(estimate_source_bytes(
+                        &children[0],
+                        child_slice,
+                        child_rows,
+                        include_overhead,
+                    ))
+                }
+                DataType::Map(_, _) => {
+                    let entries = columns
+                        .get(*i)
+                        .and_then(|c| c.as_any().downcast_ref::<arrow_array::MapArray>())
+                        .map(|m| (m.entries().len(), Arc::new(m.entries().clone()) as ArrayRef));
+                    match entries {
+                        Some((child_rows, entries_ref)) => {
+                            hdr.saturating_add(estimate_source_bytes(
+                                &children[0],
+                                std::slice::from_ref(&entries_ref),
+                                child_rows,
+                                include_overhead,
+                            ))
+                        }
+                        None => hdr,
+                    }
+                }
+                DataType::Struct(target_children) => {
+                    let vec_bytes = if include_overhead {
+                        target_children
+                            .len()
+                            .saturating_mul(std::mem::size_of::<ArrayRef>())
+                    } else {
+                        0
+                    };
+                    let struct_cols = columns
+                        .get(*i)
+                        .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+                        .map(|s| s.columns())
+                        .unwrap_or(&[]);
+                    children
+                        .iter()
+                        .fold(hdr.saturating_add(vec_bytes), |acc, child| {
+                            acc.saturating_add(estimate_source_bytes(
+                                child,
+                                struct_cols,
+                                rows,
+                                include_overhead,
+                            ))
+                        })
+                }
+                _ => hdr,
+            }
+        }
+    }
+}
+
 fn resolve_field(
     field: &ArrowField,
-    source_fields: &arrow_schema::Fields,
+    source_fields: &[arrow_schema::FieldRef],
     claimed: &[bool],
     pk_columns: &[String],
     // `_tombstone` is a column of the batch, not a name that means anything
@@ -272,7 +816,7 @@ fn resolve_field(
 /// The source field `field` resolves to.
 fn source_index(
     field: &ArrowField,
-    source_fields: &arrow_schema::Fields,
+    source_fields: &[arrow_schema::FieldRef],
     claimed: &[bool],
 ) -> Option<usize> {
     let by_id = field_id_of(field).and_then(|id| {
@@ -359,10 +903,23 @@ pub(super) fn with_children(data_type: &DataType, children: arrow_schema::Fields
     }
 }
 
+/// Borrowed child field slice of a nested type, without cloning `ArrowField`
+/// names or metadata.
+fn child_field_refs(data_type: &DataType) -> Option<&[arrow_schema::FieldRef]> {
+    match data_type {
+        DataType::Struct(children) => Some(children.as_ref()),
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _)
+        | DataType::Map(element, _) => Some(std::slice::from_ref(element)),
+        _ => None,
+    }
+}
+
 /// Whether this type carries its children inside its own type, so an array of
 /// it has to be rebuilt rather than taken as it stands.
 fn is_nested(data_type: &DataType) -> bool {
-    children_of(data_type).is_some()
+    child_field_refs(data_type).is_some()
 }
 
 /// The child fields of a nested type, if it has them.
@@ -385,8 +942,8 @@ pub(super) fn children_of(data_type: &DataType) -> Option<arrow_schema::Fields> 
 /// How each of `field`'s children is produced from `source`'s.
 fn resolve_children(source: &ArrowField, field: &ArrowField) -> Result<Vec<Source>> {
     let (Some(source_children), Some(target_children)) = (
-        children_of(source.data_type()),
-        children_of(field.data_type()),
+        child_field_refs(source.data_type()),
+        child_field_refs(field.data_type()),
     ) else {
         return Err(Error::invalid_input(format!(
             "column `{}` is stored as {} and the schema declares {}; a column's type \
@@ -405,21 +962,64 @@ fn resolve_children(source: &ArrowField, field: &ArrowField) -> Result<Vec<Sourc
     {
         return Ok((0..target_children.len()).map(Source::Take).collect());
     }
-    let claimed = claimed_by_id(&source_children, &target_children);
-    target_children
-        .iter()
-        .map(|child| resolve_field(child, &source_children, &claimed, &[], false))
-        .collect()
+    let claimed = claimed_by_id(source_children, target_children);
+    let mut children = Vec::with_capacity(target_children.len());
+    for child in target_children {
+        children.push(resolve_field(child, source_children, &claimed, &[], false)?);
+    }
+    Ok(children)
+}
+
+/// Upper bound on heap bytes allocated by [`claimed_by_id`] for `source`.
+fn claimed_by_id_bytes(source: &[arrow_schema::FieldRef]) -> usize {
+    if source.is_empty() {
+        return 0;
+    }
+    let vec_bytes = source.len();
+    if source.len() == 1 {
+        return vec_bytes;
+    }
+    let id_count = source.iter().filter(|f| field_id_of(f).is_some()).count();
+    if id_count == 0 {
+        return vec_bytes;
+    }
+    // `HashMap::<i32, usize>::with_capacity(id_count)` allocates once with
+    // hashbrown's 7/8 load factor (`ceil(n * 8 / 7)`, min 4, next power of
+    // two) for `(i32, usize)` entries + 1 control byte/bucket + trailing
+    // `Group::WIDTH` control bytes and alignment padding (<= 64 B).
+    let needed = id_count.saturating_mul(8).div_ceil(7).max(4);
+    let buckets = needed.checked_next_power_of_two().unwrap_or(needed);
+    let map_bytes = buckets
+        .saturating_mul(std::mem::size_of::<(i32, usize)>().saturating_add(1))
+        .saturating_add(64);
+    vec_bytes.saturating_add(map_bytes)
 }
 
 /// Source columns an id match has taken, which a name match may not take again.
-fn claimed_by_id(source: &arrow_schema::Fields, target: &arrow_schema::Fields) -> Vec<bool> {
-    let by_id: HashMap<i32, usize> = source
-        .iter()
-        .enumerate()
-        .filter_map(|(i, f)| field_id_of(f).map(|id| (id, i)))
-        .collect();
+fn claimed_by_id(
+    source: &[arrow_schema::FieldRef],
+    target: &[arrow_schema::FieldRef],
+) -> Vec<bool> {
+    if source.is_empty() {
+        return Vec::new();
+    }
     let mut claimed = vec![false; source.len()];
+    if source.len() == 1 {
+        if let Some(sid) = field_id_of(&source[0]) {
+            claimed[0] = target.iter().any(|f| field_id_of(f) == Some(sid));
+        }
+        return claimed;
+    }
+    let id_count = source.iter().filter(|f| field_id_of(f).is_some()).count();
+    if id_count == 0 {
+        return claimed;
+    }
+    let mut by_id: HashMap<i32, usize> = HashMap::with_capacity(id_count);
+    for (i, f) in source.iter().enumerate() {
+        if let Some(id) = field_id_of(f) {
+            by_id.insert(id, i);
+        }
+    }
     for field in target {
         if let Some(i) = field_id_of(field).and_then(|id| by_id.get(&id)) {
             claimed[*i] = true;
@@ -565,7 +1165,10 @@ fn take_column(source: &Source, columns: &[ArrayRef], rows: usize, name: &str) -
             ))
         }
         Source::Null(ty) => Ok(arrow_array::new_null_array(ty, rows)),
-        Source::Live => Ok(Arc::new(BooleanArray::from(vec![false; rows]))),
+        Source::Live => Ok(Arc::new(BooleanArray::new(
+            BooleanBuffer::new_unset(rows),
+            None,
+        ))),
     }
 }
 
@@ -968,6 +1571,112 @@ mod relabel_tests {
         )) as ArrayRef;
         let out = strip_and_check(column);
         assert_eq!(out.len(), 0);
+    }
+
+    #[test]
+    fn estimate_resolve_bytes_covers_wide_target_and_exact_vec_capacity() {
+        let source = ArrowSchema::new(vec![
+            stamped("id", DataType::Int64, 0),
+            stamped("v0", DataType::Int64, 1),
+        ]);
+        let mut target_fields = vec![
+            stamped("id", DataType::Int64, 0),
+            stamped("v0", DataType::Int64, 1),
+        ];
+        for i in 1..511 {
+            target_fields.push(stamped(&format!("v{i}"), DataType::Int64, i + 1));
+        }
+        target_fields.push(ArrowField::new(TOMBSTONE, DataType::Boolean, false));
+        assert_eq!(target_fields.len(), 513);
+        let target = Arc::new(ArrowSchema::new(target_fields));
+
+        let estimate = Plan::estimate_resolve_bytes(&source, &target);
+        let plan = Plan::resolve(&source, &target, &["id".to_string()]).expect("resolve");
+        assert!(!plan.is_identity());
+        assert_eq!(
+            plan.sources.capacity(),
+            target.fields().len(),
+            "Plan::resolve must preallocate exact target length without geometric growth"
+        );
+        let lower_bound = plan.sources.capacity() * std::mem::size_of::<Source>()
+            + claimed_by_id_bytes(source.fields());
+        assert!(
+            estimate >= lower_bound,
+            "estimate {estimate} < lower_bound {lower_bound}"
+        );
+    }
+
+    #[test]
+    fn estimate_resolve_bytes_covers_hashbrown_bucket_rounding_and_nested_children() {
+        let mut source_fields: Vec<ArrowField> = (0..896)
+            .map(|i| stamped(&format!("c{i}"), DataType::Int64, i))
+            .collect();
+        let nested_struct_fields = Fields::from(vec![
+            stamped("a", DataType::Int64, 10_001),
+            stamped("b", DataType::Utf8, 10_002),
+            stamped("c", DataType::Boolean, 10_003),
+        ]);
+        let base_elem = stamped("item", DataType::Struct(nested_struct_fields), 10_000);
+        let mut heavy_meta = base_elem.metadata().clone();
+        heavy_meta.insert("lance:doc".to_string(), "x".repeat(4096));
+        let list_elem = base_elem.with_metadata(heavy_meta);
+        source_fields.push(stamped("nested", DataType::List(Arc::new(list_elem)), 896));
+        assert_eq!(source_fields.len(), 897);
+        let source = ArrowSchema::new(source_fields);
+
+        // Target drops most columns and evolves the nested struct by adding a field.
+        let evolved_struct = Fields::from(vec![
+            stamped("a", DataType::Int64, 10_001),
+            stamped("b", DataType::Utf8, 10_002),
+            stamped("c", DataType::Boolean, 10_003),
+            stamped("d", DataType::Int32, 10_004),
+            stamped("e", DataType::Float64, 10_005),
+        ]);
+        let target = Arc::new(ArrowSchema::new(vec![
+            stamped("c0", DataType::Int64, 0),
+            stamped(
+                "nested",
+                DataType::List(Arc::new(stamped(
+                    "item",
+                    DataType::Struct(evolved_struct),
+                    10_000,
+                ))),
+                896,
+            ),
+        ]));
+
+        // 897 distinct IDs require 2048 hashbrown buckets at 7/8 load factor.
+        let expected_min_map = 2048 * (std::mem::size_of::<(i32, usize)>() + 1) + 897;
+        assert!(
+            claimed_by_id_bytes(source.fields()) >= expected_min_map,
+            "claimed_by_id_bytes {} < 2048-bucket floor {}",
+            claimed_by_id_bytes(source.fields()),
+            expected_min_map
+        );
+
+        let estimate = Plan::estimate_resolve_bytes(&source, &target);
+        let plan = Plan::resolve(&source, &target, &["c0".to_string()]).expect("resolve");
+        assert_eq!(plan.sources.capacity(), target.fields().len());
+        fn actual_source_cap_bytes(sources: &[Source], cap: usize) -> usize {
+            let mut total = cap * std::mem::size_of::<Source>();
+            for src in sources {
+                if let Source::Nested(_, children, _) = src {
+                    assert_eq!(
+                        children.capacity(),
+                        children.len(),
+                        "resolve_children must preallocate exact child length"
+                    );
+                    total += actual_source_cap_bytes(children, children.capacity());
+                }
+            }
+            total
+        }
+        let actual_sources = actual_source_cap_bytes(&plan.sources, plan.sources.capacity());
+        let lower_bound = expected_min_map + actual_sources;
+        assert!(
+            estimate >= lower_bound,
+            "estimate {estimate} < lower_bound {lower_bound}"
+        );
     }
 
     /// Nothing to change is the fast path, and it has to return the same

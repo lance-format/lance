@@ -37,8 +37,9 @@ pub use config::{
     DEFAULT_BLOB_UPLOAD_DEADLINE, MAX_WAL_FLUSH_INTERVAL, ShardWriterConfig, WriterOptions,
 };
 pub(super) use replay::{
-    BudgetLease, SharedMemoryBudget, memtable_ref_accounted_bytes, recover_shard_read_only,
+    BudgetLease, CachedRecoveryWriterSchema, RecoveryBudgetController,
+    memtable_ref_accounted_bytes, recover_shard_read_only,
 };
-pub(super) use schema::WriterSchema;
+pub(super) use schema::{WriterSchema, schema_heap_bytes};
 pub use stats::{MemTableStats, WalStats, WriteStats, WriteStatsSnapshot};
 pub use writer::{FreezeFence, ShardWriter, WriteResult};

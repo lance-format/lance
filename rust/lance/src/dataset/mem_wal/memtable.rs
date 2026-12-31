@@ -287,9 +287,38 @@ impl MemTable {
         batch_capacity: usize,
         global_offset: usize,
     ) -> Result<Self> {
+        Self::with_capacity_at_read_only(
+            schema,
+            generation,
+            pk_field_ids,
+            cache_config,
+            batch_capacity,
+            global_offset,
+            false,
+        )
+    }
+
+    /// Internal constructor allowing read-only `PrimaryKeyOnly` recovery to
+    /// disable single-fragment `DictionaryValueBudget` enforcement (since
+    /// read-only recovery never flushes SSTables and must preserve exact
+    /// recorded WAL generation boundaries).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_capacity_at_read_only(
+        schema: Arc<ArrowSchema>,
+        generation: u64,
+        pk_field_ids: Vec<i32>,
+        cache_config: CacheConfig,
+        batch_capacity: usize,
+        global_offset: usize,
+        disable_dictionary_budget: bool,
+    ) -> Result<Self> {
         let lance_schema = Schema::try_from(schema.as_ref())?;
         let scan_schema = Arc::new(prepared_to_descriptor_blob_schema(schema.as_ref())?);
-        let dictionary_budget = DictionaryValueBudget::try_new(&schema)?;
+        let dictionary_budget = if disable_dictionary_budget {
+            None
+        } else {
+            DictionaryValueBudget::try_new(&schema)?
+        };
 
         // Initialize bloom filter for primary key staleness detection.
         let pk_bloom_filter =
@@ -954,6 +983,14 @@ impl MemTable {
             .clone()
             .expect("MemTable must have indexes configured for scanning");
         scanner::MemTableScanner::new(self.batch_store.clone(), indexes, self.scan_schema.clone())
+    }
+
+    /// Replace the backing `BatchStore` with a larger copy holding
+    /// `new_capacity` slots while preserving all committed batches, write-group
+    /// boundaries, row offsets, and metadata. Used by `PrimaryKeyOnly`
+    /// read-only recovery before this `MemTable` is published to any scanner.
+    pub(crate) fn grow_batch_store(&mut self, new_capacity: usize) {
+        self.batch_store = Arc::new(self.batch_store.copy_to_capacity(new_capacity));
     }
 
     /// Get a clone of the batch store Arc for external use.

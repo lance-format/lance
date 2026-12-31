@@ -1738,7 +1738,7 @@ fn carries_blob_payload(emitted: &arrow_schema::Fields, dataset: &[LanceField]) 
 }
 
 /// Whether `lance` or any of its children is a blob field.
-fn holds_a_blob(lance: &LanceField) -> bool {
+pub(crate) fn holds_a_blob(lance: &LanceField) -> bool {
     lance.is_blob() || lance.children.iter().any(holds_a_blob)
 }
 

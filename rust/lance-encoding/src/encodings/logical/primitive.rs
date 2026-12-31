@@ -92,25 +92,6 @@ const MAX_LEGACY_RLE_LEVELS: u64 = ((u16::MAX as u64 - std::mem::size_of::<u64>(
 const LARGE_PAGE_LOAD_BYTES: u64 = 32 * 1024 * 1024;
 /// Minimum simple shard size under tight process cgroup limits.
 const MIN_SIMPLE_PAGE_LOAD_BYTES: u64 = 1024 * 1024;
-const CGROUP_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-
-fn cached_cgroup_memory_limit_bytes() -> Option<u64> {
-    type CachedCgroupLimit = Option<(std::time::Instant, Option<u64>)>;
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<CachedCgroupLimit>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
-    let mut guard = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = std::time::Instant::now();
-    if let Some((sampled_at, limit)) = *guard
-        && now.duration_since(sampled_at) < CGROUP_SAMPLE_INTERVAL
-    {
-        return limit;
-    }
-    let limit = lance_core::memory::cgroup_memory_limit_bytes();
-    *guard = Some((now, limit));
-    limit
-}
 
 /// Returns `(load_bytes, split_threshold_bytes)` for sharded fixed-width structural pages.
 ///

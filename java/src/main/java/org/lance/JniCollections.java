@@ -13,52 +13,63 @@
  */
 package org.lance;
 
-import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
+import java.util.Iterator;
 import java.util.List;
 
 /** Converts numeric lists on the Java side so JNI crosses the boundary once per array. */
 final class JniCollections {
   private JniCollections() {}
 
-  static int[] unboxInts(List<Integer> values) {
-    int[] result = new int[values.size()];
+  // Only transaction and index fields historically accepted other Number implementations.
+  static boolean unboxInts(
+      Iterator<? extends Number> values, int[] buffer, int remaining, boolean allowNumber) {
+    int count = Math.min(remaining, buffer.length);
     int i = 0;
-    for (Integer value : values) {
+    while (i < count && values.hasNext()) {
+      Number value = values.next();
       if (value == null) {
         // Signal the same null-element error as the per-element JNI conversion.
-        return null;
+        return false;
       }
-      result[i++] = value;
+      buffer[i++] = allowNumber ? value.intValue() : (Integer) value;
     }
-    return result;
+    checkLength(values, i, count, remaining);
+    return true;
   }
 
-  static long[] unboxLongs(List<Long> values) {
-    long[] result = new long[values.size()];
+  static boolean unboxLongs(
+      Iterator<? extends Number> values, long[] buffer, int remaining, boolean allowNumber) {
+    int count = Math.min(remaining, buffer.length);
     int i = 0;
-    for (Long value : values) {
+    while (i < count && values.hasNext()) {
+      Number value = values.next();
       if (value == null) {
         // Signal the same null-element error as the per-element JNI conversion.
-        return null;
+        return false;
       }
-      result[i++] = value;
+      buffer[i++] = allowNumber ? value.longValue() : (Long) value;
     }
-    return result;
+    checkLength(values, i, count, remaining);
+    return true;
   }
 
-  static List<Integer> boxInts(int[] values) {
-    List<Integer> result = new ArrayList<>(values.length);
-    for (int value : values) {
-      result.add(value);
+  private static void checkLength(Iterator<?> values, int read, int count, int remaining) {
+    // Reject short reads on any batch and extra elements after the last one.
+    if (read != count || (remaining == count && values.hasNext())) {
+      throw new ConcurrentModificationException("List size changed during numeric conversion");
     }
-    return result;
   }
 
-  static List<Long> boxLongs(long[] values) {
-    List<Long> result = new ArrayList<>(values.length);
-    for (long value : values) {
-      result.add(value);
+  static void boxInts(List<Integer> result, int[] buffer, int count) {
+    for (int i = 0; i < count; i++) {
+      result.add(buffer[i]);
     }
-    return result;
+  }
+
+  static void boxLongs(List<Long> result, long[] buffer, int count) {
+    for (int i = 0; i < count; i++) {
+      result.add(buffer[i]);
+    }
   }
 }

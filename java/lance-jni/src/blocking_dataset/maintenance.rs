@@ -5,8 +5,7 @@ use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
-use crate::traits::{IntoJava, JLance, JNI_COLLECTIONS};
-use crate::utils::{apply_repack_options, build_compaction_options};
+use crate::utils::{apply_repack_options, build_compaction_options, to_java_long_list};
 use chrono::{DateTime, Utc};
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValue};
@@ -443,25 +442,12 @@ fn inner_explain_expire_versions<'local>(
     expire_versions_plan_to_java(env, plan)
 }
 
-fn long_list_to_java<'local>(env: &mut JNIEnv<'local>, values: &[u64]) -> Result<JObject<'local>> {
-    let array = JLance(values.iter().map(|&v| v as i64).collect::<Vec<_>>()).into_java(env)?;
-    let array = env.auto_local(array);
-    Ok(env
-        .call_static_method(
-            JNI_COLLECTIONS,
-            "boxLongs",
-            "([J)Ljava/util/List;",
-            &[JValue::Object(&array)],
-        )?
-        .l()?)
-}
-
 fn expire_versions_plan_to_java<'local>(
     env: &mut JNIEnv<'local>,
     plan: ExpireVersionsPlan,
 ) -> Result<JObject<'local>> {
-    let versions = long_list_to_java(env, &plan.versions)?;
-    let tagged_but_kept = long_list_to_java(env, &plan.tagged_but_kept)?;
+    let versions = to_java_long_list(env, plan.versions.iter().map(|&v| v as i64))?;
+    let tagged_but_kept = to_java_long_list(env, plan.tagged_but_kept.iter().map(|&v| v as i64))?;
     let stats = expire_versions_stats_to_java(env, plan.stats)?;
     Ok(env.new_object(
         "org/lance/expire/ExpireVersionsPlan",

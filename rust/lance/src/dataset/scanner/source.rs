@@ -586,7 +586,7 @@ impl Scanner {
                 }
             }
             let mut exec = ScalarIndexExec::new(self.dataset.clone(), index_query, result_format)
-                .with_fragment_scope(fragment_scope);
+                .with_fragment_scope(fragment_scope.clone());
             if let Some((indexed_rows, scan_rows)) = indexed_rows.zip(scan_rows) {
                 let unindexed_rows = scan_rows - indexed_rows;
                 if !self.fast_search && unindexed_rows >= UNINDEXED_ROWS_WARN_THRESHOLD {
@@ -604,6 +604,40 @@ impl Scanner {
                 .and_then(|selection| selection.segment_uuids.clone())
             {
                 exec = exec.with_segment_uuids(segment_uuids);
+            }
+            if self.scalar_index_policy != ScalarIndexPolicy::RequireFull
+                && !read_options.only_indexed_fragments
+                && read_options.overlay_block.is_none()
+                && read_options.full_filter.is_some()
+            {
+                let mut projected_cols = crate::io::exec::filtered_read::projected_column_names(
+                    &read_options.projection,
+                );
+                if let Some(full_filter) = &read_options.full_filter {
+                    projected_cols.extend(crate::io::exec::filtered_read::filter_read_columns(
+                        full_filter,
+                        &read_options.projection,
+                    ));
+                }
+                let scope_bitmap: RoaringBitmap = fragments_in_scope
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect();
+                let has_after_filter_limit = read_options.scan_range_after_filter.is_some()
+                    || self.limit.is_some_and(|limit| limit < i64::MAX);
+                let gate = crate::io::exec::scalar_index::ScalarIndexCostGate::for_dataset(
+                    &self.dataset,
+                    &projected_cols,
+                    Some(&scope_bitmap),
+                    Some(&fragment_scope),
+                    false,
+                    has_after_filter_limit,
+                    1,
+                    false,
+                    false,
+                );
+                exec = exec.with_cost_gate(Some(gate));
+                read_options.scalar_index_cost_gated = true;
             }
             Some(Arc::new(exec) as Arc<dyn ExecutionPlan>)
         } else {

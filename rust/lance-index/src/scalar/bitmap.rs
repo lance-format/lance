@@ -56,7 +56,9 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
-use super::lance_format::{BinaryReadWindow, CurrentIndexReader, LanceIndexStore, OpenedIndexFile};
+use super::lance_format::{
+    BinaryReadWindow, CurrentIndexReader, DirectPostingBuffer, LanceIndexStore, OpenedIndexFile,
+};
 use super::{
     AnyQuery, IndexFile, IndexStore, LOOKUP_BATCH_SIZE, ScalarIndex, SearchOptions, lookup_batch,
 };
@@ -75,7 +77,6 @@ use crate::{
         registry::{
             BasicTrainer, DefaultTrainingRequest, QueryDomain, ScalarIndexLoad, ScalarIndexPlugin,
             TrainingCriteria, TrainingOrdering, TrainingRequest, VALUE_COLUMN_NAME,
-            single_flight_open,
         },
     },
 };
@@ -112,6 +113,10 @@ const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STATE_LOOKUP_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 const MAX_ROWS_PER_CHUNK: usize = 2 * 1024;
+/// Threshold above which a bitmap index defers reading its NULL posting on
+/// open and instead loads it on demand as a separately weighted `BitmapKey`
+/// entry in `self.index_cache`.
+const LAZY_NULL_BITMAP_THRESHOLD_BYTES: u64 = 256 * 1024;
 /// Cap concurrent `BitmapIndex::prewarm` chunk reads to bound peak transient
 /// `RecordBatch` and bitmap remap memory on high-parallelism object stores.
 const MAX_PREWARM_CONCURRENCY: usize = 4;
@@ -265,6 +270,13 @@ impl LazyIndexReader {
         Ok(self.opened().await?.into_reader())
     }
 
+    async fn uses_custom_reader(&self) -> bool {
+        matches!(
+            *self.index_reader.lock().await,
+            Some(OpenedIndexFile::Other(_))
+        )
+    }
+
     async fn opened(&self) -> Result<OpenedIndexFile> {
         let mut reader = self.index_reader.lock().await;
         if reader.is_none() {
@@ -378,6 +390,34 @@ fn in_list_offset(
     Ok(offset.copied())
 }
 
+/// Immutable, fixed-weight representation of a [`BitmapIndex`]'s NULL posting.
+///
+/// Storing only coordinates for large NULL bitmaps keeps cached index states
+/// free of post-insertion `DeepSizeOf` growth (`QuickEntry` retains its
+/// insertion-time weight); on-demand loads go through
+/// [`BitmapIndex::load_bitmap_at`], creating a separately weighted `BitmapKey`
+/// entry in `self.index_cache`.
+mod cost;
+use cost::BitmapFileMetadata;
+
+#[derive(Clone, Debug)]
+enum NullBitmapState {
+    Loaded(Arc<RowAddrTreeMap>),
+    Lazy {
+        null_location: usize,
+        null_page_bytes: Option<u64>,
+    },
+}
+
+impl DeepSizeOf for NullBitmapState {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        match self {
+            Self::Loaded(map) => map.deep_size_of_children(context),
+            Self::Lazy { .. } => 0,
+        }
+    }
+}
+
 /// A scalar index that stores a bitmap for each possible value
 ///
 /// This index works best for low-cardinality columns, where the number of unique values is small.
@@ -393,7 +433,7 @@ pub struct BitmapIndex {
     /// for quickly locating the row and reading it out
     index_map: Arc<BTreeMap<OrderableScalarValue, usize>>,
 
-    null_map: Arc<RowAddrTreeMap>,
+    null_state: NullBitmapState,
 
     value_type: DataType,
 
@@ -409,6 +449,13 @@ pub struct BitmapIndex {
     batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
 
     lazy_reader: LazyIndexReader,
+
+    /// Footer-level page/file byte metadata captured on open (zero payload I/O).
+    metadata: Option<BitmapFileMetadata>,
+
+    /// Per-query lazy footer cache for disk-cache-restored [`BitmapIndexState`]
+    /// handles where `metadata` is initially `None`. Never stored in `LanceCache`.
+    metadata_cell: Arc<tokio::sync::OnceCell<BitmapFileMetadata>>,
 
     /// Whether this segment's bitmaps hold physical row addresses (`true`)
     /// or row ids directly (`false`, a legacy segment persisted before
@@ -522,25 +569,18 @@ impl DeepSizeOf for BitmapIndexState {
 }
 
 impl BitmapIndexState {
-    pub(crate) fn from_index(index: &BitmapIndex) -> Self {
-        Self {
-            null_map: index.null_map.clone(),
+    pub(crate) fn from_index(index: &BitmapIndex) -> Result<Self> {
+        let NullBitmapState::Loaded(null_map) = &index.null_state else {
+            return Err(Error::internal(
+                "BitmapIndexState::from_index requires an eagerly loaded null_map".to_string(),
+            ));
+        };
+        Ok(Self {
+            null_map: null_map.clone(),
             value_type: index.value_type.clone(),
             index_map: index.index_map.clone(),
             results_are_row_addresses: index.results_are_row_addresses,
-        }
-    }
-
-    fn from_scalar_index(index: &dyn ScalarIndex) -> Result<Self> {
-        let bitmap = index
-            .as_any()
-            .downcast_ref::<BitmapIndex>()
-            .ok_or_else(|| {
-                Error::internal(
-                    "BitmapIndexState::from_scalar_index called with a non-bitmap index",
-                )
-            })?;
-        Ok(Self::from_index(bitmap))
+        })
     }
 
     pub(crate) fn to_bitmap_index(
@@ -549,13 +589,14 @@ impl BitmapIndexState {
         index_cache: &LanceCache,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Arc<BitmapIndex>> {
-        Ok(Arc::new(BitmapIndex::new(
+        Ok(Arc::new(BitmapIndex::new_with_state(
             self.index_map.clone(),
-            self.null_map.clone(),
+            NullBitmapState::Loaded(self.null_map.clone()),
             self.value_type.clone(),
             store,
             WeakLanceCache::from(index_cache),
             frag_reuse_index,
+            None,
             self.results_are_row_addresses,
         )))
     }
@@ -760,53 +801,197 @@ impl CacheKey for BitmapIndexStateKey {
     }
 }
 
+/// Memory-only, reader-free snapshot of a [`BitmapIndex`] that preserves
+/// fixed-weight [`NullBitmapState::Lazy`] coordinates and footer metadata
+/// without serializing lazy NULLs to disk cache.
+#[derive(Debug, Clone)]
+struct BitmapIndexLazyState {
+    null_state: NullBitmapState,
+    value_type: DataType,
+    index_map: Arc<BTreeMap<OrderableScalarValue, usize>>,
+    metadata: Option<BitmapFileMetadata>,
+    results_are_row_addresses: bool,
+}
+
+impl DeepSizeOf for BitmapIndexLazyState {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.null_state.deep_size_of_children(context)
+            + self.index_map.deep_size_of_children(context)
+            + self
+                .metadata
+                .as_ref()
+                .map_or(0, |meta| meta.deep_size_of_children(context))
+    }
+}
+
+impl BitmapIndexLazyState {
+    fn from_index(index: &BitmapIndex) -> Self {
+        Self {
+            null_state: index.null_state.clone(),
+            value_type: index.value_type.clone(),
+            index_map: index.index_map.clone(),
+            metadata: index.metadata.clone(),
+            results_are_row_addresses: index.results_are_row_addresses,
+        }
+    }
+
+    fn from_scalar_index(index: &dyn ScalarIndex) -> Result<Self> {
+        let bitmap = index
+            .as_any()
+            .downcast_ref::<BitmapIndex>()
+            .ok_or_else(|| {
+                Error::internal(
+                    "BitmapIndexLazyState::from_scalar_index called with a non-bitmap index",
+                )
+            })?;
+        Ok(Self::from_index(bitmap))
+    }
+
+    fn to_loaded_disk_state(&self) -> Option<BitmapIndexState> {
+        match &self.null_state {
+            NullBitmapState::Loaded(null_map) => Some(BitmapIndexState {
+                null_map: null_map.clone(),
+                value_type: self.value_type.clone(),
+                index_map: self.index_map.clone(),
+                results_are_row_addresses: self.results_are_row_addresses,
+            }),
+            NullBitmapState::Lazy { .. } => None,
+        }
+    }
+
+    fn to_bitmap_index(
+        &self,
+        store: Arc<dyn IndexStore>,
+        index_cache: &LanceCache,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    ) -> Result<Arc<BitmapIndex>> {
+        Ok(Arc::new(BitmapIndex::new_with_state(
+            self.index_map.clone(),
+            self.null_state.clone(),
+            self.value_type.clone(),
+            store,
+            WeakLanceCache::from(index_cache),
+            frag_reuse_index,
+            self.metadata.clone(),
+            self.results_are_row_addresses,
+        )))
+    }
+}
+
+/// Memory-only cache key for [`BitmapIndexLazyState`] (`codec() -> None`).
+struct BitmapIndexLazyStateKey;
+
+impl CacheKey for BitmapIndexLazyStateKey {
+    type ValueType = BitmapIndexLazyState;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        "lazy-state".into()
+    }
+
+    fn type_name() -> &'static str {
+        "BitmapIndexLazyState"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.bitmap-index-lazy-state-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_variant(0);
+    }
+
+    fn codec() -> Option<CacheCodec> {
+        None
+    }
+}
+
 impl BitmapIndex {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    fn new_with_state(
         index_map: Arc<BTreeMap<OrderableScalarValue, usize>>,
-        null_map: Arc<RowAddrTreeMap>,
+        null_state: NullBitmapState,
         value_type: DataType,
         store: Arc<dyn IndexStore>,
         index_cache: WeakLanceCache,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        metadata: Option<BitmapFileMetadata>,
         results_are_row_addresses: bool,
     ) -> Self {
         let lazy_reader = LazyIndexReader::new(store.clone());
         Self {
             index_map,
-            null_map,
+            null_state,
             value_type,
             store,
             index_cache,
             frag_reuse_index,
             batch_remapper: None,
             lazy_reader,
+            metadata,
+            metadata_cell: Arc::new(tokio::sync::OnceCell::new()),
             results_are_row_addresses,
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_with_batch_remapping(
+    fn new_with_batch_remapping_state(
         index_map: Arc<BTreeMap<OrderableScalarValue, usize>>,
-        null_map: Arc<RowAddrTreeMap>,
+        null_state: NullBitmapState,
         value_type: DataType,
         store: Arc<dyn IndexStore>,
         index_cache: WeakLanceCache,
         batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
+        metadata: Option<BitmapFileMetadata>,
         results_are_row_addresses: bool,
     ) -> Self {
-        let mut index = Self::new(
+        let mut index = Self::new_with_state(
             index_map,
-            null_map,
+            null_state,
             value_type,
             store,
             index_cache,
             None,
+            metadata,
             results_are_row_addresses,
         );
         index.batch_remapper = batch_remapper;
         debug_assert!(index.frag_reuse_index.is_none() || index.batch_remapper.is_none());
         index
+    }
+
+    async fn open_lookup_file(store: &dyn IndexStore) -> Result<OpenedIndexFile> {
+        if let Some(lance_store) = store.as_any().downcast_ref::<LanceIndexStore>() {
+            lance_store.open_bitmap_postings(BITMAP_LOOKUP_NAME).await
+        } else {
+            Ok(OpenedIndexFile::Other(
+                store.open_index_file(BITMAP_LOOKUP_NAME).await?,
+            ))
+        }
+    }
+
+    async fn should_defer_null_bitmap(
+        store: &dyn IndexStore,
+        index_cache: &WeakLanceCache,
+        metadata: &BitmapFileMetadata,
+        null_loc: usize,
+    ) -> (bool, Option<u64>) {
+        if metadata.page_spans.is_some() {
+            let null_bytes = metadata
+                .load_row_bytes_for_defer_check(
+                    store,
+                    index_cache,
+                    null_loc,
+                    LAZY_NULL_BITMAP_THRESHOLD_BYTES,
+                )
+                .await;
+            let defer = null_bytes.is_none_or(|b| b > LAZY_NULL_BITMAP_THRESHOLD_BYTES);
+            (defer, null_bytes)
+        } else {
+            let defer = metadata
+                .file_size
+                .is_none_or(|size| size > LAZY_NULL_BITMAP_THRESHOLD_BYTES);
+            (defer, metadata.file_size)
+        }
     }
 
     pub(crate) async fn load(
@@ -815,41 +1000,63 @@ impl BitmapIndex {
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
-        let page_lookup_file = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+        let opened = Self::open_lookup_file(store.as_ref()).await?;
+        let page_lookup_file = opened.clone().into_reader();
         let total_rows = page_lookup_file.num_rows();
         let value_type = page_lookup_file.schema().fields[0].data_type();
+        let metadata = BitmapFileMetadata::from_opened(store.as_ref(), &opened);
+        let weak_cache = WeakLanceCache::from(index_cache);
 
         if total_rows == 0 {
-            return Ok(Arc::new(Self::new(
+            return Ok(Arc::new(Self::new_with_state(
                 Arc::new(BTreeMap::new()),
-                Arc::new(RowAddrTreeMap::default()),
+                NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
                 value_type,
                 store,
-                WeakLanceCache::from(index_cache),
+                weak_cache,
                 frag_reuse_index,
+                Some(metadata),
                 results_are_row_addresses,
             )));
         }
 
         let (index_map, null_location) =
             Self::load_key_map(page_lookup_file.as_ref(), total_rows).await?;
-        let mut null_map = Arc::new(RowAddrTreeMap::default());
-        if let Some(null_loc) = null_location {
-            let mut bitmap = Self::read_null_bitmap(page_lookup_file.as_ref(), null_loc).await?;
-            // Apply fragment remapping if needed
-            if let Some(fri) = &frag_reuse_index {
-                bitmap = fri.remap_row_addrs_tree_map(&bitmap);
+        let null_state = match null_location {
+            None => NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
+            Some(null_loc) => {
+                let (defer, null_page_bytes) = Self::should_defer_null_bitmap(
+                    store.as_ref(),
+                    &weak_cache,
+                    &metadata,
+                    null_loc,
+                )
+                .await;
+                if defer {
+                    NullBitmapState::Lazy {
+                        null_location: null_loc,
+                        null_page_bytes,
+                    }
+                } else {
+                    let mut bitmap =
+                        Self::read_null_bitmap(page_lookup_file.as_ref(), null_loc).await?;
+                    // Apply fragment remapping if needed
+                    if let Some(fri) = &frag_reuse_index {
+                        bitmap = fri.remap_row_addrs_tree_map(&bitmap);
+                    }
+                    NullBitmapState::Loaded(Arc::new(bitmap))
+                }
             }
-            null_map = Arc::new(bitmap);
-        }
+        };
 
-        Ok(Arc::new(Self::new(
+        Ok(Arc::new(Self::new_with_state(
             Arc::new(index_map),
-            null_map,
+            null_state,
             value_type,
             store,
-            WeakLanceCache::from(index_cache),
+            weak_cache,
             frag_reuse_index,
+            Some(metadata),
             results_are_row_addresses,
         )))
     }
@@ -863,43 +1070,127 @@ impl BitmapIndex {
         results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        let page_lookup_file = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+        let opened = Self::open_lookup_file(store.as_ref()).await?;
+        let page_lookup_file = opened.clone().into_reader();
         let total_rows = page_lookup_file.num_rows();
         let value_type = page_lookup_file.schema().fields[0].data_type();
+        let metadata = BitmapFileMetadata::from_opened(store.as_ref(), &opened);
+        let weak_cache = WeakLanceCache::from(index_cache);
 
         if total_rows == 0 {
-            return Ok(Arc::new(Self::new_with_batch_remapping(
+            return Ok(Arc::new(Self::new_with_batch_remapping_state(
                 Arc::new(BTreeMap::new()),
-                Arc::new(RowAddrTreeMap::default()),
+                NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
                 value_type,
                 store,
-                WeakLanceCache::from(index_cache),
+                weak_cache,
                 remapping,
+                Some(metadata),
                 results_are_row_addresses,
             )));
         }
 
         let (index_map, null_location) =
             Self::load_key_map(page_lookup_file.as_ref(), total_rows).await?;
-        let mut null_map = Arc::new(RowAddrTreeMap::default());
-        if let Some(null_loc) = null_location {
-            let mut bitmap = Self::read_null_bitmap(page_lookup_file.as_ref(), null_loc).await?;
-            // Apply fragment remapping if needed
-            if let Some(remapper) = &remapping {
-                bitmap = remap_row_addrs_tree_map_async(remapper.as_ref(), &bitmap).await?;
+        let null_state = match null_location {
+            None => NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
+            Some(null_loc) => {
+                let (defer, null_page_bytes) = Self::should_defer_null_bitmap(
+                    store.as_ref(),
+                    &weak_cache,
+                    &metadata,
+                    null_loc,
+                )
+                .await;
+                if defer {
+                    NullBitmapState::Lazy {
+                        null_location: null_loc,
+                        null_page_bytes,
+                    }
+                } else {
+                    let mut bitmap =
+                        Self::read_null_bitmap(page_lookup_file.as_ref(), null_loc).await?;
+                    // Apply fragment remapping if needed
+                    if let Some(remapper) = &remapping {
+                        bitmap = remap_row_addrs_tree_map_async(remapper.as_ref(), &bitmap).await?;
+                    }
+                    NullBitmapState::Loaded(Arc::new(bitmap))
+                }
             }
-            null_map = Arc::new(bitmap);
-        }
+        };
 
-        Ok(Arc::new(Self::new_with_batch_remapping(
+        Ok(Arc::new(Self::new_with_batch_remapping_state(
             Arc::new(index_map),
-            null_map,
+            null_state,
             value_type,
             store,
-            WeakLanceCache::from(index_cache),
+            weak_cache,
             remapping,
+            Some(metadata),
             results_are_row_addresses,
         )))
+    }
+
+    pub(crate) fn has_null_entries(&self) -> bool {
+        match &self.null_state {
+            NullBitmapState::Loaded(map) => !map.is_empty(),
+            NullBitmapState::Lazy { .. } => true,
+        }
+    }
+
+    /// Materialize the NULL posting if it was deferred so callers that embed
+    /// [`BitmapIndexState`] (e.g. [`super::label_list::LabelListIndex`]) can
+    /// serialize a `Loaded` state.
+    pub(crate) async fn into_eager_null_map(self: Arc<Self>) -> Result<Arc<Self>> {
+        if matches!(self.null_state, NullBitmapState::Loaded(_)) {
+            return Ok(self);
+        }
+        let null_map = self.load_null_map(None).await?;
+        let mut owned = (*self).clone();
+        owned.null_state = NullBitmapState::Loaded(Arc::new((*null_map).clone()));
+        Ok(Arc::new(owned))
+    }
+
+    async fn load_null_map(
+        &self,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Held<RowAddrTreeMap>> {
+        match &self.null_state {
+            NullBitmapState::Loaded(map) => Ok(Held::unheld(map.clone())),
+            NullBitmapState::Lazy { null_location, .. } => {
+                // Delegate directly to `load_bitmap_at` so the materialized
+                // NULL posting is cached as its own separately weighted
+                // `BitmapKey` entry in `self.index_cache` with exact
+                // `DeepSizeOf` eviction, single-flight coalescing, read-budget
+                // reservation, and row-address remapping.
+                self.load_bitmap_at(*null_location, metrics, true).await
+            }
+        }
+    }
+
+    async fn file_metadata(&self) -> Result<&BitmapFileMetadata> {
+        if let Some(meta) = &self.metadata {
+            return Ok(meta);
+        }
+        self.metadata_cell
+            .get_or_try_init(|| async {
+                let opened = self.lazy_reader.opened().await?;
+                Ok(BitmapFileMetadata::from_opened(
+                    self.store.as_ref(),
+                    &opened,
+                ))
+            })
+            .await
+    }
+
+    #[cfg(test)]
+    fn null_map_for_test(&self) -> &RowAddrTreeMap {
+        match &self.null_state {
+            NullBitmapState::Loaded(map) => map.as_ref(),
+            NullBitmapState::Lazy { .. } => {
+                panic!("null_map_for_test called on a BitmapIndex with lazy null_state")
+            }
+        }
     }
 
     /// Stream the page lookup file's keys column in bounded batches (never the
@@ -955,7 +1246,7 @@ impl BitmapIndex {
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<Held<RowAddrTreeMap>> {
         if key.0.is_null() {
-            return Ok(Held::unheld(self.null_map.clone()));
+            return self.load_null_map(metrics).await;
         }
 
         // A value that isn't in `index_map` never reaches the loader or the
@@ -1173,7 +1464,9 @@ impl BitmapIndex {
     async fn load_all_rows(&self, metrics: &dyn MetricsCollector) -> Result<RowAddrTreeMap> {
         let offsets = self.index_map.values().copied().collect();
         let mut rows = self.load_contiguous_range(offsets, metrics).await?;
-        rows |= self.null_map.as_ref();
+        if self.has_null_entries() {
+            rows |= self.load_null_map(Some(metrics)).await?.as_ref();
+        }
         Ok(rows)
     }
 
@@ -1466,6 +1759,31 @@ impl BitmapIndex {
     /// fragment-reuse index but neither served from nor written to the index
     /// cache.
     async fn read_bitmap_at(&self, row_offset: usize) -> Result<RowAddrTreeMap> {
+        if let Some(lance_store) = self.store.as_any().downcast_ref::<LanceIndexStore>()
+            && !lance_store.has_payload_read_budget()
+            && !self.lazy_reader.uses_custom_reader().await
+            && let Some(metadata) = self.metadata.as_ref().or_else(|| self.metadata_cell.get())
+            && let Some((range, direct_buffer)) = metadata
+                .cached_direct_posting_range(&self.index_cache, row_offset)
+                .await
+        {
+            let raw = lance_store
+                .read_file_range(BITMAP_LOOKUP_NAME, range, metadata.file_size)
+                .await?;
+            let payload = match direct_buffer {
+                DirectPostingBuffer::LegacyRaw { .. } => Some(raw.as_ref()),
+                DirectPostingBuffer::FullZipLenPrefixed32 { .. } => raw.get(..4).and_then(|hdr| {
+                    let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+                    (len == raw.len() - 4).then_some(&raw[4..])
+                }),
+            };
+            if let Some(payload) = payload {
+                return self
+                    .remap_stored_bitmap(deserialize_bitmap(payload, BITMAP_LOOKUP_NAME)?)
+                    .await;
+            }
+        }
+
         let page_lookup_file = self.lazy_reader.get().await?;
         let batch = page_lookup_file
             .read_range(row_offset..row_offset + 1, Some(&["bitmaps"]))
@@ -1771,7 +2089,7 @@ impl Index for BitmapIndex {
 
     fn statistics(&self) -> Result<serde_json::Value> {
         let stats = BitmapStatistics {
-            num_bitmaps: self.index_map.len() + if !self.null_map.is_empty() { 1 } else { 0 },
+            num_bitmaps: self.index_map.len() + usize::from(self.has_null_entries()),
         };
         serde_json::to_value(stats).map_err(|e| {
             Error::internal(format!(
@@ -1820,7 +2138,7 @@ impl BitmapIndex {
         for idx in 0..chunk.num_rows() {
             let key = OrderableScalarValue(ScalarValue::try_from_array(dict_keys, idx)?);
 
-            if key.0.is_null() {
+            if key.0.is_null() && matches!(self.null_state, NullBitmapState::Loaded(_)) {
                 continue;
             }
 
@@ -1903,14 +2221,6 @@ impl ScalarIndex for BitmapIndex {
     ) -> Result<SearchResult> {
         let query = query.as_any().downcast_ref::<SargableQuery>().unwrap();
 
-        let tracked_null_rows = || {
-            if options.track_nulls() && !self.null_map.is_empty() {
-                Some((*self.null_map).clone())
-            } else {
-                None
-            }
-        };
-
         let (row_ids, null_row_ids) = match query {
             SargableQuery::Equals(val) => {
                 metrics.record_comparisons(1);
@@ -1924,7 +2234,13 @@ impl ScalarIndex for BitmapIndex {
                 } else {
                     let key = OrderableScalarValue(val.clone());
                     let bitmap = self.load_bitmap(&key, Some(metrics)).await?;
-                    ((*bitmap).clone(), tracked_null_rows())
+                    let null_rows = if options.track_nulls() && self.has_null_entries() {
+                        let nulls = self.load_null_map(Some(metrics)).await?;
+                        (!nulls.is_empty()).then(|| (*nulls).clone())
+                    } else {
+                        None
+                    };
+                    ((*bitmap).clone(), null_rows)
                 }
             }
             SargableQuery::Range(start, end) => {
@@ -1936,8 +2252,14 @@ impl ScalarIndex for BitmapIndex {
                 metrics.record_comparisons(offsets.len());
 
                 let result = self.load_contiguous_range(offsets, metrics).await?;
+                let null_rows = if options.track_nulls() && self.has_null_entries() {
+                    let nulls = self.load_null_map(Some(metrics)).await?;
+                    (!nulls.is_empty()).then(|| (*nulls).clone())
+                } else {
+                    None
+                };
 
-                (result, tracked_null_rows())
+                (result, null_rows)
             }
             SargableQuery::IsIn(values) => {
                 metrics.record_comparisons(values.len());
@@ -1948,15 +2270,23 @@ impl ScalarIndex for BitmapIndex {
                 } else if options.track_nulls() && values.logical_null_count() > 0 {
                     // NULL in the list makes every non-matching row unknown.
                     Some(self.load_all_rows(metrics).await? - &result)
+                } else if options.track_nulls() && self.has_null_entries() {
+                    let nulls = self.load_null_map(Some(metrics)).await?;
+                    (!nulls.is_empty()).then(|| (*nulls).clone())
                 } else {
-                    tracked_null_rows()
+                    None
                 };
                 (result, null_rows)
             }
             SargableQuery::IsNull() => {
                 metrics.record_comparisons(1);
                 // Querying FOR nulls - they are the TRUE result, not NULL result
-                ((*self.null_map).clone(), None)
+                let nulls = if self.has_null_entries() {
+                    (*self.load_null_map(Some(metrics)).await?).clone()
+                } else {
+                    RowAddrTreeMap::default()
+                };
+                (nulls, None)
             }
             SargableQuery::FullTextSearch(_) => {
                 return Err(Error::not_supported_source(
@@ -2716,29 +3046,30 @@ impl<'a> OldSegments<'a> {
     }
 
     /// Union of every source's filtered null posting, or `None` once taken or if
-    /// no source stores any. Nulls live in `null_map`, outside `index_map`, so
+    /// no source stores any. Nulls live in `null_state`, outside `index_map`, so
     /// they are not part of the key merge and are unioned in one step.
-    fn take_null_bitmap(&mut self) -> Option<RowAddrTreeMap> {
+    async fn take_null_bitmap(&mut self) -> Result<Option<RowAddrTreeMap>> {
         if self.null_taken {
-            return None;
+            return Ok(None);
         }
         self.null_taken = true;
 
         let mut merged: Option<RowAddrTreeMap> = None;
         for segment in &self.segments {
-            if segment.index.null_map.is_empty() {
+            if !segment.index.has_null_entries() {
                 continue;
             }
-            let nulls = retain_valid(
-                Cow::Borrowed(segment.index.null_map.as_ref()),
-                segment.filter,
-            );
+            let null_map = segment.index.load_null_map(None).await?;
+            if null_map.is_empty() {
+                continue;
+            }
+            let nulls = retain_valid(Cow::Borrowed(null_map.as_ref()), segment.filter);
             match &mut merged {
                 Some(acc) => *acc |= &*nulls,
                 None => merged = Some(nulls.into_owned()),
             }
         }
-        merged
+        Ok(merged)
     }
 }
 
@@ -2806,8 +3137,8 @@ impl BitmapIndexPlugin {
         writer: &mut BitmapBatchWriter,
     ) -> Result<()> {
         let old_bitmap = if key.is_null() {
-            // Null values are stored separately in each old segment's null_map.
-            let old_nulls = old.take_null_bitmap();
+            // Null values are stored separately in each old segment's null_state.
+            let old_nulls = old.take_null_bitmap().await?;
             *emitted_null = true;
             old_nulls
         } else if old.has_pending_keys() {
@@ -2948,7 +3279,7 @@ pub(crate) async fn build_index_map(
     }
 
     // Emit old null bitmap if we didn't already merge it with new nulls.
-    if !emitted_null && let Some(null_bitmap) = old.take_null_bitmap() {
+    if !emitted_null && let Some(null_bitmap) = old.take_null_bitmap().await? {
         let null_key = new_null_array(&value_type, 1);
         let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
         writer.emit(null_key, &null_bitmap).await?;
@@ -3205,12 +3536,15 @@ pub(super) async fn remap_index_map(
     mapping: &mut PostingRemap<'_>,
     writer: &mut BitmapBatchWriter,
 ) -> Result<()> {
-    if !index.null_map.is_empty() {
-        let null_key = new_null_array(index.value_type(), 1);
-        let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
-        writer
-            .emit(null_key, &mapping.apply(&index.null_map).await?)
-            .await?;
+    if index.has_null_entries() {
+        let null_map = index.load_null_map(None).await?;
+        if !null_map.is_empty() {
+            let null_key = new_null_array(index.value_type(), 1);
+            let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
+            writer
+                .emit(null_key, &mapping.apply(null_map.as_ref()).await?)
+                .await?;
+        }
     }
 
     let mut reader = SequentialBitmapReader::open_if_sorted(index).await?;
@@ -3566,7 +3900,7 @@ pub(crate) async fn merge_index_maps(
     let entry_count = merge_source_entry_count(sources.iter().map(|source| source.index));
     let mut old = OldSegments::new(sources).await?;
 
-    if let Some(merged_nulls) = old.take_null_bitmap() {
+    if let Some(merged_nulls) = old.take_null_bitmap().await? {
         let null_key = new_null_array(&value_type, 1);
         let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
         writer.emit(null_key, &merged_nulls).await?;
@@ -3843,6 +4177,10 @@ impl ScalarIndexPlugin for BitmapIndexPlugin {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        if let Some(state) = cache.get_with_key(&BitmapIndexLazyStateKey).await {
+            let index = state.to_bitmap_index(index_store, cache, frag_reuse_index)?;
+            return Ok(Some(index as Arc<dyn ScalarIndex>));
+        }
         let Some(state) = cache.get_with_key(&BitmapIndexStateKey).await else {
             return Ok(None);
         };
@@ -3856,9 +4194,14 @@ impl ScalarIndexPlugin for BitmapIndexPlugin {
         cache: &LanceCache,
         index: Arc<dyn ScalarIndex>,
     ) -> Result<()> {
-        let state = BitmapIndexState::from_scalar_index(index.as_ref())?;
+        let lazy_state = BitmapIndexLazyState::from_scalar_index(index.as_ref())?;
+        if let Some(disk_state) = lazy_state.to_loaded_disk_state() {
+            cache
+                .insert_with_key(&BitmapIndexStateKey, Arc::new(disk_state))
+                .await;
+        }
         cache
-            .insert_with_key(&BitmapIndexStateKey, Arc::new(state))
+            .insert_with_key(&BitmapIndexLazyStateKey, Arc::new(lazy_state))
             .await;
         Ok(())
     }
@@ -3870,17 +4213,26 @@ impl ScalarIndexPlugin for BitmapIndexPlugin {
         cache: &LanceCache,
         load: ScalarIndexLoad<'_>,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        single_flight_open(
-            cache,
-            BitmapIndexStateKey,
-            load,
-            BitmapIndexState::from_scalar_index,
-            move |state| {
-                Ok(state.to_bitmap_index(index_store, cache, frag_reuse_index)?
-                    as Arc<dyn ScalarIndex>)
-            },
-        )
-        .await
+        if let Some(state) = cache.get_with_key(&BitmapIndexLazyStateKey).await {
+            return Ok(state.to_bitmap_index(index_store, cache, frag_reuse_index)?
+                as Arc<dyn ScalarIndex>);
+        }
+        if let Some(state) = cache.get_with_key(&BitmapIndexStateKey).await {
+            return Ok(state.to_bitmap_index(index_store, cache, frag_reuse_index)?
+                as Arc<dyn ScalarIndex>);
+        }
+        let state = cache
+            .get_or_insert_with_key(BitmapIndexLazyStateKey, move || async move {
+                let index = load.await?;
+                BitmapIndexLazyState::from_scalar_index(index.as_ref())
+            })
+            .await?;
+        if let Some(disk_state) = state.to_loaded_disk_state() {
+            cache
+                .insert_with_key(&BitmapIndexStateKey, Arc::new(disk_state))
+                .await;
+        }
+        Ok(state.to_bitmap_index(index_store, cache, frag_reuse_index)? as Arc<dyn ScalarIndex>)
     }
 
     async fn load_statistics(
@@ -4472,7 +4824,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(index.index_map.len(), 4); // 4 non-null unique values (red, blue, green, yellow)
-        assert!(index.null_map.is_empty()); // No nulls in test data
+        assert!(index.null_map_for_test().is_empty()); // No nulls in test data
 
         // Test 1: Search for "red"
         let query = SargableQuery::Equals(ScalarValue::Utf8(Some("red".to_string())));
@@ -5876,13 +6228,15 @@ mod tests {
         };
         BitmapIndex {
             index_map: Arc::new(BTreeMap::new()),
-            null_map: Arc::new(RowAddrTreeMap::default()),
+            null_state: NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
             value_type: DataType::Utf8,
             store,
             index_cache: WeakLanceCache::from(cache),
             frag_reuse_index: None,
             batch_remapper: None,
             lazy_reader,
+            metadata: None,
+            metadata_cell: Arc::new(tokio::sync::OnceCell::new()),
             results_are_row_addresses: true,
         }
     }
@@ -6135,7 +6489,7 @@ mod tests {
 
         // Verify initial state
         assert_eq!(index.index_map.len(), 2); // 2 non-null values (1 and 2)
-        assert!(!index.null_map.is_empty()); // Should have null values
+        assert!(!index.null_map_for_test().is_empty()); // Should have null values
 
         // Perform remap
         index.remap(&remap, test_store.as_ref()).await.unwrap();
@@ -6151,7 +6505,7 @@ mod tests {
             RowAddress::new_from_parts(3, 1).into(),
         ];
         let actual_null_addrs: Vec<u64> = reloaded_idx
-            .null_map
+            .null_map_for_test()
             .row_addrs()
             .unwrap()
             .map(u64::from)
@@ -7434,7 +7788,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                *merged.null_map,
+                *merged.null_map_for_test(),
                 expected.get(&None).cloned().unwrap_or_default(),
                 "seed {seed}: null row sets differ"
             );
@@ -7483,7 +7837,7 @@ mod tests {
         );
         assert_eq!(search_addrs(&merged, Some("kept")).await, vec![addr(0, 0)]);
         assert!(
-            merged.null_map.is_empty(),
+            merged.null_map_for_test().is_empty(),
             "an emptied null row must not be materialised"
         );
     }
@@ -8252,7 +8606,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !old_index.null_map.is_empty(),
+            !old_index.null_map_for_test().is_empty(),
             "fixture must give the old index a null posting"
         );
 
@@ -8593,7 +8947,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            *loaded.null_map,
+            *loaded.null_map_for_test(),
             RowAddrTreeMap::from_iter([10u64, 20]),
             "both null dict key and valid key -> null dict value must land in null_map"
         );
@@ -8711,7 +9065,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            *loaded.null_map,
+            *loaded.null_map_for_test(),
             RowAddrTreeMap::from_iter(expected_map.remove(&None).unwrap())
         );
         for (k, expected_addrs) in expected_map {
@@ -8869,7 +9223,10 @@ mod tests {
         let loaded = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded.null_map, RowAddrTreeMap::from_iter(null_addrs));
+        assert_eq!(
+            *loaded.null_map_for_test(),
+            RowAddrTreeMap::from_iter(null_addrs)
+        );
         for (k, expected) in [(1i64, key1_addrs), (2, key2_addrs), (3, key3_addrs)] {
             let key = OrderableScalarValue(ScalarValue::Int64(Some(k)));
             let actual = loaded.load_bitmap(&key, None).await.unwrap();
@@ -8945,7 +9302,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            *merged.null_map,
+            *merged.null_map_for_test(),
             RowAddrTreeMap::from_iter([1u64, 2, 3, (1u64 << 32) | 9])
         );
         let mut expected_10 = RowAddrTreeMap::from_iter([100u64, 101]);
@@ -9046,7 +9403,10 @@ mod tests {
         let loaded1 = BitmapIndex::load(store1, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded1.null_map, RowAddrTreeMap::from_iter(expected_null));
+        assert_eq!(
+            *loaded1.null_map_for_test(),
+            RowAddrTreeMap::from_iter(expected_null)
+        );
         assert_eq!(
             *loaded1
                 .load_bitmap(
@@ -9091,7 +9451,7 @@ mod tests {
         let loaded2 = BitmapIndex::load(store2, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert!(loaded2.null_map.is_empty());
+        assert!(loaded2.null_map_for_test().is_empty());
         assert_eq!(
             *loaded2
                 .load_bitmap(
@@ -9154,7 +9514,10 @@ mod tests {
         let loaded1 = BitmapIndex::load(store1, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded1.null_map, RowAddrTreeMap::from_iter([10u64, 11]));
+        assert_eq!(
+            *loaded1.null_map_for_test(),
+            RowAddrTreeMap::from_iter([10u64, 11])
+        );
         assert_eq!(
             *loaded1
                 .load_bitmap(&OrderableScalarValue(ScalarValue::Int8(Some(-5))), None)
@@ -9206,7 +9569,10 @@ mod tests {
         let loaded2 = BitmapIndex::load(store2, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded2.null_map, RowAddrTreeMap::from_iter([0u64, 1, 2]));
+        assert_eq!(
+            *loaded2.null_map_for_test(),
+            RowAddrTreeMap::from_iter([0u64, 1, 2])
+        );
         assert_eq!(
             *loaded2
                 .load_bitmap(&OrderableScalarValue(ScalarValue::Date32(Some(100))), None)
@@ -9246,7 +9612,10 @@ mod tests {
         let loaded3 = BitmapIndex::load(store3, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded3.null_map, RowAddrTreeMap::from_iter([0u64]));
+        assert_eq!(
+            *loaded3.null_map_for_test(),
+            RowAddrTreeMap::from_iter([0u64])
+        );
         assert_eq!(
             *loaded3
                 .load_bitmap(
@@ -9289,7 +9658,7 @@ mod tests {
             RowAddrTreeMap::from_iter([100u64, 101])
         );
         assert_eq!(
-            *loaded_tn.null_map,
+            *loaded_tn.null_map_for_test(),
             RowAddrTreeMap::from_iter([102u64, 103])
         );
 
