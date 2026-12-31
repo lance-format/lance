@@ -20,6 +20,7 @@ import org.lance.index.Index;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
+import org.lance.index.scalar.FtsToken;
 import org.lance.index.scalar.InvertedIndexParams;
 import org.lance.index.scalar.NGramIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
@@ -86,6 +87,16 @@ class LanceScannerFullTextSearchTest {
   void testNamedFtsSelection(String coverage) throws Exception {
     try (BufferAllocator allocator = new RootAllocator();
         Dataset dataset = createNamedFtsDataset(allocator, coverage)) {
+      List<FtsToken> simple = dataset.tokenize("simple_idx", "hello world");
+      assertEquals(2, simple.size());
+      assertEquals("hello", simple.get(0).getText());
+      assertEquals("world", simple.get(1).getText());
+      assertEquals(1, simple.get(1).getPosition());
+      List<FtsToken> raw = dataset.tokenize("raw_idx", "hello world");
+      assertEquals(1, raw.size());
+      assertEquals("hello world", raw.get(0).getText());
+      assertEquals(0, raw.get(0).getPosition());
+
       FullTextQuery query =
           FullTextQuery.match(
               "hello", "doc", 1.0f, Optional.of(0), 50, FullTextQuery.Operator.OR, 0);
@@ -115,6 +126,48 @@ class LanceScannerFullTextSearchTest {
     }
   }
 
+  @Test
+  void testTokenizeUsesStoredStopWords() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full")) {
+      IndexParams params =
+          IndexParams.builder()
+              .setScalarIndexParams(
+                  InvertedIndexParams.builder()
+                      .stem(false)
+                      .removeStopWords(true)
+                      .customStopWords(List.of("skip"))
+                      .build())
+              .build();
+      dataset.createIndex(
+          IndexOptions.builder(List.of("title"), IndexType.INVERTED, params)
+              .withIndexName("title_idx")
+              .build());
+
+      List<FtsToken> tokens = dataset.tokenize("title_idx", "skip Cats skip Dogs");
+      assertEquals(2, tokens.size());
+      assertEquals("cats", tokens.get(0).getText());
+      assertEquals(0, tokens.get(0).getPosition());
+      assertEquals("dogs", tokens.get(1).getText());
+      assertEquals(2, tokens.get(1).getPosition());
+      assertTrue(dataset.tokenize("title_idx", "skip").isEmpty());
+    }
+  }
+
+  @Test
+  void testTokenizeRequiresAnExistingIndex() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full")) {
+      assertThrows(NullPointerException.class, () -> dataset.tokenize(null, "hello"));
+      assertThrows(NullPointerException.class, () -> dataset.tokenize("simple_idx", null));
+      assertThrows(IllegalArgumentException.class, () -> dataset.tokenize("", "hello"));
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class, () -> dataset.tokenize("missing_idx", "hello"));
+      assertTrue(error.getMessage().contains("missing_idx"));
+    }
+  }
+
   @ParameterizedTest
   @MethodSource("invalidNamedQueries")
   void testInvalidNamedFtsSelection(FullTextQuery query, String indexName) throws Exception {
@@ -130,6 +183,10 @@ class LanceScannerFullTextSearchTest {
                         .build())
                 .withIndexName(indexName)
                 .build());
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class, () -> dataset.tokenize(indexName, "hello"));
+        assertTrue(error.getMessage().contains(indexName));
       }
       FtsQueryOptions options = FtsQueryOptions.builder().indexName(indexName).build();
       RuntimeException error =

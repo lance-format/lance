@@ -5,9 +5,12 @@ use jni::{
     JNIEnv,
     objects::{JClass, JObject, JString, JValue},
 };
+use lance::index::scalar::load_named_fts_tokenizer_params;
 use lance_index::scalar::{InvertedIndexParams, inverted::query::try_collect_query_tokens};
 
 use crate::{
+    block_on,
+    blocking_dataset::clone_dataset,
     error::{Error, Result, catch_panic},
     traits::FromJString,
 };
@@ -20,6 +23,24 @@ pub extern "system" fn Java_org_lance_index_scalar_FtsTokenizer_nativeTokenize<'
     params: JString,
 ) -> JObject<'local> {
     let result = catch_panic("tokenizing a full-text query", || {
+        let params = serde_json::from_str(&params.extract(&mut env)?)
+            .map_err(|err| Error::input_error(err.to_string()))?;
+        tokenize(&mut env, text, params)
+    });
+    ok_or_throw!(env, result)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeTokenize<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    index_name: JString,
+    text: JString,
+) -> JObject<'local> {
+    let result = catch_panic("tokenizing a query with a full-text index", || {
+        let dataset = clone_dataset(&mut env, &java_dataset)?;
+        let index_name = index_name.extract(&mut env)?;
+        let params = block_on(load_named_fts_tokenizer_params(&dataset.inner, &index_name))?;
         tokenize(&mut env, text, params)
     });
     ok_or_throw!(env, result)
@@ -28,10 +49,8 @@ pub extern "system" fn Java_org_lance_index_scalar_FtsTokenizer_nativeTokenize<'
 fn tokenize<'local>(
     env: &mut JNIEnv<'local>,
     text: JString,
-    params: JString,
+    params: InvertedIndexParams,
 ) -> Result<JObject<'local>> {
-    let params: InvertedIndexParams = serde_json::from_str(&params.extract(env)?)
-        .map_err(|err| Error::input_error(err.to_string()))?;
     let mut tokenizer = params.build()?;
     let tokens = try_collect_query_tokens(&text.extract(env)?, &mut tokenizer)?;
 

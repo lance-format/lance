@@ -35,6 +35,7 @@ import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
 import org.lance.index.PrewarmOptions;
+import org.lance.index.scalar.FtsToken;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.RefinedVectorCandidate;
@@ -2826,6 +2827,30 @@ public class Dataset implements Closeable {
 
   private native byte[] nativeGetFtsGlobalStatistics(
       FullTextQuery query, Optional<String> indexName);
+
+  /**
+   * Tokenizes query text with a named full-text index on this dataset snapshot without running a
+   * search. To preview an explicit configuration, use {@link org.lance.index.scalar.FtsTokenizer}.
+   *
+   * <pre>{@code
+   * List<FtsToken> tokens = dataset.tokenize("body_fts", "the Cats and Dogs");
+   * }</pre>
+   *
+   * @param indexName logical full-text index name
+   * @param text query text
+   * @return tokens in analysis order with relative positions, or an empty list if no terms remain
+   * @throws IllegalArgumentException if the index does not exist or is not a full-text index
+   */
+  public List<FtsToken> tokenize(String indexName, String text) {
+    Preconditions.checkNotNull(indexName, "indexName must not be null");
+    Preconditions.checkNotNull(text, "text must not be null");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeTokenize(indexName, text);
+    }
+  }
+
+  private native List<FtsToken> nativeTokenize(String indexName, String text);
 
   /**
    * Describe indices on this dataset filtered by criteria.

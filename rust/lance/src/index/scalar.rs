@@ -1214,6 +1214,30 @@ pub async fn fetch_index_details(
     Ok(index_details)
 }
 
+/// Load the query analyzer settings for a named full-text index on this snapshot.
+///
+/// Uses the same index selection and segment consistency checks as a named FTS
+/// query, without opening posting lists. For index builds use [`load_scalar_segment_params`].
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # async fn example(dataset: &Dataset) -> Result<()> {
+/// use lance::index::scalar::load_named_fts_tokenizer_params;
+/// use lance_index::scalar::inverted::query::try_collect_query_tokens;
+///
+/// let params = load_named_fts_tokenizer_params(dataset, "body_fts").await?;
+/// let tokens = try_collect_query_tokens("the Cats and Dogs", &mut params.build()?)?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn load_named_fts_tokenizer_params(
+    dataset: &Dataset,
+    index_name: &str,
+) -> Result<InvertedIndexParams> {
+    let index = inverted::resolve_named_fts_index(dataset, index_name).await?;
+    load_segment_params(dataset, &index.segments[0]).await
+}
+
 /// Recover the build parameters of a committed scalar index segment.
 ///
 /// The segment must index one keyed field in `dataset`'s current schema. Carried
