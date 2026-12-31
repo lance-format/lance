@@ -53,7 +53,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod zone_repair;
-pub(crate) use zone_repair::stage_zonemap_repair_and_append;
+pub(crate) use zone_repair::{
+    MAX_NEW_SUMMARY_BYTES, bloom_filter_geometry, open_budgeted_source_store,
+    stage_zonemap_repair_and_append, supports_repair, total_summary_bytes,
+};
 #[doc(hidden)]
 pub use zone_repair::{
     ZonedIndexCost, ZonedIndexInspection, ZonedRepairStatus, inspect_zoned_index,
@@ -283,6 +286,7 @@ async fn remap_index_v0_with_snapshot(
             dataset,
             &curr_index_meta,
             &live_coverage,
+            frag_reuse_index,
             &destinations,
         ))
         .await?
@@ -307,27 +311,53 @@ async fn remap_index_v0_with_snapshot(
 }
 
 /// Build the remapped replacement metadata for a single segment against an
-/// untagged v0 `frag_reuse_index` without committing. Returns `Ok(None)` when
-/// the segment does not need remapping or cannot be remapped/rebuilt.
-async fn build_remapped_segment_v0(
+/// untagged v0 `frag_reuse_index` without committing. Uses the shared bounded
+/// `zone_repair::build_v0_segment_repair` admission decision for supported
+/// ZoneMap/BloomFilter segments so out-of-budget repairs preserve `SafeDefer`
+/// (returning an empty `Vec` and retaining the existing segment and history)
+/// instead of falling back to an unbounded full rebuild.
+async fn build_remapped_segments_v0(
     dataset: &Dataset,
     curr_index_meta: &IndexMetadata,
     frag_reuse_index: &lance_index::frag_reuse::CompactFragReuseIndex,
-    zone_has_stale_claim: bool,
-) -> Result<Option<IndexMetadata>> {
-    let (should_remap, bitmap_after_remap, _) =
+    mut zone_has_stale_claim: bool,
+) -> Result<Vec<IndexMetadata>> {
+    let (should_remap, bitmap_after_remap, destinations) =
         compute_v0_bitmap_remap(curr_index_meta, frag_reuse_index)?;
     if !should_remap {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    build_remapped_segment_v0_with_bitmap(
+    if !zone_has_stale_claim
+        && zone_repair::supports_repair(curr_index_meta)
+        && let Some(bitmap) = &bitmap_after_remap
+    {
+        let live_coverage = bitmap & dataset.fragment_bitmap().as_ref();
+        match Box::pin(zone_repair::build_v0_segment_repair(
+            dataset,
+            curr_index_meta,
+            &live_coverage,
+            frag_reuse_index,
+            &destinations,
+        ))
+        .await?
+        {
+            zone_repair::V0ZonedRepairOutcome::Replaced(incoming) => return Ok(incoming),
+            zone_repair::V0ZonedRepairOutcome::SafeDefer => return Ok(Vec::new()),
+            zone_repair::V0ZonedRepairOutcome::RequireFullRebuild => {
+                zone_has_stale_claim = true;
+            }
+        }
+    }
+    Ok(build_remapped_segment_v0_with_bitmap(
         dataset,
         curr_index_meta,
         frag_reuse_index,
         zone_has_stale_claim,
         bitmap_after_remap,
     )
-    .await
+    .await?
+    .into_iter()
+    .collect())
 }
 
 async fn build_remapped_segment_v0_with_bitmap(
@@ -405,6 +435,7 @@ async fn build_remapped_segment_v0_with_bitmap(
                 dataset,
                 curr_index_meta,
                 &coverage,
+                frag_reuse_index,
                 zone_has_stale_claim,
             )
             .await?
@@ -1490,7 +1521,7 @@ pub(crate) async fn plan_and_build_frag_reuse_catchup(
 
             let built = match &fri_snapshot {
                 FriSnapshot::V0(fri) => {
-                    build_remapped_segment_v0(dataset, segment, fri, zone_has_stale_claim).await
+                    build_remapped_segments_v0(dataset, segment, fri, zone_has_stale_claim).await
                 }
                 FriSnapshot::Tagged { entry, ledger } => {
                     build_remapped_segment_tagged_with_snapshot(
@@ -1501,24 +1532,27 @@ pub(crate) async fn plan_and_build_frag_reuse_catchup(
                         tagged_listing.as_ref(),
                     )
                     .await
+                    .map(|opt| opt.into_iter().collect())
                 }
             };
 
             match built {
-                Ok(Some(new_meta)) => {
-                    if new_meta.dataset_version == read_version {
-                        local_built.push(new_meta.clone());
+                Ok(incoming) if !incoming.is_empty() => {
+                    for new_meta in incoming {
+                        if new_meta.dataset_version == read_version {
+                            local_built.push(new_meta.clone());
+                        }
+                        catchup_results.push(IndexSegmentResult {
+                            plan_id,
+                            read_version,
+                            group: 0,
+                            segment: new_meta,
+                            replaces: vec![segment.uuid],
+                        });
                     }
-                    catchup_results.push(IndexSegmentResult {
-                        plan_id,
-                        read_version,
-                        group: 0,
-                        segment: new_meta,
-                        replaces: vec![segment.uuid],
-                    });
                     preserve_order_names.insert(name.clone());
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(err) => {
                     log::warn!(
                         "Skipping deferred fragment-reuse catch-up for index '{}' segment {}: \

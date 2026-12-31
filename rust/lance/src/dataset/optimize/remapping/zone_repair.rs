@@ -12,7 +12,9 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
-use lance_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, FragReuseIndexDetails};
+use lance_index::frag_reuse::{
+    CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, FragReuseIndexDetails,
+};
 use lance_index::optimize::OptimizeOptions;
 use lance_index::pbold::ZoneMapIndexDetails;
 use lance_index::scalar::bloomfilter::{
@@ -44,6 +46,9 @@ use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse::{CompositionPlanner, TaggedHistory, decode_frag_reuse_ledger};
 use crate::index::loading::load_all_indices_by_name;
 use crate::index::optimize::OptimizeIndexTask;
+use crate::index::scalar::merge::{
+    MAX_SUMMARY_REMAP_TRANSLATED_ROWS, SummaryRemapOutcome, try_summary_remap_segment_verified,
+};
 use crate::index::scalar::{
     SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
 };
@@ -54,9 +59,9 @@ use super::{V0BitmapRemap, effective_provenance, project_v0_bitmap_remap, rewind
 
 // Keep one pass small enough for an index worker. A fragment is indivisible.
 pub(super) const MAX_TRAINING_ROWS: u64 = 2_000_000;
-pub(super) const MAX_SOURCE_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SOURCE_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SOURCE_WORKING_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_NEW_SUMMARY_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_NEW_SUMMARY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TRAINING_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 const COARSE_ZONEMAP_MIN_ROWS_PER_ZONE: u64 = 1_000_000;
 
@@ -170,7 +175,7 @@ fn zoned_type(segment: &IndexMetadata) -> Option<IndexType> {
     }
 }
 
-pub(super) fn supports_repair(segment: &IndexMetadata) -> bool {
+pub fn supports_repair(segment: &IndexMetadata) -> bool {
     segment.covering_fields.is_empty()
         && segment.fields.len() == 1
         && segment.local_fragment_aliases.is_empty()
@@ -206,14 +211,43 @@ fn source_working_fits(encoded_bytes: u64, zones: u64, decoded_bytes_per_zone: u
         <= MAX_SOURCE_WORKING_BYTES
 }
 
-struct BloomFilterGeometry {
-    rows_per_zone: u64,
-    probability: f64,
-    source_bytes: u64,
-    training_bytes: u64,
+pub struct BloomFilterGeometry {
+    pub rows_per_zone: u64,
+    pub probability: f64,
+    pub source_bytes: u64,
+    pub training_bytes: u64,
 }
 
-fn bloom_filter_geometry(summary: &BloomFilterScanSummary) -> Option<BloomFilterGeometry> {
+impl BloomFilterGeometry {
+    /// Conservative summary cost per destination fragment using the upper-bound
+    /// persisted filter block width (`source_bytes >= training_bytes`).
+    pub fn source_summary_cost(&self, nullable: bool) -> ZonedIndexCost {
+        ZonedIndexCost {
+            rows_per_zone: self.rows_per_zone,
+            bytes_per_zone: 29u64.saturating_add(self.source_bytes),
+            null_bytes_per_row: if nullable { 4 } else { 0 },
+            key_bytes: 0,
+        }
+    }
+}
+
+/// Total estimated summary bytes across `fragments` using `ZonedIndexCost::fragment_bytes`.
+/// Returns `None` if any fragment lacks `physical_rows` or the sum overflows `u64`.
+pub fn total_summary_bytes(
+    dataset: &Dataset,
+    fragments: &RoaringBitmap,
+    cost: ZonedIndexCost,
+) -> Option<u64> {
+    fragments.iter().try_fold(0u64, |total, frag_id| {
+        let rows = dataset
+            .get_fragment(frag_id as usize)
+            .and_then(|fragment| fragment.metadata().physical_rows)
+            .map(|rows| rows as u64)?;
+        total.checked_add(cost.fragment_bytes(rows))
+    })
+}
+
+pub fn bloom_filter_geometry(summary: &BloomFilterScanSummary) -> Option<BloomFilterGeometry> {
     let rows_per_zone = summary.expected_items_per_block.filter(|rows| *rows > 0)?;
     let probability = summary.target_false_positive_probability?;
     let (source_bytes, training_bytes) = bloom_filter_widths(rows_per_zone, probability)?;
@@ -1225,10 +1259,10 @@ pub async fn inspect_zoned_repair_status(
     Ok(states)
 }
 
-async fn open_raw(
+pub async fn open_budgeted_source_store(
     dataset: &Dataset,
     segment: &IndexMetadata,
-) -> Result<Option<Arc<dyn ScalarIndex>>> {
+) -> Result<Option<Arc<LanceIndexStore>>> {
     if !supports_repair(segment) {
         return Ok(None);
     }
@@ -1244,7 +1278,6 @@ async fn open_raw(
         .index_details
         .as_deref()
         .expect("validated index details");
-    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(details)?;
     let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
     let fits = match IndexDetailsType::from_url(&details.type_url) {
         Some(IndexDetailsType::ZoneMap) => {
@@ -1261,16 +1294,37 @@ async fn open_raw(
     if !fits {
         return Ok(None);
     }
-    let raw = plugin
+    Ok(Some(Arc::new(store)))
+}
+
+async fn load_raw_from_store(
+    store: Arc<LanceIndexStore>,
+    segment: &IndexMetadata,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let details = segment
+        .index_details
+        .as_deref()
+        .expect("validated index details");
+    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(details)?;
+    plugin
         .load_index(
-            Arc::new(store),
+            store,
             details,
             segment.index_version as u32,
             None,
             &LanceCache::no_cache(),
         )
-        .await?;
-    Ok(Some(raw))
+        .await
+}
+
+async fn open_raw(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<Option<Arc<dyn ScalarIndex>>> {
+    let Some(store) = open_budgeted_source_store(dataset, segment).await? else {
+        return Ok(None);
+    };
+    Ok(Some(load_raw_from_store(store, segment).await?))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1349,10 +1403,13 @@ impl TrainingBudget {
     }
 
     fn admit_rows(&mut self, rows: u64) -> bool {
-        let summary_bytes = rows
-            .div_ceil(self.rows_per_zone)
-            .saturating_mul(self.bytes_per_zone)
-            .saturating_add(rows.saturating_mul(if self.nullable { 4 } else { 0 }));
+        let summary_bytes = ZonedIndexCost {
+            rows_per_zone: self.rows_per_zone,
+            bytes_per_zone: self.bytes_per_zone,
+            null_bytes_per_row: if self.nullable { 4 } else { 0 },
+            key_bytes: 0,
+        }
+        .fragment_bytes(rows);
         // Charge the entire selected input. Concurrent splits and the
         // assembler share slices of these buffers however the work is split.
         let input_bytes = rows.saturating_mul(self.input_bytes_per_row);
@@ -1908,19 +1965,84 @@ pub async fn stage_zonemap_repair_and_append(
     ))
 }
 
-/// Each rewrite's destinations are fresh table fragments. Preserving valid
-/// untouched zones requires neither reading old table data nor a row map.
-/// Returns false only when the existing maintenance path must handle this
-/// layout. An out-of-budget repair leaves its segment and history in place.
-pub(super) async fn repair_v0_segment(
-    dataset: &mut Dataset,
+/// Shared admission and execution outcome for bounded untagged-v0 zoned repair.
+/// Keeps `SafeDefer` distinct from `RequireFullRebuild` across both direct
+/// `remap_column_index` and `optimize_indices()` deferred catch-up so an
+/// out-of-budget repair retains the existing segment and history instead of
+/// falling back to an unbounded full rebuild.
+pub(super) enum V0ZonedRepairOutcome {
+    /// Replacement segment(s) built within `TrainingBudget`.
+    Replaced(Vec<IndexMetadata>),
+    /// Bounded repair safely deferred in place; caller must retain existing
+    /// segment and fragment-reuse history.
+    SafeDefer,
+    /// Stale/damaged physical coverage outside rewrite destinations; caller
+    /// must fall back to a full rebuild (`zone_has_stale_claim = true`).
+    RequireFullRebuild,
+}
+
+/// Build bounded replacement segment(s) for a single untagged-v0 `ZoneMap` or
+/// `BloomFilter` segment without committing. Each rewrite's destinations are
+/// fresh table fragments, so untouched zones are preserved without reading old
+/// table data or a row map.
+pub(super) async fn build_v0_segment_repair(
+    dataset: &Dataset,
     source: &IndexMetadata,
     coverage: &RoaringBitmap,
+    frag_reuse_index: &CompactFragReuseIndex,
     destinations: &RoaringBitmap,
-) -> Result<bool> {
-    let Some(raw) = open_raw(dataset, source).await? else {
-        return Ok(true);
+) -> Result<V0ZonedRepairOutcome> {
+    let Some(store) = open_budgeted_source_store(dataset, source).await? else {
+        return Ok(V0ZonedRepairOutcome::SafeDefer);
     };
+    let mut effective_coverage = coverage.clone();
+    remove_overlay_stale_frags(
+        &mut effective_coverage,
+        &dataset.manifest.fragments,
+        source,
+        dataset.schema(),
+    );
+    let destination_rows_within_budget = destinations
+        .iter()
+        .filter(|id| coverage.contains(*id))
+        .try_fold(0u64, |total, id| {
+            let rows = dataset
+                .get_fragment(id as usize)
+                .and_then(|fragment| fragment.metadata().physical_rows)
+                .map(|rows| rows as u64)?;
+            let next = total.saturating_add(rows);
+            (next <= MAX_TRAINING_ROWS).then_some(next)
+        })
+        .is_some();
+    if destination_rows_within_budget
+        && effective_coverage == *coverage
+        && source.clustering_id.is_none()
+        && source.metadata.is_empty()
+        && source.local_fragment_aliases.is_empty()
+        && !coverage.is_empty()
+    {
+        match Box::pin(try_summary_remap_segment_verified(
+            dataset,
+            source,
+            coverage,
+            frag_reuse_index,
+            destinations,
+            store.as_ref(),
+            MAX_SUMMARY_REMAP_TRANSLATED_ROWS,
+            MAX_NEW_SUMMARY_BYTES,
+        ))
+        .await?
+        {
+            SummaryRemapOutcome::Remapped(merged) => {
+                return Ok(V0ZonedRepairOutcome::Replaced(vec![*merged]));
+            }
+            SummaryRemapOutcome::StaleClaim => {
+                return Ok(V0ZonedRepairOutcome::RequireFullRebuild);
+            }
+            SummaryRemapOutcome::FallbackToFragmentRepair => {}
+        }
+    }
+    let raw = load_raw_from_store(store, source).await?;
     let physical = raw.calculate_included_frags().await?;
     let mut kept = coverage & &physical;
     remove_overlay_stale_frags(
@@ -1932,23 +2054,46 @@ pub(super) async fn repair_v0_segment(
     // Use only new fragment IDs for training. If a current source has a
     // stale summary, it must remain outside the published coverage.
     if !v0_fragment_scoped_repair_eligible(coverage, &physical, destinations) {
-        return Ok(false);
+        return Ok(V0ZonedRepairOutcome::RequireFullRebuild);
     }
     let refreshed = coverage - &physical;
-    replace_segment(dataset, source, raw, kept, refreshed, None).await?;
-    Ok(true)
+    match build_replacement_segments(dataset, source, raw, kept, refreshed).await? {
+        Some(incoming) => Ok(V0ZonedRepairOutcome::Replaced(incoming)),
+        None => Ok(V0ZonedRepairOutcome::SafeDefer),
+    }
 }
 
-async fn replace_segment(
+/// Each rewrite's destinations are fresh table fragments. Preserving valid
+/// untouched zones requires neither reading old table data nor a row map.
+/// Returns false only when the existing maintenance path must handle this
+/// layout. An out-of-budget repair leaves its segment and history in place.
+pub(super) async fn repair_v0_segment(
     dataset: &mut Dataset,
+    source: &IndexMetadata,
+    coverage: &RoaringBitmap,
+    frag_reuse_index: &CompactFragReuseIndex,
+    destinations: &RoaringBitmap,
+) -> Result<bool> {
+    match build_v0_segment_repair(dataset, source, coverage, frag_reuse_index, destinations).await?
+    {
+        V0ZonedRepairOutcome::Replaced(incoming) => {
+            publish(dataset, incoming, vec![source.clone()], None).await?;
+            Ok(true)
+        }
+        V0ZonedRepairOutcome::SafeDefer => Ok(true),
+        V0ZonedRepairOutcome::RequireFullRebuild => Ok(false),
+    }
+}
+
+async fn build_replacement_segments(
+    dataset: &Dataset,
     source: &IndexMetadata,
     raw: Arc<dyn ScalarIndex>,
     kept: RoaringBitmap,
     refreshed: RoaringBitmap,
-    tagged_snapshot: Option<&[IndexMetadata]>,
-) -> Result<()> {
+) -> Result<Option<Vec<IndexMetadata>>> {
     if kept.is_empty() && refreshed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let added_summary_bytes = if refreshed.is_empty() {
         0
@@ -1970,7 +2115,7 @@ async fn replace_segment(
                 "Zoned repair cannot bound this training scope for {}",
                 source.uuid
             );
-            return Ok(());
+            return Ok(None);
         };
         MAX_NEW_SUMMARY_BYTES - budget.summary_bytes_left
     };
@@ -2026,6 +2171,21 @@ async fn replace_segment(
         }
         incoming.extend(retained);
         incoming
+    };
+    Ok(Some(incoming))
+}
+
+async fn replace_segment(
+    dataset: &mut Dataset,
+    source: &IndexMetadata,
+    raw: Arc<dyn ScalarIndex>,
+    kept: RoaringBitmap,
+    refreshed: RoaringBitmap,
+    tagged_snapshot: Option<&[IndexMetadata]>,
+) -> Result<()> {
+    let Some(incoming) = build_replacement_segments(dataset, source, raw, kept, refreshed).await?
+    else {
+        return Ok(());
     };
     let removed = vec![source.clone()];
     if let Some(existing) = tagged_snapshot {
@@ -2247,11 +2407,13 @@ mod tests {
     use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
     use lance_index::scalar::zonemap::ZoneMapIndexBuilderParams;
 
+    use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::{WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::index::frag_reuse::load_frag_reuse_index_details;
+    use crate::session::Session;
 
     #[test]
     fn training_budget_bounds_input_across_zones_and_concurrent_splits() {
@@ -2896,11 +3058,14 @@ mod tests {
                 assert!(!entry.has_work());
                 assert_eq!(entry.target(), None);
             }
+            let compact_fri =
+                CompactFragReuseIndex::try_new(fri.uuid, v0_details.as_ref().clone()).unwrap();
             assert!(
                 !Box::pin(repair_v0_segment(
                     &mut cold,
                     &damaged_seg,
                     &RoaringBitmap::from_iter([0, 3, 4]),
+                    &compact_fri,
                     &RoaringBitmap::from_iter([4]),
                 ))
                 .await
@@ -2992,12 +3157,23 @@ mod tests {
                     .any(|request| request.path.as_ref().ends_with(&untouched_data)),
                 "bounded repair must not rescan untouched fragment 0"
             );
-            assert!(
-                io.requests
-                    .iter()
-                    .any(|request| request.path.as_ref().ends_with(&destination_data)),
-                "bounded repair must scan compacted destination fragment 4"
-            );
+            let scanned_destination = io
+                .requests
+                .iter()
+                .any(|request| request.path.as_ref().ends_with(&destination_data));
+            if index_type == IndexType::ZoneMap {
+                // Sub-case D explicitly pins seg.index_version = 0 (legacy ZoneMap V0 != CURRENT V1),
+                // so ZoneMap falls back from summary remap to destination-only fragment repair.
+                assert!(
+                    scanned_destination,
+                    "legacy V0 ZoneMap repair must scan compacted destination fragment 4"
+                );
+            } else {
+                assert!(
+                    !scanned_destination,
+                    "exact v0 BloomFilter summary remap must not scan compacted destination fragment 4"
+                );
+            }
             let after = inspect_zoned_repair_status(&healthy_cold, true, None)
                 .await
                 .unwrap();
@@ -3196,10 +3372,10 @@ mod tests {
                 .path
                 .clone();
             assert!(
-                io.requests
+                !io.requests
                     .iter()
                     .any(|request| request.path.as_ref().ends_with(&dest_b_data)),
-                "bounded repair must scan healthy Segment B destination fragment"
+                "exact v0 summary remap must not scan healthy Segment B destination fragment"
             );
         }
     }
@@ -3388,5 +3564,983 @@ mod tests {
             1,
             &schema(DataType::Utf8)
         ));
+    }
+
+    async fn write_four_int32_fragments(uri: &str, rows_per_fragment: i32) -> Dataset {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "key",
+            DataType::Int32,
+            false,
+        )]));
+        let mut dataset = None;
+        for frag in 0..4i32 {
+            let start = frag * rows_per_fragment;
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from_iter_values(
+                    start..start + rows_per_fragment,
+                ))],
+            )
+            .unwrap();
+            let mode = if dataset.is_none() {
+                WriteMode::Create
+            } else {
+                WriteMode::Append
+            };
+            dataset = Some(
+                Dataset::write(
+                    RecordBatchIterator::new([Ok(batch)], schema.clone()),
+                    uri,
+                    Some(WriteParams {
+                        mode,
+                        max_rows_per_file: rows_per_fragment as usize,
+                        enable_stable_row_ids: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        dataset.unwrap()
+    }
+
+    #[tokio::test]
+    async fn repair_v0_exact_compaction_remaps_without_reading_data_files() {
+        for index_type in [IndexType::ZoneMap, IndexType::BloomFilter] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let mut dataset = write_four_int32_fragments(uri, 100).await;
+            dataset
+                .create_index(
+                    &["key"],
+                    index_type,
+                    Some("key_idx".to_string()),
+                    &ScalarIndexParams::default(),
+                    true,
+                )
+                .await
+                .unwrap();
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 200,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(dataset.fragments().len(), 2);
+
+            // Cold dataset with isolated empty index_cache: remap must read zero data files
+            // (neither untouched nor destination) and must not admit the opened scalar segment
+            // container into dataset.index_cache.
+            let mut cold = DatasetBuilder::from_uri(uri)
+                .with_session(Arc::new(Session::default()))
+                .load()
+                .await
+                .unwrap();
+            let old_uuid = cold
+                .load_index_by_name("key_idx")
+                .await
+                .unwrap()
+                .unwrap()
+                .uuid;
+            let pre_remap = cold.clone();
+            assert!(
+                crate::index::scalar::cached_scalar_index_container(&pre_remap, &old_uuid)
+                    .await
+                    .is_none()
+            );
+            let data_paths: Vec<String> = cold
+                .fragments()
+                .iter()
+                .flat_map(|f| f.files.iter().map(|df| df.path.clone()))
+                .collect();
+            cold.table_state.storage.io_stats_incremental();
+            Box::pin(super::super::remap_column_index(
+                &mut cold,
+                &["key"],
+                Some("key_idx".to_string()),
+            ))
+            .await
+            .unwrap();
+            let reads = cold.table_state.storage.io_stats_incremental();
+            let data_reads: Vec<_> = reads
+                .requests
+                .iter()
+                .filter(|req| data_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+                .collect();
+            assert!(
+                data_reads.is_empty(),
+                "{index_type:?}: exact v0 summary remap must not read table data files, got {data_reads:?}"
+            );
+            assert!(
+                crate::index::scalar::cached_scalar_index_container(&pre_remap, &old_uuid)
+                    .await
+                    .is_none(),
+                "{index_type:?}: cold summary remap must not admit opened segment into dataset.index_cache"
+            );
+
+            cleanup_frag_reuse_index(&mut cold).await.unwrap();
+            let fri_meta = cold
+                .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                load_frag_reuse_index_details(&cold, &fri_meta)
+                    .await
+                    .unwrap()
+                    .versions
+                    .is_empty(),
+                "{index_type:?}: FRI versions must trim to empty after exact v0 summary remap"
+            );
+
+            // Verify exact query results across both compacted fragments.
+            for probe in [0, 150, 299, 399] {
+                let mut scan = cold.scan();
+                scan.filter(&format!("key = {probe}")).unwrap();
+                let batch = scan.try_into_batch().await.unwrap();
+                assert_eq!(batch.num_rows(), 1, "{index_type:?} missing key {probe}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_v0_hot_bloomfilter_reuses_resident_cache_without_rereading_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = write_four_int32_fragments(uri, 500).await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter).with_params(
+            &serde_json::json!({
+                "number_of_items": 100,
+                "probability": 0.0001
+            }),
+        );
+        dataset
+            .create_index(&["key"], IndexType::BloomFilter, None, &params, true)
+            .await
+            .unwrap();
+        let before = dataset
+            .load_index_by_name("key_idx")
+            .await
+            .unwrap()
+            .unwrap();
+        let before_size = before.total_size_bytes().unwrap();
+        assert!(before_size > 8 * 1024, "expected non-trivial bloom payload");
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1000,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Open with an isolated session and warm dataset.index_cache by running an
+        // indexed query before maintenance.
+        let mut dataset = DatasetBuilder::from_uri(uri)
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let mut warm_scan = dataset.scan();
+        warm_scan.filter("key = 42").unwrap();
+        assert_eq!(warm_scan.try_into_batch().await.unwrap().num_rows(), 1);
+
+        let before_uuid = before.uuid.to_string();
+        let data_paths: Vec<String> = dataset
+            .fragments()
+            .iter()
+            .flat_map(|f| f.files.iter().map(|df| df.path.clone()))
+            .collect();
+        dataset.table_state.storage.io_stats_incremental();
+        Box::pin(super::super::remap_column_index(
+            &mut dataset,
+            &["key"],
+            None,
+        ))
+        .await
+        .unwrap();
+        let stats = dataset.table_state.storage.io_stats_incremental();
+        let data_reads: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|req| data_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+            .collect();
+        assert!(
+            data_reads.is_empty(),
+            "hot bloom summary remap must not read data files: {data_reads:?}"
+        );
+        let old_bloom_get_ranges: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|req| {
+                req.method != "head"
+                    && req.path.as_ref().contains(&before_uuid)
+                    && req.path.as_ref().ends_with(BLOOMFILTER_FILENAME)
+            })
+            .collect();
+        let old_bloom_reads: u64 = old_bloom_get_ranges
+            .iter()
+            .map(|req| {
+                req.range
+                    .as_ref()
+                    .map(|r| r.end.saturating_sub(r.start))
+                    .unwrap_or(before_size)
+            })
+            .sum();
+        assert!(
+            stats.read_bytes < before_size / 2 && old_bloom_reads < before_size / 2,
+            "hot bloom summary remap must reuse resident slab instead of rereading payload \
+             (total read {} B, bloom read {} B vs file size {} B; requests={:?})",
+            stats.read_bytes,
+            old_bloom_reads,
+            before_size,
+            old_bloom_get_ranges
+        );
+
+        let after = dataset
+            .load_index_by_name("key_idx")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            after.uuid, before.uuid,
+            "hot bloom summary remap must publish a new segment"
+        );
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        let fri_meta = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            load_frag_reuse_index_details(&dataset, &fri_meta)
+                .await
+                .unwrap()
+                .versions
+                .is_empty(),
+            "FRI versions must trim to empty after hot bloom summary remap"
+        );
+    }
+
+    #[tokio::test]
+    async fn repair_v0_inexact_zonemap_compaction_falls_back_to_destination_only_repair() {
+        use arrow_array::Float64Array;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "key",
+            DataType::Float64,
+            false,
+        )]));
+        // Fragment 0 has 200 rows (already at target_rows_per_fragment so it stays untouched);
+        // fragments 1 and 2 have 100 rows each and compact together into fragment 3.
+        let batch0 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from_iter_values(
+                (0..200).map(|v| v as f64),
+            ))],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch0)], schema.clone()),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Create,
+                max_rows_per_file: 200,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        for start in [200i32, 300i32] {
+            let values = (start..start + 100).map(|v| {
+                // Plant a NaN inside fragment 1's first zone so partial deletion
+                // makes inherited ZoneMap V1 NaN counts inexact and triggers
+                // fallback to destination-only fragment-scoped repair.
+                if v == 225 { f64::NAN } else { v as f64 }
+            });
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Float64Array::from_iter_values(values))],
+            )
+            .unwrap();
+            dataset = Dataset::write(
+                RecordBatchIterator::new([Ok(batch)], schema.clone()),
+                uri,
+                Some(WriteParams {
+                    mode: WriteMode::Append,
+                    max_rows_per_file: 100,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+            .with_params(&ZoneMapIndexBuilderParams::new(50));
+        dataset
+            .create_index(&["key"], IndexType::ZoneMap, None, &params, true)
+            .await
+            .unwrap();
+
+        // Delete a subset of rows in fragment 1's NaN-bearing zone so compacting
+        // fragments 1+2 produces an inexact ZoneMap V1 remap that falls back to
+        // fragment-scoped repair of only the compacted destination fragment.
+        dataset
+            .delete("key >= 200.0 AND key < 210.0")
+            .await
+            .unwrap();
+        let untouched_paths: Vec<String> = dataset.fragments()[0]
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                materialize_deletions: true,
+                materialize_deletions_threshold: 0.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let dest_paths: Vec<String> = dataset.fragments()[1]
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        dataset.table_state.storage.io_stats_incremental();
+        Box::pin(super::super::remap_column_index(
+            &mut dataset,
+            &["key"],
+            None,
+        ))
+        .await
+        .unwrap();
+        let stats = dataset.table_state.storage.io_stats_incremental();
+        let untouched_reads: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|req| {
+                untouched_paths
+                    .iter()
+                    .any(|p| req.path.as_ref().ends_with(p))
+            })
+            .collect();
+        assert!(
+            untouched_reads.is_empty(),
+            "inexact ZoneMap fallback must not read untouched fragment data: {untouched_reads:?}"
+        );
+        let dest_reads: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|req| dest_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+            .collect();
+        assert!(
+            !dest_reads.is_empty(),
+            "inexact ZoneMap fallback must scan compacted destination fragment"
+        );
+
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        let fri_meta = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            load_frag_reuse_index_details(&dataset, &fri_meta)
+                .await
+                .unwrap()
+                .versions
+                .is_empty(),
+            "FRI versions must trim to empty after inexact ZoneMap fallback repair"
+        );
+        for (probe, expected) in [(5.0, 1), (205.0, 0), (250.0, 1), (350.0, 1)] {
+            let mut scan = dataset.scan();
+            scan.filter(&format!("key = {probe}")).unwrap();
+            let batch = scan.try_into_batch().await.unwrap();
+            assert_eq!(
+                batch.num_rows(),
+                expected,
+                "unexpected count for key {probe}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_v0_partial_physical_rewrite_group_falls_back_without_dropping_rows() {
+        for index_type in [IndexType::BloomFilter, IndexType::ZoneMap] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+                "key",
+                DataType::Int32,
+                false,
+            )]));
+
+            // Fragment 0 has 200 rows (untouched by target=200 compaction).
+            // Fragments 1 and 2 have 100 rows each and compact into fragment 3.
+            let write_range = |start: i32, end: i32, mode: WriteMode| {
+                let schema = schema.clone();
+                let uri = uri.to_string();
+                async move {
+                    let batch = RecordBatch::try_new(
+                        schema.clone(),
+                        vec![Arc::new(Int32Array::from_iter_values(start..end))],
+                    )
+                    .unwrap();
+                    Dataset::write(
+                        RecordBatchIterator::new([Ok(batch)], schema),
+                        &uri,
+                        Some(WriteParams {
+                            mode,
+                            max_rows_per_file: (end - start) as usize,
+                            enable_stable_row_ids: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            let _ = write_range(0, 200, WriteMode::Create).await;
+            let mut dataset = write_range(200, 300, WriteMode::Append).await;
+            dataset
+                .create_index(
+                    &["key"],
+                    index_type,
+                    Some("key_idx".to_string()),
+                    &ScalarIndexParams::default(),
+                    true,
+                )
+                .await
+                .unwrap();
+
+            // Append fragment 2 without indexing it, then simulate a damaged
+            // legacy manifest claiming {0, 1, 2} while the physical file only
+            // stores zones for {0, 1}.
+            let mut dataset = write_range(300, 400, WriteMode::Append).await;
+            let mut damaged = dataset
+                .table_state
+                .read_index_metadata(&dataset.manifest)
+                .await
+                .unwrap();
+            let seg = damaged
+                .iter_mut()
+                .find(|index| index.name == "key_idx")
+                .unwrap();
+            seg.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1, 2]));
+            crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, damaged).await;
+
+            let untouched_paths: Vec<String> = dataset.fragments()[0]
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .collect();
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 200,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(dataset.fragments().len(), 2);
+            let dest_paths: Vec<String> = dataset.fragments()[1]
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .collect();
+
+            let mut cold = DatasetBuilder::from_uri(uri)
+                .with_session(Arc::new(Session::default()))
+                .load()
+                .await
+                .unwrap();
+            cold.table_state.storage.io_stats_incremental();
+            Box::pin(super::super::remap_column_index(
+                &mut cold,
+                &["key"],
+                Some("key_idx".to_string()),
+            ))
+            .await
+            .unwrap();
+            let stats = cold.table_state.storage.io_stats_incremental();
+            let untouched_reads: Vec<_> = stats
+                .requests
+                .iter()
+                .filter(|req| {
+                    untouched_paths
+                        .iter()
+                        .any(|p| req.path.as_ref().ends_with(p))
+                })
+                .collect();
+            assert!(
+                untouched_reads.is_empty(),
+                "{index_type:?}: fallback repair must keep untouched fragment 0 without reading data: {untouched_reads:?}"
+            );
+            let dest_reads: Vec<_> = stats
+                .requests
+                .iter()
+                .filter(|req| dest_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+                .collect();
+            assert!(
+                !dest_reads.is_empty(),
+                "{index_type:?}: partial physical rewrite group must not claim summary remap without scanning destination fragment"
+            );
+
+            cleanup_frag_reuse_index(&mut cold).await.unwrap();
+            let fri_meta = cold
+                .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                load_frag_reuse_index_details(&cold, &fri_meta)
+                    .await
+                    .unwrap()
+                    .versions
+                    .is_empty(),
+                "{index_type:?}: FRI versions must trim to empty after fallback repair"
+            );
+
+            // Every row from untouched fragment 0 (0..200), indexed fragment 1
+            // (200..300), and physically missing fragment 2 (300..400) must match
+            // a flat scan.
+            for probe in [0, 199, 200, 299, 300, 350, 399] {
+                let mut indexed = cold.scan();
+                indexed.filter(&format!("key = {probe}")).unwrap();
+                let indexed_rows = indexed.try_into_batch().await.unwrap().num_rows();
+
+                let mut flat = cold.scan();
+                flat.use_scalar_index(false);
+                flat.filter(&format!("key = {probe}")).unwrap();
+                let flat_rows = flat.try_into_batch().await.unwrap().num_rows();
+                assert_eq!(
+                    indexed_rows, flat_rows,
+                    "{index_type:?}: indexed vs flat scan mismatch for key {probe}"
+                );
+                assert_eq!(indexed_rows, 1, "{index_type:?}: missing key {probe}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_v0_translated_row_budget_rejects_oversized_summary_remap() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = write_four_int32_fragments(uri, 100).await;
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::BloomFilter,
+                Some("key_idx".to_string()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let cold = DatasetBuilder::from_uri(uri)
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let segment = cold.load_index_by_name("key_idx").await.unwrap().unwrap();
+        let fri = cold.frag_reuse_index().await.unwrap().unwrap();
+        let store = LanceIndexStore::from_dataset_for_existing(&cold, &segment)
+            .await
+            .unwrap();
+        let stored_physical = RoaringBitmap::from_iter([0, 1, 2, 3]);
+        assert_eq!(
+            crate::index::scalar::merge::summary_remap_translated_rows(
+                &cold,
+                &stored_physical,
+                fri.as_ref(),
+            ),
+            Some(400)
+        );
+        // Unknown fragment IDs must fail closed.
+        let with_unknown = RoaringBitmap::from_iter([0, 1, 2, 3, 999]);
+        assert_eq!(
+            crate::index::scalar::merge::summary_remap_translated_rows(
+                &cold,
+                &with_unknown,
+                fri.as_ref(),
+            ),
+            None
+        );
+
+        let coverage = RoaringBitmap::from_iter([4, 5]);
+        let destinations = RoaringBitmap::from_iter([4, 5]);
+        let outcome = try_summary_remap_segment_verified(
+            &cold,
+            &segment,
+            &coverage,
+            fri.as_ref(),
+            &destinations,
+            &store,
+            399,
+            MAX_NEW_SUMMARY_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, SummaryRemapOutcome::FallbackToFragmentRepair),
+            "segment whose stored physical rows exceed translated-row budget must fall back to fragment repair"
+        );
+    }
+
+    #[tokio::test]
+    async fn repair_v0_bloom_filter_split_destinations_rejects_oversized_summary_remap() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "key",
+            DataType::Int32,
+            false,
+        )]));
+        // Single fragment of 400 rows with a coarse 2,097,152-row Bloom zone
+        // (~4-8 MiB SBBF per block). Deleting 10% and compacting into 10-row
+        // fragments produces 36 destination fragments whose cloned filter
+        // payloads exceed MAX_NEW_SUMMARY_BYTES (128 MiB) while keeping row
+        // counts well below MAX_TRAINING_ROWS and MAX_SUMMARY_REMAP_TRANSLATED_ROWS.
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..400))],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Create,
+                max_rows_per_file: 400,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter).with_params(
+            &serde_json::json!({
+                "number_of_items": 2_097_152u64,
+                "probability": 0.00057f64,
+            }),
+        );
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::BloomFilter,
+                Some("key_idx".to_string()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        let before_uuid = dataset
+            .load_index_by_name("key_idx")
+            .await
+            .unwrap()
+            .unwrap()
+            .uuid;
+
+        dataset.delete("key < 40").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 10,
+                materialize_deletions: true,
+                materialize_deletions_threshold: 0.01,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            dataset.fragments().len() >= 36,
+            "expected coarse zone to split into >= 36 destination fragments, got {}",
+            dataset.fragments().len()
+        );
+
+        let mut cold = DatasetBuilder::from_uri(uri)
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+
+        // 1. Inspection planner classifies this split expansion as SafeDefer.
+        let statuses = inspect_zoned_repair_status(&cold, true, None)
+            .await
+            .unwrap();
+        let status = statuses.get("key_idx").expect("key_idx status");
+        assert!(
+            !status.has_work(),
+            "inspection planner must classify oversized BloomFilter split as SafeDefer"
+        );
+
+        // 2. Both verified repair and catch-up summary remap reject expansion
+        //    before cloning SBBFs across destination fragments.
+        let segment = cold.load_index_by_name("key_idx").await.unwrap().unwrap();
+        let fri = cold.frag_reuse_index().await.unwrap().unwrap();
+        let store = open_budgeted_source_store(&cold, &segment)
+            .await
+            .unwrap()
+            .expect("single-block source segment fits source budget");
+        let coverage = cold.fragment_bitmap().as_ref().clone();
+        let outcome = try_summary_remap_segment_verified(
+            &cold,
+            &segment,
+            &coverage,
+            fri.as_ref(),
+            &coverage,
+            store.as_ref(),
+            MAX_SUMMARY_REMAP_TRANSLATED_ROWS,
+            MAX_NEW_SUMMARY_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, SummaryRemapOutcome::FallbackToFragmentRepair),
+            "verified summary remap must reject BloomFilter destination expansion above budget"
+        );
+
+        let catchup = crate::index::scalar::merge::try_summary_remap_segment(
+            &cold,
+            &segment,
+            &coverage,
+            fri.as_ref(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            catchup.is_none(),
+            "catch-up try_summary_remap_segment must enforce the same BloomFilter expansion budget"
+        );
+
+        // 3. `optimize_indices()` deferred catch-up preserves SafeDefer: zero
+        //    destination data scans, unchanged segment UUID/coverage, FRI
+        //    history retained in place, and exact indexed vs flat parity.
+        let dest_paths: Vec<String> = cold
+            .fragments()
+            .iter()
+            .flat_map(|frag| frag.files.iter().map(|f| f.path.clone()))
+            .collect();
+        let before_bitmap = segment.fragment_bitmap.clone();
+        cold.table_state.storage.io_stats_incremental();
+        cold.optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        let opt_stats = cold.table_state.storage.io_stats_incremental();
+        let opt_dest_reads: Vec<_> = opt_stats
+            .requests
+            .iter()
+            .filter(|req| dest_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+            .collect();
+        assert!(
+            opt_dest_reads.is_empty(),
+            "optimize_indices() catch-up must preserve SafeDefer without scanning destination fragments: {opt_dest_reads:?}"
+        );
+        let after_opt = cold.load_index_by_name("key_idx").await.unwrap().unwrap();
+        assert_eq!(
+            after_opt.uuid, before_uuid,
+            "optimize_indices() catch-up must keep oversized BloomFilter split deferred in place"
+        );
+        assert_eq!(
+            after_opt.fragment_bitmap, before_bitmap,
+            "optimize_indices() catch-up must preserve unchanged segment coverage on SafeDefer"
+        );
+        let fri_after_opt = cold
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !load_frag_reuse_index_details(&cold, &fri_after_opt)
+                .await
+                .unwrap()
+                .versions
+                .is_empty(),
+            "optimize_indices() SafeDefer must retain FRI history for the deferred segment"
+        );
+
+        // 4. Direct `remap_column_index()` also defers cleanly in place.
+        cold.table_state.storage.io_stats_incremental();
+        Box::pin(super::super::remap_column_index(
+            &mut cold,
+            &["key"],
+            Some("key_idx".to_string()),
+        ))
+        .await
+        .unwrap();
+        let stats = cold.table_state.storage.io_stats_incremental();
+        let dest_reads: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|req| dest_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+            .collect();
+        assert!(
+            dest_reads.is_empty(),
+            "SafeDefer segment must not scan destination fragments: {dest_reads:?}"
+        );
+        let after_remap = cold.load_index_by_name("key_idx").await.unwrap().unwrap();
+        assert_eq!(
+            after_remap.uuid, before_uuid,
+            "oversized BloomFilter split must remain deferred in place"
+        );
+        assert_eq!(
+            after_remap.fragment_bitmap, before_bitmap,
+            "remap_column_index() must preserve unchanged segment coverage on SafeDefer"
+        );
+
+        // 5. Appending a new unindexed fragment and running default or merge
+        //    `optimize_indices()` must safely defer the oversized v0 segment
+        //    (zero compacted-destination scans, unchanged UUID/coverage, FRI
+        //    retained) while indexing the appended fragment into its own delta
+        //    segment instead of aborting with NotSupported or rebuilding.
+        let append_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "key",
+            DataType::Int32,
+            false,
+        )]));
+        let append_batch = RecordBatch::try_new(
+            append_schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(1000..1010))],
+        )
+        .unwrap();
+        cold.append(
+            RecordBatchIterator::new([Ok(append_batch)], append_schema),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let appended_frag_id = cold.fragments().last().expect("appended fragment").id as u32;
+
+        cold.table_state.storage.io_stats_incremental();
+        cold.optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        let append_opt_stats = cold.table_state.storage.io_stats_incremental();
+        let append_dest_reads: Vec<_> = append_opt_stats
+            .requests
+            .iter()
+            .filter(|req| dest_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+            .collect();
+        assert!(
+            append_dest_reads.is_empty(),
+            "optimize_indices() with unindexed append must not scan deferred destination fragments: {append_dest_reads:?}"
+        );
+        let segments_after_append = load_all_indices_by_name(&cold, "key_idx").await.unwrap();
+        assert_eq!(
+            segments_after_append.len(),
+            2,
+            "expected deferred v0 segment plus fresh delta segment for appended fragment"
+        );
+        let deferred_seg = segments_after_append
+            .iter()
+            .find(|s| s.uuid == before_uuid)
+            .expect("deferred v0 segment must stay untouched");
+        assert_eq!(deferred_seg.fragment_bitmap, before_bitmap);
+        let delta_seg = segments_after_append
+            .iter()
+            .find(|s| s.uuid != before_uuid)
+            .expect("fresh delta segment for appended fragment");
+        assert_eq!(
+            delta_seg.fragment_bitmap,
+            Some(RoaringBitmap::from_iter([appended_frag_id])),
+            "fresh delta segment must cover only the newly appended fragment"
+        );
+        let fri_after_append = cold
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !load_frag_reuse_index_details(&cold, &fri_after_append)
+                .await
+                .unwrap()
+                .versions
+                .is_empty(),
+            "FRI history must stay retained for the deferred segment after delta append"
+        );
+
+        // Repeat default and explicit 2-segment merge optimize: both must stay
+        // clean no-ops without aborting or rescanning destination fragments.
+        let version_before_noop = cold.manifest.version;
+        cold.table_state.storage.io_stats_incremental();
+        cold.optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        cold.optimize_indices(&OptimizeOptions::merge(2))
+            .await
+            .unwrap();
+        let noop_stats = cold.table_state.storage.io_stats_incremental();
+        let noop_dest_reads: Vec<_> = noop_stats
+            .requests
+            .iter()
+            .filter(|req| dest_paths.iter().any(|p| req.path.as_ref().ends_with(p)))
+            .collect();
+        assert!(
+            noop_dest_reads.is_empty(),
+            "repeated optimize_indices() must not scan deferred destination fragments: {noop_dest_reads:?}"
+        );
+        assert_eq!(
+            cold.manifest.version, version_before_noop,
+            "repeated default and merge(2) optimize_indices() must be no-ops"
+        );
+
+        // 6. Queries through deferred segment + FRI + delta segment match flat scans.
+        for probe in [0, 39, 40, 200, 399, 500, 1000, 1009, 1010] {
+            let mut indexed = cold.scan();
+            indexed.filter(&format!("key = {probe}")).unwrap();
+            let indexed_rows = indexed.try_into_batch().await.unwrap().num_rows();
+
+            let mut flat = cold.scan();
+            flat.use_scalar_index(false);
+            flat.filter(&format!("key = {probe}")).unwrap();
+            let flat_rows = flat.try_into_batch().await.unwrap().num_rows();
+            assert_eq!(indexed_rows, flat_rows, "mismatch for key {probe}");
+        }
     }
 }
