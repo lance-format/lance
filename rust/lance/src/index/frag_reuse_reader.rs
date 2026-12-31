@@ -13,6 +13,7 @@ use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_table::format::{IndexDetailsType, IndexMetadata};
 use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
 use roaring::RoaringBitmap;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -302,9 +303,17 @@ impl FragmentReuseIndex {
         for transition in ledger.transitions() {
             readers.push(cache::open_mapping(dataset, transition).await?);
         }
+        let live_fragments = match dataset.load_fragment_bitmap().await? {
+            Cow::Borrowed(borrowed)
+                if std::ptr::eq(borrowed, dataset.table_state.fragment_bitmap.as_ref()) =>
+            {
+                Arc::clone(&dataset.table_state.fragment_bitmap)
+            }
+            bitmap => Arc::new(bitmap.into_owned()),
+        };
         Ok(Arc::new(Self {
             ledger,
-            live_fragments: dataset.fragment_bitmap().clone(),
+            live_fragments,
             readers,
         }))
     }

@@ -31,9 +31,10 @@ use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{Future, StreamExt};
 use lance_core::Result;
 use lance_io::storage::Path;
-use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::format::{Fragment, IndexMetadata, Manifest};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table_runtime::{TableState, TableView};
 
 use super::remove_prefix;
 use crate::Dataset;
@@ -71,6 +72,8 @@ impl Drop for MemoryPermit {
 /// One manifest produced by [`scan_manifests`], with what was read alongside it.
 pub struct ScannedManifest {
     pub manifest: Arc<Manifest>,
+    /// Live fragments for this snapshot loaded through [`TableView`].
+    pub fragments: Arc<Vec<Fragment>>,
     /// The manifest's own path, relative to the dataset root.
     pub manifest_path: String,
     /// Index metadata from this manifest's index section. Empty when it has none.
@@ -128,16 +131,16 @@ pub fn scan_manifests(dataset: &Dataset, min_version: Option<u64>) -> ManifestSc
 
     spawn_lister(
         commit_handler,
-        storage.clone(),
-        base.clone(),
+        storage,
+        base,
         min_version,
         tx_locations,
         total.clone(),
         tx_manifest.clone(),
     );
     spawn_reader(
-        storage,
-        base,
+        dataset.table_state.clone(),
+        dataset.refs.clone(),
         rx_locations,
         tx_manifest,
         &inflight_mem,
@@ -197,8 +200,8 @@ fn spawn_lister(
 /// Read failures travel as `Err` items in the stream rather than ending the
 /// walk, so this task itself is infallible.
 fn spawn_reader(
-    storage: Arc<lance_io::storage::Storage>,
-    base: Path,
+    table_state: TableState,
+    refs: lance_table_runtime::refs::Refs,
     mut rx_locations: tokio::sync::mpsc::Receiver<ManifestLocation>,
     tx_manifest: tokio::sync::mpsc::Sender<Result<ScannedManifest>>,
     inflight_mem: &Arc<AtomicUsize>,
@@ -206,7 +209,7 @@ fn spawn_reader(
 ) {
     let inflight_mem = inflight_mem.clone();
     lance_core::utils::tokio::spawn(async move {
-        let max_parallelism = storage.io_parallelism();
+        let max_parallelism = table_state.storage.io_parallelism();
         type ScanResult = Result<ScannedManifest>;
         let mut in_flight: FuturesUnordered<
             std::pin::Pin<Box<dyn Future<Output = ScanResult> + Send>>,
@@ -246,25 +249,35 @@ fn spawn_reader(
                                 notify: mem_notify.clone(),
                             };
 
-                            let storage = storage.clone();
-                            let base = base.clone();
+                            let table_state = table_state.clone();
+                            let refs = refs.clone();
                             in_flight.push(Box::pin(async move {
-                                let manifest = read_manifest(
-                                    &storage,
-                                    &location.path,
-                                    location.size,
-                                )
-                                .await?;
+                                let manifest = Arc::new(
+                                    read_manifest(
+                                        &table_state.storage,
+                                        &location.path,
+                                        location.size,
+                                    )
+                                    .await?,
+                                );
+                                let fragments =
+                                    TableView::new(&table_state, &manifest, &refs)
+                                        .load_all_fragments()
+                                        .await?;
                                 let indexes = read_manifest_indexes(
-                                    &storage,
+                                    &table_state.storage,
                                     &location,
                                     &manifest,
                                 )
                                 .await?;
                                 Ok(ScannedManifest {
-                                    manifest: Arc::new(manifest),
-                                    manifest_path: remove_prefix(&location.path, &base)
-                                        .to_string(),
+                                    manifest,
+                                    fragments,
+                                    manifest_path: remove_prefix(
+                                        &location.path,
+                                        &table_state.base,
+                                    )
+                                    .to_string(),
                                     indexes,
                                     _permit: permit,
                                 })

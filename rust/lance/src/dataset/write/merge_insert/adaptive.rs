@@ -193,7 +193,8 @@ async fn price_fragment(
     matched: usize,
     patched_ids: &HashSet<i32>,
 ) -> Result<Option<(u128, u128)>> {
-    let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
+    let loaded = dataset.load_file_fragment(fragment_id as usize).await?;
+    let fragment = loaded.ok_or_else(|| {
         Error::internal(format!(
             "Merge insert matched fragment {fragment_id}, which is not in the dataset"
         ))

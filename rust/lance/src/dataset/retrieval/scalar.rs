@@ -360,7 +360,7 @@ pub async fn evaluate_assigned_scalar_filter(
             )));
         }
     }
-    let unknown_fragments = scope_fragments - dataset.fragment_bitmap().as_ref();
+    let unknown_fragments = scope_fragments - dataset.load_fragment_bitmap().await?.as_ref();
     if let Some(fragment) = unknown_fragments.min() {
         return Err(Error::invalid_input(format!(
             "scope_fragments contains unknown fragment ID {fragment}"
@@ -539,12 +539,12 @@ async fn plan_assigned_scalar_filter(
     };
     let has_refine_expr = plan.refine_expr.is_some();
 
-    let scope = scope_fragments.map_or_else(
-        || dataset.fragment_bitmap().as_ref().clone(),
-        |scope| scope & dataset.fragment_bitmap().as_ref(),
-    );
+    let live = dataset.load_fragment_bitmap().await?;
+    let scope =
+        scope_fragments.map_or_else(|| live.as_ref().clone(), |scope| scope & live.as_ref());
     let fragments: Vec<Fragment> = dataset
-        .fragments()
+        .load_all_fragments()
+        .await?
         .iter()
         .filter(|fragment| scope.contains(fragment.id as u32))
         .cloned()

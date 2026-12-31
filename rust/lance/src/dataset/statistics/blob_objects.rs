@@ -113,7 +113,7 @@ impl Dataset {
                             position,
                             size,
                         } => (
-                            locator.managed_base(base_id, addr)?,
+                            locator.managed_base(base_id, addr).await?,
                             Cow::Borrowed(uri),
                             (size != 0).then_some(position + size),
                         ),
@@ -122,11 +122,11 @@ impl Dataset {
                             position,
                             size,
                         } => {
-                            let (base, path) = locator.sidecar(addr, blob_id)?;
+                            let (base, path) = locator.sidecar(addr, blob_id).await?;
                             (base, Cow::Owned(path.to_string()), Some(position + size))
                         }
                         StoredBlob::Dedicated { blob_id, size } => {
-                            let (base, path) = locator.sidecar(addr, blob_id)?;
+                            let (base, path) = locator.sidecar(addr, blob_id).await?;
                             (base, Cow::Owned(path.to_string()), Some(size))
                         }
                         StoredBlob::Inline { .. }

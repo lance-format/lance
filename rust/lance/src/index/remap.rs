@@ -98,7 +98,7 @@ async fn remap_deletes_all_indexed_rows(
     row_id_map: &RowAddrTranslator,
 ) -> Result<bool> {
     for fragment_id in indexed_fragments.iter() {
-        let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
+        let Some(fragment) = dataset.load_file_fragment(fragment_id as usize).await? else {
             return Ok(false);
         };
         let Some(physical_rows) = fragment.metadata().physical_rows else {
@@ -412,7 +412,8 @@ pub(crate) async fn remap_index_with_budget(
                                     field_path,
                                 );
                             }
-                            let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
+                            let row_id_map =
+                                prepend_fragment_aliases(dataset, matched, row_id_map).await?;
                             let mut created = inverted_index
                                 .remap_with_columns(
                                     row_id_map.as_ref().as_ref(),
@@ -469,7 +470,8 @@ pub(crate) async fn remap_index_with_budget(
                         scalar_index.remap_streaming(row_id_map, &new_store).await?
                     }
                     _ => {
-                        let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
+                        let row_id_map =
+                            prepend_fragment_aliases(dataset, matched, row_id_map).await?;
                         scalar_index
                             .remap_streaming(row_id_map.as_ref(), &new_store)
                             .await?

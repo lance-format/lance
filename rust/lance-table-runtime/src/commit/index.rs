@@ -625,11 +625,12 @@ async fn validate_historical_index_coverage(
         return Ok(());
     }
     let registered = table.load_index_metadata().await?;
+    let live_fragments = table.view().load_fragment_bitmap().await?;
     let pending = added
         .map(|index| {
             (
                 index,
-                unregistered_live_coverage(table, index, &registered),
+                unregistered_live_coverage(&live_fragments, index, &registered),
                 index.dependency_fields(),
             )
         })
@@ -687,8 +688,9 @@ async fn validate_unhooked_index_coverage(
         return Ok(());
     }
     let registered = table.load_index_metadata().await?;
+    let live_fragments = table.view().load_fragment_bitmap().await?;
     for index in older {
-        let mut unverified = unregistered_live_coverage(table, index, &registered);
+        let mut unverified = unregistered_live_coverage(&live_fragments, index, &registered);
         if !unverified.is_empty() && index.dataset_version < table.version_id() {
             verify_coverage_history(table, index, &mut unverified).await?;
         }
@@ -703,14 +705,14 @@ async fn validate_unhooked_index_coverage(
 }
 
 fn unregistered_live_coverage(
-    table: &Table,
+    live_fragments: &RoaringBitmap,
     index: &IndexMetadata,
     registered: &[IndexMetadata],
 ) -> RoaringBitmap {
     let Some(bitmap) = &index.fragment_bitmap else {
         return RoaringBitmap::new();
     };
-    let mut unverified = bitmap & table.fragment_bitmap().as_ref();
+    let mut unverified = bitmap & live_fragments;
     if let Some(stored) = registered.iter().find(|stored| {
         stored.uuid == index.uuid
             && stored.base_id == index.base_id
@@ -751,7 +753,9 @@ async fn verify_coverage_history(
         let Some(earlier) = coverage_snapshot(table, version).await? else {
             break;
         };
-        let introduced = &pending - earlier.fragment_bitmap().as_ref();
+        let earlier_view = earlier.view();
+        let earlier_fragments = earlier_view.load_fragment_bitmap().await?;
+        let introduced = &pending - earlier_fragments.as_ref();
         if !introduced.is_empty() {
             // Only an Append can prove that these newly allocated IDs could
             // never be projected from retired fragments by FRI.
@@ -798,8 +802,8 @@ async fn indexed_fragment_unchanged(
     fields: &[i32],
 ) -> Result<bool> {
     let (Some(before), Some(after)) = (
-        earlier.view().find_fragment(id),
-        later.view().find_fragment(id),
+        earlier.view().load_fragment(id).await?,
+        later.view().load_fragment(id).await?,
     ) else {
         return Ok(false);
     };
@@ -858,8 +862,8 @@ async fn indexed_fragment_unchanged(
         return Ok(false);
     }
     Ok(!revives_rows(
-        before,
-        after,
+        &before,
+        &after,
         |file| read_table_deletion_file(earlier, id, file),
         |file| read_table_deletion_file(later, id, file),
     )
