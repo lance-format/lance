@@ -469,7 +469,7 @@ impl IntoJava for &TaskData {
             CompactionTaskKind::RepackColumns { files } => {
                 let lists = files
                     .iter()
-                    .map(|file| to_java_int_list(env, file.iter().copied()))
+                    .map(|file| to_java_int_list(env, file.iter().copied().map(Ok)))
                     .collect::<Result<Vec<_>>>()?;
                 to_java_list(env, &lists)?
             }
@@ -556,7 +556,7 @@ impl IntoJava for &CompactionOptions {
         let max_source_bytes_opt = to_java_optional(env, max_source_bytes)?;
         let excluded_fragment_ids = to_java_long_list(
             env,
-            self.excluded_fragment_ids.iter().copied().map(i64::from),
+            self.excluded_fragment_ids.iter().map(|&id| i64::from(id)),
         )?;
         let data_storage_version = match self.data_storage_version {
             Some(version) => env.new_string(version.to_string())?.into(),

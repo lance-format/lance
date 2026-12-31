@@ -197,8 +197,7 @@ impl IntoJava for &OptimizeIndexTask {
         let fragments = self
             .fragments
             .iter()
-            .map(|id| u32_to_jint("fragments", *id))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|id| u32_to_jint("fragments", *id));
         let fragments = to_java_int_list(env, fragments)?;
         Ok(env.new_object(
             TASK_CLASS,

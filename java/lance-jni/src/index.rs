@@ -91,8 +91,7 @@ pub(crate) fn index_description_to_java<'a>(
     let field_ids = description
         .field_ids()
         .iter()
-        .map(|id| u32_to_jint("fieldIds", *id))
-        .collect::<Result<Vec<_>>>()?;
+        .map(|id| u32_to_jint("fieldIds", *id));
     let field_ids_list = to_java_int_list(env, field_ids)?;
     let name = env.new_string(description.name())?;
     let type_url = env.new_string(description.type_url())?;
@@ -207,16 +206,14 @@ pub(crate) fn index_metadata_to_java<'a>(
 ) -> Result<JObject<'a>> {
     let uuid = index_meta.uuid.into_java(env)?;
 
-    let fields = to_java_int_list(env, index_meta.fields.iter().copied())?;
-    let covering_fields = to_java_int_list(env, index_meta.covering_fields.iter().copied())?;
+    let fields = to_java_int_list(env, index_meta.fields.iter().copied().map(Ok))?;
+    let covering_fields =
+        to_java_int_list(env, index_meta.covering_fields.iter().copied().map(Ok))?;
     let name = env.new_string(&index_meta.name)?;
 
     let fragments = match &index_meta.fragment_bitmap {
         Some(bitmap) => {
-            let ids = bitmap
-                .iter()
-                .map(|id| u32_to_jint("fragments", id))
-                .collect::<Result<Vec<_>>>()?;
+            let ids = bitmap.iter().map(|id| u32_to_jint("fragments", id));
             to_java_int_list(env, ids)?
         }
         None => JObject::null(),

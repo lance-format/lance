@@ -7,6 +7,7 @@ use crate::block_on;
 use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
+use crate::ffi::NumericList;
 use crate::traits::{
     FromJObjectWithEnv, FromJString, IntoJava, JLance, export_vec, import_vec_from_method,
     import_vec_to_rust,
@@ -111,7 +112,8 @@ fn import_unsigned_longs(
     if list.is_null() {
         return Ok(Vec::new());
     }
-    env.get_longs(&list)?
+    NumericList::Number
+        .longs(env, &list)?
         .into_iter()
         .enumerate()
         .map(|(i, value)| nonnegative_jlong_to_u64(format_args!("{field}[{i}]"), value))
@@ -123,12 +125,10 @@ fn export_unsigned_longs<'a>(
     values: &[u64],
     field: &str,
 ) -> Result<JObject<'a>> {
-    let values = values
-        .iter()
-        .enumerate()
-        .map(|(i, &value)| u64_to_jlong(format_args!("{field}[{i}]"), value))
-        .collect::<Result<Vec<_>>>()?;
-    to_java_long_list(env, values)
+    if let Some(i) = values.iter().position(|&id| id > i64::MAX as u64) {
+        u64_to_jlong(format_args!("{field}[{i}]"), values[i])?;
+    }
+    to_java_long_list(env, values.iter().map(|&id| id as i64))
 }
 
 impl IntoJava for &IndexFile {
@@ -673,7 +673,7 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
             if list.is_null() {
                 return Ok(Vec::new());
             }
-            env.get_integers(&list)
+            NumericList::Number.integers(env, &list)
         };
         let fields = field_ids("fields")?;
         let covering_fields = field_ids("coveringFields")?;

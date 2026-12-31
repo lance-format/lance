@@ -1599,7 +1599,7 @@ fn sharding_spec_to_java<'a>(env: &mut JNIEnv<'a>, spec: &ShardingSpec) -> Resul
 
 fn sharding_field_to_java<'a>(env: &mut JNIEnv<'a>, field: &ShardingField) -> Result<JObject<'a>> {
     let field_id: JObject = env.new_string(&field.field_id)?.into();
-    let source_ids = to_java_int_list(env, field.source_ids.iter().copied())?;
+    let source_ids = to_java_int_list(env, field.source_ids.iter().copied().map(Ok))?;
     let transform: JObject = match &field.transform {
         Some(t) => env.new_string(t)?.into(),
         None => JObject::null(),

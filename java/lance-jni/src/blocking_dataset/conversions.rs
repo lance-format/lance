@@ -85,7 +85,7 @@ impl FromJObjectWithEnv<ClusteringDefinition> for JObject<'_> {
 
 impl IntoJava for &ClusteringDefinition {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let columns = to_java_int_list(env, self.columns.iter().copied())?;
+        let columns = to_java_int_list(env, self.columns.iter().copied().map(Ok))?;
         let provider = env.new_string(&self.provider)?;
         Ok(env.new_object(
             "org/lance/ClusteringDefinition",

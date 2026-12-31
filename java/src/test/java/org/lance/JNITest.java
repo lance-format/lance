@@ -34,7 +34,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.Iterator;
 import java.util.LinkedList;
@@ -229,7 +231,11 @@ public class JNITest {
     List<Integer> ints =
         new LinkedList<>(Arrays.asList(Integer.MIN_VALUE, 0, 42, 42, Integer.MAX_VALUE));
     JniTestHelper.parseInts(ints);
-    assertEquals(ints, JniCollections.boxInts(JniCollections.unboxInts(ints)));
+    int[] buffer = new int[ints.size()];
+    assertTrue(JniCollections.unboxInts(ints.iterator(), buffer, ints.size(), false));
+    List<Integer> result = new ArrayList<>();
+    JniCollections.boxInts(result, buffer, buffer.length);
+    assertEquals(ints, result);
     RuntimeException error =
         assertThrows(
             RuntimeException.class, () -> JniTestHelper.parseInts(Arrays.asList(1, null, 2)));
@@ -240,12 +246,34 @@ public class JNITest {
   public void testLongs() {
     List<Long> longs = Arrays.asList(Long.MIN_VALUE, 0L, 1L << 40, Long.MAX_VALUE);
     JniTestHelper.parseLongs(longs);
-    assertEquals(longs, JniCollections.boxLongs(JniCollections.unboxLongs(longs)));
+    long[] buffer = new long[longs.size()];
+    assertTrue(JniCollections.unboxLongs(longs.iterator(), buffer, longs.size(), false));
+    List<Long> result = new ArrayList<>();
+    JniCollections.boxLongs(result, buffer, buffer.length);
+    assertEquals(longs, result);
     JniTestHelper.parseLongs(List.of());
   }
 
   @Test
-  public void testUnboxingRejectsShrinkingLists() {
+  public void testNumericConversionsUseNumberMethods() {
+    List<Number> values = List.of(7L, 42);
+    int[] ints = new int[2];
+    long[] longs = new long[2];
+    assertTrue(JniCollections.unboxInts(values.iterator(), ints, 2, true));
+    assertTrue(JniCollections.unboxLongs(values.iterator(), longs, 2, true));
+    assertArrayEquals(new int[] {7, 42}, ints);
+    assertArrayEquals(new long[] {7, 42}, longs);
+    assertThrows(
+        ClassCastException.class,
+        () -> JniCollections.unboxInts(values.iterator(), ints, 2, false));
+    assertThrows(
+        ClassCastException.class,
+        () -> JniCollections.unboxLongs(values.iterator(), longs, 2, false));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {2, 16_385})
+  public void testUnboxingRejectsShrinkingLists(int size) {
     class ShrinkingList<T> extends LinkedList<T> {
       ShrinkingList(List<T> values) {
         super(values);
@@ -261,10 +289,28 @@ public class JNITest {
 
     assertThrows(
         ConcurrentModificationException.class,
-        () -> JniTestHelper.parseInts(new ShrinkingList<>(List.of(7, 9))));
+        () -> JniTestHelper.parseInts(new ShrinkingList<>(Collections.nCopies(size, 7))));
     assertThrows(
         ConcurrentModificationException.class,
-        () -> JniTestHelper.parseLongs(new ShrinkingList<>(List.of(7L, 9L))));
+        () -> JniTestHelper.parseLongs(new ShrinkingList<>(Collections.nCopies(size, 7L))));
+  }
+
+  @Test
+  public void testUnboxingRejectsExtraElementsAndLateNulls() {
+    List<Integer> growing =
+        new LinkedList<>(Collections.nCopies(16_384, 1)) {
+          @Override
+          public Iterator<Integer> iterator() {
+            addLast(2);
+            return super.iterator();
+          }
+        };
+    assertThrows(ConcurrentModificationException.class, () -> JniTestHelper.parseInts(growing));
+    List<Long> values = new LinkedList<>(Collections.nCopies(16_384, 1L));
+    values.add(null);
+    RuntimeException error =
+        assertThrows(RuntimeException.class, () -> JniTestHelper.parseLongs(values));
+    assertEquals(RuntimeException.class, error.getClass());
   }
 
   @Test
