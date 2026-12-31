@@ -1010,7 +1010,7 @@ impl FilteredReadStream {
                 None => Vec::new(),
                 Some(RowAddrSelection::Full) => to_read.to_vec(),
                 Some(RowAddrSelection::Partial(bitmap)) => {
-                    Self::intersect_ranges(to_read, &bitmap_to_ranges(bitmap))
+                    Self::intersect_ranges_with_bitmap(to_read, bitmap)
                 }
             }
         } else {
@@ -1021,13 +1021,102 @@ impl FilteredReadStream {
                 None => to_read.to_vec(),
                 Some(RowAddrSelection::Full) => Vec::new(),
                 Some(RowAddrSelection::Partial(bitmap)) => {
-                    Self::subtract_ranges(to_read, &bitmap_to_ranges(bitmap))
+                    Self::subtract_bitmap_from_ranges(to_read, bitmap)
                 }
             }
         }
     }
 
+    /// Intersect sorted, non-overlapping `ranges` with `bitmap` without
+    /// materializing an intermediate `Vec<Range<u64>>` for the full bitmap.
+    pub(super) fn intersect_ranges_with_bitmap(
+        ranges: &[Range<u64>],
+        bitmap: &RoaringBitmap,
+    ) -> Vec<Range<u64>> {
+        if ranges.is_empty() || bitmap.is_empty() {
+            return Vec::new();
+        }
+        let mut result = Vec::new();
+        let mut ri = 0;
+        let mut iter = bitmap.iter();
+        let mut cur_bm = iter.next_range();
+        while ri < ranges.len() {
+            let Some(bm_r) = cur_bm.as_ref() else {
+                break;
+            };
+            let a = &ranges[ri];
+            let b_start = u64::from(*bm_r.start());
+            let b_end = u64::from(*bm_r.end()) + 1;
+            if b_end <= a.start {
+                cur_bm = iter.next_range();
+                continue;
+            }
+            if b_start >= a.end {
+                ri += 1;
+                continue;
+            }
+            let start = a.start.max(b_start);
+            let end = a.end.min(b_end);
+            if start < end {
+                result.push(start..end);
+            }
+            if a.end <= b_end {
+                ri += 1;
+            } else {
+                cur_bm = iter.next_range();
+            }
+        }
+        result
+    }
+
+    /// Subtract `bitmap` holes from sorted, non-overlapping `ranges` without
+    /// materializing an intermediate `Vec<Range<u64>>` for the full bitmap.
+    pub(super) fn subtract_bitmap_from_ranges(
+        ranges: &[Range<u64>],
+        bitmap: &RoaringBitmap,
+    ) -> Vec<Range<u64>> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        if bitmap.is_empty() {
+            return ranges.to_vec();
+        }
+        let mut result = Vec::new();
+        let mut iter = bitmap.iter();
+        let mut cur_hole = iter.next_range();
+        for range in ranges {
+            let mut cur = range.start;
+            while cur < range.end {
+                while cur_hole.as_ref().is_some_and(|h| u64::from(*h.end()) < cur) {
+                    cur_hole = iter.next_range();
+                }
+                match cur_hole.as_ref() {
+                    Some(hole) if u64::from(*hole.start()) < range.end => {
+                        let h_start = u64::from(*hole.start());
+                        let h_end = u64::from(*hole.end()) + 1;
+                        if h_start > cur {
+                            result.push(cur..h_start);
+                        }
+                        cur = h_end.min(range.end);
+                        if h_end > range.end {
+                            // This hole extends past `range` — leave `cur_hole`
+                            // pointing at it so the next range's pass can still subtract it.
+                            break;
+                        }
+                        cur_hole = iter.next_range();
+                    }
+                    _ => {
+                        result.push(cur..range.end);
+                        break;
+                    }
+                }
+            }
+        }
+        result
+    }
+
     /// Subtract `holes` from `ranges`. Both must be sorted, non-overlapping ranges.
+    #[cfg(test)]
     pub(super) fn subtract_ranges(ranges: &[Range<u64>], holes: &[Range<u64>]) -> Vec<Range<u64>> {
         let mut result = Vec::new();
         let mut hi = 0;

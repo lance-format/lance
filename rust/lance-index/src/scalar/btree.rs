@@ -2440,6 +2440,111 @@ impl BTreeIndex {
         let row_addr_field = Field::new(ROW_ADDR, DataType::UInt64, false);
         Schema::new(vec![value_field, row_addr_field])
     }
+
+    /// Estimate the I/O payload and peak intermediate memory of evaluating
+    /// `query` against this BTree segment using only the in-memory page lookup
+    /// directory and manifest file sizes (0 bytes of `page_data.lance` read).
+    pub(super) async fn estimate_search_cost(
+        &self,
+        query: &SargableQuery,
+        options: SearchOptions,
+        segment_rows: u64,
+    ) -> Result<Option<super::InternalScalarIndexCostEstimate>> {
+        if matches!(query, SargableQuery::FullTextSearch(_)) {
+            return Ok(None);
+        }
+        let total_pages = self.page_lookup.batch.num_rows();
+        if total_pages == 0 {
+            return Ok(Some(super::InternalScalarIndexCostEstimate::default()));
+        }
+
+        let pages = self.matching_pages(query, options)?;
+        let mut all_pages = 0usize;
+        let mut some_pages = 0usize;
+        let mut unknown_pages = 0usize;
+        for m in pages {
+            match m {
+                Matches::All(_) => all_pages += 1,
+                Matches::Some(_) => some_pages += 1,
+                Matches::AllUnknown(_) => unknown_pages += 1,
+            }
+        }
+
+        let track_nulls = options.track_nulls();
+        let read_pages = all_pages + some_pages + if track_nulls { unknown_pages } else { 0 };
+        let raw_true_rows =
+            (all_pages.saturating_add(some_pages) as u64).saturating_mul(self.batch_size);
+        let raw_unknown_rows = if track_nulls {
+            (unknown_pages.saturating_add(some_pages) as u64).saturating_mul(self.batch_size)
+        } else {
+            0
+        };
+        let clamp_rows = |rows: u64| {
+            if segment_rows > 0 {
+                rows.min(segment_rows)
+            } else {
+                rows
+            }
+        };
+        let estimated_true_rows = clamp_rows(raw_true_rows);
+        let estimated_unknown_rows = clamp_rows(raw_unknown_rows);
+        let selectivity =
+            ((all_pages as f64 + 0.5 * some_pages as f64) / total_pages as f64).clamp(0.0, 1.0);
+
+        let recorded_total_bytes = self
+            .store
+            .as_any()
+            .downcast_ref::<LanceIndexStore>()
+            .and_then(|lance_store| {
+                if let Some(ranges_to_files) = &self.ranges_to_files {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut total = 0u64;
+                    let mut found_any = false;
+                    for (_, (path, _)) in ranges_to_files.iter() {
+                        if seen.insert(path.as_str()) {
+                            let size = lance_store.recorded_file_size(path)?;
+                            total = total.saturating_add(size);
+                            found_any = true;
+                        }
+                    }
+                    found_any.then_some(total)
+                } else {
+                    lance_store.recorded_file_size(BTREE_PAGES_NAME)
+                }
+            })
+            .filter(|&bytes| bytes > 0);
+        let avg_page_bytes = match recorded_total_bytes {
+            Some(total_bytes) => (total_bytes / total_pages as u64).max(1),
+            None => self
+                .batch_size
+                .saturating_mul(estimated_btree_value_bytes(&self.data_type).saturating_add(8)),
+        };
+        let index_payload_bytes = (read_pages as u64).saturating_mul(avg_page_bytes);
+        // `PageMatches` retains an 8 B/row `UInt64Array` plus ~2 B/row Roaring assembly
+        // across ALL matched pages in the physical segment before fragment restriction;
+        // size search peak memory from physical page capacity rather than a narrower caller scope.
+        let search_peak_bytes = raw_true_rows
+            .saturating_add(raw_unknown_rows)
+            .saturating_mul(10);
+
+        Ok(Some(super::InternalScalarIndexCostEstimate {
+            read_pages,
+            total_pages,
+            postings_to_merge: read_pages,
+            index_payload_bytes,
+            search_peak_bytes,
+            estimated_true_rows,
+            estimated_unknown_rows,
+            selectivity,
+        }))
+    }
+}
+
+fn estimated_btree_value_bytes(data_type: &DataType) -> u64 {
+    data_type
+        .primitive_width()
+        .map(|width| width as u64)
+        .unwrap_or(16)
 }
 
 /// Filter a stream of record batches using the selection semantics encapsulated
@@ -9874,5 +9979,111 @@ mod tests {
         assert_eq!(state.page_lookup.all_null_pages, vec![0]);
         assert_eq!(state.page_lookup.null_pages, vec![1]);
         assert_state_roundtrips(&state);
+    }
+
+    #[tokio::test]
+    async fn test_btree_estimate_prefilter_cost_zero_payload_reads() {
+        use std::ops::Bound;
+
+        let tmpdir = TempObjDir::default();
+        let test_store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        // 5_000 rows across 10 pages (500 rows/page): 500 NULLs + 4_500 values in [0, 4500).
+        let mut vals: Vec<Option<i32>> = Vec::with_capacity(5_000);
+        let mut addrs: Vec<u64> = Vec::with_capacity(5_000);
+        for i in 0..5_000u64 {
+            if i < 500 {
+                vals.push(None);
+            } else {
+                vals.push(Some((i - 500) as i32));
+            }
+            addrs.push(i);
+        }
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int32, true),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vals)),
+                Arc::new(UInt64Array::from(addrs)),
+            ],
+        )
+        .unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(vec![Ok(batch)]),
+        ));
+        train_btree_index(stream, test_store.as_ref(), 500, None, None)
+            .await
+            .unwrap();
+        let index = BTreeIndex::load(test_store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+
+        // Point query touches 1 page; broad range touches almost all non-null pages.
+        let est_point = index
+            .estimate_search_cost(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(100))),
+                SearchOptions::default(),
+                5_000,
+            )
+            .await
+            .unwrap()
+            .expect("point estimate");
+        let est_broad = index
+            .estimate_search_cost(
+                &SargableQuery::Range(
+                    Bound::Included(ScalarValue::Int32(Some(0))),
+                    Bound::Unbounded,
+                ),
+                SearchOptions::default(),
+                5_000,
+            )
+            .await
+            .unwrap()
+            .expect("broad range estimate");
+        assert!(est_point.estimated_true_rows > 0);
+        assert!(est_broad.estimated_true_rows > est_point.estimated_true_rows);
+        assert!(est_broad.index_payload_bytes > est_point.index_payload_bytes);
+
+        // IsNull touches only null-bearing pages (500 null rows).
+        let est_null = index
+            .estimate_search_cost(&SargableQuery::IsNull(), SearchOptions::default(), 5_000)
+            .await
+            .unwrap()
+            .expect("null estimate");
+        assert_eq!(est_null.estimated_true_rows, 500);
+        assert!(est_null.index_payload_bytes > 0);
+
+        // Missing value outside range touches 0 pages and 0 I/O bytes under 2VL,
+        // while under 3VL (`track_nulls=true`) it reads only the NULL page for unknown rows.
+        let est_miss_2vl = index
+            .estimate_search_cost(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(999_999))),
+                SearchOptions::default().with_track_nulls(false),
+                5_000,
+            )
+            .await
+            .unwrap()
+            .expect("missing value 2VL estimate");
+        assert_eq!(est_miss_2vl.estimated_true_rows, 0);
+        assert_eq!(est_miss_2vl.index_payload_bytes, 0);
+
+        let est_miss_3vl = index
+            .estimate_search_cost(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(999_999))),
+                SearchOptions::default().with_track_nulls(true),
+                5_000,
+            )
+            .await
+            .unwrap()
+            .expect("missing value 3VL estimate");
+        assert_eq!(est_miss_3vl.estimated_true_rows, 0);
+        assert_eq!(est_miss_3vl.estimated_unknown_rows, 500);
     }
 }

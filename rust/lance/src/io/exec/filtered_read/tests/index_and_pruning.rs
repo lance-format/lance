@@ -1590,3 +1590,904 @@ async fn test_limit_offset_with_deleted_rows() {
         assert_eq!(col.value(0), 7, "Expected a=7 but got a={}", col.value(0));
     }
 }
+
+/// Gate-1 Round-5 Mandatory Fix #1:
+/// When an indexed fragment-slice scan has `physical_row_addr_prefilter` set (as constructed
+/// by `split.rs:1212`) and the scalar index declines (`at_most(all_rows)`), `FilteredReadExec`
+/// must preserve the physical slice restriction rather than clearing `physical_selection` to
+/// `all_live_rows`.
+#[test_log::test(tokio::test)]
+async fn test_r5_declined_index_preserves_physical_row_addr_prefilter() {
+    use lance_datafusion::exec::OneShotExec;
+    use lance_select::{
+        IndexExprResult, RowAddrMask, RowAddrTreeMap, result::IndexExprResultWireFormat,
+    };
+
+    let tmp_path = TempStrDir::default();
+    let dataset = Arc::new(
+        gen_batch()
+            .col("a", array::step::<UInt32Type>())
+            .into_dataset(
+                tmp_path.as_str(),
+                FragmentCount::from(1),
+                FragmentRowCount::from(100),
+            )
+            .await
+            .unwrap(),
+    );
+
+    // Physical slice restricts the scan strictly to rows 20..35 of fragment 0.
+    let slice_addrs = RowAddrTreeMap::from_iter(20u64..35u64);
+    let declined_batch = IndexExprResult::at_most(RowAddrMask::all_rows())
+        .serialize(
+            &[0u32].into_iter().collect(),
+            IndexExprResultWireFormat::ThreeVariant,
+        )
+        .unwrap();
+    let declined_input: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(declined_batch));
+
+    let filter_plan =
+        FilterPlan::new_refine_only(datafusion_expr::col("a").gt_eq(datafusion_expr::lit(25u32)));
+    let mut options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_physical_row_addr_prefilter(Arc::new(slice_addrs))
+        .with_filter_plan(filter_plan);
+    options.scalar_index_cost_gated = true;
+
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(declined_input)).unwrap();
+    let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+    let schema = stream.schema();
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    let batch = concat_batches(&schema, &batches).unwrap();
+
+    // Expect ONLY rows in intersection(slice 20..35, filter a >= 25) == 25..35 (10 rows),
+    // never leaking rows 35..100 from the rest of fragment 0!
+    let got: Vec<u32> = batch
+        .column_by_name("a")
+        .unwrap()
+        .as_primitive::<UInt32Type>()
+        .values()
+        .to_vec();
+    let expected: Vec<u32> = (25u32..35u32).collect();
+    assert_eq!(got, expected);
+}
+
+/// Gate-1 Round-5 Mandatory Fix #2:
+/// On a deletion-heavy fragment exceeding 65_536 physical rows, an `all_live_rows` scan
+/// (including after scalar-index decline) must stream through bounded `PhysicalReadWindows`
+/// instead of materializing an unbounded `Vec<Range<u64>>` for all live runs at once.
+#[test_log::test(tokio::test)]
+async fn test_r5_all_live_rows_oversized_deletion_fragment_uses_bounded_windows() {
+    use lance_datafusion::exec::OneShotExec;
+    use lance_select::{IndexExprResult, RowAddrMask, result::IndexExprResultWireFormat};
+
+    let tmp_path = TempStrDir::default();
+    // 140_000 rows in a single fragment; delete every odd row (70_000 deletions > 65_536).
+    let mut dataset = gen_batch()
+        .col("a", array::step::<UInt32Type>())
+        .into_dataset(
+            tmp_path.as_str(),
+            FragmentCount::from(1),
+            FragmentRowCount::from(140_000),
+        )
+        .await
+        .unwrap();
+    dataset.delete("a % 2 = 1").await.unwrap();
+    let dataset = Arc::new(dataset);
+
+    let declined_batch = IndexExprResult::at_most(RowAddrMask::all_rows())
+        .serialize(
+            &[0u32].into_iter().collect(),
+            IndexExprResultWireFormat::ThreeVariant,
+        )
+        .unwrap();
+    let declined_input: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(declined_batch));
+
+    let filter_plan = FilterPlan::new_refine_only(
+        datafusion_expr::col("a").gt_eq(datafusion_expr::lit(100_000u32)),
+    );
+    let mut options = FilteredReadOptions::basic_full_read(&dataset).with_filter_plan(filter_plan);
+    options.scalar_index_cost_gated = true;
+
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(declined_input)).unwrap();
+    let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+    let schema = stream.schema();
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    let batch = concat_batches(&schema, &batches).unwrap();
+
+    // Even rows in [100_000, 140_000): 20_000 rows.
+    let col = batch
+        .column_by_name("a")
+        .unwrap()
+        .as_primitive::<UInt32Type>();
+    assert_eq!(col.len(), 20_000);
+    assert_eq!(col.value(0), 100_000);
+    assert_eq!(col.value(col.len() - 1), 139_998);
+}
+
+/// Step 2A Finding #1 regression guard:
+/// External row masks (`with_row_id_prefilter` / literal `RecordBatchExec`) and
+/// `ScalarIndexPolicy::RequireFull` MUST NEVER be discarded by the realized-budget
+/// fallback even when the alternating mask is accompanied by a `.filter(...)`.
+#[test_log::test(tokio::test)]
+async fn test_external_row_id_prefilter_and_require_full_never_discard_mask() {
+    use crate::dataset::scanner::ScalarIndexPolicy;
+    use crate::index::DatasetIndexExt;
+    use lance_datafusion::exec::OneShotExec;
+    use lance_select::{IndexExprResult, RowAddrMask, result::IndexExprResultWireFormat};
+
+    let tmp_path = TempStrDir::default();
+    let mut dataset = gen_batch()
+        .col("a", array::step::<UInt32Type>())
+        .into_dataset(
+            tmp_path.as_str(),
+            FragmentCount::from(1),
+            FragmentRowCount::from(400),
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["a"],
+            lance_index::IndexType::BTree,
+            Some("a_idx".into()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+
+    // 1. Public `with_row_id_prefilter` with alternating rows + an extra filter:
+    // the external mask MUST be preserved (never dropped even though full_filter is present).
+    let alternating: RowAddrTreeMap = (0u64..400).step_by(2).collect();
+    let mut scanner = dataset.scan();
+    scanner.with_row_id_prefilter(RowAddrMask::from_allowed(alternating));
+    scanner.filter("a >= 100").unwrap();
+    let batches: Vec<RecordBatch> = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let got: Vec<u32> = batch
+        .column_by_name("a")
+        .unwrap()
+        .as_primitive::<UInt32Type>()
+        .values()
+        .to_vec();
+    let expected: Vec<u32> = (100u32..400).step_by(2).collect();
+    assert_eq!(got, expected);
+
+    // 2. Direct non-cost-gated `OneShotExec` literal mask + full_filter must NOT
+    // trigger fallback when `scalar_index_cost_gated` is false.
+    let exact_even: RowAddrTreeMap = (0u64..400).step_by(2).collect();
+    let mask_batch = IndexExprResult::exact(RowAddrMask::from_allowed(exact_even))
+        .serialize(
+            &[0u32].into_iter().collect(),
+            IndexExprResultWireFormat::ThreeVariant,
+        )
+        .unwrap();
+    let literal_input: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(mask_batch));
+    let opts = FilteredReadOptions::basic_full_read(&dataset).with_filter_plan(
+        FilterPlan::new_refine_only(datafusion_expr::col("a").gt_eq(datafusion_expr::lit(200u32))),
+    );
+    assert!(!opts.scalar_index_cost_gated);
+    let plan = FilteredReadExec::try_new(dataset.clone(), opts, Some(literal_input)).unwrap();
+    let out: Vec<RecordBatch> = plan
+        .execute(0, Arc::new(TaskContext::default()))
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let out_batch = concat_batches(&out[0].schema(), &out).unwrap();
+    let out_vals: Vec<u32> = out_batch
+        .column_by_name("a")
+        .unwrap()
+        .as_primitive::<UInt32Type>()
+        .values()
+        .to_vec();
+    assert_eq!(out_vals, (200u32..400).step_by(2).collect::<Vec<_>>());
+
+    // 3. `ScalarIndexPolicy::RequireFull` must leave `scalar_index_cost_gated = false`
+    // and attach no cost gate to `ScalarIndexExec`.
+    let mut req_scanner = dataset.scan();
+    req_scanner
+        .scalar_index_policy(ScalarIndexPolicy::RequireFull)
+        .filter("a >= 0")
+        .unwrap();
+    let req_plan = req_scanner.create_plan().await.unwrap();
+    let mut found_fr = false;
+    let _ = req_plan.apply(|node| {
+        if let Some(fr) = node.downcast_ref::<FilteredReadExec>() {
+            found_fr = true;
+            assert!(!fr.options().scalar_index_cost_gated);
+            if let Some(si) = fr
+                .index_input()
+                .and_then(|i| i.downcast_ref::<crate::io::exec::scalar_index::ScalarIndexExec>())
+            {
+                assert!(si.cost_gate().is_none());
+            }
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    assert!(found_fr);
+}
+
+/// When an evaluated exact `AllowList` exceeds `working_set_cap_bytes` (so global
+/// `plan_scan` range expansion would blow the working set), `FilteredReadExec`
+/// must stream the mask through `physical_selection` / `FragmentOpener` rather
+/// than discarding the index mask, while still honoring deletions and uncovered
+/// fragments.
+#[test_log::test(tokio::test)]
+async fn test_large_allow_list_streams_via_physical_selection_with_deletions_and_uncovered() {
+    use lance_datafusion::exec::OneShotExec;
+    use lance_select::{IndexExprResult, RowAddrMask, result::IndexExprResultWireFormat};
+
+    let tmp_path = TempStrDir::default();
+    // 2 fragments of 200 rows each (fragment 0 covered, fragment 1 uncovered).
+    let mut dataset = gen_batch()
+        .col("a", array::step::<UInt32Type>())
+        .into_dataset(
+            tmp_path.as_str(),
+            FragmentCount::from(2),
+            FragmentRowCount::from(200),
+        )
+        .await
+        .unwrap();
+    // Delete every 10th row across both fragments.
+    dataset.delete("a % 10 = 0").await.unwrap();
+    let dataset = Arc::new(dataset);
+
+    // Exact AllowList covering only fragment 0 with every even row (100 runs).
+    let allowed: RowAddrTreeMap = (0u64..200).step_by(2).collect();
+    let applicable: RoaringBitmap = [0u32].into_iter().collect();
+    let index_batch = IndexExprResult::exact(RowAddrMask::from_allowed(allowed))
+        .serialize(&applicable, IndexExprResultWireFormat::ThreeVariant)
+        .unwrap();
+    let index_input: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(index_batch));
+
+    // `full_filter = (a % 2 = 0)` applies to uncovered fragment 1; covered fragment 0
+    // has `refine_filter = None` (exact index match skips recheck).
+    let full_filter =
+        (datafusion_expr::col("a") % datafusion_expr::lit(2u32)).eq(datafusion_expr::lit(0u32));
+    let mut options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_filter(None, Some(full_filter))
+        .unwrap();
+    options.scalar_index_cost_gated = true;
+
+    // Directly exercise `FilteredReadInternalPlan::from_streaming_allow_list` via
+    // `FilteredReadExec::with_plan` and verify exact parity with expected live even rows.
+    let evaluated = EvaluatedIndex {
+        index_result: IndexExprResult::exact(RowAddrMask::from_allowed(
+            (0u64..200).step_by(2).collect(),
+        )),
+        applicable_fragments: applicable,
+    };
+    let streaming_plan = FilteredReadInternalPlan::from_streaming_allow_list(
+        dataset.fragments().as_slice(),
+        &options,
+        &evaluated,
+    );
+    assert!(streaming_plan.physical_selection.is_some());
+    assert!(streaming_plan.rows.is_empty());
+    assert!(!streaming_plan.filters.contains_key(&0));
+    assert!(streaming_plan.filters.contains_key(&1));
+
+    let exec = FilteredReadExec::try_new(dataset.clone(), options, Some(index_input))
+        .unwrap()
+        .with_plan(streaming_plan.to_external_plan(dataset.fragments().as_slice()))
+        .await
+        .unwrap();
+    let batches: Vec<RecordBatch> = exec
+        .execute(0, Arc::new(TaskContext::default()))
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let got: Vec<u32> = batch
+        .column_by_name("a")
+        .unwrap()
+        .as_primitive::<UInt32Type>()
+        .values()
+        .to_vec();
+    let expected: Vec<u32> = (0u32..400).filter(|a| a % 2 == 0 && a % 10 != 0).collect();
+    assert_eq!(got, expected);
+}
+
+/// Shared 4-fragment dense bitmap AllowList fixture used by streaming-dispatch,
+/// plan-export, and fragmented physical-prefilter tests. Within each fragment,
+/// rows `[0..40_000)` have `tag = 0` (1 contiguous run/fragment) and
+/// `[40_000..frag_rows)` have `tag = 1`.
+async fn setup_dense_allow_list_fixture(
+    frag_rows: i32,
+    apply_alternating_deletions: bool,
+    filter: &str,
+) -> (
+    TempStrDir,
+    Arc<Dataset>,
+    FilteredReadOptions,
+    ScalarIndexExec,
+) {
+    use arrow_schema::Field;
+
+    let tmp_path = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("tag", DataType::Int32, false),
+    ]));
+    let batches: Vec<std::result::Result<RecordBatch, arrow_schema::ArrowError>> = (0..4)
+        .map(|f| {
+            let base = f * frag_rows;
+            let ids: Vec<i32> = (0..frag_rows).map(|i| base + i).collect();
+            let tags: Vec<i32> = (0..frag_rows)
+                .map(|i| if i < 40_000 { 0 } else { 1 })
+                .collect();
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(tags)),
+                ],
+            )
+            .unwrap())
+        })
+        .collect();
+    let reader = RecordBatchIterator::new(batches.into_iter(), schema.clone());
+    let mut dataset = Dataset::write(
+        reader,
+        tmp_path.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: frag_rows as usize,
+            max_rows_per_group: frag_rows as usize,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["tag"],
+            lance_index::IndexType::Bitmap,
+            Some("tag_idx".into()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    if apply_alternating_deletions {
+        dataset.delete("tag = 0 AND id % 2 = 0").await.unwrap();
+    }
+    let dataset = Arc::new(dataset);
+
+    let (options, si) = extract_filtered_read_and_scalar_index(&dataset, filter).await;
+    (tmp_path, dataset, options, si)
+}
+
+async fn extract_filtered_read_and_scalar_index(
+    dataset: &Arc<Dataset>,
+    filter: &str,
+) -> (FilteredReadOptions, ScalarIndexExec) {
+    let mut scanner = dataset.scan();
+    scanner.project(&["id"]).unwrap().filter(filter).unwrap();
+    let scanner_plan = scanner.create_plan().await.unwrap();
+    let mut extracted: Option<(FilteredReadOptions, ScalarIndexExec)> = None;
+    let _ = scanner_plan.apply(|node| {
+        if let Some(fr) = node.downcast_ref::<FilteredReadExec>()
+            && let Some(si) = fr
+                .index_input()
+                .and_then(|i| i.downcast_ref::<ScalarIndexExec>())
+        {
+            extracted = Some((
+                fr.options().clone(),
+                si.with_cost_gate(si.cost_gate().cloned()),
+            ));
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    extracted.expect("expected FilteredReadExec + ScalarIndexExec")
+}
+
+fn with_tight_working_set_cap(si: &ScalarIndexExec, cap_bytes: u64) -> ScalarIndexExec {
+    let mut gate = si.cost_gate().expect("scanner attaches cost gate").clone();
+    gate.working_set_cap_bytes = cap_bytes;
+    si.with_cost_gate(Some(gate))
+}
+
+async fn collect_id_values(exec: &FilteredReadExec) -> Vec<i32> {
+    let out_batches: Vec<RecordBatch> = exec
+        .execute(0, Arc::new(TaskContext::default()))
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let batch = concat_batches(&out_batches[0].schema(), &out_batches).unwrap();
+    batch
+        .column_by_name("id")
+        .unwrap()
+        .as_primitive::<Int32Type>()
+        .values()
+        .to_vec()
+}
+
+/// End-to-end automatic dispatch test (NO `with_plan` injection): a dense contiguous
+/// bitmap `AllowList` across 4 fragments with 50% alternating deletions has only 4
+/// pre-deletion runs but ~80,000 post-deletion split runs. Under a 5 MiB working-set
+/// cap, `ScalarIndexExec` admits the compact bitmap index while `FilteredReadExec`
+/// automatically detects cumulative deletion splits in `realized_mask_exceeds_working_set_cap`
+/// and dispatches `FilteredReadInternalPlan::from_streaming_allow_list` on its own.
+#[test_log::test(tokio::test)]
+async fn test_dense_allow_list_with_scattered_deletions_auto_dispatches_streaming() {
+    let frag_rows = 60_000i32;
+    let (_tmp_path, dataset, options, si) =
+        setup_dense_allow_list_fixture(frag_rows, true, "tag = 0").await;
+    let tight_si = with_tight_working_set_cap(&si, 5_000_000);
+
+    // Execute WITHOUT `with_plan`: tests genuine automatic dispatch in `obtain_stream`.
+    let exec =
+        FilteredReadExec::try_new(dataset.clone(), options, Some(Arc::new(tight_si))).unwrap();
+    let ids = collect_id_values(&exec).await;
+    assert_eq!(ids.len(), 80_000);
+    assert!(
+        ids.iter()
+            .all(|&id| id % 2 == 1 && (id % frag_rows) < 40_000)
+    );
+
+    // Confirm `obtain_stream` automatically cached a streaming `physical_selection` plan
+    // with an empty global `rows` map.
+    let cached_plan = exec
+        .plan
+        .get()
+        .expect("obtain_stream must populate plan_cell");
+    assert!(
+        cached_plan.physical_selection.is_some(),
+        "dense AllowList split by cumulative deletions must auto-dispatch streaming"
+    );
+    assert!(
+        cached_plan.rows.is_empty(),
+        "streaming AllowList plan must not materialize global fragment range maps"
+    );
+}
+
+#[tokio::test]
+async fn test_dense_allow_list_with_scattered_deletions_export_then_execute() {
+    let frag_rows = 80_000i32;
+    let (_tmp_path, dataset, options, si) =
+        setup_dense_allow_list_fixture(frag_rows, true, "tag = 0").await;
+    let tight_si = with_tight_working_set_cap(&si, 5_000_000);
+    let declined_si = with_tight_working_set_cap(&si, 1);
+
+    // Export plan BEFORE execution: must share the realized memory guard instead
+    // of materializing a global BTreeMap<u32, Vec<Range<u64>>>.
+    let exec =
+        FilteredReadExec::try_new(dataset.clone(), options.clone(), Some(Arc::new(tight_si)))
+            .unwrap();
+    let exported = exec
+        .get_or_create_plan(Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+
+    let cached_plan = exec
+        .plan
+        .get()
+        .expect("get_or_create_plan must populate plan_cell");
+    assert!(
+        cached_plan.physical_selection.is_some(),
+        "exported plan must stay on bounded streaming physical_selection"
+    );
+    assert!(
+        cached_plan.rows.is_empty(),
+        "exported plan must not materialize global fragment range maps"
+    );
+    assert_eq!(exported.rows.iter().count(), 4);
+    for (_, sel) in exported.rows.iter() {
+        let RowAddrSelection::Partial(bm) = sel else {
+            panic!("exported streaming AllowList must preserve explicit Partial bitmaps");
+        };
+        assert_eq!(bm.len(), 40_000);
+    }
+
+    // Subsequent execution on the same node uses the cached streaming plan and
+    // returns exact live rows.
+    let ids = collect_id_values(&exec).await;
+    assert_eq!(ids.len(), 80_000);
+    assert!(
+        ids.iter()
+            .all(|&id| id % 2 == 1 && (id % frag_rows) < 40_000)
+    );
+
+    // Re-importing the exported plan into a remote/distributed worker via
+    // `with_plan` also yields exact live rows.
+    let imported = FilteredReadExec::try_new(dataset.clone(), options.clone(), None)
+        .unwrap()
+        .with_plan(exported)
+        .await
+        .unwrap();
+    assert_eq!(collect_id_values(&imported).await, ids);
+
+    // Also verify declined index (`all_live_rows == true`) exports `Full`
+    // fragment selections and round-trips exact live rows through `with_plan`.
+    let declined_exec = FilteredReadExec::try_new(
+        dataset.clone(),
+        options.clone(),
+        Some(Arc::new(declined_si)),
+    )
+    .unwrap();
+    let declined_exported = declined_exec
+        .get_or_create_plan(Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    assert!(declined_exec.plan.get().unwrap().all_live_rows);
+    assert_eq!(declined_exported.rows.iter().count(), 4);
+    assert!(
+        declined_exported
+            .rows
+            .iter()
+            .all(|(_, sel)| matches!(sel, RowAddrSelection::Full))
+    );
+    let declined_imported = FilteredReadExec::try_new(dataset, options, None)
+        .unwrap()
+        .with_plan(declined_exported)
+        .await
+        .unwrap();
+    assert_eq!(collect_id_values(&declined_imported).await, ids);
+}
+
+/// A fragmented `physical_row_addr_prefilter` selecting alternating rows inside
+/// contiguous bitmap matches must not bypass `realized_mask_exceeds_working_set_cap`
+/// or materialize global range maps on either `execute()` or `get_or_create_plan()`.
+#[test_log::test(tokio::test)]
+async fn test_dense_allow_list_with_fragmented_physical_prefilter_auto_dispatches_streaming() {
+    let frag_rows = 60_000i32;
+    let (_tmp_path, dataset, base_options, si) =
+        setup_dense_allow_list_fixture(frag_rows, false, "tag = 0").await;
+
+    let mut prefilter = RowAddrTreeMap::new();
+    for fid in 0..4u32 {
+        let odd_rows: RoaringBitmap = (1..frag_rows as u32).step_by(2).collect();
+        prefilter.insert_bitmap(fid, odd_rows);
+    }
+    let options = base_options.with_physical_row_addr_prefilter(Arc::new(prefilter));
+    let tight_si_exec = with_tight_working_set_cap(&si, 5_000_000);
+    let tight_si_export = with_tight_working_set_cap(&si, 5_000_000);
+
+    // 1. Direct `execute()` auto-dispatches bounded streaming `physical_selection`.
+    let exec = FilteredReadExec::try_new(
+        dataset.clone(),
+        options.clone(),
+        Some(Arc::new(tight_si_exec)),
+    )
+    .unwrap();
+    let ids = collect_id_values(&exec).await;
+    assert_eq!(ids.len(), 80_000);
+    assert!(
+        ids.iter()
+            .all(|&id| id % 2 == 1 && (id % frag_rows) < 40_000)
+    );
+    let cached_exec = exec.plan.get().expect("execute must populate plan_cell");
+    assert!(
+        cached_exec.physical_selection.is_some(),
+        "fragmented physical prefilter must auto-dispatch bounded streaming physical_selection"
+    );
+    assert!(
+        cached_exec.rows.is_empty(),
+        "streaming physical prefilter plan must not materialize global fragment range maps"
+    );
+
+    // 2. `get_or_create_plan()` exports the exact intersected Partial bitmaps
+    // without materializing global range maps and round-trips via `with_plan`.
+    let export_exec = FilteredReadExec::try_new(
+        dataset.clone(),
+        options.clone(),
+        Some(Arc::new(tight_si_export)),
+    )
+    .unwrap();
+    let exported = export_exec
+        .get_or_create_plan(Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    let cached_export = export_exec
+        .plan
+        .get()
+        .expect("get_or_create_plan must populate plan_cell");
+    assert!(cached_export.physical_selection.is_some());
+    assert!(cached_export.rows.is_empty());
+    assert_eq!(exported.rows.iter().count(), 4);
+    for (_, sel) in exported.rows.iter() {
+        let RowAddrSelection::Partial(bm) = sel else {
+            panic!("exported prefiltered streaming AllowList must preserve Partial bitmaps");
+        };
+        assert_eq!(bm.len(), 20_000);
+    }
+    let imported = FilteredReadExec::try_new(dataset.clone(), options, None)
+        .unwrap()
+        .with_plan(exported)
+        .await
+        .unwrap();
+    assert_eq!(collect_id_values(&imported).await, ids);
+
+    // 3. Negated `BlockList` (`tag != 1`) with the same fragmented prefilter
+    // falls back to bounded `physical_selection` streaming with full_filter.
+    let (_tmp2, ds2, neg_base_options, neg_si) =
+        setup_dense_allow_list_fixture(frag_rows, false, "tag != 1").await;
+    let mut neg_prefilter = RowAddrTreeMap::new();
+    for fid in 0..4u32 {
+        let odd_rows: RoaringBitmap = (1..frag_rows as u32).step_by(2).collect();
+        neg_prefilter.insert_bitmap(fid, odd_rows);
+    }
+    let neg_options = neg_base_options.with_physical_row_addr_prefilter(Arc::new(neg_prefilter));
+    let neg_tight_si = with_tight_working_set_cap(&neg_si, 5_000_000);
+    let neg_exec =
+        FilteredReadExec::try_new(ds2, neg_options, Some(Arc::new(neg_tight_si))).unwrap();
+    let neg_ids = collect_id_values(&neg_exec).await;
+    assert_eq!(neg_ids, ids);
+    let neg_cached = neg_exec.plan.get().expect("plan populated on execute");
+    assert!(neg_cached.physical_selection.is_some());
+    assert!(neg_cached.rows.is_empty());
+}
+
+/// Opposite of `S1c`: a fragmented alternating index bitmap paired with a
+/// small contiguous `physical_row_addr_prefilter` must intersect/subtract
+/// directly against the bitmap without materializing a full `bitmap_to_ranges`
+/// scratch vector, across both `execute()` and `get_or_create_plan()`.
+#[test_log::test(tokio::test)]
+async fn test_fragmented_index_with_contiguous_physical_prefilter_execute_and_export() {
+    use crate::dataset::WriteParams;
+    use arrow_array::{Int32Array, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+
+    // Direct parity check for zero-temp-allocation bitmap range helpers,
+    // including u32::MAX and ranges extending past u32::MAX.
+    let mut sample_bm = RoaringBitmap::new();
+    sample_bm.insert_range(2..5);
+    sample_bm.insert(10);
+    sample_bm.insert(u32::MAX);
+    let sample_ranges = vec![
+        0..4,
+        4..12,
+        100..200,
+        u64::from(u32::MAX)..(u64::from(u32::MAX) + 5),
+    ];
+    let bm_ranges = bitmap_to_ranges(&sample_bm);
+    assert_eq!(
+        FilteredReadStream::intersect_ranges_with_bitmap(&sample_ranges, &sample_bm),
+        FilteredReadStream::intersect_ranges(&sample_ranges, &bm_ranges),
+    );
+    assert_eq!(
+        FilteredReadStream::subtract_bitmap_from_ranges(&sample_ranges, &sample_bm),
+        FilteredReadStream::subtract_ranges(&sample_ranges, &bm_ranges),
+    );
+
+    // End-to-end fragmented alternating Bitmap index (25% selectivity, tag = i % 4)
+    // paired with a small contiguous physical prefilter (first 4,096 rows per frag).
+    let frag_rows = 60_000i32;
+    let total_rows = frag_rows * 4;
+    let tmp_path = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("tag", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..total_rows)),
+            Arc::new(Int32Array::from_iter_values((0..total_rows).map(|i| i % 4))),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        tmp_path.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: frag_rows as usize,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["tag"],
+            lance_index::IndexType::Bitmap,
+            Some("tag_bm".into()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+
+    let mut prefilter = RowAddrTreeMap::new();
+    for fid in 0..4u32 {
+        let mut bm = RoaringBitmap::new();
+        bm.insert_range(0..4_096);
+        prefilter.insert_bitmap(fid, bm);
+    }
+    let prefilter = Arc::new(prefilter);
+
+    // 1. AllowList (`tag = 0`): 1,024 matching rows per fragment = 4,096 total.
+    let (base_options, si) = extract_filtered_read_and_scalar_index(&dataset, "tag = 0").await;
+    let options = base_options.with_physical_row_addr_prefilter(prefilter.clone());
+    // Cap large enough for the 4,096 intersected runs (~262 KiB) while smaller
+    // than the full 60,000 raw index runs across 4 fragments (~3.84 MiB).
+    let cap_bytes = 1_500_000;
+    let exec = FilteredReadExec::try_new(
+        dataset.clone(),
+        options.clone(),
+        Some(Arc::new(with_tight_working_set_cap(&si, cap_bytes))),
+    )
+    .unwrap();
+    let ids = collect_id_values(&exec).await;
+    assert_eq!(ids.len(), 4_096);
+    assert!(
+        ids.iter()
+            .all(|&id| id % 4 == 0 && (id % frag_rows) < 4_096)
+    );
+
+    let export_exec = FilteredReadExec::try_new(
+        dataset.clone(),
+        options.clone(),
+        Some(Arc::new(with_tight_working_set_cap(&si, cap_bytes))),
+    )
+    .unwrap();
+    let exported = export_exec
+        .get_or_create_plan(Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    assert_eq!(exported.rows.iter().count(), 4);
+    let imported = FilteredReadExec::try_new(dataset.clone(), options, None)
+        .unwrap()
+        .with_plan(exported)
+        .await
+        .unwrap();
+    assert_eq!(collect_id_values(&imported).await, ids);
+
+    // 2. BlockList (`tag != 1`): 3,072 matching rows per fragment = 12,288 total.
+    let (neg_base_options, neg_si) =
+        extract_filtered_read_and_scalar_index(&dataset, "tag != 1").await;
+    let neg_options = neg_base_options.with_physical_row_addr_prefilter(prefilter);
+    let neg_exec = FilteredReadExec::try_new(
+        dataset.clone(),
+        neg_options.clone(),
+        Some(Arc::new(with_tight_working_set_cap(&neg_si, cap_bytes))),
+    )
+    .unwrap();
+    let neg_ids = collect_id_values(&neg_exec).await;
+    assert_eq!(neg_ids.len(), 12_288);
+    assert!(
+        neg_ids
+            .iter()
+            .all(|&id| id % 4 != 1 && (id % frag_rows) < 4_096)
+    );
+    let neg_export_exec = FilteredReadExec::try_new(
+        dataset.clone(),
+        neg_options.clone(),
+        Some(Arc::new(with_tight_working_set_cap(&neg_si, cap_bytes))),
+    )
+    .unwrap();
+    let neg_exported = neg_export_exec
+        .get_or_create_plan(Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    let neg_imported = FilteredReadExec::try_new(dataset, neg_options, None)
+        .unwrap()
+        .with_plan(neg_exported)
+        .await
+        .unwrap();
+    assert_eq!(collect_id_values(&neg_imported).await, neg_ids);
+}
+
+/// Nested struct field (`meta.ts`) BTree predicate declined by the cost gate
+/// must preserve the scanner's original parsed `get_field(meta, 'ts')`
+/// `full_filter` (never reconstructing SQL from `SargableQuery`) and return
+/// exact live rows.
+#[test_log::test(tokio::test)]
+async fn test_nested_struct_btree_cost_gate_decline_preserves_full_filter() {
+    use crate::dataset::WriteParams;
+    use arrow_array::{Int32Array, RecordBatchIterator, StructArray};
+    use arrow_schema::{DataType, Field, Fields, Schema};
+
+    let tmp_path = TempStrDir::default();
+    let meta_fields = Fields::from(vec![Field::new("ts", DataType::Int32, false)]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("meta", DataType::Struct(meta_fields.clone()), false),
+    ]));
+    let n = 40_000i32;
+    let ids = Arc::new(Int32Array::from_iter_values(0..n));
+    let ts_vals = Arc::new(Int32Array::from_iter_values((0..n).map(|i| (i * 7) % 1000)));
+    let meta = Arc::new(StructArray::new(meta_fields, vec![ts_vals], None));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, meta]).unwrap();
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        tmp_path.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 10_000,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["meta.ts"],
+            lance_index::IndexType::BTree,
+            Some("meta_ts_idx".into()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Broad predicate `meta.ts >= 100` (90% selectivity) exercises cost-gate
+    // decline -> full_filter fallback on a nested struct field.
+    let mut ref_scan = dataset.scan();
+    ref_scan.project(&["id"]).unwrap();
+    ref_scan.filter("meta.ts >= 100").unwrap();
+    ref_scan.use_scalar_index(false);
+    let ref_batches: Vec<RecordBatch> = ref_scan
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let ref_batch = concat_batches(&ref_batches[0].schema(), &ref_batches).unwrap();
+    let expected: Vec<i32> = ref_batch
+        .column_by_name("id")
+        .unwrap()
+        .as_primitive::<Int32Type>()
+        .values()
+        .to_vec();
+
+    // Force decline via tiny working_set_cap on the scanner's ScalarIndexExec
+    // while leaving `FilteredReadExec`'s original `full_filter` untouched.
+    let dataset = Arc::new(dataset);
+    let mut scan = dataset.scan();
+    scan.project(&["id"]).unwrap();
+    scan.filter("meta.ts >= 100").unwrap();
+    let scanner_plan = scan.create_plan().await.unwrap();
+    let mut extracted: Option<(FilteredReadOptions, ScalarIndexExec)> = None;
+    let _ = scanner_plan.apply(|node| {
+        if let Some(fr) = node.downcast_ref::<FilteredReadExec>()
+            && let Some(si) = fr
+                .index_input()
+                .and_then(|i| i.downcast_ref::<ScalarIndexExec>())
+        {
+            let mut decline_gate = si.cost_gate().expect("scanner attaches cost gate").clone();
+            decline_gate.working_set_cap_bytes = 1;
+            extracted = Some((fr.options().clone(), si.with_cost_gate(Some(decline_gate))));
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    let (options, declined_si) =
+        extracted.expect("expected FilteredReadExec + ScalarIndexExec for meta.ts BTree");
+    let declined_exec =
+        FilteredReadExec::try_new(dataset, options, Some(Arc::new(declined_si))).unwrap();
+    let got_batches: Vec<RecordBatch> = declined_exec
+        .execute(0, Arc::new(TaskContext::default()))
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        declined_exec
+            .plan
+            .get()
+            .expect("plan populated on execute")
+            .all_live_rows,
+        "cost gate must decline nested meta.ts BTree and fall back to full_filter"
+    );
+    let got_batch = concat_batches(&got_batches[0].schema(), &got_batches).unwrap();
+    let got: Vec<i32> = got_batch
+        .column_by_name("id")
+        .unwrap()
+        .as_primitive::<Int32Type>()
+        .values()
+        .to_vec();
+    assert_eq!(got, expected);
+    assert_eq!(got.len(), 36_000);
+}

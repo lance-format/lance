@@ -31,6 +31,12 @@ impl SharedPayloadReader {
     }
 }
 
+/// Maximum disjoint ranges to collect per in-flight fragment before falling back
+/// to `PhysicalReadWindows` streaming (`32_768 * 16 B = 512 KiB`, matching the
+/// worst-case size of a single `WINDOW_ROWS` window). Keeping typical fragments
+/// in one `read_ranges` call avoids splitting column pages across multiple GETs.
+const MAX_SINGLE_FRAGMENT_DIRECT_RANGES: usize = 32 * 1024;
+
 /// What every fragment of one read is opened with.
 #[derive(Clone)]
 pub(super) struct FragmentOpener {
@@ -66,8 +72,9 @@ impl FragmentOpener {
             .as_ref()
             .and_then(|o| o.batch_size_bytes);
         let schemas = fragment_read_task.schemas.clone();
-        let selected_offsets = fragment_read_task.selected_offsets.take();
-        let physical_windows = if let Some(selection) = fragment_read_task.physical_selection.take()
+        let mut selected_offsets = fragment_read_task.selected_offsets.take();
+        let mut physical_windows = if let Some(selection) =
+            fragment_read_task.physical_selection.take()
         {
             let deleted = if fragment_read_task.with_deleted_rows {
                 None
@@ -75,12 +82,41 @@ impl FragmentOpener {
                 fragment_read_task.fragment.get_deletion_vector().await?
             };
             fragment_read_task.ignore_deletions = !fragment_read_task.with_deleted_rows;
-            Some(PhysicalReadWindows::new(
+            let windows = PhysicalReadWindows::new(
                 selection,
                 fragment_read_task.fragment.id() as u32,
                 fragment_read_task.fragment.physical_rows().await? as u64,
                 deleted,
-            ))
+            );
+            // Only coalesce across gaps when projecting at least one data column.
+            // System-column-only scans (`_row_id` / `_row_addr` / `COUNT(*)`) have
+            // no data-page I/O to coalesce and rely on bounded `PhysicalReadWindows`
+            // (including sparse spilled-lineage admission under a read memory budget).
+            let allow_coalesce = selected_offsets.is_none()
+                && !fragment_read_task.with_deleted_rows
+                && !schemas.read_schema.fields.is_empty();
+            match windows.try_materialize_bounded(MAX_SINGLE_FRAGMENT_DIRECT_RANGES, allow_coalesce)
+            {
+                physical_windows::MaterializedFragmentSelection::Direct(ranges) => {
+                    if ranges.is_empty() {
+                        return Ok(None);
+                    }
+                    fragment_read_task.ranges = ranges;
+                    None
+                }
+                physical_windows::MaterializedFragmentSelection::Coalesced {
+                    ranges,
+                    selected_offsets: live_offsets,
+                } => {
+                    if ranges.is_empty() {
+                        return Ok(None);
+                    }
+                    fragment_read_task.ranges = ranges;
+                    selected_offsets = Some(live_offsets);
+                    None
+                }
+                physical_windows::MaterializedFragmentSelection::Windowed => Some(windows),
+            }
         } else {
             None
         };
@@ -110,10 +146,26 @@ impl FragmentOpener {
                 ),
                 open
             )?;
-            fragment_read_task.ranges = FilteredReadStream::full_frag_range(
-                loaded.num_physical_rows,
-                &loaded.deletion_vector,
-            );
+            if loaded
+                .deletion_vector
+                .as_ref()
+                .is_some_and(|dv| dv.len() as u64 > physical_windows::WINDOW_ROWS)
+                && loaded.num_physical_rows <= u64::from(u32::MAX)
+            {
+                let mut selection = RowAddrTreeMap::new();
+                selection.insert_fragment(fragment.id() as u32);
+                physical_windows = Some(PhysicalReadWindows::new(
+                    Arc::new(selection),
+                    fragment.id() as u32,
+                    loaded.num_physical_rows,
+                    loaded.deletion_vector,
+                ));
+            } else {
+                fragment_read_task.ranges = FilteredReadStream::full_frag_range(
+                    loaded.num_physical_rows,
+                    &loaded.deletion_vector,
+                );
+            }
             reader
         } else {
             open.await?
@@ -759,7 +811,19 @@ impl OpenedFragmentRead {
                             let filtered =
                                 arrow_select::filter::filter_record_batch(&batch, &mask)?;
                             if drop_row_addr {
-                                Ok(filtered.drop_column(ROW_ADDR)?)
+                                if filtered.num_columns() == 1 {
+                                    Ok(RecordBatch::try_new_with_options(
+                                        Arc::new(ArrowSchema::new_with_metadata(
+                                            Vec::<arrow_schema::Field>::new(),
+                                            filtered.schema().metadata().clone(),
+                                        )),
+                                        Vec::new(),
+                                        &RecordBatchOptions::new()
+                                            .with_row_count(Some(filtered.num_rows())),
+                                    )?)
+                                } else {
+                                    Ok(filtered.drop_column(ROW_ADDR)?)
+                                }
                             } else {
                                 Ok(filtered)
                             }
