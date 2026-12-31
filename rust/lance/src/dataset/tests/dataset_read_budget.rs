@@ -6791,7 +6791,7 @@ async fn test_row_stream_wide_carried_uneven_batches_bounded() {
 
             for unordered in [false, true] {
                 let input = MemorySourceConfig::try_new_exec(
-                    &[input_batches.clone()],
+                    std::slice::from_ref(&input_batches),
                     schema.clone(),
                     None,
                 )
@@ -6880,7 +6880,7 @@ async fn test_row_stream_permuted_256mib_list_tight_memory() {
     // Non-monotonic permutation so every adjacent pair is non-contiguous (worst
     // case for `contiguous_ascending_runs` and `take_record_batch` copy check).
     let perm_keys: Vec<Option<u64>> = (0..ROWS as u64)
-        .map(|i| Some(((i * 17 + 13) % (ROWS as u64)) as u64))
+        .map(|i| Some((i * 17 + 13) % (ROWS as u64)))
         .collect();
     let perm_tags: Vec<i32> = (0..ROWS as i32).map(|i| 1000 + i).collect();
 
@@ -8510,13 +8510,13 @@ async fn test_row_stream_nested_container_dicts_share_values_across_splits() {
             .as_primitive::<Int32Type>();
         for r in 0..chunk.num_rows() {
             let orig_idx = SLICE_START + ids.value(r) as usize;
-            let expected_valid = orig_idx % 7 != 0;
+            let expected_valid = !orig_idx.is_multiple_of(7);
             assert_eq!(l.is_valid(r), expected_valid);
             assert_eq!(ll.is_valid(r), expected_valid);
             assert_eq!(m.is_valid(r), expected_valid);
             assert_eq!(fsl.is_valid(r), expected_valid);
             if expected_valid {
-                let expected_key = (orig_idx % 5 != 0).then_some((orig_idx % 4) as i32);
+                let expected_key = (!orig_idx.is_multiple_of(5)).then_some((orig_idx % 4) as i32);
                 let l_arr = l.value(r);
                 let ld = l_arr.as_dictionary::<Int32Type>();
                 assert_eq!(ld.is_valid(0).then(|| ld.keys().value(0)), expected_key);

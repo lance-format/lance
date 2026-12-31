@@ -371,8 +371,8 @@ pub(crate) fn element_materialized_bytes(array: &dyn Array, row: usize) -> usize
 enum DictTracker {
     None,
     Dict(HashSet<usize>),
-    Child(Box<DictTracker>),
-    Children(Vec<DictTracker>),
+    Child(Box<Self>),
+    Children(Vec<Self>),
 }
 
 impl DictTracker {
