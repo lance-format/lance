@@ -3189,8 +3189,9 @@ pub(crate) mod tests {
 
         /// Reading values per window returns what the per-batch reads of a take
         /// return: the newest overlay wins, deleted rows drop out, struct validity
-        /// comes from the newest overlay of any child, and a column whose base read
-        /// is skipped is built from overlays alone.
+        /// comes from the newest overlay of any child, a column whose base read
+        /// is skipped is built from overlays alone, and strings of varying length,
+        /// which a window decodes on a spawned task, come out the same.
         #[rstest]
         #[case::all(None)]
         #[case::range(Some(vec![13..587]))]
@@ -3209,6 +3210,7 @@ pub(crate) mod tests {
             let schema = Arc::new(ArrowSchema::new(vec![
                 ArrowField::new("id", DataType::Int32, true),
                 ArrowField::new("s", DataType::Struct(s_fields.clone()), true),
+                ArrowField::new("t", DataType::Utf8, true),
             ]));
             let s = StructArray::new(
                 s_fields,
@@ -3225,6 +3227,9 @@ pub(crate) mod tests {
                 vec![
                     Arc::new(Int32Array::from_iter_values(0..N as i32)),
                     Arc::new(s),
+                    Arc::new(StringArray::from_iter(
+                        (0..N).map(|row| (row % 7 != 0).then(|| format!("base-{row}"))),
+                    )),
                 ],
             )
             .unwrap();
@@ -3257,7 +3262,8 @@ pub(crate) mod tests {
             let every_third = (0..N).step_by(3).collect::<Vec<_>>();
             let middle = (100..400).collect::<Vec<_>>();
             let every_fifth = (0..N).step_by(5).collect::<Vec<_>>();
-            let overlays: [(&str, &[i32], &[u32], ArrayRef); 4] = [
+            let every_other = (0..N).step_by(2).collect::<Vec<_>>();
+            let overlays: [(&str, &[i32], &[u32], ArrayRef); 5] = [
                 (
                     "id_all",
                     &[0],
@@ -3276,6 +3282,14 @@ pub(crate) mod tests {
                     &[2],
                     &every_fifth,
                     child("a", &every_fifth, 3_000, |row| row % 10 != 0),
+                ),
+                (
+                    "t_even",
+                    &[4],
+                    &every_other,
+                    Arc::new(StringArray::from_iter(every_other.iter().map(|&row| {
+                        (row % 6 != 4).then(|| "x".repeat(row as usize % 37))
+                    }))),
                 ),
             ];
             for (name, fields, rows, values) in overlays {
@@ -3317,6 +3331,9 @@ pub(crate) mod tests {
             let taken = reader.take_as_batch(&rows, None).await.unwrap();
             assert_eq!(scanned, taken);
             assert!(col(&scanned, "id").values().iter().all(|id| *id >= 10_000));
+            let t = scanned.column_by_name("t").unwrap();
+            let t = t.as_any().downcast_ref::<StringArray>().unwrap();
+            assert!(t.iter().flatten().any(|value| value.starts_with('x')));
         }
 
         /// With an I/O buffer smaller than one batch's overlay values, every window

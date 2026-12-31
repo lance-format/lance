@@ -270,10 +270,14 @@ impl OverlayWindows {
             let winners = route_window(&ranges, &coverages);
             futures::future::try_join_all(field.overlays.iter().zip(winners).map(
                 |(overlay, offsets_in_overlay)| async move {
+                    // Every batch of the window waits on this read, and the first
+                    // to poll it is often a scan's consumer: decoding there would
+                    // hold up the batches it merges and the next window's read.
                     let values = fetch_overlay_values(
                         overlay.reader.as_ref(),
                         plan.fetch_projection.clone(),
                         &offsets_in_overlay,
+                        true,
                     )
                     .await?;
                     Ok::<_, Error>(WindowCells {

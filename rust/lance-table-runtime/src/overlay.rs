@@ -1171,6 +1171,7 @@ pub(crate) async fn merge_overlay_batch_in_windows(
                                     overlay.reader.as_ref(),
                                     plan.fetch_projection.clone(),
                                     offsets_in_overlay,
+                                    false,
                                 )
                             }),
                     )
@@ -1270,11 +1271,13 @@ pub(crate) async fn merge_overlay_batch_in_windows(
 /// Fetch one overlay's values at the given `offsets_in_overlay` (sorted, unique):
 /// the corresponding entries of its value column, as the top-level column pruned to
 /// `projection`. Returns `offsets_in_overlay.len()` rows in the same order; empty
-/// input reads nothing and returns an empty column.
+/// input reads nothing and returns an empty column. With `spawn_decode` the values
+/// are decoded on a spawned task rather than by the task that polls this future.
 async fn fetch_overlay_values(
     reader: &dyn GenericFileReader,
     projection: Arc<Schema>,
     offsets_in_overlay: &[u32],
+    spawn_decode: bool,
 ) -> Result<ArrayRef> {
     if offsets_in_overlay.is_empty() {
         return Ok(arrow_array::new_empty_array(
@@ -1291,7 +1294,13 @@ async fn fetch_overlay_values(
         .await?;
     let mut chunks: Vec<ArrayRef> = Vec::new();
     while let Some(task) = tasks.next().await {
-        let batch = task.task.await?;
+        let batch = if spawn_decode {
+            lance_core::utils::tokio::spawn(task.task)
+                .await
+                .map_err(|err| Error::wrapped(err.into()))??
+        } else {
+            task.task.await?
+        };
         chunks.push(batch.column(0).clone());
     }
     let chunk_refs: Vec<&dyn arrow_array::Array> = chunks.iter().map(|a| a.as_ref()).collect();
