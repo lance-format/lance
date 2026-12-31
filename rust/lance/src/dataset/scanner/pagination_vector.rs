@@ -793,7 +793,8 @@ impl<'a> FrontierScanContext<'a> {
             let stale_frags: Vec<Fragment> = self
                 .scanner
                 .dataset
-                .fragments()
+                .load_all_fragments()
+                .await?
                 .iter()
                 .filter(|f| physical_map.contains_key(&(f.id as u32)))
                 .cloned()
@@ -1428,7 +1429,7 @@ impl Scanner {
                         chosen_index_metric = Some(index_metric);
                         let all_segs = self.dataset.load_indices_by_name(&index.name).await?;
                         let index_segments = self.retain_relevant_index_segments(all_segs);
-                        let index_frags = self.get_indexed_frags(&index_segments);
+                        let index_frags = self.get_indexed_frags(&index_segments).await?;
                         if !index_segments.is_empty() && !index_frags.is_empty() {
                             Some((index.name.clone(), index_segments, index_metric))
                         } else {

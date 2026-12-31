@@ -1178,9 +1178,13 @@ impl Scanner {
                 &derived_columns,
             )?)?;
             let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
-            let fragment_scope = (self.scalar_index_policy == ScalarIndexPolicy::RequireFull
-                && self.fragments.is_some())
-            .then(|| self.get_fragments_as_bitmap());
+            let fragment_scope = if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && self.fragments.is_some()
+            {
+                Some(self.get_fragments_as_bitmap().await?)
+            } else {
+                None
+            };
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(
