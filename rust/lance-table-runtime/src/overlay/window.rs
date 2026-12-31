@@ -310,11 +310,14 @@ fn route_window(ranges: &[Range<u32>], coverages_newest_first: &[&RoaringBitmap]
         let mut covered = Vec::new();
         for run in runs(ranges, coverage) {
             let first = run[0].start;
-            let mut offset_in_overlay = first
+            let first_in_overlay = first
                 .checked_sub(1)
                 .map_or(0, |before| coverage.rank(before) as u32);
             let mut range = 0;
-            for offset_in_frag in coverage.range(first..run[run.len() - 1].end) {
+            for (offset_in_frag, offset_in_overlay) in coverage
+                .range(first..run[run.len() - 1].end)
+                .zip(first_in_overlay..)
+            {
                 while run[range].end <= offset_in_frag {
                     range += 1;
                 }
@@ -326,7 +329,6 @@ fn route_window(ranges: &[Range<u32>], coverages_newest_first: &[&RoaringBitmap]
                         covered.push(offset_in_frag);
                     }
                 }
-                offset_in_overlay += 1;
             }
         }
         unclaimed -= offsets.len() as u64;
