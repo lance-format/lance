@@ -26,6 +26,7 @@
 //! pages have no id order.
 
 use std::cmp::Ordering;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
 use std::ops::{Bound, Range};
 use std::sync::{Arc, OnceLock};
@@ -49,13 +50,14 @@ use tracing::debug;
 
 use crate::metrics::reserve_index_load;
 
+use super::result_cache::QueryResultKey;
 use super::{
-    BTreeIndex, BTreeLookup, LazyIndexReader, Matches, OrderableScalarValue, PageQuery,
-    partition_point,
+    BTreeIndex, BTreeLookup, BTreePageKey, LazyIndexReader, Matches, OrderableScalarValue,
+    PageQuery, partition_point,
 };
 use crate::metrics::{MetricsCollector, NoOpMetricsCollector};
 use crate::scalar::registry::VALUE_COLUMN_NAME;
-use crate::scalar::{AnyQuery, SargableQuery, compute_next_prefix};
+use crate::scalar::{AnyQuery, SargableQuery, SearchOptions, compute_next_prefix};
 
 const READ_AHEAD_PAGES: usize = 2;
 
@@ -113,7 +115,246 @@ impl OrderedScalarIndex for BTreeIndex {
     }
 }
 
+/// Directory-only cost and coverage summary for a B-tree scalar predicate.
+///
+/// Computed solely from the resident page lookup directory (plus a non-mutating
+/// residency check against the query-result cache) without reading index data
+/// pages. Used as a cost-model input only; never determines row membership.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BTreeFilterCost {
+    /// Total pages in this B-tree segment's page lookup directory.
+    pub total_pages: usize,
+    /// Candidate pages that can contain matching rows (upper bound on matched
+    /// pages, including partial boundary pages).
+    pub matched_pages: usize,
+    /// Pages wholly covered by the predicate with no non-matching rows
+    /// (conservative lower bound on matching pages).
+    pub covered_pages: usize,
+    /// Matched pages that are not avoided by a resident query-result cache
+    /// entry. Zero when a cached result can be reused directly.
+    pub uncached_pages: usize,
+    /// Estimated matched pages not yet resident in the per-page B-tree cache
+    /// (`BTreePageKey`), inferred without I/O or cache admission via uniform
+    /// sampling over matched page IDs. Zero when a cached query result or warm
+    /// page cache already covers the predicate.
+    pub uncached_io_pages: usize,
+    /// Nominal number of rows per page (`batch_size`) recorded for this segment.
+    pub page_rows: u64,
+}
+
+enum MatchedPageIds {
+    RowRange(Range<usize>),
+    Ids(Vec<u32>),
+}
+
+const PAGE_CACHE_SAMPLE_COUNT: usize = 16;
+
 impl BTreeIndex {
+    /// Estimate the page work and selectivity bounds of `query` on this segment
+    /// using only the resident page directory and a non-mutating cache check.
+    ///
+    /// A resident query-result cache hit reports `uncached_pages = 0` while
+    /// preserving `total_pages`, `matched_pages`, and `covered_pages` so
+    /// callers can still inspect selectivity.
+    ///
+    /// ```
+    /// # use lance_index::scalar::{SargableQuery, SearchOptions};
+    /// # use lance_index::scalar::btree::{BTreeFilterCost, BTreeIndex};
+    /// # async fn example(index: &BTreeIndex) -> lance_core::Result<BTreeFilterCost> {
+    /// let query = SargableQuery::Equals(7_i64.into());
+    /// index.estimate_filter_cost(&query, SearchOptions::default().with_track_nulls(false)).await
+    /// # }
+    /// ```
+    pub async fn estimate_filter_cost(
+        &self,
+        query: &SargableQuery,
+        options: SearchOptions,
+    ) -> Result<BTreeFilterCost> {
+        let total_pages = self.page_lookup.batch.num_rows();
+        if total_pages == 0 {
+            return Ok(BTreeFilterCost {
+                page_rows: self.batch_size,
+                ..Default::default()
+            });
+        }
+
+        let normalized = strings_in_key_type(query, &self.data_type)?;
+        let (matched_pages, covered_pages, matched_ids) =
+            self.estimate_page_counts(&normalized, options)?;
+
+        let mut uncached_pages = matched_pages;
+        if self.can_cache_result(matched_pages)
+            && self.index_cache.capacity_bytes().unwrap_or(0) > 0
+            && let Some(selector) = QueryResultKey::new(&self.result_cache.identity, query, options)
+            && self.index_cache.peek_resident_with_key(&selector).await
+        {
+            uncached_pages = 0;
+        }
+
+        let uncached_io_pages = if uncached_pages == 0 || matched_pages == 0 {
+            0
+        } else if !self.cache_enabled() {
+            matched_pages
+        } else {
+            self.estimate_uncached_io_pages(matched_pages, &matched_ids)
+                .await?
+        };
+
+        Ok(BTreeFilterCost {
+            total_pages,
+            matched_pages,
+            covered_pages,
+            uncached_pages,
+            uncached_io_pages,
+            page_rows: self.batch_size,
+        })
+    }
+
+    /// Record a speculative remote probe for `query` when `total_uncached_pages`
+    /// of matched B-tree pages fit inside `index_cache` (`<= capacity / 2`),
+    /// returning `true` when the same filter was already probed recently so the
+    /// caller can warm the in-memory page cache once instead of paying repeated
+    /// remote `Take` round-trips.
+    pub fn should_warm_remote_page_cache(
+        &self,
+        query: &SargableQuery,
+        options: SearchOptions,
+        total_uncached_pages: usize,
+    ) -> bool {
+        let Some(capacity) = self.index_cache.capacity_bytes() else {
+            return false;
+        };
+        if capacity == 0 || total_uncached_pages == 0 {
+            return false;
+        }
+        // Conservative per-page in-memory footprint (keys + u64 ids + FlatIndex metadata).
+        let estimated_page_bytes = self.batch_size.saturating_mul(16).saturating_add(2048);
+        let estimated_total = (total_uncached_pages as u64).saturating_mul(estimated_page_bytes);
+        if estimated_total > (capacity / 2) as u64 {
+            return false;
+        }
+        let mut hasher = DefaultHasher::new();
+        options.track_nulls().hash(&mut hasher);
+        format!("{query:?}").hash(&mut hasher);
+        self.result_cache.note_remote_probe(hasher.finish())
+    }
+
+    async fn estimate_uncached_io_pages(
+        &self,
+        matched_pages: usize,
+        matched_ids: &MatchedPageIds,
+    ) -> Result<usize> {
+        let sample_count = matched_pages.min(PAGE_CACHE_SAMPLE_COUNT);
+        let page_numbers = match matched_ids {
+            MatchedPageIds::RowRange(_) => Some(self.page_lookup.page_numbers()?),
+            MatchedPageIds::Ids(_) => None,
+        };
+        let mut missing = 0_usize;
+        for i in 0..sample_count {
+            let offset = if sample_count <= 1 {
+                0
+            } else {
+                i * (matched_pages - 1) / (sample_count - 1)
+            };
+            let page_number = match matched_ids {
+                MatchedPageIds::RowRange(rows) => page_numbers
+                    .as_ref()
+                    .expect("loaded above")
+                    .value(rows.start + offset),
+                MatchedPageIds::Ids(ids) => ids[offset],
+            };
+            if !self
+                .index_cache
+                .peek_resident_with_key(&BTreePageKey { page_number })
+                .await
+            {
+                missing += 1;
+            }
+        }
+        Ok((matched_pages * missing).div_ceil(sample_count))
+    }
+
+    fn estimate_page_counts(
+        &self,
+        query: &SargableQuery,
+        options: SearchOptions,
+    ) -> Result<(usize, usize, MatchedPageIds)> {
+        let total_pages = self.page_lookup.batch.num_rows();
+        let all_pages_include_nulls = matches!(
+            query,
+            SargableQuery::Range(Bound::Unbounded, Bound::Unbounded)
+        );
+        if all_pages_include_nulls {
+            return Ok((
+                total_pages,
+                total_pages,
+                MatchedPageIds::RowRange(0..total_pages),
+            ));
+        }
+
+        // Fast O(log P) zero-allocation path on ordered directories when 3VL
+        // null tracking is off and float signed-zero normalization is unneeded.
+        if !options.track_nulls()
+            && !super::matching::is_plain_float_type(&self.data_type)
+            && let Ok(lookup) = check_page_order(&self.page_lookup, &NoOpMetricsCollector)
+        {
+            let fast = match query {
+                SargableQuery::Equals(value)
+                    if !value.is_null() && value.data_type() == self.data_type =>
+                {
+                    let bound = Bound::Included(value);
+                    Some(ValuePages::between(lookup, bound, bound)?)
+                }
+                SargableQuery::Range(start, end)
+                    if !is_null_bound(start)
+                        && !is_null_bound(end)
+                        && bound_matches_type(start, &self.data_type)
+                        && bound_matches_type(end, &self.data_type) =>
+                {
+                    Some(ValuePages::between(lookup, start.as_ref(), end.as_ref())?)
+                }
+                SargableQuery::LikePrefix(
+                    prefix @ (ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text))),
+                ) if prefix.data_type() == self.data_type => {
+                    let key = |text: String| match prefix {
+                        ScalarValue::LargeUtf8(_) => ScalarValue::LargeUtf8(Some(text)),
+                        _ => ScalarValue::Utf8(Some(text)),
+                    };
+                    let start = key(text.clone());
+                    let end = compute_next_prefix(text).map(key);
+                    Some(ValuePages::between(
+                        lookup,
+                        Bound::Included(&start),
+                        end.as_ref().map_or(Bound::Unbounded, Bound::Excluded),
+                    )?)
+                }
+                _ => None,
+            };
+            if let Some(ValuePages::Rows { rows, covered }) = fast {
+                let mut covered_count = covered.len();
+                // Pre-0.25.2 indices can store NULLs alongside values in the
+                // first non-all-null page. Exclude that boundary page from the
+                // conservative covered count if it carries nulls.
+                if covered_count > 0 && !self.page_lookup.null_pages.is_empty() {
+                    let first_pid = self.page_lookup.page_numbers()?.value(covered.start);
+                    if !self.page_lookup.page_has_no_nulls(first_pid) {
+                        covered_count -= 1;
+                    }
+                }
+                return Ok((rows.len(), covered_count, MatchedPageIds::RowRange(rows)));
+            }
+        }
+
+        let pages = self.matching_pages(query, options)?;
+        let matched = pages.len();
+        let covered = pages
+            .iter()
+            .filter(|m| matches!(m, Matches::All(pid) if self.page_lookup.page_has_no_nulls(*pid)))
+            .count();
+        let ids = pages.iter().map(PageQuery::page_id).collect();
+        Ok((matched, covered, MatchedPageIds::Ids(ids)))
+    }
+
     /// Upper bound on the number of indexed rows sharing a key, including NULL.
     /// Uses the cached page directory without reading index data pages.
     /// Returns `None` when a legacy range index has several page files and its
@@ -419,6 +660,13 @@ impl RowSelection {
 
 fn is_null_bound(bound: &Bound<ScalarValue>) -> bool {
     matches!(bound, Bound::Included(value) | Bound::Excluded(value) if value.is_null())
+}
+
+fn bound_matches_type(bound: &Bound<ScalarValue>, data_type: &DataType) -> bool {
+    match bound {
+        Bound::Included(value) | Bound::Excluded(value) => value.data_type() == *data_type,
+        Bound::Unbounded => true,
+    }
 }
 
 fn cast_string_to_key_type(value: &ScalarValue, key_type: &DataType) -> Result<ScalarValue> {
@@ -731,13 +979,16 @@ mod tests {
         BTREE_PAGES_NAME, BTreeIndex, Matches, OrderableScalarValue, PageQuery,
         merge_metadata_files, part_lookup_file_path, part_page_data_file_path, train_btree_index,
     };
-    use super::{READ_AHEAD_PAGES, RowSelection, ValuePages, check_page_order};
+    use super::{BTreeFilterCost, READ_AHEAD_PAGES, RowSelection, ValuePages, check_page_order};
     use crate::frag_reuse::{FragReuseIndex, FragReuseIndexDetails, FragReuseIndexHandle};
     use crate::metrics::{LocalMetricsCollector, MetricsCollector, NoOpMetricsCollector};
     use crate::progress::noop_progress;
     use crate::scalar::lance_format::LanceIndexStore;
     use crate::scalar::registry::VALUE_COLUMN_NAME;
-    use crate::scalar::{AnyQuery, FullTextSearchQuery, IndexStore, SargableQuery, ScalarIndex};
+    use crate::scalar::{
+        AnyQuery, FullTextSearchQuery, IndexStore, SargableQuery, ScalarIndex, SearchOptions,
+    };
+    use lance_select::RowSetOps;
 
     type Row = (Option<i32>, u64);
 
@@ -814,6 +1065,80 @@ mod tests {
             .collect::<Vec<_>>();
         let (index, _dir) = build_index(&rows, 4).await;
         assert_eq!(index.max_equal_key_rows().unwrap(), Some(expected_bound));
+    }
+
+    #[tokio::test]
+    async fn test_estimate_filter_cost_and_broad_ids_only_cache_behavior() {
+        // Page 0: [6, 7], pages 1..=128: [7, 7], page 129: [7, 8] -> 130 pages total.
+        let mut rows = vec![(Some(6), 0)];
+        rows.extend((1..259).map(|row| (Some(7), row)));
+        rows.push((Some(8), 259));
+        let (store, _dir) = train(&rows, 2).await;
+        let cache = LanceCache::with_capacity(32 * 1024 * 1024);
+        let index = BTreeIndex::load(store, None, &cache, true).await.unwrap();
+        let no_nulls = SearchOptions::default().with_track_nulls(false);
+
+        let eq_7 = SargableQuery::Equals(ScalarValue::from(7_i32));
+        let cost = index.estimate_filter_cost(&eq_7, no_nulls).await.unwrap();
+        assert_eq!(
+            cost,
+            BTreeFilterCost {
+                total_pages: 130,
+                matched_pages: 130,
+                covered_pages: 128,
+                uncached_pages: 130,
+                uncached_io_pages: 130,
+                page_rows: 2,
+            }
+        );
+
+        // Absent key matches zero pages.
+        let eq_9 = SargableQuery::Equals(ScalarValue::from(9_i32));
+        let absent = index.estimate_filter_cost(&eq_9, no_nulls).await.unwrap();
+        assert_eq!(absent.matched_pages, 0);
+        assert_eq!(absent.covered_pages, 0);
+        assert_eq!(absent.uncached_pages, 0);
+
+        // Range [6, 7] covers pages 0..=128 (129 covered) and touches page 129.
+        let range = SargableQuery::Range(
+            Bound::Included(ScalarValue::from(6_i32)),
+            Bound::Included(ScalarValue::from(7_i32)),
+        );
+        let range_cost = index.estimate_filter_cost(&range, no_nulls).await.unwrap();
+        assert_eq!(range_cost.matched_pages, 130);
+        assert_eq!(range_cost.covered_pages, 129);
+        assert_eq!(range_cost.uncached_pages, 130);
+
+        // IsIn checks each key independently, so boundary page 129 ([7, 8]) is
+        // Matches::Some while the 128 pure-[7, 7] pages remain Matches::All.
+        let is_in = SargableQuery::IsIn(Arc::new(Int32Array::from(vec![7, 8])));
+        let in_cost = index.estimate_filter_cost(&is_in, no_nulls).await.unwrap();
+        assert_eq!(in_cost.matched_pages, 130);
+        assert_eq!(in_cost.covered_pages, 128);
+
+        // Verify two-hit ResultCache admission without probe pollution: the
+        // first search populates the per-page cache (`uncached_io_pages = 0`)
+        // and warms the ResultCache admission slot (`uncached_pages = 130`),
+        // and the second admits the result (`uncached_pages = 0`).
+        for expected_uncached in [130, 0] {
+            let res = index
+                .search_with_options(&eq_7, no_nulls, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            assert_eq!(res.row_addrs().true_rows().len(), Some(258));
+            let after = index.estimate_filter_cost(&eq_7, no_nulls).await.unwrap();
+            assert_eq!(after.uncached_pages, expected_uncached);
+            assert_eq!(after.uncached_io_pages, 0);
+            assert_eq!(after.covered_pages, 128);
+        }
+
+        // Verify 2-hit ski-rental remote-probe warming tracker: returns false
+        // on the first probe and true on the second when pages fit in cache,
+        // and never triggers when pages exceed the cache-share budget.
+        let eq_6 = SargableQuery::Equals(ScalarValue::from(6_i32));
+        assert!(!index.should_warm_remote_page_cache(&eq_6, no_nulls, 130));
+        assert!(index.should_warm_remote_page_cache(&eq_6, no_nulls, 130));
+        assert!(!index.should_warm_remote_page_cache(&eq_6, no_nulls, 100_000));
     }
 
     #[tokio::test]

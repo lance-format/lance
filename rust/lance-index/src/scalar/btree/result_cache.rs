@@ -35,6 +35,11 @@ const RECENT_FILTER_SLOTS: usize = 64;
 pub(super) struct ResultCacheState {
     pub(super) identity: Arc<()>,
     recent_filters: [AtomicU64; RECENT_FILTER_SLOTS],
+    /// Separate 2-hit tracker for speculative remote probes on broad filters
+    /// whose matched pages fit inside `index_cache`, enabling a 2-competitive
+    /// ski-rental transition from probing (first query) to warming the page
+    /// cache (repeated query) without perturbing `ResultCache` admission.
+    recent_remote_probes: [AtomicU64; RECENT_FILTER_SLOTS],
 }
 
 impl Default for ResultCacheState {
@@ -42,6 +47,7 @@ impl Default for ResultCacheState {
         Self {
             identity: Arc::new(()),
             recent_filters: std::array::from_fn(|_| AtomicU64::new(0)),
+            recent_remote_probes: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 }
@@ -62,6 +68,14 @@ impl ResultCacheState {
         let slot = (fingerprint as usize) % RECENT_FILTER_SLOTS;
         let marker = fingerprint | 1; // Zero denotes a slot that has never been written.
         self.recent_filters[slot].swap(marker, Ordering::Relaxed) == marker
+    }
+
+    /// Record a speculative remote probe fingerprint, returning `true` if the
+    /// same fingerprint was already recorded recently.
+    pub(super) fn note_remote_probe(&self, fingerprint: u64) -> bool {
+        let slot = (fingerprint as usize) % RECENT_FILTER_SLOTS;
+        let marker = fingerprint | 1;
+        self.recent_remote_probes[slot].swap(marker, Ordering::Relaxed) == marker
     }
 }
 
