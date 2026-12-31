@@ -123,30 +123,31 @@ pub(crate) fn legacy_row_id_coverage_requires_verification(index: &IndexMetadata
 /// Zero-I/O manifest-only check for whether a legacy row-ID segment has any
 /// claimed fragment that cannot be proven clean from inline version metadata
 /// alone. Used by `ScalarIndexPlanning::MetadataOnly` and metadata-only stats.
-pub(crate) fn legacy_row_id_has_suspect_fragments(
+pub(crate) async fn legacy_row_id_has_suspect_fragments(
     dataset: &Dataset,
     index: &IndexMetadata,
-) -> bool {
+) -> Result<bool> {
     if !dataset.manifest.uses_stable_row_ids()
         || !legacy_row_id_coverage_requires_verification(index)
     {
-        return false;
+        return Ok(false);
     }
-    let Some(claimed) = index.effective_fragment_bitmap(dataset.fragment_bitmap()) else {
-        return false;
+    let live = dataset.load_fragment_bitmap().await?;
+    let Some(claimed) = index.effective_fragment_bitmap(&live) else {
+        return Ok(false);
     };
     if claimed.is_empty() {
-        return false;
+        return Ok(false);
     }
     let Some(build_version) = local_build_version(dataset, index) else {
-        return true;
+        return Ok(true);
     };
-    let fragments = dataset.fragments();
-    claimed.iter().any(|id| {
+    let fragments = dataset.load_all_fragments().await?;
+    Ok(claimed.iter().any(|id| {
         fragments
             .binary_search_by_key(&u64::from(id), |fragment| fragment.id)
             .is_ok_and(|pos| !fragment_is_clean_at_watermark(&fragments[pos], build_version))
-    })
+    }))
 }
 
 impl Dataset {
@@ -1143,10 +1144,10 @@ fn collect_stale_offsets(
     (stale, confirmed_damaged_offsets)
 }
 
-fn extract_predecessor_source_fragment_ids(
+async fn extract_predecessor_source_fragment_ids(
     operation: &Operation,
     prev: &Dataset,
-) -> Option<Vec<u32>> {
+) -> Result<Option<Vec<u32>>> {
     match operation {
         Operation::Update {
             update_mode: None | Some(UpdateMode::RewriteRows),
@@ -1155,7 +1156,7 @@ fn extract_predecessor_source_fragment_ids(
             ..
         } => {
             let ids = rewrite_rows_source_fragment_ids(removed_fragment_ids, updated_fragments);
-            (!ids.is_empty()).then_some(ids)
+            Ok((!ids.is_empty()).then_some(ids))
         }
         Operation::Update {
             update_mode: Some(UpdateMode::RewriteColumns),
@@ -1164,7 +1165,7 @@ fn extract_predecessor_source_fragment_ids(
             ..
         } => {
             if !new_fragments.is_empty() || updated_fragments.is_empty() {
-                return None;
+                return Ok(None);
             }
             let mut seen = HashSet::with_capacity(updated_fragments.len());
             let ids: Vec<u32> = updated_fragments
@@ -1172,13 +1173,15 @@ fn extract_predecessor_source_fragment_ids(
                 .map(|frag| frag.id as u32)
                 .filter(|id| seen.insert(*id))
                 .collect();
-            (!ids.is_empty()).then_some(ids)
+            Ok((!ids.is_empty()).then_some(ids))
         }
         Operation::Merge { fragments, .. } => {
             let mut seen = HashSet::new();
             let mut ids = Vec::new();
-            for next_frag in fragments {
-                let Some(prev_frag) = prev.find_fragment(next_frag.id) else {
+            let prev_ids: Vec<u64> = fragments.iter().map(|frag| frag.id).collect();
+            let prev_frags = prev.load_fragments(&prev_ids).await?;
+            for (next_frag, prev_frag) in fragments.iter().zip(prev_frags) {
+                let Some(prev_frag) = prev_frag else {
                     continue;
                 };
                 if (prev_frag.files != next_frag.files
@@ -1189,7 +1192,7 @@ fn extract_predecessor_source_fragment_ids(
                     ids.push(next_frag.id as u32);
                 }
             }
-            (!ids.is_empty()).then_some(ids)
+            Ok((!ids.is_empty()).then_some(ids))
         }
         Operation::DataOverlay { groups } => {
             let mut seen = HashSet::with_capacity(groups.len());
@@ -1198,23 +1201,26 @@ fn extract_predecessor_source_fragment_ids(
                 .map(|group| group.fragment_id as u32)
                 .filter(|id| seen.insert(*id))
                 .collect();
-            (!ids.is_empty()).then_some(ids)
+            Ok((!ids.is_empty()).then_some(ids))
         }
         Operation::CompositeOperation(composite) => {
             let mut seen = HashSet::new();
             let mut ids = Vec::new();
             for action in composite.iter_actions() {
                 let Action::AddOverlays(add) = action else {
-                    return None;
+                    return Ok(None);
                 };
-                let frag_id = add.fragment().committed()? as u32;
+                let Some(frag_id) = add.fragment().committed() else {
+                    return Ok(None);
+                };
+                let frag_id = frag_id as u32;
                 if seen.insert(frag_id) {
                     ids.push(frag_id);
                 }
             }
-            (!ids.is_empty()).then_some(ids)
+            Ok((!ids.is_empty()).then_some(ids))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -1275,23 +1281,28 @@ fn prove_safe_update_from_predecessor<'a>(
             failed_versions.insert(u_ver);
             return Ok(false);
         };
-        let Some(source_ids) = extract_predecessor_source_fragment_ids(&tx.operation, &prev) else {
+        let Some(source_ids) =
+            extract_predecessor_source_fragment_ids(&tx.operation, &prev).await?
+        else {
             failed_versions.insert(u_ver);
             return Ok(false);
         };
 
         let prev_indices = prev.load_indices().await?;
+        let prev_bitmap = prev.load_fragment_bitmap().await?;
         let Some(prev_coverage) = prev_indices
             .iter()
             .find(|idx| idx.uuid == segment.uuid)
-            .and_then(|idx| idx.effective_fragment_bitmap(prev.fragment_bitmap()))
+            .and_then(|idx| idx.effective_fragment_bitmap(prev_bitmap.as_ref()))
         else {
             failed_versions.insert(u_ver);
             return Ok(false);
         };
 
         let mut dep_versions = Vec::new();
-        for &src_id in &source_ids {
+        let src_ids_u64: Vec<u64> = source_ids.iter().copied().map(u64::from).collect();
+        let prev_frags = prev.load_fragments(&src_ids_u64).await?;
+        for (&src_id, prev_frag) in source_ids.iter().zip(prev_frags) {
             if !prev_coverage.contains(src_id) {
                 failed_versions.insert(u_ver);
                 return Ok(false);
@@ -1306,7 +1317,7 @@ fn prove_safe_update_from_predecessor<'a>(
                     return Ok(false);
                 }
             }
-            let Some(prev_frag) = prev.find_fragment(u64::from(src_id)) else {
+            let Some(prev_frag) = prev_frag else {
                 failed_versions.insert(u_ver);
                 return Ok(false);
             };

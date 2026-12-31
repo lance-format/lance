@@ -428,6 +428,7 @@ impl MergeInsertJob {
             .iter()
             .map(|(column, _)| format_field_path(&[column.as_str()]))
             .collect::<Vec<_>>();
+        let fragments = self.dataset.load_all_fragments().await?;
         IndexVisibility::for_scalar_indices(
             self.dataset.clone(),
             &indexed_keys
@@ -435,7 +436,7 @@ impl MergeInsertJob {
                 .zip(&paths)
                 .map(|((_, index), path)| (path.as_str(), index.name.as_str()))
                 .collect::<Vec<_>>(),
-            self.dataset.fragments().as_slice(),
+            fragments.as_slice(),
             None,
         )
         .await
@@ -712,7 +713,7 @@ impl MergeInsertJob {
         //      so it gets the same I/O and batch budget as the plan path's scan.
         let unindexed_fragments = self.unindexed_fragments_for_keys(&indexed_keys).await?;
         if !unindexed_fragments.is_empty() || !overlay_stale_rows.is_empty() {
-            let scan_budget = TargetScanBudget::new(self);
+            let scan_budget = TargetScanBudget::new(self).await?;
             let mut builder = self.dataset.scan();
             if add_row_addr {
                 builder.with_row_address();
@@ -1407,7 +1408,8 @@ impl MergeInsertJob {
             BuildPlan::Source {
                 fallback_to_target: false,
             },
-        );
+        )
+        .await?;
         let use_index_join = matches!(route.join_strategy, PlanJoinStrategy::Index { .. });
         // External readers can hold the only read overdraft under another query
         // while the join waits for a cold index read or the uncovered scan.
@@ -1499,7 +1501,7 @@ impl MergeInsertJob {
             }
             BuildSideChoice::Target => {
                 let build_plan = BuildPlan::Target { pinned: true };
-                let budget = MergeBudget::new(&self, build_plan);
+                let budget = MergeBudget::new(&self, build_plan).await?;
                 let logical_plan = self.merge_logical_plan(&inputs, &budget).await?;
                 let logical_plan = self
                     .prepare_streaming_source(
@@ -1525,7 +1527,9 @@ impl MergeInsertJob {
                         prepared_source,
                     )
                     .await?;
-                let target_bytes = self.target_build_bytes(&source_plan, &inputs.target);
+                let target_bytes = self
+                    .target_build_bytes(&source_plan, &inputs.target)
+                    .await?;
                 let source_bytes = in_memory_build_bytes(&inputs.source).await;
                 let build_plan = choose_build_side(
                     target_bytes,
@@ -1536,7 +1540,7 @@ impl MergeInsertJob {
                 match build_plan {
                     BuildPlan::Source { .. } => (source_budget, source_plan, build_plan),
                     BuildPlan::Target { .. } => {
-                        let budget = MergeBudget::new(&self, build_plan);
+                        let budget = MergeBudget::new(&self, build_plan).await?;
                         let logical_plan = self.merge_logical_plan(&inputs, &budget).await?;
                         (budget, logical_plan, build_plan)
                     }
@@ -1765,24 +1769,34 @@ impl MergeInsertJob {
     /// Estimated peak bytes of a hash-join build over the target, or `None`
     /// when the optimized `plan` projects a variable-width target column (or a
     /// fragment lacks a row count), whose size cannot be known before reading.
-    fn target_build_bytes(
+    async fn target_build_bytes(
         &self,
         plan: &LogicalPlan,
         target: &Arc<dyn TableProvider>,
-    ) -> Option<u64> {
-        let projected = projected_scan_schema(plan, target)?;
-        let row_bytes = projected
+    ) -> Result<Option<u64>> {
+        let Some(projected) = projected_scan_schema(plan, target) else {
+            return Ok(None);
+        };
+        let Some(row_bytes) = projected
             .fields()
             .iter()
             .map(|field| fixed_width_bytes(field.data_type()))
-            .sum::<Option<u64>>()?;
-        let rows = self
-            .dataset
-            .fragments()
+            .sum::<Option<u64>>()
+        else {
+            return Ok(None);
+        };
+        let fragments = self.dataset.load_all_fragments().await?;
+        let Some(rows) = fragments
             .iter()
             .map(|fragment| fragment.num_rows().map(|rows| rows as u64))
-            .sum::<Option<u64>>()?;
-        Some(hash_join_build_bytes(rows, rows.saturating_mul(row_bytes)))
+            .sum::<Option<u64>>()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(hash_join_build_bytes(
+            rows,
+            rows.saturating_mul(row_bytes),
+        )))
     }
 
     /// Plans and runs one v2 attempt, retrying once with the target as the
@@ -1958,7 +1972,8 @@ impl MergeInsertJob {
 
         let target_rows: usize = self
             .dataset
-            .fragments()
+            .load_all_fragments()
+            .await?
             .iter()
             .filter_map(Fragment::num_rows)
             .sum();
@@ -3363,13 +3378,13 @@ struct MergeBudget {
 }
 
 impl MergeBudget {
-    fn new(job: &MergeInsertJob, build_plan: BuildPlan) -> Self {
-        Self {
+    async fn new(job: &MergeInsertJob, build_plan: BuildPlan) -> Result<Self> {
+        Ok(Self {
             session_ctx: merge_session_context(job, None, !build_plan.pinned()),
-            scan: TargetScanBudget::new(job),
+            scan: TargetScanBudget::new(job).await?,
             build_bytes: job.spill_execution_options.mem_pool_size() / 2,
             build_side: build_plan.build_side(),
-        }
+        })
     }
 }
 
@@ -3386,7 +3401,7 @@ struct TargetScanBudget {
 }
 
 impl TargetScanBudget {
-    fn new(job: &MergeInsertJob) -> Self {
+    async fn new(job: &MergeInsertJob) -> Result<Self> {
         let decode_fan_out = get_num_compute_intensive_cpus()
             .min(
                 job.spill_session_context
@@ -3398,15 +3413,15 @@ impl TargetScanBudget {
         let scan_bytes = scan_io_bytes(pool_bytes, *DEFAULT_IO_BUFFER_SIZE);
         // A second cap under a read limit would only throttle the scan again;
         // batches that leave the scan are outside that limit, so keep `batch_rows`.
-        Self {
+        Ok(Self {
             io_bytes: job
                 .dataset
                 .session
                 .read_budget()
                 .is_none()
                 .then_some(scan_bytes),
-            batch_rows: target_scan_batch_rows(&job.dataset, scan_bytes / decode_fan_out),
-        }
+            batch_rows: target_scan_batch_rows(&job.dataset, scan_bytes / decode_fan_out).await?,
+        })
     }
 }
 
@@ -3618,9 +3633,9 @@ fn is_hash_join_resource_exhausted(error: &Error) -> bool {
 
 /// Total rows and on-disk bytes of the target's data files, if every fragment
 /// records both.
-fn target_scan_size(dataset: &Dataset) -> Option<(u64, u64)> {
-    dataset
-        .fragments()
+async fn target_scan_size(dataset: &Dataset) -> Result<Option<(u64, u64)>> {
+    let fragments = dataset.load_all_fragments().await?;
+    Ok(fragments
         .iter()
         .try_fold((0u64, 0u64), |(rows, bytes), fragment| {
             let file_bytes = fragment
@@ -3632,19 +3647,21 @@ fn target_scan_size(dataset: &Dataset) -> Option<(u64, u64)> {
                 rows.checked_add(fragment.physical_rows? as u64)?,
                 bytes.checked_add(file_bytes)?,
             ))
-        })
+        }))
 }
 
 /// Rows per target batch so a decoded batch is about `batch_bytes`, from the
 /// fragments' on-disk bytes per row. `None` keeps the scanner's default: rows
 /// are narrow enough for it, or a fragment lacks row counts or file sizes.
-fn target_scan_batch_rows(dataset: &Dataset, batch_bytes: u64) -> Option<usize> {
-    let (rows, bytes) = target_scan_size(dataset)?;
+async fn target_scan_batch_rows(dataset: &Dataset, batch_bytes: u64) -> Result<Option<usize>> {
+    let Some((rows, bytes)) = target_scan_size(dataset).await? else {
+        return Ok(None);
+    };
     if rows == 0 {
-        return None;
+        return Ok(None);
     }
     let batch_rows = batch_bytes / bytes.div_ceil(rows).max(1);
-    (batch_rows < BATCH_SIZE_FALLBACK as u64).then(|| batch_rows.max(1) as usize)
+    Ok((batch_rows < BATCH_SIZE_FALLBACK as u64).then(|| batch_rows.max(1) as usize))
 }
 
 pub(super) fn merge_insert_execution_options() -> LanceExecutionOptions {
