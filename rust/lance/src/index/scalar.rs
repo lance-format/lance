@@ -2152,7 +2152,7 @@ pub struct AdmittedFtsSnapshot<'a> {
     dataset: &'a Dataset,
     memory: Arc<FtsSearchMemory>,
     indices: lance_table_runtime::AdmittedIndexSection,
-    live_fragments: roaring::RoaringBitmap,
+    live_fragments: Cow<'a, roaring::RoaringBitmap>,
 }
 
 /// The complete selected segment roster for one column of a pinned snapshot.
@@ -2283,7 +2283,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             dataset,
             memory,
             indices: section,
-            live_fragments: live_fragments.into_owned(),
+            live_fragments,
         })
     }
 
