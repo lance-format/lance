@@ -92,7 +92,7 @@ use lance_io::stream::RecordBatchStream;
 // Re-exported so callers of `Scanner::with_row_id_prefilter` can name the mask
 // type without depending on `lance-select` directly.
 pub use super::fragment_slice::FragmentSlice;
-pub use lance_select::{RowAddrMask, RowAddrTreeMap};
+pub use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::{Fragment, IndexMetadata};
 use prost::Message;
 use roaring::RoaringBitmap;

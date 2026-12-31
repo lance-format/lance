@@ -66,7 +66,7 @@ use pyo3::exceptions::PyIOError;
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyAnyMethods, PyCapsule};
-use scanner::{PyFullTextQuery, PySearchFilter, ScanStatistics};
+use scanner::{PyFullTextQuery, PyRowAddrMask, PySearchFilter, ScanStatistics};
 use session::Session;
 use std::ptr::NonNull;
 
@@ -361,6 +361,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<bitmap::PyBitmapIter>()?;
     m.add_class::<PyInsertedRowsFilter>()?;
     m.add_class::<PyFullTextQuery>()?;
+    m.add_class::<PyRowAddrMask>()?;
     m.add_class::<PySearchFilter>()?;
     m.add_class::<namespace::PyDirectoryNamespace>()?;
     m.add_class::<namespace::PyRestNamespace>()?;

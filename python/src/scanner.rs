@@ -25,18 +25,19 @@ use arrow::compute::take;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::*;
 use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use arrow_array::{
     RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray, UInt64Array, make_array,
 };
 use arrow_data::ArrayData;
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, DataType};
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::scanner::{
     AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice, IndexSplitPolicy,
     LateMaterialization, MetadataExecutionError, MetadataRequest, PageRequest, PaginationError,
-    PartialScanOptions, QueryFilter, QueryMetadata, RowAddrTreeMap, SplitOptions, TrackTotalHits,
-    scan_partial_state_with_options,
+    PartialScanOptions, QueryFilter, QueryMetadata, RowAddrMask, RowAddrTreeMap, RowSetOps,
+    SplitOptions, TrackTotalHits, scan_partial_state_with_options,
 };
 use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
@@ -51,8 +52,11 @@ use lance_index::vector::{
 };
 use lance_io::stream::{RecordBatchStream, reader_to_stream};
 use lance_linalg::distance::MetricType;
-use pyo3::exceptions::{PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{
+    PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::pyclass;
 use pyo3::types::{PyBytes, PyDict};
 use pyo3::{import_exception, intern};
@@ -686,6 +690,324 @@ pub fn scan_partial_state(
     Ok(PyArrowType(Box::new(LanceReader::from_stream(
         result.infer_error()?,
     ))))
+}
+
+/// Pre-parsed, immutable external row-address prefilter mask backed by
+/// `Arc<RowAddrMask>`.
+///
+/// Passing a `RowAddrMask` to `scanner(row_addr_allowlist=...)` or
+/// `scanner(row_addr_blocklist=...)` shares the underlying roaring treemap via
+/// `Arc::clone` with zero byte copies and zero per-query deserialization.
+///
+/// Examples
+/// --------
+/// >>> import lance, pyarrow as pa
+/// >>> mask = lance.RowAddrMask.from_arrow(pa.array([0, 2, 4], type=pa.uint64()))
+/// >>> mask.selected(2), mask.cardinality()
+/// (True, 3)
+#[pyclass(name = "RowAddrMask", module = "lance", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyRowAddrMask {
+    pub(crate) inner: Arc<RowAddrMask>,
+}
+
+fn decode_treemap(bytes: &[u8], which: &str) -> PyResult<RowAddrTreeMap> {
+    RowAddrTreeMap::deserialize_from(bytes).map_err(|e| {
+        PyValueError::new_err(format!(
+            "Invalid row address mask ({which}): not a serialized RowAddrTreeMap: {e}"
+        ))
+    })
+}
+
+fn validate_uint64_chunk(mut data: ArrayData) -> PyResult<ArrayData> {
+    if data.data_type() != &DataType::UInt64 {
+        return Err(PyValueError::new_err(format!(
+            "RowAddrMask.from_arrow expects a uint64 array, got {:?}",
+            data.data_type()
+        )));
+    }
+    if data.null_count() > 0 {
+        return Err(PyValueError::new_err(
+            "RowAddrMask.from_arrow does not accept null row addresses",
+        ));
+    }
+    // Ensure native alignment before `make_array` (sliced C-Data-Interface
+    // buffers such as `pa.py_buffer` may be under-aligned and panic across FFI).
+    data.align_buffers();
+    Ok(data)
+}
+
+impl PyRowAddrMask {
+    fn treemap(&self) -> &RowAddrTreeMap {
+        match self.inner.as_ref() {
+            RowAddrMask::AllowList(tm) | RowAddrMask::BlockList(tm) => tm,
+        }
+    }
+}
+
+#[pymethods]
+impl PyRowAddrMask {
+    /// Deserialize a roaring treemap payload (from `_serialize_row_addrs` /
+    /// `RowAddrTreeMap::serialize_into`) into a reusable allowlist mask.
+    #[staticmethod]
+    pub fn from_allowlist_bytes(py: Python<'_>, data: PyBackedBytes) -> PyResult<Self> {
+        let tm = py.detach(|| decode_treemap(&data, "allowlist"))?;
+        Ok(Self {
+            inner: Arc::new(RowAddrMask::from_allowed(tm)),
+        })
+    }
+
+    /// Deserialize a roaring treemap payload into a reusable blocklist mask.
+    #[staticmethod]
+    pub fn from_blocklist_bytes(py: Python<'_>, data: PyBackedBytes) -> PyResult<Self> {
+        let tm = py.detach(|| decode_treemap(&data, "blocklist"))?;
+        Ok(Self {
+            inner: Arc::new(RowAddrMask::from_block(tm)),
+        })
+    }
+
+    /// Build a reusable mask directly from any iterable of uint64 row addresses.
+    #[staticmethod]
+    #[pyo3(signature = (addrs, *, allow=true))]
+    pub fn from_row_addrs(py: Python<'_>, addrs: &Bound<'_, PyAny>, allow: bool) -> PyResult<Self> {
+        let iter = addrs.try_iter()?;
+        let mut values = Vec::with_capacity(addrs.len().unwrap_or(0));
+        for item in iter {
+            values.push(item?.extract::<u64>()?);
+        }
+        let mask = py.detach(move || {
+            let tm = RowAddrTreeMap::from_iter(values);
+            if allow {
+                RowAddrMask::from_allowed(tm)
+            } else {
+                RowAddrMask::from_block(tm)
+            }
+        });
+        Ok(Self {
+            inner: Arc::new(mask),
+        })
+    }
+
+    /// Build a reusable mask directly from a PyArrow `uint64` Array or ChunkedArray
+    /// without converting elements to Python ints or concatenating chunks.
+    #[staticmethod]
+    #[pyo3(signature = (array, *, allow=true))]
+    pub fn from_arrow(py: Python<'_>, array: &Bound<'_, PyAny>, allow: bool) -> PyResult<Self> {
+        let chunks: Vec<ArrayData> = match ArrayData::from_pyarrow_bound(array) {
+            Ok(data) => vec![validate_uint64_chunk(data)?],
+            Err(_) => {
+                let pyarrow = PyModule::import(py, "pyarrow")?;
+                let chunked_array_type = pyarrow.getattr("ChunkedArray")?;
+                if !array.is_instance(&chunked_array_type)? {
+                    return Err(PyTypeError::new_err(format!(
+                        "RowAddrMask.from_arrow expects a pyarrow Array or ChunkedArray, got {}",
+                        array.get_type().name()?
+                    )));
+                }
+                let chunked_dtype = DataType::from_pyarrow_bound(&array.getattr("type")?)?;
+                if chunked_dtype != DataType::UInt64 {
+                    return Err(PyValueError::new_err(format!(
+                        "RowAddrMask.from_arrow expects a uint64 array, got {chunked_dtype:?}"
+                    )));
+                }
+                let py_chunks = array.getattr("chunks")?;
+                let mut out = Vec::with_capacity(py_chunks.len()?);
+                for chunk in py_chunks.try_iter()? {
+                    let data = ArrayData::from_pyarrow_bound(&chunk?)?;
+                    out.push(validate_uint64_chunk(data)?);
+                }
+                out
+            }
+        };
+
+        let mask = py.detach(move || {
+            let mut tm = RowAddrTreeMap::new();
+            for data in chunks {
+                let arr = make_array(data);
+                let u64_arr = arr.as_primitive::<UInt64Type>();
+                for &v in u64_arr.values().iter() {
+                    tm.insert(v);
+                }
+            }
+            if allow {
+                RowAddrMask::from_allowed(tm)
+            } else {
+                RowAddrMask::from_block(tm)
+            }
+        });
+
+        Ok(Self {
+            inner: Arc::new(mask),
+        })
+    }
+
+    /// Serialize the underlying roaring treemap to bytes.
+    pub fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let tm = self.treemap();
+        let buf = py.detach(|| -> PyResult<Vec<u8>> {
+            let mut buf = Vec::with_capacity(tm.serialized_size());
+            tm.serialize_into(&mut buf).infer_error()?;
+            Ok(buf)
+        })?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// Serialized byte size of the underlying roaring treemap.
+    pub fn serialized_size(&self) -> usize {
+        self.treemap().serialized_size()
+    }
+
+    #[getter]
+    pub fn is_allowlist(&self) -> bool {
+        self.inner.allow_list().is_some()
+    }
+
+    #[getter]
+    pub fn is_blocklist(&self) -> bool {
+        self.inner.block_list().is_some()
+    }
+
+    /// Number of row addresses stored in this mask, or `None` if it contains
+    /// whole-fragment wildcard entries.
+    pub fn cardinality(&self) -> Option<u64> {
+        self.treemap().len()
+    }
+
+    /// Whether `row_id` is selected by this mask (present in an allowlist, or
+    /// absent from a blocklist). Matches Rust `RowAddrMask::selected`.
+    pub fn selected(&self, row_id: u64) -> bool {
+        self.inner.selected(row_id)
+    }
+
+    /// Immutable mask: `copy.copy(mask)` returns the same handle in O(1).
+    pub fn __copy__<'py>(slf: PyRef<'py, Self>) -> PyRef<'py, Self> {
+        slf
+    }
+
+    /// Immutable mask: `copy.deepcopy(mask)` returns the same handle in O(1).
+    pub fn __deepcopy__<'py>(slf: PyRef<'py, Self>, _memo: &Bound<'py, PyAny>) -> PyRef<'py, Self> {
+        slf
+    }
+
+    /// Pickle support: round-trip through serialized `RowAddrTreeMap` bytes so
+    /// datasets storing a `RowAddrMask` in `default_scan_options` can be
+    /// pickled to spawned worker processes.
+    pub fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Py<PyAny>, (Bound<'py, PyBytes>,))> {
+        let ctor_name = if self.is_allowlist() {
+            "from_allowlist_bytes"
+        } else {
+            "from_blocklist_bytes"
+        };
+        let ctor = py.get_type::<Self>().getattr(ctor_name)?.unbind();
+        let bytes = self.to_bytes(py)?;
+        Ok((ctor, (bytes,)))
+    }
+
+    pub fn __repr__(&self) -> String {
+        let kind = if self.is_allowlist() {
+            "allowlist"
+        } else {
+            "blocklist"
+        };
+        match self.cardinality() {
+            Some(n) => format!(
+                "RowAddrMask({kind}, cardinality={n}, bytes={})",
+                self.serialized_size()
+            ),
+            None => format!(
+                "RowAddrMask({kind}, cardinality=wildcard, bytes={})",
+                self.serialized_size()
+            ),
+        }
+    }
+}
+
+pub(crate) enum RowAddrPrefilterInput {
+    Mask(Arc<RowAddrMask>),
+    Bytes(PyBackedBytes),
+}
+
+fn extract_prefilter_input(
+    obj: &Bound<'_, PyAny>,
+    param_name: &str,
+    expect_allow: bool,
+) -> PyResult<RowAddrPrefilterInput> {
+    if let Ok(mask) = obj.extract::<PyRef<'_, PyRowAddrMask>>() {
+        let ok = if expect_allow {
+            mask.inner.allow_list().is_some()
+        } else {
+            mask.inner.block_list().is_some()
+        };
+        if !ok {
+            let (expected, got) = if expect_allow {
+                ("an allowlist", "a blocklist")
+            } else {
+                ("a blocklist", "an allowlist")
+            };
+            return Err(PyValueError::new_err(format!(
+                "{param_name} expects {expected} RowAddrMask, got {got}"
+            )));
+        }
+        return Ok(RowAddrPrefilterInput::Mask(Arc::clone(&mask.inner)));
+    }
+    if let Ok(bytes) = obj.extract::<PyBackedBytes>() {
+        return Ok(RowAddrPrefilterInput::Bytes(bytes));
+    }
+    Err(PyTypeError::new_err(format!(
+        "{param_name} must be bytes or RowAddrMask, got {}",
+        obj.get_type().name()?
+    )))
+}
+
+/// Resolve `row_addr_allowlist` / `row_addr_blocklist` arguments into an
+/// `Arc<RowAddrMask>`.
+///
+/// When a single pre-parsed `RowAddrMask` is supplied, its `Arc` is cloned in
+/// O(1) without copying or deserializing any bytes. Any byte deserialization
+/// or allow/block intersection runs with the Python GIL released.
+pub(crate) fn resolve_row_addr_prefilter(
+    py: Python<'_>,
+    allow: Option<&Bound<'_, PyAny>>,
+    block: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<Arc<RowAddrMask>>> {
+    let allow = allow
+        .map(|o| extract_prefilter_input(o, "row_addr_allowlist", true))
+        .transpose()?;
+    let block = block
+        .map(|o| extract_prefilter_input(o, "row_addr_blocklist", false))
+        .transpose()?;
+
+    match (allow, block) {
+        (None, None) => Ok(None),
+        (Some(RowAddrPrefilterInput::Mask(m)), None)
+        | (None, Some(RowAddrPrefilterInput::Mask(m))) => Ok(Some(m)),
+        (Some(RowAddrPrefilterInput::Bytes(a)), None) => py.detach(|| {
+            let tm = decode_treemap(&a, "allowlist")?;
+            Ok(Some(Arc::new(RowAddrMask::from_allowed(tm))))
+        }),
+        (None, Some(RowAddrPrefilterInput::Bytes(b))) => py.detach(|| {
+            let tm = decode_treemap(&b, "blocklist")?;
+            Ok(Some(Arc::new(RowAddrMask::from_block(tm))))
+        }),
+        (Some(a), Some(b)) => py.detach(|| {
+            let allow_arc = match &a {
+                RowAddrPrefilterInput::Mask(m) => Arc::clone(m),
+                RowAddrPrefilterInput::Bytes(bytes) => Arc::new(RowAddrMask::from_allowed(
+                    decode_treemap(bytes, "allowlist")?,
+                )),
+            };
+            let block_arc = match &b {
+                RowAddrPrefilterInput::Mask(m) => Arc::clone(m),
+                RowAddrPrefilterInput::Bytes(bytes) => {
+                    Arc::new(RowAddrMask::from_block(decode_treemap(bytes, "blocklist")?))
+                }
+            };
+            Ok(Some(Arc::new(allow_arc.intersect_ref(&block_arc))))
+        }),
+    }
 }
 
 #[pyclass(name = "PyFullTextQuery", from_py_object)]

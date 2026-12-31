@@ -372,3 +372,209 @@ def test_overlay_stale_replay_ann_respects_mask(
     assert got.num_rows == 0, (
         "the ANN stale replay must not return rows the mask excludes"
     )
+
+
+def test_preparsed_row_addr_mask_constructors_and_properties() -> None:
+    import copy
+    import pickle
+
+    addrs = [0, 3, 7, (1 << 32) + 5]
+    blob = serialize_row_addrs(addrs)
+
+    m_bytes = lance.RowAddrMask.from_allowlist_bytes(blob)
+    assert m_bytes.is_allowlist
+    assert not m_bytes.is_blocklist
+    assert m_bytes.cardinality() == len(addrs)
+    assert m_bytes.serialized_size() == len(blob)
+    assert m_bytes.to_bytes() == blob
+    assert m_bytes.selected(7)
+    assert not m_bytes.selected(8)
+    assert copy.copy(m_bytes) is m_bytes
+    assert copy.deepcopy(m_bytes) is m_bytes
+    assert "allowlist" in repr(m_bytes)
+
+    # Accepts list, set, and generator iterables
+    assert lance.RowAddrMask.from_row_addrs(addrs).to_bytes() == blob
+    assert lance.RowAddrMask.from_row_addrs(set(addrs)).to_bytes() == blob
+    assert lance.RowAddrMask.from_row_addrs(x for x in addrs).to_bytes() == blob
+    assert lance.RowAddrMask.from_allowlist_bytes(bytearray(blob)).to_bytes() == blob
+
+    # Single Arrow Array, multi-chunk ChunkedArray, and empty uint64 ChunkedArray
+    arr = pa.array(addrs, type=pa.uint64())
+    chunked = pa.chunked_array(
+        [pa.array(addrs[:2], pa.uint64()), pa.array(addrs[2:], pa.uint64())]
+    )
+    assert lance.RowAddrMask.from_arrow(arr).to_bytes() == blob
+    assert lance.RowAddrMask.from_arrow(chunked).to_bytes() == blob
+
+    empty_chunked = pa.chunked_array([], type=pa.uint64())
+    m_empty = lance.RowAddrMask.from_arrow(empty_chunked)
+    assert m_empty.cardinality() == 0
+
+    # Unaligned Arrow buffer (sliced at 1-byte offset) must not panic across FFI
+    raw = b"\x00" + np.array(addrs, dtype=np.uint64).tobytes()
+    unaligned_buf = pa.py_buffer(raw)[1:]
+    unaligned_arr = pa.Array.from_buffers(
+        pa.uint64(), len(addrs), [None, unaligned_buf]
+    )
+    assert lance.RowAddrMask.from_arrow(unaligned_arr).to_bytes() == blob
+
+    # Blocklist semantics
+    m_block = lance.RowAddrMask.from_blocklist_bytes(blob)
+    assert m_block.is_blocklist
+    assert not m_block.is_allowlist
+    assert not m_block.selected(7)
+    assert m_block.selected(8)
+    assert lance.RowAddrMask.from_arrow(chunked, allow=False).to_bytes() == blob
+
+    # Pickle round-trip for both allowlist and blocklist handles
+    for original in (m_bytes, m_block):
+        restored = pickle.loads(pickle.dumps(original))
+        assert isinstance(restored, lance.RowAddrMask)
+        assert restored.is_allowlist == original.is_allowlist
+        assert restored.is_blocklist == original.is_blocklist
+        assert restored.to_bytes() == original.to_bytes()
+        assert restored.selected(7) == original.selected(7)
+        assert restored.selected(8) == original.selected(8)
+
+    # Reject wrong dtype (including empty ChunkedArray), nulls, duck types, bad bytes
+    with pytest.raises(ValueError, match="uint64"):
+        lance.RowAddrMask.from_arrow(pa.array([1, 2], type=pa.int64()))
+    with pytest.raises(ValueError, match="uint64"):
+        lance.RowAddrMask.from_arrow(pa.chunked_array([], type=pa.int64()))
+    with pytest.raises(ValueError, match="null"):
+        lance.RowAddrMask.from_arrow(pa.array([1, None], type=pa.uint64()))
+
+    class FakeChunked:
+        chunks = []
+
+    with pytest.raises(TypeError, match="Array or ChunkedArray"):
+        lance.RowAddrMask.from_arrow(FakeChunked())
+    with pytest.raises(TypeError, match="Array or ChunkedArray"):
+        lance.RowAddrMask.from_arrow([1, 2, 3])
+    with pytest.raises(ValueError, match="(?i)row address mask|invalid"):
+        lance.RowAddrMask.from_allowlist_bytes(b"not a treemap")
+
+
+@pytest.mark.parametrize("with_index", [False, True])
+def test_preparsed_row_addr_mask_reused_across_scan_knn_and_fts(
+    tmp_path: Path, with_index: bool
+) -> None:
+    ds = _write(tmp_path, with_index=with_index)
+    ds.create_scalar_index("text", index_type="INVERTED")
+
+    rowid_col = ds.to_table(columns=[], with_row_id=True)["_rowid"]
+    allowed_col = rowid_col.slice(50, 20)
+    allowed_list = allowed_col.to_pylist()
+    mask = lance.RowAddrMask.from_arrow(allowed_col)
+    blob = serialize_row_addrs(allowed_list)
+
+    # 1. Plain scan, to_table, to_pandas, to_batches, default_scan_options,
+    # and ScannerBuilder.row_addr_prefilter match bytes
+    got_scan = ds.scanner(with_row_id=True, row_addr_allowlist=mask).to_table()
+    assert got_scan["_rowid"].to_pylist() == allowed_list
+
+    got_table = ds.to_table(with_row_id=True, row_addr_allowlist=mask)
+    assert got_table["_rowid"].to_pylist() == allowed_list
+
+    got_df = ds.to_pandas(columns=["id"], with_row_id=True, row_addr_allowlist=mask)
+    assert got_df["_rowid"].tolist() == allowed_list
+
+    scoped = lance.dataset(ds.uri, default_scan_options={"row_addr_allowlist": mask})
+    assert scoped.count_rows("id >= 0") == len(allowed_list)
+    assert scoped.to_table(with_row_id=True)["_rowid"].to_pylist() == allowed_list
+
+    import pickle
+
+    restored_scoped = pickle.loads(pickle.dumps(scoped))
+    assert (
+        restored_scoped.to_table(with_row_id=True)["_rowid"].to_pylist() == allowed_list
+    )
+
+    got_batches = pa.Table.from_batches(
+        list(ds.to_batches(with_row_id=True, row_addr_allowlist=mask))
+    )
+    assert got_batches["_rowid"].to_pylist() == allowed_list
+
+    got_builder = (
+        ScannerBuilder(ds)
+        .with_row_id(True)
+        .row_addr_prefilter(allowlist=mask)
+        .to_scanner()
+        .to_table()
+    )
+    assert got_builder["_rowid"].to_pylist() == allowed_list
+
+    # 2. Same mask reused for KNN
+    query = np.zeros(DIM, dtype=np.float32)
+    knn_kwargs = {
+        "nearest": {
+            "column": "vector",
+            "q": query,
+            "k": 5,
+            "minimum_nprobes": 4,
+            "maximum_nprobes": 4,
+        },
+        "with_row_id": True,
+    }
+    knn_mask = ds.scanner(**knn_kwargs, row_addr_allowlist=mask).to_table()
+    knn_bytes = ds.scanner(**knn_kwargs, row_addr_allowlist=blob).to_table()
+    assert knn_mask["_rowid"].to_pylist() == knn_bytes["_rowid"].to_pylist()
+    assert set(knn_mask["_rowid"].to_pylist()) <= set(allowed_list)
+
+    # 3. Same mask reused for FTS
+    fts_mask = ds.scanner(
+        full_text_query="lorem", with_row_id=True, row_addr_allowlist=mask, limit=5
+    ).to_table()
+    fts_bytes = ds.scanner(
+        full_text_query="lorem", with_row_id=True, row_addr_allowlist=blob, limit=5
+    ).to_table()
+    assert fts_mask["_rowid"].to_pylist() == fts_bytes["_rowid"].to_pylist()
+    assert set(fts_mask["_rowid"].to_pylist()) <= set(allowed_list)
+
+    # 4. Blocklist-only RowAddrMask scan & KNN
+    block_list = allowed_list[10:]
+    block_mask = lance.RowAddrMask.from_row_addrs(block_list, allow=False)
+    got_block = ds.scanner(with_row_id=True, row_addr_blocklist=block_mask).to_table()
+    assert got_block.num_rows == N - len(block_list)
+    assert set(block_list).isdisjoint(got_block["_rowid"].to_pylist())
+
+    knn_block = ds.scanner(**knn_kwargs, row_addr_blocklist=block_mask).to_table()
+    assert knn_block.num_rows == 5
+    assert set(block_list).isdisjoint(knn_block["_rowid"].to_pylist())
+
+    # 5. Combining pre-parsed allowlist + pre-parsed/bytes blocklist in all mixes
+    combined = ds.scanner(
+        with_row_id=True, row_addr_allowlist=mask, row_addr_blocklist=block_mask
+    ).to_table()
+    assert combined["_rowid"].to_pylist() == allowed_list[:10]
+
+    combined_mask_bytes = ds.scanner(
+        with_row_id=True,
+        row_addr_allowlist=mask,
+        row_addr_blocklist=serialize_row_addrs(block_list),
+    ).to_table()
+    assert combined_mask_bytes["_rowid"].to_pylist() == allowed_list[:10]
+
+    combined_bytes_mask = ds.scanner(
+        with_row_id=True,
+        row_addr_allowlist=blob,
+        row_addr_blocklist=block_mask,
+    ).to_table()
+    assert combined_bytes_mask["_rowid"].to_pylist() == allowed_list[:10]
+
+    # 6. Mismatched mask kinds (1-arg and 2-arg) & invalid argument types
+    with pytest.raises(ValueError, match="allowlist"):
+        ds.scanner(row_addr_allowlist=block_mask).to_table()
+    with pytest.raises(ValueError, match="blocklist"):
+        ds.scanner(row_addr_blocklist=mask).to_table()
+    with pytest.raises(ValueError, match="allowlist"):
+        ds.scanner(
+            row_addr_allowlist=block_mask, row_addr_blocklist=block_mask
+        ).to_table()
+    with pytest.raises(ValueError, match="blocklist"):
+        ds.scanner(row_addr_allowlist=mask, row_addr_blocklist=mask).to_table()
+    with pytest.raises(TypeError, match="bytes or RowAddrMask"):
+        ds.scanner(row_addr_allowlist=[1, 2, 3]).to_table()
+    with pytest.raises(TypeError, match="bytes or RowAddrMask"):
+        ds.scanner(row_addr_blocklist=123).to_table()
