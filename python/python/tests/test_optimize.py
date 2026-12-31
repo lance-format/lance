@@ -136,6 +136,7 @@ def test_compaction_options_keys_are_optional():
     assert "source_budget_mode" in CompactionOptions.__optional_keys__
     assert "data_cache_bytes" in CompactionOptions.__optional_keys__
     assert "reclaim_dead_columns" in CompactionOptions.__optional_keys__
+    assert "max_overlays_per_fragment" in CompactionOptions.__optional_keys__
 
 
 @pytest.mark.parametrize("api", ["plan", "plan_with_budget", "execute", "commit"])
@@ -148,6 +149,7 @@ def test_compaction_none_uses_dataset_defaults(tmp_path: Path, api):
         "materialize_deletions": False,
         "materialize_deletions_threshold": 0.25,
         "defer_index_remap": True,
+        "max_overlays_per_fragment": 3,
     }
     dataset.update_config(
         {
@@ -161,6 +163,7 @@ def test_compaction_none_uses_dataset_defaults(tmp_path: Path, api):
         "materialize_deletions": None,
         "materialize_deletions_threshold": None,
         "defer_index_remap": None,
+        "max_overlays_per_fragment": None,
     }
 
     if api in ("plan", "plan_with_budget"):
@@ -183,6 +186,55 @@ def test_compaction_none_uses_dataset_defaults(tmp_path: Path, api):
         assert metrics.fragments_removed == 6
         assert metrics.fragments_added == 3
         assert dataset.to_table().sort_by("a") == data
+
+
+@pytest.mark.parametrize("configured_limit", [None, "none"])
+def test_compaction_max_overlays_per_fragment(
+    tmp_path: Path, enable_unstable_data_overlay_files, configured_limit
+):
+    data = pa.table({"id": range(6), "val": range(6)})
+    base_dir = tmp_path / "dataset"
+    dataset = lance.write_dataset(data, base_dir, max_rows_per_file=3)
+    if configured_limit is not None:
+        dataset.update_config(
+            {"lance.compaction.max_overlays_per_fragment": configured_limit}
+        )
+
+    fragment = dataset.get_fragment(0)
+    addr = fragment.to_table(with_row_address=True)["_rowaddr"].slice(1, 1)
+    with fragment.write_overlay(["val"]) as writer:
+        writer.write_batch(
+            pa.table({"_rowaddr": addr, "val": pa.array([99], pa.int64())})
+        )
+        group = writer.finish()
+    dataset = lance.LanceDataset.commit(
+        dataset,
+        lance.LanceOperation.DataOverlay([group]),
+        read_version=dataset.version,
+    )
+    assert len(dataset.get_fragment(0).metadata.overlays) == 1
+
+    # Full-size adjacent fragments: only the overlay trigger can select one.
+    base = {"target_rows_per_fragment": 3}
+    assert Compaction.plan(dataset, base).num_tasks() == 0
+    assert (
+        Compaction.plan(dataset, {**base, "max_overlays_per_fragment": 0}).num_tasks()
+        == 1
+    )
+
+    metrics = dataset.optimize.compact_files(**base, max_overlays_per_fragment=0)
+    assert (metrics.fragments_removed, metrics.fragments_added) == (1, 1)
+
+    compacted = lance.dataset(base_dir)
+    assert not any(f.metadata.overlays for f in compacted.get_fragments())
+    assert compacted.to_table().sort_by("id")["val"].to_pylist() == [
+        0,
+        99,
+        2,
+        3,
+        4,
+        5,
+    ]
 
 
 @pytest.mark.parametrize("api", ["optimizer", "execute", "plan"])
@@ -259,6 +311,7 @@ def test_compaction_data_cache_bytes_validation(tmp_path: Path, api):
         "num_threads",
         "batch_size",
         "max_source_fragments",
+        "max_overlays_per_fragment",
     ],
 )
 @pytest.mark.parametrize("value", [-1, 2**128])
@@ -274,6 +327,20 @@ def test_compaction_rejects_out_of_range_options(tmp_path: Path, option, value):
     # Options are checked even when there are no results to commit.
     with pytest.raises(ValueError, match=message):
         Compaction.commit(dataset, [], {option: value})
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_compaction_max_overlays_per_fragment_rejects_bool(tmp_path: Path, value):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
+    )
+    message = "^max_overlays_per_fragment must be an integer, not bool$"
+    with pytest.raises(TypeError, match=message):
+        dataset.optimize.compact_files(max_overlays_per_fragment=value)
+    with pytest.raises(TypeError, match=message):
+        Compaction.plan(dataset, {"max_overlays_per_fragment": value})
+    with pytest.raises(TypeError, match=message):
+        Compaction.commit(dataset, [], {"max_overlays_per_fragment": value})
 
 
 def test_compaction_option_wrong_type_raises_type_error(tmp_path: Path):
