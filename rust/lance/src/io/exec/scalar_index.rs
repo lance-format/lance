@@ -1048,6 +1048,8 @@ type FragmentFilterEntry = (u64, Option<Arc<DeletionVector>>);
 struct AddressFilterState {
     dataset: Arc<Dataset>,
     fragment_bitmap: RoaringBitmap,
+    /// Live manifest fragments keyed by fragment_id (last descriptor wins).
+    live_fragments: HashMap<u32, Fragment>,
     /// Lazily loaded `(trusted_physical_rows, deletion_vector)` per touched
     /// fragment, reused across batches within one `MapIndexExec` stream.
     fragment_cache: tokio::sync::Mutex<HashMap<u32, FragmentFilterEntry>>,
@@ -1055,17 +1057,24 @@ struct AddressFilterState {
 }
 
 impl AddressFilterState {
-    fn new(
+    async fn new(
         dataset: Arc<Dataset>,
         fragment_bitmap: RoaringBitmap,
         overlay_block: Option<RowAddrMask>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let live_fragments = dataset
+            .load_all_fragments()
+            .await?
+            .iter()
+            .map(|frag| (frag.id as u32, frag.clone()))
+            .collect();
+        Ok(Self {
             dataset,
             fragment_bitmap,
+            live_fragments,
             fragment_cache: tokio::sync::Mutex::new(HashMap::new()),
             overlay_block,
-        }
+        })
     }
 
     async fn load_fragments(
@@ -1079,7 +1088,7 @@ impl AddressFilterState {
             for &frag_id in fragment_ids {
                 if let Some(entry) = cache.get(&frag_id) {
                     resolved.insert(frag_id, entry.clone());
-                } else {
+                } else if self.live_fragments.contains_key(&frag_id) {
                     missing.push(frag_id);
                 }
             }
@@ -1087,17 +1096,12 @@ impl AddressFilterState {
         if missing.is_empty() {
             return Ok(resolved);
         }
-        let ids: Vec<u64> = missing.iter().copied().map(u64::from).collect();
-        let fragments: Vec<(u32, Fragment)> = missing
-            .into_iter()
-            .zip(self.dataset.load_fragments(&ids).await?)
-            .filter_map(|(frag_id, frag)| Some((frag_id, frag?.into_owned())))
-            .collect();
         let has_writer_version = self.dataset.manifest.writer_version.is_some();
         let io_parallelism = self.dataset.table_state.storage.io_parallelism();
-        let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(fragments)
-            .map(|(frag_id, frag)| {
+        let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(missing)
+            .map(|frag_id| {
                 let dataset = self.dataset.clone();
+                let frag = self.live_fragments[&frag_id].clone();
                 async move {
                     let file_fragment = FileFragment::new(dataset, frag.clone());
                     let physical_rows = match (has_writer_version, frag.physical_rows) {
@@ -1186,11 +1190,10 @@ impl AddressFilterState {
     }
 
     async fn filter_mask(&self, mask: RowAddrMask) -> Result<RowAddrTreeMap> {
-        let live = self.dataset.load_fragment_bitmap().await?;
         let can_fast_path = match &mask {
             RowAddrMask::AllowList(rows) => !rows.iter().any(|(frag_id, sel)| {
                 self.fragment_bitmap.contains(*frag_id)
-                    && live.contains(*frag_id)
+                    && self.live_fragments.contains_key(frag_id)
                     && matches!(sel, RowAddrSelection::Full)
             }),
             RowAddrMask::BlockList(_) => false,
@@ -1204,7 +1207,8 @@ impl AddressFilterState {
                 .iter()
                 .map(|(&frag_id, _)| frag_id)
                 .filter(|frag_id| {
-                    self.fragment_bitmap.contains(*frag_id) && live.contains(*frag_id)
+                    self.fragment_bitmap.contains(*frag_id)
+                        && self.live_fragments.contains_key(frag_id)
                 })
                 .collect();
             rows.retain_fragments(kept);
@@ -1242,7 +1246,7 @@ impl AddressFilterState {
         let covered_live: Vec<u32> = self
             .fragment_bitmap
             .iter()
-            .filter(|frag_id| live.contains(*frag_id))
+            .filter(|frag_id| self.live_fragments.contains_key(frag_id))
             .collect();
         if covered_live.is_empty() {
             return Ok(RowAddrTreeMap::new());
@@ -1486,7 +1490,7 @@ impl MapIndexExec {
                 }
             }
             MaskDomain::RowAddress => MapIndexFilterState::RowAddress(Arc::new(
-                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block),
+                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block).await?,
             )),
         };
 
@@ -3827,7 +3831,9 @@ mod tests {
             dataset.clone(),
             fragment_bitmap,
             Some(RowAddrMask::from_block(overlay)),
-        );
+        )
+        .await
+        .unwrap();
 
         // 1. AllowList with `Full` entry (fragment 0) + `Partial` (fragment 1)
         // + out-of-scope fragment 2 + retired fragment 99.
