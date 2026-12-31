@@ -2088,8 +2088,8 @@ async fn test_legacy_nullable_label_list_direct_merge_and_update_preserve_v0() {
         .unwrap_err();
     assert!(matches!(err, crate::Error::NotSupported { .. }), "{err}");
     // Known NULL row 101 from the update batch must still be reported in `null_rows`
-    // for negated label lookups (`track_nulls = true`).
-    let lance_index::scalar::SearchResult::Exact(found) = reopened_update
+    // while returning `AtLeast` (not `Exact`) because legacy v0 coverage is unverified.
+    let lance_index::scalar::SearchResult::AtLeast(found) = reopened_update
         .search_with_options(
             &LabelListQuery::HasAnyLabel(vec![datafusion::common::ScalarValue::Int64(Some(42))]),
             lance_index::scalar::SearchOptions::default().with_track_nulls(true),
@@ -2098,7 +2098,7 @@ async fn test_legacy_nullable_label_list_direct_merge_and_update_preserve_v0() {
         .await
         .unwrap()
     else {
-        panic!("expected Exact");
+        panic!("expected AtLeast for track_nulls=true on legacy v0 update");
     };
     assert!(found.true_rows().contains(100));
     assert!(found.null_rows().contains(101));
@@ -2193,6 +2193,854 @@ async fn test_synthetic_buffer_v0_label_list_rejects_is_null_direct_and_scan() {
         let mut scan = reopened.scan();
         scan.use_scalar_index(true).filter(filter).unwrap();
         assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), expected);
+    }
+}
+
+/// Reproduces a `v15.0.0`-promoted legacy `v0 -> v1` segment carrying an empty
+/// `lance:label_list_nulls` buffer without `lance:label_list_nulls_exact`, plus
+/// verifies mixed unmarked/marked `v1` fallback, rebuild upgrade, and unmarked `v2`
+/// (`enable_stable_row_ids = true`) exactness.
+#[tokio::test]
+async fn test_unmarked_v1_label_list_falls_back_until_rebuilt_and_unmarked_v2_stays_exact() {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use crate::dataset::retrieval::{
+        ExactScalarEval, evaluate_assigned_scalar_filter, evaluate_scoped_exact_scalar_filter,
+    };
+    use crate::dataset::transaction::Operation;
+    use lance_index::optimize::OptimizeOptions;
+    use lance_index::scalar::label_list::{
+        BITMAP_LOOKUP_NAME, LABEL_LIST_NULLS_EXACT_METADATA_KEY, LABEL_LIST_NULLS_METADATA_KEY,
+        LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION, LabelListIndexPlugin,
+    };
+    use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_index::scalar::registry::ScalarIndexPlugin;
+    use lance_index::scalar::{IndexStore, LabelListQuery, SearchResult};
+    use lance_select::{RowAddrTreeMap, RowSetOps};
+
+    // Helper: rewrite an existing segment's `bitmap_page_lookup.lance` without
+    // `lance:label_list_nulls_exact`, optionally replacing `lance:label_list_nulls`
+    // with an empty bitmap (modeling a v15.0.0 remap promotion from v0 to v1).
+    async fn clone_without_exact_marker(
+        dataset: &Dataset,
+        source: &lance_table::format::IndexMetadata,
+        zero_out_nulls: bool,
+    ) -> lance_table::format::IndexMetadata {
+        let src_store = LanceIndexStore::from_dataset_for_existing(dataset, source)
+            .await
+            .unwrap();
+        let reader = src_store.open_index_file(BITMAP_LOOKUP_NAME).await.unwrap();
+        let batch = reader.read_range(0..reader.num_rows(), None).await.unwrap();
+        let mut metadata = reader.schema().metadata.clone();
+        metadata.remove(LABEL_LIST_NULLS_EXACT_METADATA_KEY);
+        let orig_null_idx = metadata
+            .remove(LABEL_LIST_NULLS_METADATA_KEY)
+            .expect("source must have lance:label_list_nulls")
+            .parse::<u32>()
+            .unwrap();
+        let null_bytes = if zero_out_nulls {
+            let mut empty = Vec::new();
+            RowAddrTreeMap::new().serialize_into(&mut empty).unwrap();
+            bytes::Bytes::from(empty)
+        } else {
+            reader.read_global_buffer(orig_null_idx).await.unwrap()
+        };
+
+        let arrow_schema: arrow_schema::Schema = reader.schema().into();
+        let clean_schema = Arc::new(arrow_schema::Schema::new(arrow_schema.fields().clone()));
+        let new_uuid = Uuid::new_v4();
+        let dst_store = LanceIndexStore::from_dataset_for_new(dataset, &new_uuid).unwrap();
+        let mut writer = dst_store
+            .new_index_file(BITMAP_LOOKUP_NAME, clean_schema)
+            .await
+            .unwrap();
+        writer.write_record_batch(batch).await.unwrap();
+        let buf_idx = writer.add_global_buffer(null_bytes).await.unwrap();
+        metadata.insert(
+            LABEL_LIST_NULLS_METADATA_KEY.to_string(),
+            buf_idx.to_string(),
+        );
+        let file = writer.finish_with_metadata(metadata).await.unwrap();
+
+        let mut cloned = source.clone();
+        cloned.uuid = new_uuid;
+        cloned.minor_version = 0;
+        cloned.files = Some(lance_index::scalar::index_files_to_table(vec![file]));
+        cloned
+    }
+
+    // 1) Row-id domain (v1): build dataset with 2 NULL lists and 4 non-null rows
+    // (including empty list and list containing a NULL element).
+    let dir = TempStrDir::default();
+    let mut builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+    builder.append_null(); // row 0: NULL list
+    builder.append(true); // row 1: []
+    builder.values().append_null();
+    builder.append(true); // row 2: [NULL]
+    builder.values().append_value(1);
+    builder.values().append_null();
+    builder.append(true); // row 3: [1, NULL]
+    builder.values().append_value(1);
+    builder.values().append_value(2);
+    builder.append(true); // row 4: [1, 2]
+    builder.append_null(); // row 5: NULL list
+    let init_schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("id", DataType::Int32, false),
+        arrow_schema::Field::new(
+            "labels",
+            DataType::List(Arc::new(arrow_schema::Field::new(
+                "item",
+                DataType::Int64,
+                true,
+            ))),
+            true,
+        ),
+    ]));
+    let init_batch = RecordBatch::try_new(
+        init_schema.clone(),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![0, 1, 2, 3, 4, 5])),
+            Arc::new(builder.finish()),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(init_batch)], init_schema.clone()),
+        &*dir,
+        None,
+    )
+    .await
+    .unwrap();
+    // Build a fresh v1 index, then strip the exactness marker and zero out the nulls
+    // buffer to faithfully model a `v15.0.0`-remapped v0->v1 segment.
+    dataset
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            Some("labels_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let fresh = dataset.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(
+        fresh[0].index_version,
+        LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32
+    );
+    let promoted_v1 = clone_without_exact_marker(&dataset, &fresh[0], true).await;
+    Dataset::commit(
+        &*dir,
+        Operation::CreateIndex {
+            new_indices: vec![promoted_v1.clone()],
+            removed_indices: fresh,
+        },
+        Some(dataset.manifest.version),
+        None,
+        None,
+        dataset.session(),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut dataset = Dataset::open(&dir).await.unwrap();
+    let seg = &dataset.load_indices_by_name("labels_idx").await.unwrap()[0];
+    assert_eq!(seg.index_version, LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32);
+
+    // Direct load_index and load_index_with_remapping MUST both reject LabelListQuery::IsNull.
+    let store = Arc::new(
+        LanceIndexStore::from_dataset_for_existing(&dataset, seg)
+            .await
+            .unwrap(),
+    );
+    for loaded in [
+        LabelListIndexPlugin
+            .load_index(
+                store.clone(),
+                &prost_types::Any::default(),
+                seg.index_version as u32,
+                None,
+                &lance_core::cache::LanceCache::no_cache(),
+            )
+            .await
+            .unwrap(),
+        LabelListIndexPlugin
+            .load_index_with_remapping(
+                store,
+                &prost_types::Any::default(),
+                seg.index_version as u32,
+                None,
+                &lance_core::cache::LanceCache::no_cache(),
+            )
+            .await
+            .unwrap(),
+    ] {
+        let err = loaded
+            .search(
+                &LabelListQuery::IsNull,
+                &lance_index::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::NotSupported { .. }), "{err}");
+    }
+
+    // Dataset::scan MUST fall back to flat scan for IS NULL, IS NOT NULL, and negated
+    // membership predicates (preserving SQL 3VL exactness against flat scan), while
+    // positive `array_has_any` still uses the scalar index.
+    for (filter, expected) in [
+        ("labels IS NULL", 2),
+        ("labels IS NOT NULL", 4),
+        ("NOT array_has_any(labels, [1, 2])", 2),
+        ("NOT array_has_any(labels, [1, 2]) AND labels IS NULL", 0),
+        ("array_has_any(labels, [1, 2]) = false", 2),
+        ("array_has_any(labels, [1]) = array_has_any(labels, [2])", 3),
+    ] {
+        let mut plan_scan = dataset.scan();
+        plan_scan.filter(filter).unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        assert!(!plan.contains("ScalarIndexQuery"), "{filter}: {plan}");
+        let mut scan = dataset.scan();
+        scan.use_scalar_index(true).filter(filter).unwrap();
+        let mut flat = dataset.scan();
+        flat.use_scalar_index(false).filter(filter).unwrap();
+        let indexed_rows = scan.try_into_batch().await.unwrap().num_rows();
+        let flat_rows = flat.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(indexed_rows, expected, "{filter}");
+        assert_eq!(
+            indexed_rows, flat_rows,
+            "indexed vs flat mismatch for {filter}"
+        );
+
+        // Assigned scalar retrieval must also report unknown (not exact, empty coverage).
+        let planner = lance_datafusion::planner::Planner::new(Arc::new(dataset.schema().into()));
+        let expr = planner
+            .optimize_expr(planner.parse_filter(filter).unwrap())
+            .unwrap();
+        let (eval, coverage) = evaluate_assigned_scalar_filter(
+            &Arc::new(dataset.clone()),
+            "labels_idx",
+            &expr,
+            dataset.fragment_bitmap().as_ref(),
+            &[seg.uuid],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !eval.is_exact() && coverage.is_empty(),
+            "unmarked v1 must return unknown bounds for {filter}"
+        );
+    }
+    // Positive membership stays on ScalarIndexQuery, including when conjoined with a
+    // negated predicate that stays in refine.
+    for (filter, expected) in [
+        ("array_has_any(labels, [1])", 2),
+        (
+            "array_has_any(labels, [1]) AND NOT array_has_any(labels, [2])",
+            1,
+        ),
+    ] {
+        let mut member_plan = dataset.scan();
+        member_plan.filter(filter).unwrap();
+        let member_explain = member_plan.explain_plan(false).await.unwrap();
+        assert!(
+            member_explain.contains("ScalarIndexQuery"),
+            "positive membership should still use unmarked v1 index for {filter}: {member_explain}"
+        );
+        let mut indexed = dataset.scan();
+        indexed.use_scalar_index(true).filter(filter).unwrap();
+        let mut flat = dataset.scan();
+        flat.use_scalar_index(false).filter(filter).unwrap();
+        let indexed_rows = indexed.try_into_batch().await.unwrap().num_rows();
+        let flat_rows = flat.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(indexed_rows, expected, "{filter}");
+        assert_eq!(
+            indexed_rows, flat_rows,
+            "indexed vs flat mismatch for {filter}"
+        );
+    }
+    // Positive membership MUST also remain exact in assigned and scoped-exact
+    // scalar retrieval on an unmarked v1 segment.
+    let planner = lance_datafusion::planner::Planner::new(Arc::new(dataset.schema().into()));
+    let pos_expr = planner
+        .optimize_expr(planner.parse_filter("array_has_any(labels, [1])").unwrap())
+        .unwrap();
+    let ds_arc = Arc::new(dataset.clone());
+    let (assigned_pos, assigned_cov) = evaluate_assigned_scalar_filter(
+        &ds_arc,
+        "labels_idx",
+        &pos_expr,
+        dataset.fragment_bitmap().as_ref(),
+        &[seg.uuid],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        assigned_pos.is_exact(),
+        "unmarked v1 assigned retrieval must stay exact for positive array_has_any"
+    );
+    assert_eq!(assigned_cov, *dataset.fragment_bitmap().as_ref());
+    assert_eq!(
+        assigned_pos.lower,
+        lance_select::RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3u64, 4u64])),
+        "unmarked v1 assigned retrieval must match exact positive rows"
+    );
+    let scoped_exact = evaluate_scoped_exact_scalar_filter(
+        &ds_arc,
+        &pos_expr,
+        Some(dataset.fragment_bitmap().as_ref()),
+        &[],
+        Some(&std::collections::HashSet::from([seg.uuid])),
+    )
+    .await
+    .unwrap();
+    match scoped_exact {
+        ExactScalarEval::Exact { mask, .. } => {
+            assert_eq!(
+                *mask,
+                lance_select::RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3u64, 4u64])),
+                "unmarked v1 scoped exact retrieval must match exact positive rows"
+            );
+        }
+        ExactScalarEval::RequiresResidual { reason } => {
+            panic!("unmarked v1 scoped exact retrieval unexpectedly fell back: {reason}");
+        }
+    }
+
+    // 2) Mixed unmarked v1 + marked v1 segments in one logical index:
+    // append a new fragment with 1 NULL row + 1 non-null row and optimize(append).
+    let mut append_builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+    append_builder.append_null();
+    append_builder.values().append_value(99);
+    append_builder.append(true);
+    let append_batch = RecordBatch::try_new(
+        init_schema.clone(),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![100, 101])),
+            Arc::new(append_builder.finish()),
+        ],
+    )
+    .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(append_batch)], init_schema),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let mixed = dataset.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(mixed.len(), 2);
+    for (filter, expected) in [("labels IS NULL", 3), ("labels IS NOT NULL", 5)] {
+        let mut plan_scan = dataset.scan();
+        plan_scan.filter(filter).unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        assert!(!plan.contains("ScalarIndexQuery"), "mixed {filter}: {plan}");
+        let mut scan = dataset.scan();
+        scan.use_scalar_index(true).filter(filter).unwrap();
+        assert_eq!(
+            scan.try_into_batch().await.unwrap().num_rows(),
+            expected,
+            "mixed {filter}"
+        );
+    }
+
+    // 3) Rebuilding the index writes `lance:label_list_nulls_exact = "true"` and
+    // enables exact ScalarIndexQuery pushdown for IS NULL / IS NOT NULL.
+    dataset
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            Some("labels_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let rebuilt = dataset.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(rebuilt.len(), 1);
+    for (filter, expected) in [
+        ("labels IS NULL", 3),
+        ("labels IS NOT NULL", 5),
+        ("NOT array_has_any(labels, [1, 2])", 3),
+        ("NOT array_has_any(labels, [1, 2]) AND labels IS NULL", 0),
+        ("array_has_any(labels, [1, 2]) = false", 3),
+        ("array_has_any(labels, [1]) = array_has_any(labels, [2])", 4),
+    ] {
+        let mut plan_scan = dataset.scan();
+        plan_scan.filter(filter).unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery"),
+            "rebuilt {filter}: {plan}"
+        );
+        let mut scan = dataset.scan();
+        scan.use_scalar_index(true).filter(filter).unwrap();
+        let mut flat = dataset.scan();
+        flat.use_scalar_index(false).filter(filter).unwrap();
+        let indexed_rows = scan.try_into_batch().await.unwrap().num_rows();
+        let flat_rows = flat.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(indexed_rows, expected, "rebuilt {filter}");
+        assert_eq!(indexed_rows, flat_rows, "rebuilt indexed vs flat {filter}");
+    }
+
+    // 4) Pre-existing unmarked v2 segment (`enable_stable_row_ids = true`,
+    // `lance:label_list_nulls` present without `lance:label_list_nulls_exact`)
+    // MUST still get exact IS NULL pushdown (v2 could never be promoted from v0).
+    let v2_dir = TempStrDir::default();
+    let mut v2_builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+    v2_builder.append_null();
+    v2_builder.values().append_value(1);
+    v2_builder.append(true);
+    v2_builder.append_null();
+    v2_builder.values().append_value(2);
+    v2_builder.append(true);
+    let v2_labels = Arc::new(v2_builder.finish());
+    let v2_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "labels",
+        v2_labels.data_type().clone(),
+        true,
+    )]));
+    let v2_batch = RecordBatch::try_new(v2_schema.clone(), vec![v2_labels]).unwrap();
+    let mut v2_ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(v2_batch)], v2_schema),
+        &*v2_dir,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    v2_ds
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            Some("labels_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let v2_orig = v2_ds.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(
+        v2_orig[0].index_version,
+        LABEL_LIST_ROW_ADDR_DOMAIN_VERSION as i32
+    );
+    let v2_unmarked = clone_without_exact_marker(&v2_ds, &v2_orig[0], false).await;
+    Dataset::commit(
+        &*v2_dir,
+        Operation::CreateIndex {
+            new_indices: vec![v2_unmarked],
+            removed_indices: v2_orig,
+        },
+        Some(v2_ds.manifest.version),
+        None,
+        None,
+        v2_ds.session(),
+        false,
+    )
+    .await
+    .unwrap();
+    let v2_reopened = Dataset::open(&v2_dir).await.unwrap();
+    let v2_seg = &v2_reopened
+        .load_indices_by_name("labels_idx")
+        .await
+        .unwrap()[0];
+    let v2_store = Arc::new(
+        LanceIndexStore::from_dataset_for_existing(&v2_reopened, v2_seg)
+            .await
+            .unwrap(),
+    );
+    let v2_loaded = LabelListIndexPlugin
+        .load_index(
+            v2_store,
+            &prost_types::Any::default(),
+            v2_seg.index_version as u32,
+            None,
+            &lance_core::cache::LanceCache::no_cache(),
+        )
+        .await
+        .unwrap();
+    let SearchResult::Exact(v2_nulls) = v2_loaded
+        .search(
+            &LabelListQuery::IsNull,
+            &lance_index::metrics::NoOpMetricsCollector,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Exact for unmarked v2");
+    };
+    assert_eq!(v2_nulls.true_rows().len(), Some(2));
+    for (filter, expected) in [
+        ("labels IS NULL", 2),
+        ("labels IS NOT NULL", 2),
+        ("NOT array_has_any(labels, [1])", 1),
+        ("NOT array_has_any(labels, [1, 2]) AND labels IS NULL", 0),
+    ] {
+        let mut plan_scan = v2_reopened.scan();
+        plan_scan.filter(filter).unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery"),
+            "unmarked v2 {filter}: {plan}"
+        );
+        let mut scan = v2_reopened.scan();
+        scan.use_scalar_index(true).filter(filter).unwrap();
+        let mut flat = v2_reopened.scan();
+        flat.use_scalar_index(false).filter(filter).unwrap();
+        let indexed_rows = scan.try_into_batch().await.unwrap().num_rows();
+        let flat_rows = flat.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(indexed_rows, expected, "unmarked v2 {filter}");
+        assert_eq!(
+            indexed_rows, flat_rows,
+            "unmarked v2 indexed vs flat {filter}"
+        );
+    }
+
+    // 5) Non-nullable column with an unmarked v1 segment MUST preserve exact
+    // index execution for NOT, predicate equality, and positive membership across
+    // Dataset::scan, assigned retrieval, and scoped exact retrieval.
+    let nn_dir = TempStrDir::default();
+    let mut nn_builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+    nn_builder.append(true); // row 0: []
+    nn_builder.values().append_null();
+    nn_builder.append(true); // row 1: [NULL]
+    nn_builder.values().append_value(1);
+    nn_builder.values().append_null();
+    nn_builder.append(true); // row 2: [1, NULL]
+    nn_builder.values().append_value(1);
+    nn_builder.values().append_value(2);
+    nn_builder.append(true); // row 3: [1, 2]
+    let nn_labels = Arc::new(nn_builder.finish());
+    let nn_schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("id", DataType::Int32, false),
+        arrow_schema::Field::new("labels", nn_labels.data_type().clone(), false),
+    ]));
+    let nn_batch = RecordBatch::try_new(
+        nn_schema.clone(),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![0, 1, 2, 3])),
+            nn_labels,
+        ],
+    )
+    .unwrap();
+    let mut nn_ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(nn_batch)], nn_schema),
+        &*nn_dir,
+        None,
+    )
+    .await
+    .unwrap();
+    nn_ds
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            Some("labels_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let nn_orig = nn_ds.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(
+        nn_orig[0].index_version,
+        LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32
+    );
+    let nn_unmarked = clone_without_exact_marker(&nn_ds, &nn_orig[0], true).await;
+    Dataset::commit(
+        &*nn_dir,
+        Operation::CreateIndex {
+            new_indices: vec![nn_unmarked],
+            removed_indices: nn_orig,
+        },
+        Some(nn_ds.manifest.version),
+        None,
+        None,
+        nn_ds.session(),
+        false,
+    )
+    .await
+    .unwrap();
+    let nn_reopened = Arc::new(Dataset::open(&nn_dir).await.unwrap());
+    let nn_seg = &nn_reopened
+        .load_indices_by_name("labels_idx")
+        .await
+        .unwrap()[0];
+    let nn_planner = lance_datafusion::planner::Planner::new(Arc::new(nn_reopened.schema().into()));
+    for (filter, expected_rows) in [
+        ("array_has_any(labels, [1])", vec![2u64, 3u64]),
+        ("NOT array_has_any(labels, [1, 2])", vec![0u64, 1u64]),
+        ("array_has_any(labels, [1, 2]) = false", vec![0u64, 1u64]),
+        (
+            "array_has_any(labels, [1]) = array_has_any(labels, [2])",
+            vec![0u64, 1u64, 3u64],
+        ),
+    ] {
+        let mut plan_scan = nn_reopened.scan();
+        plan_scan.filter(filter).unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery"),
+            "non-nullable unmarked v1 must stay on ScalarIndexQuery for {filter}: {plan}"
+        );
+        let mut scan = nn_reopened.scan();
+        scan.use_scalar_index(true).filter(filter).unwrap();
+        let mut flat = nn_reopened.scan();
+        flat.use_scalar_index(false).filter(filter).unwrap();
+        let indexed_rows = scan.try_into_batch().await.unwrap().num_rows();
+        let flat_rows = flat.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(indexed_rows, expected_rows.len(), "non-nullable {filter}");
+        assert_eq!(
+            indexed_rows, flat_rows,
+            "non-nullable indexed vs flat {filter}"
+        );
+
+        let expr = nn_planner
+            .optimize_expr(nn_planner.parse_filter(filter).unwrap())
+            .unwrap();
+        let (assigned, cov) = evaluate_assigned_scalar_filter(
+            &nn_reopened,
+            "labels_idx",
+            &expr,
+            nn_reopened.fragment_bitmap().as_ref(),
+            &[nn_seg.uuid],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(
+            assigned.is_exact(),
+            "non-nullable unmarked v1 assigned retrieval must stay exact for {filter}"
+        );
+        assert_eq!(cov, *nn_reopened.fragment_bitmap().as_ref());
+        let assigned_rows: Vec<u64> = (0u64..4)
+            .filter(|&row| assigned.lower.selected(row))
+            .collect();
+        assert_eq!(assigned_rows, expected_rows, "non-nullable {filter}");
+
+        let scoped = evaluate_scoped_exact_scalar_filter(
+            &nn_reopened,
+            &expr,
+            Some(nn_reopened.fragment_bitmap().as_ref()),
+            &[],
+            Some(&std::collections::HashSet::from([nn_seg.uuid])),
+        )
+        .await
+        .unwrap();
+        match scoped {
+            ExactScalarEval::Exact { mask, .. } => {
+                let scoped_rows: Vec<u64> = (0u64..4).filter(|&row| mask.selected(row)).collect();
+                assert_eq!(scoped_rows, expected_rows, "non-nullable scoped {filter}");
+            }
+            ExactScalarEval::RequiresResidual { reason } => {
+                panic!(
+                    "non-nullable unmarked v1 scoped exact retrieval fell back for {filter}: {reason}"
+                );
+            }
+        }
+    }
+
+    // Wrapped non-nullable v1 handles must still delegate `remap_streaming`
+    // directly to the underlying `LabelListIndex` (not fall back to the default
+    // implementation, which declines without `stored_fragments`).
+    #[derive(Debug)]
+    struct IdentityBatchRemapper;
+    #[lance_derive::async_trait]
+    impl lance_index::scalar::BatchRowIdRemapper for IdentityBatchRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> crate::Result<Vec<Option<u64>>> {
+            Ok(row_ids.iter().copied().map(Some).collect())
+        }
+    }
+    let nn_opened = crate::index::scalar::open_scalar_index(
+        &nn_reopened,
+        "labels",
+        nn_seg,
+        &lance_index::metrics::NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let streaming_uuid = Uuid::new_v4();
+    let streaming_dest =
+        LanceIndexStore::from_dataset_for_new(&nn_reopened, &streaming_uuid).unwrap();
+    let remapped_streaming = nn_opened
+        .remap_streaming(
+            &lance_index::scalar::RowAddrTranslator::Batch(Arc::new(IdentityBatchRemapper)),
+            &streaming_dest,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        remapped_streaming.index_version,
+        LABEL_LIST_ROW_ID_DOMAIN_VERSION
+    );
+
+    // 6) Corrupt nullable v1 segment missing required `lance:label_list_nulls`
+    // metadata MUST surface an internal corruption error rather than silently
+    // falling back to unknown bounds, even when paired with an earlier or later
+    // unmarked v1 segment in the same logical index.
+    let rebuilt_seg = &rebuilt[0];
+    let unmarked_frag0 = clone_without_exact_marker(&dataset, rebuilt_seg, false).await;
+    let mut unmarked_frag0 = unmarked_frag0;
+    unmarked_frag0.fragment_bitmap = Some([0u32].into_iter().collect());
+
+    let corrupt_src = LanceIndexStore::from_dataset_for_existing(&dataset, rebuilt_seg)
+        .await
+        .unwrap();
+    let corrupt_reader = corrupt_src
+        .open_index_file(BITMAP_LOOKUP_NAME)
+        .await
+        .unwrap();
+    let corrupt_batch = corrupt_reader
+        .read_range(0..corrupt_reader.num_rows(), None)
+        .await
+        .unwrap();
+    let mut corrupt_meta = corrupt_reader.schema().metadata.clone();
+    corrupt_meta.remove(LABEL_LIST_NULLS_METADATA_KEY);
+    corrupt_meta.remove(LABEL_LIST_NULLS_EXACT_METADATA_KEY);
+    let corrupt_arrow_schema: arrow_schema::Schema = corrupt_reader.schema().into();
+    let corrupt_clean_schema = Arc::new(arrow_schema::Schema::new(
+        corrupt_arrow_schema.fields().clone(),
+    ));
+    let corrupt_uuid = Uuid::new_v4();
+    let corrupt_dst = LanceIndexStore::from_dataset_for_new(&dataset, &corrupt_uuid).unwrap();
+    let mut corrupt_writer = corrupt_dst
+        .new_index_file(BITMAP_LOOKUP_NAME, corrupt_clean_schema)
+        .await
+        .unwrap();
+    corrupt_writer
+        .write_record_batch(corrupt_batch)
+        .await
+        .unwrap();
+    let corrupt_file = corrupt_writer
+        .finish_with_metadata(corrupt_meta)
+        .await
+        .unwrap();
+    let mut corrupt_seg = rebuilt_seg.clone();
+    corrupt_seg.uuid = corrupt_uuid;
+    corrupt_seg.fragment_bitmap = Some([1u32].into_iter().collect());
+    corrupt_seg.files = Some(lance_index::scalar::index_files_to_table(vec![
+        corrupt_file,
+    ]));
+
+    let mut current_ds = dataset.clone();
+    let mut current_indices = rebuilt.clone();
+    for (order_label, pair) in [
+        (
+            "unmarked_first",
+            vec![unmarked_frag0.clone(), corrupt_seg.clone()],
+        ),
+        (
+            "corrupt_first",
+            vec![corrupt_seg.clone(), unmarked_frag0.clone()],
+        ),
+    ] {
+        Dataset::commit(
+            &*dir,
+            Operation::CreateIndex {
+                new_indices: pair.clone(),
+                removed_indices: current_indices,
+            },
+            Some(current_ds.manifest.version),
+            None,
+            None,
+            current_ds.session(),
+            false,
+        )
+        .await
+        .unwrap();
+        current_ds = Dataset::open(&dir).await.unwrap();
+        current_indices = pair;
+        let corrupt_ds = Arc::new(current_ds.clone());
+        let corrupt_planner =
+            lance_datafusion::planner::Planner::new(Arc::new(corrupt_ds.schema().into()));
+        let assigned_ids: Vec<Uuid> = current_indices.iter().map(|s| s.uuid).collect();
+        for filter in ["labels IS NULL", "NOT array_has_any(labels, [1, 2])"] {
+            let expr = corrupt_planner
+                .optimize_expr(corrupt_planner.parse_filter(filter).unwrap())
+                .unwrap();
+            let err = evaluate_assigned_scalar_filter(
+                &corrupt_ds,
+                "labels_idx",
+                &expr,
+                corrupt_ds.fragment_bitmap().as_ref(),
+                &assigned_ids,
+                &[],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(LABEL_LIST_NULLS_METADATA_KEY),
+                "corrupt v1 segment ({order_label}) missing required nulls key must error for {filter}, got: {err}"
+            );
+        }
+    }
+
+    // 7) Missing assigned v1 index file MUST surface an error in both segment
+    // orders rather than silently degrading to unknown bounds.
+    let missing_file = std::path::Path::new(&*dir)
+        .join("_indices")
+        .join(corrupt_seg.uuid.to_string())
+        .join(BITMAP_LOOKUP_NAME);
+    std::fs::remove_file(&missing_file).unwrap();
+    for (order_label, pair) in [
+        (
+            "unmarked_first",
+            vec![unmarked_frag0.clone(), corrupt_seg.clone()],
+        ),
+        (
+            "missing_first",
+            vec![corrupt_seg.clone(), unmarked_frag0.clone()],
+        ),
+    ] {
+        Dataset::commit(
+            &*dir,
+            Operation::CreateIndex {
+                new_indices: pair.clone(),
+                removed_indices: current_indices,
+            },
+            Some(current_ds.manifest.version),
+            None,
+            None,
+            current_ds.session(),
+            false,
+        )
+        .await
+        .unwrap();
+        current_ds = Dataset::open(&dir).await.unwrap();
+        current_indices = pair;
+        let broken_ds = Arc::new(current_ds.clone());
+        let broken_planner =
+            lance_datafusion::planner::Planner::new(Arc::new(broken_ds.schema().into()));
+        let assigned_ids: Vec<Uuid> = current_indices.iter().map(|s| s.uuid).collect();
+        for filter in ["NOT array_has_any(labels, [1, 2])", "labels IS NULL"] {
+            let expr = broken_planner
+                .optimize_expr(broken_planner.parse_filter(filter).unwrap())
+                .unwrap();
+            let err = evaluate_assigned_scalar_filter(
+                &broken_ds,
+                "labels_idx",
+                &expr,
+                broken_ds.fragment_bitmap().as_ref(),
+                &assigned_ids,
+                &[],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                !matches!(err, crate::Error::InvalidInput { .. }),
+                "missing v1 index file ({order_label}) must surface I/O error for {filter}, got: {err}"
+            );
+        }
     }
 }
 #[tokio::test]

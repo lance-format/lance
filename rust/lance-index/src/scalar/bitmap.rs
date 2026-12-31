@@ -2354,6 +2354,11 @@ impl BitmapBatchWriter {
         Ok(())
     }
 
+    /// Attach a key-value entry to the file's schema metadata.
+    pub(crate) fn add_metadata(&mut self, key: String, value: String) {
+        self.buffer_indices.insert(key, value);
+    }
+
     /// Serialize and buffer a single (key, bitmap) pair, flushing the current
     /// batch to disk if adding it would exceed `max_buffered_bytes` or Arrow's
     /// `i32` offset ceiling.

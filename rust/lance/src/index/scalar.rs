@@ -81,7 +81,8 @@ use lance_index::scalar::inverted::{
     reserve_bytes,
 };
 use lance_index::scalar::label_list::{
-    LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_NULLS_MIN_VERSION,
+    LABEL_LIST_NULLS_EXACT_METADATA_KEY, LABEL_LIST_NULLS_METADATA_KEY,
+    LABEL_LIST_NULLS_MIN_VERSION, LABEL_LIST_ROW_ADDR_DOMAIN_VERSION,
 };
 use lance_index::scalar::minhash_lsh::is_minhash_details_type;
 use lance_index::scalar::ngram::POSTINGS_FILENAME;
@@ -1294,19 +1295,248 @@ pub async fn load_scalar_segment_params(
         .derive_index_params()
 }
 
+/// Returns `true` when the index's single keyed column and every enclosing
+/// ancestor field in `dataset.schema()` are schema-proven non-nullable.
+pub(crate) fn index_column_is_non_nullable(dataset: &Dataset, index: &IndexMetadata) -> bool {
+    let Some(field_id) = index.keyed_field() else {
+        return false;
+    };
+    dataset
+        .schema()
+        .field_ancestry_by_id(field_id)
+        .is_some_and(|ancestors| {
+            !ancestors.is_empty() && ancestors.iter().all(|field| !field.nullable)
+        })
+}
+
+/// Query-time wrapper for a `LabelList` index on a schema-proven non-nullable
+/// column. Because no row can contain a NULL list value, `IS NULL` is exact
+/// empty and membership queries under `NOT` (`track_nulls = true`) remain exact
+/// without requiring the file-level `lance:label_list_nulls_exact` marker.
+#[derive(Debug)]
+struct NonNullableLabelListIndex {
+    inner: Arc<dyn ScalarIndex>,
+}
+
+impl lance_core::deepsize::DeepSizeOf for NonNullableLabelListIndex {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[lance_derive::async_trait]
+impl Index for NonNullableLabelListIndex {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
+    }
+
+    fn as_index(self: Arc<Self>) -> Arc<dyn Index> {
+        self
+    }
+
+    fn statistics(&self) -> Result<serde_json::Value> {
+        self.inner.statistics()
+    }
+
+    async fn prewarm(&self) -> Result<()> {
+        self.inner.prewarm().await
+    }
+
+    fn supports_scoped_prewarm(&self) -> bool {
+        self.inner.supports_scoped_prewarm()
+    }
+
+    async fn verify_prewarm_residency(&self) -> Result<()> {
+        self.inner.verify_prewarm_residency().await
+    }
+
+    fn index_type(&self) -> IndexType {
+        self.inner.index_type()
+    }
+
+    async fn calculate_included_frags(&self) -> Result<roaring::RoaringBitmap> {
+        self.inner.calculate_included_frags().await
+    }
+}
+
+#[lance_derive::async_trait]
+impl ScalarIndex for NonNullableLabelListIndex {
+    async fn search(
+        &self,
+        query: &dyn lance_index::scalar::AnyQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<lance_index::scalar::SearchResult> {
+        self.search_with_options(
+            query,
+            lance_index::scalar::SearchOptions::default(),
+            metrics,
+        )
+        .await
+    }
+
+    async fn search_with_options(
+        &self,
+        query: &dyn lance_index::scalar::AnyQuery,
+        options: lance_index::scalar::SearchOptions,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<lance_index::scalar::SearchResult> {
+        if matches!(
+            query
+                .as_any()
+                .downcast_ref::<lance_index::scalar::LabelListQuery>(),
+            Some(lance_index::scalar::LabelListQuery::IsNull)
+        ) {
+            return Ok(lance_index::scalar::SearchResult::Exact(
+                lance_select::NullableRowAddrSet::default(),
+            ));
+        }
+        self.inner
+            .search_with_options(query, options.with_track_nulls(false), metrics)
+            .await
+    }
+
+    async fn candidate_fragment_ids(
+        &self,
+        query: &dyn lance_index::scalar::AnyQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<roaring::RoaringBitmap>> {
+        self.inner.candidate_fragment_ids(query, metrics).await
+    }
+
+    fn as_ordered(&self) -> Option<&dyn lance_index::scalar::OrderedScalarIndex> {
+        self.inner.as_ordered()
+    }
+
+    fn lookup<'a>(
+        &'a self,
+        keys: arrow_array::ArrayRef,
+        metrics: &'a dyn MetricsCollector,
+    ) -> Result<futures::stream::BoxStream<'a, Result<arrow_array::RecordBatch>>> {
+        self.inner.lookup(keys, metrics)
+    }
+
+    fn results_are_row_addresses(&self) -> bool {
+        self.inner.results_are_row_addresses()
+    }
+
+    #[allow(deprecated)]
+    fn can_remap(&self) -> bool {
+        self.inner.can_remap()
+    }
+
+    async fn remap(
+        &self,
+        mapping: &lance_core::utils::row_addr_remap::RowAddrRemap,
+        dest_store: &dyn IndexStore,
+    ) -> Result<CreatedIndex> {
+        self.inner.remap(mapping, dest_store).await
+    }
+
+    fn stored_fragments(&self) -> Option<roaring::RoaringBitmap> {
+        self.inner.stored_fragments()
+    }
+
+    async fn remap_streaming(
+        &self,
+        translator: &lance_index::scalar::RowAddrTranslator,
+        dest_store: &dyn IndexStore,
+    ) -> Result<CreatedIndex> {
+        self.inner.remap_streaming(translator, dest_store).await
+    }
+
+    async fn update(
+        &self,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        old_data_filter: Option<lance_index::scalar::OldIndexDataFilter>,
+    ) -> Result<CreatedIndex> {
+        self.inner
+            .update(new_data, dest_store, old_data_filter)
+            .await
+    }
+
+    fn update_criteria(&self) -> lance_index::scalar::UpdateCriteria {
+        self.inner.update_criteria()
+    }
+
+    fn derive_index_params(&self) -> Result<ScalarIndexParams> {
+        self.inner.derive_index_params()
+    }
+
+    fn training_data_type(&self) -> Option<DataType> {
+        self.inner.training_data_type()
+    }
+
+    async fn is_all_null(&self) -> Result<bool> {
+        self.inner.is_all_null().await
+    }
+
+    fn value_range(
+        &self,
+    ) -> Option<(
+        datafusion::scalar::ScalarValue,
+        datafusion::scalar::ScalarValue,
+    )> {
+        self.inner.value_range()
+    }
+}
+
+fn maybe_wrap_non_nullable_label_list(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    index_details: &prost_types::Any,
+    opened: Arc<dyn ScalarIndex>,
+) -> Arc<dyn ScalarIndex> {
+    if index_details.type_url.ends_with("LabelListIndexDetails")
+        && index.index_version < LABEL_LIST_ROW_ADDR_DOMAIN_VERSION as i32
+        && index_column_is_non_nullable(dataset, index)
+    {
+        Arc::new(NonNullableLabelListIndex { inner: opened })
+    } else {
+        opened
+    }
+}
+
+/// Validates that a nullable `v1+` `LabelList` segment has the required
+/// `lance:label_list_nulls` metadata key (returning an error on metadata
+/// corruption) and reports whether its file-level metadata carries the
+/// `lance:label_list_nulls_exact = "true"` marker.
+pub(crate) async fn validate_and_check_v1_label_list_exact_nulls(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    index_store: &dyn IndexStore,
+) -> Result<bool> {
+    if index_column_is_non_nullable(dataset, index) {
+        return Ok(true);
+    }
+
+    let reader = index_store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+    let metadata = &reader.schema().metadata;
+    if !metadata.contains_key(LABEL_LIST_NULLS_METADATA_KEY) {
+        return Err(Error::internal(format!(
+            "LabelList index {} is missing required metadata key {}",
+            index.name, LABEL_LIST_NULLS_METADATA_KEY
+        )));
+    }
+
+    Ok(metadata
+        .get(LABEL_LIST_NULLS_EXACT_METADATA_KEY)
+        .is_some_and(|v| v == "true"))
+}
+
 async fn validate_label_list_index_compatibility(
     dataset: &Dataset,
     index: &IndexMetadata,
     index_store: &dyn IndexStore,
 ) -> Result<()> {
-    let Some(field) = index
+    let Some(_field) = index
         .keyed_field()
         .and_then(|id| dataset.schema().field_by_id(id))
     else {
         return Ok(());
     };
 
-    if !field.nullable {
+    if index_column_is_non_nullable(dataset, index) {
         return Ok(());
     }
 
@@ -1318,18 +1548,7 @@ async fn validate_label_list_index_compatibility(
         return Ok(());
     }
 
-    let reader = index_store.open_index_file(BITMAP_LOOKUP_NAME).await?;
-    if !reader
-        .schema()
-        .metadata
-        .contains_key(LABEL_LIST_NULLS_METADATA_KEY)
-    {
-        return Err(Error::internal(format!(
-            "LabelList index {} is missing required metadata key {}",
-            index.name, LABEL_LIST_NULLS_METADATA_KEY
-        )));
-    }
-
+    validate_and_check_v1_label_list_exact_nulls(dataset, index, index_store).await?;
     Ok(())
 }
 
@@ -1361,7 +1580,7 @@ fn declared_version_cache_namespace(index: &IndexMetadata) -> Option<String> {
     let details = index.index_details.as_deref()?;
     match lance_table::format::IndexDetailsType::from_url(&details.type_url)? {
         lance_table::format::IndexDetailsType::LabelList => {
-            if index.index_version < LABEL_LIST_NULLS_MIN_VERSION {
+            if index.index_version < LABEL_LIST_ROW_ADDR_DOMAIN_VERSION as i32 {
                 Some(format!("label-list-v{}", index.index_version))
             } else {
                 None
@@ -1975,6 +2194,7 @@ where
                 ),
             ));
         }
+        let opened = maybe_wrap_non_nullable_label_list(dataset, index, &index_details, opened);
         return Ok((opened, None));
     }
 
@@ -2095,6 +2315,7 @@ where
         return Ok((reloaded, guard));
     }
     let guard = guard_slot.into_inner().unwrap();
+    let opened = maybe_wrap_non_nullable_label_list(dataset, index, &index_details, opened);
     Ok((opened, guard))
 }
 
