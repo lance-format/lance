@@ -945,6 +945,18 @@ pub struct FragmentDeltaPackRef {
     /// Enables 1-RTT cold footer range reads.
     #[prost(uint32, tag = "6")]
     pub footer_size_bytes: u32,
+    /// Exact number of fragments this pack adds: IDs that were not live before the
+    /// commits it covers and are live after them.
+    ///
+    /// With `removed_fragments`, lets readers update the live fragment IDs without
+    /// reading the pack footer on common commits.
+    #[prost(uint64, tag = "7")]
+    pub added_fragments: u64,
+    /// Exact number of fragments this pack removes: IDs that were live before the
+    /// commits it covers and are not live after them. Must equal the pack's
+    /// number of `remove_fragment` actions.
+    #[prost(uint64, tag = "8")]
+    pub removed_fragments: u64,
 }
 impl ::prost::Name for FragmentDeltaPackRef {
     const NAME: &'static str = "FragmentDeltaPackRef";

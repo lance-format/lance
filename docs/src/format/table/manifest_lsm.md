@@ -262,8 +262,17 @@ and applies `fragment_l0_tail` oldest to newest:
 
 - **Inline entries**: insert `upsert_fragment` IDs, remove `remove_fragment` IDs,
   and ignore `replace_deletion_file`.
-- **Spilled entries**: read the pack footer and compute
-  `live = (live | filter) - removed_fragment_ids`.
+- **Spilled entries**: check the counts on `FragmentDeltaPackRef` first. Two
+  common cases don't need the pack footer:
+    - **Changes to existing fragments only** (`added_fragments == 0` and
+      `removed_fragments == 0`): the live set stays the same.
+    - **Appends only** (`removed_fragments == 0`,
+      `added_fragments == num_entries`, and
+      `max_fragment_id - min_fragment_id + 1 == added_fragments`): insert every
+      ID from `min_fragment_id` through `max_fragment_id`.
+
+    Otherwise, read the pack footer and compute
+    `live = (live | filter) - removed_fragment_ids`.
 
 The resulting cardinality must equal `ManifestLsmMetadata.total_fragments` (the
 version's post-L0 fragment count). L0-only commits leave `live_fragment_ids`
@@ -495,6 +504,9 @@ Additional pack checks:
   the exact set of `fragment_id`s in the pack's leaves (no false
   positives/negatives). `FragmentDeltaLeafDirectory.removed_fragment_ids` must
   record exact `remove_fragment` IDs (empty bytes when none).
+- **Added and removed counts**: `FragmentDeltaPackRef.removed_fragments` must
+  equal the number of `removed_fragment_ids`, and
+  `added_fragments + removed_fragments <= num_entries`.
 - **Directory agreement**: On L2 fragment base packs, `leaf_count` must equal
   the `l2_leaves` count for that pack, with matching `min_fragment_id`,
   `max_fragment_id`, `visible_rows`, and `num_entries`. On delta/index packs,

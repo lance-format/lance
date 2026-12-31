@@ -220,6 +220,20 @@ message FragmentDeltaPackRef {
    * Enables 1-RTT cold footer range reads.
    */
   uint32 footer_size_bytes = 6;
+
+  /* Exact number of fragments this pack adds: IDs that were not live before the
+   * commits it covers and are live after them.
+   *
+   * With `removed_fragments`, lets readers update the live fragment IDs without
+   * reading the pack footer on common commits.
+   */
+  uint64 added_fragments = 7;
+
+  /* Exact number of fragments this pack removes: IDs that were live before the
+   * commits it covers and are not live after them. Must equal the pack's
+   * number of `remove_fragment` actions.
+   */
+  uint64 removed_fragments = 8;
 }
 
 /* Entry in FragmentDomainRoot.l2_leaves pointing to one Arrow IPC leaf stream
