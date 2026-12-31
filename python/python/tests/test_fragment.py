@@ -424,6 +424,30 @@ def test_fragment_session(tmp_path: Path):
     assert session.take(range(1, 5)).schema.names == ["a", "b", "_rowaddr"]
 
 
+@pytest.mark.parametrize(
+    "indices",
+    [
+        pa.array([99, 3, 0, 3, 99], pa.uint64()).slice(1, 3),
+        pa.chunked_array([[3], [], [0, 3]], pa.int16()),
+    ],
+)
+def test_fragment_take_arrow_indices(tmp_path: Path, indices):
+    table = pa.table({"a": range(5)})
+    frag = write_dataset(table, tmp_path).get_fragment(0)
+    expected = table.take([3, 0, 3])
+    assert frag.take(indices) == expected
+    assert frag.open_session().take(indices) == expected
+
+
+def test_fragment_session_invalid_arrow_indices(tmp_path: Path):
+    frag = write_dataset(pa.table({"a": range(5)}), tmp_path).get_fragment(0)
+    session = frag.open_session()
+    with pytest.raises(TypeError):
+        session.take(pa.array([1, None]))
+    with pytest.raises(OverflowError):
+        session.take(pa.chunked_array([[2**32], [None]], pa.uint64()))
+
+
 def test_write_fragments(tmp_path: Path):
     # Should result in two files since each batch is 8MB and max_bytes_per_file is small
     batch_values = [f"{i:08x}" + "0" * 1016 for i in range(1024 * 8)]

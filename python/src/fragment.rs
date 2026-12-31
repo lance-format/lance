@@ -48,6 +48,7 @@ use tokio::sync::Mutex;
 
 use crate::dataset::write::{PyWriteDest, get_write_params, transforms_from_python};
 use crate::error::PythonErrorExt;
+use crate::rowids::extract_take_positions;
 use crate::schema::{LanceSchema, logical_schema_from_lance};
 use crate::utils::{PyLance, export_vec, extract_vec};
 use crate::{Dataset, Scanner, rt};
@@ -287,7 +288,7 @@ impl FileFragment {
     #[pyo3(signature=(row_indices, columns=None))]
     fn take<'py>(
         self_: PyRef<'py, Self>,
-        row_indices: Vec<u64>,
+        #[pyo3(from_py_with = extract_take_positions)] row_indices: Vec<u64>,
         columns: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // Fragment offsets are u32; reject larger values instead of letting
@@ -1213,7 +1214,10 @@ pub struct FragmentSession {
 #[pymethods]
 impl FragmentSession {
     #[pyo3(signature=(indices))]
-    pub fn take<'py>(self_: PyRef<'py, Self>, indices: Vec<u32>) -> PyResult<Bound<'py, PyAny>> {
+    pub fn take<'py>(
+        self_: PyRef<'py, Self>,
+        #[pyo3(from_py_with = extract_take_positions)] indices: Vec<u32>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let session = self_.session.clone();
         let batch = rt()
             .spawn(

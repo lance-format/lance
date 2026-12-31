@@ -224,7 +224,10 @@ fn row_ids_from_arrow(array: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
 
 /// Read absolute positions from Arrow integer buffers; keep PyO3's sequence
 /// conversion for other inputs, including extension scalars with `__index__`.
-pub(crate) fn extract_take_positions(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+pub(crate) fn extract_take_positions<'py, T>(ob: &Bound<'py, PyAny>) -> PyResult<Vec<T>>
+where
+    T: FromPyObjectOwned<'py> + TryFrom<u64>,
+{
     if ob.is_instance_of::<PyList>() || ob.is_instance_of::<PyTuple>() {
         return ob.extract();
     }
@@ -245,14 +248,26 @@ pub(crate) fn extract_take_positions(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>
     }
 
     let mut positions = Vec::with_capacity(ob.len()?);
-    if chunked {
-        for chunk in ob.call_method0("iterchunks")?.try_iter()? {
-            append_arrow_row_ids(&chunk?, &mut positions)?;
-        }
+    let result = if chunked {
+        ob.call_method0("iterchunks")?
+            .try_iter()?
+            .try_for_each(|chunk| append_arrow_row_ids(&chunk?, &mut positions))
     } else {
-        append_arrow_row_ids(ob, &mut positions)?;
+        append_arrow_row_ids(ob, &mut positions)
+    };
+    // Session offsets are u32. On invalid Arrow input replay PyO3's original
+    // extraction to preserve the first failing scalar and its exception.
+    if let Err(err) = result {
+        if err.is_instance_of::<PyOverflowError>(py) || err.is_instance_of::<PyTypeError>(py) {
+            return ob.extract();
+        }
+        return Err(err);
     }
-    Ok(positions)
+    positions
+        .into_iter()
+        .map(T::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .or_else(|_| ob.extract())
 }
 
 /// Read the row ids passed to `take_rows`: a `pyarrow.Array` or
