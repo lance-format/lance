@@ -17,21 +17,32 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use super::config::ShardWriterConfig;
-use super::schema::{WriterSchema, conform_to_storage_schema};
+use super::schema::{
+    WriterSchema, conform_to_storage_schema, estimate_normalization_scratch_bytes,
+    lance_schema_heap_bytes, schema_heap_bytes, schema_stamp_and_blob_expansion_bytes,
+};
 use super::writer::{memtable_cannot_take, memtable_reached_flush_threshold};
 use crate::Dataset;
 use crate::dataset::blob::prepared_blob_ids;
-use crate::dataset::mem_wal::api::{ReadOnlyShardRecovery, load_recovery_writer_schema};
+use crate::dataset::mem_wal::api::{
+    ReadOnlyIndexMode, ReadOnlyShardRecovery, RecoveryMemoryBudget, RecoveryMemoryReservation,
+    load_recovery_writer_schema,
+};
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::memtable::batch_store::{BatchStore, StoredBatch};
 use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
 use crate::dataset::mem_wal::memtable::{MemTable, pk_bloom_filter_bytes};
+use crate::dataset::mem_wal::reconcile::{Plan, rebind_identity_schema};
 use crate::dataset::mem_wal::scanner::{InMemoryMemTableRef, InMemoryMemTables};
 use crate::dataset::mem_wal::wal::{
     BoundaryEpochAnchor, VerifiedReplayPrefetch, WalFlusher, WalReadEntry, WalReplayReader,
     WalTailer,
 };
+
+/// Initial `BatchStore` slot capacity used by [`ReadOnlyIndexMode::PrimaryKeyOnly`]
+/// before doubling dynamically as a generation accumulates more batches.
+const INITIAL_PK_ONLY_BATCH_CAPACITY: usize = 64;
 
 /// Replay WAL entries written after the last successfully-flushed SSTable
 /// into the freshly-built MemTable. Updates any in-memory indexes attached to
@@ -74,6 +85,9 @@ trait WalReplaySource {
         None
     }
     fn manifest_store_for_fence(&self) -> Option<&ShardManifestStore> {
+        None
+    }
+    fn external_budget(&self) -> Option<&Arc<RecoveryBudgetController>> {
         None
     }
     fn fatal(&self, err: Error) -> Self::Abort;
@@ -122,11 +136,20 @@ impl From<Error> for ReadOnlyAbort {
     }
 }
 
-struct ReadOnlySource;
+struct ReadOnlySource {
+    /// Set only when an external [`RecoveryMemoryBudget`] is attached, enabling
+    /// budgeted `stat` + incremental IPC decode across ordered, boundary, and
+    /// lookahead WAL reads while keeping default (`memory_budget: None`) reads
+    /// strictly single-GET with zero extra `stat()` calls.
+    external_budget: Option<Arc<RecoveryBudgetController>>,
+}
 
 impl WalReplaySource for ReadOnlySource {
     type Abort = ReadOnlyAbort;
 
+    fn external_budget(&self) -> Option<&Arc<RecoveryBudgetController>> {
+        self.external_budget.as_ref()
+    }
     fn fatal(&self, err: Error) -> Self::Abort {
         ReadOnlyAbort::Fatal(err)
     }
@@ -180,10 +203,12 @@ struct ReplayThresholds {
 }
 
 enum CursorStep {
-    /// Next non-empty, unflushed, non-orphan WAL entry ready for application.
+    /// Next non-empty, unflushed, non-orphan WAL entry ready for application,
+    /// paired with its live decode [`BudgetLease`] when an external budget is
+    /// attached (`None` on default internal budget).
     /// The cursor does not advance `position`, `last_valid_wal_position`, or
     /// `last_replayed_generation` until [`WalReplayCursor::commit_entry`] runs.
-    Entry(WalReadEntry),
+    Entry(WalReadEntry, Option<BudgetLease>),
     /// Replay reached the end of the contiguous WAL (or our own fence sentinel).
     Done { next_wal_position: u64 },
 }
@@ -204,26 +229,50 @@ async fn resolve_boundary_epoch<S: WalReplaySource>(
     meta: CursorMeta,
     trigger_position: u64,
 ) -> std::result::Result<u64, S::Abort> {
-    if let Some((boundary, _)) = reader
-        .read_point_entry(meta.boundary_pos)
-        .await
-        .map_err(|err| source.fatal(err))?
-    {
-        if boundary.writer_epoch > meta.epoch_ceiling {
+    let boundary_opt = if let Some(controller) = source.external_budget() {
+        let mut transient_lease = BudgetLease::new(Arc::clone(controller));
+        let entry = reader
+            .read_entry_budgeted(meta.boundary_pos, &mut transient_lease)
+            .await
+            .map_err(|err| source.fatal(err))?;
+        let epoch = entry.map(|e| e.writer_epoch);
+        drop(transient_lease);
+        epoch
+    } else {
+        reader
+            .read_point_entry(meta.boundary_pos)
+            .await
+            .map_err(|err| source.fatal(err))?
+            .map(|(e, _)| e.writer_epoch)
+    };
+
+    if let Some(boundary_epoch) = boundary_opt {
+        if boundary_epoch > meta.epoch_ceiling {
             return Err(epoch_exceeded(
                 source,
                 meta,
                 format_args!("boundary entry at position {}", meta.boundary_pos),
-                boundary.writer_epoch,
+                boundary_epoch,
             ));
         }
-        Ok(boundary.writer_epoch)
+        Ok(boundary_epoch)
     } else {
-        match reader
-            .find_highest_epoch_at_or_below(meta.boundary_pos, source.fence_position())
-            .await
-            .map_err(|err| source.fatal(err))?
-        {
+        let anchor = if let Some(controller) = source.external_budget() {
+            reader
+                .find_highest_epoch_at_or_below_budgeted(
+                    meta.boundary_pos,
+                    source.fence_position(),
+                    controller,
+                )
+                .await
+                .map_err(|err| source.fatal(err))?
+        } else {
+            reader
+                .find_highest_epoch_at_or_below(meta.boundary_pos, source.fence_position())
+                .await
+                .map_err(|err| source.fatal(err))?
+        };
+        match anchor {
             BoundaryEpochAnchor::Found(anchor_epoch) => {
                 if anchor_epoch > meta.epoch_ceiling {
                     return Err(epoch_exceeded(
@@ -351,12 +400,25 @@ impl<'a, S: WalReplaySource> WalReplayCursor<'a, S> {
     async fn next_entry(&mut self) -> std::result::Result<CursorStep, S::Abort> {
         loop {
             let position = self.position;
-            let Some(entry) = self
-                .reader
-                .read_entry(position)
-                .await
-                .map_err(|err| self.source.fatal(err))?
-            else {
+            let (entry_opt, entry_lease) = if let Some(controller) = self.source.external_budget() {
+                let mut lease = BudgetLease::new(Arc::clone(controller));
+                let entry = self
+                    .reader
+                    .read_entry_budgeted(position, &mut lease)
+                    .await
+                    .map_err(|err| self.source.fatal(err))?;
+                (entry, Some(lease))
+            } else {
+                let entry = self
+                    .reader
+                    .read_entry(position)
+                    .await
+                    .map_err(|err| self.source.fatal(err))?;
+                (entry, None)
+            };
+
+            let Some(entry) = entry_opt else {
+                drop(entry_lease);
                 // If a fence sentinel was written at `fp >= position`, a missing
                 // entry at `position <= fp` violates the contiguous pre-fence WAL
                 // contract — check fencing and abort rather than silently stopping
@@ -381,11 +443,14 @@ impl<'a, S: WalReplaySource> WalReplayCursor<'a, S> {
             };
 
             if entry.writer_epoch > self.meta.epoch_ceiling {
+                let entry_epoch = entry.writer_epoch;
+                drop(entry);
+                drop(entry_lease);
                 return Err(epoch_exceeded(
                     &self.source,
                     self.meta,
                     format_args!("entry at position {position}"),
-                    entry.writer_epoch,
+                    entry_epoch,
                 ));
             }
             if filter_pipelined_entry(
@@ -398,6 +463,8 @@ impl<'a, S: WalReplaySource> WalReplayCursor<'a, S> {
             )
             .await?
             {
+                drop(entry);
+                drop(entry_lease);
                 self.position = self.checked_next_position(position)?;
                 continue;
             }
@@ -406,6 +473,8 @@ impl<'a, S: WalReplaySource> WalReplayCursor<'a, S> {
             // beyond `fence_pos` are unacknowledged post-gap orphans from a
             // crashed predecessor and must never be replayed.
             if self.source.fence_position() == Some(position) {
+                drop(entry);
+                drop(entry_lease);
                 let next_wal_position = self.checked_next_position(position)?;
                 self.position = next_wal_position;
                 return Ok(CursorStep::Done { next_wal_position });
@@ -421,6 +490,8 @@ impl<'a, S: WalReplaySource> WalReplayCursor<'a, S> {
                 (entry.generation, self.last_replayed_generation)
                 && generation < last
             {
+                drop(entry);
+                drop(entry_lease);
                 return Err(self.source.coherence_or_fatal(Error::io(format!(
                     "WAL entry at position {} has generation {} below the generation {} \
                      replayed before it for shard {}",
@@ -431,12 +502,14 @@ impl<'a, S: WalReplaySource> WalReplayCursor<'a, S> {
             // Fence sentinels deserialize to zero batches and are skipped here —
             // they carry only a position, no rows.
             if entry.batches.is_empty() || already_flushed {
+                drop(entry);
+                drop(entry_lease);
                 self.last_valid_wal_position = position;
                 self.position = self.checked_next_position(position)?;
                 continue;
             }
 
-            return Ok(CursorStep::Entry(entry));
+            return Ok(CursorStep::Entry(entry, entry_lease));
         }
     }
 
@@ -530,12 +603,27 @@ impl<'a, S: WalReplaySource> WalReplayCursor<'a, S> {
             if fence_position.is_some_and(|fence| position >= fence) {
                 return Ok(None);
             }
-            let Some((entry, _)) = self
-                .reader
-                .read_point_entry(position)
-                .await
-                .map_err(|err| self.source.fatal(err))?
-            else {
+            let (entry_opt, transient_lease) =
+                if let Some(controller) = self.source.external_budget() {
+                    let mut lease = BudgetLease::new(Arc::clone(controller));
+                    let entry = self
+                        .reader
+                        .read_entry_budgeted(position, &mut lease)
+                        .await
+                        .map_err(|err| self.source.fatal(err))?;
+                    (entry, Some(lease))
+                } else {
+                    let entry = self
+                        .reader
+                        .read_point_entry(position)
+                        .await
+                        .map_err(|err| self.source.fatal(err))?
+                        .map(|(e, _)| e);
+                    (entry, None)
+                };
+
+            let Some(entry) = entry_opt else {
+                drop(transient_lease);
                 // A pre-fence gap can hide a stamp that constrains this prefix.
                 if let Some(fence) = fence_position {
                     return Err(self.source.fatal(Error::io(format!(
@@ -545,15 +633,18 @@ impl<'a, S: WalReplaySource> WalReplayCursor<'a, S> {
                 }
                 return Ok(None);
             };
-            if entry.writer_epoch > self.meta.epoch_ceiling {
+            let entry_epoch = entry.writer_epoch;
+            if entry_epoch > self.meta.epoch_ceiling {
+                drop(entry);
+                drop(transient_lease);
                 return Err(epoch_exceeded(
                     &self.source,
                     self.meta,
                     format_args!("entry at position {position}"),
-                    entry.writer_epoch,
+                    entry_epoch,
                 ));
             }
-            if filter_pipelined_entry(
+            let skip = filter_pipelined_entry(
                 &mut self.reader,
                 &self.source,
                 self.meta,
@@ -561,11 +652,14 @@ impl<'a, S: WalReplaySource> WalReplayCursor<'a, S> {
                 false,
                 &mut lookahead_epoch,
             )
-            .await?
-            {
+            .await?;
+            let has_stamp = entry.generation.is_some() && !entry.batches.is_empty();
+            drop(entry);
+            drop(transient_lease);
+            if skip {
                 continue;
             }
-            if entry.generation.is_some() && !entry.batches.is_empty() {
+            if has_stamp {
                 return Ok(Some(position));
             }
         }
@@ -736,7 +830,7 @@ pub(super) async fn replay_memtable_from_wal(
     let next_wal_position = loop {
         match cursor.next_entry().await? {
             CursorStep::Done { next_wal_position } => break next_wal_position,
-            CursorStep::Entry(entry) => {
+            CursorStep::Entry(entry, _lease) => {
                 let position = entry.entry_position;
                 // Start a new memtable where the entry's recorded generation
                 // changes. Entries with no generation use the size rule below.
@@ -900,38 +994,59 @@ fn flush_replayed_memtable<'a>(
     })
 }
 
-/// Shared cooperative memory budget across all shards in a single read-only
-/// recovery call.
+/// Shared cooperative memory budget controller across all shards in a single
+/// read-only recovery call.
 ///
-/// Tracks MemWAL's cooperative accounted metric:
-/// `BatchStore::slots_bytes(cap) + BatchStore::retained_bytes() + pk_bloom_filter_bytes() + IndexStore::resident_bytes()`.
+/// Supports both:
+/// - Default internal cooperative budget (`external: None`, `local_limit: Some(limit)`),
+/// - External [`RecoveryMemoryBudget`] alone (`external: Some(ext)`, `local_limit: None`),
+/// - Dual-cap (`external: Some(ext)`, `local_limit: Some(cap)`), enforcing the
+///   local cap via CAS strictly BEFORE invoking `ext.try_grow` and rolling back
+///   `local_reserved` atomically if `ext.try_grow` fails.
 ///
 /// Serializes plugin construction and single-batch dynamic index insertion
 /// across concurrent shards via `index_gate` so a rejected recovery can never
 /// amplify across sibling shards.
-pub(in crate::dataset::mem_wal) struct SharedMemoryBudget {
-    limit: usize,
-    reserved: AtomicUsize,
+pub(in crate::dataset::mem_wal) struct RecoveryBudgetController {
+    local_limit: Option<usize>,
+    local_reserved: AtomicUsize,
     peak_reserved: AtomicUsize,
+    external: Option<Arc<dyn RecoveryMemoryBudget>>,
     index_gate: Mutex<()>,
 }
 
-impl SharedMemoryBudget {
-    pub(in crate::dataset::mem_wal) fn new(limit: usize) -> Arc<Self> {
+impl RecoveryBudgetController {
+    pub(in crate::dataset::mem_wal) fn new(
+        local_limit: Option<usize>,
+        external: Option<Arc<dyn RecoveryMemoryBudget>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            limit,
-            reserved: AtomicUsize::new(0),
+            local_limit,
+            local_reserved: AtomicUsize::new(0),
             peak_reserved: AtomicUsize::new(0),
+            external,
             index_gate: Mutex::new(()),
         })
     }
 
-    pub(in crate::dataset::mem_wal) fn limit(&self) -> usize {
-        self.limit
+    #[inline]
+    pub(in crate::dataset::mem_wal) fn has_external_budget(&self) -> bool {
+        self.external.is_some()
     }
 
+    #[inline]
+    pub(in crate::dataset::mem_wal) fn limit(&self) -> usize {
+        self.local_limit.unwrap_or(usize::MAX)
+    }
+
+    #[inline]
+    pub(in crate::dataset::mem_wal) fn local_limit(&self) -> Option<usize> {
+        self.local_limit
+    }
+
+    #[inline]
     pub(in crate::dataset::mem_wal) fn reserved(&self) -> usize {
-        self.reserved.load(Ordering::Acquire)
+        self.local_reserved.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -939,8 +1054,10 @@ impl SharedMemoryBudget {
         self.peak_reserved.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub(in crate::dataset::mem_wal) fn remaining(&self) -> usize {
-        self.limit.saturating_sub(self.reserved())
+        self.local_limit
+            .map_or(usize::MAX, |limit| limit.saturating_sub(self.reserved()))
     }
 
     fn lock_index_gate(&self) -> MutexGuard<'_, ()> {
@@ -950,77 +1067,262 @@ impl SharedMemoryBudget {
     }
 }
 
-/// RAII reservation against a [`SharedMemoryBudget`].
+/// RAII reservation against a [`RecoveryBudgetController`].
 ///
 /// Releases its held bytes automatically on drop, retry, error, or cancellation.
 pub(in crate::dataset::mem_wal) struct BudgetLease {
-    budget: Arc<SharedMemoryBudget>,
-    held: usize,
+    controller: Arc<RecoveryBudgetController>,
+    local_held: usize,
+    ext: Option<Box<dyn RecoveryMemoryReservation>>,
 }
 
 impl BudgetLease {
-    fn new(budget: Arc<SharedMemoryBudget>) -> Self {
-        Self { budget, held: 0 }
+    pub(in crate::dataset::mem_wal) fn new(controller: Arc<RecoveryBudgetController>) -> Self {
+        let ext = controller.external.as_ref().map(|b| b.new_reservation());
+        Self {
+            controller,
+            local_held: 0,
+            ext,
+        }
     }
 
-    fn budget(&self) -> &Arc<SharedMemoryBudget> {
-        &self.budget
+    #[inline]
+    pub(in crate::dataset::mem_wal) fn held(&self) -> usize {
+        self.local_held
     }
 
-    fn try_reserve(&mut self, additional: usize, shard_id: Uuid, context: &str) -> Result<()> {
+    #[inline]
+    pub(in crate::dataset::mem_wal) fn controller(&self) -> &Arc<RecoveryBudgetController> {
+        &self.controller
+    }
+
+    pub(in crate::dataset::mem_wal) fn try_reserve(
+        &mut self,
+        additional: usize,
+        shard_id: Uuid,
+        context: &str,
+    ) -> Result<()> {
         if additional == 0 {
             return Ok(());
         }
+        // Step 1: Enforce local cap via CAS BEFORE calling external `try_grow`
+        // so `max_resident_bytes: Some(0)` rejects immediately without triggering
+        // external idle eviction.
         loop {
-            let current = self.budget.reserved.load(Ordering::Acquire);
+            let current = self.controller.local_reserved.load(Ordering::Acquire);
             let Some(next) = current.checked_add(additional) else {
                 return Err(memory_budget_exceeded(
                     shard_id,
-                    self.budget.limit,
+                    self.controller.limit(),
                     usize::MAX,
                     context,
                 ));
             };
-            if next > self.budget.limit {
-                return Err(memory_budget_exceeded(
-                    shard_id,
-                    self.budget.limit,
-                    next,
-                    context,
-                ));
+            if let Some(limit) = self.controller.local_limit
+                && next > limit
+            {
+                return Err(memory_budget_exceeded(shard_id, limit, next, context));
             }
             if self
-                .budget
-                .reserved
+                .controller
+                .local_reserved
                 .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.budget.peak_reserved.fetch_max(next, Ordering::AcqRel);
-                self.held += additional;
-                return Ok(());
+                self.controller
+                    .peak_reserved
+                    .fetch_max(next, Ordering::AcqRel);
+                break;
             }
         }
+
+        // Step 2: Grow external reservation, rolling back `local_reserved`
+        // atomically if the external budget rejects.
+        if let Some(ext) = self.ext.as_mut()
+            && let Err(err) = ext.try_grow(additional)
+        {
+            self.controller
+                .local_reserved
+                .fetch_sub(additional, Ordering::AcqRel);
+            return Err(err);
+        }
+
+        self.local_held += additional;
+        Ok(())
     }
 
-    fn sync_to(&mut self, actual: usize, shard_id: Uuid, context: &str) -> Result<()> {
-        if actual > self.held {
-            self.try_reserve(actual - self.held, shard_id, context)
-        } else if actual < self.held {
-            let release = self.held - actual;
-            self.budget.reserved.fetch_sub(release, Ordering::AcqRel);
-            self.held = actual;
+    pub(in crate::dataset::mem_wal) fn sync_to(
+        &mut self,
+        actual: usize,
+        shard_id: Uuid,
+        context: &str,
+    ) -> Result<()> {
+        if actual > self.local_held {
+            self.try_reserve(actual - self.local_held, shard_id, context)
+        } else if actual < self.local_held {
+            let release = self.local_held - actual;
+            if let Some(ext) = self.ext.as_mut() {
+                ext.shrink(actual);
+            }
+            self.controller
+                .local_reserved
+                .fetch_sub(release, Ordering::AcqRel);
+            self.local_held = actual;
             Ok(())
         } else {
             Ok(())
         }
     }
+
+    /// Atomically merge `other` into `self` with zero double-counting against
+    /// `local_limit` and zero release-then-reacquire gap on `ext`.
+    pub(in crate::dataset::mem_wal) fn absorb(&mut self, mut other: Self) {
+        debug_assert!(Arc::ptr_eq(&self.controller, &other.controller));
+        self.local_held = self.local_held.saturating_add(other.local_held);
+        other.local_held = 0;
+        if let (Some(self_ext), Some(other_ext)) = (self.ext.as_mut(), other.ext.take()) {
+            self_ext.absorb(other_ext);
+        }
+    }
+
+    /// Extract the external [`RecoveryMemoryReservation`] for transfer into
+    /// [`ReadOnlyShardRecovery`], keeping `local_held` accounted on this lease
+    /// until the recovery call finishes.
+    fn take_external_reservation(&mut self) -> Option<Box<dyn RecoveryMemoryReservation>> {
+        self.ext.take()
+    }
 }
 
 impl Drop for BudgetLease {
     fn drop(&mut self) {
-        if self.held > 0 {
-            self.budget.reserved.fetch_sub(self.held, Ordering::AcqRel);
-            self.held = 0;
+        drop(self.ext.take());
+        if self.local_held > 0 {
+            self.controller
+                .local_reserved
+                .fetch_sub(self.local_held, Ordering::AcqRel);
+            self.local_held = 0;
+        }
+    }
+}
+
+/// Cached [`WriterSchema`] shared across shards in one read-only recovery call,
+/// paired with its pre-admitted external budget leases.
+///
+/// `_other_lease` holds `logical + storage + lance_schema` for the lifetime of
+/// the recovery call; `prepared_lease` holds `ws.prepared` and is claimed by
+/// the first dirty shard (with return-on-drop if that attempt errors, cancels,
+/// or retries coherence) so `ws.prepared` is never double-charged.
+pub(in crate::dataset::mem_wal) struct CachedRecoveryWriterSchema {
+    writer_schema: Arc<WriterSchema>,
+    prepared_bytes: usize,
+    _other_lease: Option<BudgetLease>,
+    prepared_lease: Arc<Mutex<Option<BudgetLease>>>,
+}
+
+async fn ensure_cached_writer_schema<'a>(
+    schema_cell: &'a OnceCell<CachedRecoveryWriterSchema>,
+    dataset: &Dataset,
+    details: &MemWalIndexDetails,
+    config: &ShardWriterConfig,
+    index_mode: ReadOnlyIndexMode,
+    budget: &Arc<RecoveryBudgetController>,
+    shard_id: Uuid,
+) -> Result<&'a CachedRecoveryWriterSchema> {
+    schema_cell
+        .get_or_try_init(|| async {
+            if !budget.has_external_budget() {
+                let writer_schema =
+                    load_recovery_writer_schema(dataset, details, config, index_mode).await?;
+                return Ok(CachedRecoveryWriterSchema {
+                    writer_schema,
+                    prepared_bytes: 0,
+                    _other_lease: None,
+                    prepared_lease: Arc::new(Mutex::new(None)),
+                });
+            }
+
+            // Inspect already-resident `dataset.schema()` (0 allocation) and
+            // include `stamp_field_id` + Blob v2 prepared expansion before
+            // `arrow_schema_with_field_ids` or `WriterSchema::try_new` runs.
+            let base_schema_bytes = lance_schema_heap_bytes(dataset.schema());
+            let expansion_bytes = schema_stamp_and_blob_expansion_bytes(dataset.schema());
+            let effective_schema_bytes = base_schema_bytes.saturating_add(expansion_bytes);
+
+            let prepared_pre = effective_schema_bytes.checked_add(1024).ok_or_else(|| {
+                Error::io(format!(
+                    "schema prepared pre-admission overflow for shard {shard_id}"
+                ))
+            })?;
+            let other_pre = effective_schema_bytes
+                .checked_mul(7)
+                .and_then(|n| n.checked_add(3072))
+                .ok_or_else(|| {
+                    Error::io(format!(
+                        "schema construction pre-admission overflow for shard {shard_id}"
+                    ))
+                })?;
+
+            let mut prepared_lease = BudgetLease::new(Arc::clone(budget));
+            let mut other_lease = BudgetLease::new(Arc::clone(budget));
+            prepared_lease.try_reserve(
+                prepared_pre,
+                shard_id,
+                "pre-admitting recovery WriterSchema prepared schema",
+            )?;
+            other_lease.try_reserve(
+                other_pre,
+                shard_id,
+                "pre-admitting recovery WriterSchema construction",
+            )?;
+
+            let writer_schema =
+                load_recovery_writer_schema(dataset, details, config, index_mode).await?;
+
+            let prepared_bytes = schema_heap_bytes(&writer_schema.prepared);
+            let other_bytes = schema_heap_bytes(&writer_schema.logical)
+                .saturating_add(schema_heap_bytes(&writer_schema.storage))
+                .saturating_add(lance_schema_heap_bytes(&writer_schema.lance_schema));
+
+            // Reconcile `other_lease` first (releasing construction headroom)
+            // before reconciling `prepared_lease` so peak never overshoots.
+            other_lease.sync_to(
+                other_bytes,
+                shard_id,
+                "reconciling recovery WriterSchema retained representations",
+            )?;
+            prepared_lease.sync_to(
+                prepared_bytes,
+                shard_id,
+                "reconciling recovery WriterSchema prepared representation",
+            )?;
+
+            Ok(CachedRecoveryWriterSchema {
+                writer_schema,
+                prepared_bytes,
+                _other_lease: Some(other_lease),
+                prepared_lease: Arc::new(Mutex::new(Some(prepared_lease))),
+            })
+        })
+        .await
+}
+
+/// Returns a claimed `prepared_lease` back to [`CachedRecoveryWriterSchema`]
+/// whenever a [`RecoveryAttempt`] drops before finalization (on error,
+/// cancellation, or coherence retry) so `ws.prepared` stays charged until
+/// `schema_cell` drops.
+struct SharedPreparedLeaseGuard {
+    lease: Option<BudgetLease>,
+    slot: Arc<Mutex<Option<BudgetLease>>>,
+}
+
+impl Drop for SharedPreparedLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let mut guard = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(lease);
         }
     }
 }
@@ -1073,22 +1375,73 @@ fn memtable_to_in_memory_ref(memtable: &MemTable) -> InMemoryMemTableRef {
 /// Owns 100% of the charged resources for one read-only shard recovery attempt.
 ///
 /// Field declaration order is load-bearing: Rust drops fields in declaration
-/// order, so `active` and `frozen` are ALWAYS destroyed before `lease` returns
-/// bytes to [`SharedMemoryBudget`] — including on early `?` returns, panics, or
-/// cancelled futures.
+/// order, so `active` and `frozen` are ALWAYS destroyed before
+/// `shared_prepared_lease` returns its permit to `schema_cell` and before
+/// `lease` returns bytes to [`RecoveryBudgetController`] — including on early
+/// `?` returns, panics, or cancelled futures.
 struct RecoveryAttempt {
     active: Option<MemTable>,
+    active_array_overhead_bytes: usize,
     frozen: Vec<InMemoryMemTableRef>,
+    frozen_extra_bytes: usize,
+    prepared_schema_claimed: bool,
+    prepared_bytes_in_lease: usize,
+    shared_prepared_lease: Option<SharedPreparedLeaseGuard>,
     lease: BudgetLease,
 }
 
 impl RecoveryAttempt {
-    fn new(budget: Arc<SharedMemoryBudget>) -> Self {
+    fn new(budget: Arc<RecoveryBudgetController>) -> Self {
         Self {
             active: None,
+            active_array_overhead_bytes: 0,
             frozen: Vec::new(),
+            frozen_extra_bytes: 0,
+            prepared_schema_claimed: false,
+            prepared_bytes_in_lease: 0,
+            shared_prepared_lease: None,
             lease: BudgetLease::new(budget),
         }
+    }
+
+    #[inline]
+    fn has_external_budget(&self) -> bool {
+        self.lease.controller().has_external_budget()
+    }
+
+    fn claim_or_reserve_prepared_schema(
+        &mut self,
+        cached: &CachedRecoveryWriterSchema,
+        shard_id: Uuid,
+    ) -> Result<()> {
+        if self.prepared_schema_claimed || !self.has_external_budget() {
+            return Ok(());
+        }
+        let claimed = cached
+            .prepared_lease
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(lease) = claimed {
+            self.shared_prepared_lease = Some(SharedPreparedLeaseGuard {
+                lease: Some(lease),
+                slot: Arc::clone(&cached.prepared_lease),
+            });
+            self.prepared_bytes_in_lease = 0;
+        } else {
+            // Concurrent sibling shard already claimed `schema_cell`'s shared
+            // `prepared_lease`; independently reserve `prepared_bytes` on our
+            // own lease so our returned `ReadOnlyShardRecovery` covers
+            // `ws.prepared` regardless of sibling drop order.
+            self.lease.try_reserve(
+                cached.prepared_bytes,
+                shard_id,
+                "reserving per-shard prepared schema bytes",
+            )?;
+            self.prepared_bytes_in_lease = cached.prepared_bytes;
+        }
+        self.prepared_schema_claimed = true;
+        Ok(())
     }
 
     fn frozen_accounted_bytes(&self) -> usize {
@@ -1102,23 +1455,132 @@ impl RecoveryAttempt {
             .saturating_add(self.active.as_ref().map_or(0, memtable_accounted_bytes))
     }
 
-    fn freeze_active(&mut self) {
-        if let Some(active) = self.active.take() {
-            self.frozen.push(memtable_to_in_memory_ref(&active));
-        }
+    /// Extra retained bytes charged on `self.lease` (beyond `accounted_bytes()`)
+    /// when an external [`RecoveryMemoryBudget`] is attached.
+    ///
+    /// Note: `shared_prepared_lease` is held in its own `BudgetLease` until
+    /// absorbed on finalization, so it is intentionally excluded here (zero
+    /// double-charging).
+    fn active_external_extra_bytes(&self) -> usize {
+        let Some(active) = self.active.as_ref() else {
+            return 0;
+        };
+        lance_schema_heap_bytes(active.lance_schema())
+            .saturating_add(schema_heap_bytes(active.scan_schema()))
+            .saturating_add(self.active_array_overhead_bytes)
+            .saturating_add(BatchStore::hashbrown_set_bytes(
+                active.batch_store().retained_buffers_len(),
+            ))
     }
 
-    fn into_in_memory(self) -> (Option<InMemoryMemTables>, BudgetLease) {
-        let Self {
-            active,
-            frozen,
-            lease,
-        } = self;
-        let in_memory = active.map(|active| InMemoryMemTables {
-            active: memtable_to_in_memory_ref(&active),
-            frozen,
+    /// Exact non-index charged bytes for `self.lease` (used by
+    /// `index_replayed_batches_bounded` before adding `indexes.resident_bytes()`).
+    fn charged_non_index_bytes_for_lease(&self) -> usize {
+        let active_non_index = self
+            .active
+            .as_ref()
+            .map_or(0, memtable_non_index_accounted_bytes);
+        let base = self
+            .frozen_accounted_bytes()
+            .saturating_add(active_non_index);
+        if !self.has_external_budget() {
+            return base;
+        }
+        base.saturating_add(self.frozen_extra_bytes)
+            .saturating_add(self.prepared_bytes_in_lease)
+            .saturating_add(self.active_external_extra_bytes())
+    }
+
+    /// Exact total bytes that `self.lease` should hold right now.
+    /// Equal to [`Self::accounted_bytes`] when `memory_budget: None`.
+    fn charged_bytes_for_lease(&self) -> usize {
+        if !self.has_external_budget() {
+            return self.accounted_bytes();
+        }
+        self.accounted_bytes()
+            .saturating_add(self.frozen_extra_bytes)
+            .saturating_add(self.prepared_bytes_in_lease)
+            .saturating_add(self.active_external_extra_bytes())
+    }
+
+    fn freeze_active(&mut self, shard_id: Uuid) -> Result<()> {
+        if let Some(active) = self.active.take() {
+            let has_ext = self.has_external_budget();
+            let frozen_ref = memtable_to_in_memory_ref(&active);
+            let frozen_gen_extra = if has_ext {
+                // `InMemoryMemTableRef` retains `scan_schema` + `BatchStore` and
+                // discards `MemTable`'s owned `lance_schema` — release
+                // `lance_schema`'s charge immediately after dropping `active`.
+                schema_heap_bytes(&frozen_ref.schema)
+                    .saturating_add(self.active_array_overhead_bytes)
+                    .saturating_add(BatchStore::hashbrown_set_bytes(
+                        frozen_ref.batch_store.retained_buffers_len(),
+                    ))
+            } else {
+                0
+            };
+            drop(active);
+            self.frozen.push(frozen_ref);
+            if has_ext {
+                self.frozen_extra_bytes = self.frozen_extra_bytes.saturating_add(frozen_gen_extra);
+                self.active_array_overhead_bytes = 0;
+                let reconciled = self.charged_bytes_for_lease();
+                self.lease.sync_to(
+                    reconciled,
+                    shard_id,
+                    "releasing frozen active memtable lance_schema charge",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn into_in_memory(
+        mut self,
+        shard_id: Uuid,
+    ) -> Result<(Option<InMemoryMemTables>, BudgetLease)> {
+        let has_ext = self.has_external_budget();
+        let Some(active) = self.active.take() else {
+            return Ok((None, self.lease));
+        };
+        let active_ref = memtable_to_in_memory_ref(&active);
+        let active_final_extra = if has_ext {
+            schema_heap_bytes(&active_ref.schema)
+                .saturating_add(self.active_array_overhead_bytes)
+                .saturating_add(BatchStore::hashbrown_set_bytes(
+                    active_ref.batch_store.retained_buffers_len(),
+                ))
+        } else {
+            0
+        };
+        // Drop `MemTable` shell (discarding its owned `lance_schema`) before
+        // reconciling the final lease downward.
+        drop(active);
+
+        if has_ext {
+            let final_bytes = self
+                .frozen_accounted_bytes()
+                .saturating_add(self.frozen_extra_bytes)
+                .saturating_add(memtable_ref_accounted_bytes(&active_ref))
+                .saturating_add(active_final_extra)
+                .saturating_add(self.prepared_bytes_in_lease);
+            self.lease.sync_to(
+                final_bytes,
+                shard_id,
+                "releasing finalized active memtable lance_schema charge",
+            )?;
+            if let Some(mut guard) = self.shared_prepared_lease.take()
+                && let Some(prep_lease) = guard.lease.take()
+            {
+                self.lease.absorb(prep_lease);
+            }
+        }
+
+        let in_memory = Some(InMemoryMemTables {
+            active: active_ref,
+            frozen: std::mem::take(&mut self.frozen),
         });
-        (in_memory, lease)
+        Ok((in_memory, self.lease))
     }
 }
 
@@ -1135,8 +1597,9 @@ enum AttemptOutcome {
     CoherenceMismatch,
 }
 
-fn manifest_coherence_tuple(manifest: &ShardManifest) -> (u64, u64, u64) {
+fn manifest_coherence_tuple(manifest: &ShardManifest) -> (u64, u64, u64, u64) {
     (
+        manifest.version,
         manifest.writer_epoch,
         manifest.replay_after_wal_entry_position,
         manifest.current_generation,
@@ -1156,22 +1619,26 @@ async fn manifest_coherence_changed(
 /// Allocate a read-only memtable shell and build its recovery `IndexStore`
 /// plugin-by-plugin under `budget.index_gate`, enforcing the cooperative memory
 /// ceiling before and after every step.
+#[allow(clippy::too_many_arguments)]
 async fn create_read_only_memtable(
     mut attempt: RecoveryAttempt,
-    writer_schema: Arc<WriterSchema>,
+    cached_schema: &CachedRecoveryWriterSchema,
     generation: u64,
     global_offset: usize,
     max_memtable_rows: usize,
-    max_memtable_batches: usize,
+    batch_capacity: usize,
+    disable_dictionary_budget: bool,
     shard_id: Uuid,
 ) -> Result<RecoveryAttempt> {
-    let budget = Arc::clone(attempt.lease.budget());
+    let budget = Arc::clone(attempt.lease.controller());
+    let has_ext = budget.has_external_budget();
+    let writer_schema = Arc::clone(&cached_schema.writer_schema);
 
-    // Reject zero-budget or already-saturated dirty recovery BEFORE calling
-    // `pk_bloom_filter_bytes()` (which lazily constructs a throwaway `Sbbf` via
-    // `OnceLock::get_or_init`) and before any MemTable/BatchStore/plugin
-    // allocation.
-    if budget.limit() == 0 || budget.remaining() == 0 {
+    // Reject zero-budget or already-saturated local-cap dirty recovery BEFORE
+    // calling `pk_bloom_filter_bytes()` (which lazily constructs a throwaway
+    // `Sbbf` via `OnceLock::get_or_init`) and before any MemTable/BatchStore/
+    // plugin allocation.
+    if budget.local_limit() == Some(0) || budget.remaining() == 0 {
         let needed = budget.reserved().saturating_add(1);
         drop(attempt);
         return Err(memory_budget_exceeded(
@@ -1182,8 +1649,18 @@ async fn create_read_only_memtable(
         ));
     }
 
-    let pre_floor =
-        pk_bloom_filter_bytes().saturating_add(BatchStore::slots_bytes(max_memtable_batches));
+    attempt.claim_or_reserve_prepared_schema(cached_schema, shard_id)?;
+
+    let pre_schema_bytes = if has_ext {
+        // `MemTable::with_capacity_at_read_only` allocates an owned
+        // `lance_schema` AND `scan_schema` derived from `ws.prepared`.
+        cached_schema.prepared_bytes.saturating_mul(2)
+    } else {
+        0
+    };
+    let pre_floor = pk_bloom_filter_bytes()
+        .saturating_add(BatchStore::slots_bytes(batch_capacity))
+        .saturating_add(pre_schema_bytes);
     attempt
         .lease
         .try_reserve(pre_floor, shard_id, "allocating read-only memtable shell")?;
@@ -1191,20 +1668,21 @@ async fn create_read_only_memtable(
     let shell = writer_schema.new_read_only_memtable_shell(
         generation,
         global_offset,
-        max_memtable_batches,
+        batch_capacity,
+        disable_dictionary_budget,
     )?;
     attempt.active = Some(shell);
+    attempt.active_array_overhead_bytes = 0;
 
     if writer_schema.index_specs.is_empty() {
         let indexes = writer_schema.new_read_only_index_store(
             max_memtable_rows,
-            max_memtable_batches,
+            batch_capacity,
             |_| Ok(()),
             |_, _| Ok(()),
         )?;
         let actual = attempt
-            .frozen_accounted_bytes()
-            .saturating_add(pre_floor)
+            .charged_non_index_bytes_for_lease()
             .saturating_add(indexes.resident_bytes());
         if let Err(err) =
             attempt
@@ -1229,14 +1707,7 @@ async fn create_read_only_memtable(
 
     tokio::task::spawn_blocking(move || -> Result<RecoveryAttempt> {
         let cleanup = |attempt: RecoveryAttempt, gate: Option<MutexGuard<'_, ()>>| {
-            let RecoveryAttempt {
-                active,
-                frozen,
-                lease,
-            } = attempt;
-            drop(active);
-            drop(frozen);
-            drop(lease);
+            drop(attempt);
             drop(gate);
         };
 
@@ -1251,10 +1722,10 @@ async fn create_read_only_memtable(
             return Err(recovery_cancelled_error(shard_id));
         }
 
-        let base_bytes = attempt.frozen_accounted_bytes().saturating_add(pre_floor);
+        let base_bytes = attempt.charged_non_index_bytes_for_lease();
         let built = writer_schema.new_read_only_index_store(
             max_memtable_rows,
-            max_memtable_batches,
+            batch_capacity,
             |index_name| {
                 if cancel_for_worker.load(Ordering::Acquire) {
                     return Err(recovery_cancelled_error(shard_id));
@@ -1323,17 +1794,19 @@ async fn create_read_only_memtable(
 }
 
 /// Index `batch_range` of `attempt.active` one `StoredBatch` at a time inside
-/// `spawn_blocking` under `budget.index_gate`.
+/// `spawn_blocking` under `budget.index_gate` via zero-clone `Arc<BatchStore>`
+/// access (`store.get(pos)`).
 ///
 /// Moves the ENTIRE [`RecoveryAttempt`] (`active`, `frozen`, `lease`) and the
 /// sole `Arc<IndexStore>` (via `take_indexes()`) into `spawn_blocking`, leaving
 /// zero outstanding references to `BatchStore`, `IndexStore`, or Arrow buffers
 /// in the suspended async caller. On overshoot, insertion error, or
 /// cancellation, 100% of charged resources are destroyed strictly BEFORE
-/// returning budget bytes or unlocking `index_gate`.
+/// returning budget bytes or unlocking `index_gate` (`store -> indexes -> attempt -> gate`).
 async fn index_replayed_batches_bounded(
     mut attempt: RecoveryAttempt,
     batch_range: Range<usize>,
+    pk_columns: Arc<[String]>,
     shard_id: Uuid,
 ) -> Result<RecoveryAttempt> {
     if batch_range.is_empty() {
@@ -1349,59 +1822,78 @@ async fn index_replayed_batches_bounded(
         "read-only recovery must own the sole Arc<IndexStore> before spawn_blocking"
     );
 
-    let budget = Arc::clone(attempt.lease.budget());
+    let budget = Arc::clone(attempt.lease.controller());
+    let has_ext = budget.has_external_budget();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_for_worker = Arc::clone(&cancel);
     let _cancel_on_drop = CancelOnDrop(cancel);
 
     tokio::task::spawn_blocking(move || -> Result<RecoveryAttempt> {
-        let cleanup = |stored: Vec<StoredBatch>,
+        let cleanup = |store: Arc<BatchStore>,
                        indexes: Arc<IndexStore>,
                        attempt: RecoveryAttempt,
                        gate: Option<MutexGuard<'_, ()>>| {
-            drop(stored);
+            drop(store);
             drop(indexes);
-            let RecoveryAttempt {
-                active,
-                frozen,
-                lease,
-            } = attempt;
-            drop(active);
-            drop(frozen);
-            drop(lease);
+            drop(attempt);
             drop(gate);
         };
 
-        let (frozen_plus_non_index_bytes, stored) = {
+        let (base_charged_bytes, store) = {
             let active = attempt
                 .active
                 .as_ref()
                 .expect("active memtable present during indexing");
-            let base = attempt
-                .frozen_accounted_bytes()
-                .saturating_add(memtable_non_index_accounted_bytes(active));
-            let store = active.batch_store();
-            let stored: Vec<StoredBatch> = batch_range
-                .filter_map(|pos| store.get(pos).cloned())
-                .collect();
-            (base, stored)
+            (
+                attempt.charged_non_index_bytes_for_lease(),
+                active.batch_store(),
+            )
         };
 
-        for idx in 0..stored.len() {
+        for pos in batch_range {
             if cancel_for_worker.load(Ordering::Acquire) {
-                cleanup(stored, indexes, attempt, None);
+                cleanup(store, indexes, attempt, None);
                 return Err(recovery_cancelled_error(shard_id));
             }
+
+            let Some(batch_ref) = store.get(pos) else {
+                continue;
+            };
 
             let gate = budget.lock_index_gate();
             if cancel_for_worker.load(Ordering::Acquire) {
-                cleanup(stored, indexes, attempt, Some(gate));
+                cleanup(store, indexes, attempt, Some(gate));
                 return Err(recovery_cancelled_error(shard_id));
             }
 
-            if indexes.has_any_index() && budget.remaining() == 0 {
+            if has_ext {
+                // Upstream-derived phase-separated PK BTree pre-admission
+                // BEFORE `indexes.insert_batches` allocates.
+                let pk_peak = match indexes.estimate_pk_insert_peak_bytes(
+                    &batch_ref.data,
+                    batch_ref.row_offset,
+                    &pk_columns,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        cleanup(store, indexes, attempt, Some(gate));
+                        return Err(err);
+                    }
+                };
+                let pre_target = base_charged_bytes
+                    .saturating_add(indexes.resident_bytes())
+                    .saturating_add(pk_peak);
+                if let Err(err) = attempt.lease.sync_to(
+                    pre_target,
+                    shard_id,
+                    "pre-admitting PK BTree batch indexing",
+                ) {
+                    cleanup(store, indexes, attempt, Some(gate));
+                    return Err(err);
+                }
+            } else if indexes.has_any_index() && budget.remaining() == 0 {
                 let needed = budget.reserved().saturating_add(1);
-                cleanup(stored, indexes, attempt, Some(gate));
+                cleanup(store, indexes, attempt, Some(gate));
                 return Err(memory_budget_exceeded(
                     shard_id,
                     budget.limit(),
@@ -1410,31 +1902,32 @@ async fn index_replayed_batches_bounded(
                 ));
             }
 
-            if let Err(err) = indexes.insert_batches(&stored[idx..=idx]) {
-                cleanup(stored, indexes, attempt, Some(gate));
+            if let Err(err) = indexes.insert_batches(std::slice::from_ref(batch_ref)) {
+                cleanup(store, indexes, attempt, Some(gate));
                 return Err(err);
             }
 
-            let actual = frozen_plus_non_index_bytes.saturating_add(indexes.resident_bytes());
+            let actual = base_charged_bytes.saturating_add(indexes.resident_bytes());
             if let Err(err) = attempt
                 .lease
                 .sync_to(actual, shard_id, "indexing replayed WAL batch")
             {
-                cleanup(stored, indexes, attempt, Some(gate));
+                cleanup(store, indexes, attempt, Some(gate));
                 return Err(err);
             }
 
             if cancel_for_worker.load(Ordering::Acquire) {
-                cleanup(stored, indexes, attempt, Some(gate));
+                cleanup(store, indexes, attempt, Some(gate));
                 return Err(recovery_cancelled_error(shard_id));
             }
 
             drop(gate);
         }
 
-        drop(stored);
+        drop(store);
         if cancel_for_worker.load(Ordering::Acquire) {
-            cleanup(Vec::new(), indexes, attempt, None);
+            drop(indexes);
+            drop(attempt);
             return Err(recovery_cancelled_error(shard_id));
         }
 
@@ -1459,9 +1952,10 @@ pub(in crate::dataset::mem_wal) async fn recover_shard_read_only(
     base_path: Path,
     shard_id: Uuid,
     config: &ShardWriterConfig,
+    index_mode: ReadOnlyIndexMode,
     max_coherence_retries: usize,
-    budget: Arc<SharedMemoryBudget>,
-    schema_cell: &OnceCell<Arc<WriterSchema>>,
+    budget: Arc<RecoveryBudgetController>,
+    schema_cell: &OnceCell<CachedRecoveryWriterSchema>,
 ) -> Result<Option<(ReadOnlyShardRecovery, BudgetLease)>> {
     let manifest_store = ShardManifestStore::new(
         storage.clone(),
@@ -1481,6 +1975,7 @@ pub(in crate::dataset::mem_wal) async fn recover_shard_read_only(
             shard_id,
             &manifest_store,
             config,
+            index_mode,
             Arc::clone(&budget),
             schema_cell,
         )
@@ -1506,17 +2001,27 @@ async fn recover_shard_attempt(
     shard_id: Uuid,
     manifest_store: &ShardManifestStore,
     config: &ShardWriterConfig,
-    budget: Arc<SharedMemoryBudget>,
-    schema_cell: &OnceCell<Arc<WriterSchema>>,
+    index_mode: ReadOnlyIndexMode,
+    budget: Arc<RecoveryBudgetController>,
+    schema_cell: &OnceCell<CachedRecoveryWriterSchema>,
 ) -> Result<AttemptOutcome> {
     let Some(manifest_1) = manifest_store.latest().await? else {
         return Ok(AttemptOutcome::Ready(None));
     };
 
+    let has_ext = budget.has_external_budget();
+    let pk_only = index_mode == ReadOnlyIndexMode::PrimaryKeyOnly;
+    let initial_batch_cap = if pk_only {
+        INITIAL_PK_ONLY_BATCH_CAPACITY
+    } else {
+        config.max_memtable_batches
+    };
+
     // Scope owns both `cursor` and `attempt` so any `Err(abort)` drops both
-    // (returning 100% of `BudgetLease` bytes to `SharedMemoryBudget`) strictly
-    // before issuing a `manifest_store.latest()` coherence re-check.
-    let replay_outcome: std::result::Result<RecoveryAttempt, ReadOnlyAbort> = async {
+    // (returning 100% of `BudgetLease` bytes to `RecoveryBudgetController` and
+    // returning any claimed `prepared_lease` to `schema_cell`) strictly before
+    // issuing a `manifest_store.latest()` coherence re-check.
+    let replay_outcome: std::result::Result<(RecoveryAttempt, u64), ReadOnlyAbort> = async {
         let boundary_pos = manifest_1.replay_after_wal_entry_position;
         let base_generation = manifest_1.current_generation;
         let tailer = WalTailer::new(
@@ -1535,7 +2040,9 @@ async fn recover_shard_attempt(
                 None,
                 &used_prefetch,
             ),
-            ReadOnlySource,
+            ReadOnlySource {
+                external_budget: has_ext.then(|| Arc::clone(&budget)),
+            },
             CursorMeta {
                 shard_id,
                 epoch_ceiling: manifest_1.writer_epoch,
@@ -1548,133 +2055,316 @@ async fn recover_shard_attempt(
             max_memtable_rows: config.max_memtable_rows,
             max_resident_bytes: config.max_unflushed_memtable_bytes,
         };
-        let mut attempt = RecoveryAttempt::new(budget);
+        let mut attempt = RecoveryAttempt::new(Arc::clone(&budget));
 
-        while let CursorStep::Entry(entry) = cursor.next_entry().await? {
-            let position = entry.entry_position;
-            let rotate_to_generation = cursor.validate_generation_advance(
-                position,
-                entry.generation,
-                attempt.active.as_ref(),
-            )?;
+        let next_wal_position = loop {
+            match cursor.next_entry().await? {
+                CursorStep::Done { next_wal_position } => break next_wal_position,
+                CursorStep::Entry(entry, mut entry_lease) => {
+                    let position = entry.entry_position;
+                    let rotate_to_generation = cursor.validate_generation_advance(
+                        position,
+                        entry.generation,
+                        attempt.active.as_ref(),
+                    )?;
 
-            // Resolve schema and maintained index specs lazily on the first
-            // non-skipped, non-empty unflushed entry.
-            let writer_schema = schema_cell
-                .get_or_try_init(|| load_recovery_writer_schema(dataset, details, config))
-                .await?;
+                    // Resolve schema and maintained index specs lazily on the
+                    // first non-skipped, non-empty unflushed entry. On external
+                    // budget, `entry_lease` still holds `retained_decoded_bytes
+                    // + schema_heap_bytes(&logical_schema)` across this point.
+                    let cached_schema = ensure_cached_writer_schema(
+                        schema_cell,
+                        dataset,
+                        details,
+                        config,
+                        index_mode,
+                        &budget,
+                        shard_id,
+                    )
+                    .await?;
+                    let writer_schema = &cached_schema.writer_schema;
 
-            if let Some((generation, global_end, freeze)) = if attempt.active.is_none() {
-                Some((base_generation, 0, false))
-            } else {
-                rotate_to_generation.map(|generation| {
-                    let global_end = attempt
+                    if let Some((generation, global_end, freeze)) = if attempt.active.is_none() {
+                        Some((base_generation, 0, false))
+                    } else {
+                        rotate_to_generation.map(|generation| {
+                            let global_end = attempt
+                                .active
+                                .as_ref()
+                                .expect("active")
+                                .batch_store()
+                                .global_end();
+                            (generation, global_end, true)
+                        })
+                    } {
+                        if freeze {
+                            attempt.freeze_active(shard_id)?;
+                        }
+                        attempt = create_read_only_memtable(
+                            attempt,
+                            cached_schema,
+                            generation,
+                            global_end,
+                            config.max_memtable_rows,
+                            initial_batch_cap,
+                            pk_only,
+                            shard_id,
+                        )
+                        .await?;
+                    }
+
+                    let storage_schema = attempt
                         .active
                         .as_ref()
-                        .expect("active")
-                        .batch_store()
-                        .global_end();
-                    (generation, global_end, true)
-                })
-            } {
-                if freeze {
-                    attempt.freeze_active();
+                        .expect("active memtable")
+                        .schema()
+                        .clone();
+
+                    // Resolve schema conformation plans (`0` buffer allocation)
+                    // and pre-admit newly materialized null/tombstone/container
+                    // allocations BEFORE `plan.apply` runs.
+                    let plans: Vec<Plan> = entry
+                        .batches
+                        .iter()
+                        .map(|b| {
+                            Plan::resolve(
+                                b.schema().as_ref(),
+                                &storage_schema,
+                                &writer_schema.pk_columns,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
+                    if has_ext {
+                        let conform_new_alloc: usize = plans
+                            .iter()
+                            .zip(&entry.batches)
+                            .fold(0usize, |acc, (plan, b)| {
+                                acc.saturating_add(plan.estimate_allocated_bytes(b))
+                            });
+                        if let Some(lease) = entry_lease.as_mut() {
+                            lease.try_reserve(
+                                conform_new_alloc,
+                                shard_id,
+                                "pre-admitting WAL batch schema conformation",
+                            )?;
+                        }
+                    } else {
+                        let conform_buf_alloc: usize = plans
+                            .iter()
+                            .zip(&entry.batches)
+                            .fold(0usize, |acc, (plan, b)| {
+                                acc.saturating_add(plan.estimate_buffer_allocated_bytes(b))
+                            });
+                        attempt.lease.try_reserve(
+                            conform_buf_alloc,
+                            shard_id,
+                            "pre-admitting WAL batch schema conformation buffers",
+                        )?;
+                    }
+
+                    let mut conformed = Vec::with_capacity(entry.batches.len());
+                    for (batch, plan) in entry.batches.into_iter().zip(plans) {
+                        let out = if plan.is_identity() {
+                            rebind_identity_schema(batch, &storage_schema)?
+                        } else {
+                            plan.apply(&batch)?
+                        };
+                        if !prepared_blob_ids(&out)?.is_empty() {
+                            return Err(Error::invalid_input(format!(
+                                "WAL entry at position {} for shard {} contains legacy Packed/Dedicated \
+                                 prepared Blob v2 sidecar descriptors that are incompatible with \
+                                 managed-blob MemWAL flushes; drain and flush the shard before upgrading",
+                                position, shard_id
+                            ))
+                            .into());
+                        }
+                        conformed.push(out);
+                    }
+
+                    let entry_rows: usize = conformed.iter().map(|b| b.num_rows()).sum();
+                    if !pk_only
+                        && let RotationPlan::RotateSize {
+                            next_generation,
+                            global_end,
+                        } = cursor
+                            .plan_entry_rotation(
+                                position,
+                                entry.generation,
+                                attempt.active.as_ref().expect("active memtable"),
+                                thresholds,
+                                conformed.len(),
+                                entry_rows,
+                            )
+                            .await?
+                    {
+                        attempt.freeze_active(shard_id)?;
+                        attempt = create_read_only_memtable(
+                            attempt,
+                            cached_schema,
+                            next_generation,
+                            global_end,
+                            config.max_memtable_rows,
+                            initial_batch_cap,
+                            false,
+                            shard_id,
+                        )
+                        .await?;
+                    }
+
+                    if has_ext {
+                        // Pre-admit normalization scratch before `normalize_batches`.
+                        let norm_scratch = estimate_normalization_scratch_bytes(&conformed);
+                        if let Some(lease) = entry_lease.as_mut() {
+                            lease.try_reserve(
+                                norm_scratch,
+                                shard_id,
+                                "pre-admitting WAL batch normalization scratch",
+                            )?;
+                        }
+                    }
+
+                    // Normalize BEFORE memory admission so retained bytes
+                    // reflect trimmed dictionaries and pushed-down struct nulls.
+                    let normalized = attempt
+                        .active
+                        .as_ref()
+                        .expect("active memtable")
+                        .normalize_batches(conformed)?;
+
+                    // Dynamic `BatchStore` slot doubling for `PrimaryKeyOnly`
+                    // (pre-admitted before `copy_to_capacity` allocates).
+                    if pk_only {
+                        let (cur_batches, cur_cap, cur_bufs_len) = {
+                            let active = attempt.active.as_ref().expect("active memtable");
+                            (
+                                active.batch_count(),
+                                active.batch_capacity(),
+                                active.batch_store().retained_buffers_len(),
+                            )
+                        };
+                        let needed = cur_batches.saturating_add(normalized.len());
+                        if needed > cur_cap {
+                            let new_cap = needed
+                                .checked_next_power_of_two()
+                                .unwrap_or(needed)
+                                .max(INITIAL_PK_ONLY_BATCH_CAPACITY);
+                            let mut resize_overlap = BatchStore::slots_bytes(new_cap);
+                            if has_ext {
+                                let num_cols = storage_schema.fields().len();
+                                resize_overlap = resize_overlap
+                                    .saturating_add(
+                                        cur_batches.saturating_mul(
+                                            num_cols.saturating_mul(std::mem::size_of::<
+                                                arrow_array::ArrayRef,
+                                            >()),
+                                        ),
+                                    )
+                                    .saturating_add(BatchStore::hashbrown_set_bytes(cur_bufs_len));
+                            }
+                            attempt.lease.try_reserve(
+                                resize_overlap,
+                                shard_id,
+                                "growing PrimaryKeyOnly read-only BatchStore capacity",
+                            )?;
+                            attempt
+                                .active
+                                .as_mut()
+                                .expect("active memtable")
+                                .grow_batch_store(new_cap);
+                            let post_grow = attempt.charged_bytes_for_lease();
+                            attempt.lease.sync_to(
+                                post_grow,
+                                shard_id,
+                                "reconciling grown PrimaryKeyOnly BatchStore",
+                            )?;
+                        }
+                    }
+
+                    if has_ext {
+                        // Pre-admit ordinary `BatchStore::append_batches`
+                        // scratch (column vectors + `FxHashSet` rehash overlap
+                        // + fallback `to_data()`), then infallibly absorb
+                        // `entry_lease` into `attempt.lease` (zero double-count).
+                        let append_scratch = attempt
+                            .active
+                            .as_ref()
+                            .expect("active memtable")
+                            .batch_store()
+                            .estimate_append_scratch_bytes(&normalized);
+                        if let Some(mut lease) = entry_lease.take() {
+                            lease.try_reserve(
+                                append_scratch,
+                                shard_id,
+                                "pre-admitting BatchStore append and rehash scratch",
+                            )?;
+                            attempt.lease.absorb(lease);
+                        }
+                    } else {
+                        let incoming_bytes =
+                            BatchStore::estimate_batches_retained_bytes(&normalized);
+                        let target = attempt.accounted_bytes().saturating_add(incoming_bytes);
+                        attempt.lease.sync_to(
+                            target,
+                            shard_id,
+                            "admitting normalized replayed WAL batches",
+                        )?;
+                    }
+
+                    let (prev_batches, new_batches) = {
+                        let active = attempt.active.as_mut().expect("active memtable");
+                        active.record_oldest_write_millis(entry.oldest_write_millis.unwrap_or(0));
+                        let prev = active.batch_count();
+                        active.insert_normalized_batches_only(normalized)?;
+                        (prev, active.batch_count())
+                    };
+
+                    if has_ext {
+                        let store = attempt
+                            .active
+                            .as_ref()
+                            .expect("active memtable")
+                            .batch_store();
+                        for pos in prev_batches..new_batches {
+                            if let Some(stored) = store.get(pos) {
+                                attempt.active_array_overhead_bytes = attempt
+                                    .active_array_overhead_bytes
+                                    .saturating_add(BatchStore::batch_array_overhead_bytes(
+                                        &stored.data,
+                                    ));
+                            }
+                        }
+                    }
+
+                    // Reconcile down immediately to exact retained bytes
+                    // (releasing `logical_schema`, transient normalization/
+                    // append scratch, and any shared-buffer overestimate).
+                    let after_append_bytes = attempt.charged_bytes_for_lease();
+                    attempt.lease.sync_to(
+                        after_append_bytes,
+                        shard_id,
+                        "reconciling retained batch store bytes",
+                    )?;
+
+                    let pk_columns: Arc<[String]> = writer_schema.pk_columns.clone().into();
+                    attempt = index_replayed_batches_bounded(
+                        attempt,
+                        prev_batches..new_batches,
+                        pk_columns,
+                        shard_id,
+                    )
+                    .await?;
+                    cursor.commit_entry(position, entry.generation)?;
                 }
-                attempt = create_read_only_memtable(
-                    attempt,
-                    Arc::clone(writer_schema),
-                    generation,
-                    global_end,
-                    config.max_memtable_rows,
-                    config.max_memtable_batches,
-                    shard_id,
-                )
-                .await?;
             }
+        };
 
-            let storage_schema = attempt
-                .active
-                .as_ref()
-                .expect("active memtable")
-                .schema()
-                .clone();
-            let batches = cursor.prepare_entry_batches(
-                position,
-                entry.batches,
-                &storage_schema,
-                &writer_schema.pk_columns,
-            )?;
-
-            let entry_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-            if let RotationPlan::RotateSize {
-                next_generation,
-                global_end,
-            } = cursor
-                .plan_entry_rotation(
-                    position,
-                    entry.generation,
-                    attempt.active.as_ref().expect("active memtable"),
-                    thresholds,
-                    batches.len(),
-                    entry_rows,
-                )
-                .await?
-            {
-                attempt.freeze_active();
-                attempt = create_read_only_memtable(
-                    attempt,
-                    Arc::clone(writer_schema),
-                    next_generation,
-                    global_end,
-                    config.max_memtable_rows,
-                    config.max_memtable_batches,
-                    shard_id,
-                )
-                .await?;
-            }
-
-            // Normalize BEFORE memory admission so retained bytes reflect trimmed
-            // dictionaries and pushed-down struct nulls.
-            let normalized = attempt
-                .active
-                .as_ref()
-                .expect("active memtable")
-                .normalize_batches(batches)?;
-            let incoming_bytes = BatchStore::estimate_batches_retained_bytes(&normalized);
-            attempt.lease.try_reserve(
-                incoming_bytes,
-                shard_id,
-                "admitting normalized replayed WAL batches",
-            )?;
-
-            let (prev_batches, new_batches) = {
-                let active = attempt.active.as_mut().expect("active memtable");
-                active.record_oldest_write_millis(entry.oldest_write_millis.unwrap_or(0));
-                let prev = active.batch_count();
-                active.insert_normalized_batches_only(normalized)?;
-                (prev, active.batch_count())
-            };
-
-            // Reconcile down immediately to exact retained_bytes (releasing any
-            // shared-buffer overestimate).
-            let after_append_bytes = attempt.accounted_bytes();
-            attempt.lease.sync_to(
-                after_append_bytes,
-                shard_id,
-                "reconciling retained batch store bytes",
-            )?;
-
-            attempt = index_replayed_batches_bounded(attempt, prev_batches..new_batches, shard_id)
-                .await?;
-            cursor.commit_entry(position, entry.generation)?;
-        }
-
-        Ok(attempt)
+        Ok((attempt, next_wal_position))
     }
     .await;
 
-    let attempt = match replay_outcome {
-        Ok(attempt) => attempt,
+    let (attempt, next_wal_position) = match replay_outcome {
+        Ok(res) => res,
         Err(ReadOnlyAbort::Fatal(err)) => return Err(err),
         Err(ReadOnlyAbort::CoherenceMismatch) => return Ok(AttemptOutcome::CoherenceMismatch),
         Err(ReadOnlyAbort::CheckCoherenceOrFatal(err)) => {
@@ -1697,11 +2387,18 @@ async fn recover_shard_attempt(
         return Ok(AttemptOutcome::CoherenceMismatch);
     }
 
-    let (in_memory, lease) = attempt.into_in_memory();
+    let (in_memory, mut lease) = attempt.into_in_memory(shard_id)?;
+    let memory_reservation = if in_memory.is_some() {
+        lease.take_external_reservation().map(Arc::new)
+    } else {
+        None
+    };
     Ok(AttemptOutcome::Ready(Some(Box::new((
         ReadOnlyShardRecovery {
             manifest: manifest_1,
             in_memory,
+            next_wal_position,
+            memory_reservation,
         },
         lease,
     )))))
@@ -1802,7 +2499,9 @@ mod startup_read_tests {
     ) -> WalReplayCursor<'a, ReadOnlySource> {
         WalReplayCursor::new(
             WalReplayReader::new(tailer, meta.boundary_pos.saturating_add(1), None, used),
-            ReadOnlySource,
+            ReadOnlySource {
+                external_budget: None,
+            },
             meta,
         )
     }
@@ -1967,10 +2666,10 @@ mod startup_read_tests {
         let used_ro = AtomicBool::new(false);
         let mut ro = ro_cursor(&tailer, meta, &used_ro);
 
-        let CursorStep::Entry(e2_rw) = rw.next_entry().await.unwrap() else {
+        let CursorStep::Entry(e2_rw, _) = rw.next_entry().await.unwrap() else {
             panic!("expected entry at pos 2");
         };
-        let CursorStep::Entry(e2_ro) = ro.next_entry().await.ok().unwrap() else {
+        let CursorStep::Entry(e2_ro, _) = ro.next_entry().await.ok().unwrap() else {
             panic!("expected RO entry at pos 2");
         };
         assert_eq!(e2_rw.entry_position, 2);
@@ -1993,10 +2692,10 @@ mod startup_read_tests {
 
         // Next ordered entry resolves boundary epoch 3 on pos 3, skips epoch-2
         // orphan while retaining max_seen_epoch == 3, and yields pos 4 (epoch 3).
-        let CursorStep::Entry(e4_rw) = rw.next_entry().await.unwrap() else {
+        let CursorStep::Entry(e4_rw, _) = rw.next_entry().await.unwrap() else {
             panic!("expected valid entry at pos 4 for RW");
         };
-        let CursorStep::Entry(e4_ro) = ro.next_entry().await.ok().unwrap() else {
+        let CursorStep::Entry(e4_ro, _) = ro.next_entry().await.ok().unwrap() else {
             panic!("expected valid entry at pos 4 for RO");
         };
         assert_eq!(e4_rw.entry_position, 4);
@@ -2012,10 +2711,10 @@ mod startup_read_tests {
         rw.commit_entry(4, e4_rw.generation).unwrap();
         ro.commit_entry(4, e4_ro.generation).ok().unwrap();
 
-        let CursorStep::Entry(e5_rw) = rw.next_entry().await.unwrap() else {
+        let CursorStep::Entry(e5_rw, _) = rw.next_entry().await.unwrap() else {
             panic!("expected stamped entry at pos 5 for RW");
         };
-        let CursorStep::Entry(e5_ro) = ro.next_entry().await.ok().unwrap() else {
+        let CursorStep::Entry(e5_ro, _) = ro.next_entry().await.ok().unwrap() else {
             panic!("expected stamped entry at pos 5 for RO");
         };
         assert_eq!(e5_rw.entry_position, 5);
@@ -2031,11 +2730,11 @@ mod startup_read_tests {
 
         assert!(matches!(
             rw_gc.next_entry().await.unwrap(),
-            CursorStep::Entry(e) if e.entry_position == 2
+            CursorStep::Entry(e, _) if e.entry_position == 2
         ));
         assert!(matches!(
             ro_gc.next_entry().await.ok().unwrap(),
-            CursorStep::Entry(e) if e.entry_position == 2
+            CursorStep::Entry(e, _) if e.entry_position == 2
         ));
         assert_eq!(
             rw_gc.find_next_generation_position(2).await.unwrap(),
@@ -2119,7 +2818,7 @@ mod startup_read_tests {
             "unexpected gap error: {gap_err:?}"
         );
 
-        let CursorStep::Entry(entry) = cursor.next_entry().await.unwrap() else {
+        let CursorStep::Entry(entry, _) = cursor.next_entry().await.unwrap() else {
             panic!("expected entry at pos 4");
         };
         assert_eq!(entry.entry_position, 4);

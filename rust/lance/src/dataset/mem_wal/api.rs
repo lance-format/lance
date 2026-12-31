@@ -77,9 +77,9 @@ use super::schema_with_tombstone;
 use super::util::{derived_store_params, generate_mem_wal_dir_id, mem_wal_path, sstable_uri};
 use super::wal::VerifiedReplayPrefetch;
 use super::write::{
-    BLOB_UPLOAD_DEADLINE_KEY, BackpressureController, BudgetLease, MAX_IN_FLIGHT_WAL_PUTS_KEY,
-    ShardWriter, SharedMemoryBudget, WriterSchema, blob_table_settings, encode_millis,
-    memtable_ref_accounted_bytes, recover_shard_read_only,
+    BLOB_UPLOAD_DEADLINE_KEY, BackpressureController, BudgetLease, CachedRecoveryWriterSchema,
+    MAX_IN_FLIGHT_WAL_PUTS_KEY, RecoveryBudgetController, ShardWriter, WriterSchema,
+    blob_table_settings, encode_millis, memtable_ref_accounted_bytes, recover_shard_read_only,
 };
 use super::{FreezeFence, ShardWriterConfig, WriterOptions};
 
@@ -728,6 +728,60 @@ async fn prepare_shard_writer(
     Ok((config, index_specs))
 }
 
+/// Which in-memory indexes read-only MemWAL recovery rebuilds on recovered memtables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadOnlyIndexMode {
+    /// Rebuild the primary-key BTree index plus all table-configured maintained
+    /// secondary indexes (HNSW, FTS, BTree, custom plugins). Default.
+    #[default]
+    Maintained,
+    /// Rebuild only the primary-key BTree index, skipping `dataset.load_indices()`
+    /// and all secondary maintained index specs/plugins (including
+    /// `OnUnsupportedIndex::Reject` checks). Uses dynamic `BatchStore` slot
+    /// growth starting at 64 slots, disables single-fragment flush dictionary
+    /// rotation, and preserves exact recorded WAL generation boundaries.
+    PrimaryKeyOnly,
+}
+
+/// External cooperative byte budget pluggable into [`ReadOnlyRecoveryOptions`].
+pub trait RecoveryMemoryBudget: Send + Sync + std::fmt::Debug {
+    /// Create a fresh zero-byte reservation bound to this budget.
+    fn new_reservation(&self) -> Box<dyn RecoveryMemoryReservation>;
+}
+
+/// RAII byte reservation created by [`RecoveryMemoryBudget::new_reservation`].
+///
+/// Dropping a reservation releases all currently held [`Self::bytes`] back to
+/// its originating budget.
+pub trait RecoveryMemoryReservation: Send + Sync + std::fmt::Debug {
+    /// Bytes currently held by this reservation.
+    fn bytes(&self) -> usize;
+
+    /// Non-blocking growth by `additional` bytes (`additional == 0` is a no-op).
+    ///
+    /// Returning `Err(err)` aborts recovery immediately and propagates `err`
+    /// verbatim (preserving caller error classification such as
+    /// `Error::Backpressure` vs `Error::Execution`).
+    fn try_grow(&mut self, additional: usize) -> Result<()>;
+
+    /// Release excess bytes down to `target` (no-op if `target >= self.bytes()`).
+    fn shrink(&mut self, target: usize);
+
+    /// Atomically transfer all bytes held by `other` into `self` with zero
+    /// double-charging and zero release-then-reacquire window.
+    ///
+    /// Required method (no double-charging default): Lance only calls `absorb`
+    /// with two reservations created by the same [`RecoveryMemoryBudget`]
+    /// instance (e.g., merging an `OwnedSemaphorePermit` or moving an atomic
+    /// count). Must be infallible so transfer cannot fail at a saturated budget.
+    fn absorb(&mut self, other: Box<dyn RecoveryMemoryReservation>);
+
+    /// Type-erased downcast hook so callers can recover their concrete
+    /// reservation handle after [`ReadOnlyShardRecovery::take_memory_reservation`].
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync>;
+}
+
 /// Options controlling read-only MemWAL shard recovery.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -764,8 +818,11 @@ pub struct ReadOnlyRecoveryOptions {
     ///   omits from `MemIndex::resident_bytes()`, and transient single-entry
     ///   WAL IPC decode/normalization buffers scoped to one entry.
     ///
-    /// When `None`, defaults to the resolved writer config's
-    /// `max_unflushed_memtable_bytes` (default: 1 GiB).
+    /// When `memory_budget` is `None` and this field is `None`, defaults to the
+    /// resolved writer config's `max_unflushed_memtable_bytes` (default: 1 GiB).
+    /// When `memory_budget` is `Some(_)`, `None` leaves the external budget as
+    /// the sole byte authority, while `Some(cap)` enforces both `cap` and the
+    /// external budget atomically.
     pub max_resident_bytes: Option<usize>,
 
     /// Maximum retries when the shard manifest or WAL writer epoch advances
@@ -784,6 +841,21 @@ pub struct ReadOnlyRecoveryOptions {
     /// `ShardWriterConfig::validate` before use, so invalid values return
     /// `Error::InvalidInput` rather than panicking.
     pub writer_options: Option<WriterOptions>,
+
+    /// Which in-memory indexes to rebuild during read-only recovery
+    /// (default: [`ReadOnlyIndexMode::Maintained`]).
+    pub index_mode: ReadOnlyIndexMode,
+
+    /// Optional external cooperative byte budget for pre-allocation admission
+    /// and persistent post-recovery lease ownership.
+    ///
+    /// Currently requires [`ReadOnlyIndexMode::PrimaryKeyOnly`]: combining
+    /// [`ReadOnlyIndexMode::Maintained`] with `memory_budget: Some(_)` returns
+    /// `Error::InvalidInput` immediately before any storage I/O or reservation
+    /// growth, because secondary indexes (`FTS`, `HNSW`, `BTree`) perform
+    /// post-allocation cooperative accounting rather than pre-allocation
+    /// admission.
+    pub memory_budget: Option<Arc<dyn RecoveryMemoryBudget>>,
 }
 
 impl Default for ReadOnlyRecoveryOptions {
@@ -793,6 +865,8 @@ impl Default for ReadOnlyRecoveryOptions {
             max_coherence_retries: 3,
             mem_index_registry: MemIndexRegistry::default(),
             writer_options: None,
+            index_mode: ReadOnlyIndexMode::Maintained,
+            memory_budget: None,
         }
     }
 }
@@ -821,6 +895,23 @@ impl ReadOnlyRecoveryOptions {
         self.writer_options = Some(options);
         self
     }
+
+    /// Select which in-memory indexes to rebuild during read-only recovery.
+    pub fn with_index_mode(mut self, mode: ReadOnlyIndexMode) -> Self {
+        self.index_mode = mode;
+        self
+    }
+
+    /// Plug in an external cooperative memory budget for pre-allocation
+    /// admission and persistent post-recovery lease ownership.
+    ///
+    /// Requires [`ReadOnlyIndexMode::PrimaryKeyOnly`]; pairing this with
+    /// [`ReadOnlyIndexMode::Maintained`] is rejected immediately with
+    /// `Error::InvalidInput`.
+    pub fn with_memory_budget(mut self, budget: Arc<dyn RecoveryMemoryBudget>) -> Self {
+        self.memory_budget = Some(budget);
+        self
+    }
 }
 
 /// Result of read-only recovery for a single MemWAL shard.
@@ -834,7 +925,32 @@ pub struct ReadOnlyShardRecovery {
     /// Reconstructed in-memory memtables (active + frozen generations) for any
     /// unflushed WAL tail past `manifest.replay_after_wal_entry_position`.
     /// `None` when the shard has no unflushed rows past the manifest cursor.
+    ///
+    /// **Drop order invariant**: declared strictly BEFORE `memory_reservation`
+    /// so when the last clone drops, all `BatchStore` and `IndexStore` Arcs
+    /// drop before permits return to [`RecoveryMemoryBudget`]. Because this
+    /// field is `pub` for scanner interop, callers must not retain external
+    /// clones of `in_memory.active` / `in_memory.frozen` past the lifetime of
+    /// this `ReadOnlyShardRecovery` (or an extracted reservation).
     pub in_memory: Option<InMemoryMemTables>,
+
+    /// First contiguous WAL entry position not observed in this coherent
+    /// snapshot (`manifest.replay_after_wal_entry_position + 1` when no
+    /// post-manifest entries exist, or one past the highest contiguous entry
+    /// scanned — including empty fence sentinels, already-flushed generations,
+    /// and skipped pipelined orphans).
+    ///
+    /// **Cache-freshness contract**: `HEAD(wal/<next_wal_position>) == NotFound`
+    /// alone does NOT close the flush + WAL GC race. Callers caching read-only
+    /// views MUST: (1) check `(manifest.version, manifest.writer_epoch)` matches
+    /// the cached manifest, (2) verify `HEAD(wal/<next_wal_position>) == NotFound`,
+    /// and (3) re-read the latest shard manifest AFTER `NotFound` to confirm
+    /// `(version, writer_epoch)` is still unchanged.
+    pub next_wal_position: u64,
+
+    /// Live external budget reservation backing `in_memory`, when recovered
+    /// with [`ReadOnlyRecoveryOptions::memory_budget`].
+    pub(super) memory_reservation: Option<Arc<Box<dyn RecoveryMemoryReservation>>>,
 }
 
 impl ReadOnlyShardRecovery {
@@ -842,7 +958,8 @@ impl ReadOnlyShardRecovery {
     /// and frozen memtables:
     /// `sum(m.resident_bytes() + BatchStore::slots_bytes(m.batch_store.capacity()))`
     /// (0 when `in_memory` is `None`). Matches the exact metric charged against
-    /// [`ReadOnlyRecoveryOptions::max_resident_bytes`].
+    /// [`ReadOnlyRecoveryOptions::max_resident_bytes`] when no external
+    /// [`RecoveryMemoryBudget`] is configured.
     pub fn resident_bytes(&self) -> usize {
         let Some(in_memory) = &self.in_memory else {
             return 0;
@@ -853,12 +970,66 @@ impl ReadOnlyShardRecovery {
         }
         total
     }
+
+    /// Bytes currently charged on the live external [`RecoveryMemoryReservation`]
+    /// backing this recovery (including Arrow array objects, 64-byte aligned
+    /// buffer owners, column vectors, `FxHashSet` backing, and retained schemas),
+    /// or [`Self::resident_bytes`] when recovered with the default internal
+    /// budget (`0` after [`Self::take_memory_reservation`] extracted the
+    /// external reservation).
+    pub fn charged_bytes(&self) -> usize {
+        if let Some(reservation) = &self.memory_reservation {
+            reservation.bytes()
+        } else {
+            self.resident_bytes()
+        }
+    }
+
+    /// Extract the live external [`RecoveryMemoryReservation`] backing `self.in_memory`.
+    ///
+    /// - Returns `Ok(None)` for clean shards (`in_memory.is_none()`), recoveries
+    ///   run with the default internal budget (`memory_budget: None`), or after a
+    ///   prior successful extraction.
+    /// - Returns `Ok(Some(res))` when this `ReadOnlyShardRecovery` is the unique
+    ///   owner (`Arc::strong_count == 1`). From that point on, the caller owns
+    ///   drop-order safety and MUST drop `in_memory` (and any cloned
+    ///   `InMemoryMemTableRef` handles derived from it) before dropping `res`.
+    /// - Returns `Err(Error::InvalidInput)` without detaching the reservation if
+    ///   other clones of this `ReadOnlyShardRecovery` still exist, preventing
+    ///   sibling clones' memtables from becoming uncharged.
+    pub fn take_memory_reservation(
+        &mut self,
+    ) -> Result<Option<Box<dyn RecoveryMemoryReservation>>> {
+        let Some(arc) = self.memory_reservation.take() else {
+            return Ok(None);
+        };
+        match Arc::try_unwrap(arc) {
+            Ok(reservation) => Ok(Some(reservation)),
+            Err(arc) => {
+                self.memory_reservation = Some(arc);
+                Err(Error::invalid_input(
+                    "cannot extract memory_reservation while sibling clones of \
+                     ReadOnlyShardRecovery still exist",
+                ))
+            }
+        }
+    }
+}
+
+fn validate_read_only_recovery_options(options: &ReadOnlyRecoveryOptions) -> Result<()> {
+    if options.index_mode == ReadOnlyIndexMode::Maintained && options.memory_budget.is_some() {
+        return Err(Error::invalid_input(
+            "ReadOnlyRecoveryOptions::memory_budget requires ReadOnlyIndexMode::PrimaryKeyOnly; \
+             maintained secondary indexes do not support pre-allocation external budget admission",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_read_only_recovery_config(
     details: &MemWalIndexDetails,
     options: &ReadOnlyRecoveryOptions,
-) -> Result<(ShardWriterConfig, usize)> {
+) -> Result<(ShardWriterConfig, Option<usize>)> {
     let mut config =
         ShardWriterConfig::new_with_registry(Uuid::nil(), options.mem_index_registry.clone());
     config.apply_table_defaults(&details.writer_config_defaults, false)?;
@@ -872,19 +1043,30 @@ fn resolve_read_only_recovery_config(
              WAL-only shards do not reconstruct in-memory memtables",
         ));
     }
-    let budget_limit = options
-        .max_resident_bytes
-        .unwrap_or(config.max_unflushed_memtable_bytes);
-    Ok((config, budget_limit))
+    let local_limit = if options.memory_budget.is_some() {
+        options.max_resident_bytes
+    } else {
+        Some(
+            options
+                .max_resident_bytes
+                .unwrap_or(config.max_unflushed_memtable_bytes),
+        )
+    };
+    Ok((config, local_limit))
 }
 
 pub(super) async fn load_recovery_writer_schema(
     dataset: &Dataset,
     details: &MemWalIndexDetails,
     config: &ShardWriterConfig,
+    index_mode: ReadOnlyIndexMode,
 ) -> Result<Arc<WriterSchema>> {
-    let index_specs =
-        maintained_index_specs(dataset, details, config, IndexResolution::Open).await?;
+    let index_specs = match index_mode {
+        ReadOnlyIndexMode::Maintained => {
+            maintained_index_specs(dataset, details, config, IndexResolution::Open).await?
+        }
+        ReadOnlyIndexMode::PrimaryKeyOnly => Vec::new(),
+    };
     let schema = super::arrow_schema_with_field_ids(dataset.schema());
     Ok(Arc::new(WriterSchema::try_new(&schema, index_specs)?))
 }
@@ -1261,14 +1443,16 @@ impl DatasetMemWalExt for Dataset {
         shard_id: Uuid,
         options: ReadOnlyRecoveryOptions,
     ) -> Result<Option<ReadOnlyShardRecovery>> {
+        validate_read_only_recovery_options(&options)?;
         let Some(details) = self.mem_wal_index_details().await? else {
             return Ok(None);
         };
-        let (config, budget_limit) = resolve_read_only_recovery_config(&details, &options)?;
+        let (config, local_limit) = resolve_read_only_recovery_config(&details, &options)?;
         let storage = self.storage(None).await?;
         let base_path = self.branch_location().path;
-        let budget = SharedMemoryBudget::new(budget_limit);
-        let schema_cell = tokio::sync::OnceCell::new();
+        let budget = RecoveryBudgetController::new(local_limit, options.memory_budget);
+        let schema_cell: tokio::sync::OnceCell<CachedRecoveryWriterSchema> =
+            tokio::sync::OnceCell::new();
         let recovered = recover_shard_read_only(
             self,
             &details,
@@ -1276,6 +1460,7 @@ impl DatasetMemWalExt for Dataset {
             base_path,
             shard_id,
             &config,
+            options.index_mode,
             options.max_coherence_retries,
             budget,
             &schema_cell,
@@ -1289,10 +1474,11 @@ impl DatasetMemWalExt for Dataset {
         shard_ids: &[Uuid],
         options: ReadOnlyRecoveryOptions,
     ) -> Result<Vec<ReadOnlyShardRecovery>> {
+        validate_read_only_recovery_options(&options)?;
         let Some(details) = self.mem_wal_index_details().await? else {
             return Ok(Vec::new());
         };
-        let (config, budget_limit) = resolve_read_only_recovery_config(&details, &options)?;
+        let (config, local_limit) = resolve_read_only_recovery_config(&details, &options)?;
         if shard_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1305,8 +1491,9 @@ impl DatasetMemWalExt for Dataset {
 
         let storage = self.storage(None).await?;
         let base_path = self.branch_location().path;
-        let budget = SharedMemoryBudget::new(budget_limit);
-        let schema_cell = tokio::sync::OnceCell::new();
+        let budget = RecoveryBudgetController::new(local_limit, options.memory_budget);
+        let schema_cell: tokio::sync::OnceCell<CachedRecoveryWriterSchema> =
+            tokio::sync::OnceCell::new();
         let parallelism = storage.io_parallelism();
 
         // Keep every completed shard's `BudgetLease` alive inside the collected
@@ -1321,6 +1508,7 @@ impl DatasetMemWalExt for Dataset {
                     let config = &config;
                     let budget = Arc::clone(&budget);
                     let schema_cell = &schema_cell;
+                    let index_mode = options.index_mode;
                     async move {
                         recover_shard_read_only(
                             self,
@@ -1329,6 +1517,7 @@ impl DatasetMemWalExt for Dataset {
                             base_path,
                             shard_id,
                             config,
+                            index_mode,
                             options.max_coherence_retries,
                             budget,
                             schema_cell,

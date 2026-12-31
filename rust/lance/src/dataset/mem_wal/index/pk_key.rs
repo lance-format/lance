@@ -14,9 +14,229 @@
 //! Single-column primary keys do **not** use this — they key the typed
 //! `BTreeMemIndex` on the column value directly.
 
-use arrow_array::{BinaryArray, RecordBatch};
+use arrow_array::{Array, BinaryArray, RecordBatch};
+use arrow_schema::DataType;
 use datafusion::common::ScalarValue;
 use lance_core::{Error, Result};
+
+/// Phase-separated peak and retained key-memory estimate for inserting one
+/// `RecordBatch` into the MemTable primary-key BTree index.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PkBatchKeyMemory {
+    /// Heap bytes retained by spilled `InlineBytes::Heap` keys (> 23 B) or
+    /// fallback `ScalarValue` keys inside the PK BTree index after insert.
+    pub(crate) retained_keys: usize,
+    /// Peak transient heap bytes during Phase A (`encode_pk_batch`), holding
+    /// both `Vec<Vec<u8>>` and the constructed `BinaryArray` simultaneously.
+    pub(crate) encode_peak: usize,
+    /// Transient heap bytes alive during Phase B (inserting the encoded
+    /// `BinaryArray` into the BTree skiplist).
+    pub(crate) insert_transient: usize,
+}
+
+#[inline]
+fn align_64(n: usize) -> usize {
+    (n.saturating_add(63)) & !63
+}
+
+/// Conservative upper bound on the heap bytes owned by one key column in a
+/// single-column PK BTree insert (bytes spilling past `InlineBytes`'s 23-byte
+/// inline buffer or fallback `ScalarBackend` values).
+fn estimate_single_column_pk_key_bytes(col: &dyn Array) -> usize {
+    use arrow_array::cast::AsArray;
+    const INLINE_CAP: usize = 23;
+    match col.data_type() {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Date32
+        | DataType::Date64 => 0,
+        DataType::Utf8 => {
+            let arr = col.as_string::<i32>();
+            (0..arr.len())
+                .filter(|&i| arr.is_valid(i))
+                .map(|i| {
+                    let l = arr.value(i).len();
+                    if l > INLINE_CAP { l } else { 0 }
+                })
+                .sum()
+        }
+        DataType::LargeUtf8 => {
+            let arr = col.as_string::<i64>();
+            (0..arr.len())
+                .filter(|&i| arr.is_valid(i))
+                .map(|i| {
+                    let l = arr.value(i).len();
+                    if l > INLINE_CAP { l } else { 0 }
+                })
+                .sum()
+        }
+        DataType::Binary => {
+            let arr = col.as_binary::<i32>();
+            (0..arr.len())
+                .filter(|&i| arr.is_valid(i))
+                .map(|i| {
+                    let l = arr.value(i).len();
+                    if l > INLINE_CAP { l } else { 0 }
+                })
+                .sum()
+        }
+        DataType::LargeBinary => {
+            let arr = col.as_binary::<i64>();
+            (0..arr.len())
+                .filter(|&i| arr.is_valid(i))
+                .map(|i| {
+                    let l = arr.value(i).len();
+                    if l > INLINE_CAP { l } else { 0 }
+                })
+                .sum()
+        }
+        DataType::FixedSizeBinary(len) => {
+            let l = (*len).max(0) as usize;
+            if l > INLINE_CAP {
+                col.len().saturating_sub(col.null_count()).saturating_mul(l)
+            } else {
+                0
+            }
+        }
+        _ => col
+            .get_buffer_memory_size()
+            .saturating_add(col.len().saturating_mul(64)),
+    }
+}
+
+/// Worst-case encoded byte length for row `row` of `col` in [`encode_value`].
+fn encoded_value_upper_bound(col: &dyn Array, row: usize) -> usize {
+    use arrow_array::cast::AsArray;
+    if col.is_null(row) {
+        return 1;
+    }
+    match col.data_type() {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Date32
+        | DataType::Date64 => 9,
+        DataType::Boolean => 2,
+        DataType::Utf8 => {
+            let len = col.as_string::<i32>().value(row).len();
+            1usize
+                .saturating_add(len.saturating_mul(2))
+                .saturating_add(2)
+        }
+        DataType::LargeUtf8 => {
+            let len = col.as_string::<i64>().value(row).len();
+            1usize
+                .saturating_add(len.saturating_mul(2))
+                .saturating_add(2)
+        }
+        DataType::Binary => {
+            let len = col.as_binary::<i32>().value(row).len();
+            1usize
+                .saturating_add(len.saturating_mul(2))
+                .saturating_add(2)
+        }
+        DataType::LargeBinary => {
+            let len = col.as_binary::<i64>().value(row).len();
+            1usize
+                .saturating_add(len.saturating_mul(2))
+                .saturating_add(2)
+        }
+        DataType::FixedSizeBinary(len) => {
+            let l = (*len).max(0) as usize;
+            1usize.saturating_add(l.saturating_mul(2)).saturating_add(2)
+        }
+        _ => 64,
+    }
+}
+
+/// Estimate Phase A (`encode_pk_batch`) and Phase B (`BTreeMemIndex::insert`)
+/// key memory for `batch` against `pk_columns`.
+pub fn estimate_pk_batch_key_bytes(
+    batch: &RecordBatch,
+    pk_columns: &[String],
+) -> Result<PkBatchKeyMemory> {
+    let rows = batch.num_rows();
+    if rows == 0 || pk_columns.is_empty() {
+        return Ok(PkBatchKeyMemory::default());
+    }
+    if pk_columns.len() == 1 {
+        let col = batch.column_by_name(&pk_columns[0]).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "batch is missing primary key column '{}'",
+                pk_columns[0]
+            ))
+        })?;
+        return Ok(PkBatchKeyMemory {
+            retained_keys: estimate_single_column_pk_key_bytes(col.as_ref()),
+            encode_peak: 0,
+            insert_transient: 0,
+        });
+    }
+
+    const INLINE_CAP: usize = 23;
+    let cols: Vec<&dyn Array> = pk_columns
+        .iter()
+        .map(|name| {
+            batch
+                .column_by_name(name)
+                .map(AsRef::as_ref)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!("batch is missing primary key column '{name}'"))
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let init_row_cap = pk_columns.len().saturating_mul(9);
+    let mut vec_bufs_bytes = rows.saturating_mul(std::mem::size_of::<Vec<u8>>());
+    let mut total_encoded_bytes = 0usize;
+    let mut retained_keys = 0usize;
+
+    for row in 0..rows {
+        let mut row_len = 0usize;
+        for col in &cols {
+            row_len = row_len.saturating_add(encoded_value_upper_bound(*col, row));
+        }
+        // `encode_pk_row` starts at `Vec::with_capacity(pk_indices.len() * 9)`
+        // and doubles on growth.
+        let row_cap = if row_len <= init_row_cap {
+            init_row_cap
+        } else {
+            row_len.checked_next_power_of_two().unwrap_or(row_len)
+        };
+        vec_bufs_bytes = vec_bufs_bytes.saturating_add(row_cap);
+        total_encoded_bytes = total_encoded_bytes.saturating_add(row_len);
+        if row_len > INLINE_CAP {
+            retained_keys = retained_keys.saturating_add(row_len);
+        }
+    }
+
+    let offsets_bytes = align_64(
+        rows.saturating_add(1)
+            .saturating_mul(std::mem::size_of::<i32>()),
+    )
+    .saturating_add(64);
+    let values_bytes = align_64(total_encoded_bytes).saturating_add(64);
+    let binary_array_bytes = offsets_bytes
+        .saturating_add(values_bytes)
+        .saturating_add(std::mem::size_of::<BinaryArray>());
+
+    Ok(PkBatchKeyMemory {
+        retained_keys,
+        encode_peak: vec_bufs_bytes.saturating_add(binary_array_bytes),
+        insert_transient: binary_array_bytes,
+    })
+}
 
 /// Sign-flip a signed integer to an order-preserving unsigned key (matches the
 /// fixed-int BTree backend). Big-endian bytes of the result sort like the value.
