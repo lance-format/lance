@@ -6,7 +6,8 @@
 mod selection;
 pub use selection::load_segments_with_index_name;
 pub(crate) use selection::{
-    ResolvedFtsIndex, load_fts_tokenizer_params, resolve_named_fts_index, withdrawn_fts_definitions,
+    ResolvedFtsIndex, load_fts_tokenizer_params, resolve_named_fts_index,
+    resolve_selected_fts_index, withdrawn_fts_definitions,
 };
 
 use std::{

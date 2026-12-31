@@ -12391,3 +12391,296 @@ def test_decimal32_and_decimal64_scalar_index(tmp_path, index_type, width):
     scanner = ds.scanner(filter="value = -2")
     assert "ScalarIndexQuery" in scanner.explain_plan()
     assert scanner.to_table()["value"].to_pylist() == [Decimal("-2.00")]
+
+
+def test_fts_scanner_index_segments(tmp_path):
+    ds_dir = tmp_path / "ds"
+    table = pa.table(
+        {
+            "id": [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "tag": ["a", "b", "a", "a", "b", "a", "a", "b", "a"],
+            "text": [
+                "rust lance engine",
+                "python lance client",
+                None,
+                "rust vector search",
+                "python vector engine",
+                "",
+                "rust lance phrase test",
+                "python lance phrase test",
+                None,
+            ],
+        }
+    )
+    ds = lance.write_dataset(table, ds_dir, max_rows_per_file=3)
+    frags = ds.get_fragments()
+    assert len(frags) == 3
+
+    # Build 3 independent FTS segments (1 fragment per segment) with positions
+    staged = [
+        ds.create_index_uncommitted(
+            "text",
+            index_type="INVERTED",
+            name="text_fts",
+            with_position=True,
+            fragment_ids=[f.fragment_id],
+        )
+        for f in frags
+    ]
+    ds = ds.commit_existing_index_segments("text_fts", "text", staged)
+    ds.create_scalar_index("tag", "BITMAP", name="tag_bmp")
+
+    desc = next(d for d in ds.describe_indices() if d.name == "text_fts")
+    assert len(desc.segments) == 3
+    assert all(len(s.fragment_ids) == 1 for s in desc.segments)
+    seg_by_frag = {next(iter(s.fragment_ids)): s.uuid for s in desc.segments}
+    seg0, seg1, seg2 = seg_by_frag[0], seg_by_frag[1], seg_by_frag[2]
+
+    # Append an unindexed fragment; explicit index_segments without fragments
+    # must not scan it.
+    ds = lance.write_dataset(
+        pa.table(
+            {"id": [9, 10], "tag": ["a", "b"], "text": ["rust lance tail", "other"]}
+        ),
+        ds_dir,
+        mode="append",
+    )
+
+    # 1. MatchQuery (both fast_search=False and True) searches only selected segment
+    for fast_search in (False, True):
+        res0 = ds.scanner(
+            columns=["id"],
+            full_text_query=MatchQuery("lance", "text"),
+            index_segments=[seg0],
+            fast_search=fast_search,
+        ).to_table()
+        assert sorted(res0["id"].to_pylist()) == [0, 1]
+
+        res2 = ds.scanner(
+            columns=["id"],
+            full_text_query="lance",  # infers column from selected segment
+            index_segments=[seg2],
+            fast_search=fast_search,
+        ).to_table()
+        assert sorted(res2["id"].to_pylist()) == [6, 7]
+
+    # 2. Multi-segment subset
+    res02 = ds.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("rust", "text"),
+        index_segments=[seg0, seg2],
+    ).to_table()
+    assert sorted(res02["id"].to_pylist()) == [0, 6]
+
+    # 3. PhraseQuery on selected segment
+    phrase_res = ds.scanner(
+        columns=["id"],
+        full_text_query=PhraseQuery("lance phrase", "text"),
+        index_segments=[seg2],
+        fast_search=True,
+    ).to_table()
+    assert sorted(phrase_res["id"].to_pylist()) == [6, 7]
+    phrase_empty = ds.scanner(
+        columns=["id"],
+        full_text_query=PhraseQuery("lance phrase", "text"),
+        index_segments=[seg0],
+        fast_search=True,
+    ).to_table()
+    assert phrase_empty.num_rows == 0
+
+    # 4. BooleanQuery (AND / OR) on selected segment
+    bool_q = MatchQuery("rust", "text") & MatchQuery("lance", "text")
+    bool_res = ds.scanner(
+        columns=["id"],
+        full_text_query=bool_q,
+        index_segments=[seg0],
+    ).to_table()
+    assert bool_res["id"].to_pylist() == [0]
+
+    # 5. Scalar prefilter combined with FTS index_segments
+    filtered_res = ds.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("lance", "text"),
+        filter="tag = 'b'",
+        prefilter=True,
+        index_segments=[seg0],
+    ).to_table()
+    assert filtered_res["id"].to_pylist() == [1]
+
+    # 6. Interaction with fragments=... (disjoint & partial overlap)
+    frag0 = ds.get_fragment(0)
+    frag1 = ds.get_fragment(1)
+    disjoint_fast = ds.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("rust", "text"),
+        index_segments=[seg0],
+        fragments=[frag1],
+        fast_search=True,
+    ).to_table()
+    assert disjoint_fast.num_rows == 0
+    disjoint_flat = ds.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("rust", "text"),
+        index_segments=[seg0],
+        fragments=[frag1],
+        fast_search=False,
+    ).to_table()
+    assert disjoint_flat["id"].to_pylist() == [3]
+
+    mixed_flat = ds.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("rust", "text"),
+        index_segments=[seg0],
+        fragments=[frag0, frag1],
+        fast_search=False,
+    ).to_table()
+    assert sorted(mixed_flat["id"].to_pylist()) == [0, 3]
+
+    # 7. Proof that unselected segments are NEVER opened (including flat fallback):
+    # copy dataset to an isolated directory and delete seg0 & seg2 on disk (leaving
+    # only seg1, which is not the first segment in manifest order).
+    isolated_dir = tmp_path / "deleted_unselected"
+    shutil.copytree(ds_dir, isolated_dir)
+    for u in (seg0, seg2):
+        shutil.rmtree(isolated_dir / "_indices" / u)
+    reopened = lance.dataset(isolated_dir)
+    iso_frag0 = reopened.get_fragment(0)
+    iso_frag1 = reopened.get_fragment(1)
+
+    res_only_seg1 = reopened.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("vector", "text"),
+        index_segments=[seg1],
+        fast_search=True,
+    ).to_table()
+    assert sorted(res_only_seg1["id"].to_pylist()) == [3, 4]
+
+    res_disjoint_flat = reopened.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("lance", "text"),
+        index_segments=[seg1],
+        fragments=[iso_frag0],
+        fast_search=False,
+    ).to_table()
+    assert sorted(res_disjoint_flat["id"].to_pylist()) == [0, 1]
+
+    res_mixed_flat = reopened.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("rust", "text"),
+        index_segments=[seg1],
+        fragments=[iso_frag0, iso_frag1],
+        fast_search=False,
+    ).to_table()
+    assert sorted(res_mixed_flat["id"].to_pylist()) == [0, 3]
+
+
+def test_fts_scanner_index_segments_multiple_indices_same_column(tmp_path):
+    table = pa.table(
+        {
+            "id": [0, 1, 2, 3],
+            "text": [
+                "hello world",
+                "hello",
+                "hello world",
+                None,
+            ],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    ds.create_scalar_index(
+        "text", "INVERTED", name="text_simple", base_tokenizer="simple"
+    )
+    ds.create_scalar_index("text", "INVERTED", name="text_raw", base_tokenizer="raw")
+
+    descs = {d.name: d for d in ds.describe_indices()}
+    simple_segs = [s.uuid for s in descs["text_simple"].segments]
+    raw_segs = [s.uuid for s in descs["text_raw"].segments]
+
+    # Selecting text_raw's segments without specifying fts_index_name uses the raw
+    # tokenizer (matches "hello" only on exact row 1, not "hello world").
+    raw_res = ds.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("hello", "text"),
+        index_segments=raw_segs,
+    ).to_table()
+    assert raw_res["id"].to_pylist() == [1]
+
+    # Selecting text_simple's segments uses the simple tokenizer (matches rows 0, 1, 2).
+    simple_res = ds.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("hello", "text"),
+        index_segments=simple_segs,
+    ).to_table()
+    assert sorted(simple_res["id"].to_pylist()) == [0, 1, 2]
+
+    # Flat fallback on an appended unindexed fragment also preserves the selected
+    # non-default index's tokenizer ("raw") without specifying fts_index_name.
+    ds = lance.write_dataset(
+        pa.table({"id": [4, 5], "text": ["hello world", "hello"]}),
+        tmp_path,
+        mode="append",
+    )
+    tail_frag = ds.get_fragment(2)
+    raw_flat = ds.scanner(
+        columns=["id"],
+        full_text_query=MatchQuery("hello", "text"),
+        index_segments=raw_segs,
+        fragments=[tail_frag],
+        fast_search=False,
+    ).to_table()
+    assert raw_flat["id"].to_pylist() == [5]
+
+
+def test_fts_scanner_index_segments_validation(tmp_path):
+    table = pa.table(
+        {"id": [0, 1], "text": ["hello world", "foo bar"], "other": ["a", "b"]}
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    ds.create_scalar_index("text", "INVERTED", name="text_fts")
+    ds.create_scalar_index("other", "INVERTED", name="other_fts")
+    ds.create_scalar_index("id", "BTREE", name="id_btree")
+
+    descs = {d.name: d for d in ds.describe_indices()}
+    text_seg = descs["text_fts"].segments[0].uuid
+    other_seg = descs["other_fts"].segments[0].uuid
+    btree_seg = descs["id_btree"].segments[0].uuid
+
+    # Unknown UUID
+    with pytest.raises(ValueError, match="unknown index segments"):
+        ds.scanner(
+            full_text_query=MatchQuery("hello", "text"),
+            index_segments=[str(uuid.uuid4())],
+        ).to_table()
+
+    # Cross-index UUIDs
+    with pytest.raises(ValueError, match="single logical index"):
+        ds.scanner(
+            full_text_query=MatchQuery("hello", "text"),
+            index_segments=[text_seg, other_seg],
+        ).to_table()
+
+    # Non-FTS (BTree) segment UUID
+    with pytest.raises(ValueError, match="not an FTS index"):
+        ds.scanner(
+            full_text_query=MatchQuery("hello", "text"),
+            index_segments=[btree_seg],
+        ).to_table()
+
+    # Wrong column
+    with pytest.raises(ValueError, match="indexes column 'text'"):
+        ds.scanner(
+            full_text_query=MatchQuery("a", "other"),
+            index_segments=[text_seg],
+        ).to_table()
+
+    # Query filter combined with full_text_query + index_segments
+    with pytest.raises(ValueError, match="query filter"):
+        ds.scanner(
+            full_text_query=MatchQuery("hello", "text"),
+            filter=MatchQuery("a", "other"),
+            index_segments=[text_seg],
+        ).to_table()
+
+    # Non-vector, non-FTS scan still rejected
+    with pytest.raises(ValueError, match="vector or full-text search"):
+        ds.scanner(columns=["id"], index_segments=[text_seg]).to_table()

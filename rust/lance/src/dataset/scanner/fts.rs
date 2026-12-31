@@ -618,6 +618,11 @@ impl Scanner {
     pub async fn fts_global_statistics(&self) -> Result<Vec<u8>> {
         use futures::{StreamExt, TryStreamExt, stream};
 
+        if self.index_segments.is_some() {
+            return Err(Error::not_supported(
+                "fts_global_statistics is not supported with with_index_segments",
+            ));
+        }
         let query = self.full_text_query.as_ref().ok_or_else(|| {
             Error::invalid_input("fts_global_statistics requires a full-text query")
         })?;
@@ -1398,7 +1403,7 @@ impl Scanner {
     ) -> Result<FullTextSearchQuery> {
         let mut resolved = query.clone();
         normalize_fts_zero_boosts(&mut resolved.query);
-        if let Some(index) = self.named_fts_index().await? {
+        if let Some(index) = self.selected_fts_index().await? {
             self.bind_named_fts_query(&mut resolved.query, index)?;
         } else if resolved.query.is_missing_column() {
             if Self::query_requests_list_element(&resolved.query) {
@@ -1413,7 +1418,7 @@ impl Scanner {
         resolved
             .query
             .validate_json_path_targets(self.dataset.schema())?;
-        if self.fts_index_name().is_none() {
+        if self.fts_index_name().is_none() && self.fts_index_segments().is_none() {
             resolved.query = self
                 .resolve_fts_query_document_granularity(resolved.query)
                 .await?;
@@ -1618,15 +1623,21 @@ impl Scanner {
                 // fragment, so unindexed fragments and overlays outside the
                 // scan targets can change its terms. The compound scorer only
                 // sees indexed terms, so either one sends such a tree to the
-                // fallback.
-                let overlay_scope = if expands_vocabulary {
+                // fallback. Under explicit segment selection, keep the scope
+                // confined to the selected segments / target fragments.
+                let default_overlay_scope = if expands_vocabulary
+                    && self.fts_index_segments().is_none()
+                {
                     self.dataset.fragments()
                 } else {
                     target_fragments
                 };
+                let overlay_scope = self
+                    .fts_overlay_scope(&column, document_granularity, default_overlay_scope)
+                    .await?;
                 let (unindexed_fragments, overlay_plan) = futures::future::try_join(
-                    self.dataset.unindexed_fragments(&index.name),
-                    self.fts_overlay_plan(&column, document_granularity, overlay_scope),
+                    self.fts_unindexed_fragments(&index.name, &column, document_granularity),
+                    self.fts_overlay_plan(&column, document_granularity, overlay_scope.as_ref()),
                 )
                 .await?;
                 let unindexed_fragments = if expands_vocabulary && !self.fast_search {
@@ -2109,8 +2120,11 @@ impl Scanner {
 
         let (phrase_plan, flat_phrase_plan, shared_scorer) = match &index {
             Some(index) => {
+                let overlay_scope = self
+                    .fts_overlay_scope(&column, document_granularity, target_fragments)
+                    .await?;
                 let (stale_rows, preset_segments) = match self
-                    .fts_overlay_plan(&column, document_granularity, target_fragments)
+                    .fts_overlay_plan(&column, document_granularity, overlay_scope.as_ref())
                     .await?
                 {
                     FtsOverlayPlan::Unchanged(segments) => (
@@ -2125,19 +2139,40 @@ impl Scanner {
                         if self.fast_search || target_fragments.is_empty() {
                             return Ok(Arc::new(EmptyExec::new(output_schema)));
                         }
-                        let flat_phrase_plan = self
-                            .plan_whole_corpus_flat_match_query(
+                        let flat_phrase_plan = if self.fts_index_segments().is_some() {
+                            let scoped_frags = overlay_scope.as_ref().to_vec();
+                            if scoped_frags.is_empty() {
+                                return Ok(Arc::new(EmptyExec::new(output_schema)));
+                            }
+                            self.plan_flat_match_query_with_segments(
+                                scoped_frags,
+                                IndexVisibility::from_physical_rows(
+                                    self.dataset.clone(),
+                                    HashMap::new(),
+                                ),
+                                &flat_query,
+                                &flat_params,
+                                FlatMatchFilter::BeforeScoring(filter_plan),
+                                None,
+                                Some(Vec::new()),
+                            )
+                            .await?
+                        } else {
+                            self.plan_whole_corpus_flat_match_query(
                                 &flat_query,
                                 &flat_params,
                                 filter_plan,
                             )
-                            .await?;
+                            .await?
+                        };
                         return Self::combine_fts_leaf_plans(None, Some(flat_phrase_plan), params);
                     }
                 };
 
-                let unindexed_fragments = self
-                    .retain_target_fragments(self.dataset.unindexed_fragments(&index.name).await?);
+                let unindexed_fragments = self.retain_target_fragments(
+                    self.fts_unindexed_fragments(&index.name, &column, document_granularity)
+                        .await?,
+                );
                 if !target_fragments.is_empty()
                     && unindexed_fragments.len() == target_fragments.len()
                 {
@@ -2279,6 +2314,7 @@ impl Scanner {
             && self.filter.query_filter.is_none();
         if !is_primary_fts
             || self.fast_search
+            || self.fts_index_segments().is_some()
             || params.wand_factor != 1.0
             || params.phrase_slop.is_some()
             || match_query.document_granularity != Some(DocumentGranularity::Row)
@@ -2465,13 +2501,16 @@ impl Scanner {
         let is_fuzzy = query.expands_vocabulary();
         let (match_plan, flat_match_plan, shared_scorer) = match &index {
             Some(index) => {
-                let overlay_scope = if is_fuzzy {
+                let default_overlay_scope = if is_fuzzy && self.fts_index_segments().is_none() {
                     self.dataset.fragments()
                 } else {
                     target_fragments
                 };
+                let overlay_scope = self
+                    .fts_overlay_scope(&column, document_granularity, default_overlay_scope)
+                    .await?;
                 let (stale_rows, preset_segments) = match self
-                    .fts_overlay_plan(&column, document_granularity, overlay_scope)
+                    .fts_overlay_plan(&column, document_granularity, overlay_scope.as_ref())
                     .await?
                 {
                     FtsOverlayPlan::Unchanged(segments) => (
@@ -2486,14 +2525,38 @@ impl Scanner {
                         if self.fast_search || target_fragments.is_empty() {
                             return Ok(Arc::new(EmptyExec::new(output_schema)));
                         }
-                        let flat_match_plan = self
-                            .plan_whole_corpus_flat_match_query(query, params, filter_plan)
-                            .await?;
+                        let flat_match_plan = if self.fts_index_segments().is_some() {
+                            let scoped_frags = overlay_scope.as_ref().to_vec();
+                            if scoped_frags.is_empty() {
+                                return Ok(Arc::new(EmptyExec::new(output_schema)));
+                            }
+                            let flat_filter = self
+                                .fts_flat_match_filter(is_fuzzy, &scoped_frags, filter_plan)
+                                .await?;
+                            self.plan_flat_match_query_with_segments(
+                                scoped_frags,
+                                IndexVisibility::from_physical_rows(
+                                    self.dataset.clone(),
+                                    HashMap::new(),
+                                ),
+                                query,
+                                params,
+                                flat_filter,
+                                None,
+                                Some(Vec::new()),
+                            )
+                            .await?
+                        } else {
+                            self.plan_whole_corpus_flat_match_query(query, params, filter_plan)
+                                .await?
+                        };
                         return Self::combine_fts_leaf_plans(None, Some(flat_match_plan), params);
                     }
                 };
 
-                let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
+                let all_unindexed = self
+                    .fts_unindexed_fragments(&index.name, &column, document_granularity)
+                    .await?;
                 let unindexed_fragments = self.retain_target_fragments(all_unindexed.clone());
                 if !target_fragments.is_empty()
                     && unindexed_fragments.len() == target_fragments.len()
@@ -2501,21 +2564,18 @@ impl Scanner {
                     if self.fast_search {
                         return Ok(Arc::new(EmptyExec::new(output_schema)));
                     }
-                    let (flat_frags, flat_filter) = if is_fuzzy {
-                        let candidate_filter = self
-                            .prefilter_source(
-                                filter_plan,
-                                all_unindexed.iter().map(|f| f.id as u32).collect(),
-                                MaskDomain::RowAddress,
-                            )
-                            .await?;
-                        (all_unindexed, FlatMatchFilter::AtEmission(candidate_filter))
+                    // Under explicit segment selection, keep the fuzzy/prefix corpus
+                    // confined to the caller's target fragments while still applying
+                    // candidate filters at emission so filters never alter the
+                    // capped expanded vocabulary.
+                    let flat_frags = if is_fuzzy && self.fts_index_segments().is_none() {
+                        all_unindexed
                     } else {
-                        (
-                            unindexed_fragments,
-                            FlatMatchFilter::BeforeScoring(filter_plan),
-                        )
+                        unindexed_fragments
                     };
+                    let flat_filter = self
+                        .fts_flat_match_filter(is_fuzzy, &flat_frags, filter_plan)
+                        .await?;
                     let flat_match_plan = self
                         .plan_flat_match_query(
                             flat_frags,
@@ -2531,7 +2591,7 @@ impl Scanner {
                         .await?;
                     return Self::combine_fts_leaf_plans(None, Some(flat_match_plan), params);
                 }
-                let flat_fragments = if is_fuzzy {
+                let flat_fragments = if is_fuzzy && self.fts_index_segments().is_none() {
                     all_unindexed
                 } else {
                     unindexed_fragments
@@ -2541,7 +2601,20 @@ impl Scanner {
                 let shared_scorer = (has_flat_path
                     && (document_granularity.is_list_element() || is_fuzzy))
                     .then(|| Arc::new(SharedFtsScorer::new()));
-                let mut match_exec = match preset_segments {
+                let resolved_segments = match preset_segments {
+                    Some(segments) => Some(segments),
+                    None if self.fts_index_segments().is_some() => Some(
+                        self.fts_segments(&column, document_granularity)
+                            .await?
+                            .ok_or_else(|| {
+                                Error::internal(format!(
+                                    "FTS metadata routed column {column} without loadable segments"
+                                ))
+                            })?,
+                    ),
+                    None => None,
+                };
+                let mut match_exec = match resolved_segments {
                     Some(segments) => MatchQueryExec::new_with_segments_and_document_granularity(
                         self.dataset.clone(),
                         query.clone(),
@@ -2567,22 +2640,9 @@ impl Scanner {
                 match_exec = match_exec.with_masks(context.masks(&stale_rows).await?);
                 let match_plan = Some(Arc::new(match_exec) as Arc<dyn ExecutionPlan>);
                 let flat_match_plan = if has_flat_path {
-                    let flat_filter = if is_fuzzy {
-                        let candidate_filter = self
-                            .prefilter_source(
-                                filter_plan,
-                                self.dataset
-                                    .fragments()
-                                    .iter()
-                                    .map(|f| f.id as u32)
-                                    .collect(),
-                                MaskDomain::RowAddress,
-                            )
-                            .await?;
-                        FlatMatchFilter::AtEmission(candidate_filter)
-                    } else {
-                        FlatMatchFilter::BeforeScoring(filter_plan)
-                    };
+                    let flat_filter = self
+                        .fts_flat_match_filter(is_fuzzy, overlay_scope.as_ref(), filter_plan)
+                        .await?;
                     Some(
                         self.plan_flat_match_query(
                             flat_fragments,
@@ -2606,25 +2666,20 @@ impl Scanner {
                 if self.fast_search {
                     return Ok(Arc::new(EmptyExec::new(output_schema)));
                 }
-                // No index: flat search all target fragments (for fuzzy, discover
-                // vocabulary over the unfiltered corpus and apply candidate
-                // restrictions at emission so filters never shift the expansion cap).
-                let (flat_frags, flat_filter) = if is_fuzzy {
-                    let all_frags = self.dataset.fragments().to_vec();
-                    let candidate_filter = self
-                        .prefilter_source(
-                            filter_plan,
-                            all_frags.iter().map(|f| f.id as u32).collect(),
-                            MaskDomain::RowAddress,
-                        )
-                        .await?;
-                    (all_frags, FlatMatchFilter::AtEmission(candidate_filter))
+                // No index (or explicit segments disjoint from `fragments`): flat
+                // search the explicit corpus (for fuzzy/prefix, discover vocabulary
+                // over the unfiltered corpus and apply candidate restrictions at
+                // emission so filters never shift the expansion cap). Under explicit
+                // segment selection, keep the corpus confined to `target_fragments`
+                // rather than widening to the whole dataset.
+                let flat_frags = if is_fuzzy && self.fts_index_segments().is_none() {
+                    self.dataset.fragments().to_vec()
                 } else {
-                    (
-                        target_fragments.to_vec(),
-                        FlatMatchFilter::BeforeScoring(filter_plan),
-                    )
+                    target_fragments.to_vec()
                 };
+                let flat_filter = self
+                    .fts_flat_match_filter(is_fuzzy, &flat_frags, filter_plan)
+                    .await?;
                 let flat_match_plan = self
                     .plan_flat_match_query(
                         flat_frags,
@@ -2645,6 +2700,26 @@ impl Scanner {
             Some(shared_scorer) => Arc::new(SharedFtsScorerExec::new(plan, shared_scorer)),
             None => plan,
         })
+    }
+
+    async fn fts_flat_match_filter<'a>(
+        &self,
+        is_fuzzy: bool,
+        corpus_fragments: &[Fragment],
+        filter_plan: &'a ExprFilterPlan,
+    ) -> Result<FlatMatchFilter<'a>> {
+        if is_fuzzy {
+            let candidate_filter = self
+                .prefilter_source(
+                    filter_plan,
+                    corpus_fragments.iter().map(|f| f.id as u32).collect(),
+                    MaskDomain::RowAddress,
+                )
+                .await?;
+            Ok(FlatMatchFilter::AtEmission(candidate_filter))
+        } else {
+            Ok(FlatMatchFilter::BeforeScoring(filter_plan))
+        }
     }
 
     fn combine_fts_leaf_plans(
@@ -2817,7 +2892,20 @@ impl Scanner {
         } else {
             plan = self.ensure_column_alias(plan, &document_column)?;
         }
-        let mut flat_match_plan = match preset_segments {
+        // Under explicit segment selection, pin FlatMatchQueryExec to the active selected
+        // segments (which may be empty when `fragments` is disjoint) so residual execution
+        // never opens unselected segments on disk and still resolves the selected index's
+        // tokenizer metadata.
+        let effective_segments = match preset_segments {
+            Some(segments) => Some(segments),
+            None if self.fts_index_segments().is_some() => Some(
+                self.fts_segments(&column, document_granularity)
+                    .await?
+                    .unwrap_or_default(),
+            ),
+            None => None,
+        };
+        let mut flat_match_plan = match effective_segments {
             Some(segments) => FlatMatchQueryExec::new_with_segments_and_document_granularity(
                 self.dataset.clone(),
                 query.clone(),
@@ -2836,7 +2924,16 @@ impl Scanner {
                 document_column,
             ),
         };
-        if let Some(index_name) = self.fts_index_name() {
+        let selected_fts = self.selected_fts_index().await?;
+        if let Some(selected) = selected_fts {
+            flat_match_plan = flat_match_plan.with_tokenizer_segment(selected.segments[0].clone());
+        }
+        let resolved_index_name = if let Some(index_name) = self.fts_index_name() {
+            Some(index_name.to_owned())
+        } else {
+            selected_fts.map(|selected| selected.segments[0].name.clone())
+        };
+        if let Some(index_name) = resolved_index_name {
             flat_match_plan = flat_match_plan.with_index_name(index_name)?;
         }
         if let Some(tokenizer_params) = self.flat_fts_params_for(&column)? {

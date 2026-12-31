@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use lance_index::IndexCriteria;
@@ -10,6 +11,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_table::format::IndexMetadata;
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use uuid::Uuid;
 
 use super::{
     ResolvedFtsField, load_segment_details, load_segments, resolve_fts_field,
@@ -23,7 +25,7 @@ use crate::index::segment::{index_is_usable, segment_has_inverted_details};
 use crate::{Dataset, Error, Result};
 
 /// The logical index remains bound even when execution searches no indexed segments.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedFtsIndex {
     pub field: ResolvedFtsField,
     pub segments: Arc<[IndexMetadata]>,
@@ -120,6 +122,95 @@ pub(crate) async fn resolve_named_fts_index(
             dataset.version_id()
         )));
     }
+    Ok(ResolvedFtsIndex {
+        field,
+        segments: segments.into(),
+        details,
+    })
+}
+
+pub(crate) async fn resolve_selected_fts_index(
+    dataset: &Dataset,
+    segment_uuids: &[Uuid],
+    expected_index_name: Option<&str>,
+) -> Result<ResolvedFtsIndex> {
+    if segment_uuids.is_empty() {
+        return Err(Error::invalid_input(
+            "with_index_segments does not accept an empty segment list".to_string(),
+        ));
+    }
+    let requested_set = segment_uuids.iter().copied().collect::<HashSet<_>>();
+    let all_indices = dataset.load_indices().await?;
+    let mut segments = all_indices
+        .iter()
+        .filter(|idx| requested_set.contains(&idx.uuid))
+        .cloned()
+        .collect::<Vec<_>>();
+    if segments.len() != requested_set.len() {
+        let found_set = segments.iter().map(|idx| idx.uuid).collect::<HashSet<_>>();
+        let mut missing_segments = requested_set
+            .difference(&found_set)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        missing_segments.sort_unstable();
+        return Err(Error::invalid_input(format!(
+            "with_index_segments referenced unknown index segments: {missing_segments:?}"
+        )));
+    }
+    let index_name = segments[0].name.clone();
+    if segments.iter().any(|segment| segment.name != index_name) {
+        return Err(Error::invalid_input(
+            "with_index_segments must reference segments from a single logical index".to_string(),
+        ));
+    }
+    if let Some(expected) = expected_index_name
+        && expected != index_name
+    {
+        return Err(Error::invalid_input(format!(
+            "with_index_segments selected FTS index '{index_name}', which does not match requested FTS index '{expected}'"
+        )));
+    }
+    let first = &segments[0];
+    for segment in &segments {
+        if let Some(details) = &segment.index_details
+            && !is_inverted_details_type(&details.type_url)
+        {
+            return Err(Error::invalid_input(format!(
+                "Index '{index_name}' segment {} is not an FTS index (details type {})",
+                segment.uuid, details.type_url
+            )));
+        }
+        if !segment.declares_same_fields(first) {
+            return Err(Error::invalid_input(format!(
+                "FTS index '{index_name}' has inconsistent fields across segments {} and {}",
+                first.uuid, segment.uuid
+            )));
+        }
+    }
+    let field_id = {
+        let inputs = input_field_ids(first)?;
+        let [field_id] = inputs.as_ref() else {
+            return Err(Error::invalid_input(format!(
+                "FTS index '{index_name}' must have one input field, got {inputs:?}"
+            )));
+        };
+        *field_id
+    };
+    let field = resolve_fts_field_by_id(dataset.schema(), field_id, DocumentGranularity::Row)?;
+    for segment in &segments {
+        let details = fetch_index_details(dataset, &field.canonical_path, segment).await?;
+        if !is_inverted_details_type(&details.type_url) {
+            return Err(Error::invalid_input(format!(
+                "Index '{index_name}' segment {} is not an FTS index (details type {})",
+                segment.uuid, details.type_url
+            )));
+        }
+    }
+    // Strip withdrawn fragment coverage on stable-row-ID datasets just like `load_indices_by_name`.
+    dataset.verify_fts_coverage(&mut segments).await?;
+    let details = load_segment_details(dataset, &field.canonical_path, &segments).await?;
+    let granularity = DocumentGranularity::try_from(details.document_granularity)?;
+    let field = resolve_fts_field_by_id(dataset.schema(), field_id, granularity)?;
     Ok(ResolvedFtsIndex {
         field,
         segments: segments.into(),

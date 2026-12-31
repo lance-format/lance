@@ -82,6 +82,7 @@ impl Scanner {
             minimum_should_match: None,
             fts_index_selection: None,
             flat_fts_params: None,
+            fts_segment_selection: Arc::new(tokio::sync::OnceCell::new()),
             minhash_query: None,
             batch_size: None,
             batch_size_bytes: None,
@@ -228,10 +229,12 @@ impl Scanner {
         self
     }
 
-    /// Restrict vector index search to the specified index segments.
+    /// Restrict vector or full-text index search to the specified index segments.
     ///
-    /// This setting is only supported for vector search. When unset, Lance selects
-    /// a suitable logical index and its relevant segments automatically.
+    /// This setting is supported for vector search and full-text search. When unset,
+    /// Lance selects a suitable logical index and its relevant segments automatically.
+    /// For full-text search, only the selected segments are opened and BM25 statistics
+    /// are computed locally over those segments.
     ///
     /// With [`Self::with_fragments`], ANN searches the intersection of the fragment scope
     /// and selected segment coverage. The remaining fragments are searched with flat
@@ -284,6 +287,7 @@ impl Scanner {
             ));
         }
         self.index_segments = Some(segments);
+        self.fts_segment_selection = Arc::new(tokio::sync::OnceCell::new());
         Ok(self)
     }
 
