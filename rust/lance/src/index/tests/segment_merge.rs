@@ -1918,37 +1918,33 @@ async fn test_commit_index_merge_results_accepts_deferred_frag_reuse() {
     assert_eq!(batch.num_rows(), 5, "the merged index must answer queries");
 }
 
-/// An output whose durable files carry a different metric than its sources
-/// must not publish, even with empty reported details.
-///
-/// The scanner routes a metric-less ANN query on the committed segment's
-/// own metric without re-opening it, so a worker that merges the genuine
-/// rows but flips the distance string in the output files would silently
-/// misroute queries. The commit fences the output's durable metric to its
-/// sources, so this cannot land. Modeled by committing a genuine cosine
-/// segment over the same rows as the L2 sources it claims.
+/// The coordinator checks the durable model even when the worker reports
+/// the sources' original details. A small centroid change is admissible
+/// but changes routing identity. A metric change must prevent publication.
+#[rstest]
+#[case::different_metric(DistanceType::Cosine, 0.0)]
+#[case::centroid_within_tolerance(DistanceType::L2, 4e-6)]
 #[tokio::test]
-async fn test_commit_index_merge_results_rejects_output_metric_mismatch() {
+async fn test_commit_index_merge_results_output_model(
+    #[case] metric: DistanceType,
+    #[case] centroid: f32,
+) {
     use lance_index::vector::ivf::IvfBuildParams;
 
     let test_dir = tempfile::tempdir().unwrap();
     let (mut dataset, segments) =
         write_committed_segment_fixture(test_dir.path().to_str().unwrap(), 3).await;
 
-    // A genuine cosine segment over the same three fragments: same rows,
-    // same row ids, but a metric the L2 sources do not carry.
+    // One partition keeps every row in place when the centroid changes.
     let centroids = Arc::new(
-        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32; 8]), 8).unwrap(),
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![centroid; 8]), 8).unwrap(),
     );
     let ivf_params = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
-    let cosine_params = VectorIndexParams::with_ivf_flat_params(
-        lance_linalg::distance::MetricType::Cosine,
-        ivf_params,
-    );
+    let params = VectorIndexParams::with_ivf_flat_params(metric, ivf_params);
     // A distinct name avoids the uniqueness check, only its files are used.
-    let cosine_segment = dataset
-        .create_index_builder(&["vector"], IndexType::Vector, &cosine_params)
-        .name("vector_idx_cosine".to_string())
+    let output = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &params)
+        .name("alternate_output".to_string())
         .fragments(vec![0, 1, 2])
         .execute_uncommitted()
         .await
@@ -1959,13 +1955,9 @@ async fn test_commit_index_merge_results_rejects_output_metric_mismatch() {
         .await
         .unwrap();
     assert_eq!(plan.tasks.len(), 1);
-    let genuine = dataset.execute_index_merge_task(&plan, 0).await.unwrap();
-
-    // Point the report at the cosine segment's genuine files while keeping
-    // the L2 task's sources and coverage.
-    let mut forged = genuine;
-    forged.output.uuid = cosine_segment.uuid;
-    forged.output.files = cosine_segment
+    let mut report = dataset.execute_index_merge_task(&plan, 0).await.unwrap();
+    report.output.uuid = output.uuid;
+    report.output.files = output
         .files
         .as_deref()
         .unwrap_or_default()
@@ -1973,10 +1965,19 @@ async fn test_commit_index_merge_results_rejects_output_metric_mismatch() {
         .map(segment_merge::IndexMergeFile::from)
         .collect();
 
-    let err = dataset
-        .commit_index_merge_results(&plan, vec![forged])
-        .await
-        .unwrap_err();
+    let result = dataset
+        .commit_index_merge_results(&plan, vec![report])
+        .await;
+    if metric == DistanceType::L2 {
+        result.unwrap();
+        let after = dataset.load_indices_by_name("vector_idx").await.unwrap();
+        assert_eq!(after.len(), 1);
+        let expected = common_fingerprint(&[output]).unwrap();
+        assert_ne!(expected, common_fingerprint(&segments).unwrap());
+        assert_eq!(common_fingerprint(&after), Some(expected));
+        return;
+    }
+    let err = result.unwrap_err();
     assert!(
         matches!(err, Error::InvalidInput { .. }),
         "an output metric mismatch must be invalid input, got {err:?}"

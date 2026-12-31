@@ -1056,7 +1056,7 @@ pub(crate) async fn optimize_vector_indices_v2(
     let quantizer = reference_index.quantizer();
     let distance_type = reference_index.metric_type();
     let num_partitions = ivf_model.num_partitions();
-    let index_type = reference_index.sub_index_type();
+    let (sub_index, quantization) = reference_index.sub_index_type();
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
 
     let format_version = dataset_format_version(dataset);
@@ -1072,48 +1072,33 @@ pub(crate) async fn optimize_vector_indices_v2(
     };
 
     let (_, element_type) = get_vector_type(dataset.schema(), vector_column)?;
+    // Older binary indices report Flat instead of FlatBin.
+    let quantization = match (quantization, element_type) {
+        (QuantizationType::Flat, DataType::UInt8) => QuantizationType::FlatBin,
+        (other, _) => other,
+    };
     let existing_indices = existing_indices.to_vec();
     // Keep each variant's temporaries off the outer poll frame for Java's 1 MiB stack.
-    let build: BoxFuture<'_, Result<(IvfBuildOutput, bool)>> = match index_type {
+    let build: BoxFuture<'_, Result<(IvfBuildOutput, bool)>> = match (sub_index, quantization) {
         // IVF_FLAT
         (SubIndexType::Flat, QuantizationType::Flat) => async {
-            if element_type == DataType::UInt8 {
-                optimize_partitions::<FlatIndex, FlatBinQuantizer>(
-                    dataset,
-                    vector_column,
-                    index_dir,
-                    distance_type,
-                    shuffler,
-                    (),
-                    frag_reuse_index,
-                    options,
-                    target_partition_size,
-                    ivf_model.clone(),
-                    quantizer.try_into()?,
-                    existing_indices,
-                    source_metadata,
-                    unindexed,
-                )
-                .await
-            } else {
-                optimize_partitions::<FlatIndex, FlatQuantizer>(
-                    dataset,
-                    vector_column,
-                    index_dir,
-                    distance_type,
-                    shuffler,
-                    (),
-                    frag_reuse_index,
-                    options,
-                    target_partition_size,
-                    ivf_model.clone(),
-                    quantizer.try_into()?,
-                    existing_indices,
-                    source_metadata,
-                    unindexed,
-                )
-                .await
-            }
+            optimize_partitions::<FlatIndex, FlatQuantizer>(
+                dataset,
+                vector_column,
+                index_dir,
+                distance_type,
+                shuffler,
+                (),
+                frag_reuse_index,
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                source_metadata,
+                unindexed,
+            )
+            .await
         }
         .boxed(),
         // IVF_FLAT (binary vectors)
@@ -1201,43 +1186,23 @@ pub(crate) async fn optimize_vector_indices_v2(
         .boxed(),
         // IVF_HNSW_FLAT
         (SubIndexType::Hnsw, QuantizationType::Flat) => async {
-            if element_type == DataType::UInt8 {
-                optimize_partitions::<HNSW, FlatBinQuantizer>(
-                    dataset,
-                    vector_column,
-                    index_dir,
-                    distance_type,
-                    shuffler,
-                    derive_hnsw_params(reference_index.as_ref()),
-                    frag_reuse_index,
-                    options,
-                    target_partition_size,
-                    ivf_model.clone(),
-                    quantizer.try_into()?,
-                    existing_indices,
-                    source_metadata,
-                    unindexed,
-                )
-                .await
-            } else {
-                optimize_partitions::<HNSW, FlatQuantizer>(
-                    dataset,
-                    vector_column,
-                    index_dir,
-                    distance_type,
-                    shuffler,
-                    derive_hnsw_params(reference_index.as_ref()),
-                    frag_reuse_index,
-                    options,
-                    target_partition_size,
-                    ivf_model.clone(),
-                    quantizer.try_into()?,
-                    existing_indices,
-                    source_metadata,
-                    unindexed,
-                )
-                .await
-            }
+            optimize_partitions::<HNSW, FlatQuantizer>(
+                dataset,
+                vector_column,
+                index_dir,
+                distance_type,
+                shuffler,
+                derive_hnsw_params(reference_index.as_ref()),
+                frag_reuse_index,
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                source_metadata,
+                unindexed,
+            )
+            .await
         }
         .boxed(),
         // IVF_HNSW_FLAT (binary vectors)

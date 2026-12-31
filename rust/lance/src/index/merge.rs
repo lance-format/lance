@@ -27,6 +27,7 @@ use lance_index::vector::distributed::index_merger::{
     SegmentContentDigest, ensure_ivf_centroids_compatible, ensure_segment_quantizer_models_match,
     read_segment_content_digest_with_filter_and_spill_store, read_segment_ivf_centroids,
 };
+use lance_index::vector::ivf::storage::IvfModel;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
@@ -47,9 +48,8 @@ use crate::index::segment_merge::{
     IndexMergeOutput, IndexMergePlan, IndexMergeResult, IndexMergeSource, IndexMergeTask,
     check_disjoint_outputs, check_output_identity, fragment_ids, reconcile_attempts,
 };
-use crate::index::vector::coarse_quantizer::{
-    CoarseQuantizerFingerprint, common_fingerprint, with_fingerprint,
-};
+use crate::index::vector::coarse_quantizer::{CoarseQuantizerFingerprint, with_fingerprint};
+use crate::index::vector::details::recorded_vector_metric;
 
 /// A worker output that passed admission, pinned by content hash.
 struct ValidatedOutput {
@@ -728,11 +728,19 @@ async fn validate_merge_output_files(
             result.output.uuid, result.task_id, output_content, expected_content
         )));
     }
+    // Merge admission tolerates small centroid differences. Routing identity
+    // must describe the exact centroids in the files we are about to publish.
+    let coarse_quantizer_fingerprint = output_centroids.and_then(|centroids| {
+        CoarseQuantizerFingerprint::from_model(
+            &IvfModel::new(centroids, None),
+            recorded_vector_metric(&output_model)?,
+        )
+    });
     Ok(ValidatedOutput {
         source_dir: dir,
         files: listed,
         hashes,
-        coarse_quantizer_fingerprint: common_fingerprint(source_segments),
+        coarse_quantizer_fingerprint,
     })
 }
 
@@ -1099,8 +1107,7 @@ pub(super) async fn commit_index_merge_results(
                 output.uuid
             )));
         }
-        // The worker's UUID is temporary. Only the validated sources can
-        // establish a shared fingerprint for the published copy.
+        // Bind the validated output model to the coordinator's UUID.
         let mut segment = result.output_metadata(&plan.index_name, output.uuid, output.files);
         segment.index_details = Some(Arc::new(with_fingerprint(
             segment.index_details.as_deref(),
