@@ -8,8 +8,11 @@ use std::fmt::Display;
 use crate::Error;
 use crate::blocking_scanner::get_ordered_index_mode;
 use crate::error::Result;
+use crate::traits::{FromJObjectWithEnv, JNI_COLLECTIONS};
 use crate::utils::{get_query, get_vector_index_params};
-use jni::objects::{JByteArray, JByteBuffer, JFloatArray, JObjectArray, JString, JValue};
+use jni::objects::{
+    JByteArray, JByteBuffer, JFloatArray, JIntArray, JLongArray, JObjectArray, JString, JValue,
+};
 use jni::sys::{jlong, jobjectArray};
 use jni::{JNIEnv, objects::JObject};
 use lance_index::scalar::inverted::query::{Occur, Operator};
@@ -186,27 +189,40 @@ where
 
 impl JNIEnvExt for JNIEnv<'_> {
     fn get_integers(&mut self, obj: &JObject) -> Result<Vec<i32>> {
-        let list = self.get_list(obj)?;
-        let mut iter = list.iter(self)?;
-        let mut results = Vec::with_capacity(list.size(self)? as usize);
-        while let Some(elem) = iter.next(self)? {
-            let int_obj = self.call_method(elem, "intValue", "()I", &[])?;
-            let int_value = int_obj.i()?;
-            results.push(int_value);
+        if obj.is_null() {
+            return Err(jni::errors::Error::NullPtr("get_list obj argument").into());
         }
-        Ok(results)
+        let array = self
+            .call_static_method(
+                JNI_COLLECTIONS,
+                "unboxInts",
+                "(Ljava/util/List;)[I",
+                &[JValue::Object(obj)],
+            )?
+            .l()?;
+        if array.is_null() {
+            return Err(jni::errors::Error::NullPtr("call_method obj argument").into());
+        }
+        self.auto_local(JIntArray::from(array)).extract_object(self)
     }
 
     fn get_longs(&mut self, obj: &JObject) -> Result<Vec<i64>> {
-        let list = self.get_list(obj)?;
-        let mut iter = list.iter(self)?;
-        let mut results = Vec::with_capacity(list.size(self)? as usize);
-        while let Some(elem) = iter.next(self)? {
-            let long_obj = self.call_method(elem, "longValue", "()J", &[])?;
-            let long_value = long_obj.j()?;
-            results.push(long_value);
+        if obj.is_null() {
+            return Err(jni::errors::Error::NullPtr("get_list obj argument").into());
         }
-        Ok(results)
+        let array = self
+            .call_static_method(
+                JNI_COLLECTIONS,
+                "unboxLongs",
+                "(Ljava/util/List;)[J",
+                &[JValue::Object(obj)],
+            )?
+            .l()?;
+        if array.is_null() {
+            return Err(jni::errors::Error::NullPtr("call_method obj argument").into());
+        }
+        self.auto_local(JLongArray::from(array))
+            .extract_object(self)
     }
 
     fn get_strings(&mut self, obj: &JObject) -> Result<Vec<String>> {

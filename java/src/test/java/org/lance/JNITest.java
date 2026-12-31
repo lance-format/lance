@@ -35,6 +35,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
+import java.util.LinkedList;
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -222,12 +224,22 @@ public class JNITest {
 
   @Test
   public void testInts() {
-    JniTestHelper.parseInts(Arrays.asList(1, 2, 3));
+    List<Integer> ints =
+        new LinkedList<>(Arrays.asList(Integer.MIN_VALUE, 0, 42, 42, Integer.MAX_VALUE));
+    JniTestHelper.parseInts(ints);
+    assertEquals(ints, JniCollections.boxInts(JniCollections.unboxInts(ints)));
+    RuntimeException error =
+        assertThrows(
+            RuntimeException.class, () -> JniTestHelper.parseInts(Arrays.asList(1, null, 2)));
+    assertEquals(RuntimeException.class, error.getClass());
   }
 
   @Test
   public void testLongs() {
-    JniTestHelper.parseLongs(Arrays.asList(1L, 2L, 3L, Long.MAX_VALUE));
+    List<Long> longs = Arrays.asList(Long.MIN_VALUE, 0L, 1L << 40, Long.MAX_VALUE);
+    JniTestHelper.parseLongs(longs);
+    assertEquals(longs, JniCollections.boxLongs(JniCollections.unboxLongs(longs)));
+    JniTestHelper.parseLongs(List.of());
   }
 
   @Test

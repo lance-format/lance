@@ -1077,7 +1077,8 @@ impl<'a> TableView<'a> {
     /// Returns `Ok(None)` when `id` is absent. Borrows directly from the loaded
     /// manifest without cloning; legacy manifests with out-of-order or duplicate
     /// fragment IDs follow [`Manifest::find_present_fragment`].
-    pub(crate) async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
+    #[doc(hidden)]
+    pub async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
         Ok(self.find_fragment(id).map(Cow::Borrowed))
     }
 
