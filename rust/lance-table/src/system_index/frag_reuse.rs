@@ -383,12 +383,42 @@ pub struct CompactFragReuseIndex {
     pub uuid: Uuid,
     row_addr_remap: RowAddrRemap,
     pub details: FragReuseIndexDetails,
+    /// Union of every `old_frag.id` across `details.versions`, enabling an O(1)
+    /// disjointness check when remapping unaffected index fragment bitmaps.
+    all_old_frags: RoaringBitmap,
+    /// Per-version `old_frag.id` bitmaps aligned with `details.versions`.
+    version_old_frags: Vec<RoaringBitmap>,
 }
 
 impl DeepSizeOf for CompactFragReuseIndex {
     fn deep_size_of_children(&self, cx: &mut Context) -> usize {
-        self.row_addr_remap.deep_size_of_children(cx) + self.details.deep_size_of_children(cx)
+        self.row_addr_remap.deep_size_of_children(cx)
+            + self.details.deep_size_of_children(cx)
+            + self.all_old_frags.serialized_size()
+            + self
+                .version_old_frags
+                .iter()
+                .map(RoaringBitmap::serialized_size)
+                .sum::<usize>()
     }
+}
+
+fn build_old_frag_bitmaps(details: &FragReuseIndexDetails) -> (RoaringBitmap, Vec<RoaringBitmap>) {
+    let mut all_old_frags = RoaringBitmap::new();
+    let mut version_old_frags = Vec::with_capacity(details.versions.len());
+    for version in &details.versions {
+        let mut version_bitmap = RoaringBitmap::new();
+        for group in &version.groups {
+            for old_frag in &group.old_frags {
+                if let Ok(id) = u32::try_from(old_frag.id) {
+                    version_bitmap.insert(id);
+                }
+            }
+        }
+        all_old_frags |= &version_bitmap;
+        version_old_frags.push(version_bitmap);
+    }
+    (all_old_frags, version_old_frags)
 }
 
 impl CompactFragReuseIndex {
@@ -398,12 +428,15 @@ impl CompactFragReuseIndex {
         row_id_maps: Vec<HashMap<u64, Option<u64>>>,
         details: FragReuseIndexDetails,
     ) -> Self {
+        let (all_old_frags, version_old_frags) = build_old_frag_bitmaps(&details);
         Self {
             uuid,
             row_addr_remap: RowAddrRemap::chained(
                 row_id_maps.into_iter().map(RowAddrRemap::direct),
             ),
             details,
+            all_old_frags,
+            version_old_frags,
         }
     }
 
@@ -446,10 +479,13 @@ impl CompactFragReuseIndex {
             version_remaps.push(remap);
         }
 
+        let (all_old_frags, version_old_frags) = build_old_frag_bitmaps(&details);
         Ok(Self {
             uuid,
             row_addr_remap: RowAddrRemap::chained(version_remaps),
             details,
+            all_old_frags,
+            version_old_frags,
         })
     }
 
@@ -509,7 +545,13 @@ impl CompactFragReuseIndex {
     }
 
     pub fn remap_fragment_bitmap(&self, fragment_bitmap: &mut RoaringBitmap) -> Result<()> {
-        remap_fragment_bitmap(&self.details, fragment_bitmap, None)
+        remap_fragment_bitmap_indexed(
+            &self.details,
+            &self.all_old_frags,
+            &self.version_old_frags,
+            fragment_bitmap,
+            None,
+        )
     }
 
     /// Project user-index coverage through the rewrite history, identifying the
@@ -530,7 +572,13 @@ impl CompactFragReuseIndex {
         fragment_bitmap: &mut RoaringBitmap,
         index_name: &str,
     ) -> Result<()> {
-        remap_fragment_bitmap(&self.details, fragment_bitmap, Some(index_name))
+        remap_fragment_bitmap_indexed(
+            &self.details,
+            &self.all_old_frags,
+            &self.version_old_frags,
+            fragment_bitmap,
+            Some(index_name),
+        )
     }
 }
 
@@ -554,16 +602,48 @@ fn remap_row_ids_record_batch(
             ))
         })?;
     let has_nulls = row_ids.null_count() > 0;
+    let orig_values = row_ids.values();
     let mut remapped_row_ids = (0..row_ids.len())
         .map(|idx| {
             if has_nulls && row_ids.is_null(idx) {
                 None
             } else {
-                Some(row_ids.value(idx))
+                Some(orig_values[idx])
             }
         })
         .collect::<Vec<_>>();
     remap(&mut remapped_row_ids);
+
+    if !has_nulls {
+        let mut any_deleted = false;
+        let mut any_changed = false;
+        for (&orig, &mapped) in orig_values.iter().zip(&remapped_row_ids) {
+            match mapped {
+                None => {
+                    any_deleted = true;
+                    break;
+                }
+                Some(new_id) if new_id != orig => {
+                    any_changed = true;
+                }
+                Some(_) => {}
+            }
+        }
+        if !any_deleted {
+            if !any_changed {
+                return Ok(batch);
+            }
+            let new_row_ids: ArrayRef = Arc::new(UInt64Array::from_iter_values(
+                remapped_row_ids
+                    .into_iter()
+                    .map(|id| id.expect("checked no deletions")),
+            ));
+            let mut columns = batch.columns().to_vec();
+            columns[row_id_idx] = new_row_ids;
+            return Ok(RecordBatch::try_new(batch.schema(), columns)?);
+        }
+    }
+
     let (val_indices, new_row_ids): (Vec<u64>, Vec<u64>) = remapped_row_ids
         .iter()
         .enumerate()
@@ -617,48 +697,81 @@ fn remap_row_ids_array(
     try_remap_row_ids_array(array, remap).expect("expected row IDs to be uint64 array")
 }
 
+fn remap_fragment_bitmap_version(
+    version: &FragReuseVersion,
+    fragment_bitmap: &mut RoaringBitmap,
+    index_name: Option<&str>,
+) {
+    for group in version.groups.iter() {
+        let mut removed = 0;
+        for old_frag in group.old_frags.iter() {
+            if fragment_bitmap.remove(old_frag.id as u32) {
+                removed += 1;
+            }
+        }
+
+        if removed > 0 {
+            if removed != group.old_frags.len() {
+                // Straddle: the index covered only part of this rewrite
+                // group. Caused by the bug fixed in
+                // <https://github.com/lance-format/lance/pull/6610>.
+                // We've already removed the indexed old_frags from the
+                // bitmap above; deliberately do NOT insert new_frags,
+                // since the merged fragment also contains rows that
+                // were never indexed. Affected rows fall through to
+                // flat scan until the next optimize_indices. The fix
+                // is persisted on the next write via build_manifest.
+                tracing::warn!(
+                    index_name,
+                    "Healing straddling fragment-reuse rewrite group in index bitmap: \
+                         group {:?} was only partially indexed ({} of {} old fragments). \
+                         Affected rows will use flat scan until the next optimize_indices.",
+                    group.old_frags,
+                    removed,
+                    group.old_frags.len(),
+                );
+                continue;
+            }
+
+            for new_frag in group.new_frags.iter() {
+                fragment_bitmap.insert(new_frag.id as u32);
+            }
+        }
+    }
+}
+
+fn remap_fragment_bitmap_indexed(
+    details: &FragReuseIndexDetails,
+    all_old_frags: &RoaringBitmap,
+    version_old_frags: &[RoaringBitmap],
+    fragment_bitmap: &mut RoaringBitmap,
+    index_name: Option<&str>,
+) -> Result<()> {
+    if fragment_bitmap.is_empty() || fragment_bitmap.is_disjoint(all_old_frags) {
+        return Ok(());
+    }
+    for (version, old_frags) in details.versions.iter().zip(version_old_frags) {
+        if fragment_bitmap.is_disjoint(old_frags) {
+            continue;
+        }
+        remap_fragment_bitmap_version(version, fragment_bitmap, index_name);
+        if fragment_bitmap.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn remap_fragment_bitmap(
     details: &FragReuseIndexDetails,
     fragment_bitmap: &mut RoaringBitmap,
     index_name: Option<&str>,
 ) -> Result<()> {
+    if fragment_bitmap.is_empty() {
+        return Ok(());
+    }
     for version in details.versions.iter() {
-        for group in version.groups.iter() {
-            let mut removed = 0;
-            for old_frag in group.old_frags.iter() {
-                if fragment_bitmap.remove(old_frag.id as u32) {
-                    removed += 1;
-                }
-            }
-
-            if removed > 0 {
-                if removed != group.old_frags.len() {
-                    // Straddle: the index covered only part of this rewrite
-                    // group. Caused by the bug fixed in
-                    // <https://github.com/lance-format/lance/pull/6610>.
-                    // We've already removed the indexed old_frags from the
-                    // bitmap above; deliberately do NOT insert new_frags,
-                    // since the merged fragment also contains rows that
-                    // were never indexed. Affected rows fall through to
-                    // flat scan until the next optimize_indices. The fix
-                    // is persisted on the next write via build_manifest.
-                    tracing::warn!(
-                        index_name,
-                        "Healing straddling fragment-reuse rewrite group in index bitmap: \
-                             group {:?} was only partially indexed ({} of {} old fragments). \
-                             Affected rows will use flat scan until the next optimize_indices.",
-                        group.old_frags,
-                        removed,
-                        group.old_frags.len(),
-                    );
-                    continue;
-                }
-
-                for new_frag in group.new_frags.iter() {
-                    fragment_bitmap.insert(new_frag.id as u32);
-                }
-            }
-        }
+        remap_fragment_bitmap_version(version, fragment_bitmap, index_name);
     }
     Ok(())
 }
@@ -1391,5 +1504,108 @@ mod tests {
         let compact_actual = compact.try_remap_row_ids_array(array.clone()).unwrap();
         assert_eq!(compact_actual, expected);
         assert_eq!(compact.remap_row_ids_array(array), expected);
+    }
+
+    #[test]
+    fn test_compact_fri_remap_fragment_bitmap_matches_full_scan() {
+        let fri_details = FragReuseIndexDetails {
+            versions: vec![
+                FragReuseVersion {
+                    dataset_version: 2,
+                    groups: vec![FragReuseGroup {
+                        changed_row_addrs: serialize_changed([addr(0, 0), addr(1, 0)]),
+                        old_frags: vec![digest(0, 1), digest(1, 1)],
+                        new_frags: vec![digest(10, 2)],
+                    }],
+                },
+                FragReuseVersion {
+                    dataset_version: 3,
+                    groups: vec![FragReuseGroup {
+                        changed_row_addrs: serialize_changed([addr(10, 0), addr(10, 1)]),
+                        old_frags: vec![digest(10, 2)],
+                        new_frags: vec![digest(20, 2)],
+                    }],
+                },
+                FragReuseVersion {
+                    dataset_version: 4,
+                    groups: vec![FragReuseGroup {
+                        changed_row_addrs: serialize_changed([addr(30, 0), addr(31, 0)]),
+                        old_frags: vec![digest(30, 1), digest(31, 1)],
+                        new_frags: vec![digest(40, 2)],
+                    }],
+                },
+            ],
+        };
+        let compact = CompactFragReuseIndex::try_new(Uuid::new_v4(), fri_details.clone()).unwrap();
+
+        for initial in [
+            vec![],
+            vec![99, 100],          // completely disjoint
+            vec![0, 1],             // multi-hop chain: {0,1} -> {10} -> {20}
+            vec![0, 1, 99],         // chain + unaffected
+            vec![30, 99],           // straddling group {30, 31}: removes 30 without inserting 40
+            vec![0, 1, 30, 31, 99], // multiple versions
+        ] {
+            let mut expected = RoaringBitmap::from_iter(initial.iter().copied());
+            let mut actual = expected.clone();
+            remap_fragment_bitmap(&fri_details, &mut expected, Some("test_idx")).unwrap();
+            compact
+                .remap_fragment_bitmap_for_index(&mut actual, "test_idx")
+                .unwrap();
+            assert_eq!(actual, expected, "mismatch for initial={initial:?}");
+        }
+    }
+
+    #[test]
+    fn test_remap_row_ids_record_batch_zero_copy_fast_paths() {
+        let mapping = HashMap::from([(addr(0, 0), Some(addr(10, 0))), (addr(1, 0), None)]);
+        let compact =
+            CompactFragReuseIndex::from_row_id_maps(Uuid::new_v4(), vec![mapping], details(vec![]));
+
+        // 1. No row ids changed and no deletions: returns the exact original buffers.
+        let unchanged = record_batch!(
+            ("val", Utf8, ["a", "b"]),
+            ("row_id", UInt64, [addr(5, 0), addr(5, 1)])
+        )
+        .unwrap();
+        let val_ptr = unchanged.column(0).to_data().buffers()[0].as_ptr();
+        let id_ptr = unchanged.column(1).to_data().buffers()[0].as_ptr();
+        let out = compact
+            .remap_row_ids_record_batch(unchanged.clone(), 1)
+            .unwrap();
+        assert_eq!(out, unchanged);
+        assert_eq!(out.column(0).to_data().buffers()[0].as_ptr(), val_ptr);
+        assert_eq!(out.column(1).to_data().buffers()[0].as_ptr(), id_ptr);
+
+        // 2. Row ids moved without deletions: value column buffer is reused zero-copy.
+        let moved = record_batch!(
+            ("val", Utf8, ["a", "b"]),
+            ("row_id", UInt64, [addr(0, 0), addr(5, 1)])
+        )
+        .unwrap();
+        let moved_val_ptr = moved.column(0).to_data().buffers()[0].as_ptr();
+        let out_moved = compact.remap_row_ids_record_batch(moved, 1).unwrap();
+        assert_eq!(
+            out_moved.column(0).to_data().buffers()[0].as_ptr(),
+            moved_val_ptr
+        );
+        assert_eq!(
+            out_moved.column(1).as_primitive::<UInt64Type>().values(),
+            &[addr(10, 0), addr(5, 1)]
+        );
+
+        // 3. Deleted row id drops the row across every column.
+        let deleted = record_batch!(
+            ("val", Utf8, ["drop", "keep"]),
+            ("row_id", UInt64, [addr(1, 0), addr(0, 0)])
+        )
+        .unwrap();
+        let out_deleted = compact.remap_row_ids_record_batch(deleted, 1).unwrap();
+        assert_eq!(out_deleted.num_rows(), 1);
+        assert_eq!(out_deleted.column(0).as_string::<i32>().value(0), "keep");
+        assert_eq!(
+            out_deleted.column(1).as_primitive::<UInt64Type>().values(),
+            &[addr(10, 0)]
+        );
     }
 }
