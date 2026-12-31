@@ -176,8 +176,8 @@ def _assigned_scalar(ds, sql="value >= 1", **overrides):
     return ds.evaluate_assigned_scalar_filter(sql, **args)
 
 
-def _assigned_addresses(result, size=3):
-    chunks = list(result.iter_row_addresses(batch_size=size))
+def _assigned_addresses(result, size=3, *, method="iter_row_addresses"):
+    chunks = list(getattr(result, method)(batch_size=size))
     assert all(
         c.type == pa.uint64() and c.null_count == 0 and 0 < len(c) <= size
         for c in chunks
@@ -596,9 +596,12 @@ def test_assigned_scalar_filter_type(assigned_scalar_dataset, predicate):
         (2**100, OverflowError),
     ],
 )
-def test_assigned_scalar_batch_size(assigned_scalar_dataset, size, error):
+@pytest.mark.parametrize(
+    "method", ["iter_row_addresses", "iter_candidate_row_addresses"]
+)
+def test_assigned_scalar_batch_size(assigned_scalar_dataset, size, error, method):
     with pytest.raises(error):
-        _assigned_scalar(assigned_scalar_dataset).iter_row_addresses(batch_size=size)
+        getattr(_assigned_scalar(assigned_scalar_dataset), method)(batch_size=size)
 
 
 def test_assigned_scalar_batch_size_membership(assigned_scalar_dataset):
@@ -819,6 +822,435 @@ def test_assigned_bloomfilter_pruning_and_nulls(tmp_path):
         ),
     ):
         assert result.requires_residual and not result.evaluated_fragments
+
+
+@pytest.mark.parametrize(
+    "assigned_scalar_dataset",
+    [(False, "BTREE"), (True, "BTREE"), (False, "BITMAP"), (True, "BITMAP")],
+    indirect=True,
+)
+def test_assigned_scalar_upper_exact(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    ds.delete("id = 2")
+    result = _assigned_scalar(ds)
+    expected = _assigned_oracle(ds, "value >= 1")
+    for size in (1, 2, 4, sys.maxsize):
+        assert (
+            _assigned_addresses(result, size, method="iter_candidate_row_addresses")
+            == expected
+            == _assigned_addresses(result, size)
+        )
+    assert [len(c) for c in result.iter_candidate_row_addresses(batch_size=2)] == [
+        2,
+        2,
+        1,
+    ]
+    assert not result.requires_residual and result.bounds_are_exact
+    rows = ds.take_row_addrs(expected, columns=["id"], missing_row_policy="error")
+    assert rows["id"].to_pylist() == [3, 6, 7, 10, 11]
+    for overrides in ({}, {"scope_fragments": []}):
+        empty = _assigned_scalar(ds, "value = 99", **overrides)
+        assert empty.bounds_are_exact
+        assert list(empty.iter_candidate_row_addresses()) == []
+
+
+@pytest.mark.parametrize("family", ["ZONEMAP", "BLOOMFILTER"])
+@pytest.mark.parametrize("stable", [False, True])
+def test_assigned_scalar_upper_residual(tmp_path, family, stable):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "value": [0, 5, 100, 105, None, 205, 300, 305]}),
+        tmp_path,
+        max_rows_per_file=2,
+        enable_stable_row_ids=stable,
+    )
+    ds = _commit_segmented_scalar_index(ds, "value", "value_idx", family)
+    for sql in ("value = 105", "value = 105 AND id < 3", "value IS NULL AND id > 3"):
+        result = _assigned_scalar(ds, sql)
+        assert result.requires_residual and not result.bounds_are_exact
+        assert result.evaluated_fragments == result.scope_fragments == ds.fragment_ids()
+        before = result.to_arrow()
+        candidates = _assigned_addresses(
+            result, 1, method="iter_candidate_row_addresses"
+        )
+        oracle = _assigned_oracle(ds, sql)
+        assert set(oracle).issubset(candidates)
+        actual = []
+        for batch in result.iter_candidate_row_addresses(batch_size=2):
+            # Re-evaluate the original SQL as a take projection, without index search.
+            rows = ds.take_row_addrs(
+                batch,
+                columns={"id": "id", "matches": sql},
+                missing_row_policy="error",
+            )
+            actual.extend(rows.filter(pa.compute.field("matches"))["id"].to_pylist())
+        assert actual == ds.take_row_addrs(oracle, columns=["id"])["id"].to_pylist()
+        if sql == "value = 105":
+            assert len(candidates) > len(
+                oracle
+            )  # Actual false positives, not just flags.
+            assert 2 in ds.take_row_addrs(candidates, columns=["id"])["id"].to_pylist()
+        assert result.to_arrow().equals(before, check_metadata=True)
+        with pytest.raises(ValueError, match="exact"):
+            result.iter_row_addresses()
+    # Do not assume Bloom filters reject a particular absent hash. Select a
+    # native empty upper bound, then independently verify empty SQL membership.
+    for absent in range(-32, 0):
+        empty = _assigned_scalar(ds, f"value = {absent}")
+        assert not empty.bounds_are_exact and empty.requires_residual
+        if not list(empty.iter_candidate_row_addresses()):
+            assert _assigned_oracle(ds, f"value = {absent}") == []
+            assert empty.evaluated_fragments == ds.fragment_ids()
+            break
+    else:
+        pytest.fail("no empty conservative upper bound for the absent-literal fixture")
+
+
+@pytest.mark.parametrize("family", ["ZONEMAP", "BLOOMFILTER"])
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("inline", [False, True])
+def test_assigned_scalar_upper_unknown(tmp_path, family, stable, inline):
+    ds = lance.write_dataset(
+        pa.table({"id": range(12), "value": [0, 1, 2, None] * 3}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=stable,
+    )
+    ds = _commit_segmented_scalar_index(ds, "value", "value_idx", family)
+    if inline:
+        ds.update_config({"lance.deletions.inline_max_bytes": "4096"})
+    ds.delete("id IN (1, 5)")
+    for fragment in ds.get_fragments():
+        deletion_file = fragment.metadata.deletion_file
+        if fragment.fragment_id in (0, 1):
+            assert deletion_file is not None
+            if inline:
+                assert deletion_file.inline is not None
+                assert deletion_file.file_type == "bitmap"
+                assert deletion_file.path(fragment.fragment_id) is None
+            else:
+                assert deletion_file.inline is None
+                assert deletion_file.file_type == "array"
+                relative = deletion_file.path(fragment.fragment_id)
+                assert relative is not None and (Path(ds.uri) / relative).is_file()
+        else:
+            assert deletion_file is None
+    if inline:
+        deletions_dir = Path(ds.uri) / "_deletions"
+        assert not deletions_dir.exists() or not any(deletions_dir.iterdir())
+    scope = Bitmap(list(ds.fragment_ids())[:2])
+    live = _assigned_oracle(ds, "TRUE", scope)
+    segments = ds.describe_indices()[0].segments
+    with _assigned_hidden_payloads(Path(ds.uri) / "_indices", tmp_path) as hide:
+        for segment in segments:
+            hide(segment.uuid)
+        worker = lance.dataset(
+            ds.uri,
+            version=ds.version,
+            session=lance.Session(index_cache_size_bytes=0),
+        )
+        for assigned in ([], [segments[0].uuid]):
+            result = _assigned_scalar(
+                worker,
+                "value = 1",
+                scope_fragments=scope,
+                assigned_segments=assigned,
+            )
+            assert result.requires_residual and not result.bounds_are_exact
+            assert not result.evaluated_fragments and result.scope_fragments == scope
+            # Unknown upper includes Full markers for all R, including R minus E.
+            assert (
+                _assigned_addresses(result, 1, method="iter_candidate_row_addresses")
+                == live
+            )
+            assert not result.evaluated_fragments and result.requires_residual
+            with pytest.raises(ValueError, match="exact"):
+                result.iter_row_addresses()
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_assigned_scalar_upper_lifetime_and_tail(tmp_path, stable):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "value": [0, 1] * 4}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=stable,
+    )
+    ds.create_scalar_index("value", "ZONEMAP", name="value_idx")
+    ds = lance.write_dataset(
+        pa.table({"id": [8, 9], "value": [0, 1]}),
+        tmp_path,
+        mode="append",
+    )
+    ds.delete("id = 1")
+    pinned = lance.dataset(ds.uri, version=ds.version)
+    result = _assigned_scalar(ds, "value = 1")
+    assert not result.evaluated_fragments and result.requires_residual
+    live = _assigned_oracle(pinned, "TRUE")
+    expected = _assigned_oracle(pinned, "value = 1")
+    first = result.iter_candidate_row_addresses(batch_size=1)
+    saved = next(first)
+    assert saved.to_pylist() == live[:1]
+    second = result.iter_candidate_row_addresses(batch_size=2)
+    ds.create_scalar_index("value", "ZONEMAP", name="value_idx", replace=True)
+    with pytest.raises(ValueError, match="mismatch"):
+        _assigned_scalar(ds, expected_snapshot_identity=result.snapshot_identity)
+    old_segments = json.loads(
+        result.to_arrow().schema.metadata[b"lance.scalar.assigned_segments"]
+    )
+    with pytest.raises(ValueError, match="not committed"):
+        _assigned_scalar(ds, assigned_segments=old_segments)
+    for obj in (result, first):
+        with pytest.raises(TypeError, match="process-local"):
+            pickle.dumps(obj)
+    del ds, result, obj
+    gc.collect()
+    assert [a for batch in first for a in batch.to_pylist()] == live[1:]
+    assert [a for batch in second for a in batch.to_pylist()] == live
+    assert saved.to_pylist() == live[:1]
+    rows = pinned.take_row_addrs(live, columns={"id": "id", "matches": "value = 1"})
+    assert rows.filter(pa.compute.field("matches"))["id"].to_pylist() == (
+        pinned.take_row_addrs(expected, columns=["id"])["id"].to_pylist()
+    )
+
+
+def test_assigned_scalar_upper_lazy_deletion_error(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "value": range(8)}),
+        tmp_path,
+        max_rows_per_file=4,
+    )
+    ds.create_scalar_index("value", "BLOOMFILTER", name="value_idx")
+    ds.delete("id = 5")
+    relative = ds.get_fragments()[1].deletion_file()
+    assert relative is not None
+    deletion = tmp_path / relative
+    hidden = deletion.with_suffix(".hidden")
+    worker = lance.dataset(
+        ds.uri,
+        version=ds.version,
+        session=lance.Session(index_cache_size_bytes=0),
+    )
+    result = _assigned_scalar(worker, assigned_segments=[])
+    iterator = result.iter_candidate_row_addresses(batch_size=4)
+    assert next(iterator).to_pylist() == [0, 1, 2, 3]
+    deletion.rename(hidden)
+    try:
+        with pytest.raises(ValueError, match=f"Not found:.*{re.escape(relative)}"):
+            next(iterator)
+        with pytest.raises(RuntimeError, match="failed"):
+            next(iterator)
+    finally:
+        hidden.rename(deletion)
+    assert _assigned_addresses(
+        result, method="iter_candidate_row_addresses"
+    ) == _assigned_oracle(ds, "TRUE")
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_assigned_scalar_upper_unknown_external_bitmap(tmp_path, stable):
+    # Exceed BITMAP_THRESDHOLD (5_000) in fragment 0 so deletion storage uses an
+    # external bitmap file while fragment 1 uses an external array file.
+    ds = lance.write_dataset(
+        pa.table({"id": range(5204), "value": range(5204)}),
+        tmp_path,
+        max_rows_per_file=5200,
+        enable_stable_row_ids=stable,
+    )
+    ds = _commit_segmented_scalar_index(ds, "value", "value_idx", "BLOOMFILTER")
+    ds.delete("id < 5100 OR id = 5201")
+    fragments = ds.get_fragments()
+    assert len(fragments) == 2
+    bitmap_df = fragments[0].metadata.deletion_file
+    assert bitmap_df is not None and bitmap_df.inline is None
+    assert bitmap_df.file_type == "bitmap"
+    bitmap_path = bitmap_df.path(fragments[0].fragment_id)
+    assert bitmap_path is not None and (Path(ds.uri) / bitmap_path).is_file()
+    array_df = fragments[1].metadata.deletion_file
+    assert array_df is not None and array_df.inline is None
+    assert array_df.file_type == "array"
+    array_path = array_df.path(fragments[1].fragment_id)
+    assert array_path is not None and (Path(ds.uri) / array_path).is_file()
+    live = _assigned_oracle(ds, "TRUE")
+    assert len(live) == 103
+    segments = ds.describe_indices()[0].segments
+    with _assigned_hidden_payloads(Path(ds.uri) / "_indices", tmp_path) as hide:
+        for segment in segments:
+            hide(segment.uuid)
+        worker = lance.dataset(
+            ds.uri,
+            version=ds.version,
+            session=lance.Session(index_cache_size_bytes=0),
+        )
+        result = _assigned_scalar(worker, "value = 5150", assigned_segments=[])
+        assert result.requires_residual and not result.bounds_are_exact
+        assert not result.evaluated_fragments
+        assert (
+            _assigned_addresses(result, 16, method="iter_candidate_row_addresses")
+            == live
+        )
+
+
+@pytest.mark.parametrize("family", ["ZONEMAP", "BLOOMFILTER"])
+@pytest.mark.parametrize("stable", [False, True])
+def test_assigned_scalar_upper_residual_nulls(tmp_path, family, stable):
+    # Fragment 0 holds NULL, TRUE (105), and FALSE (100) together so residual
+    # projection exercises SQL three-valued logic directly.
+    ds = lance.write_dataset(
+        pa.table({"id": range(6), "value": [None, 105, 100, None, 200, 205]}),
+        tmp_path,
+        max_rows_per_file=3,
+        enable_stable_row_ids=stable,
+    )
+    ds = _commit_segmented_scalar_index(ds, "value", "value_idx", family)
+    for sql in ("value = 105", "NOT (value = 105)"):
+        result = _assigned_scalar(ds, sql)
+        assert result.requires_residual and not result.bounds_are_exact
+        if sql == "value = 105":
+            assert (
+                result.evaluated_fragments
+                == result.scope_fragments
+                == ds.fragment_ids()
+            )
+        candidates = _assigned_addresses(
+            result, 2, method="iter_candidate_row_addresses"
+        )
+        oracle = _assigned_oracle(ds, sql)
+        assert set(oracle).issubset(candidates)
+        candidate_ids = set(
+            ds.take_row_addrs(candidates, columns=["id"])["id"].to_pylist()
+        )
+        assert {0, 1, 2}.issubset(candidate_ids)
+        rows = ds.take_row_addrs(
+            candidates,
+            columns={"id": "id", "matches": sql},
+            missing_row_policy="error",
+        )
+        verdicts = rows["matches"].to_pylist()
+        assert True in verdicts and False in verdicts and None in verdicts
+        assert rows["matches"].null_count >= 1
+        actual = rows.filter(pa.compute.field("matches"))["id"].to_pylist()
+        assert actual == ds.take_row_addrs(oracle, columns=["id"])["id"].to_pylist()
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_assigned_scalar_upper_orphaned_ownership(tmp_path, stable):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "value": [0, 1] * 4}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=stable,
+    )
+    ds.create_scalar_index("value", "ZONEMAP", name="value_idx")
+    ds.delete("id = 1")
+    expected_live = _assigned_oracle(ds, "TRUE")
+    pinned = lance.dataset(ds.uri, version=ds.version)
+    result = _assigned_scalar(pinned, "value = 1", assigned_segments=[])
+    iterator = result.iter_candidate_row_addresses(batch_size=2)
+    # Replace the index on a separate handle, then drop every Python wrapper
+    # before consuming the iterator to verify iterator-only snapshot ownership.
+    ds.create_scalar_index("value", "ZONEMAP", name="value_idx", replace=True)
+    del ds, pinned, result
+    gc.collect()
+    first = next(iterator)
+    rest = list(iterator)
+    # Delete the iterator and ensure returned Arrow arrays remain independently valid.
+    del iterator
+    gc.collect()
+    assert [a for batch in [first, *rest] for a in batch.to_pylist()] == expected_live
+    assert first.null_count == 0 and first.type == pa.uint64()
+
+
+def test_assigned_scalar_upper_cancel_token(tmp_path):
+    from lance.lance import _bound_cancel_tokens
+
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "value": range(8)}),
+        tmp_path,
+        max_rows_per_file=4,
+    )
+    ds.create_scalar_index("value", "BLOOMFILTER", name="value_idx")
+    ds.delete("id = 5")
+    result = _assigned_scalar(ds, assigned_segments=[])
+    iterator = result.iter_candidate_row_addresses(batch_size=4)
+    token = lance.CancelToken()
+    token.cancel("stop-candidates")
+    with pytest.raises(lance.QueryCancelledError, match="stop-candidates"):
+        with token:
+            next(iterator)
+    assert _bound_cancel_tokens() == 0
+    # Cancellation leaves the iterator terminally failed even after leaving the scope.
+    with pytest.raises(RuntimeError, match="failed"):
+        next(iterator)
+    # A fresh iterator restarts cleanly against the same evaluation result.
+    assert _assigned_addresses(
+        result, 4, method="iter_candidate_row_addresses"
+    ) == _assigned_oracle(ds, "TRUE")
+
+
+def test_assigned_scalar_upper_deleted_prefix_boundary_error(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(10), "value": range(10)}),
+        tmp_path,
+        max_rows_per_file=5,
+    )
+    ds.create_scalar_index("value", "BLOOMFILTER", name="value_idx")
+    # Keep fragment 0 live (offset 4 remains) while batch [0..4] is fully deleted.
+    ds.delete("id < 4 OR id = 6")
+    fragments = ds.get_fragments()
+    assert len(fragments) == 2
+    relative = fragments[1].deletion_file()
+    assert relative is not None
+    deletion = tmp_path / relative
+    hidden = deletion.with_suffix(".hidden")
+    worker = lance.dataset(
+        ds.uri,
+        version=ds.version,
+        session=lance.Session(index_cache_size_bytes=0),
+    )
+    result = _assigned_scalar(worker, assigned_segments=[])
+    iterator = result.iter_candidate_row_addresses(batch_size=4)
+    deletion.rename(hidden)
+    try:
+        # Must skip the fully deleted raw batch [0, 1, 2, 3] without returning empty
+        # or StopIteration, then surface the missing deletion file when crossing into
+        # fragment 1 inside the next raw batch.
+        with pytest.raises(ValueError, match=f"Not found:.*{re.escape(relative)}"):
+            next(iterator)
+        with pytest.raises(RuntimeError, match="failed"):
+            next(iterator)
+    finally:
+        hidden.rename(deletion)
+    expected = _assigned_oracle(ds, "TRUE")
+    assert (
+        _assigned_addresses(result, 4, method="iter_candidate_row_addresses")
+        == expected
+    )
+    assert ds.take_row_addrs(expected, columns=["id"])["id"].to_pylist() == [
+        4,
+        5,
+        7,
+        8,
+        9,
+    ]
+
+
+def test_assigned_scalar_upper_streaming(tmp_path):
+    count = 4097
+    ds = lance.write_dataset(
+        pa.table({"id": range(count), "value": range(count)}),
+        tmp_path,
+        max_rows_per_file=2048,
+    )
+    ds.create_scalar_index("value", "ZONEMAP", name="value_idx")
+    result = _assigned_scalar(ds, assigned_segments=[])
+    early = result.iter_candidate_row_addresses(batch_size=127)
+    assert len(next(early)) == 127
+    del early
+    chunks = list(result.iter_candidate_row_addresses(batch_size=128))
+    assert [len(batch) for batch in chunks] == [128] * 32 + [1]
+    assert [a for batch in chunks for a in batch.to_pylist()] == _assigned_oracle(
+        ds, "TRUE"
+    )
 
 
 @pytest.mark.parametrize("stable", [False, True])
@@ -1394,6 +1826,10 @@ def test_assigned_scalar_compaction(
         result = _assigned_scalar(ds, "value = 1")
         assert not result.requires_residual
         addresses = _assigned_addresses(result)
+        assert (
+            _assigned_addresses(result, method="iter_candidate_row_addresses")
+            == addresses
+        )
         assert addresses == _assigned_oracle(ds, "value = 1")
         rows = ds.take_row_addrs(
             addresses, columns=["id", "_rowid"], missing_row_policy="error"
@@ -1413,6 +1849,9 @@ def test_assigned_scalar_compaction(
             assert result.requires_residual and not result.evaluated_fragments
             with pytest.raises(ValueError):
                 result.iter_row_addresses()
+            assert _assigned_addresses(
+                result, method="iter_candidate_row_addresses"
+            ) == _assigned_oracle(ds, "TRUE")
         assert len(_assigned_oracle(ds, "value = 1")) == 3
         root = Path(ds.uri) / "_indices"
         with _assigned_hidden_payloads(root, tmp_path) as hide:
@@ -1475,6 +1914,10 @@ def test_assigned_scalar_payload_isolation(
         )
         result = _assigned_scalar(worker, **args)
         assert not result.requires_residual and _assigned_addresses(result) == expected
+        assert (
+            _assigned_addresses(result, method="iter_candidate_row_addresses")
+            == expected
+        )
         hide(selected.uuid)
         for scope in ([], selected.fragment_ids):
             with pytest.raises(ValueError, match="not committed"):

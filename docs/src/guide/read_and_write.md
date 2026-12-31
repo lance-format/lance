@@ -2453,23 +2453,45 @@ are enabled, these are **physical `_rowaddr`**, not logical `_rowid`. Materializ
 against the same immutable snapshot with `take_row_addrs`; do not pass them to
 `take_row_ids`, `get_row_addresses`, or the Scanner's logical row-ID mask path.
 
-The caller owns fragment/output ownership, contributor-complete assignments,
-accepted attempts, global composition and residual completion. For an unknown
-B-tree or Bitmap result, apply the full original predicate to the unresolved scope
-using existing fragment reads, without rediscovering unassigned index payloads:
+Use `iter_candidate_row_addresses(*, batch_size=65536)` to consume the upper
+candidate bound with public APIs. It works for exact, conservative and unknown
+results and returns owning, non-null UInt64 Arrow arrays in ascending physical
+address order. Full-fragment markers are expanded lazily within the pinned
+fragment row bounds. Deletion vectors for unevaluated fragments are read as
+iteration reaches them; the iterator does not read index payloads or data columns.
+
+The iterator covers the **whole requested scope R**, including unknown portions
+outside evaluated coverage E. Empty E does not mean no candidates. Iterating does
+not change `evaluated_fragments`, `bounds_are_exact` or `requires_residual`.
+An empty candidate stream from a conservative result also retains its conservative
+classification. The exact iterator remains restricted to exact, completely
+evaluated results.
+
+Materialize on the same immutable snapshot and evaluate the **original predicate**
+to reject false positives. A take projection can evaluate that SQL without
+searching any scalar index. For example, after evaluating `sql = "value = 105"`
+against a ZoneMap or BloomFilter index on `value`:
 
 ```python
-# Given a pinned dataset and a result requiring residual evaluation:
-if result.requires_residual:
-    for fragment in pinned.get_fragments():
-        if fragment.fragment_id in result.scope_fragments:
-            for batch in fragment.to_batches(
-                columns=["id", "value"], filter="value >= 2",
-                use_scalar_index=False, with_row_address=True,
-            ):
-                # The external engine accepts and combines each owned scope once.
-                assert batch["_rowaddr"].null_count == 0
+for addresses in result.iter_candidate_row_addresses(batch_size=8192):
+    rows = pinned.take_row_addrs(
+        addresses, columns={"id": "id", "matches": sql},
+        missing_row_policy="error",
+    )
+    matches = rows.filter(pa.compute.field("matches"))
+    # The external engine accepts and combines each owned scope once.
 ```
+
+Each call creates an independent iterator retaining the pinned snapshot. Batches
+have at most `batch_size` addresses and may be smaller after deletion filtering.
+Stopping early does not expand the remaining candidates. An I/O error or interrupt
+invalidates that iterator; create a new iterator to retry, rather than treating
+the unfinished scope as complete. No private bitmap decoding or Arrow IPC parsing
+is needed.
+
+The caller still owns fragment/output ownership, contributor-complete assignments,
+accepted attempts, global composition and residual completion. Candidate iteration
+alone does not complete a distributed query.
 
 Evaluation coverage is not a distributed task completion ledger. Do not compute
 SQL `NOT` by complementing post-WHERE TRUE rows: NULL information has already
