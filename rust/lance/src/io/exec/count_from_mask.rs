@@ -41,7 +41,7 @@ use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
-use super::scalar_index::finalize_to_row_addrs;
+use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
 use super::utils::InstrumentedRecordBatchStreamAdapter;
 use crate::Dataset;
 use crate::dataset::fragment::FileFragment;
@@ -155,6 +155,18 @@ impl CountFromMaskExec {
         prefilter_input: Arc<dyn ExecutionPlan>,
         context: Arc<datafusion::execution::context::TaskContext>,
     ) -> Result<RowAddrMask> {
+        if let Some(scalar) = prefilter_input.downcast_ref::<ScalarIndexExec>() {
+            let (mask, is_exact) = scalar
+                .prefilter_mask_with_exactness_future(&context)
+                .await?;
+            if !is_exact {
+                return Err(Error::invalid_input(
+                    "CountFromMaskExec requires an exact mask",
+                ));
+            }
+            return Ok(mask);
+        }
+
         let mut stream = prefilter_input.execute(0, context).map_err(Error::from)?;
         let batch = stream
             .try_next()
@@ -1391,5 +1403,71 @@ mod tests {
                 "SRID CountFromMaskExec must not read spilled row-id data files (negate={negate}): {data_reads:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn direct_scalar_index_prefilter_bypasses_wire_serialization_and_enforces_exactness() {
+        use lance_datafusion::utils::SCALAR_INDEX_SER_TIME_METRIC;
+
+        let fixture = make_fixture().await;
+        let schema = input_schema();
+
+        let exact_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".into(),
+            index_name: "ordered_idx".into(),
+            index_type: "BTree".into(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Unbounded,
+                Bound::Excluded(ScalarValue::UInt64(Some(25))),
+            )),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let scalar = Arc::new(ScalarIndexExec::new(
+            fixture.dataset.clone(),
+            exact_expr,
+            IndexExprResultWireFormat::default(),
+        ));
+        let plan = CountFromMaskExec::try_new(
+            fixture.dataset.clone(),
+            vec![count_star_expr(&schema)],
+            Some(scalar.clone()),
+        )
+        .unwrap();
+        assert_eq!(run(plan).await, 25);
+
+        let metrics = scalar.metrics().unwrap();
+        assert!(
+            metrics
+                .iter()
+                .all(|m| m.value().name() != SCALAR_INDEX_SER_TIME_METRIC),
+            "direct ScalarIndexExec handoff must bypass wire serialization"
+        );
+
+        let inexact_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".into(),
+            index_name: "ordered_idx".into(),
+            index_type: "BTree".into(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Unbounded,
+                Bound::Excluded(ScalarValue::UInt64(Some(25))),
+            )),
+            needs_recheck: true,
+            fragment_bitmap: None,
+        });
+        let inexact_scalar = Arc::new(ScalarIndexExec::new(
+            fixture.dataset.clone(),
+            inexact_expr,
+            IndexExprResultWireFormat::default(),
+        ));
+        let err = CountFromMaskExec::load_prefilter(
+            &fixture.dataset,
+            inexact_scalar,
+            Arc::new(TaskContext::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(err.to_string().contains("requires an exact mask"), "{err}");
     }
 }

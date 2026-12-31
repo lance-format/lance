@@ -54,15 +54,15 @@ use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::scalar::btree::{BTreeIndex, DEFAULT_BTREE_BATCH_SIZE};
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::{AnyQuery, ScalarIndex};
-use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
+use lance_select::{MaskDomain, RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::overlay_exclusion_offsets;
 use roaring::RoaringBitmap;
 
-use super::scalar_index::finalize_to_row_addrs;
 use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter, query_read_budget};
 use super::{LanceFilterExec, Planner};
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
+use crate::dataset::rowids::translate_mask_to_domain;
 use crate::dataset::{ProjectionRequest, TakeBuilder};
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Dataset, index::DatasetIndexInternalExt};
@@ -455,14 +455,21 @@ impl OrderedIndexScanExec {
                     .with_read_budget(&dataset.session, context);
                 let search_time = metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, partition);
                 let _timer = search_time.timer();
-                let raw = expr.evaluate(dataset.as_ref(), &index_metrics).await?;
-                let result = finalize_to_row_addrs(dataset.as_ref(), raw).await?;
-                if !result.is_exact() {
+                let (mask, domain, is_exact) = expr
+                    .evaluate_prefilter_with_exactness(dataset.as_ref(), &index_metrics)
+                    .await?;
+                if !is_exact {
                     return Err(Error::internal(
                         "OrderedIndexScanExec received a non-exact filter index result",
                     ));
                 }
-                Ok(Arc::new(result.upper))
+                let mask = if domain == MaskDomain::RowId {
+                    translate_mask_to_domain(dataset.as_ref(), &mask, MaskDomain::RowAddress)
+                        .await?
+                } else {
+                    mask
+                };
+                Ok(Arc::new(mask))
             })
             .await?;
         Ok(Some(mask.clone()))
@@ -2451,5 +2458,92 @@ mod tests {
             .collect::<Vec<_>>();
         expected.sort_by(|a, b| key_order(&a.0, &b.0, ASC_NULLS_LAST).then(a.1.cmp(&b.1)));
         assert_eq!(run(Arc::new(plan)).await, expected);
+    }
+
+    #[tokio::test]
+    async fn filter_expr_uses_exact_prefilter_and_rejects_inexact() {
+        use lance_index::scalar::SargableQuery;
+        use lance_index::scalar::expression::ScalarIndexSearch;
+        use std::ops::Bound;
+
+        let dataset = Arc::new(segmented_fixture(Keys::OverlappingRanges, 2).await);
+        let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+
+        let exact_leaf = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "key".into(),
+            index_name: INDEX_NAME.into(),
+            index_type: "BTree".into(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Unbounded,
+                Bound::Excluded(ScalarValue::Int32(Some(10))),
+            )),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+
+        for negate in [false, true] {
+            let expr = if negate {
+                ScalarIndexExpr::Not(Box::new(exact_leaf.clone()))
+            } else {
+                exact_leaf.clone()
+            };
+            let plan = OrderedIndexScanExec::try_new_with_segments(
+                dataset.clone(),
+                segments.clone(),
+                None,
+                ASC_NULLS_LAST,
+                None,
+            )
+            .await
+            .unwrap()
+            .with_filter_expr(expr, false);
+
+            let mut expected = live_keys(&dataset)
+                .await
+                .into_iter()
+                .filter(|(_, key)| match key {
+                    Some(v) => {
+                        if negate {
+                            *v >= 10
+                        } else {
+                            *v < 10
+                        }
+                    }
+                    None => false,
+                })
+                .map(|(addr, key)| (key, addr))
+                .collect::<Vec<_>>();
+            expected.sort_by(|a, b| key_order(&a.0, &b.0, ASC_NULLS_LAST).then(a.1.cmp(&b.1)));
+            assert_eq!(run(Arc::new(plan)).await, expected, "negate={negate}");
+        }
+
+        let inexact = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "key".into(),
+            index_name: INDEX_NAME.into(),
+            index_type: "BTree".into(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Unbounded,
+                Bound::Excluded(ScalarValue::Int32(Some(10))),
+            )),
+            needs_recheck: true,
+            fragment_bitmap: None,
+        });
+        let plan = OrderedIndexScanExec::try_new_with_segments(
+            dataset.clone(),
+            segments,
+            None,
+            ASC_NULLS_LAST,
+            None,
+        )
+        .await
+        .unwrap()
+        .with_filter_expr(inexact, false);
+        let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let err = stream.try_collect::<Vec<_>>().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("OrderedIndexScanExec received a non-exact filter index result"),
+            "{err}"
+        );
     }
 }
