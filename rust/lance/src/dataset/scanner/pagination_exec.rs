@@ -1946,7 +1946,7 @@ impl Scanner {
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> std::result::Result<QueryResult, MetadataExecutionError> {
-        let manifest_frags = self.dataset.fragments();
+        let manifest_frags = self.dataset.load_all_fragments().await?;
         let frag_id_to_ord: HashMap<u64, u32> = manifest_frags
             .iter()
             .enumerate()
