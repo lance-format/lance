@@ -61,9 +61,7 @@ fn open_overlay_writer<'local>(
 
     let dataset = clone_dataset(env, jdataset)?;
     let fragment_id = fragment_id as u32;
-    let fragment = dataset
-        .inner
-        .get_fragment(fragment_id as usize)
+    let fragment = block_on(dataset.inner.load_file_fragment(fragment_id as usize))?
         .ok_or_else(|| Error::input_error(format!("Fragment not found: {fragment_id}")))?;
     let dataset_schema = fragment.dataset().schema();
     let fields = columns

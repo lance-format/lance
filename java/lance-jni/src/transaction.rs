@@ -2407,15 +2407,15 @@ fn convert_to_rust_operation(
                 manifest,
                 &op_name,
             )?;
-            let retained_files = if field_id_remap.is_empty() {
-                HashSet::new()
-            } else {
-                manifest
-                    .into_iter()
-                    .flat_map(|manifest| manifest.fragments.iter())
-                    .flat_map(|fragment| fragment.referenced_lance_files())
-                    .map(|file| (file.base_id, file.path.clone()))
-                    .collect()
+            let retained_files = match &read_dataset {
+                Some(dataset) if !field_id_remap.is_empty() => {
+                    block_on(dataset.inner.load_all_fragments())?
+                        .iter()
+                        .flat_map(|fragment| fragment.referenced_lance_files())
+                        .map(|file| (file.base_id, file.path.clone()))
+                        .collect()
+                }
+                _ => HashSet::new(),
             };
             remap_fragment_field_ids(&mut fragments, &field_id_remap, &retained_files)?;
             Operation::Merge {
