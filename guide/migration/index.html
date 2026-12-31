@@ -352,6 +352,12 @@ increments the shared major version number.</p>
   staged merge builder before executing the merge.</p>
 <ul>
 <li>
+<p>If your Rust code sets every field in a <code>lance_index::pb::VectorIndexDetails</code>
+  struct literal, add <code>coarse_routing_identity: None</code> to keep the previous
+  behavior. This new optional field identifies IVF segments that can share
+  partition selection. You don't need to rebuild existing vector indices.</p>
+</li>
+<li>
 <p>The <code>simple</code>, <code>code</code>, and <code>icu/split</code> full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
