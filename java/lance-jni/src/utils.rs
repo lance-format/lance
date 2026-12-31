@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::rq_model::extract_rq_build_params;
 
-use crate::traits::FromJObjectWithEnv;
+use crate::traits::{FromJObjectWithEnv, IntoJava, JLance, JNI_COLLECTIONS, export_vec};
 use lance_index::vector::{ApproxMode, Query};
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -680,6 +680,45 @@ pub fn to_java_map<'local>(
         }
     }
     Ok(java_map)
+}
+
+pub(crate) fn to_java_int_list<'local>(
+    env: &mut JNIEnv<'local>,
+    values: impl IntoIterator<Item = i32>,
+) -> Result<JObject<'local>> {
+    let array = JLance(values.into_iter().collect::<Vec<_>>()).into_java(env)?;
+    let array = env.auto_local(array);
+    Ok(env
+        .call_static_method(
+            JNI_COLLECTIONS,
+            "boxInts",
+            "([I)Ljava/util/List;",
+            &[JValue::Object(&array)],
+        )?
+        .l()?)
+}
+
+pub(crate) fn to_java_long_list<'local>(
+    env: &mut JNIEnv<'local>,
+    values: impl IntoIterator<Item = i64>,
+) -> Result<JObject<'local>> {
+    let values = values.into_iter().collect::<Vec<_>>();
+    // Empty and singleton lists cost less to construct directly than via a temporary long[].
+    match values.as_slice() {
+        [] => return export_vec::<JLance<i64>>(env, &[]),
+        [value] => return export_vec(env, &[JLance(*value)]),
+        _ => {}
+    }
+    let array = JLance(values).into_java(env)?;
+    let array = env.auto_local(array);
+    Ok(env
+        .call_static_method(
+            JNI_COLLECTIONS,
+            "boxLongs",
+            "([J)Ljava/util/List;",
+            &[JValue::Object(&array)],
+        )?
+        .l()?)
 }
 
 pub fn to_java_list<'local>(

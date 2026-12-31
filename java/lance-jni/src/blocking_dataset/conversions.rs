@@ -6,6 +6,7 @@ use crate::error::{Error, JavaExceptionClass, Result};
 use crate::ffi::JNIEnvExt;
 use crate::namespace::create_java_lance_namespace;
 use crate::traits::{FromJObjectWithEnv, IntoJava};
+use crate::utils::to_java_int_list;
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JValue};
 use lance::dataset::Version;
@@ -84,7 +85,7 @@ impl FromJObjectWithEnv<ClusteringDefinition> for JObject<'_> {
 
 impl IntoJava for &ClusteringDefinition {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let columns = crate::index::int_list(env, self.columns.iter().copied())?;
+        let columns = to_java_int_list(env, self.columns.iter().copied())?;
         let provider = env.new_string(&self.provider)?;
         Ok(env.new_object(
             "org/lance/ClusteringDefinition",

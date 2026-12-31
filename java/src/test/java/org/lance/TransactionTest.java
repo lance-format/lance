@@ -1158,8 +1158,8 @@ public class TransactionTest {
 
         assertInvalidOperation(
             dataset,
-            Delete.builder().deletedFragmentIds(Collections.singletonList(-1L)).build(),
-            "delete.deletedFragmentIds[0]");
+            Delete.builder().deletedFragmentIds(List.of(0L, -1L)).build(),
+            "delete.deletedFragmentIds[1]");
         assertInvalidOperation(
             dataset,
             Update.builder().removedFragmentIds(Collections.singletonList(-1L)).build(),

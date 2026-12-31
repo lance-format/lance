@@ -22,8 +22,9 @@ use crate::{
     blocking_dataset::{BlockingDataset, NATIVE_DATASET, optimize_options_from_java},
     error::Result,
     ffi::JNIEnvExt,
-    index::{int_list, u32_to_jint, u64_to_jlong},
+    index::{u32_to_jint, u64_to_jlong},
     traits::{FromJString, IntoJava, export_vec},
+    utils::to_java_int_list,
 };
 
 const PLAN_CLASS: &str = "org/lance/index/optimize/OptimizeIndicesPlan";
@@ -198,7 +199,7 @@ impl IntoJava for &OptimizeIndexTask {
             .iter()
             .map(|id| u32_to_jint("fragments", *id))
             .collect::<Result<Vec<_>>>()?;
-        let fragments = int_list(env, fragments)?;
+        let fragments = to_java_int_list(env, fragments)?;
         Ok(env.new_object(
             TASK_CLASS,
             TASK_CONSTRUCTOR_SIG,

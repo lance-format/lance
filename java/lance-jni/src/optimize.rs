@@ -28,7 +28,8 @@ use crate::{
     },
     utils::{
         apply_repack_options, build_compaction_options, to_java_boolean_obj, to_java_float_obj,
-        to_java_list, to_java_long_obj, to_java_map, to_java_optional,
+        to_java_int_list, to_java_list, to_java_long_list, to_java_long_obj, to_java_map,
+        to_java_optional,
     },
 };
 
@@ -466,20 +467,10 @@ impl IntoJava for &TaskData {
         let repack_files = match &self.kind {
             CompactionTaskKind::RewriteFragments => JObject::null(),
             CompactionTaskKind::RepackColumns { files } => {
-                let mut lists = Vec::with_capacity(files.len());
-                for file in files {
-                    let ids = file
-                        .iter()
-                        .map(|id| {
-                            Ok(env.new_object(
-                                "java/lang/Integer",
-                                "(I)V",
-                                &[JValueGen::Int(*id)],
-                            )?)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    lists.push(to_java_list(env, &ids)?);
-                }
+                let lists = files
+                    .iter()
+                    .map(|file| to_java_int_list(env, file.iter().copied()))
+                    .collect::<Result<Vec<_>>>()?;
                 to_java_list(env, &lists)?
             }
         };
@@ -563,12 +554,10 @@ impl IntoJava for &CompactionOptions {
         let max_source_rows_opt = to_java_optional(env, max_source_rows)?;
         let max_source_bytes = to_java_long_obj(env, self.max_source_bytes.map(|v| v as i64))?;
         let max_source_bytes_opt = to_java_optional(env, max_source_bytes)?;
-        let excluded_fragment_ids = self
-            .excluded_fragment_ids
-            .iter()
-            .map(|fragment_id| to_java_long_obj(env, Some(*fragment_id as i64)))
-            .collect::<Result<Vec<_>>>()?;
-        let excluded_fragment_ids = to_java_list(env, &excluded_fragment_ids)?;
+        let excluded_fragment_ids = to_java_long_list(
+            env,
+            self.excluded_fragment_ids.iter().copied().map(i64::from),
+        )?;
         let data_storage_version = match self.data_storage_version {
             Some(version) => env.new_string(version.to_string())?.into(),
             None => JObject::null(),

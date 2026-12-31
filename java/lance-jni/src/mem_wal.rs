@@ -62,7 +62,7 @@ use crate::ffi::JNIEnvExt;
 use crate::traits::{
     FromJString, IntoJava, export_vec, import_vec, import_vec_from_method, import_vec_to_rust,
 };
-use crate::utils::to_rust_map;
+use crate::utils::{to_java_int_list, to_rust_map};
 use crate::{RT, block_on};
 
 const NATIVE_SHARD_WRITER: &str = "nativeShardWriterHandle";
@@ -1599,7 +1599,7 @@ fn sharding_spec_to_java<'a>(env: &mut JNIEnv<'a>, spec: &ShardingSpec) -> Resul
 
 fn sharding_field_to_java<'a>(env: &mut JNIEnv<'a>, field: &ShardingField) -> Result<JObject<'a>> {
     let field_id: JObject = env.new_string(&field.field_id)?.into();
-    let source_ids = crate::index::int_list(env, field.source_ids.iter().copied())?;
+    let source_ids = to_java_int_list(env, field.source_ids.iter().copied())?;
     let transform: JObject = match &field.transform {
         Some(t) => env.new_string(t)?.into(),
         None => JObject::null(),
