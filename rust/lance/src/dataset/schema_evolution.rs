@@ -964,13 +964,14 @@ struct AddColumnFragments {
 
 const UDF_CHECKPOINT_CONTEXT: &str = "lance:udf_checkpoint_context";
 
-fn checkpoint_context(
+async fn checkpoint_context(
     fragment: &FileFragment,
     read_columns: Option<&[String]>,
     batch_size: Option<u32>,
     output_schema: &ArrowSchema,
 ) -> Result<String> {
     let dataset = fragment.dataset();
+    let max_field_id = dataset.table_view().load_max_field_id().await?;
     let mut source = fragment.metadata().clone();
     // Reads can populate these hints without changing the fragment's input.
     for file in source.files.iter_mut().chain(
@@ -1006,7 +1007,7 @@ fn checkpoint_context(
         "transaction_file": dataset.manifest.transaction_file,
         "base_paths": base_paths,
         "schemas": schemas,
-        "max_field_id": dataset.manifest.max_field_id(),
+        "max_field_id": max_field_id,
         "fragment": source,
         "read_columns": read_columns,
         "batch_size": batch_size,
@@ -1388,13 +1389,14 @@ async fn add_columns_impl(
         if is_aborted() {
             return Ok(None);
         }
-        let result_cache = result_cache
-            .as_ref()
-            .map(|(cache, schema)| {
-                checkpoint_context(fragment, read_columns_ref, batch_size, schema)
-                    .map(|context| (cache, context))
-            })
-            .transpose()?;
+        let result_cache = match &result_cache {
+            Some((cache, schema)) => {
+                let context =
+                    checkpoint_context(fragment, read_columns_ref, batch_size, schema).await?;
+                Some((cache, context))
+            }
+            None => None,
+        };
         if let Some((cache, context)) = &result_cache {
             let fragment_id = fragment.id() as u32;
             let cached = cache.get_fragment(fragment_id).and_then(|cached| {
@@ -4915,7 +4917,7 @@ mod test {
         checkpointed_fragment.metadata.insert(
             UDF_CHECKPOINT_CONTEXT.to_owned(),
             serde_json::to_string(&(
-                checkpoint_context(&original_fragments[0], None, None, &output_schema)?,
+                checkpoint_context(&original_fragments[0], None, None, &output_schema).await?,
                 None::<String>,
             ))?,
         );
@@ -5545,7 +5547,8 @@ mod test {
         cached_fragment.metadata.insert(
             UDF_CHECKPOINT_CONTEXT.to_owned(),
             serde_json::to_string(&(
-                checkpoint_context(&dataset.get_fragments()[0], None, None, &checkpoint_schema)?,
+                checkpoint_context(&dataset.get_fragments()[0], None, None, &checkpoint_schema)
+                    .await?,
                 None::<String>,
             ))?,
         );
@@ -5616,7 +5619,8 @@ mod test {
                 None,
                 None,
                 &checkpoint_schema,
-            )?,
+            )
+            .await?,
         });
 
         let output_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -9658,7 +9662,7 @@ mod test {
         .await?;
         dataset.migrate_to_non_reusable_field_ids().await?;
         assert!(dataset.manifest.uses_non_reusable_field_ids());
-        assert_eq!(dataset.table_view().load_max_field_id().await?, 0);
+        assert_eq!(dataset.manifest.max_field_id(), 0);
 
         // Test we can add 1 column, drop it, then add another column. Validate
         // the field ids are as expected.
@@ -9669,10 +9673,10 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.table_view().load_max_field_id().await?, 1);
+        assert_eq!(dataset.manifest.max_field_id(), 1);
 
         dataset.drop_columns(&["x"]).await?;
-        assert_eq!(dataset.table_view().load_max_field_id().await?, 1);
+        assert_eq!(dataset.manifest.max_field_id(), 1);
 
         dataset
             .add_columns(
@@ -9681,7 +9685,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.table_view().load_max_field_id().await?, 2);
+        assert_eq!(dataset.manifest.max_field_id(), 2);
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_data = RecordBatch::try_new(
@@ -9693,7 +9697,7 @@ mod test {
         )?;
         assert_eq!(data, expected_data);
         dataset.drop_columns(&["y"]).await?;
-        assert_eq!(dataset.table_view().load_max_field_id().await?, 2);
+        assert_eq!(dataset.manifest.max_field_id(), 2);
 
         // Test we can add 2 columns, drop 1, then add another column. Validate
         // the field ids are as expected.
@@ -9707,12 +9711,12 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.table_view().load_max_field_id().await?, 4);
+        assert_eq!(dataset.manifest.max_field_id(), 4);
 
         dataset.drop_columns(&["b"]).await?;
         // Even though we dropped a column, we still have the fragment with a and
         // b. So it should still act as if that field id is still in play.
-        assert_eq!(dataset.table_view().load_max_field_id().await?, 4);
+        assert_eq!(dataset.manifest.max_field_id(), 4);
 
         dataset
             .add_columns(
@@ -9721,7 +9725,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.table_view().load_max_field_id().await?, 5);
+        assert_eq!(dataset.manifest.max_field_id(), 5);
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_schema = Arc::new(ArrowSchema::new(vec![
