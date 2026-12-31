@@ -3110,6 +3110,24 @@ def test_take(tmp_path: Path):
     assert table2 == table1
 
 
+def test_take_numpy_positions(tmp_path: Path):
+    table = pa.table({"a": range(5)})
+    ds = lance.write_dataset(table, tmp_path)
+    positions = np.tile(np.array([4, 3, 0, 3], dtype=np.int32), 512)
+    for offsets in [positions[1:], positions[::-1], positions.astype(">i4")]:
+        assert ds.take(offsets) == table.take(offsets.tolist())
+
+    class CustomPositions(np.ndarray):
+        def __iter__(self):
+            return iter([1, 2])
+
+    assert ds.take(positions.view(CustomPositions)) == table.take([1, 2])
+    # Stable IDs are disabled and the table has one fragment.
+    expected = table.take(positions.tolist())
+    assert ds.take_row_ids(positions) == expected
+    assert ds.take_row_addrs(positions.astype(np.uint64)) == expected
+
+
 class _RowIdList(list):
     # A list's contents are its row ids, whatever its other attributes are.
     chunks = [pa.array([0], pa.uint64())]
@@ -3424,6 +3442,12 @@ def test_take_row_addrs_deleted_and_missing(tmp_path: Path):
             id="null_extension_scalar_in_list",
         ),
         pytest.param([0, -3], OverflowError, "position 1 is -3", id="negative_in_list"),
+        pytest.param(
+            np.array([0, -3] * 512),
+            OverflowError,
+            "position 1 is -3",
+            id="negative_in_numpy",
+        ),
         pytest.param(
             [0, _IntWithOtherIndex(-3)],
             OverflowError,

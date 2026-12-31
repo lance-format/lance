@@ -556,6 +556,41 @@ impl IndexStore {
         self.indexes.len()
     }
 
+    /// Estimate the worst-case peak additional bytes required to index `batch`
+    /// into this store's primary-key BTree index + [`SupersededLog`], starting
+    /// at physical row offset `total_rows_before`.
+    ///
+    /// Used by external-budget `PrimaryKeyOnly` read-only recovery to admit PK
+    /// key encoding, arena chunk growth, and `SupersededLog` growth BEFORE
+    /// calling [`Self::insert_batches`].
+    pub(crate) fn estimate_pk_insert_peak_bytes(
+        &self,
+        batch: &RecordBatch,
+        total_rows_before: u64,
+        pk_columns: &[String],
+    ) -> Result<usize> {
+        let rows = batch.num_rows();
+        if rows == 0 || pk_columns.is_empty() || self.pk_index.is_none() {
+            return Ok(0);
+        }
+        let existing_pk_bytes = self
+            .pk_index
+            .as_ref()
+            .and_then(PkIndex::owned)
+            .map_or(0, |pk| pk.btree().resident_bytes());
+        let key_mem = pk_key::estimate_pk_batch_key_bytes(batch, pk_columns)?;
+        let arena_growth = arena_skiplist::estimate_arena_growth_bytes(existing_pk_bytes, rows);
+        let superseded_growth = self
+            .superseded_log
+            .estimate_growth_bytes(total_rows_before, rows);
+        let phase_b = key_mem
+            .insert_transient
+            .saturating_add(key_mem.retained_keys)
+            .saturating_add(arena_growth)
+            .saturating_add(superseded_growth);
+        Ok(key_mem.encode_peak.max(phase_b))
+    }
+
     /// Heap bytes held by every index. Not part of `MemTable::row_bytes`; add
     /// it when budgeting memory.
     pub fn resident_bytes(&self) -> usize {

@@ -207,6 +207,8 @@ impl LabelListIndex {
             index_cache,
             results_are_row_addresses,
         )
+        .await?
+        .into_eager_null_map()
         .await?;
         let list_nulls = read_list_nulls(store, frag_reuse_index).await?;
         Ok(Arc::new(Self::new(values_index, Arc::new(list_nulls))))
@@ -227,6 +229,8 @@ impl LabelListIndex {
             index_cache,
             results_are_row_addresses,
         )
+        .await?
+        .into_eager_null_map()
         .await?;
         let list_nulls = read_list_nulls_with_remapping(store, remapping).await?;
         Ok(Arc::new(Self::new(values_index, Arc::new(list_nulls))))
@@ -1408,11 +1412,11 @@ impl DeepSizeOf for LabelListIndexState {
 }
 
 impl LabelListIndexState {
-    fn from_index(index: &LabelListIndex) -> Self {
-        Self {
-            bitmap_state: BitmapIndexState::from_index(&index.values_index),
+    fn from_index(index: &LabelListIndex) -> Result<Self> {
+        Ok(Self {
+            bitmap_state: BitmapIndexState::from_index(&index.values_index)?,
             list_nulls: index.list_nulls.clone(),
-        }
+        })
     }
 
     fn from_scalar_index(index: &dyn ScalarIndex) -> Result<Self> {
@@ -1424,7 +1428,7 @@ impl LabelListIndexState {
                     "LabelListIndexState::from_scalar_index called with a non-label-list index",
                 )
             })?;
-        Ok(Self::from_index(label_list))
+        Self::from_index(label_list)
     }
 
     fn into_label_list_index(

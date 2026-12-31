@@ -319,30 +319,34 @@ fn field_rules_out_vector_index(dataset: &Dataset, deltas: &[&IndexMetadata]) ->
 /// A covered scalar group whose source bitmaps are sufficient for the usual
 /// no-op decision. Plain stable-ID FTS and historical JSON verify coverage
 /// separately; carried FTS fields also have their own rescan decision.
-pub(super) fn covered_scalar_without_merge(
+pub(super) async fn covered_scalar_without_merge(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     options: &OptimizeOptions,
-) -> bool {
-    needs_no_rewrite_if_covered(dataset, segments, options)
-        && index_group_has_no_unindexed(dataset, segments)
+) -> Result<bool> {
+    Ok(
+        needs_no_rewrite_if_covered(dataset, segments, options).await?
+            && index_group_has_no_unindexed(dataset, segments),
+    )
 }
 
-fn needs_no_rewrite_if_covered(
+async fn needs_no_rewrite_if_covered(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     options: &OptimizeOptions,
-) -> bool {
-    !options.retrain
+) -> Result<bool> {
+    Ok(!options.retrain
         && options.max_rows_to_upgrade.is_none()
         && options.num_indices_to_merge.is_none_or(|count| count == 0)
         && options.segment_size_ratio.is_none()
         && !segments.iter().any(|s| {
             dataset.legacy_json_requires_query_verification(s)
-                || super::fts_covering::needs_rescan(dataset, s)
                 || (dataset.manifest.uses_stable_row_ids()
                     && plain_fts_coverage_requires_verification(s))
         })
+        && super::fts_covering::segments_to_rescan(dataset, segments)
+            .await?
+            .is_empty())
 }
 
 /// The fragments that the index files of a zone index cover, from the verified
@@ -914,9 +918,10 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             && verified
                 .as_ref()
                 .is_some_and(|(_, unverifiable)| unverifiable.contains(&name));
+        let no_rewrite_if_covered =
+            !zone_unverifiable && needs_no_rewrite_if_covered(dataset, &segments, options).await?;
         let covered = std::cell::LazyCell::new(|| {
-            !zone_unverifiable
-                && needs_no_rewrite_if_covered(dataset, &segments, options)
+            no_rewrite_if_covered
                 && match &verified_coverage {
                     Some(verified) => dataset.fragment_bitmap().is_subset(verified),
                     None => index_group_has_no_unindexed(dataset, &segments),
@@ -926,7 +931,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // Only the group with declared scalar segments can claim overlay owners.
         let mut refresh =
             if can_refresh && !segments.iter().any(|s| segment_may_be_vector(s)) && *covered {
-                scalar::merge::overlay_owners(dataset, &segments, Some(&overlays))?
+                scalar::merge::overlay_owners(dataset, &segments, Some(&overlays)).await?
             } else {
                 Vec::new()
             };
@@ -980,7 +985,9 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // merge drops stale postings (issue #8085).
         let split = bounded
             && !migrate_legacy_pre_frostem
-            && !segments.iter().any(|s| super::fts_covering::needs_rescan(dataset, s))
+            && super::fts_covering::segments_to_rescan(dataset, &segments)
+                .await?
+                .is_empty()
             && !consolidate::is_consolidation(options)
             && segment_has_merge_primitive(last)
             && label_list_compatible
@@ -1039,7 +1046,8 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 &segments,
                 &coverage.copyable,
                 coverage.missing,
-            )?
+            )
+            .await?
         } else if let Some(covered) = &verified_coverage {
             // Reading the index files again could fail this time, and would then
             // make a healthy index look stale.
@@ -1215,9 +1223,9 @@ async fn unsplit_index_needs_rewrite(
     options: &OptimizeOptions,
 ) -> Result<bool> {
     if !unindexed.is_empty()
-        || segments
-            .iter()
-            .any(|s| super::fts_covering::needs_rescan(dataset, s))
+        || !super::fts_covering::segments_to_rescan(dataset, segments)
+            .await?
+            .is_empty()
         || super::scalar::inverted::index_has_legacy_pre_frostem_stemmed_segments(dataset, segments)
             .await?
     {
@@ -1932,11 +1940,7 @@ impl OptimizeIndexTask {
             // A delta containing a withdrawn live fragment can reuse stable or physical
             // row IDs still present in its former owner's posting lists. Rebuild those
             // owners from this snapshot before publishing another segment for the rows.
-            let stale: Vec<_> = candidates
-                .iter()
-                .copied()
-                .filter(|s| super::fts_covering::needs_rescan(&dataset, s))
-                .collect();
+            let stale = super::fts_covering::segments_to_rescan(&dataset, &candidates).await?;
             if !self.old_segments.is_empty() && !stale.is_empty() {
                 let tagged = tagged_segment_coverage(&dataset, &candidates, None)
                     .await?
@@ -2001,7 +2005,7 @@ impl OptimizeIndexTask {
         let removed_indices = results.removed_indices.clone();
         let replaces = removed_indices.iter().map(|segment| segment.uuid).collect();
         let mut segment = results.into_metadata(&self.reference);
-        super::fts_covering::record_population(&mut segment, &dataset);
+        super::fts_covering::record_population(&mut segment, &dataset).await?;
         let can_record_fts_build = segment_has_inverted_details(&segment)
             && segment.dataset_version == dataset.manifest.version
             && !super::provenance::in_local_optimize_scope()
@@ -2092,7 +2096,9 @@ impl OptimizeIndexMerge {
                 let dataset = dataset_at_version(dataset, self.read_version).await?;
                 if let [source] = inputs.as_slice()
                     && !may_hold_stale_postings(&dataset, source)
-                    && scalar::merge::overlay_owners(&dataset, &[source], None)?.is_empty()
+                    && scalar::merge::overlay_owners(&dataset, &[source], None)
+                        .await?
+                        .is_empty()
                 {
                     return Ok(None);
                 }

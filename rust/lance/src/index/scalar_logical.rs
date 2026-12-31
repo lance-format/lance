@@ -18,7 +18,8 @@ use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_derive::async_trait;
 use lance_index::metrics::MetricsCollector;
 use lance_index::scalar::{
-    AnyQuery, CreatedIndex, ScalarIndex, SearchOptions, SearchResult, UpdateCriteria,
+    AnyQuery, CreatedIndex, InternalScalarIndexCostEstimate, ScalarIndex, SearchOptions,
+    SearchResult, UpdateCriteria, estimate_scalar_index_search_cost,
 };
 use lance_index::{Index, IndexType};
 use lance_select::NullableRowAddrSet;
@@ -58,6 +59,7 @@ pub struct LogicalScalarIndex {
     column: String,
     index_type: IndexType,
     segments: Vec<Arc<dyn ScalarIndex>>,
+    segment_rows: Vec<u64>,
     coverage: Option<SegmentCoverage>,
     fanout: SegmentFanout,
 }
@@ -200,6 +202,23 @@ impl LogicalScalarIndex {
             .map(|(metadata, _)| metadata)
             .collect::<Vec<_>>();
         let coverage = SegmentCoverage::resolve(dataset, &metadata, row_domain).await?;
+        let all_physical_rows: u64 = dataset
+            .fragments()
+            .iter()
+            .map(|frag| frag.physical_rows.unwrap_or(0) as u64)
+            .sum();
+        let segment_rows = metadata
+            .iter()
+            .map(|meta| match meta.fragment_bitmap.as_ref() {
+                Some(bitmap) => dataset
+                    .fragments()
+                    .iter()
+                    .filter(|frag| bitmap.contains(frag.id as u32))
+                    .map(|frag| frag.physical_rows.unwrap_or(0) as u64)
+                    .sum(),
+                None => all_physical_rows,
+            })
+            .collect();
 
         Ok(Self {
             name,
@@ -207,8 +226,52 @@ impl LogicalScalarIndex {
             index_type,
             fanout,
             segments: segments.into_iter().map(|(_, segment)| segment).collect(),
+            segment_rows,
             coverage,
         })
+    }
+
+    pub(crate) async fn estimate_search_cost(
+        &self,
+        query: &dyn AnyQuery,
+        options: SearchOptions,
+    ) -> Result<Option<InternalScalarIndexCostEstimate>> {
+        let mut combined = InternalScalarIndexCostEstimate::default();
+        let mut weighted_selectivity = 0.0f64;
+        let mut total_weight = 0.0f64;
+        for (segment, seg_rows) in self.segments.iter().zip(self.segment_rows.iter().copied()) {
+            let as_index = segment.clone().as_index();
+            let Some(est) =
+                estimate_scalar_index_search_cost(as_index.as_ref(), query, options, seg_rows)
+                    .await?
+            else {
+                return Ok(None);
+            };
+            combined.read_pages = combined.read_pages.saturating_add(est.read_pages);
+            combined.total_pages = combined.total_pages.saturating_add(est.total_pages);
+            combined.postings_to_merge = combined
+                .postings_to_merge
+                .saturating_add(est.postings_to_merge);
+            combined.index_payload_bytes = combined
+                .index_payload_bytes
+                .saturating_add(est.index_payload_bytes);
+            combined.search_peak_bytes = combined
+                .search_peak_bytes
+                .saturating_add(est.search_peak_bytes);
+            combined.estimated_true_rows = combined
+                .estimated_true_rows
+                .saturating_add(est.estimated_true_rows);
+            combined.estimated_unknown_rows = combined
+                .estimated_unknown_rows
+                .saturating_add(est.estimated_unknown_rows);
+            let weight = seg_rows.max(1) as f64;
+            weighted_selectivity += est.selectivity.clamp(0.0, 1.0) * weight;
+            total_weight += weight;
+        }
+        if total_weight > 0.0 {
+            combined.selectivity = (weighted_selectivity / total_weight).clamp(0.0, 1.0);
+        }
+        Ok(Some(combined))
     }
 }
 
@@ -217,6 +280,7 @@ impl DeepSizeOf for LogicalScalarIndex {
         self.name.deep_size_of_children(context)
             + self.column.deep_size_of_children(context)
             + self.segments.deep_size_of_children(context)
+            + self.segment_rows.deep_size_of_children(context)
             + self.fanout.deep_size_of_children(context)
             + self
                 .coverage
@@ -414,11 +478,11 @@ fn combine_search_results(results: Vec<SearchResult>) -> Result<SearchResult> {
     })
 }
 
-fn index_intersects_dataset(index: &IndexMetadata, dataset: &Dataset) -> bool {
+fn index_intersects_dataset(index: &IndexMetadata, live_fragments: &RoaringBitmap) -> bool {
     index
         .fragment_bitmap
         .as_ref()
-        .is_some_and(|index_bitmap| index_bitmap.intersection_len(dataset.fragment_bitmap()) > 0)
+        .is_some_and(|index_bitmap| index_bitmap.intersection_len(live_fragments) > 0)
 }
 
 /// List the committed, dataset-intersecting segments of a named scalar index.
@@ -433,11 +497,12 @@ pub async fn load_named_scalar_segments(
     column: &str,
     index_name: &str,
 ) -> Result<Vec<IndexMetadata>> {
+    let live_fragments = dataset.load_fragment_bitmap().await?;
     let usable_indices = dataset
         .load_indices_with_verified_legacy_json_coverage(index_name)
         .await?
         .into_iter()
-        .filter(|index| index_intersects_dataset(index, dataset))
+        .filter(|index| index_intersects_dataset(index, &live_fragments))
         .collect::<Vec<_>>();
 
     let mut index_type_url = None::<String>;
@@ -722,6 +787,28 @@ pub async fn open_scalar_index_segments_with_cache(
     metrics: &dyn MetricsCollector,
     opened_cache: Option<&OpenedScalarIndexCache>,
 ) -> Result<Arc<dyn ScalarIndex>> {
+    open_scalar_index_segments_with_physical_rows(
+        dataset,
+        column,
+        index_name,
+        fragments,
+        segment_uuids,
+        metrics,
+        opened_cache,
+    )
+    .await
+    .map(|(index, _)| index)
+}
+
+pub async fn open_scalar_index_segments_with_physical_rows(
+    dataset: &Dataset,
+    column: &str,
+    index_name: &str,
+    fragments: Option<&RoaringBitmap>,
+    segment_uuids: Option<&HashSet<uuid::Uuid>>,
+    metrics: &dyn MetricsCollector,
+    opened_cache: Option<&OpenedScalarIndexCache>,
+) -> Result<(Arc<dyn ScalarIndex>, u64)> {
     let mut indices = load_named_scalar_segments(dataset, column, index_name).await?;
     if let Some(segment_uuids) = segment_uuids {
         indices.retain(|index| segment_uuids.contains(&index.uuid));
@@ -737,14 +824,34 @@ pub async fn open_scalar_index_segments_with_cache(
                 .collect::<Vec<_>>(),
         );
     }
-    match indices.len() {
-        0 => Err(Error::internal(format!(
-            "Scanner created plan for index query on index {} for column {} but no usable index exists with that name",
-            index_name, column
-        ))),
+    let all_physical_rows: u64 = dataset
+        .fragments()
+        .iter()
+        .map(|frag| frag.physical_rows.unwrap_or(0) as u64)
+        .sum();
+    let segment_physical_rows: u64 = indices
+        .iter()
+        .map(|meta| match meta.fragment_bitmap.as_ref() {
+            Some(bitmap) => dataset
+                .fragments()
+                .iter()
+                .filter(|frag| bitmap.contains(frag.id as u32))
+                .map(|frag| frag.physical_rows.unwrap_or(0) as u64)
+                .sum(),
+            None => all_physical_rows,
+        })
+        .fold(0u64, u64::saturating_add)
+        .min(all_physical_rows);
+    let index = match indices.len() {
+        0 => {
+            return Err(Error::internal(format!(
+                "Scanner created plan for index query on index {} for column {} but no usable index exists with that name",
+                index_name, column
+            )));
+        }
         1 => {
             open_or_reuse_scalar_segment(dataset, column, &indices[0].uuid, metrics, opened_cache)
-                .await
+                .await?
         }
         _ => {
             let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
@@ -772,7 +879,7 @@ pub async fn open_scalar_index_segments_with_cache(
                 .into_iter()
                 .zip(opened.into_iter().map(|(_, s)| s))
                 .collect();
-            Ok(Arc::new(
+            Arc::new(
                 LogicalScalarIndex::with_fanout(
                     dataset,
                     index_name.to_string(),
@@ -781,9 +888,10 @@ pub async fn open_scalar_index_segments_with_cache(
                     fanout,
                 )
                 .await?,
-            ) as Arc<dyn ScalarIndex>)
+            ) as Arc<dyn ScalarIndex>
         }
-    }
+    };
+    Ok((index, segment_physical_rows))
 }
 
 #[cfg(test)]

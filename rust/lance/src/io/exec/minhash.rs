@@ -365,13 +365,7 @@ async fn segment_row_addr_to_row_id(
     }
     let fragment_ids = match &segment.fragment_bitmap {
         Some(fragment_bitmap) => fragment_bitmap.iter().collect::<Vec<_>>(),
-        None => dataset
-            .table_view()
-            .load_all_fragments()
-            .await?
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect(),
+        None => dataset.load_fragment_bitmap().await?.iter().collect(),
     };
     let lookup = live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?;
     Ok(Some(Arc::new(lookup)))

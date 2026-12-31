@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, atomic::AtomicUsize};
+use std::sync::{Arc, atomic::AtomicUsize};
 
 use datafusion::execution::context::SessionContext;
 
@@ -127,8 +127,7 @@ pub struct Session {
     /// when this session has an explicit `read_budget()`. Lazily initialized so
     /// concurrent statistics calls share one dedicated `ReadMemoryBudget` and
     /// `BudgetReader` without ever waiting on a paused scan's session overdraft.
-    pub(crate) zonemap_stats_limiter:
-        Arc<OnceLock<Arc<crate::dataset::statistics::ZoneMapStatsLimiter>>>,
+    pub(crate) zonemap_stats_limiter: Arc<crate::dataset::statistics::CachedZoneMapStatsLimiter>,
 }
 
 impl DeepSizeOf for Session {
@@ -515,7 +514,8 @@ impl Session {
                 .clone()
                 .with_read_budget(budget.into()),
         );
-        self.zonemap_stats_limiter = Arc::new(OnceLock::new());
+        self.zonemap_stats_limiter =
+            Arc::new(crate::dataset::statistics::CachedZoneMapStatsLimiter::new());
         self
     }
 
@@ -612,7 +612,9 @@ impl Session {
             rabit_scan_factory: None,
             datafusion_session: None,
             zone_map_maintenance: None,
-            zonemap_stats_limiter: Arc::new(OnceLock::new()),
+            zonemap_stats_limiter: Arc::new(
+                crate::dataset::statistics::CachedZoneMapStatsLimiter::new(),
+            ),
         }
     }
 

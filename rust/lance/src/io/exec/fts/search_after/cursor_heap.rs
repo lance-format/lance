@@ -64,6 +64,23 @@ impl FtsCursorHeap {
         Ok(())
     }
 
+    /// When the bounded heap has filled all `limit` entries at the exact
+    /// exclusive cursor score tier (`worst.score == after.score()`), return
+    /// the k-th (largest) accepted `_rowaddr`.
+    ///
+    /// Because `after.accepts` rejects every score strictly greater than
+    /// `after.score()`, a full heap whose worst entry has `score == after.score()`
+    /// proves every entry sits at `after.score()` with `_rowaddr <= worst_addr`.
+    pub fn saturated_cursor_worst_row_addr(&self) -> Option<u64> {
+        if self.hits.len() != self.limit {
+            return None;
+        }
+        let after = self.after?;
+        let worst = self.hits.peek()?;
+        let (worst_addr, worst_score) = worst.0;
+        (worst_score.to_bits() == after.score_bits).then_some(worst_addr)
+    }
+
     pub fn finish(self) -> FtsSearchResults<(u64, f32)> {
         let mut hits = self.hits.into_vec();
         hits.sort_unstable();
@@ -161,5 +178,46 @@ mod tests {
         assert_eq!(pool.reserved(), 4 * hit_bytes);
         drop(heap);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn cursor_heap_saturated_cursor_worst_row_addr_boundaries() {
+        let cursor = FtsSearchAfter::new(3.0, 10);
+
+        // limit == 0 never saturates.
+        let mut zero_heap = FtsCursorHeap::new(0, Some(cursor), None);
+        zero_heap.push(11, 3.0).unwrap();
+        assert_eq!(zero_heap.saturated_cursor_worst_row_addr(), None);
+
+        // Without an exclusive cursor, saturation is always None even when full.
+        let mut no_cursor_heap = FtsCursorHeap::new(2, None, None);
+        no_cursor_heap.push(1, 3.0).unwrap();
+        no_cursor_heap.push(2, 3.0).unwrap();
+        assert_eq!(no_cursor_heap.saturated_cursor_worst_row_addr(), None);
+
+        // Partial fill, lower-score full heap, cursor-tier saturation, and tightening eviction.
+        let mut heap = FtsCursorHeap::new(2, Some(cursor), None);
+        heap.push(20, 3.0).unwrap();
+        assert_eq!(heap.saturated_cursor_worst_row_addr(), None);
+
+        // Full heap with a strictly lower score must return None so later segments are not skipped.
+        heap.push(5, 2.5).unwrap();
+        assert_eq!(heap.saturated_cursor_worst_row_addr(), None);
+
+        // Displacing the lower score with a cursor-score tie saturates at the largest row_addr.
+        heap.push(30, 3.0).unwrap();
+        assert_eq!(heap.saturated_cursor_worst_row_addr(), Some(30));
+
+        // An earlier row_addr at the cursor score evicts 30 and tightens the worst bound to 20.
+        heap.push(15, 3.0).unwrap();
+        assert_eq!(heap.saturated_cursor_worst_row_addr(), Some(20));
+
+        let output = heap.finish();
+        assert_eq!(output.rows, [(15, 3.0), (20, 3.0)]);
+
+        // Zero-score cursor normalizes -0.0 hits to +0.0.
+        let mut zero_score_heap = FtsCursorHeap::new(1, Some(FtsSearchAfter::new(-0.0, 5)), None);
+        zero_score_heap.push(9, -0.0).unwrap();
+        assert_eq!(zero_score_heap.saturated_cursor_worst_row_addr(), Some(9));
     }
 }

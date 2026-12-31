@@ -16,6 +16,7 @@ use lance_core::datatypes::format_field_path;
 use lance_index::IndexCriteria;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::ScalarIndex;
+use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
 use crate::Result;
@@ -46,6 +47,8 @@ pub struct LookupIndex {
     /// after the index was built may have made stale, as fragment id to row
     /// offsets.
     pub stale_rows: HashMap<u32, RoaringBitmap>,
+    /// Every live fragment of the snapshot.
+    pub fragments: Arc<Vec<Fragment>>,
     /// The key's Arrow bytes per row, when an earlier scan of this version
     /// measured it.
     pub measured_key_bytes: Option<f64>,
@@ -109,7 +112,8 @@ pub async fn load_lookup_index(
         }
     }
 
-    let overlaid = overlaid_fragments(dataset.fragments());
+    let fragments = dataset.load_all_fragments().await?;
+    let overlaid = overlaid_fragments(&fragments);
     let mut stale_rows = HashMap::new();
     for segment in &segments {
         collect_overlay_stale_rows_for_segment(
@@ -157,6 +161,7 @@ pub async fn load_lookup_index(
         segments: segments.len(),
         coverage,
         stale_rows,
+        fragments,
         measured_key_bytes,
     }))
 }

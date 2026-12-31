@@ -90,7 +90,7 @@ pub(in crate::index) async fn verify_staged_coverage(
     let criteria = TrainingCriteria::new(TrainingOrdering::Addresses).with_row_addr();
     let mut verified = RoaringBitmap::new();
     for id in fragments {
-        let Some(fragment) = dataset.get_fragment(id as usize) else {
+        let Some(fragment) = dataset.load_file_fragment(id as usize).await? else {
             continue;
         };
         let selected =
@@ -292,7 +292,8 @@ tokio::task_local! {
 /// without I/O only when the manifest's writer version makes it
 /// trustworthy and otherwise reads a data file's footer.
 async fn physical_rows(dataset: &Dataset, fragment: &Fragment) -> Result<u64> {
-    let file_fragment = dataset.get_fragment(fragment.id as usize).ok_or_else(|| {
+    let file_fragment = dataset.load_file_fragment(fragment.id as usize).await?;
+    let file_fragment = file_fragment.ok_or_else(|| {
         Error::invalid_input(format!("fragment {} is not in the dataset", fragment.id))
     })?;
     Ok(file_fragment.physical_rows().await? as u64)
@@ -672,8 +673,8 @@ pub(in crate::index) async fn build_segment_with_seeds(
 ) -> Result<CreatedIndex> {
     progress.stage_start("load_data", None, "rows").await?;
     let fragments = match fragment_ids {
-        Some(ids) => fragments_by_id(dataset, ids)?,
-        None => dataset.fragments().as_ref().clone(),
+        Some(ids) => fragments_by_id(dataset, ids).await?,
+        None => dataset.load_all_fragments().await?.to_vec(),
     };
     // An index that does not request seeds reads none, as on update.
     let harvester = params

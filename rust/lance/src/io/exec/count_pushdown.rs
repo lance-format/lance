@@ -63,8 +63,10 @@ use log::warn;
 use roaring::RoaringBitmap;
 
 use super::count_from_mask::CountFromMaskExec;
-use super::filtered_read::{FilteredReadExec, FilteredReadOptions};
-use super::scalar_index::ScalarIndexExec;
+use super::filtered_read::{
+    FilteredReadExec, FilteredReadOptions, filter_read_columns, projected_column_names,
+};
+use super::scalar_index::{ScalarIndexCostGate, ScalarIndexExec};
 
 /// Physical optimizer rule that rewrites a `COUNT(*)`-style aggregate into
 /// [`CountFromMaskExec`], adding a scan branch when the index has partial
@@ -255,6 +257,50 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
 
     let aggr_exprs: Vec<Arc<AggregateFunctionExpr>> = agg.aggr_expr().to_vec();
 
+    type CountPrefilterAndFallback = (
+        Option<Arc<dyn ExecutionPlan>>,
+        Option<Arc<dyn ExecutionPlan>>,
+    );
+    let build_count_prefilter_and_fallback =
+        |covered: &RoaringBitmap| -> DFResult<CountPrefilterAndFallback> {
+            let Some(input) = &prefilter_input else {
+                return Ok((None, None));
+            };
+            let Some(scalar_exec) = input.downcast_ref::<ScalarIndexExec>() else {
+                return Ok((Some(input.clone()), None));
+            };
+            if options.only_indexed_fragments
+                || options.overlay_block.is_some()
+                || scalar_exec.cost_gate().is_none()
+            {
+                return Ok((Some(input.clone()), None));
+            }
+            let mut scan_cols = options
+                .full_filter
+                .as_ref()
+                .map(|f| filter_read_columns(f, &options.projection))
+                .unwrap_or_default();
+            if scan_cols.is_empty() {
+                scan_cols = projected_column_names(&options.projection);
+            }
+            let count_gate = ScalarIndexCostGate::for_dataset(
+                &dataset,
+                &scan_cols,
+                Some(covered),
+                Some(covered),
+                true,
+                false,
+                1,
+                false,
+                false,
+            );
+            let gated_prefilter: Arc<dyn ExecutionPlan> =
+                Arc::new(scalar_exec.with_cost_gate(Some(count_gate)));
+            let fallback_scan =
+                build_scan_branch(filtered_read, options, covered, aggr_exprs.clone())?;
+            Ok((Some(gated_prefilter), Some(fallback_scan)))
+        };
+
     // Decide on the plan shape. Three cases:
     //
     // 1. No prefilter (no filter at all): single pushdown branch over every
@@ -279,12 +325,17 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         Some(coverage) if (&target_fragments - &coverage).is_empty() => {
             // Prefilter exists and the index covers every targeted fragment —
             // safe to push the whole count down.
-            let exec = CountFromMaskExec::try_new_restricted(
+            let (gated_prefilter, fallback_scan) =
+                build_count_prefilter_and_fallback(&target_fragments)?;
+            let mut exec = CountFromMaskExec::try_new_restricted(
                 dataset,
                 aggr_exprs.clone(),
-                prefilter_input,
+                gated_prefilter,
                 fragment_scope,
             )?;
+            if let Some(fallback) = fallback_scan {
+                exec = exec.with_replaced_fallback_scan(fallback)?;
+            }
             let schema = exec.schema();
             (Arc::new(exec), schema)
         }
@@ -295,12 +346,16 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
             if covered.is_empty() {
                 return Ok(None);
             }
-            let pushdown_exec = CountFromMaskExec::try_new_restricted(
+            let (gated_prefilter, fallback_scan) = build_count_prefilter_and_fallback(&covered)?;
+            let mut pushdown_exec = CountFromMaskExec::try_new_restricted(
                 dataset,
                 aggr_exprs.clone(),
-                prefilter_input,
+                gated_prefilter,
                 Some(covered),
             )?;
+            if let Some(fallback) = fallback_scan {
+                pushdown_exec = pushdown_exec.with_replaced_fallback_scan(fallback)?;
+            }
             let partial_state_schema = pushdown_exec.schema();
             let pushdown_branch: Arc<dyn ExecutionPlan> = Arc::new(pushdown_exec);
             // A fast search skips the fragments the index does not cover.
