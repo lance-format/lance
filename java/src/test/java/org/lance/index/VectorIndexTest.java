@@ -434,7 +434,7 @@ public class VectorIndexTest {
         List<String> errors =
             List.of(
                 "empty segment list",
-                "only supported for vector search",
+                "only supported for vector or full-text search",
                 "unknown index segments",
                 "search_effort");
         for (int i = 0; i < invalidOptions.size(); i++) {

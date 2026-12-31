@@ -725,6 +725,10 @@ pub struct FlatMatchQueryExec {
     /// Optional pre-resolved segment list. See
     /// [`MatchQueryExec::new_with_segments`].
     preset_segments: Option<Vec<IndexMetadata>>,
+    /// Optional selected segment used to load tokenizer metadata when
+    /// `preset_segments` is empty (e.g. explicit segment selection disjoint from
+    /// the fragment scope), avoiding disk reads against unselected segments.
+    tokenizer_segment: Option<IndexMetadata>,
     index_name: Option<String>,
     /// Explicit tokenizer override used instead of discovering an on-disk
     /// index on `dataset` (for example, an SSTable whose index is absent or
@@ -830,6 +834,7 @@ impl FlatMatchQueryExec {
             score_with_indexed_corpus_only: false,
             shared_scorer: None,
             preset_segments: None,
+            tokenizer_segment: None,
             index_name: None,
             tokenizer_params: None,
             document_granularity,
@@ -892,6 +897,7 @@ impl FlatMatchQueryExec {
             score_with_indexed_corpus_only: false,
             shared_scorer: None,
             preset_segments: Some(segments),
+            tokenizer_segment: None,
             index_name: None,
             tokenizer_params: None,
             candidate_filter: PreFilterSource::None,
@@ -916,6 +922,11 @@ impl FlatMatchQueryExec {
     pub fn with_prepared_query(mut self, prepared: Arc<PreparedBm25Query>) -> Self {
         self.prepared_query = Some(prepared);
         self.base_scorer = None;
+        self
+    }
+
+    pub(crate) fn with_tokenizer_segment(mut self, segment: IndexMetadata) -> Self {
+        self.tokenizer_segment = Some(segment);
         self
     }
 
@@ -965,6 +976,7 @@ impl FlatMatchQueryExec {
             score_with_indexed_corpus_only: self.score_with_indexed_corpus_only,
             shared_scorer: Some(scorer),
             preset_segments: self.preset_segments.clone(),
+            tokenizer_segment: self.tokenizer_segment.clone(),
             index_name: self.index_name.clone(),
             tokenizer_params: self.tokenizer_params.clone(),
             document_granularity: self.document_granularity,
@@ -1060,6 +1072,7 @@ impl FlatMatchQueryExec {
             score_with_indexed_corpus_only: self.score_with_indexed_corpus_only,
             shared_scorer: self.shared_scorer.clone(),
             preset_segments: self.preset_segments.clone(),
+            tokenizer_segment: self.tokenizer_segment.clone(),
             index_name: self.index_name.clone(),
             tokenizer_params: self.tokenizer_params.clone(),
             document_granularity: self.document_granularity,
@@ -1130,6 +1143,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
             score_with_indexed_corpus_only: self.score_with_indexed_corpus_only,
             shared_scorer: self.shared_scorer.clone(),
             preset_segments: self.preset_segments.clone(),
+            tokenizer_segment: self.tokenizer_segment.clone(),
             index_name: self.index_name.clone(),
             tokenizer_params: self.tokenizer_params.clone(),
             document_granularity: self.document_granularity,
@@ -1155,6 +1169,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let score_with_indexed_corpus_only = self.score_with_indexed_corpus_only;
         let shared_scorer_producer = self.shared_scorer.clone().map(SharedFtsScorerProducer::new);
         let preset_segments = self.preset_segments.clone();
+        let tokenizer_segment = self.tokenizer_segment.clone();
         let index_name = self.index_name.clone();
         let tokenizer_params = self.tokenizer_params.clone();
         let metrics = Arc::new(
@@ -1217,19 +1232,28 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         None => {
                             // A residual-only distributed scope must not implicitly
                             // open every committed segment. Read tokenizer metadata
-                            // from the pinned snapshot without constructing an index
-                            // or borrowing any of its document/term statistics.
+                            // from the pinned snapshot (or the explicitly selected
+                            // segment) without constructing an index or borrowing
+                            // any of its document/term statistics.
                             let resolved_params = match tokenizer_params {
                                 Some(params) => Some(params),
-                                None => {
-                                    load_fts_tokenizer_params(
-                                        &ds,
-                                        &column,
-                                        document_granularity,
-                                        index_name.as_deref(),
-                                    )
-                                    .await?
-                                }
+                                None => match tokenizer_segment {
+                                    Some(segment) => Some(
+                                        crate::index::scalar::inverted::load_segment_params(
+                                            &ds, &segment,
+                                        )
+                                        .await?,
+                                    ),
+                                    None => {
+                                        load_fts_tokenizer_params(
+                                            &ds,
+                                            &column,
+                                            document_granularity,
+                                            index_name.as_deref(),
+                                        )
+                                        .await?
+                                    }
+                                },
                             };
                             let (doc_tokenizer, mut query_tokenizer) = match resolved_params {
                                 Some(params) => {

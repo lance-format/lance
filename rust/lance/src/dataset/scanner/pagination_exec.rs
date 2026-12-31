@@ -1426,6 +1426,11 @@ impl Scanner {
         self.validate_options()?;
 
         // 2. Closed-world scope allowlist (ScanKeyset, OrderKeyset, FtsSearchAfter, VectorFrontier).
+        if self.index_segments.is_some() && self.full_text_query.is_some() {
+            return Err(unsupported(
+                "with_index_segments is not supported with FTS cursor pagination",
+            ));
+        }
         if self.nearest.is_some() {
             if self.full_text_query.is_some() {
                 return Err(unsupported(

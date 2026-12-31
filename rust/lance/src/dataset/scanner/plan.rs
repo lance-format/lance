@@ -1077,10 +1077,19 @@ impl Scanner {
             }
         }
 
-        if self.index_segments.is_some() && self.nearest.is_none() {
-            return Err(Error::not_supported(
-                "with_index_segments is only supported for vector search".to_string(),
-            ));
+        if self.index_segments.is_some() {
+            if self.nearest.is_none() && self.full_text_query.is_none() {
+                return Err(Error::not_supported(
+                    "with_index_segments is only supported for vector or full-text search"
+                        .to_string(),
+                ));
+            }
+            if self.full_text_query.is_some() && self.filter.query_filter.is_some() {
+                return Err(Error::not_supported(
+                    "with_index_segments cannot be combined with a query filter on full-text search"
+                        .to_string(),
+                ));
+            }
         }
 
         if self.physical_row_addr_prefilter.is_some() {

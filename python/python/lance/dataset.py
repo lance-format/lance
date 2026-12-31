@@ -1191,21 +1191,25 @@ class LanceDataset(pa.dataset.Dataset):
             order. Not supported with ``nearest`` (including MinHash),
             ``full_text_query`` or legacy storage.
         index_segments: iterable of str or uuid.UUID, default None
-            Restrict vector index search to these segment UUIDs. When omitted, Lance
-            selects a suitable logical index and its relevant segments automatically.
+            Restrict vector or full-text index search to these segment UUIDs. When
+            omitted, Lance selects a suitable logical index and its relevant segments
+            automatically. For full-text search, only the selected segments are opened
+            and BM25 scores are computed locally over those segments.
             With explicit ``fragments`` and ``fast_search=False``, fragments not
-            covered by the selected segments are searched with flat KNN, including
+            covered by the selected segments are searched with flat execution, including
             fragments covered only by an unselected segment. Without ``fragments``,
             indexed search searches only the selected segments and does not add
             appended unindexed fragments.
 
             The list must be nonempty. With index use enabled, UUIDs must identify
-            existing segments of one logical index on the query's vector column.
-            Query metric compatibility is checked when selected segments overlap
-            the fragment scope. With no overlap, ordinary search uses flat KNN with
-            the query metric, or the selected index's metric when unset, while fast
-            search returns no rows.
-            Only supported for vector search.
+            existing segments of one logical index on the query's target column.
+            For vector search, query metric compatibility is checked when selected
+            segments overlap the fragment scope. With no overlap, ordinary search uses
+            flat execution while fast search returns no rows.
+            Only supported for vector or full-text search. For full-text search,
+            segment selection is not supported with ``combined_fields`` queries,
+            query filters (``search_filter``), ``fts_global_statistics``,
+            ``total_hits``, or cursor pagination.
             With ``nearest["use_index"]=False``, a flat scan uses the fragment scope
             rather than segment selection.
         prefilter: bool, default False

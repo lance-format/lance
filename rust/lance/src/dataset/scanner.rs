@@ -634,6 +634,10 @@ pub struct Scanner {
     /// with the supplied tokenizer settings, keyed by resolved final field ID.
     flat_fts_params: Option<Arc<HashMap<i32, InvertedIndexParams>>>,
 
+    /// Cached FTS index resolution for explicit `index_segments` selection.
+    fts_segment_selection:
+        Arc<tokio::sync::OnceCell<crate::index::scalar::inverted::ResolvedFtsIndex>>,
+
     /// MinHash similarity search. The scan source is the index lookup and the
     /// output gains a `_distance` column.
     minhash_query: Option<MinHashQuery>,
@@ -729,7 +733,7 @@ pub struct Scanner {
     /// If set, scalar-index planning is restricted to this logical index and optional segment set.
     scalar_index_selection: Option<ScalarIndexSelection>,
 
-    /// If set, this scanner will only search the specified vector index segments.
+    /// If set, this scanner will only search the specified vector or full-text index segments.
     index_segments: Option<Vec<Uuid>>,
 
     /// Only search the data being indexed (weak consistency search).

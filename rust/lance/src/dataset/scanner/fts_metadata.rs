@@ -77,6 +77,7 @@ impl Scanner {
             || self.external_row_mask.is_some()
             || self.physical_row_addr_prefilter.is_some()
             || self.scalar_index_selection.is_some()
+            || self.fts_index_segments().is_some()
         {
             return Err(unsupported(
                 "total_hits requires an embedded row-level FTS scan with an optional scalar prefilter",

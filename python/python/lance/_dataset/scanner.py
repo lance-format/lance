@@ -1918,19 +1918,25 @@ class ScannerBuilder:
     def with_index_segments(
         self, index_segments: Optional[Iterable[Union[str, uuid.UUID]]]
     ) -> ScannerBuilder:
-        """Select vector index segments, or restore automatic selection with None.
+        """Select vector/FTS index segments, or restore automatic selection with None.
 
         With index use enabled, UUIDs must identify existing segments of one logical
-        index on the query's vector column. Metric compatibility is checked when
-        selected segments overlap the fragment scope. With no overlap, ordinary
-        search uses flat KNN with the query metric, or the selected index's metric
-        when unset, while fast search returns no rows.
+        index on the query's target column. For vector search, metric compatibility
+        is checked when selected segments overlap the fragment scope; with no overlap,
+        ordinary search uses flat KNN with the query metric, or the selected index's
+        metric when unset, while fast search returns no rows. For full-text search,
+        only the selected segments are opened and BM25 scores are computed locally over
+        those segments; ``combined_fields`` queries, query filters,
+        ``fts_global_statistics``, ``total_hits``, and cursor pagination are not
+        supported with segment selection.
         An empty iterable is invalid, and segment selection is only supported for
-        vector search.
-        With explicit fragments, uncovered fragments use flat KNN unless fast search
-        is enabled. Without fragments, indexed search searches only these segments.
+        vector or full-text search.
+        With explicit fragments, uncovered fragments use flat execution unless fast
+        search is enabled. Without fragments, indexed search searches only these
+        segments.
         This controls index use rather than flat scans with ``use_index=False``.
-        It can be called before or after :meth:`nearest` and :meth:`with_fragments`.
+        It can be called before or after :meth:`nearest`, :meth:`full_text_search`,
+        and :meth:`with_fragments`.
         See :meth:`LanceDataset.scanner` for a mixed-search example.
         """
         self._index_segments = _normalize_index_segment_ids(index_segments)

@@ -237,9 +237,10 @@ public class ScanOptions {
    * Constructor for LanceScanOptions.
    *
    * @param fragmentIds the id of the fragments to scan
-   * @param indexSegments (Optional) Vector index segment UUIDs to restrict the search to. Only
-   *     valid for nearest-neighbor search. Empty list is rejected by the engine. When combined with
-   *     {@code fragmentIds}, fragments outside the selected segments still fall back to flat KNN.
+   * @param indexSegments (Optional) Vector or full-text index segment UUIDs to restrict the search
+   *     to. Only valid for nearest-neighbor or full-text search. Empty list is rejected by the
+   *     engine. When combined with {@code fragmentIds}, fragments outside the selected segments
+   *     still fall back to flat execution.
    * @param batchSize Maximum row number of each returned ArrowRecordBatch. Optional, use
    *     Optional.empty() if unspecified.
    * @param columns (Optional) Projected columns. Optional.empty() for scanning all columns.
@@ -959,12 +960,13 @@ public class ScanOptions {
     }
 
     /**
-     * Restrict vector search to the specified index segment UUIDs from a single logical index.
+     * Restrict vector or full-text search to the specified index segment UUIDs from a single
+     * logical index.
      *
      * <p>By default, no segment restriction is applied. The engine rejects empty lists, unknown
-     * segments, and use without a nearest-neighbor query. When {@link #fragmentIds(List)} is also
-     * set, selected fragments outside these segments are searched with flat KNN; otherwise,
-     * fragments outside the selected segments are excluded.
+     * segments, and use without a nearest-neighbor or full-text query. When {@link
+     * #fragmentIds(List)} is also set, selected fragments outside these segments are searched with
+     * flat execution; otherwise, fragments outside the selected segments are excluded.
      *
      * <pre>{@code
      * ScanOptions options = new ScanOptions.Builder()

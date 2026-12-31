@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use lance_index::IndexCriteria;
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsQuery, fill_fts_query_column};
-use lance_table::format::IndexMetadata;
+use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
+use uuid::Uuid;
 
 use super::Scanner;
 use super::fts::phrase_needs_positions;
 use crate::index::DatasetIndexExt;
+use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar::inverted::{
     ResolvedFtsIndex, fts_index_fragment_bitmap, load_segments, resolve_fts_field,
-    resolve_named_fts_index,
+    resolve_named_fts_index, resolve_selected_fts_index,
 };
 use crate::{Error, Result};
 
@@ -61,6 +64,7 @@ impl Scanner {
             name: index_name,
             resolved: OnceCell::new(),
         }));
+        self.fts_segment_selection = Arc::new(OnceCell::new());
         Ok(self)
     }
 
@@ -68,6 +72,14 @@ impl Scanner {
         self.fts_index_selection
             .as_ref()
             .map(|selection| selection.name.as_str())
+    }
+
+    pub(super) fn fts_index_segments(&self) -> Option<&[Uuid]> {
+        if self.full_text_query.is_some() && self.nearest.is_none() {
+            self.index_segments.as_deref()
+        } else {
+            None
+        }
     }
 
     pub(super) async fn named_fts_index(&self) -> Result<Option<&ResolvedFtsIndex>> {
@@ -103,6 +115,19 @@ impl Scanner {
         Ok(flat_fts_params.get(&field.final_field_id))
     }
 
+    pub(super) async fn selected_fts_index(&self) -> Result<Option<&ResolvedFtsIndex>> {
+        if let Some(segment_uuids) = self.fts_index_segments() {
+            return self
+                .fts_segment_selection
+                .get_or_try_init(|| {
+                    resolve_selected_fts_index(&self.dataset, segment_uuids, self.fts_index_name())
+                })
+                .await
+                .map(Some);
+        }
+        self.named_fts_index().await
+    }
+
     pub(super) async fn fts_index_metadata(
         &self,
         column: &str,
@@ -110,6 +135,14 @@ impl Scanner {
     ) -> Result<Option<IndexMetadata>> {
         if self.flat_fts_params_for(column)?.is_some() {
             return Ok(None);
+        }
+        if self.fts_index_segments().is_some() {
+            let Some(index) = self.selected_fts_index().await? else {
+                return Ok(None);
+            };
+            index.validate_target(&self.dataset, column, document_granularity)?;
+            let active = self.retain_relevant_index_segments(index.segments.to_vec());
+            return Ok(active.into_iter().next());
         }
         if let Some(index) = self.named_fts_index().await? {
             index.validate_target(&self.dataset, column, document_granularity)?;
@@ -133,11 +166,69 @@ impl Scanner {
         if self.flat_fts_params_for(column)?.is_some() {
             return Ok(None);
         }
+        if self.fts_index_segments().is_some() {
+            let Some(index) = self.selected_fts_index().await? else {
+                return Ok(None);
+            };
+            index.validate_target(&self.dataset, column, document_granularity)?;
+            let active = self.retain_relevant_index_segments(index.segments.to_vec());
+            return Ok((!active.is_empty()).then_some(active));
+        }
         if let Some(index) = self.named_fts_index().await? {
             index.validate_target(&self.dataset, column, document_granularity)?;
             return Ok(Some(index.segments.to_vec()));
         }
         load_segments(&self.dataset, column, document_granularity).await
+    }
+
+    pub(super) async fn fts_unindexed_fragments(
+        &self,
+        index_name: &str,
+        column: &str,
+        document_granularity: DocumentGranularity,
+    ) -> Result<Vec<Fragment>> {
+        if self.fts_index_segments().is_some() {
+            let Some(target_fragments) = &self.fragments else {
+                // Explicit segment selection without a fragment scope searches only
+                // the selected segments; appended unindexed fragments are excluded.
+                return Ok(Vec::new());
+            };
+            let covered = self
+                .fts_fragment_bitmap(column, document_granularity)
+                .await?
+                .unwrap_or_default();
+            return Ok(target_fragments
+                .iter()
+                .filter(|fragment| !covered.contains(fragment.id as u32))
+                .cloned()
+                .collect());
+        }
+        self.dataset.unindexed_fragments(index_name).await
+    }
+
+    pub(super) async fn fts_overlay_scope<'a>(
+        &self,
+        column: &str,
+        document_granularity: DocumentGranularity,
+        default_scope: &'a [Fragment],
+    ) -> Result<Cow<'a, [Fragment]>> {
+        if self.fts_index_segments().is_some() && self.fragments.is_none() {
+            // `None` here only happens for legacy segments lacking `fragment_bitmap`,
+            // in which case overlay detection must conservatively inspect `default_scope`.
+            let Some(covered) = self
+                .fts_fragment_bitmap(column, document_granularity)
+                .await?
+            else {
+                return Ok(Cow::Borrowed(default_scope));
+            };
+            let scoped = default_scope
+                .iter()
+                .filter(|fragment| covered.contains(fragment.id as u32))
+                .cloned()
+                .collect();
+            return Ok(Cow::Owned(scoped));
+        }
+        Ok(Cow::Borrowed(default_scope))
     }
 
     pub(super) async fn fts_fragment_bitmap(
@@ -148,11 +239,11 @@ impl Scanner {
         if self.flat_fts_params_for(column)?.is_some() {
             return Ok(None);
         }
-        if self.fts_index_selection.is_none() {
+        if self.fts_index_selection.is_none() && self.fts_index_segments().is_none() {
             return fts_index_fragment_bitmap(&self.dataset, column, document_granularity).await;
         }
         let Some(segments) = self.fts_segments(column, document_granularity).await? else {
-            return Ok(None);
+            return Ok(self.fts_index_segments().map(|_| RoaringBitmap::new()));
         };
         Ok(segments
             .iter()
@@ -239,6 +330,12 @@ impl Scanner {
                 }
             }
             FtsQuery::CombinedFields(query) => {
+                if self.fts_index_segments().is_some() {
+                    return Err(Error::not_supported(
+                        "with_index_segments is not supported for combined_fields queries"
+                            .to_string(),
+                    ));
+                }
                 if query.column_names().len() != 1 {
                     return Err(Error::invalid_input(format!(
                         "FTS index '{}' requires one field, but combined_fields targets {} fields",

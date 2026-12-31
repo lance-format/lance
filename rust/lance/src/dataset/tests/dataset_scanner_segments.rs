@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::Int32Type;
@@ -20,7 +21,8 @@ use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeParameters};
 use lance_index::scalar::inverted::query::{
-    BooleanQuery, FtsQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
+    BooleanQuery, CombinedFieldsQuery, FtsQuery, MatchQuery, MultiMatchQuery, Occur, Operator,
+    PhraseQuery,
 };
 use lance_index::scalar::inverted::{DocumentGranularity, SCORE_COL};
 use lance_index::scalar::{
@@ -46,7 +48,10 @@ use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::scanner::test_dataset::{
     TestVectorDataset, assert_query_index_field, batch_knn_two_queries,
 };
-use crate::dataset::scanner::{QueryFilter, RowAddrMask, RowAddrTreeMap, Scanner};
+use crate::dataset::scanner::{
+    MetadataExecutionError, MetadataRequest, PageRequest, PaginationError, QueryFilter,
+    RowAddrMask, RowAddrTreeMap, Scanner, TrackTotalHits,
+};
 use crate::dataset::tests::dataset_index::create_fragmented_fts_index_with_groups;
 use crate::dataset::tests::dataset_overlay_index_masking::commit_overlay;
 use crate::dataset::{Dataset, WriteParams};
@@ -1424,7 +1429,7 @@ async fn test_with_index_segments_rejected_for_non_vector_query(#[case] has_frag
     assert!(matches!(err, Error::NotSupported { .. }));
     assert!(
         err.to_string()
-            .contains("with_index_segments is only supported for vector search"),
+            .contains("with_index_segments is only supported for vector or full-text search"),
         "unexpected error: {err}"
     );
 }
@@ -2717,4 +2722,352 @@ async fn test_vector_search_refuses_segments_with_different_contracts(
         .with_index_segments(vec![first])
         .unwrap();
     assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 5);
+}
+
+#[tokio::test]
+async fn test_fts_with_index_segments_and_unsupported_combinations() {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        (
+            "text",
+            Utf8,
+            [
+                Some("rust lance engine"),
+                Some("python lance client"),
+                None,
+                Some("rust vector search"),
+                Some("python vector engine"),
+                Some(""),
+                Some("rust lance phrase test"),
+                Some("python lance phrase test"),
+                None
+            ]
+        ),
+        (
+            "title",
+            Utf8,
+            [
+                Some("alpha"),
+                Some("beta"),
+                Some("gamma"),
+                Some("alpha"),
+                Some("beta"),
+                Some("gamma"),
+                Some("alpha"),
+                Some("beta"),
+                Some("gamma")
+            ]
+        )
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://fts_index_segments",
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 3);
+
+    create_fragmented_fts_index_with_groups(
+        &mut dataset,
+        "text",
+        true,
+        vec![vec![0], vec![1], vec![2]],
+    )
+    .await;
+    dataset
+        .create_index(
+            &["title"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let text_field_id = dataset.schema().field("text").unwrap().id;
+    let indices = dataset.load_indices().await.unwrap();
+    let mut seg_by_frag = HashMap::new();
+    for idx in indices
+        .iter()
+        .filter(|idx| idx.fields == vec![text_field_id])
+    {
+        let bitmap = idx.fragment_bitmap.as_ref().unwrap();
+        assert_eq!(bitmap.len(), 1);
+        seg_by_frag.insert(bitmap.iter().next().unwrap(), idx.uuid);
+    }
+    assert_eq!(seg_by_frag.len(), 3);
+    let (seg0, seg2) = (seg_by_frag[&0], seg_by_frag[&2]);
+
+    // 1. MatchQuery on single segment and subset
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("lance".to_string()).with_column(Some("text".to_string())),
+        )))
+        .unwrap()
+        .with_index_segments(vec![seg0])
+        .unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    let mut ids: Vec<i32> = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![0, 1]);
+
+    // 2. PhraseQuery on selected segment
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Phrase(
+            PhraseQuery::new("lance phrase".to_string()).with_column(Some("text".to_string())),
+        )))
+        .unwrap()
+        .with_index_segments(vec![seg2])
+        .unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    let mut ids: Vec<i32> = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![6, 7]);
+
+    // 3. BooleanQuery on multi-segment subset
+    let bool_query = BooleanQuery::new(vec![
+        (
+            Occur::Must,
+            FtsQuery::Match(
+                MatchQuery::new("rust".to_string()).with_column(Some("text".to_string())),
+            ),
+        ),
+        (
+            Occur::Must,
+            FtsQuery::Match(
+                MatchQuery::new("lance".to_string()).with_column(Some("text".to_string())),
+            ),
+        ),
+    ]);
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Boolean(
+            bool_query,
+        )))
+        .unwrap()
+        .with_index_segments(vec![seg0, seg2])
+        .unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    let mut ids: Vec<i32> = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![0, 6]);
+
+    // 4. Unsupported: fts_global_statistics
+    let mut scanner = dataset.scan();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("lance".to_string()).with_column(Some("text".to_string())),
+        )))
+        .unwrap()
+        .with_index_segments(vec![seg0])
+        .unwrap();
+    let err = scanner.fts_global_statistics().await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotSupported { .. }),
+        "expected NotSupported, got {err:?}"
+    );
+    assert!(err.to_string().contains("fts_global_statistics"), "{err}");
+
+    // 5. Unsupported: combined_fields
+    let mut scanner = dataset.scan();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::CombinedFields(
+            CombinedFieldsQuery::try_new(
+                "rust".to_string(),
+                vec!["text".to_string(), "title".to_string()],
+            )
+            .unwrap(),
+        )))
+        .unwrap()
+        .with_index_segments(vec![seg0])
+        .unwrap();
+    let err = scanner.try_into_batch().await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotSupported { .. }),
+        "expected NotSupported, got {err:?}"
+    );
+    assert!(err.to_string().contains("combined_fields"), "{err}");
+
+    // 6. Unsupported: query_filter combined with full_text_search + with_index_segments
+    let mut scanner = dataset.scan();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("lance".to_string()).with_column(Some("text".to_string())),
+        )))
+        .unwrap()
+        .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+            FtsQuery::Match(
+                MatchQuery::new("alpha".to_string()).with_column(Some("title".to_string())),
+            ),
+        )))
+        .unwrap()
+        .with_index_segments(vec![seg0])
+        .unwrap();
+    let err = scanner.try_into_batch().await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotSupported { .. }),
+        "expected NotSupported, got {err:?}"
+    );
+    assert!(err.to_string().contains("query filter"), "{err}");
+
+    // 7. Unsupported: total_hits
+    let mut scanner = dataset.scan();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("lance".to_string()).with_column(Some("text".to_string())),
+        )))
+        .unwrap()
+        .with_index_segments(vec![seg0])
+        .unwrap();
+    let err = scanner
+        .try_into_stream_with_metadata(
+            MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+        )
+        .await
+        .err()
+        .expect("expected total_hits to fail with with_index_segments");
+    assert!(
+        matches!(err, MetadataExecutionError::UnsupportedMetadata(_)),
+        "expected UnsupportedMetadata, got {err:?}"
+    );
+
+    // 8. Unsupported: cursor pagination
+    let mut scanner = dataset.scan();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("lance".to_string()).with_column(Some("text".to_string())),
+        )))
+        .unwrap()
+        .with_index_segments(vec![seg0])
+        .unwrap()
+        .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+    let err = scanner
+        .try_into_stream_with_metadata(MetadataRequest::new())
+        .await
+        .err()
+        .expect("expected paginate to fail with with_index_segments");
+    assert!(
+        matches!(
+            err,
+            MetadataExecutionError::Pagination(PaginationError::Unsupported { .. })
+        ),
+        "expected PaginationError::Unsupported, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_fts_index_segments_disjoint_prefix_scope_and_fuzzy_prefilter_independence() {
+    // 1. Disjoint fragment + segment selection must keep prefix/fuzzy vocabulary
+    // confined to the requested fragment instead of widening to the full table.
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2]),
+        ("text", Utf8, ["banana", "apple", "apricot"])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    create_fragmented_fts_index_with_groups(
+        &mut dataset,
+        "text",
+        true,
+        vec![vec![0], vec![1], vec![2]],
+    )
+    .await;
+    let segments = dataset.load_indices().await.unwrap();
+    let seg0 = segments
+        .iter()
+        .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(0))
+        .unwrap()
+        .uuid;
+    let mut scan = dataset.scan();
+    scan.with_fragments(vec![dataset.fragments()[2].clone()])
+        .with_index_segments(vec![seg0])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("ap".to_string())
+                .with_column(Some("text".to_string()))
+                .with_last_as_prefix(true)
+                .with_max_expansions(1),
+        )))
+        .unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        result["id"].as_primitive::<Int32Type>().values().to_vec(),
+        vec![2]
+    );
+
+    // 2. Under explicit segment selection + residual fragments, SQL prefilters
+    // must apply at emission and never change the capped fuzzy vocabulary.
+    let fuzzy_batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("text", Utf8, ["banana", "banana", "aapa", "abpa"])
+    )
+    .unwrap();
+    let mut fuzzy_ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(fuzzy_batch.clone())], fuzzy_batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    create_fragmented_fts_index_with_groups(&mut fuzzy_ds, "text", true, vec![vec![0], vec![1]])
+        .await;
+    let fuzzy_indices = fuzzy_ds.load_indices().await.unwrap();
+    let fuzzy_seg0 = fuzzy_indices
+        .iter()
+        .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(0))
+        .unwrap()
+        .uuid;
+    let mut fuzzy_scan = fuzzy_ds.scan();
+    fuzzy_scan
+        .with_fragments(fuzzy_ds.fragments().to_vec())
+        .with_index_segments(vec![fuzzy_seg0])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("alpa".to_string())
+                .with_column(Some("text".to_string()))
+                .with_fuzziness(Some(1))
+                .with_max_expansions(1),
+        )))
+        .unwrap();
+    let unfiltered = fuzzy_scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        unfiltered["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .to_vec(),
+        vec![2]
+    );
+    fuzzy_scan.prefilter(true).filter("id = 3").unwrap();
+    let filtered = fuzzy_scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        filtered.num_rows(),
+        0,
+        "filter must not change expanded vocabulary: {filtered:?}"
+    );
 }
