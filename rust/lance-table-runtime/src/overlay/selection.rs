@@ -130,6 +130,16 @@ impl OverlayReadSelection {
         }
     }
 
+    /// The number of ranges the selection reads: one for a range, one per
+    /// offset for a take.
+    pub(super) fn num_ranges(&self) -> usize {
+        match &self.selection {
+            Selection::Range(_) => 1,
+            Selection::Ranges { ranges, .. } => ranges.len(),
+            Selection::Indices(indices, _) => indices.len(),
+        }
+    }
+
     /// The physical rows of the selected rows `rows` of an ascending
     /// selection, as ascending ranges. Empty for a take.
     pub(super) fn frag_ranges(&self, rows: Range<usize>) -> Vec<Range<u32>> {

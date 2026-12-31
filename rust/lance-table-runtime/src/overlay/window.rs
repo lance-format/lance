@@ -11,6 +11,11 @@
 //! its own rows and takes its cells as a slice of its windows' values, so it
 //! assembles exactly what the per-batch read would.
 //!
+//! Routing a window costs work per range of the read and overlay, so only a
+//! read whose ranges average [`MIN_WINDOW_ROWS_PER_RANGE`] rows is read per
+//! window. A read of short ranges, such as the rows a filter rechecks, keeps the
+//! per-batch reads, whose routing costs work per row instead.
+//!
 //! A window holds at most [`window_bytes`] of decoded values, or one batch's,
 //! and is freed when the last batch using it has merged. The batches of a read
 //! in flight hold their own values plus those of at most two windows: with `N`
@@ -44,6 +49,11 @@ const MIN_WINDOW_BYTES: u64 = 8 << 20;
 const WINDOW_BYTES_PER_OVERLAY: u64 = 1 << 20;
 /// Decoded bytes assumed per cell of a variable-width overlay of unknown size.
 const UNKNOWN_CELL_BYTES: u64 = 1024;
+/// The rows a read's ranges must average for its overlay values to be read per
+/// window: a scan has one range per fragment, and 1% of rows deleted at random
+/// leaves ranges of about 100 rows, while a filter's recheck of overlaid rows
+/// reads ranges of a few rows.
+const MIN_WINDOW_ROWS_PER_RANGE: usize = 64;
 
 /// The decoded values a window may hold when it reads `overlays` overlays,
 /// at most a quarter of an I/O buffer of `io_buffer_bytes` (0: unbounded).
@@ -133,14 +143,21 @@ pub struct OverlayWindows {
 }
 
 impl OverlayWindows {
-    /// Windows for a read of ascending rows, or `None` when no field can be
-    /// read per window: a `take`, or overlays whose readers cannot bypass
-    /// back-pressure, or values that would share their window's buffers.
+    /// Windows for a read of ascending rows in ranges of at least
+    /// [`MIN_WINDOW_ROWS_PER_RANGE`] rows on average, or `None` when no field
+    /// can be read per window: a `take`, a read of short ranges, overlays whose
+    /// readers cannot bypass back-pressure, or values that would share their
+    /// window's buffers.
     pub(crate) fn try_new(
         selection: Arc<OverlayReadSelection>,
         plans: Arc<Vec<LoadedAtomicField>>,
     ) -> Option<Self> {
-        if !selection.is_ascending() {
+        if !selection.is_ascending()
+            || selection.num_rows()
+                < selection
+                    .num_ranges()
+                    .saturating_mul(MIN_WINDOW_ROWS_PER_RANGE)
+        {
             return None;
         }
         let mut fields = Vec::new();

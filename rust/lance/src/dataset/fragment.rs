@@ -3109,6 +3109,84 @@ pub(crate) mod tests {
             );
         }
 
+        /// A read of short ranges, such as the rows a filter rechecks, reads each
+        /// batch's overlay values on its own: routing a window costs work per
+        /// range and overlay. A read of long ranges still reads per window.
+        #[rstest]
+        #[case::short_ranges(1, 1)]
+        #[case::long_ranges(90, 10)]
+        #[tokio::test]
+        async fn test_only_long_ranges_read_overlay_values_per_window(
+            #[case] run: u32,
+            #[case] gap: u32,
+        ) {
+            const N: u32 = 12_800;
+            const OVERLAYS: u32 = 4;
+            let mut dataset = create_vector_dataset(N, 4).await;
+            for k in 0..OVERLAYS {
+                let covered = (k..N).step_by(3 + 2 * k as usize).collect::<Vec<_>>();
+                dataset = commit_overlay(
+                    dataset,
+                    &format!("ov{k}"),
+                    0,
+                    &[1],
+                    OverlayCoverage::dense(bitmap(covered.iter().copied())),
+                    vec![vectors(&covered, 4, 0.5 + k as f32)],
+                    LanceFileVersion::V2_1,
+                )
+                .await;
+            }
+            let ranges = (0..N)
+                .step_by((run + gap) as usize)
+                .map(|start| start as u64..(start + run).min(N) as u64)
+                .take_while(|range| range.end - range.start == run as u64)
+                .take(6_400 / run as usize)
+                .collect::<Vec<_>>();
+            let rows = ranges
+                .iter()
+                .flat_map(|range| range.start as u32..range.end as u32)
+                .collect::<Vec<_>>();
+            let store = dataset.table_state.object_store.clone();
+            let reader = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(
+                    &dataset.schema().project_by_ids(&[1], true),
+                    FragReadConfig::default(),
+                )
+                .await
+                .unwrap();
+            let stream = reader.read_ranges(ranges.into(), 100).await.unwrap();
+            // The overlay files were opened above: count only their value reads.
+            store.io_stats_incremental();
+            let batches = stream.buffered(4).try_collect::<Vec<_>>().await.unwrap();
+            let overlay_reads = store
+                .io_stats_incremental()
+                .requests
+                .iter()
+                .filter(|request| {
+                    request
+                        .path
+                        .filename()
+                        .is_some_and(|name| name.starts_with("ov"))
+                })
+                .count();
+
+            assert_eq!(batches.len(), rows.len().div_ceil(100));
+            let scanned =
+                arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+            assert_eq!(scanned, reader.take_as_batch(&rows, None).await.unwrap());
+            // Per window: 7 windows of 1, 2, 4, ... batches, at most two reads each
+            // per overlay; per batch: one read per batch and overlay.
+            let windowed = overlay_reads <= 14 * OVERLAYS as usize;
+            assert_eq!(
+                windowed,
+                run >= 64,
+                "{overlay_reads} overlay reads for {} batches of ranges of {run} rows",
+                batches.len()
+            );
+        }
+
         /// Reading values per window returns what the per-batch reads of a take
         /// return: the newest overlay wins, deleted rows drop out, struct validity
         /// comes from the newest overlay of any child, and a column whose base read
