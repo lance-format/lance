@@ -57,7 +57,7 @@ use crate::{
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Column as DFColumn, TableReference};
+use datafusion::common::{Column as DFColumn, Statistics, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::{
     catalog::{Session, TableProvider, streaming::StreamingTable},
@@ -65,7 +65,8 @@ use datafusion::{
     logical_expr::{self, Expr, JoinType, TableType},
     physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+        ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+        SendableRecordBatchStream, StatisticsArgs,
         joins::{HashJoinExec, PartitionMode, SortMergeJoinExec},
         stream::RecordBatchStreamAdapter,
         streaming::PartitionStream,
@@ -1038,58 +1039,127 @@ impl PartitionStream for DeduplicatingSourcePartitionStream {
     }
 }
 
-/// The source schema plus one validating stream per input partition.
-pub(super) type ValidatedRowIdPartitions = (Arc<Schema>, Vec<Arc<dyn PartitionStream>>);
-
 /// Reject `_rowid` join keys with null values before the join.
 ///
 /// `_rowid` is nullable in Lance's own `with_row_id()` output because its
 /// validity bitmap doubles as a selection vector, so the source schema cannot
 /// express this constraint. A null key never matches a target row and would be
 /// silently skipped by the join, hiding a caller mistake.
+///
+/// The source is wrapped rather than replaced with a streaming table: the
+/// merge sizes materialized sources from `MemTable` and uses the scan's
+/// statistics to choose the hash-join build side. Both must survive validation.
 #[derive(Debug)]
-pub(super) struct RowIdValidatingPartitionStream {
-    input: Arc<dyn ExecutionPlan>,
-    schema: Arc<Schema>,
-    row_id_col: usize,
-    partition: usize,
+pub(super) struct RowIdValidatingProvider {
+    pub(super) provider: Arc<dyn TableProvider>,
 }
 
-impl RowIdValidatingPartitionStream {
-    /// One stream per input partition, so validating the key does not collapse
-    /// the source's parallelism before the join.
-    pub(super) fn partitions(input: Arc<dyn ExecutionPlan>) -> Result<ValidatedRowIdPartitions> {
-        let schema = input.schema();
-        let row_id_col = schema.index_of(ROW_ID).map_err(|_| {
-            Error::invalid_input(format!(
+impl RowIdValidatingProvider {
+    pub(super) fn new(provider: Arc<dyn TableProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+#[async_trait]
+impl TableProvider for RowIdValidatingProvider {
+    fn schema(&self) -> Arc<Schema> {
+        self.provider.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.provider.table_type()
+    }
+
+    fn statistics(&self) -> Option<Statistics> {
+        self.provider.statistics()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let input = self
+            .provider
+            .scan(state, projection, filters, limit)
+            .await?;
+        let row_id_col = input.schema().index_of(ROW_ID).map_err(|_| {
+            DataFusionError::External(Box::new(Error::invalid_input(format!(
                 "Merge insert source is missing the '{ROW_ID}' join key"
-            ))
+            ))))
         })?;
-        let partition_count = input.properties().output_partitioning().partition_count();
-        let partitions = (0..partition_count)
-            .map(|partition| {
-                Arc::new(Self {
-                    input: input.clone(),
-                    schema: schema.clone(),
-                    row_id_col,
-                    partition,
-                }) as Arc<dyn PartitionStream>
-            })
-            .collect();
-        Ok((schema, partitions))
+        Ok(Arc::new(RowIdValidatingExec::new(input, row_id_col)))
     }
 }
 
-impl PartitionStream for RowIdValidatingPartitionStream {
-    fn schema(&self) -> &Arc<Schema> {
-        &self.schema
+/// Checks every batch of every partition without changing the source's
+/// partitioning, ordering or statistics as seen by the physical optimizer.
+#[derive(Debug)]
+struct RowIdValidatingExec {
+    input: Arc<dyn ExecutionPlan>,
+    properties: Arc<PlanProperties>,
+    row_id_col: usize,
+}
+
+impl RowIdValidatingExec {
+    fn new(input: Arc<dyn ExecutionPlan>, row_id_col: usize) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(input.schema()),
+            input.properties().output_partitioning().clone(),
+            input.properties().emission_type,
+            input.properties().boundedness,
+        ));
+        Self {
+            input,
+            properties,
+            row_id_col,
+        }
+    }
+}
+
+impl DisplayAs for RowIdValidatingExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "RowIdValidatingExec")
+    }
+}
+
+impl ExecutionPlan for RowIdValidatingExec {
+    fn name(&self) -> &str {
+        "RowIdValidatingExec"
     }
 
-    fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::common::Result<TreeNodeRecursion>,
+    ) -> datafusion::common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self::new(children[0].clone(), self.row_id_col)))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        let input = self.input.execute(partition, context)?;
         let row_id_col = self.row_id_col;
-        let batch_stream =
-            stream::iter([self.input.execute(self.partition, context)]).try_flatten();
-        let validated = batch_stream.map(move |batch| {
+        let validated = input.map(move |batch| {
             let batch = batch?;
             let null_count = batch.column(row_id_col).null_count();
             if null_count > 0 {
@@ -1101,11 +1171,26 @@ impl PartitionStream for RowIdValidatingPartitionStream {
             }
             Ok(batch)
         });
-
-        Box::pin(RecordBatchStreamAdapter::new(
-            self.schema.clone(),
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.input.schema(),
             validated,
-        ))
+        )))
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> datafusion::common::Result<Arc<Statistics>> {
+        Ok(input_stats[0].clone())
     }
 }
 

@@ -19,7 +19,7 @@ use super::update_fragments::PartialStruct;
 use super::{
     DeduplicatingSourcePartitionStream, INDEXED_JOIN_BATCH_ROWS, MERGE_ACTION_COLUMN,
     MERGE_SOURCE_SENTINEL, MergeInsertAnalysis, MergeInsertBudget, MergeInsertJob,
-    MergeInsertWriteMode, MergeInsertWriteStrategy, MergeStats, RowIdValidatingPartitionStream,
+    MergeInsertWriteMode, MergeInsertWriteStrategy, MergeStats, RowIdValidatingProvider,
     SourceDedupeBehavior, UncommittedMergeInsert, WhenMatched, WhenNotMatchedBySource,
     add_skipped_duplicates_atomic, canonical_source_schema, collect_merge_joins,
     created_blob_payloads, extract_normalized_join_key, fill_missing_target_columns, logical_plan,
@@ -1459,14 +1459,10 @@ impl MergeInsertJob {
         // the join fixes the winner at that contract boundary.
         // `_rowid` is nullable in Lance's own with_row_id() output, so null
         // keys must be rejected from the source batches rather than from the
-        // schema. Wrap the provider before either the deduplication or the join
-        // reads it.
+        // schema. Wrapping the provider (instead of replacing it) keeps its
+        // materialized size and scan statistics for build-side selection.
         let provider = if route::is_row_id_key(&self.params.on) {
-            let source_plan = provider
-                .scan(&source_budget.session_ctx.state(), None, &[], None)
-                .await?;
-            let (schema, partitions) = RowIdValidatingPartitionStream::partitions(source_plan)?;
-            Arc::new(StreamingTable::try_new(schema, partitions)?) as Arc<dyn TableProvider>
+            Arc::new(RowIdValidatingProvider::new(provider)) as Arc<dyn TableProvider>
         } else {
             provider
         };
@@ -1942,6 +1938,16 @@ impl MergeInsertJob {
         Ok(output)
     }
 
+    /// Whether the source is a merge-owned stream, including one wrapped for
+    /// `_rowid` null-key validation. Probing such a source reads it through the
+    /// validating scan, so the probed rows are already checked.
+    fn is_streaming_provider(provider: &Arc<dyn TableProvider>) -> bool {
+        provider.is::<StreamingTable>()
+            || provider
+                .downcast_ref::<RowIdValidatingProvider>()
+                .is_some_and(|validating| validating.provider.is::<StreamingTable>())
+    }
+
     /// Inspect only merge-owned streams on the full-table path. EOF lets the
     /// optimizer compare actual source statistics with those of the target.
     ///
@@ -1958,7 +1964,7 @@ impl MergeInsertJob {
         if !matches!(
             source_mode,
             SourceProviderMode::OneShot | SourceProviderMode::RetryReplay
-        ) || !provider.is::<StreamingTable>()
+        ) || !Self::is_streaming_provider(provider)
             || self.params.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen
             || !self
                 .params
@@ -3581,7 +3587,12 @@ fn projected_scan_schema(
 /// its end. Any other provider counts as unknown, because sizing it would scan
 /// it, and a provider need not return the same rows to a second scan.
 async fn in_memory_build_bytes(source: &Arc<dyn TableProvider>) -> Option<u64> {
-    let table = source.downcast_ref::<MemTable>()?;
+    // Null-key validation wraps the provider without materializing it, so the
+    // wrapped source is just as rescan-able and just as sizeable as the original.
+    let sized = source
+        .downcast_ref::<RowIdValidatingProvider>()
+        .map_or(source, |validating| &validating.provider);
+    let table = sized.downcast_ref::<MemTable>()?;
     let (mut rows, mut data_bytes) = (0u64, 0u64);
     for partition in &table.batches {
         for batch in partition.read().await.iter() {
