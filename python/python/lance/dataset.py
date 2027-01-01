@@ -1531,7 +1531,25 @@ class LanceDataset(pa.dataset.Dataset):
     @property
     def lance_schema(self) -> "LanceSchema":
         """
-        The LanceSchema for this dataset
+        The Lance schema for this dataset, including field IDs.
+
+        Use a dotted path to look up a nested field. Renaming a field preserves
+        its ID within the dataset. A missing path returns ``None``.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> data = pa.table({"s": [{"a": 1}]})
+        >>> ds = lance.write_dataset(data, "memory://field_ids")
+        >>> field = ds.lance_schema.field("s.a")
+        >>> field.to_arrow().name
+        'a'
+        >>> ds.alter_columns({"path": "s.a", "name": "b"})
+        >>> ds.lance_schema.field("s.b").id() == field.id()
+        True
+        >>> ds.lance_schema.field("s.a") is None
+        True
         """
         return self._ds.lance_schema
 
