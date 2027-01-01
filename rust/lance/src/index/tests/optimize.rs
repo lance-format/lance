@@ -1036,6 +1036,8 @@ async fn test_optimize_empty_code_fts_index_preserves_params(#[case] block_size:
 
 #[rstest]
 #[case::btree(IndexType::BTree, "id", "page_lookup.lance", false, false)]
+#[case::btree_second(IndexType::BTree, "id", "page_lookup.lance", false, true)]
+#[case::bitmap_second(IndexType::Bitmap, "id", BITMAP_LOOKUP_NAME, false, true)]
 #[case::fts(IndexType::Inverted, "text", "tokens.lance", false, false)]
 #[case::fts_036(IndexType::Inverted, "text", "tokens.lance", true, false)]
 #[case::fts_streamed(IndexType::Inverted, "text", "tokens.lance", false, true)]
@@ -1060,6 +1062,7 @@ async fn test_optimize_reports_segment_open_errors(
         .unwrap();
     let params: Box<dyn IndexParams> = match index_type {
         IndexType::BTree => Box::new(ScalarIndexParams::for_builtin(BuiltinIndexType::BTree)),
+        IndexType::Bitmap => Box::new(ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap)),
         IndexType::Inverted => Box::new(InvertedIndexParams::default()),
         _ => unreachable!(),
     };
