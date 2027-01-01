@@ -188,7 +188,17 @@ Entries are strictly ordered by the pair `(document ID, start)`; neither compone
 
 For a phrase query, occurrences are grouped into clauses of same-position alternatives as today, but a candidate is the pair `(start, last)` with `last = start + length - 1`. For consecutive clause groups, let `query_delta` be the difference between their query positions. An occurrence of the next group at `position` extends the candidate chain when `last + query_delta <= position <= last + query_delta + slop`. Query-side tokens always have length 1. Occurrences that share a start but have different lengths remain distinct candidates. When every stored length is 1, `last = start` and the result is identical to start-only phrase matching. Slop therefore counts only the positions between the end of the previous clause and the start of the next. Scores and BM25 statistics are unchanged.
 
-A length-aware index is produced only by creating or replacing an index. Appending to, optimizing or merging an existing index preserves that index's flag and codec; an old index is upgraded only by an explicit rebuild. Readers that do not know `packed_delta_lengths_v1` reject the partition when they parse `positions_codec` while opening `part_<id>_invert.lance`, before serving any query on that index. On a dataset with stable row ids, a reader that skips an unrecognized index-version 4 segment instead falls back to a flat scan with start-only semantics and must not reinterpret the new segment; its own optimize and append operations likewise leave the length-aware segment untouched. On a dataset without stable row ids, the same reader fails on every FTS query against the index. Writers must therefore upgrade readers before rebuilding an index with this capability.
+A length-aware index is produced only by creating or replacing an index. Appending to, optimizing or merging an existing index preserves that index's flag and codec; an old index is upgraded only by an explicit rebuild. Readers that do not know `packed_delta_lengths_v1` reject the partition when they parse `positions_codec` while opening `part_<id>_invert.lance`, before serving any query on that index. On a dataset with stable row ids, a reader that skips an unrecognized index-version 4 segment instead falls back to a flat scan with start-only semantics and must not reinterpret the new segment; its own optimize and append operations likewise leave the length-aware segment untouched. On a dataset without stable row ids, the same reader fails on every FTS query against the index, and its compaction withdraws the index from the rewritten fragments instead of remapping it. Writers must therefore upgrade readers before rebuilding an index with this capability.
+
+#### Storage and Query Cost
+
+| Item | Cost |
+| --- | --- |
+| `invert.lance` | One added nullable `_position_lengths` column per partition: one more column metadata block, one more offset-table entry and one more field in the stored schema. Data bytes are only the triples of tokens that have occurrences of length at least 2; null tokens cost only their encoded validity and offsets. |
+| Per record | One triple of three unsigned LEB128 varints, 3 to 15 bytes; 3 bytes when `doc_delta`, `start` and `len_minus_2` are all below 128. |
+| Other files | `tokens.lance`, `docs.lance`, `metadata.lance`, `_compressed_position`, posting lists, scores and BM25 statistics are unchanged. |
+| Build | Only create and replace write records, as described above. |
+| Query | Phrase queries on tokens without records cost nothing beyond the validity bitmap. Tokens with records need one extra value read, and matching compares `(start, last)` instead of `start`. |
 
 ### Metadata File Schema
 
