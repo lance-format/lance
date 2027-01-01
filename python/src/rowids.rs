@@ -222,52 +222,51 @@ fn row_ids_from_arrow(array: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
     Ok(array.as_primitive::<UInt64Type>().values().to_vec())
 }
 
-/// Read absolute positions from Arrow integer buffers; keep PyO3's sequence
-/// conversion for other inputs, including extension scalars with `__index__`.
-pub(crate) fn extract_take_positions<'py, T>(ob: &Bound<'py, PyAny>) -> PyResult<Vec<T>>
-where
-    T: FromPyObjectOwned<'py> + TryFrom<u64>,
-{
+pub(crate) enum ArrowPositions {
+    Array,
+    Chunked,
+}
+
+/// Only plain Arrow integers have the same semantics as their physical
+/// buffers. Extension scalars can define their own __index__.
+pub(crate) fn arrow_positions(ob: &Bound<'_, PyAny>) -> PyResult<Option<ArrowPositions>> {
     if ob.is_instance_of::<PyList>() || ob.is_instance_of::<PyTuple>() {
-        return ob.extract();
+        return Ok(None);
     }
     let py = ob.py();
     let pyarrow = PyModule::import(py, "pyarrow")?;
     let ty = ob.get_type();
-    let chunked = ty.is_subclass(&pyarrow.getattr("ChunkedArray")?)?;
-    if chunked {
+    if ty.is_subclass(&pyarrow.getattr("ChunkedArray")?)? {
         if !pyarrow
             .getattr("types")?
             .call_method1("is_integer", (ob.getattr("type")?,))?
             .is_truthy()?
         {
-            return ob.extract();
+            return Ok(None);
         }
-    } else if !ty.is_subclass(&pyarrow.getattr("IntegerArray")?)? {
-        return ob.extract();
-    }
-
-    let mut positions = Vec::with_capacity(ob.len()?);
-    let result = if chunked {
-        ob.call_method0("iterchunks")?
-            .try_iter()?
-            .try_for_each(|chunk| append_arrow_row_ids(&chunk?, &mut positions))
+        Ok(Some(ArrowPositions::Chunked))
+    } else if ty.is_subclass(&pyarrow.getattr("IntegerArray")?)? {
+        Ok(Some(ArrowPositions::Array))
     } else {
-        append_arrow_row_ids(ob, &mut positions)
-    };
-    // Session offsets are u32. On invalid Arrow input replay PyO3's original
-    // extraction to preserve the first failing scalar and its exception.
-    if let Err(err) = result {
-        if err.is_instance_of::<PyOverflowError>(py) || err.is_instance_of::<PyTypeError>(py) {
-            return ob.extract();
-        }
-        return Err(err);
+        Ok(None)
     }
-    positions
-        .into_iter()
-        .map(T::try_from)
-        .collect::<Result<Vec<_>, _>>()
-        .or_else(|_| ob.extract())
+}
+
+/// Read absolute positions from Arrow integer buffers; keep PyO3's sequence
+/// conversion for other inputs, including extension scalars with `__index__`.
+pub(crate) fn extract_take_positions(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    let Some(input) = arrow_positions(ob)? else {
+        return ob.extract();
+    };
+    let mut positions = Vec::with_capacity(ob.len()?);
+    if matches!(input, ArrowPositions::Chunked) {
+        for chunk in ob.call_method0("iterchunks")?.try_iter()? {
+            append_arrow_row_ids(&chunk?, &mut positions)?;
+        }
+    } else {
+        append_arrow_row_ids(ob, &mut positions)?;
+    }
+    Ok(positions)
 }
 
 /// Read the row ids passed to `take_rows`: a `pyarrow.Array` or

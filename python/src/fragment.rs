@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::{FromPyArrow, PyArrowType, ToPyArrow};
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchReader, downcast_integer_array, make_array};
+use arrow_data::ArrayData;
 use futures::TryFutureExt;
 use lance::Error;
 use lance::dataset::fragment::FragmentAddColumnsCleanup as LanceFragmentAddColumnsCleanup;
@@ -48,7 +49,7 @@ use tokio::sync::Mutex;
 
 use crate::dataset::write::{PyWriteDest, get_write_params, transforms_from_python};
 use crate::error::PythonErrorExt;
-use crate::rowids::extract_take_positions;
+use crate::rowids::{ArrowPositions, arrow_positions};
 use crate::schema::{LanceSchema, logical_schema_from_lance};
 use crate::utils::{PyLance, export_vec, extract_vec};
 use crate::{Dataset, Scanner, rt};
@@ -137,6 +138,93 @@ impl FileFragment {
             },
         ))
     }
+}
+
+// Keep the original argument conversions as fallbacks. FileFragment accepts
+// u64 positions and checks their bounds after extracting the columns, whereas
+// FragmentSession extracts u32 directly. This affects which exception wins.
+enum FragmentIndices {
+    Offsets(Vec<u32>),
+    Positions(Vec<u64>),
+}
+
+fn extract_fragment_indices(ob: &Bound<'_, PyAny>) -> PyResult<FragmentIndices> {
+    match arrow_fragment_offsets(ob)? {
+        Some(offsets) => Ok(FragmentIndices::Offsets(offsets)),
+        None => ob.extract().map(FragmentIndices::Positions),
+    }
+}
+
+fn extract_session_offsets(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
+    match arrow_fragment_offsets(ob)? {
+        Some(offsets) => Ok(offsets),
+        None => ob.extract(),
+    }
+}
+
+/// Read integer buffers directly into the final offset vector. On invalid
+/// values let PyO3 report the original first failing scalar.
+fn arrow_fragment_offsets(ob: &Bound<'_, PyAny>) -> PyResult<Option<Vec<u32>>> {
+    let Some(input) = arrow_positions(ob)? else {
+        return Ok(None);
+    };
+    let len = ob.len()?;
+    // Importing a buffer costs more than extracting a few scalars. Keep
+    // tiny inputs on the original path instead of coalescing chunks, which
+    // would copy the entire input even if an early offset is invalid.
+    let chunks = match input {
+        ArrowPositions::Array => 1,
+        ArrowPositions::Chunked => ob.getattr("num_chunks")?.extract::<usize>()?,
+    };
+    if chunks == 0 || len / chunks < 8 {
+        return Ok(None);
+    }
+    // Older PyArrow integers lack __index__. Probe before allocating so we
+    // also preserve the cheap failure path for an invalid first offset.
+    if ob.get_item(0)?.extract::<u32>().is_err() {
+        return Ok(None);
+    }
+
+    fn append_values<T: Copy + TryInto<u32>>(offsets: &mut Vec<u32>, values: &[T]) -> bool {
+        for &value in values {
+            let Ok(offset) = value.try_into() else {
+                return false;
+            };
+            offsets.push(offset);
+        }
+        true
+    }
+
+    let mut offsets = Vec::with_capacity(len);
+    let mut append = |chunk: &Bound<'_, PyAny>| -> PyResult<bool> {
+        let mut data = ArrayData::from_pyarrow_bound(chunk)?;
+        if data.null_count() != 0 {
+            return Ok(false);
+        }
+        // A sliced foreign buffer may be under-aligned for a typed array.
+        data.align_buffers();
+        let array = make_array(data);
+        let array = array.as_ref();
+        downcast_integer_array!(
+            array => Ok(append_values(&mut offsets, array.values())),
+            _ => Ok(false)
+        )
+    };
+    match input {
+        ArrowPositions::Array => {
+            if !append(ob)? {
+                return Ok(None);
+            }
+        }
+        ArrowPositions::Chunked => {
+            for chunk in ob.call_method0("iterchunks")?.try_iter()? {
+                if !append(&chunk?)? {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(offsets))
 }
 
 #[pymethods]
@@ -288,22 +376,23 @@ impl FileFragment {
     #[pyo3(signature=(row_indices, columns=None))]
     fn take<'py>(
         self_: PyRef<'py, Self>,
-        #[pyo3(from_py_with = extract_take_positions)] row_indices: Vec<u64>,
+        #[pyo3(from_py_with = extract_fragment_indices)] row_indices: FragmentIndices,
         columns: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        // Fragment offsets are u32; reject larger values instead of letting
-        // them wrap around to a different, valid row.
-        let indices = row_indices
-            .iter()
-            .map(|&offset| {
-                u32::try_from(offset).map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "Fragment offset {offset} is out of range (maximum is {})",
-                        u32::MAX
-                    ))
+        let indices = match row_indices {
+            FragmentIndices::Offsets(offsets) => offsets,
+            FragmentIndices::Positions(positions) => positions
+                .into_iter()
+                .map(|offset| {
+                    u32::try_from(offset).map_err(|_| {
+                        PyValueError::new_err(format!(
+                            "Fragment offset {offset} is out of range (maximum is {})",
+                            u32::MAX
+                        ))
+                    })
                 })
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+                .collect::<PyResult<Vec<_>>>()?,
+        };
 
         let dataset_schema = self_.fragment.dataset().schema();
         let projection = if let Some(columns) = columns {
@@ -1216,7 +1305,7 @@ impl FragmentSession {
     #[pyo3(signature=(indices))]
     pub fn take<'py>(
         self_: PyRef<'py, Self>,
-        #[pyo3(from_py_with = extract_take_positions)] indices: Vec<u32>,
+        #[pyo3(from_py_with = extract_session_offsets)] indices: Vec<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let session = self_.session.clone();
         let batch = rt()

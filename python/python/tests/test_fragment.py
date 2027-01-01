@@ -427,25 +427,42 @@ def test_fragment_session(tmp_path: Path):
 @pytest.mark.parametrize(
     "indices",
     [
-        pa.array([99, 3, 0, 3, 99], pa.uint64()).slice(1, 3),
-        pa.chunked_array([[3], [], [0, 3]], pa.int16()),
+        pytest.param(
+            pa.array([99] + [3, 0, 3, 1] * 2 + [99], pa.uint64()).slice(1, 8),
+            id="slice",
+        ),
+        pytest.param(pa.chunked_array([[3], [], [0, 3]], pa.int16()), id="tiny_chunks"),
+        pytest.param(
+            pa.chunked_array([[3, 0, 3, 2] * 2, [2, 1, 1, 0] * 2], pa.uint32()),
+            id="separate_chunks",
+        ),
     ],
 )
 def test_fragment_take_arrow_indices(tmp_path: Path, indices):
     table = pa.table({"a": range(5)})
     frag = write_dataset(table, tmp_path).get_fragment(0)
-    expected = table.take([3, 0, 3])
+    session = frag.open_session()
+    # PyO3 sequence extraction requires integer scalars with __index__.
+    if not hasattr(indices[0], "__index__"):
+        for take in (frag.take, session.take):
+            with pytest.raises(TypeError):
+                take(indices)
+        return
+    expected = table.take(indices.to_pylist())
     assert frag.take(indices) == expected
-    assert frag.open_session().take(indices) == expected
+    assert session.take(indices) == expected
 
 
 def test_fragment_session_invalid_arrow_indices(tmp_path: Path):
     frag = write_dataset(pa.table({"a": range(5)}), tmp_path).get_fragment(0)
     session = frag.open_session()
     with pytest.raises(TypeError):
-        session.take(pa.array([1, None]))
-    with pytest.raises(OverflowError):
-        session.take(pa.chunked_array([[2**32], [None]], pa.uint64()))
+        session.take(pa.array([1] * 6 + [None, 2**32]))
+    # A later null must not mask an earlier overflow.
+    indices = pa.chunked_array([[1] * 7 + [2**32], [None] * 8], pa.uint64())
+    error = OverflowError if hasattr(indices[0], "__index__") else TypeError
+    with pytest.raises(error):
+        session.take(indices)
 
 
 def test_write_fragments(tmp_path: Path):
@@ -2036,6 +2053,14 @@ def test_fragment_take_rejects_offsets_above_u32(tmp_path: Path, with_deletion: 
             frag.take([offset])
         with pytest.raises(ValueError, match=str(offset)):
             frag.take([1, offset], columns=["a"])
+
+    indices = pa.array([1] * 7 + [2**32], pa.uint64())
+    if hasattr(indices[0], "__index__"):
+        with pytest.raises(ValueError, match=str(2**32)):
+            frag.take(indices)
+        # Column extraction precedes the fragment's u32 bounds check.
+        with pytest.raises(TypeError):
+            frag.take(indices, columns=[None])
 
     # Offsets that fit in u32 but are out of range keep the Rust-side error.
     with pytest.raises(OSError, match=str(2**32 - 1)):
