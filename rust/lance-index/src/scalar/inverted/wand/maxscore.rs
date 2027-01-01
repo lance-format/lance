@@ -368,6 +368,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             if clauses.is_empty() {
                 break;
             }
+            self.cancellation.check()?;
             self.raise_to_shared_floor(params.wand_factor);
             if self.cursor_tie_prunes_remaining() {
                 break;

@@ -104,8 +104,9 @@ where
     if let Some(memory) = memory {
         // A limited chunk contains exactly one partition. Take the permit
         // before polling any load and move it through the actual CPU job:
-        // cancelling the async caller cannot stop a running scorer. The caller
-        // keeps the permit until it has merged the temporary results.
+        // cancelling the async caller does not wait for a running scorer to
+        // stop. The caller keeps the permit until it has merged the temporary
+        // results.
         debug_assert_eq!(chunk_size, 1);
         let permit = memory.admit_partition().await;
         let loaded: Vec<T> = loads.try_collect().await?;

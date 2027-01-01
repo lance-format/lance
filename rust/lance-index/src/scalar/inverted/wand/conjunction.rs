@@ -238,6 +238,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
     }
 
+    /// The next document every clause holds. `None` once a clause is exhausted
+    /// or the search is cancelled; the caller tells these apart.
     pub(super) fn next_and_candidate(&mut self) -> Option<DocInfo> {
         self.and_candidate_score = None;
         if self.lead.len() < self.num_terms {
@@ -262,6 +264,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
 
         'advance_head: loop {
+            if self.cancellation.is_cancelled() {
+                return None;
+            }
             let doc = self
                 .lead
                 .first()
