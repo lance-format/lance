@@ -834,11 +834,16 @@ impl LanceFileSession {
     /// bytes
     ///     The requested byte range.
     pub fn read_range(&self, path: String, offset: usize, length: usize) -> PyResult<Vec<u8>> {
+        let end = offset.checked_add(length).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "Byte range overflow: offset={offset}, length={length}"
+            ))
+        })?;
         rt().block_on(None, async {
             let full_path = self.base_path.child_path(&Path::from(path));
             let bytes = self
                 .storage
-                .read_range(&full_path, offset as u64..(offset + length) as u64)
+                .read_range(&full_path, offset as u64..end as u64)
                 .await
                 .map_err(|e| {
                     PyIOError::new_err(format!("Failed to read range from remote file: {}", e))
@@ -1111,8 +1116,19 @@ impl LanceFileReader {
         batch_size: u32,
         batch_readahead: u32,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
+        let end = offset.checked_add(num_rows).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "Row range overflow: offset={offset}, num_rows={num_rows}"
+            ))
+        })?;
+        let start = usize::try_from(offset).map_err(|_| {
+            PyValueError::new_err(format!("Row offset {offset} does not fit in usize"))
+        })?;
+        let end = usize::try_from(end).map_err(|_| {
+            PyValueError::new_err(format!("Row range end {end} does not fit in usize"))
+        })?;
         self.read_stream(
-            lance_io::ReadBatchParams::Range((offset as usize)..(offset + num_rows) as usize),
+            lance_io::ReadBatchParams::Range(start..end),
             batch_size,
             batch_readahead,
         )

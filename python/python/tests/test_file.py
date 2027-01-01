@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import os
+import sys
 import threading
 
 import numpy as np
@@ -44,6 +45,16 @@ def test_file_read_projection(tmp_path):
 def test_file_reader_storage_errors(uri, options, exception, message):
     with pytest.raises(exception, match=message):
         LanceFileReader(uri, storage_options=options)
+
+
+def test_file_read_range_overflow(tmp_path):
+    path = tmp_path / "data.lance"
+    with LanceFileWriter(path) as writer:
+        writer.write_batch(pa.table({"a": [1, 2]}))
+
+    reader = LanceFileReader(path)
+    with pytest.raises(ValueError, match="Row range overflow"):
+        reader.read_range(1, 2**64 - 1)
 
 
 def test_file_writer(tmp_path):
@@ -1117,6 +1128,9 @@ def test_session_read_range(tmp_path):
     assert session.read_range("data/file.bin", 250, 6) == payload[250:256]
     # A zero-length read yields empty bytes.
     assert session.read_range("data/file.bin", 100, 0) == b""
+
+    with pytest.raises(ValueError, match="Byte range overflow"):
+        session.read_range("data/file.bin", 1, 2 * sys.maxsize + 1)
 
     # Reading a missing object raises OSError (consistent with download_file).
     with pytest.raises(OSError):
