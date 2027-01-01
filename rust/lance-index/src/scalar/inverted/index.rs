@@ -85,7 +85,7 @@ use super::{
     },
     iter::PlainPostingListIterator,
     query::*,
-    scorer::{IndexBM25Scorer, K1, Scorer, bm25_length_norm, bm25_tf_factor, idf},
+    scorer::{IndexBM25Scorer, K1, Scorer, bm25_length_norm, bm25_tf_factor},
 };
 use crate::progress::IndexBuildProgress;
 use crate::scalar::inverted::scorer::MemBM25Scorer;
@@ -152,6 +152,15 @@ pub use token_set::*;
 pub(in crate::scalar::inverted) use token_set::{
     DictionaryOpenBudget, fst_builder_workspace_bytes,
 };
+
+// The posting format stores list and block maxima scaled by this f32
+// expression. Keep both writers and the inverse used by pruning on that
+// scale. Dividing an old maximum by the query IDF can underestimate it.
+#[inline]
+fn posting_idf(token_docs: usize, num_docs: usize) -> f32 {
+    let num_docs = num_docs as f32;
+    ((num_docs - token_docs as f32 + 0.5) / (token_docs as f32 + 0.5) + 1.0).ln()
+}
 
 /// Walk `posting` as `(row_id, frequency)` over the rows that still exist,
 /// translating each posting's key into a row id.

@@ -689,7 +689,7 @@ async fn admitted_mixed_fts_pe_reassignment_replay_slice_retention_and_prechecks
         let n_docs = 20.0_f32;
         let total_dl: u32 = (0..20).map(|i| 5 + (i % 5)).sum();
         let avgdl = total_dl as f32 / n_docs;
-        let idf = ((n_docs - 20.0_f32 + 0.5) / (20.0_f32 + 0.5) + 1.0).ln();
+        let idf = ((f64::from(n_docs) + 1.0) / 20.5).ln() as f32;
         let mut expected = Vec::with_capacity(20);
         for i in 0..20_u32 {
             let (frag, local) = if i < 6 {
@@ -2493,7 +2493,7 @@ async fn admitted_pages_match_the_default_dataset_writer(
     if !positional {
         // The longer document has the lower address. Both indexed lengths
         // quantize to 40. Ranking by the raw lengths would reverse the rows.
-        assert_eq!(expected[0].1.to_bits(), 0x3e3b_a51e);
+        assert_eq!(expected[0].1.to_bits(), 0x3e3b_a51c);
     }
 
     let params = FtsSearchParams::new().with_limit(Some(1));

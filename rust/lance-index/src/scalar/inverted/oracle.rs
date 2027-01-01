@@ -76,7 +76,7 @@ pub fn brute_force_bm25f(
             if df == 0 {
                 0.0
             } else {
-                ((doc_count as f32 - df as f32 + 0.5) / (df as f32 + 0.5) + 1.0).ln()
+                ((doc_count as f64 + 1.0) / (df as f64 + 0.5)).ln() as f32
             }
         })
         .collect();

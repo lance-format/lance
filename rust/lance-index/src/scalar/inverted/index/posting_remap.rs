@@ -33,12 +33,12 @@ use super::super::encoding::{
     decompress_posting_remainder, posting_block_score_prefix_len,
 };
 use super::super::impact::{ImpactSkipData, ImpactSkipDataBuilder};
-use super::super::scorer::{K1, bm25_length_norm, idf};
+use super::super::scorer::{K1, bm25_length_norm};
 use super::{
     COMPRESSED_POSITION_COL, DocSet, EncodedBlocks, EncodedPositionBlocks, IMPACT_COL,
     InvertedListFormatVersion, LENGTH_COL, POSITION_BLOCK_OFFSET_COL, POSTING_COL,
     POSTING_READ_MAX_LIST_CHILDREN, PositionStreamCodec, PositionsLayout, PostingListBatchBuilder,
-    PostingListReader, PostingTailCodec,
+    PostingListReader, PostingTailCodec, posting_idf,
 };
 use crate::scalar::{IndexBinaryReader, IndexFile, IndexReader, IndexStore};
 
@@ -1136,7 +1136,7 @@ impl<'a> TokenRemapDriver<'a> {
             self.scratch.encoded_blocks.len(),
             self.scratch.raw_block_scores.len()
         );
-        let idf_scale = idf(self.surviving_len, self.params.docs.len()) * (K1 + 1.0);
+        let idf_scale = posting_idf(self.surviving_len, self.params.docs.len()) * (K1 + 1.0);
         let mut max_score = f32::MIN;
         for (idx, &raw_score) in self.scratch.raw_block_scores.iter().enumerate() {
             let block_score = raw_score * idf_scale;

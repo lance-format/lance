@@ -119,6 +119,60 @@ async fn flat_bm25_batches_preserve_full_corpus_scores(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn flat_bm25_keeps_common_term_matches(
+    #[values(Operator::Or, Operator::And)] operator: Operator,
+) {
+    // Two unindexed rows bring the document count and frequency up to 2^23.
+    let indexed = (1 << 23) - 2;
+    let batch = arrow_array::record_batch!(
+        ("text", Utf8, vec!["alpha", "alpha"]),
+        ("_rowaddr", UInt64, vec![10_u64, 11])
+    )
+    .unwrap();
+    for (query, expected) in [("alpha", &[10_u64, 11][..]), ("absent", &[])] {
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([Ok(batch.clone())]),
+        ));
+        let base = MemBM25Scorer::new(
+            indexed as u64,
+            indexed,
+            HashMap::from([("alpha".into(), indexed)]),
+        );
+        let output = flat_bm25_search_stream_with_metrics_and_operator(
+            input,
+            "text".into(),
+            query.into(),
+            InvertedIndexParams::default().build().unwrap(),
+            Some(base),
+            2,
+            operator,
+            None,
+        )
+        .await
+        .unwrap();
+        let schema = output.schema();
+        let batches = output.try_collect::<Vec<_>>().await.unwrap();
+        let hits = arrow::compute::concat_batches(&schema, &batches).unwrap();
+        assert_eq!(
+            hits[ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            expected
+        );
+        assert!(
+            hits["_score"]
+                .as_primitive::<Float32Type>()
+                .values()
+                .iter()
+                .all(|&score| score > 0.0)
+        );
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn flat_bm25_empty_input_preserves_base_statistics(#[values(false, true)] empty_batch: bool) {
     let batch = arrow_array::record_batch!(
         ("text", Utf8, Vec::<String>::new()),

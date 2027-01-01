@@ -448,7 +448,7 @@ impl DocSet {
         let length = doc_ids.size_hint().0;
         let num_blocks = length.div_ceil(block_size);
         let mut block_max_scores = Vec::with_capacity(num_blocks);
-        let idf_scale = idf(length, self.len()) * (K1 + 1.0);
+        let idf_scale = posting_idf(length, self.len()) * (K1 + 1.0);
         let mut max_score = f32::MIN;
         for (i, (doc_id, freq)) in doc_ids.zip(freqs).enumerate() {
             let doc_norm = bm25_length_norm(self.num_tokens(*doc_id) as f32, avgdl);

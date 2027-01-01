@@ -2970,7 +2970,7 @@ async fn budgeted_fts_bm25f_windows_preserve_native_score_bits() -> Result<()> {
     drop(guard);
 
     let expected = |alpha: f32, beta: f32, length: f32| {
-        let idf = (1.5_f32 / 3.5 + 1.0).ln();
+        let idf = (5.0_f64 / 3.5).ln() as f32;
         let norm = 1.2_f32 * (1.0 - 0.75 + 0.75 * length / 7.375);
         let contribution = |frequency| idf * ((1.2_f32 + 1.0) * frequency / (frequency + norm));
         (1.75_f32 * (contribution(alpha) + contribution(beta))).to_bits()

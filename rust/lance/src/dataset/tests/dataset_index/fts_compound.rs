@@ -1104,8 +1104,8 @@ async fn test_root_match_and_modern_bulk(
     // Compute BM25 independently from the fixture's corpus-wide term counts.
     let weights = (0..num_terms)
         .map(|term| {
-            let document_frequency = frequencies.iter().filter(|row| row[term] > 0).count() as f32;
-            ((NUM_DOCS as f32 - document_frequency + 0.5) / (document_frequency + 0.5) + 1.0).ln()
+            let document_frequency = frequencies.iter().filter(|row| row[term] > 0).count() as f64;
+            ((NUM_DOCS as f64 + 1.0) / (document_frequency + 0.5)).ln() as f32
         })
         .collect::<Vec<_>>();
     let mut expected = ids

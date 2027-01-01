@@ -1503,7 +1503,7 @@ impl PostingListBuilder {
             tail_position_block,
         } = parts;
         let avgdl = docs.average_length();
-        let idf_scale = idf(length, docs.len()) * (K1 + 1.0);
+        let idf_scale = posting_idf(length, docs.len()) * (K1 + 1.0);
         let mut max_score = f32::MIN;
         let mut doc_ids = Vec::with_capacity(block_size);
         let mut frequencies = Vec::with_capacity(block_size);
