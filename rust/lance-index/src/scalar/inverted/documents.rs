@@ -4081,6 +4081,7 @@ impl PartitionDocuments {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn address_projection(&self) -> Result<ResidentAddressProjection> {
         self.address_projection_with_io_stats(None).await
     }
@@ -4701,6 +4702,12 @@ impl PartitionDocuments {
             .await
     }
 
+    pub(super) async fn large_cold_address_column(&self) -> bool {
+        self.len() > Self::SPARSE_ADDRESS_MIN_PARTITION_DOCS
+            && self.shared_addresses.load().strong_count() == 0
+            && !self.has_matching_cached_row_ids().await
+    }
+
     async fn has_matching_cached_row_ids(&self) -> bool {
         self.index_cache
             .get_with_key(&DocRowIdsKey {
@@ -4793,10 +4800,7 @@ impl PartitionDocuments {
         // is true, or caching `DocRowIdsKey` alone for Attempt-1 final address
         // resolution), falling back cleanly to budgeted sparse reads on finite
         // pool refusal or eviction races.
-        let is_large_cold = !resident_budget_refused
-            && self.len() > Self::SPARSE_ADDRESS_MIN_PARTITION_DOCS
-            && self.shared_addresses.load().strong_count() == 0
-            && !self.has_matching_cached_row_ids().await;
+        let is_large_cold = !resident_budget_refused && self.large_cold_address_column().await;
 
         if !resident_budget_refused
             && (!is_large_cold || !self.prefer_sparse_document_read(doc_ids.len()))

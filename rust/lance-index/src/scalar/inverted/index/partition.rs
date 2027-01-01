@@ -651,15 +651,12 @@ fn tokens_may_match(
     summarize_position_matches(positions).every_position_matched
 }
 
-fn posting_group_demand_counts(
+pub(super) fn posting_group_demand_counts(
     inverted_list: &PostingListReader,
-    token_ids: &[(u32, usize, u32)],
+    token_ids: impl Iterator<Item = u32>,
     restored_bounds: Option<&PostingGroupBoundaries>,
 ) -> HashMap<(u32, u32), usize> {
-    let mut demanded_token_ids = token_ids
-        .iter()
-        .map(|(token_id, _, _)| *token_id)
-        .collect::<Vec<_>>();
+    let mut demanded_token_ids = token_ids.collect::<Vec<_>>();
     demanded_token_ids.sort_unstable();
     demanded_token_ids.dedup();
 
@@ -674,7 +671,7 @@ fn posting_group_demand_counts(
     counts
 }
 
-fn effective_posting_read_policy(
+pub(super) fn effective_posting_read_policy(
     inverted_list: &PostingListReader,
     requested_policy: PostingReadPolicy,
     group_demand_counts: &HashMap<(u32, u32), usize>,
@@ -1627,7 +1624,7 @@ impl InvertedPartition {
         let group_demand_counts = if requested_read_policy == PostingReadPolicy::CacheAwareExact {
             posting_group_demand_counts(
                 self.inverted_list.as_ref(),
-                &token_ids,
+                token_ids.iter().map(|(id, _, _)| *id),
                 restored_bounds.as_deref(),
             )
         } else {

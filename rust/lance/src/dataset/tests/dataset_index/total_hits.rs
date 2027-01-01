@@ -504,6 +504,11 @@ async fn fts_count_rows_counts_matches_once_across_terms() {
             scan.try_into_batch().await.unwrap().num_rows() as u64,
             expected
         );
+        let plan = scan.analyze_count_plan().await.unwrap();
+        assert!(
+            plan.contains("FtsCountExec") && plan.contains("fts_count_success=1"),
+            "{plan}"
+        );
         scan.fast_search();
         assert_eq!(scan.count_rows().await.unwrap(), expected);
     }
@@ -568,4 +573,177 @@ async fn fts_count_rows_preserves_search_scope() {
     assert_eq!(scan.count_rows().await.unwrap(), 2);
     scan.filter("id = 1").unwrap().prefilter(true);
     assert_eq!(scan.count_rows().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn fts_count_rows_keeps_conjunctions_and_filters_on_the_aggregate() {
+    let rows = vec![(0, Some("red")), (1, Some("red blue")), (2, Some("blue"))];
+    for stable in [false, true] {
+        let dataset = restricted_match_dataset(std::slice::from_ref(&rows), 1, stable).await;
+        let mut scan = dataset.scan();
+        let and = MatchQuery::new("red blue".into())
+            .with_column(Some("text".into()))
+            .with_operator(Operator::And);
+        scan.full_text_search(FullTextSearchQuery::new_query(and.into()))
+            .unwrap();
+        assert_eq!(scan.count_rows().await.unwrap(), 1);
+        assert!(
+            !scan
+                .analyze_count_plan()
+                .await
+                .unwrap()
+                .contains("FtsCountExec")
+        );
+
+        let mut scan = dataset.scan();
+        scan.full_text_search(
+            FullTextSearchQuery::new("red blue".into())
+                .with_column("text".into())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scan.count_rows().await.unwrap(), 3);
+        if stable {
+            assert!(
+                !scan
+                    .analyze_count_plan()
+                    .await
+                    .unwrap()
+                    .contains("FtsCountExec")
+            );
+        }
+        scan.filter("id = 2").unwrap().prefilter(true);
+        assert_eq!(scan.count_rows().await.unwrap(), 1);
+        assert!(
+            !scan
+                .analyze_count_plan()
+                .await
+                .unwrap()
+                .contains("FtsCountExec")
+        );
+    }
+}
+
+#[tokio::test]
+async fn fts_count_rows_handles_full_blocks_tails_and_sparse_terms() {
+    let rows: Vec<_> = (0..8355)
+        .map(|i| {
+            let text = match (i % 2 == 0, i % 3 == 0) {
+                (true, true) => "red blue",
+                (true, false) => "red",
+                (false, true) => "blue",
+                _ if i == 1 => "other rare",
+                _ => "other",
+            };
+            (i, Some(text))
+        })
+        .collect();
+    let dataset = restricted_match_dataset(&[rows], 1, false).await;
+    for (text, expected) in [
+        (
+            "red blue red",
+            (0..8355).filter(|i| i % 2 == 0 || i % 3 == 0).count(),
+        ),
+        ("blue", 2785),
+        ("rare absent", 1),
+        ("blue rare", 2786),
+    ] {
+        let mut scan = dataset.scan();
+        scan.full_text_search(
+            FullTextSearchQuery::new(text.into())
+                .with_column("text".into())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scan.count_rows().await.unwrap(), expected as u64);
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), expected);
+    }
+}
+
+#[tokio::test]
+async fn fts_count_rows_analyzes_should_leaves_separately() {
+    let batch = arrow_array::record_batch!(("text", Utf8, ["red", "blue", "red blue"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default().base_tokenizer("raw".to_string()),
+            true,
+        )
+        .await
+        .unwrap();
+    let leaves = ["red", "blue"].map(|term| {
+        (
+            Occur::Should,
+            MatchQuery::new(term.into())
+                .with_column(Some("text".into()))
+                .into(),
+        )
+    });
+    let mut split = dataset.scan();
+    split
+        .full_text_search(FullTextSearchQuery::new_query(
+            BooleanQuery::new(leaves).into(),
+        ))
+        .unwrap();
+    assert_eq!(split.try_into_batch().await.unwrap().num_rows(), 2);
+    assert_eq!(split.count_rows().await.unwrap(), 2);
+
+    let mut joined = dataset.scan();
+    joined
+        .full_text_search(
+            FullTextSearchQuery::new("red blue".into())
+                .with_column("text".into())
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(joined.try_into_batch().await.unwrap().num_rows(), 1);
+    assert_eq!(joined.count_rows().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn fts_count_rows_runtime_fallback_retains_the_aggregate() {
+    let dataset = restricted_match_dataset(
+        &[vec![
+            (0, Some("red")),
+            (1, Some("blue")),
+            (2, Some("green")),
+        ]],
+        1,
+        false,
+    )
+    .await;
+    let should = ["green", "red blue"].map(|term| {
+        (
+            Occur::Should,
+            MatchQuery::new(term.into())
+                .with_column(Some("text".into()))
+                .into(),
+        )
+    });
+    let mut scan = dataset.scan();
+    scan.full_text_search(FullTextSearchQuery::new_query(
+        BooleanQuery::new(should).into(),
+    ))
+    .unwrap();
+    let plan = scan.analyze_count_plan().await.unwrap();
+    assert!(
+        plan.contains("fts_count_fallback=1")
+            && plan.contains("CompoundFtsScorer")
+            && plan.contains("tokenized_query="),
+        "{plan}"
+    );
+    assert_eq!(scan.count_rows().await.unwrap(), 3);
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 3);
 }

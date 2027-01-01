@@ -78,6 +78,45 @@ impl InvertedIndex {
         mask: &RowAddrMask,
         budget: u64,
     ) -> Result<Option<u64>> {
+        self.count_terms(terms, mask, budget, None, &NoOpMetricsCollector)
+            .await
+    }
+
+    /// Count exact OR matches for one fully indexed, unfiltered row-level scan.
+    /// The caller supplies the current fragment sizes and rules out stable IDs,
+    /// deletions, overlays and finite query pools. Decline if the ordinary search needs admission
+    /// or the matching addresses are not distinct and in scope.
+    #[doc(hidden)]
+    pub async fn try_count_unfiltered_term_rows(
+        &self,
+        terms: &BTreeSet<String>,
+        physical_rows: &HashMap<u32, usize>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<u64>> {
+        if crate::scalar::lance_format::index_payload_budget(self.live_store()?.as_ref()).is_some()
+            || !self.deleted_fragments.is_empty()
+        {
+            return Ok(None);
+        }
+        let all = RowAddrMask::all_rows();
+        self.count_terms(
+            terms,
+            self.allowed_rows.as_deref().unwrap_or(&all),
+            u64::MAX,
+            Some(physical_rows),
+            metrics,
+        )
+        .await
+    }
+
+    async fn count_terms(
+        &self,
+        terms: &BTreeSet<String>,
+        mask: &RowAddrMask,
+        budget: u64,
+        physical_rows: Option<&HashMap<u32, usize>>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<u64>> {
         let io_parallelism = self.live_store()?.io_parallelism().max(1);
         let mut count = 0u64;
         let mut previous_row = None;
@@ -94,20 +133,69 @@ impl InvertedIndex {
             let PartitionDocumentStore::Modern(docs) = &part.docs else {
                 return Ok(None);
             };
+            // Avoid turning a cold sparse lookup into a full address-column
+            // read. A dense posting by itself proves that the OR cannot be
+            // sparse. With no resident length evidence keep normal search.
+            let read_policy = if physical_rows.is_some() {
+                if !docs.projection_resident()
+                    && docs.large_cold_address_column().await
+                    && !token_ids.iter().any(|id| {
+                        part.inverted_list
+                            .loaded_posting_len(*id)
+                            .is_some_and(|len| !docs.prefer_sparse_document_read(len))
+                    })
+                {
+                    return Ok(None);
+                }
+                PostingReadPolicy::CacheAwareExact
+            } else {
+                PostingReadPolicy::ReadAhead
+            };
+            // Use the same group demand heuristic as ranked search. A dense
+            // request can share a group read while a lone rare term should
+            // not pull in all its neighbours. Keep metadata's read-ahead.
+            let (bounds, demand) = if physical_rows.is_some() && token_ids.len() > 1 {
+                let bounds = part
+                    .inverted_list
+                    .ensure_grouping_boundaries_restored()
+                    .await;
+                let counts = partition::posting_group_demand_counts(
+                    &part.inverted_list,
+                    token_ids.iter().copied(),
+                    bounds.as_deref(),
+                );
+                (bounds, counts)
+            } else {
+                (None, HashMap::new())
+            };
             let read_count = token_ids.len() + 1;
             let reads = std::iter::once(None)
                 .chain(token_ids.into_iter().map(Some))
-                .map(|maybe_id| async move {
-                    match maybe_id {
-                        None => docs
-                            .address_projection()
-                            .await
-                            .map(PartitionRead::Addresses),
-                        Some(id) => part
-                            .inverted_list
-                            .query_posting(id, false, &NoOpMetricsCollector)
-                            .await
-                            .map(PartitionRead::Posting),
+                .map(|maybe_id| {
+                    let read_policy = maybe_id.map_or(read_policy, |id| {
+                        partition::effective_posting_read_policy(
+                            &part.inverted_list,
+                            read_policy,
+                            &demand,
+                            false,
+                            id,
+                            bounds.as_deref(),
+                        )
+                    });
+                    async move {
+                        match maybe_id {
+                            None => docs
+                                .address_projection_with_io_stats(
+                                    metrics.io_stats().map(|s| s.recorder()),
+                                )
+                                .await
+                                .map(PartitionRead::Addresses),
+                            Some(id) => part
+                                .inverted_list
+                                .query_posting_with_policy(id, false, metrics, read_policy)
+                                .await
+                                .map(PartitionRead::Posting),
+                        }
                     }
                 });
             // Keep the partition's address projection and posting reads within
@@ -146,10 +234,21 @@ impl InvertedIndex {
             // A cursor owns a block-sized decode buffer. Keep it in place when
             // the merge heap swaps heads, and reuse the span for adjacent DocIds.
             let mut hint = 0;
+            let mut fragment = None;
             for (advanced, doc) in cursors.iter_mut().kmerge().dedup().enumerate() {
                 if let Some(row) = addresses.address_with_hint(DocId::new(doc), &mut hint)
                     && mask.selected(row)
                 {
+                    if let Some(rows) = physical_rows {
+                        let address = RowAddress::from(row);
+                        let id = address.fragment_id();
+                        if !matches!(fragment, Some((current, _)) if current == id) {
+                            fragment = rows.get(&id).map(|&len| (id, len));
+                        }
+                        if fragment.is_none_or(|(_, len)| address.row_offset() as usize >= len) {
+                            return Ok(None);
+                        }
+                    }
                     // A local DocId union alone cannot deduplicate across
                     // reordered, reused, or consolidated partitions.
                     if previous_row.is_some_and(|previous| previous >= row) {
