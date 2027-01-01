@@ -7,6 +7,7 @@ import copy
 import operator
 import uuid
 from datetime import datetime, timedelta
+from itertools import islice
 from typing import (
     TYPE_CHECKING,
     Iterable,
@@ -23,7 +24,7 @@ import pyarrow as pa
 from .dependencies import _PANDAS_AVAILABLE, _check_for_numpy, _check_for_pandas
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
-from .lance import _Hnsw, _is_u64_list, _KMeans, _parse_field_path
+from .lance import _first_unchecked_index, _Hnsw, _KMeans, _parse_field_path
 
 if TYPE_CHECKING:
     from pandas.api.typing import NaTType
@@ -80,9 +81,16 @@ def _check_take_indices(indices, name: str = "indices") -> None:
             smallest = min(indices[0], indices[-1])
             raise ValueError(f"{name} must be non-negative integers, got {smallest}")
         return
-    if type(indices) is list and _is_u64_list(indices):
-        return
     if isinstance(indices, (list, tuple)):
+        if type(indices) is list:
+            start = _first_unchecked_index(indices)
+            if start is None:
+                return
+            if start:
+                # Advance past the checked prefix without copying the list or
+                # wrapping the remaining iteration in islice.
+                indices = iter(indices)
+                next(islice(indices, start, start), None)
         for i in indices:
             if i is None:
                 raise ValueError(f"{name} must not contain nulls")

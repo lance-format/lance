@@ -169,13 +169,13 @@ fn contiguous_range(ob: &Bound<'_, PyAny>) -> PyResult<Option<Range<u64>>> {
     Ok(Some(start as u64..stop as u64))
 }
 
-/// Fast path for the Python take validator. Leave subclasses and mixed lists
-/// to Python so validation never invokes a custom __index__ ahead of a null.
-#[pyfunction(name = "_is_u64_list")]
-pub(crate) fn is_u64_list(values: &Bound<'_, PyList>) -> bool {
+/// Return where Python must resume validation, or None for an all-u64 list.
+/// Only extract exact ints to avoid calling a custom __index__ before a null.
+#[pyfunction(name = "_first_unchecked_index")]
+pub(crate) fn first_unchecked_index(values: &Bound<'_, PyList>) -> Option<usize> {
     values
         .iter()
-        .all(|v| v.is_exact_instance_of::<PyInt>() && v.extract::<u64>().is_ok())
+        .position(|v| !v.is_exact_instance_of::<PyInt>() || v.extract::<u64>().is_err())
 }
 
 fn extract_row_ids(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {

@@ -3856,6 +3856,7 @@ def test_take_index_out_of_bounds(tmp_path: Path, indices: List[int]):
     [
         [0, -1],
         [np.int64(0), np.int64(-1)],
+        pytest.param([0, 1, np.int64(-1), None], id="mixed_negative_before_null"),
         np.array([2, -3]),
         pa.array([1, -2], pa.int64()),
         pa.chunked_array([[0], [-1]]),
@@ -3904,7 +3905,7 @@ def test_take_list_validation_order(tmp_path: Path):
         ds.take([1, index, None], columns=Projection())
     assert index.reads == 0
     with pytest.raises(ValueError, match="non-negative integers, got -2"):
-        ds.take([2**64, -2])
+        ds.take([1, 2**64, -2])
     with pytest.raises(OverflowError):
         ds.take([2**64])
     assert ds.take([2, np.int32(1), 2]) == ds.take([2, 1, 2])
