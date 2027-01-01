@@ -459,19 +459,21 @@ impl ProjectionPlan {
             .iter()
             .any(|field| field.name == ROW_OFFSET);
 
-        // Build output expressions preserving the original order (including system columns)
-        let exprs = projection
-            .fields
-            .iter()
-            .map(|f| OutputColumn {
-                expr: Expr::Column(Column::from_name(&f.name)),
-                name: f.name.clone(),
-            })
-            .collect::<Vec<_>>();
-
-        let mut plan = Self::from_physical_projection(physical_projection, exprs);
+        let mut plan =
+            Self::from_physical_projection(physical_projection, Self::output_columns(projection));
         plan.must_add_row_offset = must_add_row_offset;
         Ok(plan)
+    }
+
+    fn output_columns(schema: &Schema) -> Vec<OutputColumn> {
+        schema
+            .fields
+            .iter()
+            .map(|field| OutputColumn {
+                expr: Expr::Column(Column::from_name(&field.name)),
+                name: field.name.clone(),
+            })
+            .collect()
     }
 
     /// Build a plan from selected field IDs and ordered output expressions.
@@ -505,28 +507,26 @@ impl ProjectionPlan {
     }
 
     pub fn full(base: Arc<dyn Projectable>) -> Result<Self> {
-        let physical_cols: Vec<&str> = base
-            .schema()
+        let schema = base.schema();
+        let requested_output_expr = Self::output_columns(schema);
+        // Standalone Arrow schemas can give virtual columns ordinary field IDs.
+        // Preserve name-based resolution for these, even though datasets reject them.
+        let physical_projection = if schema
             .fields
             .iter()
-            .map(|f| f.name.as_ref())
-            .collect::<Vec<_>>();
-
-        // `union_columns` takes field paths, so quote names that contain a backtick or dot.
-        let physical_paths = physical_cols
-            .iter()
-            .map(|name| format_field_path_minimal(&[name]))
-            .collect::<Vec<_>>();
-        let physical_projection =
-            Projection::empty(base.clone()).union_columns(&physical_paths, OnMissing::Ignore)?;
-
-        let requested_output_expr = physical_cols
-            .into_iter()
-            .map(|col_name| OutputColumn {
-                expr: Expr::Column(Column::from_name(col_name)),
-                name: col_name.to_string(),
-            })
-            .collect();
+            .any(|field| lance_core::is_system_column(&field.name))
+        {
+            let paths = schema
+                .fields
+                .iter()
+                .map(|field| format_field_path_minimal(&[&field.name]));
+            Projection::empty(Arc::clone(&base)).union_columns(paths, OnMissing::Ignore)?
+        } else {
+            // Walk the base once instead of resolving every name against the same schema.
+            // Unlike union_schema, this also keeps children with unassigned IDs (-1)
+            // between Schema::merge and field ID assignment.
+            Projection::empty(base).union_predicate(|_| true)
+        };
 
         Ok(Self::from_physical_projection(
             physical_projection,
@@ -1148,6 +1148,58 @@ mod tests {
             ),
         ]))
         .unwrap()
+    }
+
+    #[test]
+    fn test_full_preserves_nested_ids_and_literal_output_names() {
+        let mut schema = nested_base_schema();
+        schema.fields[0].name = "a`b".into();
+        schema.fields[0].id = 42;
+        schema.fields[1].children[0].name = ROW_ID.into();
+        let expected_ids = schema.field_ids().into_iter().collect::<HashSet<_>>();
+        let plan = ProjectionPlan::full(Arc::new(schema)).unwrap();
+
+        assert_eq!(plan.physical_projection.field_ids, expected_ids);
+        assert!(!plan.physical_projection.with_row_id);
+        assert_eq!(plan.requested_output_expr.len(), 2);
+        for (output, name) in plan.requested_output_expr.iter().zip(["a`b", "meta"]) {
+            assert_eq!(output.name, name);
+            assert_eq!(output.expr, Expr::Column(Column::from_name(name)));
+        }
+    }
+
+    #[test]
+    fn test_full_preserves_unassigned_fields() {
+        let mut base = nested_base_schema();
+        base.fields[1].children.clear();
+        let mut additions = nested_base_schema();
+        additions.fields[1].children[0].name = ROW_ID.into();
+        let mut merged = base.merge(&additions).unwrap();
+        merged
+            .extend(&[ArrowField::new("extra", DataType::Int32, true)])
+            .unwrap();
+        let expected = ArrowSchema::from(&merged);
+        let plan = ProjectionPlan::full(Arc::new(merged)).unwrap();
+
+        assert!(!plan.physical_projection.with_row_id);
+        assert_eq!(plan.output_schema().unwrap(), expected);
+    }
+
+    #[test]
+    fn test_full_resolves_virtual_columns_by_name() {
+        let schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("value", DataType::Int32, false),
+            ArrowField::new(ROW_ADDR, DataType::UInt64, false),
+        ]))
+        .unwrap();
+        let value_id = schema.fields[0].id;
+        let plan = ProjectionPlan::full(Arc::new(schema)).unwrap();
+
+        assert!(plan.physical_projection.with_row_addr);
+        assert_eq!(
+            plan.physical_projection.field_ids,
+            HashSet::from([value_id])
+        );
     }
 
     /// A nested child the base does not have must be reported, not dropped.

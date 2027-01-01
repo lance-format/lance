@@ -1574,8 +1574,7 @@ impl Projection {
     }
 
     pub fn full(base: Arc<dyn Projectable>) -> Self {
-        let schema = base.schema().clone();
-        Self::empty(base).union_schema(&schema)
+        Self::empty(Arc::clone(&base)).union_schema(base.schema())
     }
 
     /// The source the projection selects from.
