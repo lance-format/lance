@@ -336,7 +336,41 @@ pub fn get_task_context(
     // Build from the session state in place. `SessionContext::state` would clone
     // the whole state (every function map, rule list and option) only to drop
     // it, which is a measurable share of CPU for short queries.
-    let task_ctx = track_execution_memory(TaskContext::from(session_ctx), options);
+    configure_task_context(TaskContext::from(session_ctx), options)
+}
+
+/// Create a fresh execution context without copying the session's function registries.
+///
+/// Use only for plans known to perform no function lookup at execution time,
+/// including their children. Other plans must use [`get_task_context`].
+pub fn get_task_context_for_resolved_plan(
+    session_ctx: &SessionContext,
+    options: &LanceExecutionOptions,
+) -> Result<Arc<TaskContext>> {
+    // Mirror DataFusion's From<&SessionState> under one read lock. Keep the
+    // session's runtime and config, but avoid cloning hundreds of UDF names.
+    let task = {
+        let state = session_ctx.state_ref();
+        let state = state.read();
+        TaskContext::new(
+            None,
+            state.session_id().to_owned(),
+            state.config().clone(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Arc::clone(state.runtime_env()),
+        )
+    };
+    configure_task_context(task, options)
+}
+
+fn configure_task_context(
+    task: TaskContext,
+    options: &LanceExecutionOptions,
+) -> Result<Arc<TaskContext>> {
+    let task_ctx = track_execution_memory(task, options);
     let Some(batch_size) = options.validated_batch_size()? else {
         return Ok(Arc::new(task_ctx));
     };
@@ -1356,6 +1390,61 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &lookup(1024)));
         assert!(Arc::ptr_eq(&third, &lookup(4096)));
         assert!(!Arc::ptr_eq(&second, &lookup(2048)));
+    }
+
+    #[test]
+    fn resolved_task_context_keeps_execution_state_but_skips_function_maps() {
+        let options = LanceExecutionOptions {
+            batch_size: Some(17),
+            execution_stats_callback: Some(Arc::new(|_: &ExecutionSummaryCounts| {})),
+            ..Default::default()
+        };
+        let session = get_session_context(&options);
+        let first = get_task_context_for_resolved_plan(&session, &options).unwrap();
+        let second = get_task_context_for_resolved_plan(&session, &options).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first.session_id(), session.session_id());
+        assert_eq!(first.session_config().batch_size(), 17);
+        assert_eq!(
+            first.session_config().target_partitions(),
+            session.copied_config().target_partitions()
+        );
+        assert!(first.scalar_functions().is_empty());
+        assert!(first.higher_order_functions().is_empty());
+        assert!(first.aggregate_functions().is_empty());
+        assert!(first.window_functions().is_empty());
+        assert!(PeakRecordingPool::from_pool(first.memory_pool().as_ref()).is_some());
+        assert!(!Arc::ptr_eq(first.memory_pool(), second.memory_pool()));
+        let full = get_task_context(&session, &options).unwrap();
+        assert!(full.scalar_functions().contains_key("contains_tokens"));
+        let invalid = LanceExecutionOptions {
+            batch_size: Some(0),
+            ..Default::default()
+        };
+        assert!(get_task_context_for_resolved_plan(&session, &invalid).is_err());
+    }
+
+    #[test]
+    fn resolved_task_context_preserves_session_extension_identity() {
+        // Read budgets can use a session extension to identify one logical query.
+        let identity = Arc::new(RequiredExtension);
+        let config = SessionConfig::new().with_extension(Arc::clone(&identity));
+        let session = SessionContext::new_with_config(config);
+        let original_batch_size = session.copied_config().batch_size();
+
+        for batch_size in [None, Some(17)] {
+            let options = LanceExecutionOptions {
+                batch_size,
+                ..Default::default()
+            };
+            let task = get_task_context_for_resolved_plan(&session, &options).unwrap();
+            let inherited = task
+                .session_config()
+                .get_extension::<RequiredExtension>()
+                .unwrap();
+            assert!(Arc::ptr_eq(&identity, &inherited));
+        }
+        assert_eq!(session.copied_config().batch_size(), original_batch_size);
     }
 
     #[test]
