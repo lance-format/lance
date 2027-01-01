@@ -569,7 +569,10 @@ impl RowMergePlan {
                             column,
                             &criteria,
                             Some(super::TrainingRows::Fragments(fragments)),
-                            super::TrainingScanOptions::default(),
+                            super::TrainingScanOptions {
+                                memory_pool: Some(Arc::clone(&dyn_build_pool)),
+                                ..Default::default()
+                            },
                         )
                         .await?;
                         let plugin = LabelListIndexPlugin;
@@ -577,7 +580,7 @@ impl RowMergePlan {
                         let mut request = plugin.new_training_request("", &arrow_field)?;
                         request.set_memory_pool(Arc::clone(&dyn_build_pool));
                         let mut created = plugin
-                            .train_index(stream, store, request, None, progress)
+                            .train_index(stream, store, request, None, Arc::clone(&progress))
                             .await?;
                         if !segments[0].results_are_row_addrs() {
                             created.index_version = LABEL_LIST_ROW_ID_DOMAIN_VERSION;

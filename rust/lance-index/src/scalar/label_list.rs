@@ -788,9 +788,11 @@ impl LabelListIndex {
                 value_type,
                 sorted,
                 old_segments,
-                memory_limit,
-                memory_pool,
-                nulls_coverage,
+                LabelListWriteOptions {
+                    memory_limit,
+                    memory_pool,
+                    nulls_coverage,
+                },
                 move || {
                     list_nulls |= &*new_nulls.lock().unwrap();
                     list_nulls
@@ -1522,6 +1524,12 @@ fn sort_labels_by_value_with_pool(
 /// input row has passed it. The buffer is attached after the data pages for the
 /// same reason; `add_global_buffer` records its index in the file metadata, so
 /// position does not matter to readers.
+struct LabelListWriteOptions {
+    memory_limit: Option<u64>,
+    memory_pool: Arc<dyn MemoryPool>,
+    nulls_coverage: ListNullsCoverage,
+}
+
 #[cfg(test)]
 async fn write_label_list_index(
     store: &dyn IndexStore,
@@ -1537,9 +1545,11 @@ async fn write_label_list_index(
         value_type,
         sorted_labels,
         old_segments,
-        memory_limit,
-        default_scalar_memory_pool(),
-        nulls_coverage,
+        LabelListWriteOptions {
+            memory_limit,
+            memory_pool: default_scalar_memory_pool(),
+            nulls_coverage,
+        },
         list_nulls,
     )
     .await
@@ -1550,9 +1560,7 @@ async fn write_label_list_index_with_pool(
     value_type: &DataType,
     sorted_labels: SendableRecordBatchStream,
     old_segments: Vec<OldSegment<'_>>,
-    memory_limit: Option<u64>,
-    memory_pool: Arc<dyn MemoryPool>,
-    nulls_coverage: ListNullsCoverage,
+    options: LabelListWriteOptions,
     list_nulls: impl FnOnce() -> RowAddrTreeMap,
 ) -> Result<IndexFile> {
     // The sort is still streaming when postings start to accumulate. Tightening
@@ -1561,14 +1569,14 @@ async fn write_label_list_index_with_pool(
         store,
         BITMAP_LOOKUP_NAME,
         value_type,
-        memory_limit,
-        memory_pool,
+        options.memory_limit,
+        options.memory_pool,
         Arc::new(ScalarMemoryStats::default()),
     )
     .await?;
     build_index_map(sorted_labels, old_segments, &mut writer, ROW_ADDR).await?;
     let nulls = list_nulls();
-    if nulls_coverage != ListNullsCoverage::UnknownLegacyV0 || !nulls.is_empty() {
+    if options.nulls_coverage != ListNullsCoverage::UnknownLegacyV0 || !nulls.is_empty() {
         writer
             .add_global_buffer(
                 LABEL_LIST_NULLS_METADATA_KEY.to_string(),
@@ -1576,7 +1584,7 @@ async fn write_label_list_index_with_pool(
             )
             .await?;
     }
-    if nulls_coverage == ListNullsCoverage::Exact {
+    if options.nulls_coverage == ListNullsCoverage::Exact {
         writer.add_metadata(
             LABEL_LIST_NULLS_EXACT_METADATA_KEY.to_string(),
             LABEL_LIST_NULLS_EXACT_VALUE.to_string(),
@@ -1645,9 +1653,11 @@ async fn train_label_list_index_with_plan_and_pool(
         &value_type,
         sorted,
         Vec::new(),
-        memory_limit,
-        shared_pool,
-        ListNullsCoverage::Exact,
+        LabelListWriteOptions {
+            memory_limit,
+            memory_pool: shared_pool,
+            nulls_coverage: ListNullsCoverage::Exact,
+        },
         || list_nulls.lock().unwrap().clone(),
     )
     .await?;
