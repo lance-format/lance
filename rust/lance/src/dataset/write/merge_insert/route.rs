@@ -162,7 +162,9 @@ pub(super) fn is_row_id_key(on: &[String]) -> bool {
 
 /// `_rowid` joins the source and target but is not a persisted source column.
 /// Exclude it only for payload compatibility checks; execution keeps the key.
-/// A nullable `_rowid` is rejected rather than treated as an unknown id.
+/// Nullability cannot express the key contract: Lance's own `with_row_id()`
+/// output declares `_rowid` nullable, so null values are rejected at the
+/// source boundary rather than inferred from the schema.
 fn source_for_schema_validation<'a>(
     params: &MergeInsertParams,
     source: &'a Schema,
@@ -181,11 +183,6 @@ fn source_for_schema_validation<'a>(
         return Err(Error::invalid_input(format!(
             "Merge insert source column '{ROW_ID}' must have type UInt64, got {}",
             row_id_field.data_type()
-        )));
-    }
-    if row_id_field.is_nullable() {
-        return Err(Error::invalid_input(format!(
-            "Merge insert source column '{ROW_ID}' must not be nullable"
         )));
     }
     let fields = source

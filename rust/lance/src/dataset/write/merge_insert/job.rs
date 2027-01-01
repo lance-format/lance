@@ -19,11 +19,11 @@ use super::update_fragments::PartialStruct;
 use super::{
     DeduplicatingSourcePartitionStream, INDEXED_JOIN_BATCH_ROWS, MERGE_ACTION_COLUMN,
     MERGE_SOURCE_SENTINEL, MergeInsertAnalysis, MergeInsertBudget, MergeInsertJob,
-    MergeInsertWriteMode, MergeInsertWriteStrategy, MergeStats, SourceDedupeBehavior,
-    UncommittedMergeInsert, WhenMatched, WhenNotMatchedBySource, add_skipped_duplicates_atomic,
-    canonical_source_schema, collect_merge_joins, created_blob_payloads,
-    extract_normalized_join_key, fill_missing_target_columns, logical_plan, one_shot_provider,
-    resolve_target_bases, source_in_table_representation, target_blob_handling,
+    MergeInsertWriteMode, MergeInsertWriteStrategy, MergeStats, RowIdValidatingPartitionStream,
+    SourceDedupeBehavior, UncommittedMergeInsert, WhenMatched, WhenNotMatchedBySource,
+    add_skipped_duplicates_atomic, canonical_source_schema, collect_merge_joins,
+    created_blob_payloads, extract_normalized_join_key, fill_missing_target_columns, logical_plan,
+    one_shot_provider, resolve_target_bases, source_in_table_representation, target_blob_handling,
 };
 use super::{analysis, row_ids};
 use crate::dataset::scanner::{BATCH_SIZE_FALLBACK, DEFAULT_IO_BUFFER_SIZE, bound_sort_input};
@@ -1457,6 +1457,19 @@ impl MergeInsertJob {
         // FirstSeen must observe the caller's source order even though the join can
         // reorder batches. Deduplicating source partitions sequentially before
         // the join fixes the winner at that contract boundary.
+        // `_rowid` is nullable in Lance's own with_row_id() output, so null
+        // keys must be rejected from the source batches rather than from the
+        // schema. Wrap the provider before either the deduplication or the join
+        // reads it.
+        let provider = if route::is_row_id_key(&self.params.on) {
+            let source_plan = provider
+                .scan(&source_budget.session_ctx.state(), None, &[], None)
+                .await?;
+            let (schema, partitions) = RowIdValidatingPartitionStream::partitions(source_plan)?;
+            Arc::new(StreamingTable::try_new(schema, partitions)?) as Arc<dyn TableProvider>
+        } else {
+            provider
+        };
         let source_skipped_duplicates = Arc::new(AtomicU64::new(0));
         let deduplicated_source: Option<Arc<dyn TableProvider>> =
             if self.params.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen {

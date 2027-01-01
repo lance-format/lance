@@ -78,7 +78,7 @@ use futures::{
     stream::{self},
 };
 use lance_core::{
-    Error, Result,
+    Error, ROW_ID, Result,
     datatypes::SchemaCompareOptions,
     error::{InvalidInputSnafu, box_error},
 };
@@ -1034,6 +1034,74 @@ impl PartitionStream for DeduplicatingSourcePartitionStream {
         Box::pin(RecordBatchStreamAdapter::new(
             self.schema.clone(),
             deduplicated,
+        ))
+    }
+}
+
+/// Reject `_rowid` join keys with null values before the join.
+///
+/// `_rowid` is nullable in Lance's own `with_row_id()` output because its
+/// validity bitmap doubles as a selection vector, so the source schema cannot
+/// express this constraint. A null key never matches a target row and would be
+/// silently skipped by the join, hiding a caller mistake.
+#[derive(Debug)]
+pub(super) struct RowIdValidatingPartitionStream {
+    input: Arc<dyn ExecutionPlan>,
+    schema: Arc<Schema>,
+    row_id_col: usize,
+    partition: usize,
+}
+
+impl RowIdValidatingPartitionStream {
+    /// One stream per input partition, so validating the key does not collapse
+    /// the source's parallelism before the join.
+    pub(super) fn partitions(
+        input: Arc<dyn ExecutionPlan>,
+    ) -> Result<(Arc<Schema>, Vec<Arc<dyn PartitionStream>>)> {
+        let schema = input.schema();
+        let row_id_col = schema.index_of(ROW_ID).map_err(|_| {
+            Error::invalid_input(format!(
+                "Merge insert source is missing the '{ROW_ID}' join key"
+            ))
+        })?;
+        let partition_count = input.properties().output_partitioning().partition_count();
+        let partitions = (0..partition_count)
+            .map(|partition| {
+                Arc::new(Self {
+                    input: input.clone(),
+                    schema: schema.clone(),
+                    row_id_col,
+                    partition,
+                }) as Arc<dyn PartitionStream>
+            })
+            .collect();
+        Ok((schema, partitions))
+    }
+}
+
+impl PartitionStream for RowIdValidatingPartitionStream {
+    fn schema(&self) -> &Arc<Schema> {
+        &self.schema
+    }
+
+    fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let row_id_col = self.row_id_col;
+        let validated = self.input.execute(self.partition, context).map(move |batch| {
+            let batch = batch?;
+            let null_count = batch.column(row_id_col).null_count();
+            if null_count > 0 {
+                return Err(DataFusionError::External(Box::new(Error::invalid_input(
+                    format!(
+                        "Merge insert source column '{ROW_ID}' contains {null_count} null value(s); row IDs cannot be null"
+                    ),
+                ))));
+            }
+            Ok(batch)
+        });
+
+        Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            validated,
         ))
     }
 }

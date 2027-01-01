@@ -1965,13 +1965,15 @@ async fn test_merge_insert_row_id_requires_uint64() {
 }
 
 #[tokio::test]
-async fn test_merge_insert_row_id_rejects_nullable_key() {
+async fn test_merge_insert_row_id_rejects_null_values() {
     let dataset = create_test_dataset(
-        "memory://merge_insert_row_id_nullable",
+        "memory://merge_insert_row_id_null_values",
         LanceFileVersion::Stable,
         true,
     )
     .await;
+    // Lance's own with_row_id() output declares _rowid nullable, so a nullable
+    // schema alone is a valid source shape. Only null values are rejected.
     let source_schema = Arc::new(Schema::new(vec![
         Field::new(ROW_ID, DataType::UInt64, true),
         Field::new("value", DataType::UInt32, true),
@@ -1990,24 +1992,90 @@ async fn test_merge_insert_row_id_rejects_nullable_key() {
         .when_not_matched(WhenNotMatched::DoNothing)
         .try_build()
         .unwrap();
+    job.explain_plan(Some(source_schema.as_ref()), false)
+        .await
+        .expect("a nullable _rowid schema is a valid source shape");
     let errors = vec![
-        job.explain_plan(Some(source_schema.as_ref()), false)
-            .await
-            .expect_err("explain_plan accepted a nullable _rowid"),
         job.analyze_plan_batches(vec![source.clone()])
             .await
-            .expect_err("analyze_plan accepted a nullable _rowid"),
+            .expect_err("analyze_plan accepted a null _rowid"),
         job.execute_reader(RecordBatchIterator::new([Ok(source)], source_schema))
             .await
-            .expect_err("execute accepted a nullable _rowid"),
+            .expect_err("execute accepted a null _rowid"),
     ];
+    // A build-side stream error is shared across join partitions, so the
+    // InvalidInput can arrive inside an External wrapper. Inspect the source
+    // chain, which is how that wrapper is meant to be read.
+    fn contains_invalid_input(error: &Error) -> bool {
+        if matches!(error, Error::InvalidInput { .. }) {
+            return true;
+        }
+        let mut source = std::error::Error::source(error);
+        while let Some(current) = source {
+            if current
+                .downcast_ref::<Error>()
+                .is_some_and(|error| matches!(error, Error::InvalidInput { .. }))
+            {
+                return true;
+            }
+            source = current.source();
+        }
+        false
+    }
     for error in errors {
-        assert!(matches!(&error, Error::InvalidInput { .. }));
         assert!(
-            error.to_string().contains("must not be nullable"),
+            contains_invalid_input(&error),
+            "expected an InvalidInput rejection, got: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("row IDs cannot be null"),
             "unexpected error: {error}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_merge_insert_row_id_accepts_nullable_schema_without_nulls() {
+    let dataset = create_test_dataset(
+        "memory://merge_insert_row_id_nullable_no_nulls",
+        LanceFileVersion::Stable,
+        true,
+    )
+    .await;
+    // A real caller scans stable row ids with with_row_id() and feeds the
+    // result back into an update-only merge. Its _rowid field is nullable.
+    let scanned = dataset.scan().with_row_id().try_into_batch().await.unwrap();
+    assert!(
+        scanned
+            .schema()
+            .field_with_name(ROW_ID)
+            .unwrap()
+            .is_nullable()
+    );
+    let num_rows = scanned.num_rows();
+    let value_idx = scanned.schema().index_of("value").unwrap();
+    let mut columns = scanned.columns().to_vec();
+    columns[value_idx] = Arc::new(UInt32Array::from(vec![42_u32; num_rows]));
+    let source = RecordBatch::try_new(scanned.schema(), columns).unwrap();
+
+    let job = MergeInsertBuilder::try_new(dataset, vec![ROW_ID.to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap();
+    let (dataset, stats) = job.execute_batches(vec![source]).await.unwrap();
+    assert_eq!(stats.num_updated_rows, num_rows as u64);
+    assert_eq!(stats.num_inserted_rows, 0);
+    let actual = dataset.scan().try_into_batch().await.unwrap();
+    let values = actual
+        .column_by_name("value")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt32Array>()
+        .unwrap();
+    assert_eq!(values.len(), num_rows);
+    assert!(values.iter().all(|value| value == Some(42)));
 }
 
 #[tokio::test]
