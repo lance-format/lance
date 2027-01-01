@@ -127,7 +127,7 @@ impl InvertedIndex {
             let addresses = addresses.expect("address projection read is always scheduled");
             // Compressed posting keys are ordered local DocIds even when stable
             // row IDs or compaction make the projected row addresses unordered.
-            let cursors = postings
+            let mut cursors = postings
                 .iter()
                 .map(|posting| -> Result<_> {
                     match posting {
@@ -143,8 +143,11 @@ impl InvertedIndex {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            for (advanced, doc) in cursors.into_iter().kmerge().dedup().enumerate() {
-                if let Some(row) = addresses.address(DocId::new(doc))
+            // A cursor owns a block-sized decode buffer. Keep it in place when
+            // the merge heap swaps heads, and reuse the span for adjacent DocIds.
+            let mut hint = 0;
+            for (advanced, doc) in cursors.iter_mut().kmerge().dedup().enumerate() {
+                if let Some(row) = addresses.address_with_hint(DocId::new(doc), &mut hint)
                     && mask.selected(row)
                 {
                     // A local DocId union alone cannot deduplicate across
