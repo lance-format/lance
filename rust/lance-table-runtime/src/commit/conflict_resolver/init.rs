@@ -176,6 +176,10 @@ impl<'a> TransactionRebase<'a> {
                 let initial_fragments =
                     initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
+                // The schema the update read, so it can recognize a concurrent
+                // Merge that only added columns.
+                let read_schema =
+                    read_schema_for_rebase(dataset, &transaction, &modified_fragment_ids).await?;
                 let mut rebase = Self {
                     transaction,
                     row_history,
@@ -189,7 +193,7 @@ impl<'a> TransactionRebase<'a> {
                     current_live: None,
                     current_schema: None,
                     read_fragments: None,
-                    read_schema: None,
+                    read_schema,
                     reuse: Default::default(),
                     staged_replay: false,
                     delete_row_overlap_requires_retry: false,
@@ -342,8 +346,9 @@ impl<'a> TransactionRebase<'a> {
     }
 
     /// Use the transaction's read snapshot for CreateIndex and Merge schema
-    /// checks, and to name the fields an action set's conflict message
-    /// mentions. The submitting handle may already be newer, hiding rewritten
+    /// checks, to name the fields an action set's conflict message mentions,
+    /// and for an Update to recognize a concurrent Merge that only added
+    /// columns. The submitting handle may already be newer, hiding rewritten
     /// columns or removed fields when compared with the latest version.
     pub(crate) async fn with_read_version_dataset(mut self, dataset: &Table) -> Result<Self> {
         match self.transaction.operation {
@@ -354,7 +359,9 @@ impl<'a> TransactionRebase<'a> {
                 });
                 self.read_schema = Some(dataset.schema().clone());
             }
-            Operation::Merge { .. } | Operation::CompositeOperation(_) => {
+            Operation::Merge { .. }
+            | Operation::CompositeOperation(_)
+            | Operation::Update { .. } => {
                 self.read_schema = Some(dataset.schema().clone());
             }
             _ => {}
@@ -777,6 +784,37 @@ async fn rewrite_reuse_state(
         read_entry,
         added_transitions,
     })
+}
+
+/// The schema of the version `transaction` read, or `None` when it modifies no
+/// fragment and so has no read state to compare against.
+///
+/// Taken from the read version rather than from `dataset`, which a commit
+/// attempt may have moved past: fields added or dropped since would then look
+/// like changes the transaction could rebase over.
+async fn read_schema_for_rebase(
+    dataset: &Table,
+    transaction: &Transaction,
+    modified_fragment_ids: &HashSet<u64>,
+) -> Result<Option<Schema>> {
+    if modified_fragment_ids.is_empty() {
+        return Ok(None);
+    }
+
+    if dataset.manifest.version != transaction.read_version {
+        // Same as `initial_fragments_for_rebase`: the read version may have
+        // been garbage-collected, and the error must reach the caller rather
+        // than panic.
+        Ok(Some(
+            dataset
+                .checkout_version(transaction.read_version)
+                .await?
+                .schema()
+                .clone(),
+        ))
+    } else {
+        Ok(Some(dataset.schema().clone()))
+    }
 }
 
 async fn initial_fragments_for_rebase(

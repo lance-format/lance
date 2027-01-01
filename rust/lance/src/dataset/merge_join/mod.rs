@@ -57,7 +57,9 @@ use lance_table::format::Fragment;
 use super::Dataset;
 use super::fragment::FileFragment;
 use super::hash_joiner::HashJoiner;
-use super::schema_evolution::{cleanup_new_column_data_files, merge_introduces_required_field};
+use lance_table::transaction::merge_introduces_required_field;
+
+use super::schema_evolution::cleanup_new_column_data_files;
 use super::transaction::{Operation, TransactionBuilder};
 use super::update_join::late_materialize::{
     materialize_payloads_allowing_oversized_row, unique_column_name,

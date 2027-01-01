@@ -186,6 +186,20 @@ impl DataFile {
         }
     }
 
+    /// Whether `other` names the same physical file with the same layout.
+    ///
+    /// Compares identity fields only. `file_size_bytes` is a cache that scans
+    /// can populate in place, and `file_metadata_size_bytes` is an advisory
+    /// hint, so neither tells two descriptions of one file apart.
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.fields == other.fields
+            && self.column_indices == other.column_indices
+            && self.file_major_version == other.file_major_version
+            && self.file_minor_version == other.file_minor_version
+            && self.base_id == other.base_id
+    }
+
     pub fn new_legacy_from_fields(
         path: impl Into<String>,
         fields: Vec<i32>,
@@ -839,6 +853,57 @@ impl Fragment {
         }
     }
 
+    /// Whether this fragment names the same base data files, in the same order
+    /// and with the same layout, as `other`.
+    ///
+    /// Files are compared with [`DataFile::is_same_file`], so a cached size
+    /// that a scan filled in on one copy of the manifest is not a change.
+    pub fn has_same_data_files(&self, other: &Self) -> bool {
+        self.files.len() == other.files.len()
+            && self
+                .files
+                .iter()
+                .zip(&other.files)
+                .all(|(ours, theirs)| ours.is_same_file(theirs))
+    }
+
+    /// Whether this fragment carries the same data as `read`, a fragment that
+    /// an operation took as its input.
+    ///
+    /// Files are compared with [`DataFile::is_same_file`], base and overlay
+    /// alike, so a cached size is not a change. `clustering_id` and `metadata`
+    /// are not compared: an operation on the same fragment keeps the current
+    /// fragment's values for them, whatever its staged copy carried.
+    pub fn is_unchanged_from(&self, read: &Self) -> bool {
+        // Destructured on purpose: a new field here fails to compile until
+        // someone decides whether it is part of the fragment's data.
+        let Self {
+            id,
+            files: _,
+            overlays,
+            deletion_file,
+            row_id_meta,
+            physical_rows,
+            last_updated_at_version_meta,
+            created_at_version_meta,
+            clustering_id: _,
+            metadata: _,
+        } = read;
+        self.id == *id
+            && self.has_same_data_files(read)
+            && self.overlays.len() == overlays.len()
+            && self.overlays.iter().zip(overlays).all(|(ours, theirs)| {
+                ours.data_file.is_same_file(&theirs.data_file)
+                    && ours.coverage == theirs.coverage
+                    && ours.committed_version == theirs.committed_version
+            })
+            && self.deletion_file == *deletion_file
+            && self.physical_rows == *physical_rows
+            && self.row_id_meta == *row_id_meta
+            && self.last_updated_at_version_meta == *last_updated_at_version_meta
+            && self.created_at_version_meta == *created_at_version_meta
+    }
+
     /// Every Lance-format file this fragment references: the base data files
     /// plus the data file of each overlay. The fragment's other referenced
     /// files are not in this format: a deletion file is `.arrow` or `.bin`, and
@@ -1334,6 +1399,58 @@ mod tests {
             *round_tripped.overlays[0].coverage_for_field(5).unwrap(),
             bitmap
         );
+    }
+
+    #[test]
+    fn test_fragment_is_unchanged_from_ignores_cached_sizes() {
+        let fragment = |base_size: u64, overlay_size: u64| -> Fragment {
+            let mut base = DataFile::new_legacy_from_fields("base.lance", vec![1, 3], None);
+            base.file_size_bytes = NonZero::new(base_size).into();
+            base.file_metadata_size_bytes = NonZero::new(base_size);
+            let mut overlay = DataFile::new_legacy_from_fields("overlay-0.lance", vec![5], None);
+            overlay.file_size_bytes = NonZero::new(overlay_size).into();
+            overlay.file_metadata_size_bytes = NonZero::new(overlay_size);
+            let mut fragment = Fragment::new(7).with_physical_rows(3);
+            fragment.files = vec![base];
+            fragment.overlays = vec![DataOverlayFile {
+                data_file: overlay,
+                coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+                committed_version: 4,
+            }];
+            fragment
+        };
+
+        let read = fragment(10, 10);
+        assert!(fragment(10, 10).is_unchanged_from(&read));
+        // A cached size that a scan filled in is not a change, for an overlay
+        // as much as for a base file.
+        assert!(fragment(20, 30).is_unchanged_from(&read));
+
+        // Overlay coverage is part of the data.
+        let mut wider_coverage = fragment(10, 10);
+        wider_coverage.overlays[0].coverage =
+            OverlayCoverage::dense(RoaringBitmap::from_iter([0u32, 1]));
+        assert!(!wider_coverage.is_unchanged_from(&read));
+
+        // Operations keep the current fragment's clustering id and metadata,
+        // so a merge that changed them loses nothing.
+        let mut tagged = fragment(10, 10);
+        tagged.clustering_id = Some(2);
+        tagged
+            .metadata
+            .insert("key".to_string(), "value".to_string());
+        assert!(tagged.is_unchanged_from(&read));
+
+        let mut replaced = fragment(10, 10);
+        replaced.files[0].path = "rewritten.lance".into();
+        assert!(!replaced.is_unchanged_from(&read));
+
+        let mut extra_file = fragment(10, 10);
+        extra_file
+            .files
+            .push(DataFile::new_legacy_from_fields("c.lance", vec![5], None));
+        assert!(!extra_file.is_unchanged_from(&read));
+        assert!(!extra_file.has_same_data_files(&read));
     }
 
     #[test]

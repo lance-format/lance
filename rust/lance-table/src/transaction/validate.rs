@@ -975,20 +975,10 @@ pub fn schema_fragments_legacy_valid(schema: &Schema, fragments: &[Fragment]) ->
 #[inline]
 pub(super) fn merge_fragment_physically_rewritten(prev: &Fragment, merged: &Fragment) -> bool {
     debug_assert_eq!(prev.id, merged.id);
-    if prev.files.len() != merged.files.len() {
-        return true;
-    }
-    // Compare identity fields only. file_size_bytes is an AtomicU64 cache that
+    // Identity fields only: file_size_bytes is an AtomicU64 cache that
     // concurrent scans can populate in place on the manifest's DataFile, so it
     // must not be part of the rewrite check.
-    prev.files.iter().zip(merged.files.iter()).any(|(p, m)| {
-        p.path != m.path
-            || p.fields != m.fields
-            || p.column_indices != m.column_indices
-            || p.file_major_version != m.file_major_version
-            || p.file_minor_version != m.file_minor_version
-            || p.base_id != m.base_id
-    })
+    !prev.has_same_data_files(merged)
 }
 
 /// Validate that Merge operations preserve all original fragments.

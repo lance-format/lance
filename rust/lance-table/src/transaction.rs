@@ -66,7 +66,8 @@ pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
 pub use manifest_seal::{check_fragment_ids, fix_schema, seal_manifest_after_migration};
 pub use operation::{
     DataOverlayGroup, DataReplacementGroup, FragmentColumnRewrite, Operation, RewriteGroup,
-    RewrittenIndex, TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets, reordered_sources,
+    RewrittenIndex, TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets,
+    merge_introduces_required_field, reordered_sources,
 };
 pub use prepare::{FragReuseUpdate, PreparedIndices};
 pub use row_version::has_writer_placed_lineage;

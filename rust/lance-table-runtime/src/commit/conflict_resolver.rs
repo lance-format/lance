@@ -107,7 +107,9 @@ pub struct TransactionRebase<'a> {
     /// to detect in-place column rewrites even after transaction cleanup and
     /// fields a concurrent `Merge` removed or retyped, and for a `Merge` to
     /// detect fields it removes or retypes that a concurrent `CreateIndex`
-    /// depends on.
+    /// depends on. The schema is also kept for an action set, whose footprints
+    /// relate fields through it, and for an Update, to recognize a concurrent
+    /// `Merge` that only added columns.
     read_fragments: Option<ReadFragments>,
     read_schema: Option<lance_core::datatypes::Schema>,
     /// For a `Rewrite` carrying a fragment reuse entry: what it adds relative

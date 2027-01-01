@@ -451,7 +451,20 @@ Here are the operations that are retryable conflicts with Update:
 
 - Rewrite (only if overlapping fragments)
 - DataReplacement (only if overlapping fragments)
-- Merge (always)
+- Merge, unless the merge meets all of the following:
+  - It only adds fields, and the outermost new field on each path is nullable (fields nested beneath it may be
+    required).
+  - It keeps every field the update read with the same id, name, logical type, and parent, and does not make a nullable
+    field required.
+  - It leaves every fragment the update modifies as the update read it: same data files (same path, field ids, column
+    indices, file version and base; a cached file size or metadata size hint may differ), same overlays,
+    deletion file, physical row count, and row id and version metadata.
+
+  (notice: these are the necessary conditions for an update to rebase a merge; implementations may be stricter and
+  treat more merges as conflicts)
+
+The typical case is `add_columns` of all-null columns, which changes metadata only. An update that checks inserted keys
+for duplicates has no way to check the merge's new rows, so it always conflicts with a Merge.
 
 Similar to Delete, the Update operation can rebase other modifications to the deletion mask. Here are the operations that
 are rebaseable conflicts with Update:
