@@ -27,7 +27,8 @@ import "index_metadata.proto";
  * table-level counts directly readable from the manifest.
  *
  * Manifest LSM requires known physical and deleted row counts on every live
- * fragment; zero unambiguously means zero rows.
+ * fragment; zero unambiguously means zero rows. Every file in
+ * `DataFragment.files` must also have a recorded size.
  */
 message ManifestLsmMetadata {
   // Layout version of this metadata structure. Must be 1.
@@ -49,10 +50,7 @@ message ManifestLsmMetadata {
   // Exact number of entries in `DataFragment.files` across all live fragments.
   uint64 total_data_files = 9;
 
-  /* Sum of the `DataFile.file_size_bytes` values recorded for those files, for
-   * reporting only. A file whose size is not recorded adds zero, so this can be
-   * lower than the real total. Readers must not reject a table because of it.
-   */
+  // Exact sum of `DataFile.file_size_bytes` over the same files.
   uint64 total_data_file_bytes = 10;
 
   /* Exact number of live fragments whose deletion vector is in a deletion file

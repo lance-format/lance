@@ -710,7 +710,8 @@ impl ::prost::Name for IndexFile {
 /// table-level counts directly readable from the manifest.
 ///
 /// Manifest LSM requires known physical and deleted row counts on every live
-/// fragment; zero unambiguously means zero rows.
+/// fragment; zero unambiguously means zero rows. Every file in
+/// `DataFragment.files` must also have a recorded size.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ManifestLsmMetadata {
     /// Layout version of this metadata structure. Must be 1.
@@ -730,9 +731,7 @@ pub struct ManifestLsmMetadata {
     /// Exact number of entries in `DataFragment.files` across all live fragments.
     #[prost(uint64, tag = "9")]
     pub total_data_files: u64,
-    /// Sum of the `DataFile.file_size_bytes` values recorded for those files, for
-    /// reporting only. A file whose size is not recorded adds zero, so this can be
-    /// lower than the real total. Readers must not reject a table because of it.
+    /// Exact sum of `DataFile.file_size_bytes` over the same files.
     #[prost(uint64, tag = "10")]
     pub total_data_file_bytes: u64,
     /// Exact number of live fragments whose deletion vector is in a deletion file

@@ -236,18 +236,15 @@ omits data files, resolving a fragment touched by it still reads the base
 Every live fragment must have known `physical_rows` (`0` means zero rows) and,
 when `deletion_file` is present, known `num_deleted_rows` (`<= physical_rows`).
 Visible rows equal `physical_rows - num_deleted_rows` (`0` deleted if absent).
-`ManifestLsmMetadata` maintains exact `total_fragments`, `total_rows`,
-`visible_rows` (`<= total_rows`), `total_data_files`, and `total_deletion_files`
-(`<= total_fragments`) by subtracting each touched fragment's old contribution
-and adding its new contribution (with overflow and underflow rejected). Overlay
-files and inline deletion vectors are not counted as files.
+Every file in `DataFragment.files` must have a recorded `file_size_bytes`, so
+writers look up any missing size before they commit.
 
-`total_data_file_bytes` is maintained the same way but is for reporting only. A
-data file without a recorded size adds `0`, so it can be lower than the real
-total. A writer that replaces or removes a fragment subtracts the sizes in the
-stored record, not sizes it learned later, or the total would drift down.
-Writers clamp it at `0` instead of failing, and readers never reject a version
-because of it.
+`ManifestLsmMetadata` maintains exact `total_fragments`, `total_rows`,
+`visible_rows` (`<= total_rows`), `total_data_files`, `total_data_file_bytes`,
+and `total_deletion_files` (`<= total_fragments`) by subtracting each touched
+fragment's old contribution and adding its new contribution (with overflow and
+underflow rejected). Overlay files and inline deletion vectors are not counted
+as files.
 
 On superblock load, readers compute exclusive visible-row prefix sums from
 `l2_leaves`:
@@ -405,11 +402,11 @@ clearing any dynamic fragment flag.
 
 - **Flat-to-LSM upgrade**: Writers must preserve fragment order, row IDs,
   lineage, schema, indices, and `base_paths`, and resolve any legacy unknown
-  `physical_rows` or `num_deleted_rows` counts. Writers must reject inputs with
-  duplicate or out-of-order fragment IDs (since LSM orders by ascending
-  `fragment_id`). An upgrade commit must record a fresh `Transaction` (never
-  reusing the parent version's transaction UUID, operation, or transaction file
-  reference).
+  `physical_rows`, `num_deleted_rows`, or data file size. Writers must reject
+  inputs with duplicate or out-of-order fragment IDs (since LSM orders by
+  ascending `fragment_id`). An upgrade commit must record a fresh `Transaction`
+  (never reusing the parent version's transaction UUID, operation, or
+  transaction file reference).
 - **Metadata preserved across versions**: Once a table uses Manifest LSM, all
   subsequent commits (`Overwrite`, `Restore`, `ResetTable`) stay in Manifest LSM
   and preserve `max_fragment_id`, `next_row_id`, `max_allocated_field_id`,
@@ -619,8 +616,9 @@ file_minor_version)` (remapped when repacking). Protobuf columns hold raw
 wire-format messages with no length prefix or extra compression:
 
 - **`file_descriptor`**: non-empty `path`; `file_size_bytes` /
-  `file_metadata_size_bytes` are `null` for unknown or `> 0`; `file_meta` is
-  `null` or non-empty `DataFile` protobuf with all lifted fields cleared.
+  `file_metadata_size_bytes` are `null` for unknown or `> 0` (entries in `files`
+  always have `file_size_bytes`); `file_meta` is `null` or non-empty `DataFile`
+  protobuf with all lifted fields cleared.
 - **`overlay_descriptor`**: `overlay_meta` is `DataOverlayFile` protobuf with
   `data_file` omitted.
 - **`fragment_base`**: `fragment_meta` is `DataFragment` protobuf with `id == 0`
