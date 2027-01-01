@@ -140,6 +140,10 @@ name = "pq_assignment"
 harness = false
 
 [[bench]]
+name = "partition_map"
+harness = false
+
+[[bench]]
 name = "hnsw"
 harness = false
 

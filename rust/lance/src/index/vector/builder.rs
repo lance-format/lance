@@ -62,7 +62,9 @@ use lance_index::vector::v3::shuffler::{
 };
 use lance_index::vector::v3::subindex::SubIndexType;
 use lance_index::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN, PQ_CODE_COLUMN, VectorIndex};
-use lance_index::vector::{PART_ID_FIELD, ivf::IvfTransformer, ivf::storage::IvfModel};
+use lance_index::vector::{
+    PART_ID_FIELD, ivf::IvfTransformer, ivf::shuffler::PartitionMap, ivf::storage::IvfModel,
+};
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, pb,
     vector::{
@@ -110,7 +112,7 @@ use crate::index::vector::utils::{
 use super::v2::IVFIndex;
 use super::{
     fresh_vector_build_address_domain, has_unowned_fragment_rows,
-    ivf::load_precomputed_partitions_if_available,
+    ivf::load_precomputed_partition_map_if_available,
     partition_artifact::PartitionArtifactShuffleReader,
     remap_for_owned_fragments, resolve_shared_remap,
     utils::{self, get_vector_type},
@@ -2934,11 +2936,11 @@ async fn shuffle_transformed(
     split_budget: Option<Arc<SplitShuffleBudget>>,
 ) -> Result<Option<Box<dyn ShuffleReader>>> {
     let precomputed_partitions = if let Some(params) = ivf_params {
-        load_precomputed_partitions_if_available(params)
+        load_precomputed_partition_map_if_available(params)
             .await?
             .unwrap_or_default()
     } else {
-        HashMap::new()
+        PartitionMap::default()
     };
 
     let partition_map = Arc::new(precomputed_partitions);
@@ -2962,7 +2964,7 @@ async fn shuffle_transformed(
         (data, get_num_compute_intensive_cpus())
     };
     let transform_one = move |batch: Result<RecordBatch>,
-                              partition_map: Arc<HashMap<u64, u32>>,
+                              partition_map: Arc<PartitionMap>,
                               ivf_transformer: Arc<IvfTransformer>|
           -> Result<RecordBatch> {
         let mut batch = batch?;
@@ -2973,7 +2975,7 @@ async fn shuffle_transformed(
                     .as_primitive::<UInt64Type>()
                     .values()
                     .iter()
-                    .map(|row_id| partition_map.get(row_id).copied()),
+                    .map(|row_id| partition_map.get(*row_id)),
             );
             let part_ids = UInt32Array::from(part_ids);
             // A batch that already carries the column would make
