@@ -148,7 +148,7 @@ apply. A withdrawn field may remain in `covering_fields`.
 | `_compressed_position` | List<List<LargeBinary>> | true     | Optional compressed position lists for phrase queries            |
 | `_position_lengths`    | LargeBinary             | true     | Optional per-token position-length records (see [Position Lengths](#position-lengths)) |
 
-The posting-list file schema metadata includes `posting_block_size`, the number of documents encoded per compressed posting block. Older indexes that do not have this metadata use the legacy block size `128`. It may also include `positions_codec`, the codec of the shared position stream; `packed_delta_v1` is the current value and `packed_delta_lengths_v1` is used by length-aware indexes. See [Position Lengths](#position-lengths).
+The posting-list file schema metadata includes `posting_block_size`, the number of documents encoded per compressed posting block; older indexes that do not have this metadata use the legacy block size `128`. It also includes `posting_tail_codec` (`fixed32_v1` or `varint_delta_v1`) and `format_version`, the posting format number (`1`, `2` or `3`). When the positions use a shared stream, it additionally includes `positions_layout` (`shared_stream_v2`) and `positions_codec`; readable values are `varint_doc_delta_v2` and `packed_delta_v1`, and versions 2 and 3 write `packed_delta_v1`. `packed_delta_lengths_v1` is used by length-aware indexes. See [Position Lengths](#position-lengths).
 
 ### Position Lengths
 
@@ -165,11 +165,17 @@ pa.schema(
         pa.field("_compressed_position", pa.list_(pa.list_(pa.large_binary())), nullable=True),
         pa.field("_position_lengths", pa.large_binary(), nullable=True),
     ],
-    metadata={"posting_block_size": "128", "positions_codec": "packed_delta_lengths_v1"},
+    metadata={
+        "posting_tail_codec": "varint_delta_v1",
+        "format_version": "3",
+        "posting_block_size": "128",
+        "positions_layout": "shared_stream_v2",
+        "positions_codec": "packed_delta_lengths_v1",
+    },
 )
 ```
 
-`posting_block_size` is 128 or 256. A reader obtains partition IDs from `metadata.lance`, opens `part_<id>_invert.lance` for each partition, and reads `positions_codec` from that file's schema metadata before decoding `_compressed_position`. It addresses `_position_lengths` by the same token row ordinal used for `_posting` and `_compressed_position`. Readers should load the column's validity bitmap with the partition's per-token metadata so a phrase query whose tokens have no length records issues no additional column read. A null value, or a missing column in an index whose flag is false, means the token has no occurrence longer than 1 in that partition.
+`posting_block_size` is 128 or 256. A reader obtains partition IDs from `metadata.lance`, opens `part_<id>_invert.lance` for each partition, and reads `format_version`, `posting_tail_codec`, `positions_layout` and `positions_codec` from that file's schema metadata before decoding `_compressed_position`. It addresses `_position_lengths` by the same token row ordinal used for `_posting` and `_compressed_position`. Readers should load the column's validity bitmap with the partition's per-token metadata so a phrase query whose tokens have no length records issues no additional column read. A null value, or a missing column in an index whose flag is false, means the token has no occurrence longer than 1 in that partition.
 
 The value for a token is a sequence of triples `(doc_delta, start, len_minus_2)`, each component an unsigned LEB128 varint with no padding and no trailing bytes:
 
@@ -177,7 +183,7 @@ The value for a token is a sequence of triples `(doc_delta, start, len_minus_2)`
 - `start` is the absolute token position of the occurrence within that document, as stored in `_compressed_position`.
 - `len_minus_2` is the occurrence's position length minus 2, so a stored length of 2 encodes as 0. Lengths are at least 2; an occurrence of length 1 has no record.
 
-Entries are strictly ordered by the pair `(document ID, start)`; neither component is reset between documents. An index or record is malformed and must be rejected with an explicit error, never clamped, dropped or defaulted, when any of the following holds: the entries are not strictly ordered by `(document ID, start)`; a `(document ID, start)` pair is absent from the token's decoded positions; a document ID, start or length exceeds `u32` or a decoded length overflows; the codec is `packed_delta_lengths_v1` but the column is missing, or the column is present with a different codec; the details flag disagrees with the codec; or two segments of one index disagree on the flag.
+Entries are strictly ordered by the pair `(document ID, start)`; neither component is reset between documents. An index or record is malformed and must be rejected with an explicit error, never clamped, dropped or defaulted, when any of the following holds: the entries are not strictly ordered by `(document ID, start)`; a `(document ID, start)` pair is absent from the token's decoded positions; a document ID, start or length exceeds `u32` or a decoded length overflows; the codec is `packed_delta_lengths_v1` but the column is missing, or the column is present with a different codec; `packed_delta_lengths_v1` appears without `format_version` 3 or without `positions_layout` `shared_stream_v2`; the details flag disagrees with the codec; or two segments of one index disagree on the flag.
 
 For a phrase query, occurrences are grouped into clauses of same-position alternatives as today, but a candidate is the pair `(start, last)` with `last = start + length - 1`. For consecutive clause groups, let `query_delta` be the difference between their query positions. An occurrence of the next group at `position` extends the candidate chain when `last + query_delta <= position <= last + query_delta + slop`. Query-side tokens always have length 1. Occurrences that share a start but have different lengths remain distinct candidates. When every stored length is 1, `last = start` and the result is identical to start-only phrase matching. Slop therefore counts only the positions between the end of the previous clause and the start of the next. Scores and BM25 statistics are unchanged.
 
