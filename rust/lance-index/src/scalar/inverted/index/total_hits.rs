@@ -4,21 +4,67 @@
 use super::*;
 use crate::scalar::inverted::documents::{CachedRowAddressOrder, ResidentAddressProjection};
 
-#[allow(clippy::large_enum_variant)]
-enum PostingDocIds {
-    Compressed(CompressedPostingListIterator),
+enum PostingDocIds<'a> {
+    Compressed {
+        list: &'a CompressedPostingList,
+        next_block: usize,
+        ids: Vec<u32>,
+        offset: usize,
+    },
     Singleton(std::option::IntoIter<u32>),
 }
 
-impl Iterator for PostingDocIds {
+impl Iterator for PostingDocIds<'_> {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
         match self {
-            Self::Compressed(iter) => iter.next().map(|(doc_id, _, _)| doc_id),
+            Self::Compressed {
+                list,
+                next_block,
+                ids,
+                offset,
+            } => {
+                if *offset == ids.len() {
+                    if *next_block == list.blocks.len() {
+                        return None;
+                    }
+                    list.decode_doc_ids(*next_block, ids);
+                    *offset = 0;
+                    *next_block += 1;
+                }
+                let doc_id = ids[*offset];
+                *offset += 1;
+                Some(doc_id)
+            }
             Self::Singleton(iter) => iter.next(),
         }
     }
+}
+
+// Union a small number of sorted lists in 512 bytes of scratch. Start at
+// the next occupied window, including when its end would overflow u32.
+// The caller bounds fan-in, so finding the next head cannot turn a large
+// sparse disjunction into a quadratic scan.
+async fn count_doc_union<I: Iterator<Item = u32>>(cursors: impl Iterator<Item = I>) -> u64 {
+    const SHIFT: u32 = 12;
+    let mut heads: Vec<_> = cursors.map(Iterator::peekable).collect();
+    let mut count = 0;
+    let mut advanced = 0usize;
+    while let Some(first) = heads.iter_mut().filter_map(|h| h.peek().copied()).min() {
+        let mut words = [0u64; 1 << (SHIFT - 6)];
+        for head in &mut heads {
+            while let Some(doc) = head.next_if(|d| *d >> SHIFT == first >> SHIFT) {
+                words[(doc as usize >> 6) & (words.len() - 1)] |= 1u64 << (doc & 63);
+                advanced += 1;
+                if advanced.is_multiple_of(4096) {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        count += words.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
+    }
+    count
 }
 
 // All but one entry in a partition batch are `Posting`, so boxing it would
@@ -219,9 +265,21 @@ impl InvertedIndex {
                 .iter()
                 .map(|posting| -> Result<_> {
                     match posting {
-                        QueryPosting::Compressed(compressed) => {
-                            Ok(PostingDocIds::Compressed(compressed.iter()))
+                        QueryPosting::Compressed(list)
+                            if list.length as usize > docs.len()
+                                || list.blocks.len()
+                                    != (list.length as usize).div_ceil(list.block_size) =>
+                        {
+                            Err(Error::index(
+                                "posting length inconsistent with block or document count",
+                            ))
                         }
+                        QueryPosting::Compressed(compressed) => Ok(PostingDocIds::Compressed {
+                            list: compressed,
+                            next_block: 0,
+                            ids: Vec::with_capacity(compressed.block_size),
+                            offset: 0,
+                        }),
                         QueryPosting::Singleton(singleton) => {
                             Ok(PostingDocIds::Singleton(Some(singleton.doc_id).into_iter()))
                         }
@@ -231,8 +289,27 @@ impl InvertedIndex {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            // A cursor owns a block-sized decode buffer. Keep it in place when
-            // the merge heap swaps heads, and reuse the span for adjacent DocIds.
+            // The reader checks the final DocId against the document count.
+            // Like search, rely on the format's strictly increasing posting
+            // keys. Only one partition with a one-to-one projection can skip
+            // the per-hit address and cross-partition uniqueness checks.
+            if let Some(rows) = physical_rows
+                && self.partitions.len() == 1
+                && mask.is_select_all()
+                && addresses.covers_distinct_rows(rows)
+            {
+                if let [posting] = postings.as_slice() {
+                    return Ok(Some(posting.len() as u64));
+                }
+                // Bound the per-window scan and amortize clearing 64 words
+                // over at least one posting per word on average.
+                let entries: usize = postings.iter().map(QueryPosting::len).sum();
+                if postings.len() <= 16 && entries >= docs.len().div_ceil(64) {
+                    return Ok(Some(count_doc_union(cursors.iter_mut()).await));
+                }
+            }
+            // Keep decode buffers in place when the merge heap swaps heads,
+            // and reuse the address span for adjacent DocIds.
             let mut hint = 0;
             let mut fragment = None;
             for (advanced, doc) in cursors.iter_mut().kmerge().dedup().enumerate() {
@@ -281,6 +358,21 @@ mod tests {
     use super::*;
     use crate::scalar::inverted::builder::{InnerBuilder, PositionRecorder};
     use crate::scalar::lance_format::LanceIndexStore;
+
+    #[tokio::test]
+    async fn doc_union_deduplicates_across_window_and_word_boundaries() {
+        let lists = [
+            vec![0, 63, 64, 4095, 4096, 4097, u32::MAX],
+            vec![],
+            vec![0, 64, 4095, 4096, u32::MAX - 1, u32::MAX],
+        ];
+        assert_eq!(
+            count_doc_union(lists.iter().map(|l| l.iter().copied())).await,
+            8
+        );
+        let dense = [(0..33000).step_by(2), (0..33000).step_by(3)];
+        assert_eq!(count_doc_union(dense.into_iter()).await, 22000);
+    }
 
     #[derive(Default, Debug)]
     struct TotalHitsProbeState {
@@ -582,6 +674,65 @@ mod tests {
         InvertedIndex::load(store.clone(), None, &LanceCache::no_cache())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scanner_count_requires_visible_distinct_rows() -> Result<()> {
+        let dir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Storage::local().into(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        build_single_partition_many_tokens(&store, 2048).await;
+        let cache = LanceCache::with_capacity(16 << 20);
+        let mut index = InvertedIndex::load(store, None, &cache).await?;
+        let terms = BTreeSet::from(["term_0".to_owned()]);
+        let rows = HashMap::from([(0, 4096)]);
+        assert_eq!(
+            index
+                .try_count_unfiltered_term_rows(&terms, &rows, &NoOpMetricsCollector)
+                .await?,
+            Some(2)
+        );
+        let PartitionDocumentStore::Modern(docs) = &index.partitions[0].docs else {
+            panic!("expected a modern document store")
+        };
+        // The first cold count must not force an uncompressed projection.
+        assert!(
+            docs.resident_address_projection()
+                .unwrap()
+                .covers_distinct_rows(&rows)
+        );
+        let mask = Arc::new(RowAddrMask::from_allowed([1u64].into_iter().collect()));
+        assert_eq!(
+            index
+                .with_allowed_rows_shared(mask)
+                .try_count_unfiltered_term_rows(&terms, &rows, &NoOpMetricsCollector)
+                .await?,
+            Some(1)
+        );
+        assert_eq!(
+            index
+                .try_count_unfiltered_term_rows(
+                    &terms,
+                    &HashMap::from([(0, 1)]),
+                    &NoOpMetricsCollector
+                )
+                .await?,
+            None
+        );
+
+        // Model two postings partitions that resolve to the same physical rows.
+        let first = index.partitions[0].clone();
+        Arc::get_mut(&mut index).unwrap().partitions = Arc::new(vec![first.clone(), first]);
+        assert_eq!(
+            index
+                .try_count_unfiltered_term_rows(&terms, &rows, &NoOpMetricsCollector)
+                .await?,
+            None
+        );
+        Ok(())
     }
 
     fn assert_send<T: Send>(_value: &T) {}

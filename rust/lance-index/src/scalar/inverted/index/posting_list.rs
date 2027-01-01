@@ -755,6 +755,29 @@ impl CompressedPostingList {
         self.block_first_docs()[block_idx]
     }
 
+    // Share the doc-only decoder between point membership and streaming
+    // counts. Neither operation needs term frequencies or positions.
+    pub(super) fn decode_doc_ids(&self, block_idx: usize, ids: &mut Vec<u32>) {
+        ids.clear();
+        let block = self.blocks.value(block_idx);
+        let remainder = self.length as usize & self.block_mask();
+        if block_idx + 1 == self.blocks.len() && remainder != 0 {
+            super::super::encoding::decompress_posting_remainder_doc_ids(
+                block,
+                remainder,
+                self.posting_tail_codec,
+                self.block_size,
+                ids,
+            );
+        } else {
+            super::super::encoding::decompress_posting_block_doc_ids_direct(
+                block,
+                ids,
+                self.block_size,
+            );
+        }
+    }
+
     /// Whether each of `doc_ids`, which must be ascending, is in this list.
     ///
     /// Only the blocks that could hold one of them are decoded, and only their doc
@@ -763,9 +786,6 @@ impl CompressedPostingList {
     pub(crate) fn contains_each(&self, doc_ids: &[u32]) -> Vec<bool> {
         debug_assert!(doc_ids.is_sorted());
         let first_docs = self.block_first_docs();
-        let num_blocks = self.blocks.len();
-        let remainder = self.length as usize % self.block_size;
-        let mut buffer = vec![0u32; self.block_size];
         let mut block_doc_ids = Vec::with_capacity(self.block_size);
         let mut decoded_block = None;
         doc_ids
@@ -780,24 +800,7 @@ impl CompressedPostingList {
                     return false;
                 };
                 if decoded_block != Some(block_idx) {
-                    block_doc_ids.clear();
-                    let block = self.blocks.value(block_idx);
-                    if block_idx + 1 == num_blocks && remainder != 0 {
-                        super::super::encoding::decompress_posting_remainder_doc_ids(
-                            block,
-                            remainder,
-                            self.posting_tail_codec,
-                            self.block_size,
-                            &mut block_doc_ids,
-                        );
-                    } else {
-                        super::super::encoding::decompress_posting_block_doc_ids(
-                            block,
-                            &mut buffer,
-                            &mut block_doc_ids,
-                            self.block_size,
-                        );
-                    }
+                    self.decode_doc_ids(block_idx, &mut block_doc_ids);
                     decoded_block = Some(block_idx);
                 }
                 block_doc_ids.binary_search(&doc_id).is_ok()
