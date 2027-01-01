@@ -48,7 +48,8 @@ use lance_core::datatypes::{BlobHandling, Field, OnMissing, Projection};
 use lance_core::utils::address::RowAddress;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
 use lance_datafusion::exec::{
-    LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan, into_single_partition,
+    LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan,
+    execute_plan_with_context, into_single_partition,
 };
 use lance_datafusion::projection::inlinable_derived_columns;
 use lance_file::version::ConcreteFileVersion;
@@ -570,6 +571,20 @@ impl Scanner {
         }
 
         execute_plan(plan, options)
+    }
+
+    pub(crate) async fn try_into_dfstream_with_context(
+        &self,
+        mut options: LanceExecutionOptions,
+        task_context: Arc<datafusion::execution::TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let plan = self.create_native_plan().await?;
+
+        if options.execution_stats_callback.is_none() {
+            options.execution_stats_callback = self.scan_stats_callback.clone();
+        }
+
+        execute_plan_with_context(plan, options, task_context)
     }
 
     pub(crate) fn execution_options(&self) -> LanceExecutionOptions {

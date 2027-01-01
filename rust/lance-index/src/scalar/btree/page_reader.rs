@@ -416,6 +416,7 @@ struct LazyRangedIndexReader {
     ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
     reader_cache: Option<WeakLanceCache>,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    batch_size_bytes: Option<u64>,
 }
 
 impl LazyRangedIndexReader {
@@ -430,6 +431,7 @@ impl LazyRangedIndexReader {
             ranges_to_files,
             reader_cache,
             io_stats: None,
+            batch_size_bytes: None,
         }
     }
 
@@ -485,6 +487,18 @@ impl IndexReader for LazyRangedIndexReader {
             ranges_to_files: self.ranges_to_files.clone(),
             reader_cache: self.reader_cache.clone(),
             io_stats: Some(stats),
+            batch_size_bytes: self.batch_size_bytes,
+        }))
+    }
+
+    fn with_batch_size_bytes(&self, bytes: u64) -> Option<Arc<dyn IndexReader>> {
+        Some(Arc::new(Self {
+            readers: self.readers.clone(),
+            store: self.store.clone(),
+            ranges_to_files: self.ranges_to_files.clone(),
+            reader_cache: self.reader_cache.clone(),
+            io_stats: self.io_stats.clone(),
+            batch_size_bytes: Some(bytes),
         }))
     }
 
@@ -592,8 +606,12 @@ impl IndexReader for LazyRangedIndexReader {
             .then(move |file_name| {
                 let this = self.clone();
                 async move {
-                    this.get_reader(&file_name)
-                        .await?
+                    let reader = this.get_reader(&file_name).await?;
+                    let reader = match this.batch_size_bytes {
+                        Some(bytes) => reader.with_batch_size_bytes(bytes).unwrap_or(reader),
+                        None => reader,
+                    };
+                    reader
                         .read_record_batch_stream(batch_size, batch_readahead)
                         .await
                 }

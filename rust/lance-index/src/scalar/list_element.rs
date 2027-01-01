@@ -65,7 +65,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, SortOptions};
 use datafusion_common::{DataFusionError, ScalarValue, tree_node::TreeNode};
-use datafusion_execution::SendableRecordBatchStream;
+use datafusion_execution::{SendableRecordBatchStream, memory_pool::MemoryPool};
 use datafusion_expr::{Expr, Operator, ScalarUDF, expr::ScalarFunction, utils::split_conjunction};
 use datafusion_physical_expr::{PhysicalSortExpr, expressions::Column};
 use datafusion_physical_plan::{
@@ -77,7 +77,7 @@ use lance_core::{
     utils::row_addr_remap::RowAddrRemap,
 };
 use lance_datafusion_exec::exec::{
-    LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
+    LanceExecutionOptions, OneShotExec, execute_plan, execute_plan_with_pool, new_session_config,
 };
 use lance_datafusion_exec::udf::element::{ANY_ELEMENT, AnyElementUdf, any_element_predicate};
 use lance_derive::async_trait;
@@ -96,6 +96,7 @@ use crate::{
         ScalarIndex, ScalarIndexParams, SearchOptions, SearchResult, UpdateCriteria,
         btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeIndex, BTreeIndexPlugin},
         expression::{IndexedExpression, ScalarQueryParser},
+        memory_pool::{default_scalar_memory_pool, pool_limit_bytes},
         registry::{
             BasicTrainer, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
             TrainingRequest, VALUE_COLUMN_NAME, single_flight_store_bound_open,
@@ -687,12 +688,17 @@ fn explode_stream(
 // TODO: size the pool for the exploded rows. A prototype build over 100M
 // elements exhausted the default pool while merging spills and needed
 // `LANCE_MEM_POOL_SIZE=8GiB`.
-async fn sort_by_key(
+async fn sort_by_key_with_pool(
     data: SendableRecordBatchStream,
     codec: KeyCodec,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
 ) -> Result<SendableRecordBatchStream> {
     let mut options = LanceExecutionOptions {
         use_spilling: true,
+        mem_pool_size: memory_pool
+            .as_deref()
+            .and_then(pool_limit_bytes)
+            .map(|limit| limit as u64),
         ..Default::default()
     };
     let max_rows = new_session_config(&options).batch_size();
@@ -707,7 +713,11 @@ async fn sort_by_key(
         },
     };
     let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), input));
-    execute_plan(plan, options)
+    if let Some(pool) = memory_pool {
+        execute_plan_with_pool(plan, options, pool)
+    } else {
+        execute_plan(plan, options)
+    }
 }
 
 /// The types the key fields `keys` of the elements of `list_type` are encoded
@@ -1025,7 +1035,7 @@ impl ListElementIndex {
     /// The underlying B-tree merge does not report progress yet.
     ///
     /// ```
-    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # use datafusion_execution::{SendableRecordBatchStream, memory_pool::MemoryPool};
     /// # use lance_index::scalar::{IndexStore, list_element::ListElementIndex};
     /// # use lance_index::progress::NoopIndexBuildProgress;
     /// # async fn example(source: &ListElementIndex, rows: SendableRecordBatchStream,
@@ -1041,7 +1051,27 @@ impl ListElementIndex {
         new_data: Option<SendableRecordBatchStream>,
         dest_store: &dyn IndexStore,
         filters: &[Option<OldIndexDataFilter>],
+        progress: &dyn crate::progress::IndexBuildProgress,
+    ) -> Result<CreatedIndex> {
+        Self::merge_segments_with_new_data_and_memory_pool(
+            segments,
+            new_data,
+            dest_store,
+            filters,
+            progress,
+            default_scalar_memory_pool(),
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn merge_segments_with_new_data_and_memory_pool(
+        segments: &[&Self],
+        new_data: Option<SendableRecordBatchStream>,
+        dest_store: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
         _progress: &dyn crate::progress::IndexBuildProgress,
+        memory_pool: Arc<dyn MemoryPool>,
     ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("list element segment merge")?;
         let first = segments.first().ok_or_else(|| {
@@ -1080,13 +1110,23 @@ impl ListElementIndex {
             })
             .collect::<Result<Vec<_>>>()?;
         let new_data = match new_data {
-            Some(data) => sort_by_key(data, first.codec.clone()).await?,
+            Some(data) => {
+                sort_by_key_with_pool(data, first.codec.clone(), Some(Arc::clone(&memory_pool)))
+                    .await?
+            }
             None => Box::pin(RecordBatchStreamAdapter::new(
                 training_schema(),
                 futures::stream::empty(),
             )),
         };
-        let merged = BTreeIndex::merge_segments(&targets, new_data, dest_store, filters).await?;
+        let merged = BTreeIndex::merge_segments_with_memory_pool(
+            &targets,
+            new_data,
+            dest_store,
+            filters,
+            memory_pool,
+        )
+        .await?;
         first.wrap_target(merged)
     }
 
@@ -1261,11 +1301,23 @@ impl ScalarIndex for ListElementIndex {
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("list element index update")?;
-        let new_data = sort_by_key(new_data, self.codec.clone()).await?;
-        let target = self
-            .target
-            .update(new_data, dest_store, old_data_filter)
-            .await?;
+        let pool = default_scalar_memory_pool();
+        let new_data =
+            sort_by_key_with_pool(new_data, self.codec.clone(), Some(Arc::clone(&pool))).await?;
+        let target = if let Some(btree) = self.target.as_any().downcast_ref::<BTreeIndex>() {
+            BTreeIndex::merge_segments_with_memory_pool(
+                &[Arc::new(btree.clone())],
+                new_data,
+                dest_store,
+                &[old_data_filter],
+                pool,
+            )
+            .await?
+        } else {
+            self.target
+                .update(new_data, dest_store, old_data_filter)
+                .await?
+        };
         self.wrap_target(target)
     }
 
@@ -1298,6 +1350,7 @@ struct ListElementTrainingRequest {
     params: ListElementIndexParams,
     codec: KeyCodec,
     criteria: TrainingCriteria,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
 }
 
 impl TrainingRequest for ListElementTrainingRequest {
@@ -1307,6 +1360,10 @@ impl TrainingRequest for ListElementTrainingRequest {
 
     fn criteria(&self) -> &TrainingCriteria {
         &self.criteria
+    }
+
+    fn set_memory_pool(&mut self, pool: Arc<dyn MemoryPool>) {
+        self.memory_pool = Some(pool);
     }
 }
 
@@ -1364,6 +1421,7 @@ impl BasicTrainer for ListElementIndexPlugin {
             params,
             codec,
             criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+            memory_pool: None,
         }))
     }
 
@@ -1379,11 +1437,18 @@ impl BasicTrainer for ListElementIndexPlugin {
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<ListElementTrainingRequest>()
             .map_err(|_| Error::internal("list-element training got a foreign request"))?;
-        let sorted = sort_by_key(data, request.codec.clone()).await?;
-        let target_request = BTreeIndexPlugin.new_training_request(
+        let memory_pool = request
+            .memory_pool
+            .clone()
+            .unwrap_or_else(default_scalar_memory_pool);
+        let sorted =
+            sort_by_key_with_pool(data, request.codec.clone(), Some(Arc::clone(&memory_pool)))
+                .await?;
+        let mut target_request = BTreeIndexPlugin.new_training_request(
             &Self::btree_params(&request.params),
             &Field::new(VALUE_COLUMN_NAME, DataType::Binary, true),
         )?;
+        target_request.set_memory_pool(memory_pool);
         let target = BTreeIndexPlugin
             .train_index(sorted, index_store, target_request, fragment_ids, progress)
             .await?;
@@ -2686,5 +2751,124 @@ mod tests {
                 "legacy V1 page reader must never be retained in ListElement target cache (batch={use_batch_remap})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_list_element_threads_shared_memory_pool_through_train_and_merge() {
+        use datafusion_execution::memory_pool::{FairSpillPool, PeakRecordingPool};
+        use lance_core::utils::tempfile::TempObjDir;
+        use lance_io::storage::Storage;
+
+        let plugin = ListElementIndexPlugin;
+        let sample = rows();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, list_type(), true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let make_batch = |base: u64| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    list(&sample),
+                    Arc::new(UInt64Array::from_iter_values(
+                        base..(base + sample.len() as u64),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let batch = make_batch(0);
+        let value_field = Field::new(VALUE_COLUMN_NAME, list_type(), true);
+        let mut req = plugin
+            .new_training_request(r#"{"keys":["label","confidence"]}"#, &value_field)
+            .unwrap();
+
+        let train_pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+            16 * 1024 * 1024,
+        ))));
+        req.set_memory_pool(Arc::clone(&train_pool) as Arc<dyn MemoryPool>);
+
+        let tmp = TempObjDir::default();
+        let store: Arc<dyn IndexStore> =
+            Arc::new(crate::scalar::lance_format::LanceIndexStore::new(
+                Arc::new(Storage::local()),
+                tmp.clone(),
+                Arc::new(LanceCache::no_cache()),
+            ));
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let created = plugin
+            .train_index(
+                stream,
+                store.as_ref(),
+                req,
+                None,
+                Arc::new(crate::progress::NoopIndexBuildProgress),
+            )
+            .await
+            .unwrap();
+        assert!(train_pool.peak_reserved() > 0);
+        assert_eq!(train_pool.reserved(), 0);
+
+        let mut details = decode_details(&created.index_details).unwrap();
+        details.key_field_ids = vec![1, 2];
+        let details_any = prost_types::Any::from_msg(&details).unwrap();
+        let loaded = plugin
+            .load_index(
+                store,
+                &details_any,
+                created.index_version,
+                None,
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        let list_elem = loaded.as_any().downcast_ref::<ListElementIndex>().unwrap();
+
+        let merge_pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+            16 * 1024 * 1024,
+        ))));
+        let dest_tmp = TempObjDir::default();
+        let dest_store: Arc<dyn IndexStore> =
+            Arc::new(crate::scalar::lance_format::LanceIndexStore::new(
+                Arc::new(Storage::local()),
+                dest_tmp.clone(),
+                Arc::new(LanceCache::no_cache()),
+            ));
+        let extra = make_batch(100);
+        let extra_stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            extra.schema(),
+            futures::stream::iter([Ok(extra)]),
+        ));
+        let merged = ListElementIndex::merge_segments_with_new_data_and_memory_pool(
+            &[list_elem],
+            Some(extra_stream),
+            dest_store.as_ref(),
+            &[None],
+            &crate::progress::NoopIndexBuildProgress,
+            Arc::clone(&merge_pool) as Arc<dyn MemoryPool>,
+        )
+        .await
+        .unwrap();
+        assert!(merge_pool.peak_reserved() > 0);
+        assert_eq!(merge_pool.reserved(), 0);
+
+        let reloaded = plugin
+            .load_index(
+                dest_store,
+                &merged.index_details,
+                merged.index_version,
+                None,
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        let query = parse(&q("label = 'car'")).unwrap();
+        let (true_rows, _, exact) = search(reloaded.as_ref(), &query, false).await;
+        assert!(exact);
+        assert!(true_rows.contains(&0));
+        assert!(true_rows.contains(&100));
     }
 }

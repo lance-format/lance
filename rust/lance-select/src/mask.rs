@@ -1107,6 +1107,45 @@ impl RowAddrTreeMap {
         }
     }
 
+    /// Compact surviving `RoaringBitmap` fragments in place by replacing each
+    /// with an exact-capacity clone one fragment at a time, releasing any
+    /// excess `Vec<Container>` and `ArrayStore` capacity retained after in-place
+    /// subtraction or intersection.
+    ///
+    /// When `only_fragments` is `Some`, only fragments present in that set are
+    /// cloned, avoiding unnecessary temporary allocations for unaffected fragments.
+    #[doc(hidden)]
+    pub fn shrink_to_fit(&mut self, only_fragments: Option<&Self>) {
+        match only_fragments {
+            Some(affected) => {
+                if affected.inner.len() < self.inner.len() {
+                    for &frag_id in affected.inner.keys() {
+                        if let Some(RowAddrSelection::Partial(bitmap)) =
+                            self.inner.get_mut(&frag_id)
+                        {
+                            *bitmap = bitmap.clone();
+                        }
+                    }
+                } else {
+                    for (frag_id, selection) in self.inner.iter_mut() {
+                        if affected.inner.contains_key(frag_id)
+                            && let RowAddrSelection::Partial(bitmap) = selection
+                        {
+                            *bitmap = bitmap.clone();
+                        }
+                    }
+                }
+            }
+            None => {
+                for selection in self.inner.values_mut() {
+                    if let RowAddrSelection::Partial(bitmap) = selection {
+                        *bitmap = bitmap.clone();
+                    }
+                }
+            }
+        }
+    }
+
     /// Compute the serialized size of the set.
     pub fn serialized_size(&self) -> usize {
         // Starts at 4 because of the u32 num_entries
@@ -1174,6 +1213,45 @@ impl RowAddrTreeMap {
                     )));
                 }
                 let set = RoaringBitmap::deserialize_from(&buffer[..])?;
+                inner.insert(fragment, RowAddrSelection::Partial(set));
+            }
+        }
+        Ok(Self { inner })
+    }
+
+    /// Deserialize the set directly from a byte slice without copying each
+    /// fragment's Roaring payload into an intermediate `Vec<u8>` scratch buffer.
+    #[doc(hidden)]
+    pub fn deserialize_from_slice(bytes: &[u8]) -> Result<Self> {
+        let mut remaining = bytes;
+        let read_u32 = |buf: &mut &[u8]| -> Result<u32> {
+            if buf.len() < 4 {
+                return Err(Error::invalid_input(
+                    "unexpected EOF while deserializing row addr treemap".to_string(),
+                ));
+            }
+            let val = u32::from_le_bytes(buf[..4].try_into().unwrap());
+            *buf = &buf[4..];
+            Ok(val)
+        };
+        let num_entries = read_u32(&mut remaining)?;
+        let mut inner = BTreeMap::new();
+        for _ in 0..num_entries {
+            let fragment = read_u32(&mut remaining)?;
+            let bitmap_size = read_u32(&mut remaining)? as usize;
+            if bitmap_size == 0 {
+                inner.insert(fragment, RowAddrSelection::Full);
+            } else {
+                if remaining.len() < bitmap_size {
+                    let available = remaining.len();
+                    return Err(Error::invalid_input(format!(
+                        "row addr treemap declares a {bitmap_size} byte bitmap for \
+                         fragment {fragment} but only {available} bytes remain"
+                    )));
+                }
+                let (slice, rest) = remaining.split_at(bitmap_size);
+                remaining = rest;
+                let set = RoaringBitmap::deserialize_from(slice)?;
                 inner.insert(fragment, RowAddrSelection::Partial(set));
             }
         }

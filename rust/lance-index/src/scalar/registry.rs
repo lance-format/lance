@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use arc_swap::ArcSwap;
 use arrow_schema::{DataType, Field, Fields};
 use datafusion_execution::SendableRecordBatchStream;
+use datafusion_execution::memory_pool::MemoryPool;
 use futures::future::BoxFuture;
 use lance_core::{
     Result,
@@ -54,16 +55,32 @@ pub trait TrainingRequest: std::any::Any + Send + Sync {
     ///
     /// Called before training; the default does nothing.
     fn set_stable_row_ids(&mut self, _stable_row_ids: bool) {}
+
+    /// Attach the per-build DataFusion [`MemoryPool`] to this training request.
+    ///
+    /// Workspace-private hook so `lance` can share one per-build `MemoryPool`
+    /// across scan, sort, nested index wrappers, and scalar index builders
+    /// without altering public trait stability.
+    #[doc(hidden)]
+    fn set_memory_pool(&mut self, _pool: Arc<dyn MemoryPool>) {}
 }
 
 /// A default training request impl for indexes that don't need any parameters
 pub(crate) struct DefaultTrainingRequest {
     criteria: TrainingCriteria,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
 }
 
 impl DefaultTrainingRequest {
     pub fn new(criteria: TrainingCriteria) -> Self {
-        Self { criteria }
+        Self {
+            criteria,
+            memory_pool: None,
+        }
+    }
+
+    pub(crate) fn memory_pool(&self) -> Option<Arc<dyn MemoryPool>> {
+        self.memory_pool.clone()
     }
 }
 
@@ -74,6 +91,10 @@ impl TrainingRequest for DefaultTrainingRequest {
 
     fn criteria(&self) -> &TrainingCriteria {
         &self.criteria
+    }
+
+    fn set_memory_pool(&mut self, pool: Arc<dyn MemoryPool>) {
+        self.memory_pool = Some(pool);
     }
 }
 

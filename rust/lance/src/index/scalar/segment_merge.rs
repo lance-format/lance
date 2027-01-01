@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
 #[cfg(feature = "geo")]
@@ -349,11 +350,17 @@ async fn open_key_sources<T: ScalarIndex + Clone + 'static>(
     staged: Option<&StagedRemappingPlans>,
     name: &str,
     plan: &mut RowMergePlan,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
 ) -> Result<(Vec<Arc<T>>, SendableRecordBatchStream)> {
     let column = merge.field_path();
     let sources = open_sources::<T>(dataset, column, merge.segments(), staged, name).await?;
     let data = match plan
-        .take_training_stream(dataset, column, &sources[0].update_criteria().data_criteria)
+        .take_training_stream_with_pool(
+            dataset,
+            column,
+            &sources[0].update_criteria().data_criteria,
+            memory_pool,
+        )
         .await?
     {
         Some(data) => data,
@@ -486,51 +493,90 @@ impl RowMergePlan {
                 "LabelList segments need a common row domain and list-null metadata for nullable lists; rebuild the index first",
             ));
         }
+        let build_pool = super::new_scalar_build_memory_pool();
+        let dyn_build_pool: Arc<dyn MemoryPool> = Arc::clone(&build_pool) as Arc<dyn MemoryPool>;
         let created = match self.kind {
             RowMergeKind::BTree => {
-                let (sources, data) =
-                    open_key_sources::<BTreeIndex>(dataset, merge, staged, name, self).await?;
-                BTreeIndex::merge_segments(&sources, data, store, &self.source_filters).await?
+                let (sources, data) = open_key_sources::<BTreeIndex>(
+                    dataset,
+                    merge,
+                    staged,
+                    name,
+                    self,
+                    Some(Arc::clone(&dyn_build_pool)),
+                )
+                .await?;
+                BTreeIndex::merge_segments_with_memory_pool(
+                    &sources,
+                    data,
+                    store,
+                    &self.source_filters,
+                    Arc::clone(&dyn_build_pool),
+                )
+                .await?
             }
             RowMergeKind::Bitmap => {
-                let (sources, data) =
-                    open_key_sources::<BitmapIndex>(dataset, merge, staged, name, self).await?;
-                BitmapIndex::merge_segments(&sources, data, store, &self.source_filters).await?
+                let (sources, data) = open_key_sources::<BitmapIndex>(
+                    dataset,
+                    merge,
+                    staged,
+                    name,
+                    self,
+                    Some(Arc::clone(&dyn_build_pool)),
+                )
+                .await?;
+                BitmapIndex::merge_segments_with_memory_pool(
+                    &sources,
+                    data,
+                    store,
+                    &self.source_filters,
+                    Arc::clone(&dyn_build_pool),
+                )
+                .await?
             }
             RowMergeKind::ListElement | RowMergeKind::LabelList => {
                 let opened = open_dyn_sources(dataset, column, segments, staged).await?;
                 let data = self
-                    .take_training_stream(
+                    .take_training_stream_with_pool(
                         dataset,
                         column,
                         &opened[0].update_criteria().data_criteria,
+                        Some(Arc::clone(&dyn_build_pool)),
                     )
                     .await?;
                 if self.kind == RowMergeKind::ListElement {
                     let sources = downcast_sources::<ListElementIndex>(&opened, segments, name)?;
-                    ListElementIndex::merge_segments_with_new_data(
+                    ListElementIndex::merge_segments_with_new_data_and_memory_pool(
                         &sources,
                         data,
                         store,
                         &self.source_filters,
                         progress.as_ref(),
+                        Arc::clone(&dyn_build_pool),
                     )
                     .await?
                 } else {
                     let sources = downcast_sources::<LabelListIndex>(&opened, segments, name)?;
-                    LabelListIndex::merge_segments(
+                    LabelListIndex::merge_segments_with_memory_pool(
                         &sources,
                         data,
                         store,
                         &self.source_filters,
                         progress.as_ref(),
+                        Arc::clone(&dyn_build_pool),
                     )
                     .await?
                 }
             }
             RowMergeKind::Json => {
                 let mut created = super::json::open_and_merge_segments(
-                    dataset, column, segments, self, store, staged,
+                    dataset,
+                    column,
+                    segments,
+                    self,
+                    store,
+                    staged,
+                    Arc::clone(&dyn_build_pool),
                 )
                 .await?;
                 if !dataset.manifest.uses_stable_row_ids() {
@@ -598,6 +644,7 @@ impl RowMergePlan {
                 ));
             }
         };
+        super::record_scalar_build_pool_completion("merge", column, name, build_pool.as_ref());
         Ok(created)
     }
 }
