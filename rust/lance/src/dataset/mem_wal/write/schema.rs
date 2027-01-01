@@ -562,14 +562,15 @@ pub(in crate::dataset::mem_wal) struct WriterSchema {
 }
 
 impl WriterSchema {
-    /// Check the default writer before committing a table's settings and the
-    /// actual writer before it claims a shard.
-    pub(in crate::dataset::mem_wal) fn for_open(
+    /// Resolve the writer schema for `open()` or empty-memtable sizing,
+    /// enforcing the WAL-only maintained-index incompatibility check without
+    /// running the built-in backpressure ceiling check.
+    pub(in crate::dataset::mem_wal) fn prepare_for_open(
         schema: &ArrowSchema,
         index_specs: Vec<MemIndexSpec>,
-        config: &ShardWriterConfig,
+        enable_memtable: bool,
     ) -> Result<Option<Self>> {
-        if !config.enable_memtable {
+        if !enable_memtable {
             if !index_specs.is_empty() {
                 return Err(Error::invalid_input(
                     "indexes require enable_memtable = true; \
@@ -578,14 +579,42 @@ impl WriterSchema {
             }
             return Ok(None);
         }
+        Self::try_new(schema, index_specs).map(Some)
+    }
 
-        let writer = Self::try_new(schema, index_specs)?;
+    /// Resident bytes an empty memtable reserves under this schema: every
+    /// maintained in-memory index (plus PK index / superseded log) and the
+    /// fixed PK bloom filter. Matches `ShardMemory::active_bytes()` on a
+    /// freshly opened empty memtable.
+    pub(in crate::dataset::mem_wal) fn empty_memtable_reserved_bytes(
+        &self,
+        max_rows: usize,
+        max_batches: usize,
+    ) -> Result<usize> {
+        let indexes = self.new_index_store(max_rows, max_batches)?;
+        Ok(indexes
+            .resident_bytes()
+            .saturating_add(pk_bloom_filter_bytes()))
+    }
+
+    /// Check the default writer before committing a table's settings and the
+    /// actual writer before it claims a shard.
+    pub(in crate::dataset::mem_wal) fn for_open(
+        schema: &ArrowSchema,
+        index_specs: Vec<MemIndexSpec>,
+        config: &ShardWriterConfig,
+    ) -> Result<Option<Self>> {
+        let Some(writer) = Self::prepare_for_open(schema, index_specs, config.enable_memtable)?
+        else {
+            return Ok(None);
+        };
         if config.backpressure.is_none() {
             // The freeze threshold counts row bytes, but backpressure also
             // counts the index reservation, even before the first insert.
-            let indexes =
-                writer.new_index_store(config.max_memtable_rows, config.max_memtable_batches)?;
-            let reserved = indexes.resident_bytes() + pk_bloom_filter_bytes();
+            let reserved = writer.empty_memtable_reserved_bytes(
+                config.max_memtable_rows,
+                config.max_memtable_batches,
+            )?;
             let needed = reserved.saturating_add(config.max_memtable_size);
             if needed > config.max_unflushed_memtable_bytes {
                 return Err(Error::invalid_input(format!(
