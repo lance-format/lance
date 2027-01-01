@@ -1038,6 +1038,9 @@ impl PartitionStream for DeduplicatingSourcePartitionStream {
     }
 }
 
+/// The source schema plus one validating stream per input partition.
+pub(super) type ValidatedRowIdPartitions = (Arc<Schema>, Vec<Arc<dyn PartitionStream>>);
+
 /// Reject `_rowid` join keys with null values before the join.
 ///
 /// `_rowid` is nullable in Lance's own `with_row_id()` output because its
@@ -1055,9 +1058,7 @@ pub(super) struct RowIdValidatingPartitionStream {
 impl RowIdValidatingPartitionStream {
     /// One stream per input partition, so validating the key does not collapse
     /// the source's parallelism before the join.
-    pub(super) fn partitions(
-        input: Arc<dyn ExecutionPlan>,
-    ) -> Result<(Arc<Schema>, Vec<Arc<dyn PartitionStream>>)> {
+    pub(super) fn partitions(input: Arc<dyn ExecutionPlan>) -> Result<ValidatedRowIdPartitions> {
         let schema = input.schema();
         let row_id_col = schema.index_of(ROW_ID).map_err(|_| {
             Error::invalid_input(format!(
