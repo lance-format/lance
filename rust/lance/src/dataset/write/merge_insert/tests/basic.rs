@@ -1965,6 +1965,52 @@ async fn test_merge_insert_row_id_requires_uint64() {
 }
 
 #[tokio::test]
+async fn test_merge_insert_row_id_rejects_nullable_key() {
+    let dataset = create_test_dataset(
+        "memory://merge_insert_row_id_nullable",
+        LanceFileVersion::Stable,
+        true,
+    )
+    .await;
+    let source_schema = Arc::new(Schema::new(vec![
+        Field::new(ROW_ID, DataType::UInt64, true),
+        Field::new("value", DataType::UInt32, true),
+    ]));
+    let source = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![
+            Arc::new(UInt64Array::from(vec![None, Some(0)])),
+            Arc::new(UInt32Array::from(vec![10, 20])),
+        ],
+    )
+    .unwrap();
+    let job = MergeInsertBuilder::try_new(dataset, vec![ROW_ID.to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap();
+    let errors = vec![
+        job.explain_plan(Some(source_schema.as_ref()), false)
+            .await
+            .expect_err("explain_plan accepted a nullable _rowid"),
+        job.analyze_plan_batches(vec![source.clone()])
+            .await
+            .expect_err("analyze_plan accepted a nullable _rowid"),
+        job.execute_reader(RecordBatchIterator::new([Ok(source)], source_schema))
+            .await
+            .expect_err("execute accepted a nullable _rowid"),
+    ];
+    for error in errors {
+        assert!(matches!(&error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("must not be nullable"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_merge_insert_row_id_validation() {
     let non_stable = create_test_dataset(
         "memory://merge_insert_row_id_non_stable",

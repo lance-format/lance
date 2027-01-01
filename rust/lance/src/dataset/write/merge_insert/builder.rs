@@ -6,6 +6,7 @@ use super::{
     SourceDedupeBehavior, WhenMatched, WhenNotMatched, WhenNotMatchedBySource,
 };
 use crate::dataset::write::merge_insert::job::merge_insert_execution_options;
+use crate::dataset::write::merge_insert::route::is_row_id_key;
 use crate::{
     Dataset,
     dataset::{ExternalBlobMode, WriteMode, WriteParams, versions},
@@ -37,9 +38,9 @@ impl MergeInsertBuilder {
         // Determine the join keys to use. If `on` is empty, fall back to the
         // schema's unenforced primary key (if configured).
         let schema = dataset.schema();
-        let is_row_id_key = on.len() == 1 && on[0].as_str() == ROW_ID;
+        let is_row_id = is_row_id_key(&on);
         if on.iter().any(|key| key.as_str() == ROW_ID) {
-            if !is_row_id_key {
+            if !is_row_id {
                 return Err(Error::invalid_input(
                     "Merge insert key '_rowid' must be the only join key",
                 ));
@@ -55,7 +56,7 @@ impl MergeInsertBuilder {
                 "Merge insert key '{path}' must be a top-level column"
             ))
         };
-        let resolved_on = if is_row_id_key {
+        let resolved_on = if is_row_id {
             on
         } else if on.is_empty() {
             let primary_key = schema.unenforced_primary_key();
@@ -471,7 +472,7 @@ impl MergeInsertBuilder {
 
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
-        if self.params.on.len() == 1 && self.params.on[0].as_str() == ROW_ID {
+        if is_row_id_key(&self.params.on) {
             if self.params.insert_not_matched {
                 return Err(Error::invalid_input(
                     "Merge insert on '_rowid' cannot insert new rows because row IDs are system-assigned; use when_not_matched(WhenNotMatched::DoNothing)",

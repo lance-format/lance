@@ -156,17 +156,18 @@ impl LegacyRoute {
     }
 }
 
-fn is_row_id_key(params: &MergeInsertParams) -> bool {
-    params.on.len() == 1 && params.on[0].as_str() == ROW_ID
+pub(super) fn is_row_id_key(on: &[String]) -> bool {
+    on.len() == 1 && on[0].as_str() == ROW_ID
 }
 
 /// `_rowid` joins the source and target but is not a persisted source column.
 /// Exclude it only for payload compatibility checks; execution keeps the key.
+/// A nullable `_rowid` is rejected rather than treated as an unknown id.
 fn source_for_schema_validation<'a>(
     params: &MergeInsertParams,
     source: &'a Schema,
 ) -> Result<Cow<'a, Schema>> {
-    if !is_row_id_key(params) {
+    if !is_row_id_key(&params.on) {
         return Ok(Cow::Borrowed(source));
     }
     let row_id_field = source
@@ -180,6 +181,11 @@ fn source_for_schema_validation<'a>(
         return Err(Error::invalid_input(format!(
             "Merge insert source column '{ROW_ID}' must have type UInt64, got {}",
             row_id_field.data_type()
+        )));
+    }
+    if row_id_field.is_nullable() {
+        return Err(Error::invalid_input(format!(
+            "Merge insert source column '{ROW_ID}' must not be nullable"
         )));
     }
     let fields = source
@@ -197,7 +203,7 @@ fn source_for_schema_validation<'a>(
 /// Whether the parameters allow probing a scalar index on the join keys, and
 /// so whether [`TargetFacts::indexed_keys`] needs to be looked up.
 pub(super) fn may_probe_index(params: &MergeInsertParams) -> bool {
-    !is_row_id_key(params)
+    !is_row_id_key(&params.on)
         && params.use_index
         && matches!(
             params.delete_not_matched_by_source,
