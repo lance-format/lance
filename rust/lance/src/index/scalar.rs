@@ -1691,26 +1691,51 @@ pub(crate) fn fragment_pruning_has_file_size(index: &IndexMetadata) -> bool {
     })
 }
 
-pub(crate) async fn open_scalar_index_for_pruning(
-    dataset: &Dataset,
-    column: &str,
-    index: &IndexMetadata,
-    stored: &[IndexMetadata],
-    plan: Option<&SegmentRemappingPlan>,
-    shared: Option<&IndexReadSchedulers>,
-) -> Result<Arc<dyn ScalarIndex>> {
-    let (opened, _) = open_scalar_index_for_pruning_admitted(
+/// Open a query-visible segment from a verified listing, reusing the stored
+/// snapshot metadata to resolve fragment-reuse translation.
+pub(crate) fn open_scalar_index_from_metadata<'a>(
+    dataset: &'a Dataset,
+    column: &'a str,
+    index: &'a IndexMetadata,
+    stored: &'a [IndexMetadata],
+    plan: Option<&'a SegmentRemappingPlan>,
+    shared: Option<&'a IndexReadSchedulers>,
+    metrics: &'a dyn MetricsCollector,
+) -> futures::future::BoxFuture<'a, Result<Arc<dyn ScalarIndex>>> {
+    Box::pin(async move {
+        let (opened, _) = open_scalar_index_from_metadata_admitted(
+            dataset,
+            column,
+            index,
+            stored,
+            plan,
+            shared,
+            metrics,
+            || async {},
+            |_, _| {},
+        )
+        .await?;
+        Ok(opened)
+    })
+}
+
+pub(crate) fn open_scalar_index_for_pruning<'a>(
+    dataset: &'a Dataset,
+    column: &'a str,
+    index: &'a IndexMetadata,
+    stored: &'a [IndexMetadata],
+    plan: Option<&'a SegmentRemappingPlan>,
+    shared: Option<&'a IndexReadSchedulers>,
+) -> futures::future::BoxFuture<'a, Result<Arc<dyn ScalarIndex>>> {
+    open_scalar_index_from_metadata(
         dataset,
         column,
         index,
         stored,
         plan,
         shared,
-        || async {},
-        |_, _| {},
+        &NoOpMetricsCollector,
     )
-    .await?;
-    Ok(opened)
 }
 
 async fn try_warm_cached_scalar_index(
@@ -1742,19 +1767,20 @@ async fn try_warm_cached_scalar_index(
     ))
 }
 
-/// Like [`open_scalar_index_for_pruning`], but gates cold cache misses with
+/// Like [`open_scalar_index_from_metadata`], but gates cold cache misses with
 /// `admit_cold_load` and passes the decoded index to `on_cold_loaded` before
 /// returning the guard alongside the opened handle so callers can hold the
 /// admission until the handle is dropped. Warm `LanceCache` hits bypass
 /// `admit_cold_load` and return `None` for the guard.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_scalar_index_for_pruning_admitted<G, F, Fut, R>(
+pub(crate) async fn open_scalar_index_from_metadata_admitted<G, F, Fut, R>(
     dataset: &Dataset,
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
     plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
+    metrics: &dyn MetricsCollector,
     admit_cold_load: F,
     on_cold_loaded: R,
 ) -> Result<(Arc<dyn ScalarIndex>, Option<G>)>
@@ -1764,7 +1790,6 @@ where
     Fut: std::future::Future<Output = G> + Send,
     R: Fn(&mut G, &dyn ScalarIndex) + Send + Sync,
 {
-    let metrics = &NoOpMetricsCollector;
     let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
         dataset,
         index,
@@ -5770,13 +5795,14 @@ mod tests {
             // 3. ZoneMap pruning open hits warm fast path, bypasses cold admission, and returns guard=None.
             let cold_admits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let admit_count = cold_admits.clone();
-            let (z1, g1) = open_scalar_index_for_pruning_admitted(
+            let (z1, g1) = open_scalar_index_from_metadata_admitted(
                 &ds,
                 "id",
                 zm_meta,
                 indices.as_ref(),
                 None,
                 None,
+                &NoOpMetricsCollector,
                 || {
                     let admit_count = admit_count.clone();
                     async move {
@@ -5792,13 +5818,14 @@ mod tests {
             assert_eq!(cold_admits.load(std::sync::atomic::Ordering::Relaxed), 1);
 
             let admit_count = cold_admits.clone();
-            let (z2, g2) = open_scalar_index_for_pruning_admitted(
+            let (z2, g2) = open_scalar_index_from_metadata_admitted(
                 &ds,
                 "id",
                 zm_meta,
                 indices.as_ref(),
                 None,
                 None,
+                &NoOpMetricsCollector,
                 || {
                     let admit_count = admit_count.clone();
                     async move {

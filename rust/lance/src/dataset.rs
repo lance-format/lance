@@ -292,6 +292,7 @@ pub struct Dataset {
     pub refs: Refs,
     pub(crate) session: Arc<Session>,
     pub(crate) index_cache: Arc<DSIndexCache>,
+    pub(crate) scalar_index_cache_snapshot: u64,
     pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
     /// Pin successful FTS coverage verification across planning and execution.
     /// A build's historical transaction may disappear while a query is running.
@@ -605,6 +606,7 @@ impl Dataset {
             refs,
             session,
             index_cache,
+            scalar_index_cache_snapshot: crate::index::scalar_logical::next_cache_snapshot(),
             opened_vector_indices: Arc::default(),
             fts_coverage_withdrawals: Arc::default(),
             legacy_row_id_coverage: Arc::default(),
@@ -679,6 +681,7 @@ impl Dataset {
     /// Drop cached live index references, full-text coverage proofs and the
     /// filter schema, which all describe a single snapshot.
     fn reset_snapshot_caches(&mut self) {
+        self.scalar_index_cache_snapshot = crate::index::scalar_logical::next_cache_snapshot();
         self.opened_vector_indices = Arc::default();
         self.fts_coverage_withdrawals = Arc::default();
         self.legacy_row_id_coverage = Arc::default();
@@ -2478,6 +2481,7 @@ impl Dataset {
             cloned.table_state.storage.clone(),
             cloned.table_state.commit_handler.clone(),
         );
+        cloned.scalar_index_cache_snapshot = crate::index::scalar_logical::next_cache_snapshot();
         cloned
     }
 
@@ -2590,6 +2594,7 @@ impl Dataset {
             ds.table_state.allow_external_blob_outside_bases = allow;
         }
         ds.table_state.validate_base_paths(&ds.manifest)?;
+        ds.scalar_index_cache_snapshot = crate::index::scalar_logical::next_cache_snapshot();
 
         Ok(ds)
     }

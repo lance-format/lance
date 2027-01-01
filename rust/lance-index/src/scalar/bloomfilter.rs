@@ -10,8 +10,9 @@
 use crate::pb;
 use crate::scalar::expression::{BloomFilterQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
-    BasicTrainer, ScalarIndexCacheKey, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
-    TrainingOrdering, TrainingRequest, single_flight_store_bound_open_with_snapshot,
+    BasicTrainer, ScalarIndexCacheKey, ScalarIndexLoad, ScalarIndexPlugin,
+    StoreBoundScalarIndexCacheEntry, TrainingCriteria, TrainingOrdering, TrainingRequest,
+    single_flight_store_bound_open_with_snapshot,
 };
 use crate::scalar::{
     BloomFilterQuery, BuiltinIndexType, CreatedIndex, IndexFile, ScalarIndexParams, UpdateCriteria,
@@ -276,18 +277,25 @@ impl BloomFilterIndex {
     }
 
     fn cache_snapshot_state(&self) -> Option<Self> {
-        // Lazy handles own no open IndexReaders; snapping off request-bound
-        // remappers lets the cache keep only a weak live handle so each
-        // subsequent request rebinds deferred I/O to its own scheduler/store.
-        self.lazy.as_ref()?;
+        // Snap off request-bound remappers and the request store so cached
+        // Bloom snapshots never retain a request scheduler or caller metadata
+        // cache across queries.
         Some(Self {
-            zones: Vec::new(),
+            zones: if self.lazy.is_some() {
+                Vec::new()
+            } else {
+                self.zones.clone()
+            },
             number_of_items: self.number_of_items,
             probability: self.probability,
-            null_rows: None,
+            null_rows: if self.lazy.is_some() {
+                None
+            } else {
+                self.null_rows.clone()
+            },
             frag_reuse_index: None,
             batch_remapper: None,
-            lazy: self.lazy.clone(),
+            lazy: self.lazy.as_ref().map(|lazy| Box::new(lazy.detach_store())),
         })
     }
 
@@ -2416,6 +2424,27 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
             |index| self.cache_snapshot(index),
         )
         .await
+    }
+
+    async fn put_in_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        cache: &LanceCache,
+        index: Arc<dyn ScalarIndex>,
+    ) -> Result<()> {
+        let snapshot = self.cache_snapshot(index.as_ref())?;
+        cache
+            .insert_unsized_with_key(
+                &ScalarIndexCacheKey,
+                Arc::new(StoreBoundScalarIndexCacheEntry::with_snapshot(
+                    index_store,
+                    index,
+                    snapshot,
+                    cache,
+                )),
+            )
+            .await;
+        Ok(())
     }
 
     fn cache_snapshot(&self, index: &dyn ScalarIndex) -> Result<Option<Arc<dyn ScalarIndex>>> {
