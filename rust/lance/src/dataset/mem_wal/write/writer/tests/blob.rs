@@ -437,6 +437,72 @@ async fn test_failed_shared_blob_pack_prepare_poisons_writer() {
         Some(lance_core::FenceReason::PersistenceFailure),
         "expected follow-up write to see PersistenceFailure, got: {followup_err}"
     );
+    assert!(
+        followup_err.to_string().matches("Writer fenced").count() <= 1,
+        "poison message should not double-nest 'Writer fenced': {followup_err}"
+    );
+}
+
+#[test]
+fn test_writer_poison_for_preserves_fence_reason_and_caller_data_classification() {
+    use crate::dataset::mem_wal::wal::WalFlushFailure;
+
+    // Caller-data errors stay distinguishable so callers do not blindly reopen
+    // and retry invalid input in a loop.
+    assert!(is_caller_data_error(&Error::invalid_input("bad blob")));
+    assert!(is_caller_data_error(&Error::schema("bad schema")));
+    assert!(is_caller_data_error(&Error::not_supported_source(
+        "unsupported".into()
+    )));
+    // Storage/transport errors (including NotFound from an object store) are
+    // persistence failures, not caller-data errors.
+    assert!(!is_caller_data_error(&Error::io("transient put error")));
+    assert!(!is_caller_data_error(&Error::not_found("missing upload")));
+    assert!(!is_caller_data_error(&Error::writer_poisoned("poisoned")));
+
+    // Untyped errors become PersistenceFailure; existing fenced errors preserve
+    // their original FenceReason and inner message without double-nesting.
+    let io_poison = writer_poison_for("ctx", &Error::io("disk full"));
+    assert_eq!(
+        io_poison.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure)
+    );
+    assert_eq!(io_poison.to_string().matches("Writer fenced").count(), 1);
+
+    let peer_err = Error::fenced_by_peer("epoch 2 claimed");
+    let peer_poison = writer_poison_for("ctx", &peer_err);
+    assert_eq!(
+        peer_poison.fence_reason(),
+        Some(lance_core::FenceReason::PeerClaimedEpoch)
+    );
+    assert_eq!(peer_poison.to_string().matches("Writer fenced").count(), 1);
+
+    // Round-tripping through WalFlushFailure preserves the fence reason and
+    // does not prepend another "Writer fenced" prefix.
+    let roundtripped = WalFlushFailure::from_error(&io_poison).into_error();
+    assert_eq!(
+        roundtripped.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure)
+    );
+    assert_eq!(
+        roundtripped.to_string().matches("Writer fenced").count(),
+        1,
+        "WalFlushFailure round-trip double-nested 'Writer fenced': {roundtripped}"
+    );
+
+    let peer_roundtripped = WalFlushFailure::from_error(&peer_poison).into_error();
+    assert_eq!(
+        peer_roundtripped.fence_reason(),
+        Some(lance_core::FenceReason::PeerClaimedEpoch)
+    );
+    assert_eq!(
+        peer_roundtripped
+            .to_string()
+            .matches("Writer fenced")
+            .count(),
+        1,
+        "WalFlushFailure round-trip double-nested 'Writer fenced': {peer_roundtripped}"
+    );
 }
 
 /// A writer schema whose fields carry their ids, a blob's children

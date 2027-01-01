@@ -535,6 +535,34 @@ struct SharedWriterState {
     stop_flush_retries: CancellationToken,
 }
 
+/// Whether `error` is a deterministic caller-data rejection that should be
+/// returned to the failing put as-is so callers do not reopen and retry the
+/// same invalid request in a loop.
+fn is_caller_data_error(error: &Error) -> bool {
+    matches!(
+        error.find_root(),
+        Error::InvalidInput { .. } | Error::Schema { .. } | Error::NotSupported { .. }
+    )
+}
+
+/// Build a typed fence error for poisoning the writer without double-wrapping
+/// an error that already carries a [`FenceReason`].
+fn writer_poison_for(context: &str, error: &Error) -> Error {
+    match error.find_root() {
+        Error::Fenced {
+            reason: FenceReason::PeerClaimedEpoch,
+            message,
+            ..
+        } => Error::fenced_by_peer(message.clone()),
+        Error::Fenced {
+            reason: FenceReason::PersistenceFailure,
+            message,
+            ..
+        } => Error::writer_poisoned(message.clone()),
+        _ => Error::writer_poisoned(format!("{context}: {error}")),
+    }
+}
+
 impl SharedWriterState {
     /// Bundle the handles the writer's put, freeze, and close paths share.
     #[allow(clippy::too_many_arguments)]
@@ -664,12 +692,17 @@ impl SharedWriterState {
                 // unacknowledged puts. Latch a terminal pack failure so even a
                 // flush that was already queued cannot append their descriptors
                 // after the upload is abandoned.
-                let error = Error::writer_poisoned(format!(
-                    "Blob v2 payload write failed, abandoning the shared pack: {error}"
-                ));
-                guard.fail(&error);
-                self.wal_flusher.poison(&error);
-                Err(error)
+                let poison = writer_poison_for(
+                    "Blob v2 payload write failed, abandoning the shared pack",
+                    &error,
+                );
+                guard.fail(&poison);
+                self.wal_flusher.poison(&poison);
+                if is_caller_data_error(&error) {
+                    Err(error)
+                } else {
+                    Err(poison)
+                }
             }
         }
     }
@@ -791,21 +824,26 @@ impl SharedWriterState {
         // i.e. the writer is being torn down. Poison so the read path fails fast
         // with the typed error instead of serving the retained-but-never-durable
         // tail, then return — the table stays in the read view.
-        if let Some((batch_store, indexes, end_batch_position)) = pending_index_apply {
-            self.trigger_index_apply(batch_store, indexes, end_batch_position)
-                .inspect_err(|e| self.wal_flusher.poison(e))?;
+        if let Some((batch_store, indexes, end_batch_position)) = pending_index_apply
+            && let Err(error) = self.trigger_index_apply(batch_store, indexes, end_batch_position)
+        {
+            let poison = writer_poison_for("index apply dispatch failed during freeze", &error);
+            self.wal_flusher.poison(&poison);
+            return Err(poison);
         }
 
-        if let Some((end_batch_position, completion_cell)) = pending_wal_flush {
-            self.wal_flusher
-                .trigger_flush(
-                    WalFlushSource::BatchStore {
-                        batch_store: old_batch_store,
-                    },
-                    end_batch_position,
-                    Some(completion_cell),
-                )
-                .inspect_err(|e| self.wal_flusher.poison(e))?;
+        if let Some((end_batch_position, completion_cell)) = pending_wal_flush
+            && let Err(error) = self.wal_flusher.trigger_flush(
+                WalFlushSource::BatchStore {
+                    batch_store: old_batch_store,
+                },
+                end_batch_position,
+                Some(completion_cell),
+            )
+        {
+            let poison = writer_poison_for("WAL flush dispatch failed during freeze", &error);
+            self.wal_flusher.poison(&poison);
+            return Err(poison);
         }
 
         debug!(
@@ -2067,12 +2105,16 @@ impl ShardWriter {
                         // Shared preparation may include payloads from earlier
                         // unacknowledged puts, so abandoning it is a terminal
                         // group-commit failure rather than a per-put rollback.
-                        let error = Error::writer_poisoned(format!(
-                            "insert failed after Blob v2 payloads joined the shared pack: {error}"
-                        ));
-                        batch_store.fail_blob_pack(&error).await;
-                        writer_state.wal_flusher.poison(&error);
-                        return Err(error);
+                        let poison = writer_poison_for(
+                            "insert failed after Blob v2 payloads joined the shared pack",
+                            &error,
+                        );
+                        batch_store.fail_blob_pack(&poison).await;
+                        writer_state.wal_flusher.poison(&poison);
+                        if is_caller_data_error(&error) {
+                            return Err(error);
+                        }
+                        return Err(poison);
                     }
                     return Err(error);
                 }

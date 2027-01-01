@@ -99,9 +99,13 @@ pub struct WalFlushFailure {
 
 impl WalFlushFailure {
     pub(crate) fn from_error(error: &Error) -> Self {
+        let message = match error.find_root() {
+            Error::Fenced { message, .. } => message.clone(),
+            _ => error.to_string(),
+        };
         Self {
             fence_reason: error.fence_reason(),
-            message: error.to_string(),
+            message,
         }
     }
 
