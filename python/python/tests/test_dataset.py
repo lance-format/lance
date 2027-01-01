@@ -3893,8 +3893,32 @@ def test_take_null_indices(tmp_path: Path, indices):
         fragment.take(indices)
 
 
-def test_take_list_validation_order(tmp_path: Path):
+@pytest.mark.parametrize("size", [1023, 1024, 1025])
+def test_take_list_positions(tmp_path: Path, size: int):
+    table = pa.table({"x": range(4)})
+    ds = lance.write_dataset(table, tmp_path)
+    indices = [3, 1, 1, 0] * (size // 4) + [2] * (size % 4)
+    expected = table.take(indices)
+    assert ds.take(indices) == expected
+    assert ds.get_fragments()[0].take(indices, columns=["x"]) == expected
+
+
+def test_take_list_projection_can_change_indices(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"x": range(4)}), tmp_path)
+    indices = [0] * 1024
+
+    class Projection(dict):
+        def items(self):
+            indices[:] = [2, 1, 2]
+            return super().items()
+
+    assert ds.take(indices, columns=Projection(x="x"))["x"].to_pylist() == [2, 1, 2]
+
+
+@pytest.mark.parametrize("prefix_size", [0, 1024])
+def test_take_list_validation_order(tmp_path: Path, prefix_size: int):
+    ds = lance.write_dataset(pa.table({"x": range(4)}), tmp_path)
+    prefix = [0] * prefix_size
 
     class Projection(dict):
         def items(self):
@@ -3902,13 +3926,15 @@ def test_take_list_validation_order(tmp_path: Path):
 
     index = _ReadOnceIndex()
     with pytest.raises(ValueError, match="must not contain nulls"):
-        ds.take([1, index, None], columns=Projection())
+        ds.take(prefix + [1, index, None], columns=Projection())
+    with pytest.raises(ValueError, match="must not contain nulls"):
+        ds.take(prefix + [1, index, None])
     assert index.reads == 0
     with pytest.raises(ValueError, match="non-negative integers, got -2"):
-        ds.take([1, 2**64, -2])
+        ds.take(prefix + [1, 2**64, -2])
     with pytest.raises(OverflowError):
-        ds.take([2**64])
-    assert ds.take([2, np.int32(1), 2]) == ds.take([2, 1, 2])
+        ds.take(prefix + [2**64])
+    assert ds.take(prefix + [2, np.int32(1), 2]) == ds.take(prefix + [2, 1, 2])
 
 
 def test_take_with_columns(tmp_path: Path):

@@ -2966,7 +2966,14 @@ class LanceDataset(pa.dataset.Dataset):
         table : pyarrow.Table
         """
         io_parallelism = _check_io_parallelism(io_parallelism)
-        _check_take_indices(indices)
+        # Projection callbacks may still change the indices before take.
+        prepared = _check_take_indices(
+            indices,
+            prepare=type(self) is LanceDataset
+            and (columns is None or type(columns) is list),
+        )
+        if prepared is not None:
+            indices = prepared
         columns_with_transform = None
         if isinstance(columns, dict):
             columns_with_transform = list(columns.items())
