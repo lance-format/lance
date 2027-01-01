@@ -325,7 +325,8 @@ message FragmentL1Run {
   uint64 max_seq = 2;
 
   /* Nonempty list of key-partitioned fragment delta packs in strictly
-   * increasing, disjoint fragment-ID order.
+   * increasing, disjoint fragment-ID order. None of them may cross the boundary
+   * of an L2 pack.
    */
   repeated FragmentDeltaPackRef partitions = 3;
 }
@@ -541,21 +542,52 @@ message IndexLeafEntry {
  * Preserves the logical table snapshot and leaves the sibling domain
  * untouched. Normal transactions treat a committed CompactMetadata as a
  * logical no-op during conflict checking and rebasing.
+ *
+ * A flush and a merge change different parts of the domain, so they are
+ * recorded separately and can commit over each other.
  */
 message CompactMetadata {
   // Domain being compacted (must not be LSM_DOMAIN_UNSPECIFIED).
   LsmDomain domain = 1;
 
-  /* Current materialized_seq of the target domain before this compaction.
-   * Excludes from_seq itself from the L0 flush.
+  /* Moves L0 entries with `from_seq < seq <= to_seq` into one new L1 run and
+   * advances materialized_seq to to_seq. Leaves L2 and existing L1 runs alone.
    */
-  uint64 from_seq = 2;
+  message Flush {
+    // The domain's materialized_seq before this flush.
+    uint64 from_seq = 1;
 
-  /* Last L0 sequence consumed by this compaction. Must satisfy
-   * `from_seq <= to_seq <= read_version < committed_version`, where
-   * `read_version` is the base snapshot this compaction read from and
-   * `committed_version` is the new version. Equal to `from_seq` when only
-   * merging L1 runs or folding L1 runs into L2 without flushing L0 entries.
+    /* Last L0 sequence this flush consumes. Must satisfy
+     * `from_seq < to_seq <= read_version < committed_version`, where
+     * `read_version` is the base snapshot this compaction read from and
+     * `committed_version` is the new version.
+     */
+    uint64 to_seq = 2;
+  }
+
+  /* Rewrites L1 runs, L2, or both. Leaves L0, materialized_seq, and the live
+   * fragment IDs alone.
    */
-  uint64 to_seq = 3;
+  message Merge {
+    /* min_seq of the oldest L1 run this merge reads. Zero when it only rewrites
+     * L2, for example to combine small packs.
+     */
+    uint64 min_seq = 1;
+
+    /* max_seq of the newest L1 run this merge reads, or zero when it reads none.
+     * Runs flushed while the merge was running are newer than this and stay in
+     * place.
+     */
+    uint64 max_seq = 2;
+  }
+
+  /* Flush recorded by this transaction. Absent when it only merges.
+   *
+   * At least one of flush and merge must be set. When both are set, the flush
+   * applies first and the merge may also read the run it creates.
+   */
+  Flush flush = 2;
+
+  // Merge recorded by this transaction. Absent when it only flushes.
+  Merge merge = 3;
 }

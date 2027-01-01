@@ -1144,8 +1144,15 @@ fn write_transaction_operation(
                 Err(_) => "unknown",
             };
             write_kv(f, indent, "domain", domain)?;
-            write_kv(f, indent, "from_seq", &compact.from_seq.to_string())?;
-            write_kv(f, indent, "to_seq", &compact.to_seq.to_string())
+            if let Some(flush) = &compact.flush {
+                write_kv(f, indent, "flush.from_seq", &flush.from_seq.to_string())?;
+                write_kv(f, indent, "flush.to_seq", &flush.to_seq.to_string())?;
+            }
+            if let Some(merge) = &compact.merge {
+                write_kv(f, indent, "merge.min_seq", &merge.min_seq.to_string())?;
+                write_kv(f, indent, "merge.max_seq", &merge.max_seq.to_string())?;
+            }
+            Ok(())
         }
     }
 }

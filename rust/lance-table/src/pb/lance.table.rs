@@ -1082,7 +1082,8 @@ pub struct FragmentL1Run {
     #[prost(uint64, tag = "2")]
     pub max_seq: u64,
     /// Nonempty list of key-partitioned fragment delta packs in strictly
-    /// increasing, disjoint fragment-ID order.
+    /// increasing, disjoint fragment-ID order. None of them may cross the boundary
+    /// of an L2 pack.
     #[prost(message, repeated, tag = "3")]
     pub partitions: ::prost::alloc::vec::Vec<FragmentDeltaPackRef>,
 }
@@ -1500,22 +1501,74 @@ impl ::prost::Name for IndexLeafEntry {
 /// Preserves the logical table snapshot and leaves the sibling domain
 /// untouched. Normal transactions treat a committed CompactMetadata as a
 /// logical no-op during conflict checking and rebasing.
+///
+/// A flush and a merge change different parts of the domain, so they are
+/// recorded separately and can commit over each other.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CompactMetadata {
     /// Domain being compacted (must not be LSM_DOMAIN_UNSPECIFIED).
     #[prost(enumeration = "LsmDomain", tag = "1")]
     pub domain: i32,
-    /// Current materialized_seq of the target domain before this compaction.
-    /// Excludes from_seq itself from the L0 flush.
-    #[prost(uint64, tag = "2")]
-    pub from_seq: u64,
-    /// Last L0 sequence consumed by this compaction. Must satisfy
-    /// `from_seq <= to_seq <= read_version < committed_version`, where
-    /// `read_version` is the base snapshot this compaction read from and
-    /// `committed_version` is the new version. Equal to `from_seq` when only
-    /// merging L1 runs or folding L1 runs into L2 without flushing L0 entries.
-    #[prost(uint64, tag = "3")]
-    pub to_seq: u64,
+    /// Flush recorded by this transaction. Absent when it only merges.
+    ///
+    /// At least one of flush and merge must be set. When both are set, the flush
+    /// applies first and the merge may also read the run it creates.
+    #[prost(message, optional, tag = "2")]
+    pub flush: ::core::option::Option<compact_metadata::Flush>,
+    /// Merge recorded by this transaction. Absent when it only flushes.
+    #[prost(message, optional, tag = "3")]
+    pub merge: ::core::option::Option<compact_metadata::Merge>,
+}
+/// Nested message and enum types in `CompactMetadata`.
+pub mod compact_metadata {
+    /// Moves L0 entries with `from_seq < seq <= to_seq` into one new L1 run and
+    /// advances materialized_seq to to_seq. Leaves L2 and existing L1 runs alone.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct Flush {
+        /// The domain's materialized_seq before this flush.
+        #[prost(uint64, tag = "1")]
+        pub from_seq: u64,
+        /// Last L0 sequence this flush consumes. Must satisfy
+        /// `from_seq < to_seq <= read_version < committed_version`, where
+        /// `read_version` is the base snapshot this compaction read from and
+        /// `committed_version` is the new version.
+        #[prost(uint64, tag = "2")]
+        pub to_seq: u64,
+    }
+    impl ::prost::Name for Flush {
+        const NAME: &'static str = "Flush";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.CompactMetadata.Flush".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.CompactMetadata.Flush".into()
+        }
+    }
+    /// Rewrites L1 runs, L2, or both. Leaves L0, materialized_seq, and the live
+    /// fragment IDs alone.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct Merge {
+        /// min_seq of the oldest L1 run this merge reads. Zero when it only rewrites
+        /// L2, for example to combine small packs.
+        #[prost(uint64, tag = "1")]
+        pub min_seq: u64,
+        /// max_seq of the newest L1 run this merge reads, or zero when it reads none.
+        /// Runs flushed while the merge was running are newer than this and stay in
+        /// place.
+        #[prost(uint64, tag = "2")]
+        pub max_seq: u64,
+    }
+    impl ::prost::Name for Merge {
+        const NAME: &'static str = "Merge";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.CompactMetadata.Merge".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.CompactMetadata.Merge".into()
+        }
+    }
 }
 impl ::prost::Name for CompactMetadata {
     const NAME: &'static str = "CompactMetadata";

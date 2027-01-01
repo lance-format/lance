@@ -150,8 +150,8 @@ superblock and adds an `upsert_fragment` action for fragment 100,000 to
 
 A subsequent delete against fragment 12 creates version 44 and adds a
 `replace_deletion_file` action to the same tail. Version 45 flushes the
-fragment L0 tail into L1 through `CompactMetadata` without changing the logical
-contents of the table.
+fragment L0 tail into L1 through `CompactMetadata.flush` without changing the
+logical contents of the table.
 
 | Version | Fragment L0 | Fragment L1 | Fragment L2 |
 |---|---|---|---|
@@ -205,7 +205,9 @@ Records that are not updated remain unchanged.
    with disjoint pack ranges (`packs[i - 1].max < packs[i].min`).
 3. **L1 (`l1_runs`)**: Nonempty disjoint sequence intervals `[min_seq, max_seq]`
    with `1 <= min_seq <= max_seq <= materialized_seq` and disjoint sorted
-   partitions (at most one action per key). Replaying an L1 run must match
+   partitions (at most one action per key). A fragment partition must not cross
+   an L2 pack boundary: its IDs are all in one pack's range, or all in the same
+   gap before, between, or after the packs. Replaying an L1 run must match
    replaying the flushed L0 entries in ascending `seq` order.
 4. **L0 (`fragment_l0_tail` / `index_l0_tail`)**: Strictly increasing `seq` with
    `materialized_seq < seq <= Manifest.version` (gaps are normal when commits
@@ -317,10 +319,10 @@ recomputed before retrying.
   `FLAG_INLINE_DELETIONS`, `FLAG_DELETION_FILE_PATHS` reader bit, and
   fragment-driven `FLAG_OBJECT_METADATA`): writers set these on commit when
   introduced, without scanning all fragments on incremental removals. A writer
-  may clear a dynamic fragment flag only after confirming that no live records
-  require it across both the compacted state and any retained `seq > to_seq` L0
-  entries (an empty `fragment_l0_tail` after rebasing satisfies the L0 half,
-  not the compacted-state check). Paired bits clear together;
+  may clear a dynamic fragment flag only after confirming that no live record in
+  the version it publishes needs it. That covers L2, every L1 run it keeps, and
+  the L0 tail. A rebase can bring in new L1 runs and L0 entries, so check again
+  after one. Paired bits clear together;
   `FLAG_DELETION_FILE_PATHS` keeps its sticky writer bit.
 
 Lance writers before 12.0.0 did not check writer flags on every commit path
@@ -335,26 +337,53 @@ step) that reorganizes one domain (`LSM_DOMAIN_FRAGMENT` or `LSM_DOMAIN_INDEX`)
 without altering logical state or the other domain. Readers that do not
 recognize `CompactMetadata` must treat it as a conflict barrier.
 
-- `from_seq` must equal the target domain's current `materialized_seq`.
-- `from_seq <= to_seq <= read_version < committed_version`, ensuring a rebase
-  over a concurrent commit at `committed_version - 1` never advances
-  `materialized_seq` past that commit's L0 entry.
-- Flushing consumes L0 entries in `(from_seq, to_seq]`, advances
-  `materialized_seq = to_seq`, and keeps `seq > to_seq`. When `from_seq ==
-  to_seq`, compaction only merges L1 runs or combines L1 runs into L2.
+A `CompactMetadata` records one or both of these steps:
+
+- **`flush`**: moves the L0 entries in `(from_seq, to_seq]` into one new L1 run
+  and advances `materialized_seq` to `to_seq`. L2, the existing L1 runs, and L0
+  entries with `seq > to_seq` stay as they are. `from_seq < to_seq <=
+  read_version < committed_version`, so a rebase over a concurrent commit at
+  `committed_version - 1` never advances `materialized_seq` past that commit's
+  L0 entry.
+- **`merge`**: rewrites L1 runs, L2, or both. It can combine L1 runs with each
+  other or into L2, combine small L2 packs, or move inline L2 records into packs.
+  `[min_seq, max_seq]` covers the L1 runs it reads, and both are `0` when it
+  reads none. Folding a key range into L2 must include every older change to that
+  range. `materialized_seq`, the live fragment IDs, L0, and the changes in newer
+  L1 runs stay the same.
+
+When both are set, the flush applies first and the merge may also read the run
+it creates. A run that the merge uses up completely doesn't have to be written.
+
+A normal commit may flush or merge a domain while it publishes, for example when
+its L0 tail is full. The version records only the normal operation.
 
 Conflict rules for `CompactMetadata`:
 
 - **Compatible (rebase both ways)**: Any normal data, index, config, MemWAL, or
-  V2 operation (excluding `ResetTable`), or a `CompactMetadata` on the *other*
-  domain. Normal operations treat `CompactMetadata` as a logical no-op.
-  `CompactMetadata` preserves the concurrent winner's non-compacted manifest
-  fields, the other domain, newer `seq > to_seq` L0 entries, and re-checks any
-  dynamic fragment flag clearing.
-- **Conflict (abort or replan)**: Concurrent `CompactMetadata` on the *same*
-  domain, `Overwrite`, `Restore`, or `CompositeOperation` containing
-  `ResetTable` (though `Overwrite`, `Restore`, and `ResetTable` themselves
-  rebase over an already-committed `CompactMetadata`).
+  V2 operation (excluding `ResetTable`), a `CompactMetadata` on the *other*
+  domain, or a flush and a merge on the same domain. Normal operations treat
+  `CompactMetadata` as a logical no-op.
+- **Conflict (abort or replan)**: Two flushes or two merges on the same domain (a
+  transaction with both steps conflicts with either one), `Overwrite`,
+  `Restore`, or `CompositeOperation` containing `ResetTable` (though
+  `Overwrite`, `Restore`, and `ResetTable` themselves rebase over an
+  already-committed `CompactMetadata`).
+
+Normal commits can flush and merge too, so checking the transactions in between
+isn't enough. A `CompactMetadata` must also check the version it lands on:
+
+- **A flush** needs `materialized_seq` to still equal `from_seq`. It adds its run
+  after the L1 runs in that version, even if a merge replaced the older ones.
+- **A merge** needs L2 and the L1 runs it read to be unchanged. It replaces only
+  those and keeps that version's `materialized_seq`, live fragment IDs, L0 tail,
+  and newer L1 runs.
+
+If a check fails, the writer must plan the compaction again. Otherwise it keeps
+that version's other manifest fields and the other domain. When a flush and a
+merge land on top of each other, the writer splits any fragment partition that
+would cross one of the new L2 pack boundaries. It also checks again before
+clearing any dynamic fragment flag.
 
 ### Upgrade and restore
 
