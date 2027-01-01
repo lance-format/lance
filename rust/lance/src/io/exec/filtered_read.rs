@@ -1349,13 +1349,15 @@ impl FilteredReadExec {
                 .map(|g| g.working_set_cap_bytes)
                 .unwrap_or_else(|| default_working_set_cap_bytes(1));
             let selected = options.load_selected_fragments(&dataset).await?;
-            let scoped_frags: Vec<Fragment> = match candidate_fragments {
-                Some(candidates) => selected
-                    .iter()
-                    .filter(|f| candidates.contains(f.id as u32))
-                    .cloned()
-                    .collect(),
-                None => selected.as_ref().clone(),
+            let scoped_frags = match candidate_fragments {
+                Some(candidates) => Arc::new(
+                    selected
+                        .iter()
+                        .filter(|f| candidates.contains(f.id as u32))
+                        .cloned()
+                        .collect(),
+                ),
+                None => selected,
             };
             let mut exceeds_cap = realized_mask_exceeds_working_set_cap(
                 &scoped_frags,
