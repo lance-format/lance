@@ -387,25 +387,11 @@ pub fn fragment_reuse_details_affect_segment(
     coverage: &RoaringBitmap,
     dataset_version: u64,
 ) -> bool {
-    details.versions.iter().any(|version| {
-        // A segment built at or before `version.dataset_version` predates the
-        // rewrite, even if its coverage already moved onto the new fragments.
-        version.dataset_version >= dataset_version
-            && version.groups.iter().any(|group| {
-                if group.changed_row_addrs.is_empty() {
-                    return false;
-                }
-                let covers_old = group
-                    .old_frags
-                    .iter()
-                    .any(|fragment| coverage.contains(fragment.id as u32));
-                let covers_new = group
-                    .new_frags
-                    .iter()
-                    .any(|fragment| coverage.contains(fragment.id as u32));
-                covers_old || covers_new
-            })
-    })
+    lance_table_runtime::frag_reuse::frag_reuse_details_affect_segment(
+        details,
+        coverage,
+        dataset_version,
+    )
 }
 
 pub fn fragment_reuse_affects_segment(
