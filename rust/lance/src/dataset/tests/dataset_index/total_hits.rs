@@ -453,3 +453,119 @@ async fn fts_total_hits_custom_stop_words(#[values(false, true)] with_unindexed_
         })
     );
 }
+
+#[tokio::test]
+async fn fts_count_rows_counts_matches_once_across_terms() {
+    let dataset = restricted_match_dataset(
+        &[
+            vec![(0, Some("red red")), (1, Some("red blue")), (2, None)],
+            vec![(3, Some("blue")), (4, Some("green")), (5, Some(""))],
+        ],
+        2,
+        false,
+    )
+    .await;
+    let should = ["red", "blue", "red", "absent"].map(|term| {
+        (
+            Occur::Should,
+            MatchQuery::new(term.into())
+                .with_column(Some("text".into()))
+                .into(),
+        )
+    });
+    for (query, expected) in [
+        (
+            FullTextSearchQuery::new_query(BooleanQuery::new(should).into()),
+            3,
+        ),
+        (
+            FullTextSearchQuery::new("red blue red absent".into())
+                .with_column("text".into())
+                .unwrap(),
+            3,
+        ),
+        (
+            FullTextSearchQuery::new("green".into())
+                .with_column("text".into())
+                .unwrap(),
+            1,
+        ),
+        (
+            FullTextSearchQuery::new("missing".into())
+                .with_column("text".into())
+                .unwrap(),
+            0,
+        ),
+    ] {
+        let mut scan = dataset.scan();
+        scan.full_text_search(query).unwrap();
+        assert_eq!(scan.count_rows().await.unwrap(), expected);
+        assert_eq!(
+            scan.try_into_batch().await.unwrap().num_rows() as u64,
+            expected
+        );
+        scan.fast_search();
+        assert_eq!(scan.count_rows().await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn fts_count_rows_preserves_limits_and_validation() {
+    let dataset =
+        restricted_match_dataset(&[vec![(0, Some("red")), (1, Some("red blue"))]], 1, false).await;
+    let query = FullTextSearchQuery::new("red".into())
+        .with_column("text".into())
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.full_text_search(query.clone().limit(Some(1))).unwrap();
+    assert_eq!(scan.count_rows().await.unwrap(), 1);
+
+    let mut scan = dataset.scan();
+    scan.full_text_search(query).unwrap();
+    scan.limit(None, Some(0)).unwrap();
+    let err = scan.count_rows().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("Cannot use limit/offset with aggregate"),
+        "{err}"
+    );
+
+    let mut scan = dataset.scan();
+    let invalid = MatchQuery::new("red".into())
+        .with_column(Some("text".into()))
+        .with_boost(f32::NAN);
+    scan.full_text_search(FullTextSearchQuery::new_query(invalid.into()))
+        .unwrap();
+    let err = scan.count_rows().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("boost"), "{err}");
+}
+
+#[tokio::test]
+async fn fts_count_rows_preserves_search_scope() {
+    let mut dataset = restricted_match_dataset(
+        &[
+            vec![(0, Some("red")), (1, Some("red blue"))],
+            vec![(2, Some("red"))],
+        ],
+        1,
+        false,
+    )
+    .await;
+    let query = FullTextSearchQuery::new("red".into())
+        .with_column("text".into())
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.full_text_search(query.clone()).unwrap();
+    assert_eq!(scan.count_rows().await.unwrap(), 3);
+    scan.fast_search();
+    assert_eq!(scan.count_rows().await.unwrap(), 2);
+
+    dataset.delete("id = 0").await.unwrap();
+    let mut scan = dataset.scan();
+    scan.full_text_search(query).unwrap();
+    assert_eq!(scan.count_rows().await.unwrap(), 2);
+    scan.filter("id = 1").unwrap().prefilter(true);
+    assert_eq!(scan.count_rows().await.unwrap(), 1);
+}
