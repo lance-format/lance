@@ -126,12 +126,11 @@ async fn eligible_live_rows(
     covered: &RoaringBitmap,
     stale: &HashMap<u32, RoaringBitmap>,
 ) -> Result<HashMap<u32, RoaringBitmap>> {
+    let fragments = dataset.load_all_fragments().await?;
     let mut scanner = dataset.scan();
     scanner
         .with_fragments(
-            dataset
-                .manifest()
-                .fragments
+            fragments
                 .iter()
                 .filter(|fragment| covered.contains(fragment.id as u32))
                 .cloned()

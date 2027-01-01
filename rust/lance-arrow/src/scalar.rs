@@ -6,6 +6,7 @@ mod convert;
 
 pub use arrow_scalar::ArrowScalar;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, UInt64Array, make_array};
 use arrow_buffer::Buffer;
 use arrow_data::ArrayDataBuilder;
@@ -180,6 +181,10 @@ pub fn try_inline_value(scalar: &ArrayRef) -> Option<Vec<u8>> {
     if scalar.null_count() != 0 || scalar.len() != 1 {
         return None;
     }
+    // Boolean slices retain the backing bytes and select a bit by offset.
+    if scalar.data_type() == &DataType::Boolean {
+        return Some(vec![u8::from(scalar.as_boolean().value(0))]);
+    }
     let data = scalar.to_data();
     if !data.child_data().is_empty() {
         return None;
@@ -200,7 +205,7 @@ mod tests {
 
     use arrow_array::{
         BooleanArray, DictionaryArray, FixedSizeBinaryArray, Int8Array, Int32Array, StringArray,
-        cast::AsArray, types::Int8Type,
+        types::Int8Type,
     };
 
     use super::*;
@@ -263,14 +268,22 @@ mod tests {
         assert_eq!(decoded.as_fixed_size_binary().value(0), val.as_slice());
     }
 
-    #[test]
-    fn test_inline_value_boolean_round_trip() {
-        let scalar: ArrayRef = Arc::new(BooleanArray::from_iter([Some(true)]));
+    #[rstest::rstest]
+    #[case::bit_offset(vec![false, true], 1, true)]
+    #[case::shared_bytes(vec![false; 9], 0, false)]
+    #[case::next_byte((0..9).map(|i| i == 8).collect(), 8, true)]
+    fn test_inline_value_boolean_round_trip(
+        #[case] values: Vec<bool>,
+        #[case] offset: usize,
+        #[case] expected: bool,
+    ) {
+        let scalar: ArrayRef = Arc::new(BooleanArray::from(values).slice(offset, 1));
         let inline = try_inline_value(&scalar).unwrap();
+        assert_eq!(inline, [u8::from(expected)]);
         let decoded = decode_scalar_from_inline_value(&DataType::Boolean, &inline).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded.null_count(), 0);
-        assert!(decoded.as_boolean().value(0));
+        assert_eq!(decoded.as_boolean().value(0), expected);
     }
 
     #[test]

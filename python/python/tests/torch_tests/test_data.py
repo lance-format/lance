@@ -37,18 +37,32 @@ def test_loader_schema_lookups(tmp_path, monkeypatch, columns):
     dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
     schema_getter = type(dataset).schema.fget
     lookups = 0
+    name_exports = 0
+
+    class TrackedSchema:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def __getattr__(self, attr):
+            nonlocal name_exports
+            if attr == "names":
+                name_exports += 1
+            return getattr(self.schema, attr)
 
     def get_schema(dataset):
         nonlocal lookups
         lookups += 1
-        return schema_getter(dataset)
+        return TrackedSchema(schema_getter(dataset))
 
-    monkeypatch.setattr(type(dataset), "schema", property(get_schema))
-    loader = LanceDataset(dataset, batch_size=2, columns=columns, to_tensor_fn=None)
-    assert lookups == 1
-    expected = table.select(columns) if columns else table
-    assert loader.schema.equals(expected.schema, check_metadata=True)
-    assert lookups == 2
+    with monkeypatch.context() as patch:
+        patch.setattr(type(dataset), "schema", property(get_schema))
+        loader = LanceDataset(dataset, batch_size=2, columns=columns, to_tensor_fn=None)
+        assert lookups == 1
+        expected = table.select(columns) if columns else table
+        assert loader.schema.equals(expected.schema, check_metadata=True)
+        assert lookups == 2
+        # Enumerating the full projection once is enough to check its fields.
+        assert name_exports <= 1
     assert pa.Table.from_batches(list(loader)).equals(expected)
 
     dataset.update_schema_metadata({"version": "two"})
@@ -67,15 +81,18 @@ def test_tensor_dataset_batches_one_dimensional_input(arange):
     [(-1, 1), (1, -1), (1, 2)],
     ids=["reversed_rows", "reversed_columns", "positive_strides"],
 )
-def test_tensor_dataset_numpy_strides(row_step, column_step):
-    data = np.arange(20).reshape(5, 4)[::row_step, ::column_step]
+@pytest.mark.parametrize("byteorder", ["=", "S"], ids=["native", "swapped"])
+def test_tensor_dataset_numpy_strides(row_step, column_step, byteorder):
+    dtype = np.dtype(np.int32).newbyteorder(byteorder)
+    data = np.arange(20, dtype=dtype).reshape(5, 4)[::row_step, ::column_step]
     dataset = TensorDataset(data, batch_size=2)
     assert [batch.tolist() for batch in dataset] == [
         data[:2].tolist(),
         data[2:4].tolist(),
         data[4:].tolist(),
     ]
-    if row_step > 0 and column_step > 0:
+    assert dataset[0].dtype == torch.int32
+    if data.dtype.isnative and row_step > 0 and column_step > 0:
         assert np.shares_memory(dataset[0].numpy(), data)
 
 
@@ -1134,8 +1151,10 @@ def test_sample_batches_with_filter(tmp_path: Path):
     assert randomized_ids == all_ids
 
 
-@pytest.mark.parametrize("dtype", [np.uint8, np.int64])
-def test_convert_int_tensors(tmp_path: Path, dtype):
+@pytest.mark.parametrize(
+    "dtype, expected_dtype", [(np.uint8, torch.uint8), (np.int64, torch.int64)]
+)
+def test_convert_int_tensors(tmp_path: Path, dtype, expected_dtype):
     data = np.random.randint(0, 256, size=128 * 32, dtype=dtype)
     fsl = pa.FixedSizeListArray.from_arrays(data, 32)
     ids = pa.array(range(0, 128), type=pa.int32())
@@ -1148,7 +1167,7 @@ def test_convert_int_tensors(tmp_path: Path, dtype):
         batch_size=4,
     )
     first = next(iter(torch_ds))
-    assert first["vec"].dtype == torch.uint8 if dtype == np.uint8 else torch.int64
+    assert first["vec"].dtype == expected_dtype
     assert first["vec"].shape == (4, 32)
 
 

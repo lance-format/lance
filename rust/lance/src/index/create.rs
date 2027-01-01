@@ -14,7 +14,8 @@ use crate::{
         field_dependencies::{fields_with_dependencies, input_field_ids},
         frag_reuse::OpenPurpose,
         frag_reuse_with_stable_row_ids::{
-            ensure_index_allowed_with_frag_reuse, ensure_vector_build_allowed_with_frag_reuse,
+            ensure_index_allowed_with_frag_reuse,
+            ensure_vector_build_allowed_with_frag_reuse_for_dataset,
         },
         lifecycle::build_index_metadata_from_segments,
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
@@ -23,7 +24,7 @@ use crate::{
         vector::details::{vector_index_details, vector_index_details_default},
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
-            build_empty_vector_index, build_filtered_vector_index, build_vector_index,
+            build_empty_vector_index, build_vector_index_in_domain, vector_build_stores_row_addrs,
             vector_index_version_for,
         },
     },
@@ -107,6 +108,9 @@ struct IndexBuildRequest<'a> {
     memory_operation: Option<ObservedOperation>,
     /// Skips checks that only new indexes must pass (see [`InvertedIndexParams::validate_for_creation`]).
     is_copy_of_existing: bool,
+    /// A rebuild inherits the existing vector segment's identity domain.
+    /// Fresh builds choose it from the dataset config and input parameters.
+    vector_address_domain: Option<bool>,
 }
 
 impl<'a> IndexBuildRequest<'a> {
@@ -124,6 +128,7 @@ impl<'a> IndexBuildRequest<'a> {
             resource_options: IndexBuildOptions::default(),
             memory_operation: Some(ObservedOperation::CreateIndex),
             is_copy_of_existing: false,
+            vector_address_domain: None,
         }
     }
 
@@ -329,9 +334,9 @@ fn resolve_segment_target(
 /// Read-only builder for constructing a single uncommitted [`IndexSegment`] from
 /// an immutable [`Dataset`].
 ///
-/// Unlike [`CreateIndexBuilder`], this does not require `&mut Dataset`, does not
-/// load manifest index metadata or check logical index name collisions, and does
-/// not open the fragment reuse index for scalar builds.
+/// Unlike [`CreateIndexBuilder`], this does not require `&mut Dataset` and does not
+/// check logical index name collisions. Scalar builds also avoid loading manifest
+/// index metadata or opening the fragment reuse index.
 pub struct IndexSegmentBuilder<'a> {
     dataset: &'a Dataset,
     options: IndexBuildRequest<'a>,
@@ -354,6 +359,11 @@ impl<'a> IndexSegmentBuilder<'a> {
 
     pub(crate) fn name_hint(mut self, name: String) -> Self {
         self.name_hint = Some(name);
+        self
+    }
+
+    pub(crate) fn with_vector_address_domain(mut self, address_domain: bool) -> Self {
+        self.options.vector_address_domain = Some(address_domain);
         self
     }
 
@@ -425,12 +435,13 @@ impl<'a> IndexSegmentBuilder<'a> {
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
+            let target = self.options.resolve_target(self.dataset.schema())?;
             let (segment, observed) = execute_segment(
                 &mut self.options,
                 self.dataset,
                 self.name_hint.as_deref(),
                 &mut artifacts,
-                None,
+                Some(target),
             )
             .await?;
             if can_record_build {
@@ -466,14 +477,31 @@ fn execute_segment<'a>(
             None => options.resolve_target(dataset.schema())?,
         };
         let column = target.column.as_str();
+        let vector_address_domain =
+            if let Some(params) = options.params.as_any().downcast_ref::<VectorIndexParams>() {
+                let address_domain = options
+                    .vector_address_domain
+                    .unwrap_or_else(|| vector_build_stores_row_addrs(dataset, params));
+                ensure_vector_build_allowed_with_frag_reuse_for_dataset(
+                    dataset,
+                    address_domain,
+                    column,
+                )
+                .await?;
+                address_domain
+            } else {
+                false
+            };
 
         // A fragment list naming the whole table is a whole-table build, not a
         // subset: `effective_vector_fragments` normalizes it to `None` so a
         // retrain gets the same row floor as a create.
         let vector_fragments_for_validation =
-            is_builtin_vector_index(options.index_type, options.params)
-                .then(|| effective_vector_fragments(dataset, options.fragments.as_deref()))
-                .flatten();
+            if is_builtin_vector_index(options.index_type, options.params) {
+                effective_vector_fragments(dataset, options.fragments.as_deref()).await?
+            } else {
+                None
+            };
         let vector_minimum_rows = match options.params.as_any().downcast_ref::<VectorIndexParams>()
         {
             Some(params) => {
@@ -495,7 +523,7 @@ fn execute_segment<'a>(
         // silently train a different model later.
         if !train
             && options.train
-            && !dataset.fragment_bitmap().is_empty()
+            && dataset.count_fragments() > 0
             && let Some(params) = options.params.as_any().downcast_ref::<VectorIndexParams>()
             && vector_params_have_precomputed_ivf(params)
         {
@@ -675,52 +703,43 @@ fn execute_segment<'a>(
                     .ok_or_else(|| {
                         Error::index("Vector index type must take a VectorIndexParams".to_string())
                     })?;
+                let address_domain = vector_address_domain;
                 let index_version =
-                    vector_index_version_for(dataset, vec_params.index_type(), vec_params);
+                    vector_index_version_for(vec_params.index_type(), address_domain);
                 let vector_label = name_hint.unwrap_or(column);
 
                 let effective_fragments =
-                    effective_vector_fragments(dataset, options.fragments.as_deref());
+                    effective_vector_fragments(dataset, options.fragments.as_deref()).await?;
                 let (files, built_target) = if train {
                     // Only vector index builds consume the fragment reuse index during build.
                     let fri = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-                    if let Some(fragments) = effective_fragments.as_deref() {
-                        if vector_params_have_precomputed_ivf(vec_params) {
-                            let (segment_uuid, files) = Box::pin(build_distributed_vector_index(
-                                dataset,
-                                column,
-                                vector_label,
-                                index_id,
-                                vec_params,
-                                fri,
-                                fragments,
-                                progress.clone(),
-                            ))
-                            .await?;
-                            output_index_uuid = segment_uuid;
-                            (files, None)
-                        } else {
-                            let built = Box::pin(build_filtered_vector_index(
-                                dataset,
-                                column,
-                                vector_label,
-                                index_id,
-                                vec_params,
-                                fri,
-                                fragments,
-                                progress.clone(),
-                            ))
-                            .await?;
-                            (built.files, built.target_partition_size)
-                        }
-                    } else {
-                        let built = Box::pin(build_vector_index(
+                    if let Some(fragments) = effective_fragments.as_deref()
+                        && vector_params_have_precomputed_ivf(vec_params)
+                    {
+                        let (segment_uuid, files) = Box::pin(build_distributed_vector_index(
                             dataset,
                             column,
                             vector_label,
                             index_id,
                             vec_params,
                             fri,
+                            fragments,
+                            address_domain,
+                            progress.clone(),
+                        ))
+                        .await?;
+                        output_index_uuid = segment_uuid;
+                        (files, None)
+                    } else {
+                        let built = Box::pin(build_vector_index_in_domain(
+                            dataset,
+                            column,
+                            vector_label,
+                            index_id,
+                            vec_params,
+                            fri,
+                            effective_fragments.as_deref(),
+                            address_domain,
                             progress.clone(),
                         ))
                         .await?;
@@ -795,7 +814,7 @@ fn execute_segment<'a>(
         let fragment_bitmap: Vec<u32> = if train {
             match &options.fragments {
                 Some(fragment_ids) => fragment_ids.clone(),
-                None => dataset.fragment_bitmap().as_ref().iter().collect(),
+                None => dataset.load_fragment_bitmap().await?.iter().collect(),
             }
         } else {
             Vec::new()
@@ -1001,20 +1020,6 @@ impl<'a> CreateIndexBuilder<'a> {
             // manifest carries: one this build cannot read still owns its name, and
             // handing that name out again commits two indices under it.
             let indices = load_all_indices(self.dataset).await?;
-            if let Some(params) = self
-                .options
-                .params
-                .as_any()
-                .downcast_ref::<VectorIndexParams>()
-            {
-                ensure_vector_build_allowed_with_frag_reuse(
-                    self.dataset,
-                    &indices,
-                    params,
-                    &self.options.columns[0],
-                )?;
-            }
-
             // Read without consuming: a failed build must leave the requested name in
             // place so a retry commits under it instead of an auto-generated one.
             let index_name = if let Some(name) = self.name.as_deref() {
@@ -1286,7 +1291,8 @@ impl<'a> CreateIndexBuilder<'a> {
             )));
         }
 
-        let all_fragment_ids: Vec<u32> = self.dataset.fragment_bitmap().as_ref().iter().collect();
+        let all_fragment_ids: Vec<u32> =
+            self.dataset.load_fragment_bitmap().await?.iter().collect();
         if !train || all_fragment_ids.is_empty() {
             let segment_uuid = Uuid::new_v4();
             artifacts
@@ -1527,7 +1533,7 @@ async fn should_train_index(
         return Ok(false);
     }
 
-    if dataset.fragment_bitmap().is_empty() {
+    if dataset.count_fragments() == 0 {
         return Ok(false);
     }
 
@@ -1535,7 +1541,9 @@ async fn should_train_index(
     // fragments, often supplies the IVF model, and owns the row math. Only
     // whole-table builds fall back to a definition-only index.
     if let Some(fragment_ids) = vector_fragments {
-        dataset.get_fragments_from_ids(fragment_ids)?;
+        dataset
+            .load_file_fragments_by_ids(fragment_ids, true)
+            .await?;
         return Ok(true);
     }
 
@@ -1554,10 +1562,17 @@ fn vector_params_have_precomputed_ivf(params: &VectorIndexParams) -> bool {
     )
 }
 
-fn effective_vector_fragments(dataset: &Dataset, fragments: Option<&[u32]>) -> Option<Vec<u32>> {
-    let fragments = Dataset::normalize_fragment_ids(fragments?);
+async fn effective_vector_fragments(
+    dataset: &Dataset,
+    fragments: Option<&[u32]>,
+) -> Result<Option<Vec<u32>>> {
+    let Some(fragments) = fragments else {
+        return Ok(None);
+    };
+    let fragments = Dataset::normalize_fragment_ids(fragments);
     let fragment_bitmap: roaring::RoaringBitmap = fragments.iter().copied().collect();
-    (fragment_bitmap != **dataset.fragment_bitmap()).then_some(fragments)
+    let live = dataset.load_fragment_bitmap().await?;
+    Ok((fragment_bitmap != *live).then_some(fragments))
 }
 
 /// Validate that a user-supplied `index_uuid` is permitted for this build.
@@ -1628,7 +1643,9 @@ mod tests {
 
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
-    use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
+    use crate::index::{
+        DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment, MergeIndexSegmentsOptions,
+    };
     use crate::utils::test::captured_warnings::CapturedWarnings;
     use crate::utils::test::covering;
     use crate::utils::test::{
@@ -1657,7 +1674,10 @@ mod tests {
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
-    use lance_io::storage::BackendWrapper;
+    use lance_io::storage::{
+        BackendWrapper, CopyEvent, CopyObserver, Path,
+        copy_diagnostics::{CopyOperation, CopyOperationEvent, CopyOperationObserver},
+    };
     use lance_linalg::distance::{DistanceType, MetricType};
     use roaring::RoaringBitmap;
     use rstest::rstest;
@@ -5880,37 +5900,90 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_merge_existing_index_segments_supports_fts_segments() {
-        let tmpdir = TempStrDir::default();
-        let dataset_uri = format!("file://{}", tmpdir.as_str());
+    #[derive(Debug, Default)]
+    struct MergeProgress {
+        block_after_partition: Option<tokio::sync::Notify>,
+        transferred: std::sync::Mutex<HashSet<Path>>,
+        validated: Arc<std::sync::Mutex<HashSet<Path>>>,
+    }
 
-        let batches = RecordBatchIterator::new(
-            vec![
-                Ok(create_text_batch(0, 10)),
-                Ok(create_text_batch(10, 20)),
-                Ok(create_text_batch(20, 30)),
-            ],
-            create_text_batch(0, 1).schema(),
-        );
+    impl CopyObserver for MergeProgress {
+        fn observe(&self, destination: &Path, total: u64, event: CopyEvent) {
+            if total > 0 && event == CopyEvent::Transferring(total) {
+                self.transferred.lock().unwrap().insert(destination.clone());
+            }
+        }
+
+        fn operation_observer(
+            &self,
+            _: &Path,
+            destination: &Path,
+        ) -> Option<CopyOperationObserver> {
+            let validated = self.validated.clone();
+            let destination = destination.clone();
+            Some(Arc::new(move |observation| {
+                if matches!(observation.operation, CopyOperation::DestinationMetadata)
+                    && matches!(
+                        observation.event,
+                        CopyOperationEvent::Returned { success: true }
+                    )
+                {
+                    validated.lock().unwrap().insert(destination.clone());
+                }
+            }))
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl IndexBuildProgress for MergeProgress {
+        fn copy_observer(&self) -> Option<&dyn CopyObserver> {
+            Some(self)
+        }
+
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, stage: &str, _: u64) -> Result<()> {
+            if stage == "merge_fts_partitions"
+                && let Some(entered) = &self.block_after_partition
+            {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        async fn stage_complete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn staged_fts_segments(text: &str) -> (Dataset, Vec<IndexMetadata>) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [1, 2, 3, 4]),
+            ("text", Utf8, [text, "other", "another", text])
+        )
+        .unwrap();
+        let batches = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
         let mut dataset = Dataset::write(
             batches,
-            &dataset_uri,
+            // In-memory storage streams copies and reports accepted bytes.
+            "memory://",
             Some(WriteParams {
-                max_rows_per_file: 10,
-                max_rows_per_group: 5,
-                mode: WriteMode::Overwrite,
+                max_rows_per_file: 2,
+                max_rows_per_group: 2,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
 
-        let params = InvertedIndexParams::default();
+        let params = InvertedIndexParams::default()
+            .num_workers(1)
+            .memory_limit_mb(64);
         let mut input_segments = Vec::new();
-        let mut expected_fragments = roaring::RoaringBitmap::new();
         for fragment in dataset.get_fragments() {
-            expected_fragments.insert(fragment.id() as u32);
             let segment =
                 CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
                     .name("text_idx".to_string())
@@ -5921,10 +5994,79 @@ mod tests {
             input_segments.push(segment);
         }
 
+        (dataset, input_segments)
+    }
+
+    #[tokio::test]
+    async fn test_fts_segment_merge_cancellation() {
+        let (dataset, input_segments) = staged_fts_segments("document").await;
+        let blocked = Arc::new(MergeProgress {
+            block_after_partition: Some(tokio::sync::Notify::new()),
+            ..Default::default()
+        });
+        let weak = Arc::downgrade(&blocked);
+        {
+            let options = MergeIndexSegmentsOptions::default().with_progress(blocked.clone());
+            let mut merge =
+                dataset.merge_existing_index_segments_with_options(input_segments, &options);
+            tokio::select! {
+                result = &mut merge => panic!("merge returned before cancellation: {result:?}"),
+                _ = blocked.block_after_partition.as_ref().unwrap().notified() => {}
+            }
+            assert!(futures::poll!(&mut merge).is_pending());
+        }
+        drop(blocked);
+        assert!(
+            weak.upgrade().is_none(),
+            "cancelled merge retained its callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fts_segment_merge_callback_error() {
+        let (dataset, input_segments) = staged_fts_segments("document").await;
+        let failure =
+            MergeIndexSegmentsOptions::default().with_progress(Arc::new(FailAfterStage {
+                stage: "merge_fts_partitions",
+                skip: 0,
+                completed: AtomicUsize::new(0),
+            }));
+        let error = dataset
+            .merge_existing_index_segments_with_options(input_segments, &failure)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_existing_index_segments_supports_fts_segments() {
+        // Build with a larger budget, then merge unchanged partitions above
+        // the 1 MiB rewrite threshold. Isolate the process-wide setting.
+        if crate::utils::test::rerun_in_child_process(&[("LANCE_FTS_PARTITION_SIZE", Some("1"))]) {
+            return;
+        }
+        let mut text = String::from("document");
+        for i in 0..16_384 {
+            text.push_str(&format!(" term{i}"));
+        }
+        let (mut dataset, input_segments) = staged_fts_segments(&text).await;
+        let expected_fragments = RoaringBitmap::from_iter(0..2);
+        let progress = Arc::new(MergeProgress::default());
+        let options = MergeIndexSegmentsOptions::default().with_progress(progress.clone());
         let merged = dataset
-            .merge_existing_index_segments(input_segments)
+            .merge_existing_index_segments_with_options(input_segments, &options)
             .await
             .unwrap();
+        {
+            let transferred = progress.transferred.lock().unwrap();
+            assert!(transferred.len() > 1);
+            assert_eq!(*transferred, *progress.validated.lock().unwrap());
+        }
         assert_eq!(
             merged
                 .fragment_bitmap
@@ -5956,7 +6098,9 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        assert_eq!(results.num_rows(), 20);
+        let mut ids = results["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 4]);
     }
 
     #[tokio::test]

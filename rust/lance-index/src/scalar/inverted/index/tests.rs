@@ -186,12 +186,99 @@ fn with_eager_same_position_union(index: &InvertedIndex) -> Arc<InvertedIndex> {
     Arc::new(eager)
 }
 
+/// Shared test memory pool wrapper that delegates every [`MemoryPool`] method
+/// (including `memory_limit`, `register`, and `unregister`) to a finite
+/// [`GreedyMemoryPool`] while recording peak reserved bytes.
+#[derive(Debug)]
+struct PeakTrackingPool {
+    inner: datafusion_execution::memory_pool::GreedyMemoryPool,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl PeakTrackingPool {
+    fn new(limit: usize) -> Self {
+        Self {
+            inner: datafusion_execution::memory_pool::GreedyMemoryPool::new(limit),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn record_peak(&self) {
+        use datafusion_execution::memory_pool::MemoryPool as _;
+        self.peak.fetch_max(self.inner.reserved(), Ordering::SeqCst);
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Display for PeakTrackingPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.inner, f)
+    }
+}
+
+impl datafusion_execution::memory_pool::MemoryPool for PeakTrackingPool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn grow(
+        &self,
+        reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) {
+        self.inner.grow(reservation, additional);
+        self.record_peak();
+    }
+
+    fn shrink(
+        &self,
+        reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        shrink: usize,
+    ) {
+        self.inner.shrink(reservation, shrink);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) -> datafusion_common::Result<()> {
+        let res = self.inner.try_grow(reservation, additional);
+        if res.is_ok() {
+            self.record_peak();
+        }
+        res
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
+    fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
+        self.inner.memory_limit()
+    }
+
+    fn register(&self, consumer: &datafusion_execution::memory_pool::MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+
+    fn unregister(&self, consumer: &datafusion_execution::memory_pool::MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+}
+
+mod deferred_tie_tests;
 mod flat_search;
 mod format_and_builder;
 mod grouping;
 mod lifecycle;
+mod physical_handle;
 mod position_cache;
 mod prewarm_cache;
+mod prewarm_cache_size;
 mod query;
 mod same_position_union;
 mod scoring;

@@ -7,11 +7,12 @@ use crate::block_on;
 use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
+use crate::ffi::NumericList;
 use crate::traits::{
     FromJObjectWithEnv, FromJString, IntoJava, JLance, export_vec, import_vec_from_method,
     import_vec_to_rust,
 };
-use crate::utils::{to_java_map, to_rust_map};
+use crate::utils::{to_java_long_list, to_java_map, to_rust_map};
 use arrow::datatypes::Schema;
 use arrow_schema::ffi::FFI_ArrowSchema;
 use chrono::DateTime;
@@ -42,12 +43,12 @@ use lance_table::transaction::resolve_arrow_field_ids;
 use prost::Message;
 use prost_types::Any;
 use roaring::RoaringBitmap;
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::sync::Arc;
 use uuid::Uuid;
 
-fn u64_to_jlong(field: &str, value: u64) -> Result<i64> {
+fn u64_to_jlong(field: impl Display, value: u64) -> Result<i64> {
     i64::try_from(value).map_err(|_| {
         Error::runtime_error(format!(
             "Cannot convert Rust transaction field {field}={value} to Java long"
@@ -91,7 +92,7 @@ fn import_field_ids(
     checked_field_ids(field, &values)
 }
 
-fn nonnegative_jlong_to_u64(field: &str, value: i64) -> Result<u64> {
+fn nonnegative_jlong_to_u64(field: impl Display, value: i64) -> Result<u64> {
     u64::try_from(value).map_err(|_| {
         Error::input_error(format!(
             "Java transaction field {field} must be non-negative, got {value}"
@@ -105,15 +106,18 @@ fn import_unsigned_longs(
     method: &str,
     field: &str,
 ) -> Result<Vec<u64>> {
-    let index = Cell::new(0_usize);
-    import_vec_from_method(env, object, method, |env, value| {
-        let position = index.get();
-        index.set(position + 1);
-        nonnegative_jlong_to_u64(
-            &format!("{field}[{position}]"),
-            env.call_method(value, "longValue", "()J", &[])?.j()?,
-        )
-    })
+    let list = env
+        .call_method(object, method, "()Ljava/util/List;", &[])?
+        .l()?;
+    if list.is_null() {
+        return Ok(Vec::new());
+    }
+    NumericList::Number
+        .longs(env, &list)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| nonnegative_jlong_to_u64(format_args!("{field}[{i}]"), value))
+        .collect()
 }
 
 fn export_unsigned_longs<'a>(
@@ -121,12 +125,10 @@ fn export_unsigned_longs<'a>(
     values: &[u64],
     field: &str,
 ) -> Result<JObject<'a>> {
-    let values = values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| u64_to_jlong(&format!("{field}[{index}]"), *value).map(JLance))
-        .collect::<Result<Vec<_>>>()?;
-    export_vec(env, &values)
+    if let Some(i) = values.iter().position(|&id| id > i64::MAX as u64) {
+        u64_to_jlong(format_args!("{field}[{i}]"), values[i])?;
+    }
+    to_java_long_list(env, values.iter().map(|&id| id as i64))
 }
 
 impl IntoJava for &IndexFile {
@@ -664,14 +666,17 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
             .l()?
             .extract_object(env)?;
 
-        let fields: Vec<i32> = import_vec_from_method(env, self, "fields", |env, field_id| {
-            field_id.extract_object(env)
-        })?;
-        let covering_fields: Vec<i32> =
-            import_vec_from_method(env, self, "coveringFields", |env, field_id| {
-                field_id.extract_object(env)
-            })?;
-
+        let mut field_ids = |method: &str| -> Result<Vec<i32>> {
+            let list = env
+                .call_method(self, method, "()Ljava/util/List;", &[])?
+                .l()?;
+            if list.is_null() {
+                return Ok(Vec::new());
+            }
+            NumericList::Number.integers(env, &list)
+        };
+        let fields = field_ids("fields")?;
+        let covering_fields = field_ids("coveringFields")?;
         let name = env.get_string_from_method(self, "name")?;
         let dataset_version = nonnegative_jlong_to_u64(
             "index.datasetVersion",
@@ -2402,15 +2407,15 @@ fn convert_to_rust_operation(
                 manifest,
                 &op_name,
             )?;
-            let retained_files = if field_id_remap.is_empty() {
-                HashSet::new()
-            } else {
-                manifest
-                    .into_iter()
-                    .flat_map(|manifest| manifest.fragments.iter())
-                    .flat_map(|fragment| fragment.referenced_lance_files())
-                    .map(|file| (file.base_id, file.path.clone()))
-                    .collect()
+            let retained_files = match &read_dataset {
+                Some(dataset) if !field_id_remap.is_empty() => {
+                    block_on(dataset.inner.load_all_fragments())?
+                        .iter()
+                        .flat_map(|fragment| fragment.referenced_lance_files())
+                        .map(|file| (file.base_id, file.path.clone()))
+                        .collect()
+                }
+                _ => HashSet::new(),
             };
             remap_fragment_field_ids(&mut fragments, &field_id_remap, &retained_files)?;
             Operation::Merge {

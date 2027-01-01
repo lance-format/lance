@@ -1609,7 +1609,7 @@ fn block_bound_at_bounds_every_document(#[case] block_size: usize) {
 #[test]
 fn block_bound_at_reports_infinity_for_a_corrupt_entry() {
     let fixture = BlockBoundFixture::new(6, MAX_POSTING_BLOCK_SIZE);
-    let PostingList::Compressed(ref list) = fixture.posting.list else {
+    let QueryPosting::Compressed(ref list) = fixture.posting.list else {
         panic!("the fixture is compressed");
     };
     let impacts = list.impacts.as_ref().expect("the fixture carries impacts");
@@ -2732,4 +2732,299 @@ fn wide_window_lazy_lead_freqs_transitions_and_zero_survivor_skip() {
         nine_run.windows >= 2,
         "9-clause test must execute across multiple wide windows: {nine_run:?}"
     );
+}
+
+fn singleton_wide_clause(
+    term: u32,
+    weight: f32,
+    doc_id: u32,
+    frequency: u32,
+    block_size: usize,
+    with_impact: bool,
+    num_docs: usize,
+) -> PostingIterator {
+    let impact_norm = with_impact.then_some(crate::scalar::inverted::index::quantize_doc_length(1));
+    let max_score = weight * frequency as f32;
+    let singleton = SingletonPostingList::new(
+        doc_id,
+        frequency,
+        max_score,
+        block_size,
+        crate::scalar::inverted::PostingTailCodec::VarintDelta,
+        impact_norm,
+    );
+    PostingIterator::with_query_weight(
+        format!("t{term}"),
+        term,
+        term,
+        weight,
+        QueryPosting::Singleton(singleton),
+        num_docs,
+    )
+}
+
+/// Gate-2 mandatory verification: WideWindow with a `QueryPosting::Singleton`
+/// lead must initialize `lead_freqs_ptr` alongside `lead_freqs_resolved = true`,
+/// exercising BOTH competitive-floor pruning AND surviving candidates with
+/// `TF > 1` (including wide `TF >= 256`), plus singleton followers (late-id
+/// resolution and pruned/phrase paths) and singleton posting reuse.
+#[rstest]
+#[case::v2_legacy(LEGACY_BLOCK_SIZE, false)]
+#[case::v3_impact(MAX_POSTING_BLOCK_SIZE, true)]
+fn wide_window_singleton_lead_pruning_and_tf_gt_1(
+    #[case] block_size: usize,
+    #[case] with_impact: bool,
+) {
+    let num_docs = 4096usize;
+    let docs = unit_length_docs(num_docs);
+    // Dense follower covering many blocks so WideWindow opens under Auto & Always.
+    let dense_follower: Vec<(u32, u32)> = (0..num_docs as u32)
+        .step_by(2)
+        .map(|d| (d, 1 + (d % 3)))
+        .collect();
+    let dense_follower_2: Vec<(u32, u32)> = (0..num_docs as u32)
+        .step_by(4)
+        .map(|d| (d, 2 + (d % 2)))
+        .collect();
+
+    // Case 1: Singleton lead with TF > 1 (both byte TF = 7 and wide TF = 300)
+    // survives and matches Compressed bit-for-bit under Classic, Auto, Always.
+    for &(lead_doc, lead_tf) in &[(40u32, 1u32), (1024, 7), (2048, 300)] {
+        let compressed_build = || {
+            vec![
+                wide_clause(0, 1.5, &[(lead_doc, lead_tf)], block_size, num_docs),
+                wide_clause(1, 1.0, &dense_follower, block_size, num_docs),
+                wide_clause(2, 1.0, &dense_follower_2, block_size, num_docs),
+            ]
+        };
+        let singleton_build = || {
+            vec![
+                singleton_wide_clause(0, 1.5, lead_doc, lead_tf, block_size, with_impact, num_docs),
+                wide_clause(1, 1.0, &dense_follower, block_size, num_docs),
+                wide_clause(2, 1.0, &dense_follower_2, block_size, num_docs),
+            ]
+        };
+        let baseline =
+            assert_wide_paths_agree(&compressed_build, &docs, &|| UnitScorer, &wide_params(10));
+        let singleton_run =
+            assert_wide_paths_agree(&singleton_build, &docs, &|| UnitScorer, &wide_params(10));
+        assert_eq!(singleton_run.rows, baseline.rows);
+        assert_eq!(singleton_run.scores, baseline.scores);
+        assert_eq!(singleton_run.floor, baseline.floor);
+        assert_eq!(singleton_run.rows.len(), 1);
+        assert_eq!(singleton_run.rows[0].0, u64::from(lead_doc));
+        assert_eq!(singleton_run.rows[0].2[0], (0, lead_tf));
+        assert!(singleton_run.windows >= 1);
+        assert_eq!(
+            singleton_run.lead_freq_decodes, 0,
+            "singleton lead frequencies are resolved upfront without block decode"
+        );
+    }
+
+    // Case 2: Competitive-floor pruning on a singleton lead (`wide_window.rs:507`)
+    // AND surviving candidate with TF > 1 (`wide_window.rs:716`) under an active
+    // shared floor using real BM25 impact/block bounds so `run_wide_window`
+    // opens (`lead_block_max + follower_global_max >= floor`), then the per-block
+    // follower bound at doc 1024 hits `weakest + rem < floor`:
+    //   - `TF = 1` singleton lead is pruned via `lead_freqs_ptr` (`wide_blocks_skipped >= 1`);
+    //   - `TF = 7` singleton lead survives and writes exact `freq = 7` at `:716`.
+    let bm25_scorer = || {
+        // Choose `w0 ≈ 3.91` (`df=1000 / 50_000`) and `w1 ≈ 8.48` (`df=10 / 50_000`)
+        // so that on V3 impact lists, a high-TF block (freq=50) in docs 0..512 keeps
+        // `follower.global_upper_bound()` well above `floor` while doc 1024's block
+        // (freq=1) drops `weakest + fb_bound` strictly below `floor`!
+        MemBM25Scorer::new(
+            50_000,
+            50_000,
+            std::collections::HashMap::from([
+                ("t0".to_owned(), 1_000usize),
+                ("t1".to_owned(), 10usize),
+            ]),
+        )
+    };
+    let prunable_follower_docs: Vec<u32> = (0..num_docs as u32).step_by(2).collect();
+    let prunable_follower_freqs: Vec<u32> = prunable_follower_docs
+        .iter()
+        .map(|&d| if with_impact && d < 512 { 50 } else { 1 })
+        .collect();
+    let prunable_follower_lens = vec![1u32; prunable_follower_docs.len()];
+    let run_with_shared_floor = |lead_tf: u32, floor_score: f32| {
+        let compressed_floor = Arc::new(AtomicU32::new(floor_score.to_bits()));
+        let singleton_floor = Arc::new(AtomicU32::new(floor_score.to_bits()));
+        let params = FtsSearchParams::default()
+            .with_limit(Some(1))
+            .with_wand_factor(1.0);
+        let scorer = bm25_scorer();
+        let w0 = scorer.query_weight("t0");
+        let w1 = scorer.query_weight("t1");
+        let lead_max_score = w0 * BM25_DOC_WEIGHT_UPPER_BOUND;
+        let make_follower = || {
+            let list = if with_impact {
+                generate_impact_posting_list_with_freqs_and_block_size(
+                    prunable_follower_docs.clone(),
+                    prunable_follower_freqs.clone(),
+                    prunable_follower_lens.clone(),
+                    block_size,
+                )
+            } else {
+                generate_posting_list_with_freqs(
+                    prunable_follower_docs.clone(),
+                    prunable_follower_freqs.clone(),
+                    w1 * scorer.doc_weight(1, 1),
+                    None,
+                    true,
+                )
+            };
+            PostingIterator::with_query_weight("t1".into(), 1, 1, w1, list, num_docs)
+        };
+        let compressed_lead = if with_impact {
+            let list = generate_impact_posting_list_with_freqs_and_block_size(
+                vec![1024],
+                vec![lead_tf],
+                vec![1],
+                block_size,
+            );
+            PostingIterator::with_query_weight("t0".into(), 0, 0, w0, list, num_docs)
+        } else {
+            let list = generate_posting_list_with_freqs(
+                vec![1024],
+                vec![lead_tf],
+                lead_max_score,
+                None,
+                true,
+            );
+            PostingIterator::with_query_weight("t0".into(), 0, 0, w0, list, num_docs)
+        };
+        let singleton_lead = PostingIterator::with_query_weight(
+            "t0".into(),
+            0,
+            0,
+            w0,
+            QueryPosting::Singleton(SingletonPostingList::new(
+                1024,
+                lead_tf,
+                lead_max_score,
+                block_size,
+                crate::scalar::inverted::PostingTailCodec::VarintDelta,
+                with_impact.then_some(crate::scalar::inverted::index::quantize_doc_length(1)),
+            )),
+            num_docs,
+        );
+
+        let mut wand_compressed = Wand::new(
+            Operator::And,
+            vec![compressed_lead, make_follower()].into_iter(),
+            &docs,
+            bm25_scorer(),
+        )
+        .with_shared_threshold(compressed_floor)
+        .with_bulk_and_mode(BulkAndMode::On)
+        .with_bulk_and_wide(WideOverride::Always);
+        let expected = wand_compressed
+            .search(&params, &NoOpMetricsCollector)
+            .unwrap();
+
+        let mut wand_singleton = Wand::new(
+            Operator::And,
+            vec![singleton_lead, make_follower()].into_iter(),
+            &docs,
+            bm25_scorer(),
+        )
+        .with_shared_threshold(singleton_floor)
+        .with_bulk_and_mode(BulkAndMode::On)
+        .with_bulk_and_wide(WideOverride::Always);
+        let actual = wand_singleton
+            .search(&params, &NoOpMetricsCollector)
+            .unwrap();
+
+        let expected_pairs: Vec<(u64, u32)> = expected
+            .iter()
+            .map(|c| (c.document, c.score.to_bits()))
+            .collect();
+        let actual_pairs: Vec<(u64, u32)> = actual
+            .iter()
+            .map(|c| (c.document, c.score.to_bits()))
+            .collect();
+        assert_eq!(actual_pairs, expected_pairs);
+        (
+            actual_pairs,
+            wand_singleton.and_window_stats.wide_windows,
+            wand_singleton.and_window_stats.wide_blocks_skipped,
+        )
+    };
+
+    // Compute exact floor strictly between (lut[1] + follower_block_1024_bound)
+    // and (actual_tf7_lead + follower_exact_1024).
+    let scorer_ref = bm25_scorer();
+    let w0 = scorer_ref.query_weight("t0");
+    let w1 = scorer_ref.query_weight("t1");
+    let lut1_lead = w0 * scorer_ref.doc_weight(1, 0);
+    let tf7_lead = w0 * scorer_ref.doc_weight(7, 1);
+    let follower_block_1024_bound = w1 * scorer_ref.doc_weight(1, 1);
+    let follower_exact_1024 = w1 * scorer_ref.doc_weight(1, 1);
+    assert!(
+        lut1_lead + follower_block_1024_bound < tf7_lead + follower_exact_1024,
+        "BM25 TF=7 actual must exceed TF=1 LUT upper bound: lut1+fb={}, tf7+fexact={}",
+        lut1_lead + follower_block_1024_bound,
+        tf7_lead + follower_exact_1024
+    );
+    let mid_floor =
+        0.5 * ((lut1_lead + follower_block_1024_bound) + (tf7_lead + follower_exact_1024));
+
+    let (pruned_rows, pruned_windows, pruned_skips) = run_with_shared_floor(1, mid_floor);
+    assert!(
+        pruned_rows.is_empty(),
+        "TF=1 singleton lead must be pruned under competitive floor {mid_floor}"
+    );
+    if !with_impact {
+        // Without impact bounds, the conservative list max opens `run_wide_window`
+        // and exercises per-candidate `lead_freqs_ptr` pruning at `:507`.
+        // (With V3 impacts, `block_bound_at(0)` is already exact for a singleton,
+        // so `and_advance_target` prunes the block before opening a wide window.)
+        assert!(
+            pruned_windows >= 1,
+            "V2 TF=1 singleton lead must open wide window before per-candidate pruning"
+        );
+        assert!(
+            pruned_skips >= 1,
+            "V2 TF=1 singleton lead must trigger wide_window per-candidate block skip at :507"
+        );
+    }
+
+    let (surviving_rows, surviving_windows, _) = run_with_shared_floor(7, mid_floor);
+    assert!(
+        surviving_windows >= 1,
+        "TF=7 singleton lead must open wide window and score at :716"
+    );
+    assert_eq!(
+        surviving_rows.len(),
+        1,
+        "TF=7 singleton lead must survive competitive floor {mid_floor}"
+    );
+    assert_eq!(surviving_rows[0].0, 1024);
+    assert_eq!(
+        surviving_rows[0].1,
+        (tf7_lead + follower_exact_1024).to_bits()
+    );
+
+    // Case 3: Two singletons (so one is lead and the second is a genuine singleton
+    // follower exercising `wide_window` follower intersection & `late_ids`
+    // resolution) alongside a dense follower.
+    let singleton_follower_build = || {
+        vec![
+            singleton_wide_clause(0, 1.0, 1024, 3, block_size, with_impact, num_docs),
+            singleton_wide_clause(1, 1.0, 1024, 11, block_size, with_impact, num_docs),
+            wide_clause(2, 1.0, &dense_follower, block_size, num_docs),
+        ]
+    };
+    let follower_run = assert_wide_paths_agree(
+        &singleton_follower_build,
+        &docs,
+        &|| UnitScorer,
+        &wide_params(10),
+    );
+    assert_eq!(follower_run.rows.len(), 1);
+    assert_eq!(follower_run.rows[0].0, 1024);
+    assert!(follower_run.rows[0].2.contains(&(0, 3)));
+    assert!(follower_run.rows[0].2.contains(&(1, 11)));
 }

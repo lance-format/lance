@@ -303,7 +303,9 @@ async fn zipped_takes_read_only_index_and_value_ranges(#[case] case: ZippedReadC
         match case {
             ZippedReadCase::Clustered if take == 0 => ranges.push(block.clone()),
             ZippedReadCase::Clustered => (),
-            ZippedReadCase::Disabled => {
+            // A one-row take reads too few rows to load an index this large,
+            // so it reads the two entries around the row, as if uncached.
+            ZippedReadCase::Disabled | ZippedReadCase::OversizedIndex => {
                 let index = &indices[page];
                 let width = (index.end - index.start) / (rows_per_page + 1) as u64;
                 let start = index.start + row_in_page as u64 * width;

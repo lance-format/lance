@@ -360,10 +360,28 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
         grouped_expansions,
         candidates,
     } = partition;
+    rescore_candidates_slice_with_memory(
+        &idf_by_position,
+        &grouped_expansions,
+        candidates,
+        scorer,
+        memory,
+        candidate_memory.as_ref(),
+    )
+}
+
+pub(super) fn rescore_candidates_slice_with_memory<C>(
+    idf_by_position: &[f32],
+    grouped_expansions: &[GroupedExpansionTerms],
+    candidates: Vec<DocCandidate<C>>,
+    scorer: &MemBM25Scorer,
+    memory: Option<&FtsSearchMemory>,
+    candidate_memory: Option<&MemoryReservation>,
+) -> Result<FtsSearchResults<(C, f32)>> {
     let mut position_scores = smallvec::SmallVec::<[f32; 16]>::new();
     let scratch = memory.map(FtsSearchMemory::reservation);
     if idf_by_position.len() > position_scores.inline_size() {
-        reserve_bytes(scratch.as_ref(), idf_by_position.len() * size_of::<f32>())?;
+        reserve_bytes(scratch.as_ref(), std::mem::size_of_val(idf_by_position))?;
     }
     position_scores.resize(idf_by_position.len(), 0.0);
     if grouped_expansions.is_empty() {
@@ -381,7 +399,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
                     position_scores[term_index as usize] +=
                         idf_by_position[term_index as usize] * scorer.doc_weight(freq, doc_length);
                 }
-                if let Some(reservation) = &candidate_memory {
+                if let Some(reservation) = candidate_memory {
                     reservation.shrink(frequency_bytes);
                 }
                 let score = position_scores
@@ -402,7 +420,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
         .map(|group| group.query_weights.len())
         .sum();
     let mut members = FtsSearchResults::with_capacity(num_members, memory)?;
-    for group in &grouped_expansions {
+    for group in grouped_expansions {
         debug_assert_eq!(
             group.first_term_index as usize,
             first_member as usize + members.len(),
@@ -438,7 +456,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
                 position_scores[position as usize] +=
                     query_weight * scorer.doc_weight(freq, doc_length);
             }
-            if let Some(reservation) = &candidate_memory {
+            if let Some(reservation) = candidate_memory {
                 reservation.shrink(frequency_bytes);
             }
             // Fold in term-index order, the same left-to-right order WAND
@@ -453,9 +471,31 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
     FtsSearchResults::collect(scored, memory)
 }
 
+/// Pre-charge a `Vec<PostingIterator>` backing allocation before populating
+/// iterators from fetched postings or `PostingSeed`s.
+pub(super) fn reserve_posting_iterators(
+    capacity: usize,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<(Vec<PostingIterator>, Option<MemoryReservation>)> {
+    let postings_memory = memory.map(FtsSearchMemory::reservation);
+    let initial_bytes = capacity.saturating_mul(std::mem::size_of::<PostingIterator>());
+    reserve_bytes(postings_memory.as_ref(), initial_bytes)?;
+    let postings = Vec::with_capacity(capacity);
+    let actual_bytes = postings
+        .capacity()
+        .saturating_mul(std::mem::size_of::<PostingIterator>());
+    if let Some(extra) = actual_bytes.checked_sub(initial_bytes)
+        && extra > 0
+    {
+        reserve_bytes(postings_memory.as_ref(), extra)?;
+    }
+    Ok((postings, postings_memory))
+}
+
 #[derive(Debug)]
 pub(in super::super) struct LoadedPostings {
     pub(in super::super) postings: Vec<PostingIterator>,
+    pub(super) postings_memory: Option<MemoryReservation>,
     pub(super) grouped_expansions: Vec<GroupedExpansionTerms>,
     pub(super) impact_safe: bool,
     pub(super) exact_scoring_required: bool,
@@ -488,6 +528,7 @@ impl LoadedPostings {
     pub(super) fn empty() -> Self {
         Self {
             postings: Vec::new(),
+            postings_memory: None,
             grouped_expansions: Vec::new(),
             impact_safe: false,
             exact_scoring_required: false,

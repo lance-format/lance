@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
+use itertools::Either;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
@@ -108,6 +109,7 @@ pub enum ManifestSource {
 struct SnapshotIdentity {
     backend: lance_io::storage::BackendIdentity,
     cache_scope: OnceLock<String>,
+    max_field_id: OnceLock<i32>,
 }
 
 impl SnapshotIdentity {
@@ -115,6 +117,7 @@ impl SnapshotIdentity {
         Self {
             backend: storage.backend_identity(),
             cache_scope: OnceLock::new(),
+            max_field_id: OnceLock::new(),
         }
     }
 }
@@ -141,6 +144,7 @@ pub struct TableState {
     // Keep the incarnation opened by this handle; the name may later be reused.
     pub branch_identifier: Arc<BranchIdentifier>,
     pub fragment_bitmap: Arc<RoaringBitmap>,
+    fragments_sorted: bool,
     pub metadata_cache: Arc<DSMetadataCache>,
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<StorageParams>>,
@@ -182,6 +186,7 @@ impl TableState {
         base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     ) -> Self {
         let index_cache = session.index_cache().with_key_prefix(&uri);
+        let (fragment_bitmap, fragments_sorted) = build_fragment_index(&manifest.fragments);
         Self {
             snapshot: Arc::new(SnapshotIdentity::new(&storage)),
             storage,
@@ -198,7 +203,8 @@ impl TableState {
             index_cache,
             commit_handler,
             branch_identifier,
-            fragment_bitmap: Arc::new(manifest.fragments.iter().map(|f| f.id as u32).collect()),
+            fragment_bitmap,
+            fragments_sorted,
             metadata_cache,
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
@@ -265,9 +271,9 @@ impl TableState {
     }
 
     pub(crate) fn is_same_manifest(&self, manifest: &Manifest) -> bool {
-        self.snapshot_manifest
-            .as_ref()
-            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
+        self.snapshot_manifest.as_ref().is_some_and(|snapshot| {
+            snapshot.strong_count() > 0 && std::ptr::eq(snapshot.as_ptr(), manifest)
+        })
     }
 
     pub(crate) fn supplied_cache_scope(&self) -> Option<&str> {
@@ -310,7 +316,9 @@ impl TableState {
         if new.base_paths != current.base_paths {
             self.clear_base_stores();
         }
-        self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
+        let (fragment_bitmap, fragments_sorted) = build_fragment_index(&new.fragments);
+        self.fragment_bitmap = fragment_bitmap;
+        self.fragments_sorted = fragments_sorted;
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
@@ -410,14 +418,29 @@ impl TableState {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ManifestFragmentLookup {
-    /// `state.fragment_bitmap` matches `manifest` and every fragment has a unique ID.
-    IndexedUnique,
-    /// `state.fragment_bitmap` matches `manifest`, which contains duplicate fragment IDs.
-    IndexedDuplicate,
-    /// `manifest` was replaced independently of `state.fragment_bitmap`.
-    Detached,
+fn build_fragment_index(fragments: &[Fragment]) -> (Arc<RoaringBitmap>, bool) {
+    let strictly_sorted = fragments.windows(2).all(|w| w[0].id < w[1].id);
+    let ids = fragments.iter().map(|fragment| fragment.id as u32);
+    let bitmap = if strictly_sorted {
+        RoaringBitmap::from_sorted_iter(ids.clone()).unwrap_or_else(|_| ids.collect())
+    } else {
+        ids.collect()
+    };
+    (Arc::new(bitmap), strictly_sorted)
+}
+
+/// Seek within the remaining sorted fragments. Retain a match for repeated
+/// requests and probe exponentially across gaps in the requested IDs.
+fn advance_to_fragment<'a>(remaining: &mut &'a [Fragment], id: u64) -> Option<&'a Fragment> {
+    if remaining.first().is_some_and(|fragment| fragment.id < id) {
+        let mut end = 1;
+        while end < remaining.len() && remaining[end].id < id {
+            end *= 2;
+        }
+        let prefix = &remaining[..end.min(remaining.len())];
+        *remaining = &remaining[prefix.partition_point(|fragment| fragment.id < id)..];
+    }
+    remaining.first().filter(|fragment| fragment.id == id)
 }
 
 /// A borrowed snapshot for embedders that expose their own manifest and refs.
@@ -767,7 +790,7 @@ impl<'a> TableView<'a> {
 
     pub async fn latest_manifest(&self) -> Result<(Arc<Manifest>, ManifestLocation)> {
         self.ensure_branch_exists().await?;
-        let location = self
+        let mut location = self
             .state
             .commit_handler
             .resolve_latest_location(&self.state.base, &self.state.storage)
@@ -778,11 +801,13 @@ impl<'a> TableView<'a> {
             self.ensure_branch_exists().await?;
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
-        let manifest = Table::get_manifest(
+        let (manifest, _) = Table::get_manifest_with_tail(
             &self.state.storage,
-            &location,
+            &mut location,
             &self.state.uri,
             &self.state.session,
+            None,
+            || {},
         )
         .await?;
         self.ensure_branch_exists().await?;
@@ -998,50 +1023,24 @@ impl<'a> TableView<'a> {
         Ok(exists)
     }
 
-    fn manifest_fragment_lookup(&self) -> ManifestFragmentLookup {
-        if !self.state.is_same_manifest(self.manifest) {
-            ManifestFragmentLookup::Detached
-        } else if self.manifest.fragments.len() == self.state.fragment_bitmap.len() as usize {
-            ManifestFragmentLookup::IndexedUnique
-        } else {
-            ManifestFragmentLookup::IndexedDuplicate
-        }
-    }
-
-    fn lookup_manifest_fragment(
-        &self,
-        id: u64,
-        mode: ManifestFragmentLookup,
-    ) -> Option<&'a Fragment> {
-        let id_u32 = u32::try_from(id).ok()?;
-        match mode {
-            ManifestFragmentLookup::IndexedUnique => {
-                if !self.state.fragment_bitmap.contains(id_u32) {
-                    return None;
-                }
-                let index = self.state.fragment_bitmap.rank(id_u32) as usize - 1;
-                if let Some(fragment) = self
-                    .manifest
-                    .fragments
-                    .get(index)
-                    .filter(|fragment| fragment.id == id)
-                {
-                    return Some(fragment);
-                }
-            }
-            ManifestFragmentLookup::IndexedDuplicate => {
-                if !self.state.fragment_bitmap.contains(id_u32) {
-                    return None;
-                }
-            }
-            ManifestFragmentLookup::Detached => {}
-        }
-        self.manifest.find_present_fragment(id)
-    }
-
     /// Look up the fragment with `id` in the manifest.
     pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
-        self.lookup_manifest_fragment(id, self.manifest_fragment_lookup())
+        let id_u32 = u32::try_from(id).ok()?;
+        if !self.state.is_same_manifest(self.manifest) {
+            return self.manifest.find_present_fragment(id);
+        }
+        if self.state.fragments_sorted {
+            let fragments = self.manifest.fragments.as_slice();
+            fragments
+                .binary_search_by_key(&id, |fragment| fragment.id)
+                .ok()
+                .map(|idx| &fragments[idx])
+        } else {
+            if !self.state.fragment_bitmap.contains(id_u32) {
+                return None;
+            }
+            self.manifest.find_present_fragment(id)
+        }
     }
 
     /// Look up fragments for the given ids.
@@ -1051,9 +1050,28 @@ impl<'a> TableView<'a> {
         &'b self,
         ids: &'b [u32],
     ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
-        let mode = self.manifest_fragment_lookup();
-        ids.iter()
-            .map(move |&id| self.lookup_manifest_fragment(u64::from(id), mode))
+        self.lookup_fragments(ids)
+    }
+
+    fn lookup_fragments<'b, Id: Copy + Ord + Into<u64>>(
+        &'b self,
+        ids: &'b [Id],
+    ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
+        let mut fragments = self.manifest.fragments.as_slice();
+        let sorted = if self.state.is_same_manifest(self.manifest) {
+            self.state.fragments_sorted
+        } else {
+            ids.len() > 1 && fragments.windows(2).all(|w| w[0].id < w[1].id)
+        };
+        if sorted && ids.is_sorted() {
+            return Either::Left(ids.iter().map(move |&id| {
+                let id = id.into();
+                u32::try_from(id).ok()?;
+                advance_to_fragment(&mut fragments, id)
+            }));
+        }
+
+        Either::Right(ids.iter().map(move |&id| self.find_fragment(id.into())))
     }
 
     /// Load fragment metadata for `id` in this snapshot.
@@ -1061,7 +1079,8 @@ impl<'a> TableView<'a> {
     /// Returns `Ok(None)` when `id` is absent. Borrows directly from the loaded
     /// manifest without cloning; legacy manifests with out-of-order or duplicate
     /// fragment IDs follow [`Manifest::find_present_fragment`].
-    pub(crate) async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
+    #[doc(hidden)]
+    pub async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
         Ok(self.find_fragment(id).map(Cow::Borrowed))
     }
 
@@ -1073,13 +1092,9 @@ impl<'a> TableView<'a> {
     /// [`Manifest::find_present_fragment`].
     #[doc(hidden)]
     pub async fn load_fragments(&self, ids: &[u64]) -> Result<Vec<Option<Cow<'a, Fragment>>>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mode = self.manifest_fragment_lookup();
-        Ok(ids
-            .iter()
-            .map(|&id| self.lookup_manifest_fragment(id, mode).map(Cow::Borrowed))
+        Ok(self
+            .lookup_fragments(ids)
+            .map(|f| f.map(Cow::Borrowed))
             .collect())
     }
 
@@ -1092,12 +1107,32 @@ impl<'a> TableView<'a> {
         Ok(self.manifest.fragments.clone())
     }
 
+    /// Load the IDs of all fragments in this snapshot.
+    #[doc(hidden)]
+    pub async fn load_fragment_bitmap(&self) -> Result<Cow<'a, RoaringBitmap>> {
+        Ok(self.current_fragment_bitmap())
+    }
+
+    /// Load the highest field ID that may not be allocated again, as
+    /// [`Manifest::max_field_id`] defines it.
+    ///
+    /// Finding it can walk every data file, so the walk runs once per snapshot.
+    #[doc(hidden)]
+    pub async fn load_max_field_id(&self) -> Result<i32> {
+        if !self.state.is_same_manifest(self.manifest) {
+            return Ok(self.manifest.max_field_id());
+        }
+        let max_field_id = &self.state.snapshot.max_field_id;
+        Ok(*max_field_id.get_or_init(|| self.manifest.max_field_id()))
+    }
+
     /// Count live rows in this snapshot.
     pub async fn count_rows(&self) -> Result<usize> {
         let trust_metadata = self.manifest.writer_version.is_some();
+        let fragments = self.load_all_fragments().await?;
         let mut num_rows = 0;
         let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
+        for fragment in fragments.iter() {
             if trust_metadata
                 && !fragment.files.is_empty()
                 && let Some(rows) = fragment.num_rows()
@@ -1125,9 +1160,10 @@ impl<'a> TableView<'a> {
 
     /// Count deleted rows in this snapshot.
     pub async fn count_deleted_rows(&self) -> Result<usize> {
+        let fragments = self.load_all_fragments().await?;
         let mut deleted_rows = 0;
         let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
+        for fragment in fragments.iter() {
             match &fragment.deletion_file {
                 None => {}
                 Some(DeletionFile {
@@ -1262,6 +1298,24 @@ impl<'a> TableView<'a> {
     /// Ids of the fragments in this version.
     pub fn fragment_bitmap(&self) -> &'a Arc<RoaringBitmap> {
         &self.state.fragment_bitmap
+    }
+
+    /// Ids of the fragments in the active manifest, reusing `state.fragment_bitmap`
+    /// when the manifest has not been replaced and computing from `manifest.fragments`
+    /// otherwise.
+    #[doc(hidden)]
+    pub fn current_fragment_bitmap(&self) -> Cow<'a, RoaringBitmap> {
+        if self.state.is_same_manifest(self.manifest) {
+            Cow::Borrowed(self.state.fragment_bitmap.as_ref())
+        } else {
+            Cow::Owned(
+                self.manifest
+                    .fragments
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect(),
+            )
+        }
     }
 
     pub fn tags(&self) -> Tags<'a> {
@@ -2070,6 +2124,29 @@ impl Table {
             .collect()
     }
 
+    /// Async counterpart to [`Self::get_fragments`].
+    #[doc(hidden)]
+    pub async fn load_file_fragments(&self) -> Result<Vec<FileFragment>> {
+        let fragments = self.view().load_all_fragments().await?;
+        let table = Arc::new(self.clone());
+        Ok(fragments
+            .iter()
+            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
+            .collect())
+    }
+
+    /// Async counterpart to [`Self::get_fragment`].
+    #[doc(hidden)]
+    pub async fn load_file_fragment(&self, id: usize) -> Result<Option<FileFragment>> {
+        let Some(fragment) = self.view().load_fragment(id as u64).await? else {
+            return Ok(None);
+        };
+        Ok(Some(FileFragment::new(
+            Arc::new(self.clone()),
+            fragment.into_owned(),
+        )))
+    }
+
     /// Get a readable fragment by its persisted id.
     ///
     /// Returns `None` when the id is absent from this snapshot.
@@ -2420,5 +2497,48 @@ impl Table {
     /// The commit handler used to resolve this table's manifests.
     pub fn commit_handler(&self) -> Arc<dyn CommitHandler> {
         self.state.commit_handler.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::record_batch;
+
+    use super::*;
+    use crate::write::InsertBuilder;
+
+    #[tokio::test]
+    async fn test_load_max_field_id_walks_files_once_per_snapshot() {
+        let batch = record_batch!(("a", Int32, [1]), ("b", Int32, [2])).unwrap();
+        let mut table = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        // Only tables without a stored maximum have to walk their files.
+        assert!(!table.manifest.uses_non_reusable_field_ids());
+        let cached = |table: &Table| table.state.snapshot.max_field_id.get().copied();
+        assert_eq!(cached(&table), None);
+
+        // Fragments share the answer with the table they came from.
+        let fragment = table.get_fragment(0).unwrap();
+        let view = fragment.table().view();
+        assert_eq!(view.load_max_field_id().await.unwrap(), 1);
+        assert_eq!(cached(&table), Some(1));
+
+        // An edited manifest is walked by itself.
+        let mut edited = table.manifest.as_ref().clone();
+        Arc::make_mut(&mut edited.fragments)[0].files[0].fields = Arc::from([0, 5]);
+        let edited = Arc::new(edited);
+        let view = TableView::new(&table.state, &edited, &table.refs);
+        assert_eq!(view.load_max_field_id().await.unwrap(), 5);
+        assert_eq!(cached(&table), Some(1));
+
+        // A new version starts over.
+        let location = table.manifest_location().clone();
+        table
+            .state
+            .set_manifest(&mut table.manifest, edited, location);
+        assert_eq!(cached(&table), None);
+        assert_eq!(table.view().load_max_field_id().await.unwrap(), 5);
     }
 }

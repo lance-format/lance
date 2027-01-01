@@ -25,8 +25,7 @@ use lance_index::INDEX_FILE_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::vector::distributed::index_merger::{
     SegmentContentDigest, ensure_ivf_centroids_compatible, ensure_segment_quantizer_models_match,
-    read_segment_content_digest, read_segment_content_digest_with_filter,
-    read_segment_ivf_centroids,
+    read_segment_content_digest_with_filter_and_spill_store, read_segment_ivf_centroids,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Storage;
@@ -260,9 +259,8 @@ pub(super) async fn resolve_vector_source_dirs(
 
 /// Per-shard row filters that execution applies before merging a task's sources.
 ///
-/// The same filters must shape the expected content digest at commit time:
-/// stable-row-id datasets drop ids deleted after indexing, so an unfiltered
-/// source digest would count rows the worker correctly excluded.
+/// The expected content digest at commit time uses the same shard ownership
+/// and deletion filters as the worker, in each shard's stored identity domain.
 pub(super) async fn vector_merge_row_filters(
     dataset: &Dataset,
     segments: &[IndexMetadata],
@@ -292,6 +290,17 @@ pub(super) async fn vector_merge_row_filters(
         .await?
         .iter()
         .any(|index| index.name == lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
+    let address_domain = super::vector::vector_segments_are_address_domain(segments.iter())?;
+    if has_frag_reuse && address_domain {
+        // The listing names live fragments, but the files can contain older
+        // addresses. Copying without a per-source filter can resurrect rows
+        // whose ownership was withdrawn after a vector update.
+        return Err(Error::not_supported(
+            "distributed merge of row-address vector segments with a v0 fragment-reuse index \
+             requires per-source ownership in the stored address domain"
+                .to_string(),
+        ));
+    }
     // A deferred remap leaves a source's bytes addressed by its pre-remap
     // fragments while the manifest bitmap already names the destinations. The
     // merged segment keeps those pre-remap addresses and relies on the fragment
@@ -301,26 +310,28 @@ pub(super) async fn vector_merge_row_filters(
     if has_frag_reuse && !dataset.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
+    let live = dataset.load_fragment_bitmap().await?;
     let mut filters = Vec::with_capacity(segments.len());
     for segment in segments {
-        let effective = segment
-            .effective_fragment_bitmap(dataset.fragment_bitmap())
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Vector merge: segment {} is missing fragment coverage",
-                    segment.uuid
-                ))
-            })?;
+        let effective = segment.effective_fragment_bitmap(&live).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Vector merge: segment {} is missing fragment coverage",
+                segment.uuid
+            ))
+        })?;
         let deleted = if dataset.manifest.uses_stable_row_ids() {
             RoaringBitmap::new()
         } else {
-            segment
-                .deleted_fragment_bitmap(dataset.fragment_bitmap())
-                .unwrap_or_default()
+            segment.deleted_fragment_bitmap(&live).unwrap_or_default()
         };
         filters.push(
-            crate::index::append::build_old_data_filter(dataset, &effective, &deleted, false)
-                .await?,
+            crate::index::append::build_old_data_filter(
+                dataset,
+                &effective,
+                &deleted,
+                address_domain,
+            )
+            .await?,
         );
     }
     require_filters(filters)
@@ -348,7 +359,10 @@ fn require_filters(
 /// version, so publishing here would let `fast_search` mask a row that a newer
 /// source already indexed at its overlay-updated vector. Fail closed until the
 /// distributed path can perform that refresh under its content fence.
-fn ensure_no_stale_overlay_merge(dataset: &Dataset, segments: &[IndexMetadata]) -> Result<()> {
+async fn ensure_no_stale_overlay_merge(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+) -> Result<()> {
     let Some(reference) = segments.first() else {
         return Ok(());
     };
@@ -358,7 +372,7 @@ fn ensure_no_stale_overlay_merge(dataset: &Dataset, segments: &[IndexMetadata]) 
         .min()
         .unwrap_or(dataset.manifest.version);
     let fields = reference.dependency_fields();
-    let stale_overlay = dataset.manifest.fragments.iter().any(|fragment| {
+    let stale_overlay = dataset.load_all_fragments().await?.iter().any(|fragment| {
         fragment.overlays.iter().any(|overlay| {
             overlay_affects_index(overlay, &fields, source_version, dataset.schema())
         })
@@ -625,15 +639,22 @@ async fn validate_merge_output_files(
     // physical addresses, stable row ids, pre-remap addresses, and code layouts
     // all validate without decoding semantics. The IVF partition is part of the
     // identity, so a row moved between partitions cannot pass.
-    let output_content = read_segment_content_digest(storage.as_ref(), &dir)
-        .await
-        .map_err(|err| {
-            Error::invalid_input(format!(
-                "index merge output {} of task {} has unreadable payload provenance \
-                 ({}); re-run the task",
-                result.output.uuid, result.task_id, err
-            ))
-        })?;
+    let spill_store = Some(dataset.session().shared_spill_store());
+    let output_content = read_segment_content_digest_with_filter_and_spill_store(
+        storage.as_ref(),
+        &dir,
+        None,
+        spill_store.clone(),
+    )
+    .await
+    .map_err(|err| match err {
+        err @ Error::DiskCapExceeded { .. } => err,
+        err => Error::invalid_input(format!(
+            "index merge output {} of task {} has unreadable payload provenance \
+             ({}); re-run the task",
+            result.output.uuid, result.task_id, err
+        )),
+    })?;
     let source_dirs = resolve_vector_source_dirs(dataset, source_segments).await?;
     let source_filters = vector_merge_row_filters(dataset, source_segments).await?;
     let mut expected_content = SegmentContentDigest::default();
@@ -663,18 +684,20 @@ async fn validate_merge_output_files(
                 )));
             }
         }
-        let source_content = read_segment_content_digest_with_filter(
+        let source_content = read_segment_content_digest_with_filter_and_spill_store(
             storage.as_ref(),
             source_dir,
             source_filters.as_ref().map(|filters| &filters[index]),
+            spill_store.clone(),
         )
         .await
-        .map_err(|err| {
-            Error::invalid_input(format!(
+        .map_err(|err| match err {
+            err @ Error::DiskCapExceeded { .. } => err,
+            err => Error::invalid_input(format!(
                 "source segment {} of task {} has unreadable payload provenance \
                      ({}); re-plan the merge",
                 segment.uuid, result.task_id, err
-            ))
+            )),
         })?;
         ensure_segment_quantizer_models_match(storage.as_ref(), &dir, source_dir)
             .await
@@ -771,11 +794,12 @@ pub(super) async fn plan_index_segment_merge(
     // Judge coverage against fragments that still exist. A segment whose fragments
     // were all compacted away is dormant and merging it would resurrect stale
     // vectors, but its raw bitmap still names the removed fragments.
+    let live = dataset.load_fragment_bitmap().await?;
     let mut segments: Vec<IndexMetadata> = all_segments
         .into_iter()
         .filter(|segment| {
             let keep = segment
-                .effective_fragment_bitmap(dataset.fragment_bitmap())
+                .effective_fragment_bitmap(&live)
                 .is_none_or(|bitmap| !bitmap.is_empty());
             if !keep {
                 log::debug!(
@@ -895,7 +919,7 @@ pub(super) async fn execute_index_merge_task(
     };
 
     let segments = resolve_merge_sources(snapshot, plan, task).await?;
-    ensure_no_stale_overlay_merge(snapshot, &segments)?;
+    ensure_no_stale_overlay_merge(snapshot, &segments).await?;
     // A shallow clone's segment files live under the base directory, so the
     // merge needs one resolved source directory per shard, not just one index
     // root for the whole task.
@@ -1045,7 +1069,7 @@ pub(super) async fn commit_index_merge_results(
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        ensure_no_stale_overlay_merge(&validation_dataset, &sources)?;
+        ensure_no_stale_overlay_merge(&validation_dataset, &sources).await?;
         validated_outputs.push(
             validate_merge_output_files(&validation_dataset, &plan.index_name, result, &sources)
                 .await?,

@@ -21,13 +21,15 @@ use std::{collections::HashMap, ptr::NonNull};
 use arrow_array::{
     Array, ArrayRef, ArrowNumericType, FixedSizeBinaryArray, FixedSizeListArray, GenericListArray,
     LargeListArray, ListArray, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch,
-    RecordBatchOptions, StructArray, UInt8Array, UInt32Array, cast::AsArray,
+    RecordBatchOptions, StructArray, UInt8Array, UInt32Array, cast::AsArray, make_array,
+    new_empty_array,
 };
 use arrow_array::{
     Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, new_null_array,
 };
 use arrow_buffer::{BooleanBufferBuilder, MutableBuffer, NullBuffer};
 use arrow_data::ArrayDataBuilder;
+use arrow_data::transform::MutableArrayData;
 use arrow_schema::{ArrowError, DataType, Field, Fields, IntervalUnit, Schema, SortOptions};
 use arrow_select::{interleave::interleave, take::take};
 use rand::prelude::*;
@@ -822,9 +824,32 @@ impl RecordBatchExt for RecordBatch {
     }
 
     fn take(&self, indices: &UInt32Array) -> Result<Self> {
-        let struct_array: StructArray = self.clone().into();
-        let taken = take(&struct_array, indices, None)?;
-        self.try_new_from_struct_array(taken.as_struct().clone())
+        let num_rows = self.num_rows();
+        if indices.null_count() == 0 {
+            for &idx in indices.values() {
+                if idx as usize >= num_rows {
+                    return Err(ArrowError::ComputeError(format!(
+                        "Array index out of bounds, cannot get item at index {idx} from {num_rows} entries"
+                    )));
+                }
+            }
+        } else {
+            for idx in indices.iter().flatten() {
+                if idx as usize >= num_rows {
+                    return Err(ArrowError::ComputeError(format!(
+                        "Array index out of bounds, cannot get item at index {idx} from {num_rows} entries"
+                    )));
+                }
+            }
+        }
+
+        let columns = self
+            .columns()
+            .iter()
+            .map(|col| take_array_without_fsl_u32_overflow(col, indices))
+            .collect::<Result<Vec<_>>>()?;
+        let options = RecordBatchOptions::new().with_row_count(Some(indices.len()));
+        Self::try_new_with_options(self.schema(), columns, &options)
     }
 
     fn shrink_to_fit(&self) -> Result<Self> {
@@ -843,6 +868,138 @@ impl RecordBatchExt for RecordBatch {
         let sorted = arrow_ord::sort::sort_to_indices(column, options, None)?;
         self.take(&sorted)
     }
+}
+
+/// Returns true if `arrow_select::take::take` on `data_type` can reach Arrow's
+/// `take_fixed_size_list` kernel, which truncates `FixedSizeList` child offsets
+/// to `u32` (via `i32`) and allocates a `u32` child-index buffer of size
+/// `indices.len() * value_length`.
+///
+/// `Dictionary` only gathers keys; `ListView`/`LargeListView` clone child values
+/// without taking them; and `List`/`LargeList`/`Map` already use
+/// `MutableArrayData` with checked `usize` offsets in Arrow 59.
+fn take_hits_fixed_size_list_u32_bug(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::FixedSizeList(_, _) => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| take_hits_fixed_size_list_u32_bug(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| take_hits_fixed_size_list_u32_bug(field.data_type())),
+        DataType::RunEndEncoded(_, values) => take_hits_fixed_size_list_u32_bug(values.data_type()),
+        _ => false,
+    }
+}
+
+/// Guards `MutableArrayData::with_capacities`'s unchecked `capacity * size`
+/// multiplication across nested `FixedSizeList` types (relevant on 32-bit
+/// targets or extreme synthetic capacities).
+fn check_mutable_fsl_capacity(data_type: &DataType, capacity: usize) -> Result<()> {
+    match data_type {
+        DataType::FixedSizeList(field, size) => {
+            let size = usize::try_from(*size).map_err(|_| {
+                ArrowError::InvalidArgumentError(format!("FixedSizeList has negative size {size}"))
+            })?;
+            let child_capacity = capacity.checked_mul(size).ok_or_else(|| {
+                ArrowError::InvalidArgumentError(format!(
+                    "FixedSizeList capacity {capacity} * {size} overflows usize"
+                ))
+            })?;
+            check_mutable_fsl_capacity(field.data_type(), child_capacity)
+        }
+        DataType::Struct(fields) => {
+            for field in fields {
+                check_mutable_fsl_capacity(field.data_type(), capacity)?;
+            }
+            Ok(())
+        }
+        DataType::Union(fields, _) => {
+            for (_, field) in fields.iter() {
+                check_mutable_fsl_capacity(field.data_type(), capacity)?;
+            }
+            Ok(())
+        }
+        DataType::RunEndEncoded(_, values) => {
+            check_mutable_fsl_capacity(values.data_type(), capacity)
+        }
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => check_mutable_fsl_capacity(field.data_type(), capacity),
+        _ => Ok(()),
+    }
+}
+
+fn take_array_without_fsl_u32_overflow(
+    array: &ArrayRef,
+    indices: &UInt32Array,
+) -> Result<ArrayRef> {
+    if !take_hits_fixed_size_list_u32_bug(array.data_type()) {
+        return take(array.as_ref(), indices, None);
+    }
+    if indices.is_empty() {
+        return Ok(new_empty_array(array.data_type()));
+    }
+    check_mutable_fsl_capacity(array.data_type(), indices.len())?;
+
+    let data = array.to_data();
+    let mut mutable = MutableArrayData::new(vec![&data], indices.null_count() > 0, indices.len());
+
+    if indices.null_count() == 0 {
+        let mut run: Option<(usize, usize)> = None;
+        for &raw_idx in indices.values() {
+            let idx = raw_idx as usize;
+            match run {
+                Some((start, end)) if idx == end => run = Some((start, end + 1)),
+                Some((start, end)) => {
+                    mutable.try_extend(0, start, end)?;
+                    run = Some((idx, idx + 1));
+                }
+                None => run = Some((idx, idx + 1)),
+            }
+        }
+        if let Some((start, end)) = run {
+            mutable.try_extend(0, start, end)?;
+        }
+    } else {
+        let mut valid_run: Option<(usize, usize)> = None;
+        let mut null_run = 0usize;
+        for opt_idx in indices.iter() {
+            match opt_idx {
+                Some(raw_idx) => {
+                    if null_run > 0 {
+                        mutable.try_extend_nulls(null_run)?;
+                        null_run = 0;
+                    }
+                    let idx = raw_idx as usize;
+                    match valid_run {
+                        Some((start, end)) if idx == end => valid_run = Some((start, end + 1)),
+                        Some((start, end)) => {
+                            mutable.try_extend(0, start, end)?;
+                            valid_run = Some((idx, idx + 1));
+                        }
+                        None => valid_run = Some((idx, idx + 1)),
+                    }
+                }
+                None => {
+                    if let Some((start, end)) = valid_run.take() {
+                        mutable.try_extend(0, start, end)?;
+                    }
+                    null_run += 1;
+                }
+            }
+        }
+        if let Some((start, end)) = valid_run {
+            mutable.try_extend(0, start, end)?;
+        }
+        if null_run > 0 {
+            mutable.try_extend_nulls(null_run)?;
+        }
+    }
+
+    Ok(make_array(mutable.freeze()))
 }
 
 /// Recursively projects an array to match the target field's structure.
@@ -1956,7 +2113,7 @@ impl BufferExt for arrow_buffer::Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::types::{Float32Type, Int32Type};
+    use arrow_array::types::{Float32Type, Int32Type, UInt8Type};
     use arrow_array::{
         BinaryArray, BinaryViewArray, FixedSizeBinaryArray, Float32Array, Int32Array,
         LargeBinaryArray, ListArray, NullArray, StringArray, StructArray, new_empty_array,
@@ -3560,6 +3717,262 @@ mod tests {
             )
             .unwrap()
         )
+    }
+
+    #[test]
+    fn test_take_record_batch_fixed_size_list_edge_cases() {
+        let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+        let fsl_values = UInt8Array::from_iter_values(0u8..24);
+        let fsl_full = FixedSizeListArray::try_new(
+            item_field.clone(),
+            4,
+            Arc::new(fsl_values),
+            Some(NullBuffer::from(vec![true, false, true, true, true, true])),
+        )
+        .unwrap();
+        // Slice with offset > 0 (rows 1..6: [null, [8..12], [12..16], [16..20], [20..24]])
+        let fsl_sliced = fsl_full.slice(1, 5);
+        let struct_fields = Fields::from(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("vec", fsl_sliced.data_type().clone(), true),
+        ]);
+        let struct_arr = StructArray::new(
+            struct_fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])),
+                Arc::new(fsl_sliced.clone()),
+            ],
+            None,
+        );
+        let zero_len_fsl = FixedSizeListArray::try_new_with_length(
+            item_field,
+            0,
+            Arc::new(UInt8Array::from(Vec::<u8>::new())),
+            None,
+            5,
+        )
+        .unwrap();
+        let schema = Arc::new(
+            Schema::new(vec![
+                Field::new("fsl", fsl_sliced.data_type().clone(), true),
+                Field::new("nested", DataType::Struct(struct_fields), true),
+                Field::new("zero", zero_len_fsl.data_type().clone(), true),
+            ])
+            .with_metadata(HashMap::from([("k".to_string(), "v".to_string())])),
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(fsl_sliced),
+                Arc::new(struct_arr),
+                Arc::new(zero_len_fsl),
+            ],
+        )
+        .unwrap();
+
+        // Contiguous + non-monotonic + duplicate + null indices.
+        let indices = UInt32Array::from(vec![Some(2), Some(3), None, Some(0), Some(4), Some(2)]);
+        let taken = batch.take(&indices).unwrap();
+        assert_eq!(taken.schema(), schema);
+        assert_eq!(taken.num_rows(), 6);
+        let out_fsl = taken.column(0).as_fixed_size_list();
+        assert!(!out_fsl.is_null(0));
+        assert!(!out_fsl.is_null(1));
+        assert!(out_fsl.is_null(2));
+        assert!(out_fsl.is_null(3));
+        assert!(!out_fsl.is_null(4));
+        assert!(!out_fsl.is_null(5));
+        assert_eq!(
+            out_fsl
+                .value(0)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .as_ref(),
+            &[12, 13, 14, 15]
+        );
+        assert_eq!(
+            out_fsl
+                .value(1)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .as_ref(),
+            &[16, 17, 18, 19]
+        );
+        assert_eq!(
+            out_fsl
+                .value(4)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .as_ref(),
+            &[20, 21, 22, 23]
+        );
+        assert_eq!(
+            out_fsl
+                .value(5)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .as_ref(),
+            &[12, 13, 14, 15]
+        );
+        let out_nested = taken.column(1).as_struct();
+        assert!(out_nested.is_null(2));
+        assert_eq!(
+            out_nested
+                .column(1)
+                .as_fixed_size_list()
+                .value(4)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .as_ref(),
+            &[20, 21, 22, 23]
+        );
+        assert_eq!(taken.column(2).len(), 6);
+
+        // Empty indices.
+        let empty = batch.take(&UInt32Array::from(Vec::<u32>::new())).unwrap();
+        assert_eq!(empty.num_rows(), 0);
+        assert_eq!(empty.schema(), schema);
+
+        // Out-of-bounds index returns ComputeError cleanly.
+        let oob = batch.take(&UInt32Array::from(vec![5u32])).unwrap_err();
+        assert!(matches!(oob, ArrowError::ComputeError(_)), "{oob}");
+
+        // 0-column batch preserves row count and metadata.
+        let empty_schema = Arc::new(
+            Schema::empty().with_metadata(HashMap::from([("m".to_string(), "1".to_string())])),
+        );
+        let zero_col = RecordBatch::try_new_with_options(
+            empty_schema.clone(),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(5)),
+        )
+        .unwrap();
+        let taken_zero = zero_col.take(&UInt32Array::from(vec![0, 4, 2])).unwrap();
+        assert_eq!(taken_zero.num_rows(), 3);
+        assert_eq!(taken_zero.schema(), empty_schema);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn test_take_record_batch_fixed_size_list_exceeding_u32_child_offset() {
+        use arrow_array::ListViewArray;
+        use arrow_buffer::ScalarBuffer;
+
+        // 1,048,577 rows x 4096 bytes = 4,294,971,392 > u32::MAX (row 1,048,576
+        // begins at child offset 2^32). On 64-bit Linux, `vec![0u8; ...]` is
+        // anonymously demand-paged; touching only rows 0 and 1,048,576 faults
+        // ~8 KiB of physical pages.
+        const DIM: usize = 4096;
+        const OVERFLOW_ROW: usize = (u32::MAX as usize / DIM) + 1; // 1,048,576
+        const NUM_ROWS: usize = OVERFLOW_ROW + 1; // 1,048,577
+
+        let mut raw = vec![0u8; NUM_ROWS * DIM];
+        raw[0..DIM].fill(0x11);
+        raw[OVERFLOW_ROW * DIM..(OVERFLOW_ROW + 1) * DIM].fill(0xAA);
+
+        let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+        let fsl = Arc::new(
+            FixedSizeListArray::try_new(
+                item_field,
+                DIM as i32,
+                Arc::new(UInt8Array::from(raw)),
+                None,
+            )
+            .unwrap(),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "code",
+            fsl.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![fsl.clone()]).unwrap();
+
+        // Direct FixedSizeList take across the 2^32 child-offset boundary.
+        let taken = batch
+            .take(&UInt32Array::from(vec![OVERFLOW_ROW as u32, 0]))
+            .unwrap();
+        let out = taken.column(0).as_fixed_size_list();
+        assert_eq!(out.len(), 2);
+        assert!(
+            out.value(0)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .iter()
+                .all(|&b| b == 0xAA),
+            "row 1,048,576 must retain sentinel 0xAA instead of wrapping to row 0 (0x11)"
+        );
+        assert!(
+            out.value(1)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .iter()
+                .all(|&b| b == 0x11)
+        );
+
+        // Confirm List<FixedSizeList> and ListView<FixedSizeList> also preserve
+        // values past the 2^32 grandchild-offset boundary without wrapping.
+        // Use 1-element lists so Arrow's `take_list` capacity heuristic
+        // (`child_len / list_len * indices.len()`) reserves 8 KiB instead of GiBs.
+        let fsl_field = Arc::new(Field::new("item", fsl.data_type().clone(), false));
+        let list_offsets = OffsetBuffer::new(ScalarBuffer::from(
+            (0..=NUM_ROWS as i32).collect::<Vec<_>>(),
+        ));
+        let list_arr = Arc::new(ListArray::new(
+            fsl_field.clone(),
+            list_offsets,
+            fsl.clone(),
+            None,
+        ));
+        let list_view_arr = Arc::new(ListViewArray::new(
+            fsl_field,
+            ScalarBuffer::from(vec![0i32, OVERFLOW_ROW as i32]),
+            ScalarBuffer::from(vec![1i32, 1i32]),
+            fsl,
+            None,
+        ));
+        let mv_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "mv_list",
+                list_arr.data_type().clone(),
+                false,
+            )])),
+            vec![list_arr],
+        )
+        .unwrap();
+        let mv_taken = mv_batch
+            .take(&UInt32Array::from(vec![OVERFLOW_ROW as u32, 0]))
+            .unwrap();
+        let mv_row0 = mv_taken.column(0).as_list::<i32>().value(0);
+        assert!(
+            mv_row0
+                .as_fixed_size_list()
+                .value(0)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .iter()
+                .all(|&b| b == 0xAA)
+        );
+
+        let lv_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "mv_view",
+                list_view_arr.data_type().clone(),
+                false,
+            )])),
+            vec![list_view_arr],
+        )
+        .unwrap();
+        let lv_taken = lv_batch.take(&UInt32Array::from(vec![1u32, 0])).unwrap();
+        let lv_row0 = lv_taken.column(0).as_list_view::<i32>().value(0);
+        assert!(
+            lv_row0
+                .as_fixed_size_list()
+                .value(0)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .iter()
+                .all(|&b| b == 0xAA)
+        );
     }
 
     #[test]

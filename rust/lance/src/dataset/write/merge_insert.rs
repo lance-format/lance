@@ -266,6 +266,69 @@ fn create_matched_row_error(
     ))
 }
 
+/// Canonicalize top-level signed float zeros (`-0.0 -> +0.0`) to match
+/// DataFusion's `JoinKeyComparator`, without recursing into dictionaries.
+fn normalize_join_key_scalar(value: ScalarValue) -> ScalarValue {
+    type Float16Native =
+        <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native;
+    match value {
+        ScalarValue::Float16(Some(v)) if v == Float16Native::ZERO => {
+            ScalarValue::Float16(Some(Float16Native::ZERO))
+        }
+        ScalarValue::Float32(Some(0.0)) => ScalarValue::Float32(Some(0.0)),
+        ScalarValue::Float64(Some(0.0)) => ScalarValue::Float64(Some(0.0)),
+        other => other,
+    }
+}
+
+/// Extracts a normalized non-null join key for `row_idx`, returning `Ok(None)`
+/// if any key column is NULL (since NULL != NULL under SQL equality).
+fn extract_normalized_join_key(
+    batch: &RecordBatch,
+    row_idx: usize,
+    on_columns: &[String],
+) -> datafusion::common::Result<Option<Vec<ScalarValue>>> {
+    let mut key = Vec::with_capacity(on_columns.len());
+    for column_name in on_columns {
+        let column = batch.column_by_name(column_name).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "merge insert key column '{}' not found in source batch",
+                column_name
+            ))
+        })?;
+        let value = ScalarValue::try_from_array(column, row_idx)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        key.push(normalize_join_key_scalar(value));
+    }
+    Ok(Some(key))
+}
+
+/// Atomically adds `delta` to a skipped-duplicate counter, failing on `u64` overflow.
+fn add_skipped_duplicates_atomic(
+    counter: &AtomicU64,
+    delta: u64,
+) -> datafusion::common::Result<()> {
+    if delta == 0 {
+        return Ok(());
+    }
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let updated = current.checked_add(delta).ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "source duplicate count overflow at {} with batch count {}",
+                current, delta
+            ))
+        })?;
+        match counter.compare_exchange_weak(current, updated, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return Ok(()),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Tracks non-null join keys for source rows that will be inserted.
 ///
 /// NULL join keys are deliberately not tracked because merge insert uses SQL
@@ -283,20 +346,9 @@ impl InsertedKeyTracker {
         row_idx: usize,
         on_columns: &[String],
     ) -> datafusion::common::Result<bool> {
-        let mut key = Vec::with_capacity(on_columns.len());
-        for column_name in on_columns {
-            let column = batch.column_by_name(column_name).ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "merge insert key column '{}' not found in source batch",
-                    column_name
-                ))
-            })?;
-            let value = ScalarValue::try_from_array(column, row_idx)?;
-            if value.is_null() {
-                return Ok(true);
-            }
-            key.push(value);
-        }
+        let Some(key) = extract_normalized_join_key(batch, row_idx, on_columns)? else {
+            return Ok(true);
+        };
         Ok(self.keys.insert(key))
     }
 }
@@ -505,6 +557,8 @@ pub(in crate::dataset) struct MergeInsertParams {
     // Controls whether to use indices for the merge operation. Default is true.
     // Setting to false forces a full table scan even if an index exists.
     use_index: bool,
+    // Allow IndexJoin for eligible indexed merges. Independent of legacy index probes.
+    use_index_join: bool,
     // How the merged rows are written to disk. Default is `Auto`, which today
     // always rewrites whole rows.
     write_mode: MergeInsertWriteMode,
@@ -635,6 +689,11 @@ pub struct MergeInsertJob {
     // Active only during a committed attempt when `overlap_data_manifest_write`
     // is enabled and the merge is eligible for deferred single-PUT uploads.
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    // The lookup index on a single merge key, loaded by routing only for a
+    // merge it may send to the index join, and handed to the index join rule
+    // so both decide from the same state. Cleared when a retry replaces the dataset.
+    key_lookup_index:
+        tokio::sync::OnceCell<Option<Arc<crate::datafusion::lookup_index::LookupIndex>>>,
 }
 
 /// Build a merge insert operation.
@@ -962,24 +1021,7 @@ impl PartitionStream for DeduplicatingSourcePartitionStream {
                 }
             }
 
-            let mut current = skipped_duplicates.load(Ordering::Relaxed);
-            loop {
-                let updated = current.checked_add(num_skipped).ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "source duplicate count overflow at {} with batch count {}",
-                        current, num_skipped
-                    ))
-                })?;
-                match skipped_duplicates.compare_exchange_weak(
-                    current,
-                    updated,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => current = actual,
-                }
-            }
+            add_skipped_duplicates_atomic(&skipped_duplicates, num_skipped)?;
 
             if num_skipped == 0 {
                 Ok(batch)
@@ -1212,7 +1254,8 @@ pub struct MergeInsertAnalysis {
     pub merge_write_duration: Option<Duration>,
     /// Rows emitted by join nodes before merge actions; not distinct target addresses.
     pub joined_rows: Option<usize>,
-    /// Distinct mapped target addresses emitted by the index probe (an upper bound on matches).
+    /// Distinct target addresses from the index probe, excluding uncovered rows.
+    /// Multiple source rows can match a single address.
     pub mapped_target_rows: Option<usize>,
 }
 
@@ -1235,6 +1278,8 @@ pub enum MergeInsertJoinStrategy {
     Hash(PartitionMode),
     /// Merge of sorted inputs, which can spill while sorting.
     SortMerge,
+    /// Scalar index lookups with an in-memory map for uncovered rows.
+    Index,
 }
 
 /// A join in the analyzed physical plan, identified without parsing formatted text.
@@ -1257,6 +1302,9 @@ fn collect_merge_joins(plan: &dyn ExecutionPlan) -> Vec<MergeInsertJoin> {
                 MergeInsertJoinStrategy::Hash(*join.partition_mode()),
                 *join.join_type(),
             ))
+        } else if let Some(join) = plan.downcast_ref::<crate::io::exec::index_join::IndexJoinExec>()
+        {
+            Some((MergeInsertJoinStrategy::Index, join.join_type()))
         } else {
             plan.downcast_ref::<SortMergeJoinExec>()
                 .map(|join| (MergeInsertJoinStrategy::SortMerge, join.join_type()))

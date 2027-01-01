@@ -459,6 +459,23 @@ public class CompactionTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {16_383, 16_384, 16_385})
+  public void testExcludedFragmentIdsAcrossBatches(int size, @TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset =
+            new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("table").toString())
+                .createEmptyDataset()) {
+      List<Long> ids = new ArrayList<>(size);
+      for (long i = 0; i < size; i++) {
+        ids.add(0xFFFF_FFFFL - i);
+      }
+      CompactionOptions options = CompactionOptions.builder().withExcludedFragmentIds(ids).build();
+      CompactionPlan plan = Compaction.planCompaction(dataset, options);
+      assertEquals(ids, plan.getCompactionOptions().getExcludedFragmentIds());
+    }
+  }
+
   @Test
   public void testPlanCompactionGroups(@TempDir Path tempDir) throws Exception {
     String datasetPath = tempDir.resolve("test_plan_compaction_groups").toString();

@@ -760,16 +760,11 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
                 let fragments = extract_vec(&ob.getattr("fragments")?)?;
 
                 let initial_bases = ob
-                    .getattr("initial_bases")
-                    .ok()
-                    .and_then(|attr| attr.extract::<Option<Vec<DatasetBasePath>>>().ok())
-                    .flatten()
-                    .map(|py_bases| {
-                        py_bases
-                            .into_iter()
-                            .map(BasePath::from)
-                            .collect::<Vec<BasePath>>()
-                    });
+                    .getattr_opt("initial_bases")?
+                    .filter(|attr| !attr.is_none())
+                    .map(|attr| attr.extract::<Vec<DatasetBasePath>>())
+                    .transpose()?
+                    .map(|bases| bases.into_iter().map(BasePath::from).collect());
 
                 let op = Operation::Overwrite {
                     schema,

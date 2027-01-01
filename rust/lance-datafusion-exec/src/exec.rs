@@ -53,7 +53,8 @@ use crate::{
     utils::{
         BYTES_READ_METRIC, INDEX_CACHE_HITS_METRIC, INDEX_CACHE_MISSES_METRIC,
         INDEX_COMPARISONS_METRIC, INDICES_LOADED_METRIC, IOPS_METRIC, MetricsExt,
-        PARTS_LOADED_METRIC, PEAK_RESERVED_BYTES_METRIC, REQUESTS_METRIC,
+        PARTS_LOADED_METRIC, PEAK_RESERVED_BYTES_METRIC, READ_MAX_GAP_TIME_NS_METRIC,
+        READ_MAX_TIME_NS_METRIC, REQUESTS_METRIC,
     },
 };
 
@@ -873,6 +874,12 @@ fn collect_unvisited_metrics(
                 IOPS_METRIC => counts.iops += gauge.value(),
                 REQUESTS_METRIC => counts.requests += gauge.value(),
                 BYTES_READ_METRIC => counts.bytes_read += gauge.value(),
+                // Longest single reads, so adding them up would describe no read.
+                READ_MAX_TIME_NS_METRIC | READ_MAX_GAP_TIME_NS_METRIC => {
+                    let name = metric_name.as_ref().to_string();
+                    let longest = counts.all_counts.entry(name).or_default();
+                    *longest = gauge.value().max(*longest);
+                }
                 _ => {}
             }
         }

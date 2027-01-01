@@ -390,3 +390,77 @@ fn shared_floor_keeps_a_tie_whatever_order_partitions_finish_in() {
     assert_eq!(survivors([0, 1]).into_iter().min(), Some(0));
     assert_eq!(survivors([1, 0]).into_iter().min(), Some(0));
 }
+
+#[test]
+fn test_flat_search_non_pagination_does_not_import_shared_floor_before_first_insert() {
+    struct StepFreqScorer;
+    impl Scorer for StepFreqScorer {
+        fn query_weight(&self, _token: &str) -> f32 {
+            1.0
+        }
+        fn doc_weight(&self, freq: u32, _doc_tokens: u32) -> f32 {
+            if freq >= 2 { 1.375 } else { 1.0 }
+        }
+    }
+
+    let floor = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
+    let params = FtsSearchParams::default()
+        .with_limit(Some(1))
+        .with_wand_factor(1.5);
+
+    // Partition 1: ordinary selective OR hit scoring 1.0 publishes 1.0 to shared floor.
+    let mut docs1 = DocSet::default();
+    docs1.append(10, 1);
+    let posting1 = PostingIterator::with_query_weight(
+        "term".to_owned(),
+        0,
+        0,
+        1.0,
+        generate_impact_posting_list_with_freqs(vec![0], vec![1], vec![1]),
+        docs1.len(),
+    );
+    let hits1 = Wand::new(
+        Operator::Or,
+        std::iter::once(posting1),
+        &docs1,
+        StepFreqScorer,
+    )
+    .with_shared_threshold(floor.clone())
+    .flat_search(
+        &params,
+        Box::new(std::iter::once((0_u64, 10_u64))),
+        &NoOpMetricsCollector,
+    )
+    .unwrap();
+    assert_eq!(hits1.len(), 1);
+    assert_eq!(f32::from_bits(floor.load(Ordering::Relaxed)), 1.0);
+
+    // Partition 2: better hit scoring 1.375 (< 1.0 * wand_factor 1.5).
+    // For ordinary non-pagination flat_search, the shared floor must NOT be
+    // imported before Partition 2's first insertion, so the better hit survives.
+    let mut docs2 = DocSet::default();
+    docs2.append(20, 1);
+    let posting2 = PostingIterator::with_query_weight(
+        "term".to_owned(),
+        0,
+        0,
+        1.0,
+        generate_impact_posting_list_with_freqs(vec![0], vec![2], vec![2]),
+        docs2.len(),
+    );
+    let hits2 = Wand::new(
+        Operator::Or,
+        std::iter::once(posting2),
+        &docs2,
+        StepFreqScorer,
+    )
+    .with_shared_threshold(floor)
+    .flat_search(
+        &params,
+        Box::new(std::iter::once((0_u64, 20_u64))),
+        &NoOpMetricsCollector,
+    )
+    .unwrap();
+    assert_eq!(hits2.len(), 1);
+    assert_eq!(hits2[0].document, 20);
+}

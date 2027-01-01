@@ -235,7 +235,8 @@ pub enum ErrorKind {
     Cancelled = 11,
     /// Provider code panicked while running the operation.
     Panicked = 12,
-    /// The interface was misused: invalid UTF-8, a struct that is too small, an unknown option.
+    /// The interface was misused (invalid UTF-8, a struct that is too small, an unknown option),
+    /// or the provider rejected the request as invalid, such as a malformed URL or storage option.
     InvalidArgument = 13,
 }
 

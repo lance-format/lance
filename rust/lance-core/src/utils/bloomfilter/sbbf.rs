@@ -296,6 +296,17 @@ impl Sbbf {
         Ok(Self::with_log2_num_bytes(log2_num_bytes))
     }
 
+    /// Estimate the byte size of an SBBF for `(ndv, fpp)` without allocating.
+    /// Matches [`Self::with_ndv_fpp`] validation and clamping verbatim.
+    #[doc(hidden)]
+    pub fn estimated_size_bytes(ndv: u64, fpp: f64) -> Result<usize> {
+        if !(0.0..1.0).contains(&fpp) {
+            return Err(SbbfError::InvalidFpp { fpp });
+        }
+        let log2_num_bytes = min_log2_bytes(ndv, fpp);
+        Ok(1_usize << log2_num_bytes.clamp(BITSET_LOG2_MIN_BYTES, BITSET_LOG2_MAX_BYTES))
+    }
+
     /// Get the hash-to-block-index for a given hash
     #[inline]
     fn hash_to_block_index(&self, hash: u64) -> usize {
@@ -706,5 +717,45 @@ mod tests {
     #[test]
     fn test_bytes_intersect_rejects_partial_blocks() {
         assert!(Sbbf::bytes_might_intersect(&[0xff; 33], &[0xff; 33]).is_err());
+    }
+
+    #[test]
+    fn test_estimated_size_bytes_matches_constructor_contract() {
+        for (ndv, fpp) in [
+            (0, 0.0),
+            (0, 0.01),
+            (1, 0.5),
+            (128, 0.4),
+            (512, 0.02),
+            (512, 0.005),
+            (8192, 0.00057),
+            (10_000, 0.01),
+            (1_000_000, 0.01),
+        ] {
+            let filter = Sbbf::with_ndv_fpp(ndv, fpp).unwrap();
+            assert_eq!(
+                Sbbf::estimated_size_bytes(ndv, fpp).unwrap(),
+                filter.size_bytes(),
+                "mismatch for ndv={ndv}, fpp={fpp}"
+            );
+        }
+        assert_eq!(
+            Sbbf::estimated_size_bytes(0, 0.0).unwrap(),
+            1_usize << BITSET_LOG2_MIN_BYTES
+        );
+        assert_eq!(
+            Sbbf::estimated_size_bytes(1, 0.0).unwrap(),
+            1_usize << BITSET_LOG2_MAX_BYTES
+        );
+        for invalid in [-0.1, 1.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                Sbbf::with_ndv_fpp(100, invalid),
+                Err(SbbfError::InvalidFpp { .. })
+            ));
+            assert!(matches!(
+                Sbbf::estimated_size_bytes(100, invalid),
+                Err(SbbfError::InvalidFpp { .. })
+            ));
+        }
     }
 }

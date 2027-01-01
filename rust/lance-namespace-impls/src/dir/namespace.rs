@@ -1920,8 +1920,16 @@ impl LanceNamespace for DirectoryNamespace {
         })?;
 
         // Collect per-fragment row counts, excluding deleted rows
-        let fragment_row_futures: Vec<_> = dataset
-            .get_fragments()
+        let resolved_fragments = dataset.load_file_fragments().await.map_err(|e| {
+            Error::namespace_source(
+                format!(
+                    "Failed to resolve fragments for table at '{}': {}",
+                    table_uri, e
+                )
+                .into(),
+            )
+        })?;
+        let fragment_row_futures: Vec<_> = resolved_fragments
             .into_iter()
             .map(|f| async move { f.count_rows(None).await })
             .collect();

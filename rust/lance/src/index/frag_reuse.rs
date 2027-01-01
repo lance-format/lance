@@ -2,9 +2,17 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Dataset;
+#[doc(hidden)]
+pub use crate::index::append::fragment_reuse_details_affect_segment;
+#[doc(hidden)]
+pub use crate::index::frag_reuse_reader::segment_plans_for_ledger;
 use crate::index::frag_reuse_reader::{CoverageMembership, SegmentOwnership, SegmentPlanParts};
 use crate::index::frag_reuse_v0_cache::{
     V0HistoryDigests, V0HistoryDigestsKey, v0_segment_cache_id,
+};
+#[doc(hidden)]
+pub use crate::index::frag_reuse_with_stable_row_ids::{
+    ensure_frag_reuse_recording_allowed, is_hidden_by_frag_reuse,
 };
 use lance_core::Error;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
@@ -16,12 +24,12 @@ use lance_index::frag_reuse::{
 #[cfg(test)]
 use lance_index::frag_reuse::{FragReuseGroup, FragReuseVersion};
 use lance_index::scalar::{BatchRowIdRemapper, MetricsCollector, RowIdRemapper};
-use lance_table::format::IndexMetadata;
 #[cfg(test)]
 use lance_table::format::pb::FragmentReuseIndexDetails;
 use lance_table::format::pb::fragment_reuse_index_details::{self as pb_fri};
 #[cfg(test)]
 use lance_table::format::pb::fragment_reuse_index_details::{Content, InlineContent};
+use lance_table::format::{IndexDetailsType, IndexMetadata};
 use lance_table_runtime::frag_reuse as table_fri;
 #[cfg(test)]
 use table_fri::{AddedRecords, encode_length_delimited_field, records_added_since};
@@ -521,7 +529,8 @@ async fn fri_query_plan_for_listing(
         } else if let Some(entry) = filtered_by_uuid.get(&source.uuid)
             && let Some(bitmap) = &entry.fragment_bitmap
         {
-            let mut coverage = bitmap & dataset.fragment_bitmap().as_ref();
+            let live = dataset.load_fragment_bitmap().await?;
+            let mut coverage = bitmap & live.as_ref();
             if let Some(removed) = fts_withdrawals.get(&source.uuid) {
                 coverage -= removed;
             }
@@ -611,19 +620,20 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
     segments: &[&IndexMetadata],
     stored: &[IndexMetadata],
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let live = dataset.load_fragment_bitmap().await?;
     let Some(fri) = stored
         .iter()
         .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
     else {
         return segments
             .iter()
-            .map(|segment| direct_coverage(dataset, segment))
+            .map(|segment| direct_coverage(&live, segment))
             .collect();
     };
     if fri.index_version == 0 {
         return segments
             .iter()
-            .map(|segment| direct_coverage(dataset, segment))
+            .map(|segment| direct_coverage(&live, segment))
             .collect();
     }
     if fri.index_version != 1 {
@@ -635,29 +645,28 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
 
     let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
     let plan = fri_query_plan(dataset, fri, stored, &mapping, segments).await?;
-    tagged_segment_coverages(dataset, segments, stored, &plan)
+    tagged_segment_coverages(dataset, segments, stored, &plan).await
 }
 
 fn direct_coverage(
-    dataset: &Dataset,
+    live: &RoaringBitmap,
     segment: &IndexMetadata,
 ) -> lance_core::Result<RoaringBitmap> {
-    segment
-        .effective_fragment_bitmap(dataset.fragment_bitmap())
-        .ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Index '{}' segment {} is missing fragment coverage",
-                segment.name, segment.uuid
-            ))
-        })
+    segment.effective_fragment_bitmap(live).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "Index '{}' segment {} is missing fragment coverage",
+            segment.name, segment.uuid
+        ))
+    })
 }
 
-pub(crate) fn tagged_segment_coverages(
+pub(crate) async fn tagged_segment_coverages(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     stored: &[IndexMetadata],
     plan: &FriQueryPlan,
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let live = dataset.load_fragment_bitmap().await?;
     let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
         stored.iter().map(|entry| (entry.uuid, entry)).collect();
     segments
@@ -670,7 +679,7 @@ pub(crate) fn tagged_segment_coverages(
                         segment.uuid
                     ))
                 })?;
-                let mut coverage = direct_coverage(dataset, stored)?;
+                let mut coverage = direct_coverage(&live, stored)?;
                 if let Some(removed) = plan.fts_withdrawals.get(&segment.uuid) {
                     coverage -= removed;
                 }
@@ -798,6 +807,7 @@ pub(crate) async fn tagged_merge_claim(
         .filter(|entry| entry.name == index_name)
         .collect();
     let plan = fri_query_plan(dataset, fri, &stored, &mapping, &members).await?;
+    let live = dataset.load_fragment_bitmap().await?;
     let mut claim = RoaringBitmap::new();
     let mut retained = RoaringBitmap::new();
     let mut found = 0;
@@ -805,9 +815,8 @@ pub(crate) async fn tagged_merge_claim(
         let is_selected = selected.contains(&entry.uuid);
         let mut dormant = false;
         let coverage = match plan.segments.get(&entry.uuid) {
-            Some(SegmentRemappingPlan::Identity) => entry
-                .effective_fragment_bitmap(dataset.fragment_bitmap())
-                .map(|mut coverage| {
+            Some(SegmentRemappingPlan::Identity) => {
+                entry.effective_fragment_bitmap(&live).map(|mut coverage| {
                     if let Some(removed) = plan.fts_withdrawals.get(&entry.uuid) {
                         coverage -= removed;
                     }
@@ -815,7 +824,8 @@ pub(crate) async fn tagged_merge_claim(
                         coverage -= removed;
                     }
                     coverage
-                }),
+                })
+            }
             Some(SegmentRemappingPlan::Translate { coverage, .. }) => Some(coverage.clone()),
             Some(SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Unverifiable)) => {
                 return Ok(Some(MergeClaim::Declined));
@@ -1346,6 +1356,20 @@ async fn open_row_id_remapping_from_metadata_with_session(
     )?;
     if fri.index_version == 0 {
         let legacy = super::loading::open_v0_fri(dataset, fri, metrics).await?;
+        // A cleared v0 history leaves its manifest entry in place. Bloom
+        // queries can use the physical summaries directly and keep the
+        // existing plain cache namespace when there is no remapping.
+        if purpose == OpenPurpose::Query
+            && staged.is_none()
+            && index.fragment_bitmap.is_some()
+            && legacy.details.versions.is_empty()
+            && legacy.is_empty()
+            && index.index_details.as_ref().is_some_and(|details| {
+                IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::BloomFilter)
+            })
+        {
+            return Ok(None);
+        }
         let history = v0_cache_identity(dataset, fri);
         if let Some(SegmentRemappingPlan::V0Merge(physical)) = staged {
             return Ok(Some((

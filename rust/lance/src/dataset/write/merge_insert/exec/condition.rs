@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicU64};
 
 use arrow_array::{
     Array, RecordBatch, RecordBatchOptions, UInt8Array, UInt32Array,
@@ -25,16 +25,19 @@ use datafusion::physical_plan::{
     stream::RecordBatchStreamAdapter,
 };
 use datafusion_expr::Expr;
-use futures::StreamExt;
+use datafusion_physical_expr::Distribution;
+use futures::{StreamExt, stream};
 use lance_core::ROW_ADDR;
 use lance_datafusion::planner::Planner;
 use lance_datafusion::projection::ProjectionPlan;
+use roaring::RoaringTreemap;
 
 use crate::Dataset;
 use crate::dataset::take::take_stored_addresses;
 use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::{
-    MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, target_blob_handling,
+    MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, SourceDedupeBehavior,
+    add_skipped_duplicates_atomic, create_duplicate_row_error, target_blob_handling,
 };
 
 /// Evaluates the merge conditions that are not part of the join plan
@@ -59,6 +62,12 @@ struct Evaluator {
     update_if: Option<Arc<dyn PhysicalExpr>>,
     /// Gates `Delete` on the target-only rows.
     delete_if: Option<Arc<dyn PhysicalExpr>>,
+    /// Join key columns used to format duplicate-match errors.
+    on: Vec<String>,
+    /// Duplicate-source policy applied to matched rows before evaluating `update_if`.
+    dedupe: SourceDedupeBehavior,
+    /// Shared skipped-duplicate counter for `FirstSeen`.
+    source_skipped_duplicates: Arc<AtomicU64>,
     /// The input columns the conditions read, followed by the taken ones.
     eval_schema: SchemaRef,
     eval_inputs: Vec<usize>,
@@ -71,12 +80,16 @@ struct Evaluator {
 impl MergeConditionExec {
     /// `input_schema` is the logical schema of `input`, which carries the
     /// `source` / `target` qualifiers the conditions are resolved against.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         input_schema: &DFSchema,
         dataset: Arc<Dataset>,
         update_if: Option<Expr>,
         delete_if: Option<Expr>,
+        on: Vec<String>,
+        dedupe: SourceDedupeBehavior,
+        source_skipped_duplicates: Arc<AtomicU64>,
         session: &dyn Session,
     ) -> DFResult<Self> {
         let physical_schema = input.schema();
@@ -196,6 +209,9 @@ impl MergeConditionExec {
                 dataset,
                 update_if,
                 delete_if,
+                on,
+                dedupe,
+                source_skipped_duplicates,
                 eval_schema,
                 eval_inputs,
                 take,
@@ -263,7 +279,11 @@ impl Evaluator {
             .map(|field| field.name().as_str())
     }
 
-    async fn apply(&self, batch: RecordBatch) -> DFResult<RecordBatch> {
+    async fn apply(
+        &self,
+        batch: RecordBatch,
+        seen_matched_targets: &mut RoaringTreemap,
+    ) -> DFResult<RecordBatch> {
         let actions = batch
             .column(self.action_idx)
             .as_primitive_opt::<UInt8Type>()
@@ -273,36 +293,72 @@ impl Evaluator {
                 ))
             })?;
         let sentinel = batch.column(self.sentinel_idx);
-        let rows_with = |action: Action, target_only: bool| -> Vec<u32> {
-            (0..batch.num_rows())
-                .filter(|&row| {
-                    actions.value(row) == action as u8 && (!target_only || sentinel.is_null(row))
-                })
-                .map(|row| row as u32)
-                .collect()
-        };
-        // `WhenMatched::Delete` marks matched rows `Delete` unconditionally;
-        // `DeleteIf` gates only the target-only rows, which the join left
-        // without a source sentinel.
-        let update_rows = match self.update_if {
-            Some(_) => rows_with(Action::UpdateAll, false),
-            None => Vec::new(),
-        };
-        let delete_rows = match self.delete_if {
-            Some(_) => rows_with(Action::Delete, true),
-            None => Vec::new(),
-        };
-        let candidates = [update_rows.as_slice(), delete_rows.as_slice()].concat();
-        if candidates.is_empty() {
-            return Ok(batch);
-        }
-
         let row_addrs = batch
             .column(self.rowaddr_idx)
             .as_primitive_opt::<UInt64Type>()
             .ok_or_else(|| {
                 DataFusionError::Internal(format!("Expected UInt64Array for {ROW_ADDR} column"))
             })?;
+
+        // Consume every matched target row for duplicate detection BEFORE taking
+        // target columns or evaluating `update_if`, so a rejected match still
+        // claims its target row and discarded duplicates never evaluate the guard.
+        let mut update_rows = Vec::new();
+        let mut skipped_update_rows = Vec::new();
+        if self.update_if.is_some() {
+            for row in 0..batch.num_rows() {
+                if actions.value(row) != Action::UpdateAll as u8 {
+                    continue;
+                }
+                if row_addrs.is_null(row) {
+                    return Err(DataFusionError::Internal(
+                        "Merge insert matched a row without a row address".to_string(),
+                    ));
+                }
+                let addr = row_addrs.value(row);
+                if seen_matched_targets.insert(addr) {
+                    update_rows.push(row as u32);
+                } else {
+                    match self.dedupe {
+                        SourceDedupeBehavior::Fail => {
+                            return Err(create_duplicate_row_error(&batch, row, &self.on));
+                        }
+                        SourceDedupeBehavior::FirstSeen => {
+                            skipped_update_rows.push(row as u32);
+                        }
+                    }
+                }
+            }
+            add_skipped_duplicates_atomic(
+                &self.source_skipped_duplicates,
+                skipped_update_rows.len() as u64,
+            )?;
+        }
+
+        // `WhenMatched::Delete` marks matched rows `Delete` unconditionally;
+        // `DeleteIf` gates only the target-only rows, which the join left
+        // without a source sentinel.
+        let delete_rows = match self.delete_if {
+            Some(_) => (0..batch.num_rows())
+                .filter(|&row| actions.value(row) == Action::Delete as u8 && sentinel.is_null(row))
+                .map(|row| row as u32)
+                .collect(),
+            None => Vec::new(),
+        };
+        let candidates = [update_rows.as_slice(), delete_rows.as_slice()].concat();
+        if candidates.is_empty() {
+            if skipped_update_rows.is_empty() {
+                return Ok(batch);
+            }
+            let mut new_actions = actions.values().to_vec();
+            for row in skipped_update_rows {
+                new_actions[row as usize] = Action::Nothing as u8;
+            }
+            let mut columns = batch.columns().to_vec();
+            columns[self.action_idx] = Arc::new(UInt8Array::from(new_actions));
+            return Ok(RecordBatch::try_new(batch.schema(), columns)?);
+        }
+
         let addrs = candidates
             .iter()
             .map(|&row| {
@@ -346,6 +402,9 @@ impl Evaluator {
         )?;
 
         let mut new_actions = actions.values().to_vec();
+        for row in skipped_update_rows {
+            new_actions[row as usize] = Action::Nothing as u8;
+        }
         let mut reject_failing =
             |condition: &Arc<dyn PhysicalExpr>, offset: usize, rows: &[u32]| -> DFResult<()> {
                 let eval_batch = eval_batch.slice(offset, rows.len());
@@ -361,10 +420,14 @@ impl Evaluator {
                 }
                 Ok(())
             };
-        if let Some(condition) = &self.update_if {
+        if let Some(condition) = &self.update_if
+            && !update_rows.is_empty()
+        {
             reject_failing(condition, 0, &update_rows)?;
         }
-        if let Some(condition) = &self.delete_if {
+        if let Some(condition) = &self.delete_if
+            && !delete_rows.is_empty()
+        {
             reject_failing(condition, update_rows.len(), &delete_rows)?;
         }
         let mut columns = batch.columns().to_vec();
@@ -412,6 +475,14 @@ impl ExecutionPlan for MergeConditionExec {
 
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true]
+    }
+
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        if self.evaluator.update_if.is_some() {
+            vec![Distribution::SinglePartition]
+        } else {
+            vec![Distribution::UnspecifiedDistribution]
+        }
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -462,18 +533,48 @@ impl ExecutionPlan for MergeConditionExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        if self.evaluator.update_if.is_some()
+            && self
+                .input
+                .properties()
+                .output_partitioning()
+                .partition_count()
+                != 1
+        {
+            return Err(DataFusionError::Internal(format!(
+                "MergeConditionExec with update_if requires a single input partition, got {}",
+                self.input
+                    .properties()
+                    .output_partitioning()
+                    .partition_count()
+            )));
+        }
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let input = self.input.execute(partition, context)?;
         let evaluator = self.evaluator.clone();
-        let stream = input.then(move |batch| {
-            let evaluator = evaluator.clone();
-            let baseline = baseline.clone();
-            async move {
-                let batch = evaluator.apply(batch?).await?;
-                baseline.record_output(batch.num_rows());
-                Ok(batch)
-            }
-        });
+        let stream = stream::unfold(
+            (input, RoaringTreemap::new()),
+            move |(mut input, mut seen_matched_targets)| {
+                let evaluator = evaluator.clone();
+                let baseline = baseline.clone();
+                async move {
+                    let batch_result = input.next().await?;
+                    let result = match batch_result {
+                        Ok(batch) => {
+                            match evaluator.apply(batch, &mut seen_matched_targets).await {
+                                Ok(batch) => {
+                                    baseline.record_output(batch.num_rows());
+                                    Ok(batch)
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    Some((result, (input, seen_matched_targets)))
+                }
+            },
+        );
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             stream,
@@ -555,6 +656,9 @@ mod tests {
             ds,
             Some(col("target.payload").is_not_null()),
             None,
+            vec!["key".to_string()],
+            SourceDedupeBehavior::Fail,
+            Arc::new(AtomicU64::new(0)),
             &session.state(),
         )
         .unwrap();
@@ -692,6 +796,9 @@ mod tests {
             Arc::new(ds),
             None,
             Some(col("target.payload").is_null()),
+            vec!["key".to_string()],
+            SourceDedupeBehavior::Fail,
+            Arc::new(AtomicU64::new(0)),
             &session.state(),
         )
         .unwrap();
@@ -705,5 +812,113 @@ mod tests {
                 Action::Nothing as u8
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn update_if_dedupes_across_batches_before_evaluating_guard() {
+        let target = record_batch!(("key", Int32, [1]), ("big", Int64, [10])).unwrap();
+        let ds = Arc::new(
+            Dataset::write(
+                Box::new(RecordBatchIterator::new(
+                    [Ok(target.clone())],
+                    target.schema(),
+                )),
+                "memory://",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let batch1 = record_batch!(
+            ("_rowid", UInt64, [0u64]),
+            ("_rowaddr", UInt64, [0u64]),
+            ("key", Int32, [1]),
+            ("big", Int64, [9i64]),
+            ("__merge_source_sentinel", Boolean, [Some(true)]),
+            ("__action", UInt8, [Action::UpdateAll as u8])
+        )
+        .unwrap();
+        let batch2 = record_batch!(
+            ("_rowid", UInt64, [0u64]),
+            ("_rowaddr", UInt64, [0u64]),
+            ("key", Int32, [1]),
+            ("big", Int64, [1i64 << 40]),
+            ("__merge_source_sentinel", Boolean, [Some(true)]),
+            ("__action", UInt8, [Action::UpdateAll as u8])
+        )
+        .unwrap();
+        let input_schema = DFSchema::from_field_specific_qualified_schema(
+            ["target", "target", "source", "source", "source"]
+                .map(|relation| Some(TableReference::bare(relation)))
+                .into_iter()
+                .chain([None])
+                .collect(),
+            &batch1.schema(),
+        )
+        .unwrap();
+        let condition =
+            datafusion_expr::cast(col("source.big"), DataType::Int32).gt(col("target.big"));
+        let session = SessionContext::new();
+
+        // Fail: batch 1 rejects (1, 9); batch 2 must fail with duplicate error
+        // BEFORE evaluating the narrowing cast on (1, 1 << 40).
+        let fail_exec = MergeConditionExec::try_new(
+            TestMemoryExec::try_new_exec(
+                &[vec![batch1.clone(), batch2.clone()]],
+                batch1.schema(),
+                None,
+            )
+            .unwrap(),
+            &input_schema,
+            ds.clone(),
+            Some(condition.clone()),
+            None,
+            vec!["key".to_string()],
+            SourceDedupeBehavior::Fail,
+            Arc::new(AtomicU64::new(0)),
+            &session.state(),
+        )
+        .unwrap();
+        let err = collect(Arc::new(fail_exec), session.task_ctx())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Ambiguous merge inserts"), "{err}");
+
+        // FirstSeen: batch 1 rejects (1, 9); batch 2 contains ONLY a skipped
+        // duplicate (candidates.is_empty() && !skipped_update_rows.is_empty())
+        // and must demote it to Action::Nothing without evaluating the cast.
+        let skipped = Arc::new(AtomicU64::new(0));
+        let first_seen_exec = MergeConditionExec::try_new(
+            TestMemoryExec::try_new_exec(&[vec![batch1.clone(), batch2]], batch1.schema(), None)
+                .unwrap(),
+            &input_schema,
+            ds,
+            Some(condition),
+            None,
+            vec!["key".to_string()],
+            SourceDedupeBehavior::FirstSeen,
+            skipped.clone(),
+            &session.state(),
+        )
+        .unwrap();
+        let output = collect(Arc::new(first_seen_exec), session.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(
+            output[0][MERGE_ACTION_COLUMN]
+                .as_primitive::<UInt8Type>()
+                .values(),
+            &[Action::Nothing as u8]
+        );
+        assert_eq!(
+            output[1][MERGE_ACTION_COLUMN]
+                .as_primitive::<UInt8Type>()
+                .values(),
+            &[Action::Nothing as u8]
+        );
+        assert_eq!(skipped.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

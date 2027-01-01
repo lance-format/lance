@@ -767,7 +767,8 @@ impl<'a> CleanupTask<'a> {
         let snapshot =
             Arc::new(self.scan_snapshot(dataset.clone(), base_bindings(&dataset.manifest)));
         let table = dataset.table_view().to_table();
-        let columns = table.get_fragments().into_iter().flat_map(|fragment| {
+        let fragments = table.load_file_fragments().await?;
+        let columns = fragments.into_iter().flat_map(|fragment| {
             let fragment = Arc::new(fragment);
             let mut columns = Vec::new();
             for file in fragment.metadata().referenced_lance_files() {

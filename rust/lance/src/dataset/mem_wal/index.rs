@@ -273,6 +273,41 @@ impl IndexStore {
         Ok(store)
     }
 
+    /// Build every index for read-only WAL recovery, invoking `before_each`
+    /// before constructing each plugin and `after_each(&store, name)`
+    /// immediately after adding it.
+    ///
+    /// On error from either callback or plugin construction, `store` (and every
+    /// index constructed so far) is dropped before returning `Err`, allowing
+    /// callers holding an external gate and budget lease to release them only
+    /// after all constructed index heap has been destroyed.
+    pub(crate) fn from_specs_for_recovery<FBefore, FAfter>(
+        specs: &[MemIndexSpec],
+        schema: &LanceSchema,
+        max_rows: usize,
+        max_batches: usize,
+        mut before_each: FBefore,
+        mut after_each: FAfter,
+    ) -> Result<Self>
+    where
+        FBefore: FnMut(&str) -> Result<()>,
+        FAfter: FnMut(&Self, &str) -> Result<()>,
+    {
+        let mut store = Self::new();
+        let mut seen = HashMap::new();
+        for spec in specs {
+            if !first_under_its_name(&mut seen, spec)? {
+                continue;
+            }
+            before_each(&spec.name)?;
+            let index = spec.build_for_recovery(schema, max_rows, max_batches)?;
+            store.add_index(spec.name.clone(), index);
+            after_each(&store, &spec.name)?;
+        }
+        store.filter_catalog = MemIndexCatalog::new(specs, schema);
+        Ok(store)
+    }
+
     /// Add a built index. Indexes are added before any row is inserted.
     /// Filters reach only indexes built by [`Self::from_specs`].
     pub fn add_index(&mut self, name: String, index: Arc<dyn MemIndex>) {
@@ -505,6 +540,12 @@ impl IndexStore {
         self.indexes.is_empty()
     }
 
+    /// Whether the store maintains any named index or owned primary-key index
+    /// that can allocate memory during [`Self::insert_batches`].
+    pub(crate) fn has_any_index(&self) -> bool {
+        !self.indexes.is_empty() || self.pk_index.is_some()
+    }
+
     /// Every named index, sorted.
     pub fn index_names(&self) -> Vec<String> {
         self.indexes.keys().cloned().collect()
@@ -513,6 +554,41 @@ impl IndexStore {
     /// How many named indexes the store holds.
     pub fn len(&self) -> usize {
         self.indexes.len()
+    }
+
+    /// Estimate the worst-case peak additional bytes required to index `batch`
+    /// into this store's primary-key BTree index + [`SupersededLog`], starting
+    /// at physical row offset `total_rows_before`.
+    ///
+    /// Used by external-budget `PrimaryKeyOnly` read-only recovery to admit PK
+    /// key encoding, arena chunk growth, and `SupersededLog` growth BEFORE
+    /// calling [`Self::insert_batches`].
+    pub(crate) fn estimate_pk_insert_peak_bytes(
+        &self,
+        batch: &RecordBatch,
+        total_rows_before: u64,
+        pk_columns: &[String],
+    ) -> Result<usize> {
+        let rows = batch.num_rows();
+        if rows == 0 || pk_columns.is_empty() || self.pk_index.is_none() {
+            return Ok(0);
+        }
+        let existing_pk_bytes = self
+            .pk_index
+            .as_ref()
+            .and_then(PkIndex::owned)
+            .map_or(0, |pk| pk.btree().resident_bytes());
+        let key_mem = pk_key::estimate_pk_batch_key_bytes(batch, pk_columns)?;
+        let arena_growth = arena_skiplist::estimate_arena_growth_bytes(existing_pk_bytes, rows);
+        let superseded_growth = self
+            .superseded_log
+            .estimate_growth_bytes(total_rows_before, rows);
+        let phase_b = key_mem
+            .insert_transient
+            .saturating_add(key_mem.retained_keys)
+            .saturating_add(arena_growth)
+            .saturating_add(superseded_growth);
+        Ok(key_mem.encode_peak.max(phase_b))
     }
 
     /// Heap bytes held by every index. Not part of `MemTable::row_bytes`; add

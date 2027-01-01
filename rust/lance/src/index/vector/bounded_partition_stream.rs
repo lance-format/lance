@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
+use futures::Stream;
 use futures::future::BoxFuture;
-use futures::stream::FuturesUnordered;
 use futures::task::AtomicWaker;
-use futures::{Stream, StreamExt};
+use lance_core::utils::tokio::capture_compute_concurrency;
 use lance_core::{Error, Result};
+use lance_index::vector::v3::shuffler::memory::{MemoryPoolBroker, MemoryPoolLease};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 
 /// Aggregate writer cache pool reserved across all concurrent non-colocated
 /// segment remap builders on uncapped (>= 2 GiB) hosts.
@@ -257,15 +259,30 @@ impl Drop for SharedBudgetPermit {
 }
 
 /// Work admitted to [`BoundedPartitionStream`].
-type WeightedJobStarter<T> = Box<
+pub(super) type WeightedJobStarter<T> = Box<
     dyn FnOnce(AdmissionPermit) -> BoxFuture<'static, Result<(T, AdmissionPermit)>>
         + Send
         + 'static,
 >;
 
+/// Reactive fallback invoked when `MemoryPool::try_grow` rejects a job on an
+/// otherwise empty IVF build budget (`current_entries == 0`).
+pub(super) enum PoolFallback<T> {
+    /// Split a multi-partition window into ascending singleton jobs placed at
+    /// the front of `front_queue` (drained BEFORE `input`).
+    SplitInto(Vec<WeightedJob<T>>),
+    /// Run an exclusive streaming job when `current_entries == 0`,
+    /// `broker.unbacked_bytes() == 0`, and no other exclusive job is active.
+    StreamExclusive(WeightedJobStarter<T>),
+}
+
+type PoolFallbackFn<T> = Box<dyn FnOnce() -> PoolFallback<T> + Send + 'static>;
+
 pub(super) struct WeightedJob<T> {
     weight_bytes: usize,
     start: WeightedJobStarter<T>,
+    fallback: Option<PoolFallbackFn<T>>,
+    exclusive_streaming: bool,
 }
 
 impl<T> WeightedJob<T> {
@@ -279,6 +296,8 @@ impl<T> WeightedJob<T> {
             start: Box::new(move |permit| {
                 Box::pin(async move { future.await.map(|value| (value, permit)) })
             }),
+            fallback: None,
+            exclusive_streaming: false,
         }
     }
 
@@ -290,6 +309,35 @@ impl<T> WeightedJob<T> {
         Self {
             weight_bytes,
             start: Box::new(move |permit| Box::pin(start(permit))),
+            fallback: None,
+            exclusive_streaming: false,
+        }
+    }
+
+    pub(super) fn with_pool_fallback<F, Fut, Fb>(
+        weight_bytes: usize,
+        start: F,
+        fallback: Fb,
+    ) -> Self
+    where
+        F: FnOnce(AdmissionPermit) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(T, AdmissionPermit)>> + Send + 'static,
+        Fb: FnOnce() -> PoolFallback<T> + Send + 'static,
+    {
+        Self {
+            weight_bytes,
+            start: Box::new(move |permit| Box::pin(start(permit))),
+            fallback: Some(Box::new(fallback)),
+            exclusive_streaming: false,
+        }
+    }
+
+    pub(super) fn exclusive_streaming(start: WeightedJobStarter<T>) -> Self {
+        Self {
+            weight_bytes: 0,
+            start,
+            fallback: None,
+            exclusive_streaming: true,
         }
     }
 }
@@ -302,6 +350,7 @@ pub(super) struct Budgeted<T> {
     pub(super) value: T,
     pub(super) permit: Option<Arc<AdmissionPermit>>,
     pub(super) entry_permit: Option<OwnedSemaphorePermit>,
+    pub(super) output_lease: Option<MemoryPoolLease>,
 }
 
 impl<T> Budgeted<T> {
@@ -310,6 +359,7 @@ impl<T> Budgeted<T> {
             value,
             permit: None,
             entry_permit: None,
+            output_lease: None,
         }
     }
 }
@@ -372,9 +422,27 @@ pub(super) struct AdmissionPermit {
     budget: Arc<Budget>,
     charged_bytes: usize,
     shared_permit: Option<SharedBudgetPermit>,
+    broker_lease: Option<MemoryPoolLease>,
+    exclusive_flag: Option<Arc<AtomicBool>>,
 }
 
 impl AdmissionPermit {
+    /// Bytes currently reserved by this permit (from the broker lease when
+    /// attached, else the static budget charge).
+    pub(super) fn reserved_bytes(&self) -> usize {
+        self.broker_lease
+            .as_ref()
+            .map(MemoryPoolLease::reserved_bytes)
+            .unwrap_or(self.charged_bytes)
+    }
+
+    /// Detach the underlying `MemoryPoolLease` so a window job can transfer
+    /// input-buffer ownership into a shared `Arc<WindowInputGuard>` that drops
+    /// as soon as all `spawn_cpu` build tasks complete.
+    pub(super) fn take_broker_lease(&mut self) -> Option<MemoryPoolLease> {
+        self.broker_lease.take()
+    }
+
     /// Reconcile the pre-decode admission charge to the materialized size.
     ///
     /// Oversized values remain charged at the cap. Estimates are conservative,
@@ -383,6 +451,9 @@ impl AdmissionPermit {
     pub(super) fn reconcile(&mut self, actual_bytes: usize) {
         if let Some(shared_permit) = self.shared_permit.as_mut() {
             shared_permit.reconcile(actual_bytes);
+        }
+        if let Some(lease) = self.broker_lease.as_mut() {
+            lease.reconcile(actual_bytes);
         }
         let charged_bytes = actual_bytes.min(self.budget.max_bytes);
         match charged_bytes.cmp(&self.charged_bytes) {
@@ -414,7 +485,11 @@ impl AdmissionPermit {
 
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
+        drop(self.broker_lease.take());
         drop(self.shared_permit.take());
+        if let Some(flag) = self.exclusive_flag.take() {
+            flag.store(false, Ordering::Release);
+        }
         self.budget
             .current_bytes
             .fetch_sub(self.charged_bytes, Ordering::AcqRel);
@@ -456,6 +531,8 @@ impl Budget {
         self: &Arc<Self>,
         weight_bytes: usize,
         shared_permit: Option<SharedBudgetPermit>,
+        broker_lease: Option<MemoryPoolLease>,
+        exclusive_flag: Option<Arc<AtomicBool>>,
     ) -> AdmissionPermit {
         let charged_bytes = weight_bytes.min(self.max_bytes);
         let current_bytes = self
@@ -475,6 +552,8 @@ impl Budget {
             budget: self.clone(),
             charged_bytes,
             shared_permit,
+            broker_lease,
+            exclusive_flag,
         }
     }
 }
@@ -489,19 +568,28 @@ type PendingSharedAcquire<T> = (
 /// The input is polled in partition order. A job is admitted only when both its
 /// byte charge and the total number of active/completed entries fit. Oversized
 /// jobs are charged at the byte cap and admitted only when the budget is empty.
+///
+/// Each admitted job runs as its own task, so it keeps making progress while the
+/// consumer is busy with an earlier result. Otherwise a job paused mid-read can
+/// hold a reader lock that the consumer needs (for example, to stream an earlier
+/// oversized partition from the same file), and neither side ever proceeds.
+/// Dropping the stream, or the first error, aborts every job still running.
 pub(super) struct BoundedPartitionStream<S, T> {
     input: S,
     pending: Option<WeightedJob<T>>,
+    front_queue: VecDeque<WeightedJob<T>>,
     pending_shared_acquire: Option<PendingSharedAcquire<T>>,
     shared_budget: Option<Arc<SharedDecodedBudget>>,
-    in_flight: FuturesUnordered<BoxFuture<'static, Result<Budgeted<T>>>>,
+    broker: Option<Arc<MemoryPoolBroker>>,
+    exclusive_active: Arc<AtomicBool>,
+    in_flight: JoinSet<Result<Budgeted<T>>>,
     budget: Arc<Budget>,
     max_concurrency: usize,
     is_input_done: bool,
     is_failed: bool,
 }
 
-impl<S, T> BoundedPartitionStream<S, T>
+impl<S, T: Send + 'static> BoundedPartitionStream<S, T>
 where
     S: Stream<Item = Result<WeightedJob<T>>> + Unpin,
 {
@@ -521,6 +609,41 @@ where
         max_entries: usize,
         shared_budget: Option<Arc<SharedDecodedBudget>>,
     ) -> Result<Self> {
+        Self::try_new_inner(
+            input,
+            max_concurrency,
+            max_bytes,
+            max_entries,
+            shared_budget,
+            None,
+        )
+    }
+
+    pub(super) fn try_new_with_memory_pool(
+        input: S,
+        max_concurrency: usize,
+        max_bytes: usize,
+        max_entries: usize,
+        broker: Arc<MemoryPoolBroker>,
+    ) -> Result<Self> {
+        Self::try_new_inner(
+            input,
+            max_concurrency,
+            max_bytes,
+            max_entries,
+            None,
+            Some(broker),
+        )
+    }
+
+    fn try_new_inner(
+        input: S,
+        max_concurrency: usize,
+        max_bytes: usize,
+        max_entries: usize,
+        shared_budget: Option<Arc<SharedDecodedBudget>>,
+        broker: Option<Arc<MemoryPoolBroker>>,
+    ) -> Result<Self> {
         if max_concurrency == 0 || max_bytes == 0 || max_entries == 0 {
             return Err(Error::invalid_input(format!(
                 "bounded partition stream limits must be non-zero: max_concurrency={}, max_bytes={}, max_entries={}",
@@ -530,9 +653,12 @@ where
         Ok(Self {
             input,
             pending: None,
+            front_queue: VecDeque::new(),
             pending_shared_acquire: None,
             shared_budget,
-            in_flight: FuturesUnordered::new(),
+            broker,
+            exclusive_active: Arc::new(AtomicBool::new(false)),
+            in_flight: JoinSet::new(),
             budget: Arc::new(Budget {
                 max_bytes,
                 max_entries,
@@ -550,11 +676,37 @@ where
         })
     }
 
+    fn start(
+        &mut self,
+        job: WeightedJob<T>,
+        shared_permit: Option<SharedBudgetPermit>,
+        broker_lease: Option<MemoryPoolLease>,
+        exclusive_flag: Option<Arc<AtomicBool>>,
+    ) {
+        let permit = self.budget.admit(
+            job.weight_bytes,
+            shared_permit,
+            broker_lease,
+            exclusive_flag,
+        );
+        let future = (job.start)(permit);
+        self.in_flight
+            .spawn(capture_compute_concurrency(async move {
+                future.await.map(|(value, permit)| Budgeted {
+                    value,
+                    permit: Some(Arc::new(permit)),
+                    entry_permit: None,
+                    output_lease: None,
+                })
+            }));
+    }
+
     fn fail(&mut self) {
         self.is_failed = true;
         self.pending = None;
+        self.front_queue.clear();
         self.pending_shared_acquire = None;
-        self.in_flight = FuturesUnordered::new();
+        self.in_flight = JoinSet::new();
     }
 
     #[cfg(test)]
@@ -568,7 +720,7 @@ where
     }
 }
 
-impl<S, T: 'static> Stream for BoundedPartitionStream<S, T>
+impl<S, T: Send + 'static> Stream for BoundedPartitionStream<S, T>
 where
     S: Stream<Item = Result<WeightedJob<T>>> + Unpin,
 {
@@ -579,24 +731,27 @@ where
             return Poll::Ready(None);
         }
         self.budget.waker.register(cx.waker());
+        if let Some(broker) = &self.broker {
+            broker.register_waker(cx.waker());
+        }
 
         loop {
             if self.in_flight.len() >= self.max_concurrency {
+                break;
+            }
+            if self.exclusive_active.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(broker) = &self.broker
+                && broker.unbacked_bytes() > 0
+            {
                 break;
             }
 
             if let Some((job, mut acquire_fut)) = self.pending_shared_acquire.take() {
                 match acquire_fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(shared_permit)) => {
-                        let permit = self.budget.admit(job.weight_bytes, Some(shared_permit));
-                        let future = (job.start)(permit);
-                        self.in_flight.push(Box::pin(async move {
-                            future.await.map(|(value, permit)| Budgeted {
-                                value,
-                                permit: Some(Arc::new(permit)),
-                                entry_permit: None,
-                            })
-                        }));
+                        self.start(job, Some(shared_permit), None, None);
                         continue;
                     }
                     Poll::Ready(Err(error)) => {
@@ -613,52 +768,112 @@ where
                 }
             }
 
-            if let Some(job) = self.pending.take() {
+            // Strict admission priority: `pending` -> `front_queue` -> `input`.
+            let next_job = if let Some(job) = self.pending.take() {
+                Some(job)
+            } else if let Some(job) = self.front_queue.pop_front() {
+                Some(job)
+            } else if !self.is_input_done {
+                match Pin::new(&mut self.input).poll_next(cx) {
+                    Poll::Ready(Some(Ok(job))) => Some(job),
+                    Poll::Ready(Some(Err(error))) => {
+                        self.fail();
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    Poll::Ready(None) => {
+                        self.is_input_done = true;
+                        None
+                    }
+                    Poll::Pending => None,
+                }
+            } else {
+                None
+            };
+
+            let Some(mut job) = next_job else {
+                break;
+            };
+
+            if job.exclusive_streaming {
+                let current_entries = self.budget.current_entries.load(Ordering::Acquire);
+                if current_entries > 0 || self.exclusive_active.load(Ordering::Acquire) {
+                    self.pending = Some(job);
+                    break;
+                }
+                self.exclusive_active.store(true, Ordering::Release);
+                let empty_lease = self.broker.as_ref().map(|b| b.empty_lease());
+                let flag = Arc::clone(&self.exclusive_active);
+                self.start(job, None, empty_lease, Some(flag));
+                continue;
+            }
+
+            if let Some(broker) = self.broker.clone() {
+                let current_entries = self.budget.current_entries.load(Ordering::Acquire);
                 if !self.budget.can_admit(job.weight_bytes) {
                     self.pending = Some(job);
                     break;
                 }
-                if let Some(shared_budget) = self.shared_budget.clone() {
-                    let weight = job.weight_bytes;
-                    let acquire_fut = Box::pin(shared_budget.acquire_owned(weight));
-                    self.pending_shared_acquire = Some((job, acquire_fut));
-                    continue;
+                match broker.try_acquire(job.weight_bytes) {
+                    Ok(lease) => {
+                        self.start(job, None, Some(lease), None);
+                        continue;
+                    }
+                    Err(err) => {
+                        if current_entries > 0 {
+                            self.pending = Some(job);
+                            break;
+                        }
+                        if let Some(fallback_fn) = job.fallback.take() {
+                            match fallback_fn() {
+                                PoolFallback::SplitInto(children) => {
+                                    for child in children.into_iter().rev() {
+                                        self.front_queue.push_front(child);
+                                    }
+                                    continue;
+                                }
+                                PoolFallback::StreamExclusive(stream_start) => {
+                                    self.pending =
+                                        Some(WeightedJob::exclusive_streaming(stream_start));
+                                    continue;
+                                }
+                            }
+                        }
+                        self.fail();
+                        return Poll::Ready(Some(Err(err)));
+                    }
                 }
-                let permit = self.budget.admit(job.weight_bytes, None);
-                let future = (job.start)(permit);
-                self.in_flight.push(Box::pin(async move {
-                    future.await.map(|(value, permit)| Budgeted {
-                        value,
-                        permit: Some(Arc::new(permit)),
-                        entry_permit: None,
-                    })
-                }));
-                continue;
             }
 
-            if self.is_input_done {
+            if !self.budget.can_admit(job.weight_bytes) {
+                self.pending = Some(job);
                 break;
             }
-            match Pin::new(&mut self.input).poll_next(cx) {
-                Poll::Ready(Some(Ok(job))) => self.pending = Some(job),
-                Poll::Ready(Some(Err(error))) => {
-                    self.fail();
-                    return Poll::Ready(Some(Err(error)));
-                }
-                Poll::Ready(None) => self.is_input_done = true,
-                Poll::Pending => break,
+            if let Some(shared_budget) = self.shared_budget.clone() {
+                let weight = job.weight_bytes;
+                let acquire_fut = Box::pin(shared_budget.acquire_owned(weight));
+                self.pending_shared_acquire = Some((job, acquire_fut));
+                continue;
             }
+            self.start(job, None, None, None);
         }
 
-        match self.in_flight.poll_next_unpin(cx) {
-            Poll::Ready(Some(Ok(output))) => Poll::Ready(Some(Ok(output))),
-            Poll::Ready(Some(Err(error))) => {
+        match self.in_flight.poll_join_next(cx) {
+            Poll::Ready(Some(Ok(Ok(output)))) => Poll::Ready(Some(Ok(output))),
+            Poll::Ready(Some(Ok(Err(error)))) => {
                 self.fail();
                 Poll::Ready(Some(Err(error)))
             }
+            Poll::Ready(Some(Err(join_error))) => match join_error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(join_error) => {
+                    self.fail();
+                    Poll::Ready(Some(Err(join_error.into())))
+                }
+            },
             Poll::Ready(None)
                 if self.is_input_done
                     && self.pending.is_none()
+                    && self.front_queue.is_empty()
                     && self.pending_shared_acquire.is_none() =>
             {
                 Poll::Ready(None)
@@ -677,6 +892,17 @@ mod tests {
     use futures::{StreamExt, TryStreamExt};
 
     use super::*;
+
+    /// The runtime drops an aborted job shortly after the abort, not inside it.
+    async fn wait_until(condition: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !condition() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted job was never dropped");
+    }
 
     #[tokio::test]
     async fn slow_head_does_not_block_later_jobs() {
@@ -703,6 +929,36 @@ mod tests {
         );
         completed.sort_unstable();
         assert_eq!(completed, vec![0, 1, 2, 3]);
+    }
+
+    /// Job 1 holds a lock across an await, as a partition read holds a page
+    /// reader lock across its I/O. The consumer needs that lock to finish job
+    /// 0's result and does not poll the stream meanwhile.
+    #[tokio::test]
+    async fn admitted_jobs_progress_while_the_consumer_is_not_polling() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (io_done, io_wait) = tokio::sync::oneshot::channel::<()>();
+        let job_lock = lock.clone();
+        let jobs = vec![
+            Ok(WeightedJob::new(1, async { Ok(0) })),
+            Ok(WeightedJob::new(1, async move {
+                let _guard = job_lock.lock().await;
+                io_wait.await.unwrap();
+                Ok(1)
+            })),
+        ];
+        let mut output = BoundedPartitionStream::try_new(stream::iter(jobs), 2, 2, 2).unwrap();
+        let first = output.next().await.unwrap().unwrap();
+        assert_eq!(first.value, 0);
+        // A consumer waiting on an earlier partition polls once more, so job 1
+        // has started.
+        assert!(futures::poll!(output.next()).is_pending());
+        io_done.send(()).unwrap();
+
+        let _guard = tokio::time::timeout(Duration::from_secs(10), lock.lock())
+            .await
+            .expect("job 1 stopped while holding the lock");
+        assert_eq!(output.next().await.unwrap().unwrap().value, 1);
     }
 
     #[tokio::test]
@@ -795,16 +1051,13 @@ mod tests {
 
         let first = output.next().await.unwrap().unwrap();
         assert_eq!(first.value, 0);
-        let (current_bytes, peak_bytes, current_entries, peak_entries) = output.stats();
-        assert_eq!(current_bytes, 2);
-        assert_eq!(peak_bytes, 8);
-        assert_eq!(current_entries, 1);
-        assert_eq!(peak_entries, 1);
-
+        // Job 1 fits only after job 0 reconciles down to 2 bytes, so it runs
+        // while job 0's result is still held, without exceeding the byte cap.
         let second = output.next().await.unwrap().unwrap();
         assert_eq!(second.value, 1);
-        let (current_bytes, _, current_entries, peak_entries) = output.stats();
+        let (current_bytes, peak_bytes, current_entries, peak_entries) = output.stats();
         assert_eq!(current_bytes, 8);
+        assert_eq!(peak_bytes, 8);
         assert_eq!(current_entries, 2);
         assert_eq!(peak_entries, 2);
         drop((first, second));
@@ -854,12 +1107,14 @@ mod tests {
                     value: builds,
                     permit,
                     entry_permit,
+                    output_lease: _,
                 } = window;
                 assert!(entry_permit.is_none());
                 builds.map_ok(move |(value, entry_permit)| Budgeted {
                     value,
                     permit: permit.clone(),
                     entry_permit: Some(entry_permit),
+                    output_lease: None,
                 })
             })
             .try_flatten_unordered(Some(1))
@@ -954,7 +1209,7 @@ mod tests {
             panic!("expected build failure");
         };
         assert!(error.to_string().contains("build failed"));
-        assert!(was_dropped.load(Ordering::Acquire));
+        wait_until(|| was_dropped.load(Ordering::Acquire)).await;
         assert!(output.next().await.is_none());
     }
 
@@ -981,7 +1236,7 @@ mod tests {
                 .is_err()
         );
         drop(output);
-        assert!(was_dropped.load(Ordering::Acquire));
+        wait_until(|| was_dropped.load(Ordering::Acquire)).await;
     }
 
     #[test]
@@ -1166,9 +1421,9 @@ mod tests {
             panic!("expected failing job to return error");
         };
         assert!(err.to_string().contains("injected partition failure"));
-        // Even BEFORE dropping `failing_stream`, `fail()` cleared both
-        // `in_flight` and `pending_shared_acquire`, releasing every permit!
-        assert_eq!(shared.available_kib(), shared.max_kib());
+        // Even BEFORE dropping `failing_stream`, `fail()` aborted `in_flight`
+        // and cleared `pending_shared_acquire`, releasing every permit.
+        wait_until(|| shared.available_kib() == shared.max_kib()).await;
         assert_eq!(shared.unbacked_kib(), 0);
         assert!(failing_stream.next().await.is_none());
         drop(failing_stream);
@@ -1223,5 +1478,147 @@ mod tests {
         // Tight 192 MiB cgroup (concurrency = 1): 16 MiB partition budget.
         let tight = SharedDecodedBudget::for_memory_limit(Some(192 * 1024 * 1024), 1);
         assert_eq!(tight.partition_budget_bytes(), 16 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn memory_pool_split_priority_pending_front_queue_input_and_exclusive_isolation() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+        use lance_index::vector::v3::shuffler::memory::MemoryPoolBroker;
+
+        use crate::index::vector::builder::memory_pool::NoGrowMemoryPool;
+
+        // 1. Strict `pending -> front_queue -> input` admission priority when a
+        //    multi-partition window splits under MemoryPool pressure.
+        let pool = NoGrowMemoryPool::new(100);
+        let pool_dyn: Arc<dyn MemoryPool> = pool.clone();
+        let broker = MemoryPoolBroker::new(Arc::clone(&pool_dyn), "test_split_priority");
+        let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        let make_singleton = |id: usize, order: Arc<Mutex<Vec<usize>>>| {
+            WeightedJob::new(30, async move {
+                order.lock().unwrap().push(id);
+                Ok(id)
+            })
+        };
+
+        // Hold 50 bytes externally so a 90-byte window fails `try_grow` on an
+        // empty stream and splits into three 30-byte singletons (which DO fit
+        // into the remaining 50 bytes, one at a time!).
+        let external = MemoryConsumer::new("external_holder").register(&pool_dyn);
+        external.try_grow(50).unwrap();
+
+        let o0 = Arc::clone(&order);
+        let o1 = Arc::clone(&order);
+        let o2 = Arc::clone(&order);
+        let o3 = Arc::clone(&order);
+        let split_called = Arc::new(AtomicUsize::new(0));
+        let split_called_clone = Arc::clone(&split_called);
+
+        let window_job = WeightedJob::with_pool_fallback(
+            90,
+            move |_permit| async move {
+                panic!("oversized window should split instead of executing directly");
+            },
+            move || {
+                split_called_clone.fetch_add(1, Ordering::SeqCst);
+                PoolFallback::SplitInto(vec![
+                    make_singleton(0, Arc::clone(&o0)),
+                    make_singleton(1, Arc::clone(&o1)),
+                    make_singleton(2, Arc::clone(&o2)),
+                ])
+            },
+        );
+        let later_job = make_singleton(3, o3);
+
+        let mut stream = BoundedPartitionStream::try_new_with_memory_pool(
+            stream::iter(vec![Ok(window_job), Ok(later_job)]),
+            4,
+            100,
+            8,
+            Arc::clone(&broker),
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            let budgeted = item.unwrap();
+            out.push(budgeted.value);
+            drop(budgeted);
+        }
+        assert_eq!(split_called.load(Ordering::SeqCst), 1);
+        assert_eq!(out, vec![0, 1, 2, 3]);
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
+        assert!(pool.peak_reserved() <= 100);
+        drop(stream);
+        drop(external);
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Exclusive streaming fallback waits for `in_flight == 0`, runs alone
+        //    with `reserved_bytes() == 0`, and resumes normal jobs afterward.
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_during_exclusive = Arc::new(AtomicUsize::new(0));
+        let exclusive_reserved = Arc::new(AtomicUsize::new(usize::MAX));
+        let a_ok = Arc::clone(&active);
+        let a_ex = Arc::clone(&active);
+        let max_ex = Arc::clone(&max_during_exclusive);
+        let ex_res = Arc::clone(&exclusive_reserved);
+        let a_after = Arc::clone(&active);
+
+        let first = WeightedJob::new(40, async move {
+            a_ok.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            a_ok.fetch_sub(1, Ordering::SeqCst);
+            Ok(10usize)
+        });
+        let oversized = WeightedJob::with_pool_fallback(
+            200,
+            move |_permit| async move {
+                panic!("oversized singleton should use StreamExclusive fallback");
+            },
+            move || {
+                let a_ex = Arc::clone(&a_ex);
+                let max_ex = Arc::clone(&max_ex);
+                let ex_res = Arc::clone(&ex_res);
+                PoolFallback::StreamExclusive(Box::new(move |permit| {
+                    Box::pin(async move {
+                        ex_res.store(permit.reserved_bytes(), Ordering::SeqCst);
+                        let prev = a_ex.fetch_add(1, Ordering::SeqCst);
+                        max_ex.fetch_max(prev + 1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        a_ex.fetch_sub(1, Ordering::SeqCst);
+                        Ok((20usize, permit))
+                    })
+                }))
+            },
+        );
+        let after = WeightedJob::new(40, async move {
+            a_after.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            a_after.fetch_sub(1, Ordering::SeqCst);
+            Ok(30usize)
+        });
+
+        let mut ex_stream = BoundedPartitionStream::try_new_with_memory_pool(
+            stream::iter(vec![Ok(first), Ok(oversized), Ok(after)]),
+            4,
+            100,
+            8,
+            Arc::clone(&broker),
+        )
+        .unwrap();
+        let mut ex_out = Vec::new();
+        while let Some(item) = ex_stream.next().await {
+            let budgeted = item.unwrap();
+            ex_out.push(budgeted.value);
+            drop(budgeted);
+        }
+        assert_eq!(ex_out, vec![10, 20, 30]);
+        assert_eq!(exclusive_reserved.load(Ordering::SeqCst), 0);
+        assert_eq!(max_during_exclusive.load(Ordering::SeqCst), 1);
+        drop(ex_stream);
+        assert_eq!(pool.reserved(), 0);
     }
 }

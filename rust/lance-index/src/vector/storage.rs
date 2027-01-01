@@ -1109,8 +1109,8 @@ pub const ORIGIN_LATENCY_ENV: &str = "LANCE_RQ_ORIGIN_LATENCY";
 
 /// How slow an index's origin reads are. Reader policies that trade extra
 /// bytes or background work for fewer origin requests default to on only for
-/// [`Self::High`]. Whether an index keeps its small columns resident does
-/// not depend on the class.
+/// [`Self::High`]. On that class, native plane readers may also defer
+/// small columns to partition reads under [`ResidentColumnsSetting::Auto`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum OriginLatencyClass {
     /// Local files and memory.
@@ -1224,8 +1224,9 @@ pub fn resident_store_fits(charge: u64, max_entry_bytes: Option<u64>) -> bool {
 /// The value of [`RESIDENT_COLUMNS_ENV`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ResidentColumnsSetting {
-    /// On when the store's charge fits the ordinary cache entry limit
-    /// ([`resident_store_fits`]), whatever the origin; off otherwise.
+    /// Allow the store when its charge fits the ordinary cache entry limit
+    /// ([`resident_store_fits`]). A high-latency plane reader may defer
+    /// loading small columns based on the physical page layout.
     #[default]
     Auto,
     /// On whatever the store's size or cache. Cache entries stay evictable

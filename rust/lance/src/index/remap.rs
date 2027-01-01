@@ -30,7 +30,6 @@ use crate::dataset::optimize::RemappedIndex;
 use crate::dataset::optimize::remapping::RemapResult;
 use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse;
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::local_fragment_aliases::prepend_fragment_aliases;
 use crate::index::scalar::{
     IndexDetails, TrainingScanOptions, fetch_index_details, load_training_data,
@@ -95,7 +94,7 @@ async fn remap_deletes_all_indexed_rows(
     row_id_map: &RowAddrTranslator,
 ) -> Result<bool> {
     for fragment_id in indexed_fragments.iter() {
-        let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
+        let Some(fragment) = dataset.load_file_fragment(fragment_id as usize).await? else {
             return Ok(false);
         };
         let Some(physical_rows) = fragment.metadata().physical_rows else {
@@ -274,11 +273,18 @@ pub(crate) async fn remap_index_with_budget(
             files,
         )
     } else {
-        let generic = match dataset
-            .open_generic_index(&field_path, index_id, &NoOpMetricsCollector)
-            .await
+        // Open once without admitting scalar partitions or dictionaries into
+        // foreground query caches, avoiding redundant double opens and keeping
+        // multi-segment remap bounded in memory.
+        let scalar_index = match super::scalar::open_scalar_index_without_cache_admission(
+            dataset,
+            &field_path,
+            matched,
+            &NoOpMetricsCollector,
+        )
+        .await
         {
-            Ok(g) => g,
+            Ok(index) => index,
             Err(e @ Error::NotSupported { .. }) => {
                 log::warn!(
                     "Cannot open index '{}' on '{}': {}, so it is not remapped. Rebuild the index.",
@@ -291,13 +297,10 @@ pub(crate) async fn remap_index_with_budget(
             Err(e) => return Err(e),
         };
 
-        match generic.index_type() {
+        match scalar_index.index_type() {
             it if it.is_scalar() => {
                 let new_store = LanceIndexStore::from_dataset_for_new(dataset, &new_id)?;
 
-                let scalar_index = dataset
-                    .open_scalar_index(&field_path, index_id, &NoOpMetricsCollector)
-                    .await?;
                 // Keep the deprecated instance-level check for external indexes
                 // written before ScalarIndexPlugin::can_remap existed. The plugin
                 // capability below covers built-ins and new implementations.
@@ -383,7 +386,8 @@ pub(crate) async fn remap_index_with_budget(
                             )
                             .await?
                         } else {
-                            let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
+                            let row_id_map =
+                                prepend_fragment_aliases(dataset, matched, row_id_map).await?;
                             inverted_index
                                 .remap_with_columns(
                                     row_id_map.as_ref().as_ref(),
@@ -393,15 +397,31 @@ pub(crate) async fn remap_index_with_budget(
                                 .await?
                         }
                     }
-                    // BitmapIndex::remap_index_map (also used by LabelList) reads
-                    // postings via `load_bitmap` / `null_map`, which already apply
-                    // the remapper installed at open (including local_fragment_aliases).
-                    // Wrapping `row_id_map` again would apply aliases twice.
-                    IndexType::Bitmap | IndexType::LabelList => {
+                    // BitmapIndex::remap_index_map (also used by LabelList),
+                    // FMIndexScalarIndex::remap_partition (via row_addresses),
+                    // and MinHashLshIndex::remap_with (via RowIdTransform::apply)
+                    // all read rows through the remapper installed at open
+                    // (including local_fragment_aliases). Unwrap JsonIndex so
+                    // JSON-wrapped targets get the same single-application rule.
+                    _ if matches!(
+                        scalar_index
+                            .as_any()
+                            .downcast_ref::<lance_index::scalar::json::JsonIndex>()
+                            .map_or_else(
+                                || scalar_index.index_type(),
+                                |json| json.target_index().index_type(),
+                            ),
+                        IndexType::Bitmap
+                            | IndexType::LabelList
+                            | IndexType::Fm
+                            | IndexType::MinHashLsh
+                    ) =>
+                    {
                         scalar_index.remap_streaming(row_id_map, &new_store).await?
                     }
                     _ => {
-                        let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
+                        let row_id_map =
+                            prepend_fragment_aliases(dataset, matched, row_id_map).await?;
                         scalar_index
                             .remap_streaming(row_id_map.as_ref(), &new_store)
                             .await?
@@ -416,7 +436,7 @@ pub(crate) async fn remap_index_with_budget(
             _ => {
                 return Err(Error::index(format!(
                     "Index type {} is not supported",
-                    generic.index_type()
+                    scalar_index.index_type()
                 )));
             }
         }

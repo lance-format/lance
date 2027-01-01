@@ -44,12 +44,7 @@ use crate::traits::{
     FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec, import_vec_from_method,
 };
 use crate::utils::{extract_storage_options, to_java_map, to_rust_map};
-use crate::{
-    block_on,
-    blocking_dataset::{BlockingDataset, NATIVE_DATASET},
-    traits::FromJString,
-    utils::extract_write_params,
-};
+use crate::{block_on, traits::FromJString, utils::extract_write_params};
 
 #[derive(Debug, Clone)]
 pub(crate) struct FragmentMergeResult {
@@ -88,7 +83,7 @@ fn inner_count_rows_native(
     fragment_id: jlong,
 ) -> Result<usize> {
     let dataset = clone_dataset(env, &jdataset)?;
-    let Some(fragment) = dataset.inner.get_fragment(fragment_id as usize) else {
+    let Some(fragment) = block_on(dataset.inner.load_file_fragment(fragment_id as usize))? else {
         return Err(Error::input_error(format!(
             "Fragment not found: {fragment_id}"
         )));
@@ -427,15 +422,11 @@ fn inner_delete_rows<'local>(
     row_indexes: JObject, // List<Integer>
 ) -> Result<JObject<'local>> {
     let fragment_id = fragment_id as usize;
-    let fragment = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        let Some(fragment) = dataset.inner.get_fragment(fragment_id) else {
-            return Err(Error::input_error(format!(
-                "Fragment not found: {fragment_id}"
-            )));
-        };
-        fragment
+    let dataset = clone_dataset(env, &jdataset)?;
+    let Some(fragment) = block_on(dataset.inner.load_file_fragment(fragment_id))? else {
+        return Err(Error::input_error(format!(
+            "Fragment not found: {fragment_id}"
+        )));
     };
 
     let indexes: Vec<u32> = env
@@ -496,11 +487,8 @@ fn inner_merge_column<'local>(
     right_on: JString,
     target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
-    let fragment_opt = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
-    };
+    let dataset = clone_dataset(env, &jdataset)?;
+    let fragment_opt = block_on(dataset.inner.load_file_fragment(fragment_id as usize))?;
     let mut fragment = match fragment_opt {
         Some(fragment) => fragment,
         None => {
@@ -561,11 +549,8 @@ fn inner_update_column<'local>(
     right_on: JString,
     skip_null: bool,
 ) -> Result<JObject<'local>> {
-    let fragment_opt = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
-    };
+    let dataset = clone_dataset(env, &jdataset)?;
+    let fragment_opt = block_on(dataset.inner.load_file_fragment(fragment_id as usize))?;
     let mut fragment = match fragment_opt {
         Some(fragment) => fragment,
         None => {
@@ -766,11 +751,8 @@ fn inner_add_columns_by_reader<'local>(
     batch_size: JObject,
     target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
-    let fragment_opt = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
-    };
+    let dataset = clone_dataset(env, &jdataset)?;
+    let fragment_opt = block_on(dataset.inner.load_file_fragment(fragment_id as usize))?;
     let fragment = match fragment_opt {
         Some(fragment) => fragment,
         None => {

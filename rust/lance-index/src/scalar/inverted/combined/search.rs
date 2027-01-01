@@ -50,17 +50,23 @@ fn score_combined_cursors(
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     // A segment that may not report `row_id` can still hold a stale length for it.
     // Skip partitions whose closed `[min_addr, max_addr]` range cannot contain
-    // `row_id` before probing `AddressDocIdLookup`.
+    // `row_id` before probing `AddressDocIdLookup`. Candidates arrive in
+    // ascending `row_id` order, so per-source run hints amortize `DisjointRuns`
+    // probes to O(1).
+    let run_hints: Vec<std::cell::Cell<usize>> =
+        vec![std::cell::Cell::new(0); length_sources.len()];
     let dl_prime = |row_id: u64| -> f32 {
         let mut sum = 0.0_f32;
-        for (weight, docs, mask, bounds) in length_sources {
+        for ((weight, docs, mask, bounds), hint_cell) in length_sources.iter().zip(&run_hints) {
             if let Some((min_addr, max_addr)) = *bounds
                 && (row_id < min_addr || row_id > max_addr)
             {
                 continue;
             }
             if mask.selected(row_id) {
-                sum += weight * docs.doc_length_at(row_id) as f32;
+                let mut hint = hint_cell.get();
+                sum += weight * docs.doc_length_at_with_hint(row_id, &mut hint) as f32;
+                hint_cell.set(hint);
             }
         }
         sum
@@ -222,11 +228,18 @@ async fn combined_fields_search_impl(
     metrics: &dyn MetricsCollector,
     stable_resolver: Option<FtsStableRowIdResolver>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    for column in columns {
+        for index in &column.indices {
+            index.ensure_live()?;
+        }
+    }
     if columns
         .iter()
         .flat_map(|column| &column.indices)
         .any(|index| {
-            crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+            index.store_ref().is_some_and(|store| {
+                crate::scalar::lance_format::index_payload_budget(store).is_some()
+            })
         })
     {
         return Err(Error::backpressure(
@@ -256,7 +269,7 @@ async fn combined_fields_search_impl(
     let io_cap = columns
         .iter()
         .flat_map(|col| col.indices.iter())
-        .map(|index| index.store.io_parallelism())
+        .map(|index| index.store_ref().map_or(1, |store| store.io_parallelism()))
         .min()
         .unwrap_or(1)
         .clamp(1, Semaphore::MAX_PERMITS);
