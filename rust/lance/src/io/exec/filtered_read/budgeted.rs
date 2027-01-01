@@ -1183,6 +1183,7 @@ impl FilteredReadStream {
     /// I/O buffer until they are decoded, so once the first fragments fill it
     /// the later ones cannot read their page layouts. Each fragment is
     /// scheduled in its own task, so that decoding does not hold up the rest.
+    /// Dropping the stream aborts those tasks.
     fn read_admitted_fragments(
         fragments: Vec<Arc<OpenedFragmentRead>>,
         unit_reservation: Arc<UnitReservation>,
@@ -1196,7 +1197,13 @@ impl FilteredReadStream {
             })
             .collect();
         futures::stream::iter(reads)
-            .then(|read| read.map(|thread_result| thread_result.unwrap()))
+            .then(|read| {
+                read.map(|thread_result| {
+                    thread_result.unwrap_or_else(|e| {
+                        Err(Error::internal(format!("reading fragment panicked: {e}")))
+                    })
+                })
+            })
             .try_flatten()
             .boxed()
     }
