@@ -4,6 +4,7 @@
 mod blob_evacuation;
 mod construction;
 pub(crate) mod conversions;
+mod fts;
 mod index;
 mod maintenance;
 mod mutation;

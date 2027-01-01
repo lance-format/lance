@@ -20,6 +20,9 @@ import org.lance.index.Index;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
+import org.lance.index.scalar.Bm25Scorer;
+import org.lance.index.scalar.FtsCandidates;
+import org.lance.index.scalar.FtsSegmentSearchOptions;
 import org.lance.index.scalar.InvertedIndexParams;
 import org.lance.index.scalar.NGramIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
@@ -51,6 +54,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -169,8 +173,121 @@ class LanceScannerFullTextSearchTest {
         Arguments.of(null, "raw_idx"));
   }
 
+  @Test
+  void testSharedBm25BeforeLocalLimit() throws Exception {
+    List<String> leftDocs = List.of("rocket team", "planet planet", "planet team", "planet team");
+    List<String> rightDocs = Collections.nCopies(4, "rocket team guide sample");
+    List<String> allDocs = new ArrayList<>(leftDocs);
+    allDocs.addAll(rightDocs);
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset left = createNamedFtsDataset(allocator, "full", leftDocs);
+        Dataset right = createNamedFtsDataset(allocator, "full", rightDocs);
+        Dataset combined = createNamedFtsDataset(allocator, "full", allDocs)) {
+      FullTextQuery query = FullTextQuery.match("rocket planet", "doc");
+      String index = "simple_idx";
+      Bm25Scorer leftScorer = left.getBm25Scorer(index, query);
+      Bm25Scorer rightScorer = right.getBm25Scorer(index, query);
+      assertEquals(0L, rightScorer.getTokenDocs().get("planet"));
+      Bm25Scorer shared = Bm25Scorer.combine(List.of(leftScorer, rightScorer));
+      assertEquals(8, shared.getNumDocs());
+      assertEquals(24, shared.getTotalTokens());
+      assertEquals(Map.of("rocket", 5L, "planet", 3L), shared.getTokenDocs());
+
+      // Keeping just the local winner would discard the global winner.
+      FtsSegmentSearchOptions local = FtsSegmentSearchOptions.builder(1).build();
+      assertArrayEquals(new long[] {0}, left.searchFtsSegments(index, query, local).getRowIds());
+      FtsSegmentSearchOptions options =
+          FtsSegmentSearchOptions.builder(1).globalScorer(shared).build();
+      FtsCandidates best = left.searchFtsSegments(index, query, options);
+      assertArrayEquals(new long[] {1}, best.getRowIds());
+      assertTrue(
+          best.getScores()[0] > right.searchFtsSegments(index, query, options).getScores()[0]);
+
+      ScanOptions reference =
+          new ScanOptions.Builder()
+              .fullTextQuery(query, FtsQueryOptions.builder().indexName(index).build())
+              .limit(1)
+              .build();
+      try (LanceScanner scanner = combined.newScan(reference);
+          ArrowReader reader = scanner.scanBatches()) {
+        assertTrue(reader.loadNextBatch());
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        assertEquals(1, root.getVector("id").getObject(0));
+        assertEquals(best.getScores()[0], (float) root.getVector("_score").getObject(0), 1e-6f);
+      }
+    }
+  }
+
+  @Test
+  void testBm25ScorerValidation() {
+    Bm25Scorer first = new Bm25Scorer(1, 1, Map.of("rocket", 1L));
+    Bm25Scorer other = new Bm25Scorer(1, 1, Map.of("planet", 1L));
+    assertThrows(IllegalArgumentException.class, () -> Bm25Scorer.combine(List.of(first, other)));
+    assertThrows(IllegalArgumentException.class, () -> Bm25Scorer.combine(List.of()));
+    assertThrows(IllegalArgumentException.class, () -> new Bm25Scorer(2, 1, Map.of("rocket", 2L)));
+    Bm25Scorer large = new Bm25Scorer(Long.MAX_VALUE, 1, Map.of("rocket", 1L));
+    assertThrows(ArithmeticException.class, () -> Bm25Scorer.combine(List.of(first, large)));
+    assertThrows(IllegalArgumentException.class, () -> FtsSegmentSearchOptions.builder(0));
+    assertThrows(
+        NullPointerException.class, () -> FtsSegmentSearchOptions.builder(1).globalScorer(null));
+  }
+
+  @Test
+  void testFtsSegmentSearchBoundaries() throws Exception {
+    FullTextQuery query = FullTextQuery.match("hello", "doc");
+    FtsSegmentSearchOptions options = FtsSegmentSearchOptions.builder(10).build();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset ds = createNamedFtsDataset(allocator, "partial")) {
+      assertThrows(IllegalArgumentException.class, () -> ds.getBm25Scorer("raw_idx", query));
+      assertThrows(
+          IllegalArgumentException.class, () -> ds.searchFtsSegments("raw_idx", query, options));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> ds.getBm25Scorer("simple_idx", FullTextQuery.phrase("hello", "doc", 0)));
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              ds.getBm25Scorer(
+                  "simple_idx",
+                  FullTextQuery.match(
+                      "hello", "doc", 1f, Optional.of(1), 50, FullTextQuery.Operator.OR, 0)));
+      FullTextQuery missing = FullTextQuery.match("absent", "doc");
+      assertEquals(0, ds.searchFtsSegments("simple_idx", missing, options).getScores().length);
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              ds.getBm25Scorer(
+                  "simple_idx",
+                  FullTextQuery.match(
+                      "hello", "doc", 2f, Optional.of(0), 50, FullTextQuery.Operator.OR, 0)));
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              ds.getBm25Scorer(
+                  "simple_idx",
+                  FullTextQuery.match("hello", "doc", DocumentGranularity.LIST_ELEMENT)));
+      FullTextQuery both =
+          FullTextQuery.match(
+              "hello world", "doc", 1f, Optional.of(0), 50, FullTextQuery.Operator.AND, 0);
+      Bm25Scorer scorer = ds.getBm25Scorer("simple_idx", both);
+      FtsSegmentSearchOptions shared =
+          FtsSegmentSearchOptions.builder(10).globalScorer(scorer).build();
+      assertEquals(2, ds.searchFtsSegments("simple_idx", both, shared).getRowIds().length);
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              ds.searchFtsSegments("simple_idx", FullTextQuery.match("different", "doc"), shared));
+    }
+  }
+
   private static Dataset createNamedFtsDataset(BufferAllocator allocator, String coverage)
       throws Exception {
+    return createNamedFtsDataset(
+        allocator, coverage, Arrays.asList("hello world", null, "hello", "hello world"));
+  }
+
+  private static Dataset createNamedFtsDataset(
+      BufferAllocator allocator, String coverage, List<String> documents) throws Exception {
     Schema schema =
         new Schema(
             Arrays.asList(
@@ -183,7 +300,6 @@ class LanceScannerFullTextSearchTest {
       IntVector ids = (IntVector) root.getVector("id");
       VarCharVector docs = (VarCharVector) root.getVector("doc");
       VarCharVector titles = (VarCharVector) root.getVector("title");
-      List<String> documents = Arrays.asList("hello world", null, "hello", "hello world");
       for (int i = 0; i < documents.size(); i++) {
         ids.setSafe(i, i);
         if (documents.get(i) == null) {
@@ -212,7 +328,7 @@ class LanceScannerFullTextSearchTest {
               .execute();
     }
     try {
-      assertEquals(2, dataset.getFragments().size());
+      assertEquals((documents.size() + 1) / 2, dataset.getFragments().size());
       for (String tokenizer : Arrays.asList("simple", "raw")) {
         IndexParams params =
             IndexParams.builder()

@@ -35,6 +35,9 @@ import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
 import org.lance.index.PrewarmOptions;
+import org.lance.index.scalar.Bm25Scorer;
+import org.lance.index.scalar.FtsCandidates;
+import org.lance.index.scalar.FtsSegmentSearchOptions;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.RefinedVectorCandidate;
@@ -2826,6 +2829,65 @@ public class Dataset implements Closeable {
 
   private native byte[] nativeGetFtsGlobalStatistics(
       FullTextQuery query, Optional<String> indexName);
+
+  /**
+   * Collects the counts used by the native BM25 scorer for an exact row-level match on a named
+   * index. The index must cover this snapshot without flat replay. Query terms absent from the
+   * index have zero document frequency.
+   *
+   * <p>This low-level API is for trusted planners working with disjoint indexed data. For an opaque
+   * handle bound to the segment set of one index, use {@link
+   * #getFtsGlobalStatistics(FullTextQuery)}.
+   *
+   * <pre>{@code
+   * FullTextQuery query = FullTextQuery.match("rocket planet", "doc");
+   * Bm25Scorer shared = Bm25Scorer.combine(List.of(
+   *     left.getBm25Scorer("doc_idx", query), right.getBm25Scorer("doc_idx", query)));
+   * }</pre>
+   */
+  public Bm25Scorer getBm25Scorer(String indexName, FullTextQuery query) throws IOException {
+    Preconditions.checkArgument(
+        indexName != null && !indexName.isEmpty(), "indexName cannot be empty");
+    Preconditions.checkNotNull(query, "query cannot be null");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetBm25Scorer(indexName, query);
+    }
+  }
+
+  private native Bm25Scorer nativeGetBm25Scorer(String indexName, FullTextQuery query)
+      throws IOException;
+
+  /**
+   * Searches all segments of a named index, applying any shared BM25 scorer before the local
+   * candidate limit. Supports an exact, unit-boost row-level match (AND or OR) on a fully indexed
+   * text column. Incomplete index coverage fails the call. No flat scan is performed.
+   *
+   * <p>Use the same query and pinned snapshots when collecting counts and searching. The caller is
+   * responsible for matching the scoring corpus to the query and merging candidates across
+   * datasets.
+   *
+   * <pre>{@code
+   * FtsSegmentSearchOptions options =
+   *     FtsSegmentSearchOptions.builder(10).globalScorer(shared).build();
+   * FtsCandidates candidates = left.searchFtsSegments("doc_idx", query, options);
+   * }</pre>
+   */
+  public FtsCandidates searchFtsSegments(
+      String indexName, FullTextQuery query, FtsSegmentSearchOptions options) throws IOException {
+    Preconditions.checkArgument(
+        indexName != null && !indexName.isEmpty(), "indexName cannot be empty");
+    Preconditions.checkNotNull(query, "query cannot be null");
+    Preconditions.checkNotNull(options, "options cannot be null");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeSearchFtsSegments(
+          indexName, query, options.getGlobalScorer().orElse(null), options.getLimit());
+    }
+  }
+
+  private native FtsCandidates nativeSearchFtsSegments(
+      String indexName, FullTextQuery query, Bm25Scorer globalScorer, int limit) throws IOException;
 
   /**
    * Describe indices on this dataset filtered by criteria.
