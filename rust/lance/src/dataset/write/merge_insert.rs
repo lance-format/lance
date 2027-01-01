@@ -1086,7 +1086,9 @@ impl PartitionStream for RowIdValidatingPartitionStream {
 
     fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
         let row_id_col = self.row_id_col;
-        let validated = self.input.execute(self.partition, context).map(move |batch| {
+        let batch_stream =
+            stream::iter([self.input.execute(self.partition, context)]).try_flatten();
+        let validated = batch_stream.map(move |batch| {
             let batch = batch?;
             let null_count = batch.column(row_id_col).null_count();
             if null_count > 0 {
