@@ -2037,9 +2037,14 @@ commits that were never recorded in any version. These files are
 indistinguishable from files being written by an in-progress operation, so their
 <strong>age</strong> is the only evidence that no operation still owns them: by default Lance
 removes an unverifiable file only if it is at least <strong>7 days</strong> old.</p>
-<p>Cleanup will never delete the current (active) version. This means passing
-<code>older_than=timedelta(0)</code> is safe and will delete all versions except the current
-one.</p>
+<p>Cleanup will never delete the current (active) version. Passing
+<code>older_than=timedelta(0)</code> makes historical versions eligible for removal, but
+tagged versions and branch dependencies remain protected. If any tagged version
+matches the cleanup parameters, the default <code>error_if_tagged_old_versions=True</code>
+raises an exception; setting it to <code>False</code> skips those versions instead.</p>
+<p>Choose a retention window that keeps snapshots still in use by readers and
+writers. Use <code>explain_cleanup_old_versions</code> to preview the removal candidates
+without deleting files.</p>
 <p>The <code>delete_unverified</code> flag enables a more aggressive strategy that will also
 delete unverified files regardless of their age:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-78-1"><a id="__codelineno-78-1" name="__codelineno-78-1" href="#__codelineno-78-1"></a><span class="n">dataset</span><span class="o">.</span><span class="n">cleanup_old_versions</span><span class="p">(</span>
