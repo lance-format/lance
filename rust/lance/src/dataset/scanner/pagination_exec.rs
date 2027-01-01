@@ -1743,6 +1743,9 @@ impl Scanner {
                     ));
                 }
                 let mut fts_fp = Vec::new();
+                // The cursor stores the last score. Even a rounding change can move
+                // a hit across that boundary, so bind the scoring rule to the query.
+                encode_len_bytes(&mut fts_fp, b"bm25_v2");
                 encode_fts_query_canonical(&resolved.query, &mut fts_fp);
                 (Some(resolved), Some(fts_fp))
             }
@@ -3285,7 +3288,7 @@ mod tests {
     use futures::TryStreamExt;
     use lance_index::IndexType;
     use lance_index::optimize::OptimizeOptions;
-    use lance_index::scalar::ScalarIndexParams;
+    use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
     use rstest::rstest;
 
     use super::*;
@@ -3696,6 +3699,45 @@ mod tests {
             err,
             MetadataExecutionError::Pagination(PaginationError::QueryMismatch { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn fts_page_boundary_depends_on_scoring() {
+        let ds = write_multi_fragment_dataset("memory://", false).await;
+        let mut scan = ds.scan();
+        let query = FullTextSearchQuery::new("payload".to_owned())
+            .with_column("payload".to_owned())
+            .unwrap();
+        let page = PageRequest::new(NonZeroUsize::new(1).unwrap());
+        scan.full_text_search(query.clone())
+            .unwrap()
+            .paginate(page.clone());
+
+        // The old FTS component encoded only the resolved query.
+        let resolved = scan.resolve_full_text_search_query(&query).await.unwrap();
+        let mut unversioned = Vec::new();
+        encode_fts_query_canonical(&resolved.query, &mut unversioned);
+        let previous = scan.pagination_query_fingerprint(
+            "fts_search_after",
+            &page,
+            None,
+            None,
+            Some(&unversioned),
+            None,
+        );
+        let token = scan
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap()
+            .finish()
+            .await
+            .unwrap()
+            .next_page_token
+            .unwrap();
+        assert_ne!(
+            decode_page_token(&token).unwrap().unwrap().query_fp,
+            previous
+        );
     }
 
     #[tokio::test]
