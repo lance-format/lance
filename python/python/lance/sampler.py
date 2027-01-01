@@ -1245,6 +1245,8 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         with_row_id: Optional[bool] = None,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
         if filter is not None and not self._even_batches:
             raise ValueError(
                 "even_batches=False is not supported with a filter, "
