@@ -406,7 +406,8 @@ clearing any dynamic fragment flag.
   inputs with duplicate or out-of-order fragment IDs (since LSM orders by
   ascending `fragment_id`). An upgrade commit must record a fresh `Transaction`
   (never reusing the parent version's transaction UUID, operation, or
-  transaction file reference).
+  transaction file reference). Its operation is a `CompositeOperation` with no
+  actions, which other commits treat as a no-op.
 - **Metadata preserved across versions**: Once a table uses Manifest LSM, all
   subsequent commits (`Overwrite`, `Restore`, `ResetTable`) stay in Manifest LSM
   and preserve `max_fragment_id`, `next_row_id`, `max_allocated_field_id`,
@@ -467,11 +468,14 @@ Two `FragmentReuseIndexDetails` paths require explicit clone handling:
 
 Garbage collection traces every retained version, branch, tag, detached
 version, and shared clone base to mark all reachable `_meta/` objects and
-standard table objects (`(resolved_base, relative_path)`). Unreferenced `_meta/`
-objects under the current root follow the standard `data/` grace window.
-Cleanup must never delete objects with an external `resolved_base`, must abort
-on any traversal error, and must never delete inherited objects when rolling back
-a failed commit.
+standard table objects (`(resolved_base, relative_path)`). As with data files, it
+doesn't find shallow clones at other URIs, so the source version has to stay
+retained while one uses it (see
+[Shallow clones and cleanup](../../guide/tags_and_branches.md#shallow-clones-and-cleanup)).
+Unreferenced `_meta/` objects under the current root follow the standard `data/`
+grace window. Cleanup must never delete objects with an external
+`resolved_base`, must abort on any traversal error, and must never delete
+inherited objects when rolling back a failed commit.
 
 ---
 

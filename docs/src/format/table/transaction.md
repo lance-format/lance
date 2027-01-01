@@ -655,6 +655,23 @@ An UpdateBases operation only modifies the base paths. As a result, it only conf
 UpdateBases operations and even then only conflicts if the two operations have base paths with the
 same id, name, or path.
 
+### CompactMetadata
+
+Reorganizes the metadata of a [Manifest LSM](manifest_lsm.md) table without changing its contents.
+
+<details>
+<summary>CompactMetadata protobuf message</summary>
+
+```protobuf
+%%% proto.message.CompactMetadata %%%
+```
+
+</details>
+
+#### CompactMetadata Compatibility
+
+See [Metadata compaction](manifest_lsm.md#metadata-compaction) for its conflict rules.
+
 ## Action-Based Transactions (Transaction V2)
 
 !!! note "Readers before v14.0.0 fail on a `CompositeOperation`"
