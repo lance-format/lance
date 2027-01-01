@@ -76,6 +76,8 @@ mod blocking_list_tests;
 
 pub(crate) use error_context::{file_context, with_file_context};
 pub use read_estimate::{ReadEstimate, ReadEstimates};
+#[doc(hidden)]
+pub use single_get::SingleGetPartitionLayoutStats;
 
 /// Default chunk size for reading large pages (8MiB)
 /// Pages larger than this will be split into multiple chunks during read
@@ -3997,6 +3999,46 @@ impl FileReader {
 
     pub fn version(&self) -> ConcreteFileVersion {
         self.metadata.version
+    }
+
+    /// Evaluates partition-level single-GET coalescing and physical
+    /// fragmentation of `run_columns` using this reader's live options,
+    /// scheduler capabilities, and `single_get` eligibility rules.
+    #[doc(hidden)]
+    pub fn single_get_partition_layout_stats(
+        &self,
+        partition_offsets: &[usize],
+        partition_lengths: &[u32],
+        sub_projections: &[&[usize]],
+        run_columns: &[usize],
+        run_gap: u64,
+    ) -> Option<SingleGetPartitionLayoutStats> {
+        if !matches!(
+            self.version(),
+            ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+        ) || !single_get::single_get_range_enabled()
+            || self.core.scheduler.has_payload_read_budget()
+        {
+            return None;
+        }
+        let max_span = single_get::max_span_bytes(
+            self.core.scheduler.supports_whole_page_reads(),
+            self.core.options.read_chunk_size,
+            self.core.scheduler.max_iop_size(),
+        );
+        single_get::evaluate_partition_layout(
+            &self.metadata.file_schema,
+            &self.metadata.column_infos,
+            self.metadata.num_rows,
+            self.metadata.file_size(),
+            partition_offsets,
+            partition_lengths,
+            sub_projections,
+            run_columns,
+            run_gap,
+            max_span,
+            single_get::SINGLE_GET_MAX_WASTE_BYTES,
+        )
     }
 
     /// Release any raw global buffers retained from the initial tail read on
