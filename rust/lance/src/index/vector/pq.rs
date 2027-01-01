@@ -410,8 +410,9 @@ impl VectorIndex for PQIndex {
                 )?)
             } else {
                 let indices = sort_to_indices(&distances, None, None)?;
-                let mut dists = Vec::with_capacity(limit);
-                let mut ids = Vec::with_capacity(limit);
+                let capacity = limit.min(distances.len());
+                let mut dists = Vec::with_capacity(capacity);
+                let mut ids = Vec::with_capacity(capacity);
                 for idx in indices.values().iter() {
                     let dist = distances.value(*idx as usize);
                     let id = row_ids.value(*idx as usize);

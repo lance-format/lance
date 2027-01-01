@@ -443,8 +443,9 @@ pub fn top_k_documents(
         .filter(|(_, range)| !range.is_empty())
         .map(|(token, range)| Reverse((token_scores[token].row_ids[range.start], token)))
         .collect::<BinaryHeap<_>>();
-    // Min-heap holding the best k candidates seen so far.
-    let mut top = BinaryHeap::with_capacity(k + 1);
+    // Min-heap holding the best k candidates seen so far. It grows on demand:
+    // k can be far larger than the number of rows.
+    let mut top = BinaryHeap::new();
 
     while let Some(&Reverse((row_id, _))) = frontier.peek() {
         // Tokens pop in ascending order, so the tokens skipped since the last
@@ -908,7 +909,8 @@ impl PartitionedStrides {
             BUCKET_WIDTH
         ];
         let mut touched: Vec<u16> = Vec::with_capacity(1024);
-        let mut top: BinaryHeap<Reverse<Candidate>> = BinaryHeap::with_capacity(k + 1);
+        // Grows on demand: k can be far larger than the number of rows.
+        let mut top: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
 
         for bidx in start_b..end_b {
             let base_id = self.bucket_keys[bidx] << BUCKET_BITS;
@@ -1185,6 +1187,7 @@ mod tests {
     #[case::exactly_k(30)]
     #[case::truncated(5)]
     #[case::one(1)]
+    #[case::unbounded(usize::MAX)]
     fn test_top_k_documents_matches_brute_force(#[case] k: usize) {
         let strides = sample_strides();
         let missing = [1.0, 2.0, 0.0, 3.0];
@@ -1359,6 +1362,8 @@ mod tests {
         let missing = vec![0.0_f32; 3];
         let expected = sorted_merge_oracle(&strides, &missing, |_| true, 2);
         assert_eq!(expected[0].0, 2); // row 2 wins under left-to-right f32 fold
+        let every_row = sorted_merge_oracle(&strides, &missing, |_| true, usize::MAX);
+        assert_eq!(every_row.len(), 8);
 
         let PartitionPlan::Partitioned(plan) = PartitionedStrides::plan(strides, missing).unwrap()
         else {
@@ -1366,6 +1371,8 @@ mod tests {
         };
         let actual = plan.reduce_buckets(0..plan.num_buckets(), |_| true, 2);
         assert_bit_exact(&actual, &expected, "order_sensitive_f32");
+        let actual = plan.reduce_buckets(0..plan.num_buckets(), |_| true, usize::MAX);
+        assert_bit_exact(&actual, &every_row, "k_beyond_rows");
 
         // 32-token non-cancellation + exclusive DistanceRange upper bound on row 8.
         let num_tokens = 32usize;
