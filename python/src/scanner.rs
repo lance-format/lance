@@ -737,13 +737,14 @@ impl PyFullTextQuery {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (query, column, slop, document_granularity=None, allow_text_fallback=false))]
+    #[pyo3(signature = (query, column, slop, document_granularity=None, allow_text_fallback=false, json_path=None))]
     fn phrase_query(
         query: String,
         column: String,
         slop: u32,
         document_granularity: Option<&str>,
         allow_text_fallback: bool,
+        json_path: Option<&str>,
     ) -> PyResult<Self> {
         let mut query = PhraseQuery::new(query)
             .with_column(Some(column))
@@ -754,6 +755,9 @@ impl PyFullTextQuery {
                 DocumentGranularity::try_from(document_granularity)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?,
             );
+        }
+        if let Some(json_path) = json_path {
+            query = query.with_json_path(json_path).infer_error()?;
         }
         Ok(Self {
             inner: query.into(),

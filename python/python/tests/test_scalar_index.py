@@ -11543,6 +11543,43 @@ def test_json_inverted_match_query_reserved_characters(
         assert sorted(legacy["id"].to_pylist()) == [0, 3]
 
 
+def test_json_inverted_phrase_query_json_path(tmp_path):
+    documents = [
+        {"a,b": "red fox", "title": "red fox;"},
+        {"a,b": "fox red"},
+        {"other": "red fox"},
+        {"a,b": "red swift fox"},
+    ]
+    table = pa.table(
+        {
+            "id": pa.array(range(len(documents)), pa.int32()),
+            "doc": pa.array([json.dumps(doc) for doc in documents], pa.json_()),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_scalar_index(
+        "doc", "INVERTED", base_tokenizer="simple", with_position=True
+    )
+
+    def ids(query):
+        result = dataset.to_table(columns=["id"], full_text_query=query)
+        return sorted(result["id"].to_pylist())
+
+    assert ids(PhraseQuery("red fox", "doc", json_path="a,b")) == [0]
+    assert ids(PhraseQuery("red fox", "doc", json_path="a,b", slop=1)) == [0, 3]
+    assert ids(PhraseQuery("red fox;", "doc", json_path="title")) == [0]
+    assert ids(PhraseQuery("title,str,red fox", "doc")) == [0]
+
+
+@pytest.mark.parametrize("column", ["text", "missing"])
+def test_json_phrase_path_requires_json_column(tmp_path, column):
+    dataset = lance.write_dataset(pa.table({"text": ["x;y", None]}), tmp_path)
+    query = PhraseQuery("x y", column, json_path="a,b")
+    with pytest.raises(ValueError, match="json_path") as error:
+        dataset.to_table(full_text_query=query)
+    assert column in str(error.value)
+
+
 @pytest.mark.parametrize(
     "options", [{"fuzziness": 1}, {"fuzziness": None}, {"prefix_length": 1}]
 )

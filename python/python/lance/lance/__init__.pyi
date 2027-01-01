@@ -1598,6 +1598,7 @@ class PyFullTextQuery:
         slop: int,
         document_granularity: Optional[str] = None,
         allow_text_fallback: bool = False,
+        json_path: Optional[str] = None,
     ) -> PyFullTextQuery: ...
     @staticmethod
     def boost_query(

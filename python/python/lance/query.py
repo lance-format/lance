@@ -329,6 +329,7 @@ class PhraseQuery(FullTextQuery):
         slop: int = 0,
         document_granularity: Optional[DocumentGranularity] = None,
         allow_text_fallback: bool = False,
+        json_path: Optional[str] = None,
     ):
         """
         Phrase query for full-text search.
@@ -353,6 +354,17 @@ class PhraseQuery(FullTextQuery):
             slower. It has no effect on an index with positions. A phrase inside
             a Boolean or Boost query always needs positions, and so do
             list-element documents and the ngram and JSON tokenizers.
+        json_path : str, optional
+            JSON field path to search. When set, ``query`` is literal string
+            content, so commas and semicolons do not need triplet escaping.
+            Use an empty path for a root JSON string. Requires a whole-column
+            JSON ``INVERTED`` index with positions.
+
+        Examples
+        --------
+        Search a JSON key containing a comma for consecutive words:
+
+        >>> query = PhraseQuery("red fox", "document", json_path="a,b")
         """
         self._inner = PyFullTextQuery.phrase_query(
             query,
@@ -362,6 +374,7 @@ class PhraseQuery(FullTextQuery):
                 document_granularity.value if document_granularity is not None else None
             ),
             allow_text_fallback=allow_text_fallback,
+            json_path=json_path,
         )
 
     def query_type(self) -> FullTextQueryType:
