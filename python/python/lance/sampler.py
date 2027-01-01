@@ -971,8 +971,9 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     other ranks wait until the process group times out. Set
     ``even_batches=False`` to keep only complete groups of ``world_size``
     batches, so every rank yields the same number of batches. Each epoch then
-    drops at most ``world_size - 1`` trailing batches. This option does not
-    support filtered reads.
+    drops at most ``world_size - 1`` trailing batches. With a filter the tail
+    is at most one batch per rank: every rank scans the whole filtered stream,
+    so it can drop its trailing batch without cross-rank coordination.
 
     Examples
     --------
@@ -1037,6 +1038,16 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             even_batches=even_batches,
         )
 
+    def _even_batch_count(self, match_count: int, batch_size: int) -> int:
+        """Batches every rank keeps from a filtered stream of ``match_count`` rows.
+
+        Each rank receives every ``world_size``th matching row, so the last rank
+        receives ``match_count // world_size`` rows and every other rank at most
+        one more. Ranks therefore differ by at most one trailing batch.
+        """
+        min_rows = match_count // self._world_size
+        return -(-min_rows // batch_size)
+
     # Performs a filtered scan of the dataset and then throws away all but the Nth
     # rows (where N is the world size)
     def _shard_scan(
@@ -1048,6 +1059,13 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         filter: str,
         with_row_id: Optional[bool],
     ) -> Generator[pa.RecordBatch, None, None]:
+        # Every rank scans the whole filtered stream, so its total is the same
+        # without a collective. With even_batches=False, hold back the last
+        # candidate batch until that total decides how many each rank keeps.
+        equal_steps = not self._even_batches
+        match_count = 0
+        emitted = 0
+        pending = None
         accumulated_batches = []
         rows_accumulated = 0
         rows_to_skip = self._rank
@@ -1059,6 +1077,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             scan_in_order=True,
             with_row_id=with_row_id,
         ).to_batches():
+            match_count += batch.num_rows
             if rows_to_skip >= batch.num_rows:
                 # This batch ends before this rank's next row.
                 rows_to_skip -= batch.num_rows
@@ -1088,7 +1107,13 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
                 while big_batch.num_rows >= batch_size:
                     next_batch = big_batch.slice(0, batch_size)
                     big_batch = big_batch.slice(batch_size)
-                    yield next_batch
+                    if equal_steps:
+                        if pending is not None:
+                            yield pending
+                            emitted += 1
+                        pending = next_batch
+                    else:
+                        yield next_batch
                 rows_accumulated = big_batch.num_rows
                 if big_batch.num_rows > 0:
                     accumulated_batches.append(big_batch)
@@ -1100,7 +1125,18 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
                 .combine_chunks()
                 .to_batches()[0]
             )
-            yield last_batch
+            if equal_steps:
+                if pending is not None:
+                    yield pending
+                    emitted += 1
+                pending = last_batch
+            else:
+                yield last_batch
+        if equal_steps and pending is not None:
+            # The last rank fixes the number of batches; drop the trailing
+            # batch on the ranks that would otherwise run one step longer.
+            if emitted < self._even_batch_count(match_count, batch_size):
+                yield pending
 
     def _sample_filtered(
         self,
@@ -1158,6 +1194,15 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             batch_readahead=batch_readahead,
             include_deleted_rows=False,
         )["_rowid"].to_numpy()
+        if not self._even_batches:
+            # All ranks materialize the same IDs, so the same trailing rows are
+            # dropped before shuffling and every rank gets the same batch count.
+            kept_rows = (
+                self._even_batch_count(len(row_ids), batch_size)
+                * batch_size
+                * self._world_size
+            )
+            row_ids = row_ids[:kept_rows]
         if self._randomize:
             # NumPy requires a non-negative seed, including for negative epochs.
             rng = np.random.default_rng((int(self._seed) + self._epoch) % (1 << 64))
@@ -1245,11 +1290,6 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         with_row_id: Optional[bool] = None,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
-        if filter is not None and not self._even_batches:
-            raise ValueError(
-                "even_batches=False is not supported with a filter, "
-                f"got filter={filter!r}"
-            )
         if filter is not None and not self._materialize_row_ids:
             return self._sample_filtered(
                 dataset, batch_size, columns, batch_readahead, filter, with_row_id

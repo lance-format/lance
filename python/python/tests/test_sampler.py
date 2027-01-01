@@ -436,11 +436,119 @@ def test_sharded_batch_sampler_even_batches_false(
     assert sorted(ids) == list(range(kept_rows))
 
 
-def test_sharded_batch_sampler_even_batches_false_rejects_filter(tmp_path: Path):
+def _filtered_rank_batches(ds, world_size, batch_size, *, filter, **kwargs):
+    per_rank = []
+    for rank in range(world_size):
+        sampler = ShardedBatchSampler(rank, world_size, **kwargs)
+        batches = sampler(ds, columns=["id"], batch_size=batch_size, filter=filter)
+        per_rank.append([batch["id"].to_pylist() for batch in batches])
+    return per_rank
+
+
+def test_sharded_batch_sampler_even_batches_false_accepts_filter(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"id": range(10)}), tmp_path / "data.lance")
-    sampler = ShardedBatchSampler(0, 2, even_batches=False)
-    with pytest.raises(ValueError, match="even_batches=False.*filter"):
-        sampler(ds, batch_size=2, filter="id >= 0")
+    per_rank = _filtered_rank_batches(ds, 2, 2, filter="id >= 0", even_batches=False)
+    assert [len(batches) for batches in per_rank] == [3, 3]
+
+
+@pytest.mark.parametrize("randomize", [False, True])
+@pytest.mark.parametrize("materialize_row_ids", [False, True])
+@pytest.mark.parametrize(
+    "match_count, batch_size, world_size",
+    [(25, 4, 3), (24, 4, 3), (26, 4, 3), (27, 4, 3), (10, 2, 2)],
+)
+def test_sharded_batch_sampler_even_batches_false_filtered(
+    tmp_path: Path, match_count, batch_size, world_size, randomize, materialize_row_ids
+):
+    # Rows outside the filter must not influence the coordination.
+    ds = lance.write_dataset(
+        pa.table({"id": range(match_count + 5)}),
+        tmp_path / "data.lance",
+        max_rows_per_file=8,
+    )
+    filt = f"id < {match_count}"
+    kwargs = dict(randomize=randomize, seed=7, materialize_row_ids=materialize_row_ids)
+    control = _filtered_rank_batches(ds, world_size, batch_size, filter=filt, **kwargs)
+    per_rank = _filtered_rank_batches(
+        ds, world_size, batch_size, filter=filt, even_batches=False, **kwargs
+    )
+    # The last rank receives match_count // world_size rows; every other rank at
+    # most one more, so keeping that many batches gives every rank equal steps.
+    expected = -(-(match_count // world_size) // batch_size)
+    assert [len(batches) for batches in per_rank] == [expected] * world_size
+    if match_count in (25, 26):
+        # Contrastive control: the default path leaves one rank with an extra
+        # batch, which stops its DDP collectives.
+        assert len({len(batches) for batches in control}) > 1
+    ids = [i for batches in per_rank for batch in batches for i in batch]
+    assert len(ids) == len(set(ids))
+    assert set(ids) <= set(range(match_count))
+    assert all(len(batch) <= batch_size for batches in per_rank for batch in batches)
+
+
+@pytest.mark.parametrize("materialize_row_ids", [False, True])
+@pytest.mark.parametrize("filt", ["id < 2", "id > 100"])
+def test_sharded_batch_sampler_even_batches_false_filtered_empty_ranks(
+    tmp_path: Path, filt, materialize_row_ids
+):
+    ds = lance.write_dataset(pa.table({"id": range(20)}), tmp_path / "data.lance")
+    per_rank = _filtered_rank_batches(
+        ds,
+        3,
+        4,
+        filter=filt,
+        even_batches=False,
+        materialize_row_ids=materialize_row_ids,
+    )
+    assert [len(batches) for batches in per_rank] == [0, 0, 0]
+
+
+@pytest.mark.parametrize("materialize_row_ids", [False, True])
+def test_sharded_batch_sampler_even_batches_false_filtered_seeded_order(
+    tmp_path: Path, materialize_row_ids
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(60)}), tmp_path / "data.lance", max_rows_per_file=8
+    )
+
+    def collect(epoch, randomize):
+        sampler = ShardedBatchSampler(
+            0,
+            3,
+            randomize=randomize,
+            seed=11,
+            materialize_row_ids=materialize_row_ids,
+            even_batches=False,
+        )
+        sampler.set_epoch(epoch)
+        batches = sampler(ds, columns=["id"], batch_size=4, filter="id < 55")
+        return [i for batch in batches for i in batch["id"].to_pylist()]
+
+    assert collect(0, True) == collect(0, True)
+    assert collect(0, True) != collect(1, True)
+    assert collect(0, False) == collect(1, False)
+
+
+@pytest.mark.parametrize("materialize_row_ids", [False, True])
+@pytest.mark.parametrize("limit, expected", [(25, 2), (12, 1)])
+def test_sharded_batch_sampler_even_batches_false_filtered_saved_limit(
+    tmp_path: Path, limit, expected, materialize_row_ids
+):
+    # A saved limit shapes the filtered stream, so coordination must use the
+    # scanned match count rather than a raw dataset count that ignores it.
+    lance.write_dataset(
+        pa.table({"id": range(30)}), tmp_path / "data.lance", max_rows_per_file=6
+    )
+    view = lance.dataset(tmp_path / "data.lance", default_scan_options={"limit": limit})
+    per_rank = _filtered_rank_batches(
+        view,
+        3,
+        4,
+        filter="id < 25",
+        even_batches=False,
+        materialize_row_ids=materialize_row_ids,
+    )
+    assert [len(batches) for batches in per_rank] == [expected] * 3
 
 
 @pytest.mark.parametrize("world_size", [3, 4])
