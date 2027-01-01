@@ -435,6 +435,30 @@ message FragmentDeltaAction {
     DeletionFile deletion_file = 1;
   }
 
+  // Replace files[position], or append when position equals the file count.
+  message FileAtPosition {
+    // Zero-based index in the fragment's ordered file list.
+    uint32 position = 1;
+    // Required complete descriptor, including file_size_bytes.
+    DataFile file = 2;
+  }
+
+  // Appends and in-place changes to files of a live fragment.
+  message PatchDataFiles {
+    // Nonempty, in strictly increasing position order.
+    repeated FileAtPosition files = 1;
+    // Absent preserves the deletion descriptor. Present replaces or clears it.
+    ReplaceDeletionFile deletion = 2;
+
+    // Absent preserves the fragment's last-updated versions.
+    oneof last_updated_at_version_sequence {
+      // Serialized row versions, as in DataFragment.
+      bytes inline_last_updated_at_versions = 3;
+      // Hidden column with field id -5, subject to the same feature flag as DataFragment.
+      RowLineageColumn column_last_updated_at_versions = 4;
+    }
+  }
+
   // Removes an existing live fragment.
   message RemoveFragment {}
 
@@ -446,6 +470,8 @@ message FragmentDeltaAction {
     ReplaceDeletionFile replace_deletion_file = 4;
     // Removal of an existing fragment.
     RemoveFragment remove_fragment = 5;
+    // Positional changes to files of an existing fragment.
+    PatchDataFiles patch_data_files = 6;
   }
 }
 

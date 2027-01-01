@@ -188,7 +188,7 @@ A reader opening version 44 still resolves that version directly from version
   `Manifest.fragments` empty and `Manifest.index_section` absent.
 - **Unknown fields**: Manifest LSM wrapper messages in
   `protos/manifest_lsm.proto` must have a recognized `oneof` arm and no
-  unknown fields. Embedded `DataFragment`, `DeletionFile`, `DataOverlayFile`,
+  unknown fields. Embedded `DataFragment`, `DataFile`, `DeletionFile`, `DataOverlayFile`,
   and `IndexMetadata` payloads remain exempt from unknown-field rejection and
   follow standard `Manifest` feature-flag rules (preserving writer-only flags
   such as `FLAG_OBJECT_METADATA` and `FLAG_INDEX_MINOR_VERSIONS`).
@@ -227,9 +227,8 @@ superblock (if external) and binary searches `l2_leaves` (or `l2_packs` for
 indices) to fetch only the matching L2 leaf and pack footer. It then inspects
 covering L1 and L0 delta packs (skipping fragment delta packs whose Roaring
 filter excludes the target ID) and replays L2 -> L1 -> L0. Full scans merge
-sorted keys across L2, L1, and sorted L0 actions. Because `replace_deletion_file`
-omits data files, resolving a fragment touched by it still reads the base
-`DataFragment` from an earlier layer.
+sorted keys across L2, L1, and sorted L0 actions. Both `replace_deletion_file` and
+`patch_data_files` require a live `DataFragment` from an earlier layer.
 
 ### Row counts and offsets
 
@@ -276,7 +275,7 @@ To compute the live set of a version, a reader starts at `materialized_seq`
 and applies `fragment_l0_tail` oldest to newest:
 
 - **Inline entries**: insert `upsert_fragment` IDs, remove `remove_fragment` IDs,
-  and ignore `replace_deletion_file`.
+  and ignore `replace_deletion_file` and `patch_data_files`.
 - **Spilled entries**: check the counts on `FragmentDeltaPackRef` first. Two
   common cases don't need the pack footer:
     - **Changes to existing fragments only** (`added_fragments == 0` and
@@ -500,9 +499,32 @@ and validators.
 |---|---|---|
 | `FragmentDeltaAction.upsert_fragment` | `upsert_fragment.id == fragment_id`, known counts | Install or replace full `DataFragment`. |
 | `FragmentDeltaAction.replace_deletion_file` | Live fragment exists at `fragment_id` | Replace or clear `deletion_file`, preserving other fields. |
+| `FragmentDeltaAction.patch_data_files` | Live fragment exists at `fragment_id` | Apply positional file changes and any last-updated version or deletion change, preserving other fields. |
 | `FragmentDeltaAction.remove_fragment` | Live fragment exists at `fragment_id` | Remove live fragment. |
 | `IndexDeltaAction.upsert_index_metadata` | Matches `index_key`, unique live UUID | Install or replace `IndexMetadata`. |
 | `IndexDeltaAction.remove_index` | Live segment exists at `index_key` | Remove index segment. |
+
+A writer may use `patch_data_files` for one or more in-place changes and
+appends. Include every changed or appended file, omitting unchanged files.
+Removing a file or moving an existing file (identified by base and path) to
+another position requires `upsert_fragment`. Apply the nonempty `files` list
+in strictly increasing zero-based position order. Each entry must carry a
+complete `DataFile` with known size. Replace the file at that position, append
+at the current length, and reject gaps.
+
+Include `last_updated_at_version_sequence` only when it changes. It replaces
+the entire sequence with the same inline bytes or hidden-column marker and
+feature flag rules as `DataFragment`. Absence preserves the prior sequence.
+Clearing the sequence or changing other fragment metadata requires a full
+upsert. An absent `deletion` preserves the deletion descriptor. A present one
+applies `replace_deletion_file`, including clearing the descriptor when its
+`deletion_file` is absent.
+
+During compaction, independently retain the latest file per position, the
+latest explicit last-updated sequence and the latest explicit deletion
+change. Fold these into a preceding upsert. A subsequent upsert or removal
+supersedes them. A patch following a removal without an intervening upsert
+is invalid.
 
 `FragmentDeltaAction.visible_rows_delta` records exact `after_visible_rows -
 before_visible_rows` (treating absent as `0`) and must match recomputation
@@ -634,8 +656,8 @@ wire-format messages with no length prefix or extra compression:
   are `null` and `upsert_fragment` keeps `files`/`overlays` inline in
   `action_pb`; when `dictionary_length > 0`, `upsert_fragment` sets non-null
   `upsert_files`/`upsert_overlays` (`[]` if empty) and leaves `files`/`overlays`
-  empty in `action_pb`. `replace_deletion_file` and `remove_fragment` always
-  set both to `null`.
+  empty in `action_pb`. All other actions set both to `null` and keep their
+  entire payload in `action_pb`.
 - **`index_base` / `index_delta`**: `index_metadata_pb` / `action_pb` match
   `index_key`.
 
@@ -644,9 +666,6 @@ wire-format messages with no length prefix or extra compression:
 - **Superblock scaling**: `l2_leaves` scales linearly with L2 fragment leaves
   (~32 B/leaf, ~8 KB for 65,536 fragments at 256/leaf) so lookups avoid reading
   intermediate nodes, at the cost of rewriting the superblock on L2 compaction.
-- **Minimal delta actions**: `FragmentDeltaAction` omits `add_data_file` /
-  `replace_data_file` variants, writing a full `DataFragment` on column-append
-  or file-replacement commits to keep compaction simple.
 - **Deferred extensions & writer policies**: Wide-schema externalization,
   transaction receipt indexing, inline thresholds, pack sizes, and compaction
   schedules are outside Manifest LSM v1.

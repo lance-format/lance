@@ -1253,7 +1253,7 @@ pub struct FragmentDeltaAction {
     #[prost(sint64, tag = "2")]
     pub visible_rows_delta: i64,
     /// Exactly one action variant must be set.
-    #[prost(oneof = "fragment_delta_action::Action", tags = "3, 4, 5")]
+    #[prost(oneof = "fragment_delta_action::Action", tags = "3, 4, 5, 6")]
     pub action: ::core::option::Option<fragment_delta_action::Action>,
 }
 /// Nested message and enum types in `FragmentDeltaAction`.
@@ -1273,6 +1273,66 @@ pub mod fragment_delta_action {
         }
         fn type_url() -> ::prost::alloc::string::String {
             "/lance.table.FragmentDeltaAction.ReplaceDeletionFile".into()
+        }
+    }
+    /// Replace files\[position\], or append when position equals the file count.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct FileAtPosition {
+        /// Zero-based index in the fragment's ordered file list.
+        #[prost(uint32, tag = "1")]
+        pub position: u32,
+        /// Required complete descriptor, including file_size_bytes.
+        #[prost(message, optional, tag = "2")]
+        pub file: ::core::option::Option<super::DataFile>,
+    }
+    impl ::prost::Name for FileAtPosition {
+        const NAME: &'static str = "FileAtPosition";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.FragmentDeltaAction.FileAtPosition".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.FragmentDeltaAction.FileAtPosition".into()
+        }
+    }
+    /// Appends and in-place changes to files of a live fragment.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PatchDataFiles {
+        /// Nonempty, in strictly increasing position order.
+        #[prost(message, repeated, tag = "1")]
+        pub files: ::prost::alloc::vec::Vec<FileAtPosition>,
+        /// Absent preserves the deletion descriptor. Present replaces or clears it.
+        #[prost(message, optional, tag = "2")]
+        pub deletion: ::core::option::Option<ReplaceDeletionFile>,
+        /// Absent preserves the fragment's last-updated versions.
+        #[prost(
+            oneof = "patch_data_files::LastUpdatedAtVersionSequence",
+            tags = "3, 4"
+        )]
+        pub last_updated_at_version_sequence:
+            ::core::option::Option<patch_data_files::LastUpdatedAtVersionSequence>,
+    }
+    /// Nested message and enum types in `PatchDataFiles`.
+    pub mod patch_data_files {
+        /// Absent preserves the fragment's last-updated versions.
+        #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+        pub enum LastUpdatedAtVersionSequence {
+            /// Serialized row versions, as in DataFragment.
+            #[prost(bytes, tag = "3")]
+            InlineLastUpdatedAtVersions(::prost::alloc::vec::Vec<u8>),
+            /// Hidden column with field id -5, subject to the same feature flag as DataFragment.
+            #[prost(message, tag = "4")]
+            ColumnLastUpdatedAtVersions(super::super::RowLineageColumn),
+        }
+    }
+    impl ::prost::Name for PatchDataFiles {
+        const NAME: &'static str = "PatchDataFiles";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.FragmentDeltaAction.PatchDataFiles".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.FragmentDeltaAction.PatchDataFiles".into()
         }
     }
     /// Removes an existing live fragment.
@@ -1300,6 +1360,9 @@ pub mod fragment_delta_action {
         /// Removal of an existing fragment.
         #[prost(message, tag = "5")]
         RemoveFragment(RemoveFragment),
+        /// Positional changes to files of an existing fragment.
+        #[prost(message, tag = "6")]
+        PatchDataFiles(PatchDataFiles),
     }
 }
 impl ::prost::Name for FragmentDeltaAction {
