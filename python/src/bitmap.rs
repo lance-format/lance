@@ -11,7 +11,7 @@ use arrow_schema::DataType;
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyRange, PyRangeMethods};
 use pyo3::{IntoPyObjectExt, intern};
 use roaring::RoaringBitmap;
 
@@ -183,6 +183,24 @@ impl PyBitmap {
         };
         if let Ok(existing) = values.extract::<Self>() {
             return Ok(existing);
+        }
+        if let Ok(range) = values.cast::<PyRange>()
+            && matches!(range.step(), Ok(1))
+            && let (Ok(start), Ok(stop)) = (range.start(), range.stop())
+        {
+            if start >= stop {
+                return Ok(Self::default());
+            }
+            // The exclusive stop can be one past u32::MAX. For out-of-domain
+            // values, let the iterable path report the first offending item.
+            if let (Ok(first), Ok(last)) = (u32::try_from(start), u32::try_from(stop - 1)) {
+                let mut bitmap = RoaringBitmap::new();
+                bitmap.insert_range(first..=last);
+                // Iterable construction leaves array or bitmap containers. Retain
+                // those for efficient scattered point updates after construction.
+                bitmap.remove_run_compression();
+                return Ok(Self::new(bitmap));
+            }
         }
         // A pyarrow `Array` supports the `__arrow_c_array__` Arrow C Data
         // Interface export directly; a `ChunkedArray` doesn't (it only
@@ -375,31 +393,46 @@ impl PyBitmap {
 
     /// Add all values from an iterable, cloning the underlying bitmap first
     /// if it is shared with another `Bitmap`.
-    fn update(&mut self, values: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn update(mut slf: PyRefMut<'_, Self>, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        // Extracting the receiver as an operand would borrow it a second time.
+        if slf.as_ptr() == values.as_ptr() {
+            return Ok(());
+        }
         let other = required_operand(values)?;
-        *Arc::make_mut(&mut self.0) |= &*other;
+        *Arc::make_mut(&mut slf.0) |= &*other;
         Ok(())
     }
 
-    fn __ior__(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.update(other)
+    fn __ior__(slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        Self::update(slf, other)
     }
 
-    fn __iand__(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __iand__(mut slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        if slf.as_ptr() == other.as_ptr() {
+            return Ok(());
+        }
         let other = required_operand(other)?;
-        *Arc::make_mut(&mut self.0) &= &*other;
+        *Arc::make_mut(&mut slf.0) &= &*other;
         Ok(())
     }
 
-    fn __isub__(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __isub__(mut slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        if slf.as_ptr() == other.as_ptr() {
+            slf.0 = Arc::default();
+            return Ok(());
+        }
         let other = required_operand(other)?;
-        *Arc::make_mut(&mut self.0) -= &*other;
+        *Arc::make_mut(&mut slf.0) -= &*other;
         Ok(())
     }
 
-    fn __ixor__(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __ixor__(mut slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        if slf.as_ptr() == other.as_ptr() {
+            slf.0 = Arc::default();
+            return Ok(());
+        }
         let other = required_operand(other)?;
-        *Arc::make_mut(&mut self.0) ^= &*other;
+        *Arc::make_mut(&mut slf.0) ^= &*other;
         Ok(())
     }
 

@@ -265,7 +265,7 @@ pub(super) async fn stable_row_id_lookup_for_fragments(
     // across another read or sharing it with a scorer.
     let loads = stream::iter(fragments)
         .map(|id| async move {
-            let Some(fragment) = dataset.get_fragment(id as usize) else {
+            let Some(fragment) = dataset.load_file_fragment(id as usize).await? else {
                 return Result::Ok(None);
             };
             let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
@@ -679,28 +679,6 @@ pub(super) fn compound_leaf_columns(query: &FtsQuery) -> Result<Vec<&str>> {
     let mut columns = Vec::with_capacity(count_fts_leaves(query));
     visit(query, &mut columns)?;
     Ok(columns)
-}
-
-pub(super) fn compound_query_uses_fuzzy_expansion(query: &FtsQuery) -> bool {
-    match query {
-        FtsQuery::Match(query) => query.expands_vocabulary(),
-        // combined_fields matches terms exactly; it has no fuzziness setting.
-        FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => false,
-        FtsQuery::Boost(query) => {
-            compound_query_uses_fuzzy_expansion(&query.positive)
-                || compound_query_uses_fuzzy_expansion(&query.negative)
-        }
-        FtsQuery::MultiMatch(query) => query
-            .match_queries
-            .iter()
-            .any(|query| query.expands_vocabulary()),
-        FtsQuery::Boolean(query) => query
-            .should
-            .iter()
-            .chain(&query.must)
-            .chain(&query.must_not)
-            .any(compound_query_uses_fuzzy_expansion),
-    }
 }
 
 #[cfg(test)]

@@ -288,8 +288,7 @@ def test_blob_read_from_binary():
 
     for col_name in ["bin", "largebin"]:
         blobs = BlobColumn(data.column(col_name))
-        for i, f in enumerate(blobs):
-            assert f.read() in values[i]
+        assert [blob.read() for blob in blobs] == values
 
 
 def test_blob_read_from_binary_with_nulls():

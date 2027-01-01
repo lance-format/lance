@@ -76,6 +76,24 @@ def test_kmeans_fit_sliced_fixed_size_list():
     assert model.centroids.tolist() == [[0, 1], [9, 0]]
 
 
+def test_kmeans_float64_centroid_precision():
+    # These meter coordinates are distinct in float64 but occupy one float32 bin.
+    rows = torch.tensor(
+        [[6000000.0], [6000000.0625], [6000000.125], [6000000.1875]],
+        dtype=torch.float64,
+    )
+    model = KMeans(2, centroids=rows[[0, 2]], max_iters=1, device="cpu")
+
+    # The regression is in the centroid update, outside the distance kernel.
+    with torch._dynamo.config.patch(disable=True):
+        model.fit(rows)
+        assignments = model.transform(rows)
+
+    expected = torch.stack([rows[:2].mean(0), rows[2:].mean(0)])
+    assert torch.equal(model.centroids, expected)
+    assert assignments.tolist() == [0, 0, 1, 1]
+
+
 @pytest.mark.parametrize(
     "kind,pa_type,torch_dtype",
     [
@@ -474,6 +492,26 @@ def test_kmeans_transform_cpu_centroids_on_accelerator(metric):
     assert ids.device.type == preferred_device().type
     assert ids.tolist() == [1, 0]
     assert model.centroids is centroids
+
+
+@pytest.mark.parametrize("metric", ["l2", "dot"])
+def test_kmeans_fit_with_inference_centroids(metric):
+    with torch.inference_mode():
+        centroids = torch.eye(2)
+    model = KMeans(2, metric=metric, centroids=centroids, max_iters=1, device="cpu")
+    vectors = torch.tensor(
+        [[2.0, 0.0], [1.0, 0.25], [0.0, 2.0], [0.25, 1.0]], requires_grad=True
+    )
+
+    # Exercise autograd eagerly to avoid compiling kernels for four rows.
+    with torch._dynamo.config.patch(disable=True):
+        model.fit(vectors)
+
+    torch.testing.assert_close(
+        model.centroids, torch.tensor([[1.5, 0.125], [0.125, 1.5]])
+    )
+    model.centroids.sum().backward()
+    torch.testing.assert_close(vectors.grad, torch.full_like(vectors, 0.5))
 
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])

@@ -872,7 +872,8 @@ async fn check_commit_window<'a>(
         inserted_row_count,
     )
     .await?
-    .with_read_version_dataset(read_version_dataset);
+    .with_read_version_dataset(read_version_dataset)
+    .await?;
     rebase.load_current_lineage(&dataset).await?;
     let seen = other_transactions
         .iter()
@@ -1260,6 +1261,11 @@ async fn commit_transaction_inner(
         manifest: read_version_dataset.manifest.as_ref(),
         indices: read_version_indices.as_slice(),
     });
+    if let Some(index_hook) = hooks.index {
+        index_hook
+            .prepare_new_segments(&read_version_dataset, transaction)
+            .await;
+    }
 
     let submitted_transaction = transaction;
     let row_write = affected_rows.is_some()

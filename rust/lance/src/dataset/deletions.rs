@@ -43,9 +43,8 @@ impl Dataset {
                 "set table config {INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY} to the inline budget in bytes first"
             )));
         }
-        let candidates = self
-            .manifest
-            .fragments
+        let resolved = self.load_all_fragments().await?;
+        let candidates = resolved
             .iter()
             .filter(|fragment| {
                 fragment

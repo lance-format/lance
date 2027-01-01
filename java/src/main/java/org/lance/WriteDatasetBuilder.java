@@ -44,21 +44,23 @@ import java.util.Optional;
  * <p>Example usage with URI and reader:
  *
  * <pre>{@code
- * Dataset dataset = Dataset.write(allocator)
+ * Dataset dataset = Dataset.write()
+ *     .allocator(allocator)
  *     .reader(myReader)
  *     .uri("s3://bucket/table.lance")
- *     .mode(WriteMode.CREATE)
+ *     .mode(WriteParams.WriteMode.CREATE)
  *     .execute();
  * }</pre>
  *
  * <p>Example usage with namespace client:
  *
  * <pre>{@code
- * Dataset dataset = Dataset.write(allocator)
+ * Dataset dataset = Dataset.write()
+ *     .allocator(allocator)
  *     .reader(myReader)
  *     .namespaceClient(myNamespaceClient)
  *     .tableId(Arrays.asList("my_table"))
- *     .mode(WriteMode.CREATE)
+ *     .mode(WriteParams.WriteMode.CREATE)
  *     .execute();
  * }</pre>
  */

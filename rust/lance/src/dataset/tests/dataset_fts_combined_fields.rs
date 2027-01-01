@@ -3190,6 +3190,49 @@ async fn test_fts_combined_fields_legacy_overlay_stats_subtract_once() {
     );
 }
 
+/// Even when intervening metadata commits exceed the legacy provenance history
+/// lookup budget and conservatively withdraw a legacy FTS segment's fragment,
+/// `combined_fields` must preserve exact BM25F corpus accounting (never
+/// double-counting the withdrawn fragment between immutable index stats and
+/// flat stats).
+#[tokio::test]
+async fn test_fts_combined_fields_legacy_overlay_beyond_history_budget_preserves_scores() {
+    use super::dataset_overlay_index_masking::commit_overlay;
+    use lance_table::format::overlay::OverlayCoverage;
+
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    let before = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), None).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    // Exceed the Step 5 prefix walk budget (64 versions) with harmless config updates.
+    for step in 0..70 {
+        let value = step.to_string();
+        ds.update_config([("test_budget_step", value.as_str())])
+            .await
+            .unwrap();
+    }
+
+    let ds = commit_overlay(
+        ds,
+        "legacy_same_value_overlay_beyond_budget",
+        1,
+        &[1, 2],
+        OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0])),
+        vec![
+            Arc::new(StringArray::from(vec!["alpha"])),
+            Arc::new(StringArray::from(vec!["beta"])),
+        ],
+    )
+    .await;
+
+    let after = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), None).await;
+    assert_eq!(
+        after, before,
+        "a same-value overlay beyond the history lookup budget moved the BM25F scores"
+    );
+}
+
 /// Selecting a fragment subset with `with_fragments` under `!fast_search` still
 /// scores against the whole corpus, so overlay-stale rows outside the selection
 /// must be taken by `corpus_scanner` to replace their subtracted index stats.

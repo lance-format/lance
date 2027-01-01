@@ -411,6 +411,7 @@ pub enum SimdSupport {
     None,
     /// AArch64 Advanced SIMD (NEON), regardless of FP16 support.
     Neon,
+    /// SSE2 or later on x86-64 without AVX.
     Sse,
     /// AVX (256-bit float ops) without FMA.
     ///
@@ -503,6 +504,8 @@ impl SimdSupport {
             // This includes a possible AVX2 host without FMA because the Avx2
             // tier above requires both features.
             Self::Avx
+        } else if features.contains(F::SSE2) {
+            Self::Sse
         } else if features.contains(F::NEON) {
             Self::Neon
         } else if features.contains(F::LASX) {
@@ -676,6 +679,8 @@ mod tests {
 
     #[rstest]
     #[case::none(&[], SimdSupport::None)]
+    #[case::sse2(&["sse2"], SimdSupport::Sse)]
+    #[case::sse4_2(&["sse4.2"], SimdSupport::Sse)]
     #[case::avx(&["avx"], SimdSupport::Avx)]
     #[case::avx2_without_fma(&["avx2"], SimdSupport::Avx)]
     #[case::avx_fma(&["fma"], SimdSupport::AvxFma)]

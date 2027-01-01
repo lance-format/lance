@@ -18,17 +18,32 @@ git -C "$repo" archive "$revision" | tar -x -C "$output/source"
 mkdir -p "$output/source/rust/lance/src/bin"
 cp "$helper_dir/harness.rs" "$output/source/rust/lance/src/bin/row_id_cache_bench.rs"
 
-# Expose the actual resolver only in the exported benchmark copy. Main has no
-# demand resolver; its adapter invokes the existing complete-index path.
+# Expose the actual resolver only in the exported benchmark copy. It is in
+# lance-table-runtime, was in lance before that, and did not exist at first:
+# the adapter for the oldest revisions invokes the complete-index path.
 python3 - "$output/source/rust/lance/src/dataset/rowids.rs" <<'PY'
 from pathlib import Path
 import sys
 
 path = Path(sys.argv[1])
 source = path.read_text()
+rust = path.parents[3]
 private = 'pub(crate) use resolve::resolve_row_ids;'
 if private in source:
     source = source.replace(private, 'pub use resolve::resolve_row_ids;', 1)
+elif (rust / 'lance-table-runtime/src/rowids/resolve.rs').exists():
+    imported = 'use lance_table_runtime::rowids::resolve::resolve_row_ids;'
+    assert imported in source
+    source = source.replace(imported, 'use lance_table_runtime::rowids::resolve;', 1)
+    source = source.replace('= resolve_row_ids(', '= resolve::resolve_row_ids(')
+    source += '''
+/// Benchmark-only access to the resolver.
+pub async fn resolve_row_ids(
+    dataset: &Dataset, ids: &[u64], with_deletions: bool,
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    resolve::resolve_row_ids(dataset.table_view(), ids, with_deletions).await
+}
+'''
 else:
     assert 'fn resolve_row_ids(' not in source
     source += '''

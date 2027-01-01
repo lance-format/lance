@@ -598,8 +598,8 @@ impl DatasetDelta {
             }
         }
 
-        let begin_frags = begin.get_fragments();
-        let end_frags = end.get_fragments();
+        let begin_frags = begin.load_file_fragments().await?;
+        let end_frags = end.load_file_fragments().await?;
         let delta = fragment_delta(
             begin_frags.iter().map(|f| f.metadata()),
             end_frags.iter().map(|f| f.metadata()),
@@ -912,15 +912,18 @@ impl DatasetDelta {
             RowChange::Upserted => format!("({}) OR ({})", inserted_filter(), updated_filter()),
         };
 
-        let fragments = pruned_fragments(&dataset.manifest.fragments, |fragment| {
-            if let Some(begin) = &comparison_begin {
+        let all_fragments = dataset.load_all_fragments().await?;
+        let begin_fragments = match &comparison_begin {
+            Some(begin) => Some(begin.load_all_fragments().await?),
+            None => None,
+        };
+        let fragments = pruned_fragments(&all_fragments, |fragment| {
+            if let Some(begin_frags) = &begin_fragments {
                 // Identical fragments have the same live ids and row versions.
-                return begin
-                    .manifest
-                    .fragments
+                return begin_frags
                     .binary_search_by_key(&fragment.id, |fragment| fragment.id)
                     .ok()
-                    .is_none_or(|index| begin.manifest.fragments[index] != *fragment)
+                    .is_none_or(|index| begin_frags[index] != *fragment)
                     // Rows created after the beginning cannot be updates, even across restores.
                     && (!matches!(change, RowChange::Updated)
                         || version_meta_may_match(

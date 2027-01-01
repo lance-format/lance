@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import os
+import sys
 import threading
 
 import numpy as np
@@ -44,6 +45,29 @@ def test_file_read_projection(tmp_path):
 def test_file_reader_storage_errors(uri, options, exception, message):
     with pytest.raises(exception, match=message):
         LanceFileReader(uri, storage_options=options)
+
+
+def test_file_read_range_overflow(tmp_path):
+    path = tmp_path / "data.lance"
+    with LanceFileWriter(path) as writer:
+        writer.write_batch(pa.table({"a": [1, 2]}))
+
+    reader = LanceFileReader(path)
+    with pytest.raises(ValueError, match="Row range overflow"):
+        reader.read_range(1, 2**64 - 1)
+
+
+@pytest.mark.parametrize("api", [LanceFileReader, LanceFileWriter, LanceFileSession])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"namespace_client": object()}, id="client-only"),
+        pytest.param({"table_id": ["table"]}, id="table-id-only"),
+    ],
+)
+def test_file_namespace_arguments(tmp_path, api, kwargs):
+    with pytest.raises(ValueError, match="namespace_client.*table_id"):
+        api(str(tmp_path / "data.lance"), **kwargs)
 
 
 def test_file_writer(tmp_path):
@@ -754,12 +778,11 @@ def test_compression(tmp_path):
 
 
 def test_blob(tmp_path):
-    # 100 1MiB values.  If we store as regular large_binary we end up
+    # 100 distinct 1MiB values.  If we store as regular large_binary we end up
     # with several pages of values.  If we store as a blob we get a
     # single page
-    expected = pa.table(
-        {"val": pa.array([b"0" * (1024 * 1024)] * 100, pa.large_binary())}
-    )
+    values = [bytes([i]) * (1024 * 1024) for i in range(100)]
+    expected = pa.table({"val": pa.array(values, pa.large_binary())})
     schema_no_blob = pa.schema([pa.field("val", pa.large_binary())])
     schema_blob = pa.schema(
         [pa.field("val", pa.large_binary(), metadata={"lance-encoding:blob": "true"})]
@@ -767,8 +790,8 @@ def test_blob(tmp_path):
 
     path = tmp_path / "no_blob.lance"
     with LanceFileWriter(str(path), schema_no_blob) as writer:
-        for _ in range(100):
-            vals = pa.array([b"0" * (1024 * 1024)], pa.large_binary())
+        for val in values:
+            vals = pa.array([val], pa.large_binary())
             writer.write_batch(pa.table({"val": vals}))
 
     reader = LanceFileReader(str(path))
@@ -777,8 +800,8 @@ def test_blob(tmp_path):
 
     path = tmp_path / "blob.lance"
     with LanceFileWriter(str(path), schema_blob) as writer:
-        for _ in range(100):
-            vals = pa.array([b"0" * (1024 * 1024)], pa.large_binary())
+        for val in values:
+            vals = pa.array([val], pa.large_binary())
             writer.write_batch(pa.table({"val": vals}))
 
     reader = LanceFileReader(str(path))
@@ -1118,6 +1141,9 @@ def test_session_read_range(tmp_path):
     assert session.read_range("data/file.bin", 250, 6) == payload[250:256]
     # A zero-length read yields empty bytes.
     assert session.read_range("data/file.bin", 100, 0) == b""
+
+    with pytest.raises(ValueError, match="Byte range overflow"):
+        session.read_range("data/file.bin", 1, 2 * sys.maxsize + 1)
 
     # Reading a missing object raises OSError (consistent with download_file).
     with pytest.raises(OSError):

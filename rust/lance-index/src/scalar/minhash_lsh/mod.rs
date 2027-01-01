@@ -84,6 +84,9 @@ use lance_derive::async_trait;
 use lance_encoding::constants::{
     COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
 };
+use lance_index_core::remapping::{
+    BatchRowIdRemapper, check_batch_remapping_entry, remap_row_ids_async,
+};
 use lance_select::RowAddrMask;
 use lance_table::format::IndexDetailsType;
 use lance_tokenizer::TokenStream;
@@ -153,6 +156,24 @@ const INDEX_VERSION_META_KEY: &str = "minhash_lsh_index_version";
 const PAGE_ROWS_META_KEY: &str = "minhash_lsh_page_rows";
 const PAGE_TABLE_BUFFER_META_KEY: &str = "minhash_lsh_page_table_buffer";
 const NUM_DOCS_META_KEY: &str = "minhash_lsh_num_docs";
+
+/// Maximum row addresses translated per `BatchRowIdRemapper` call.
+pub(super) const MINHASH_BATCH_REMAP_CHUNK_SIZE: usize = 64 * 1024;
+
+#[derive(Clone)]
+pub(super) enum MinHashRemapper {
+    Legacy(Arc<dyn RowIdRemapper>),
+    Batch(Arc<dyn BatchRowIdRemapper>),
+}
+
+impl std::fmt::Debug for MinHashRemapper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Legacy(_) => f.write_str("MinHashRemapper::Legacy(..)"),
+            Self::Batch(_) => f.write_str("MinHashRemapper::Batch(..)"),
+        }
+    }
+}
 
 /// Number of band-key rows per logical page of `bands.lance`. The page table
 /// keeps one u64 per page in memory, so 4096 rows per page keeps the table at
@@ -478,7 +499,7 @@ impl MinHashLshIndexParams {
         Ok(params)
     }
 
-    fn details_any(&self) -> Result<prost_types::Any> {
+    pub(crate) fn details_any(&self) -> Result<prost_types::Any> {
         Ok(prost_types::Any::from_msg(&self.to_details()?)?)
     }
 
@@ -943,6 +964,10 @@ impl ScalarIndexPlugin for MinHashLshIndexPlugin {
         true
     }
 
+    fn supports_batch_row_id_remapping(&self) -> bool {
+        true
+    }
+
     fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
         true
     }
@@ -961,14 +986,39 @@ impl ScalarIndexPlugin for MinHashLshIndexPlugin {
         &self,
         index_store: Arc<dyn IndexStore>,
         index_details: &prost_types::Any,
-        _index_version: u32,
+        index_version: u32,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        Ok(
-            MinHashLshIndex::load(index_store, index_details, frag_reuse_index, cache).await?
-                as Arc<dyn ScalarIndex>,
+        Ok(MinHashLshIndex::load_with_declared_version(
+            index_store,
+            index_details,
+            index_version,
+            frag_reuse_index.map(MinHashRemapper::Legacy),
+            cache,
         )
+        .await? as Arc<dyn ScalarIndex>)
+    }
+
+    async fn load_index_with_remapping(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        index_details: &prost_types::Any,
+        index_version: u32,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        if remapping.is_some() {
+            check_batch_remapping_entry()?;
+        }
+        Ok(MinHashLshIndex::load_with_declared_version(
+            index_store,
+            index_details,
+            index_version,
+            remapping.map(MinHashRemapper::Batch),
+            cache,
+        )
+        .await? as Arc<dyn ScalarIndex>)
     }
 
     async fn get_or_insert_in_cache(

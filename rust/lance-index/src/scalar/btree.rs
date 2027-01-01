@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-pub use lance_datafusion::OrderableScalarValue;
+pub use lance_datafusion_exec::OrderableScalarValue;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_record_batch_async};
 use lance_index_core::scalar::OrderedScalarIndex;
@@ -22,6 +22,10 @@ use super::{
 };
 use crate::metrics::{Held, get_cached, get_or_load, get_reserved, reserve_index_load};
 use crate::scalar::lance_format::LanceIndexStore;
+use crate::scalar::memory_pool::{
+    Accounted, ScalarBuildReservation, ScalarMemoryStats, accounted_rechunk_stream,
+    default_scalar_memory_pool, pool_limit_bytes, runtime_env_with_memory_pool,
+};
 use crate::scalar::registry::TrainingCriteria;
 use crate::{Index, IndexType};
 use crate::{
@@ -56,12 +60,9 @@ use arrow_schema::{DataType, Field, IntervalUnit, Schema, SortOptions};
 use datafusion_common::hash_utils::{RandomState, with_hashes};
 use datafusion_common::utils::normalize_float_zero;
 use datafusion_common::{DFSchema, DataFusionError, ScalarValue};
+use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr, expressions::Column};
-use datafusion_physical_plan::{
-    ExecutionPlan, SendableRecordBatchStream,
-    sorts::sort_preserving_merge::SortPreservingMergeExec, stream::RecordBatchStreamAdapter,
-    union::UnionExec,
-};
+use datafusion_physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 use futures::{
     FutureExt, Stream, StreamExt, TryStreamExt,
     future::{Either, select},
@@ -83,9 +84,8 @@ use lance_core::{
         tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS},
     },
 };
-use lance_datafusion_exec::{
-    chunker::chunk_concat_stream,
-    exec::{LanceExecutionOptions, OneShotExec, execute_plan},
+use lance_datafusion_exec::byte_bounded_sort::{
+    batch_logical_memory_size, byte_bounded_kway_merge_with_pressure_yield,
 };
 use lance_derive::async_trait;
 use lance_io::storage::Error as StorageError;
@@ -1834,8 +1834,9 @@ impl BTreeIndex {
         evaluate: &mut (impl FnMut(&FlatIndex, Q) -> Result<T> + Send),
     ) -> Result<Vec<T>> {
         let mut results = Vec::with_capacity(missing.len());
+        let io_stats = metrics.io_stats().map(|s| s.recorder());
         for chunk in missing.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
-            let reader = index_reader.get().await?;
+            let reader = index_reader.get_with_io_stats(io_stats.clone()).await?;
             // Held until the chunk's pages are evaluated and dropped.
             let _reservation = reserve_index_load(metrics, || {
                 let pages = chunk
@@ -1958,7 +1959,9 @@ impl BTreeIndex {
         index_reader: LazyIndexReader,
         metrics: &dyn MetricsCollector,
     ) -> Result<FlatIndex> {
-        let index_reader = index_reader.get().await?;
+        let index_reader = index_reader
+            .get_with_io_stats(metrics.io_stats().map(|s| s.recorder()))
+            .await?;
         let serialized_page = index_reader
             .read_record_batch(page_number as u64, self.batch_size)
             .await?;
@@ -2437,6 +2440,111 @@ impl BTreeIndex {
         let row_addr_field = Field::new(ROW_ADDR, DataType::UInt64, false);
         Schema::new(vec![value_field, row_addr_field])
     }
+
+    /// Estimate the I/O payload and peak intermediate memory of evaluating
+    /// `query` against this BTree segment using only the in-memory page lookup
+    /// directory and manifest file sizes (0 bytes of `page_data.lance` read).
+    pub(super) async fn estimate_search_cost(
+        &self,
+        query: &SargableQuery,
+        options: SearchOptions,
+        segment_rows: u64,
+    ) -> Result<Option<super::InternalScalarIndexCostEstimate>> {
+        if matches!(query, SargableQuery::FullTextSearch(_)) {
+            return Ok(None);
+        }
+        let total_pages = self.page_lookup.batch.num_rows();
+        if total_pages == 0 {
+            return Ok(Some(super::InternalScalarIndexCostEstimate::default()));
+        }
+
+        let pages = self.matching_pages(query, options)?;
+        let mut all_pages = 0usize;
+        let mut some_pages = 0usize;
+        let mut unknown_pages = 0usize;
+        for m in pages {
+            match m {
+                Matches::All(_) => all_pages += 1,
+                Matches::Some(_) => some_pages += 1,
+                Matches::AllUnknown(_) => unknown_pages += 1,
+            }
+        }
+
+        let track_nulls = options.track_nulls();
+        let read_pages = all_pages + some_pages + if track_nulls { unknown_pages } else { 0 };
+        let raw_true_rows =
+            (all_pages.saturating_add(some_pages) as u64).saturating_mul(self.batch_size);
+        let raw_unknown_rows = if track_nulls {
+            (unknown_pages.saturating_add(some_pages) as u64).saturating_mul(self.batch_size)
+        } else {
+            0
+        };
+        let clamp_rows = |rows: u64| {
+            if segment_rows > 0 {
+                rows.min(segment_rows)
+            } else {
+                rows
+            }
+        };
+        let estimated_true_rows = clamp_rows(raw_true_rows);
+        let estimated_unknown_rows = clamp_rows(raw_unknown_rows);
+        let selectivity =
+            ((all_pages as f64 + 0.5 * some_pages as f64) / total_pages as f64).clamp(0.0, 1.0);
+
+        let recorded_total_bytes = self
+            .store
+            .as_any()
+            .downcast_ref::<LanceIndexStore>()
+            .and_then(|lance_store| {
+                if let Some(ranges_to_files) = &self.ranges_to_files {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut total = 0u64;
+                    let mut found_any = false;
+                    for (_, (path, _)) in ranges_to_files.iter() {
+                        if seen.insert(path.as_str()) {
+                            let size = lance_store.recorded_file_size(path)?;
+                            total = total.saturating_add(size);
+                            found_any = true;
+                        }
+                    }
+                    found_any.then_some(total)
+                } else {
+                    lance_store.recorded_file_size(BTREE_PAGES_NAME)
+                }
+            })
+            .filter(|&bytes| bytes > 0);
+        let avg_page_bytes = match recorded_total_bytes {
+            Some(total_bytes) => (total_bytes / total_pages as u64).max(1),
+            None => self
+                .batch_size
+                .saturating_mul(estimated_btree_value_bytes(&self.data_type).saturating_add(8)),
+        };
+        let index_payload_bytes = (read_pages as u64).saturating_mul(avg_page_bytes);
+        // `PageMatches` retains an 8 B/row `UInt64Array` plus ~2 B/row Roaring assembly
+        // across ALL matched pages in the physical segment before fragment restriction;
+        // size search peak memory from physical page capacity rather than a narrower caller scope.
+        let search_peak_bytes = raw_true_rows
+            .saturating_add(raw_unknown_rows)
+            .saturating_mul(10);
+
+        Ok(Some(super::InternalScalarIndexCostEstimate {
+            read_pages,
+            total_pages,
+            postings_to_merge: read_pages,
+            index_payload_bytes,
+            search_peak_bytes,
+            estimated_true_rows,
+            estimated_unknown_rows,
+            selectivity,
+        }))
+    }
+}
+
+fn estimated_btree_value_bytes(data_type: &DataType) -> u64 {
+    data_type
+        .primitive_width()
+        .map(|width| width as u64)
+        .unwrap_or(16)
 }
 
 /// Filter a stream of record batches using the selection semantics encapsulated
@@ -2624,6 +2732,16 @@ impl BTreeIndex {
         mapping: RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        self.remap_with_memory_pool(mapping, dest_store, default_scalar_memory_pool())
+            .await
+    }
+
+    async fn remap_with_memory_pool(
+        &self,
+        mapping: RowAddrTranslator,
+        dest_store: &dyn IndexStore,
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Result<CreatedIndex> {
         // (part_id, path)
         // The part_id is None for a basic index
         // For a range-based index we use Some(0), Some(1), ...
@@ -2644,64 +2762,104 @@ impl BTreeIndex {
         let mapping = mapping.clone();
         let train_schema = Arc::new(self.train_schema());
         let mut remapped_files = Vec::new();
+        let pool_limit = pool_limit_bytes(memory_pool.as_ref());
+        let constrained = pool_limit.is_some_and(|l| l < 256 * 1024 * 1024);
+        let reader_batch_bytes = pool_limit.map(|l| (l / 8).clamp(64 * 1024, 4 * 1024 * 1024));
+        let source_io_buffer_size = if constrained {
+            pool_limit.map(|l| (l / 6).clamp(1024 * 1024, 8 * 1024 * 1024) as u64)
+        } else {
+            None
+        };
+        let bounded_source = source_io_buffer_size.map(|bytes| self.with_io_buffer_size(bytes));
 
         // TODO: Could potentially parallelize this across parts, unclear it would be worth it
         for (part_id, page_file) in part_page_files {
             // Retrain on the remapped pages
-            let sub_index_reader = self.store.open_index_file(page_file).await?;
+            let sub_index_reader = bounded_source
+                .as_ref()
+                .unwrap_or(self)
+                .store
+                .open_index_file(page_file)
+                .await?;
+            let sub_index_reader = match reader_batch_bytes {
+                Some(bytes) => sub_index_reader
+                    .with_batch_size_bytes(bytes as u64)
+                    .unwrap_or(sub_index_reader),
+                None => sub_index_reader,
+            };
             let mapping = mapping.clone();
 
             let train_schema_clone = train_schema.clone();
             let train_schema = train_schema.clone();
+            let readahead = if constrained {
+                1
+            } else {
+                self.store.io_parallelism()
+            };
 
-            let remapped_stream = Self::page_stream(
-                sub_index_reader,
-                self.batch_size,
-                self.store.io_parallelism(),
-            )
-            .await?
-            .map_ok(|(_, batch)| batch)
-            .map_err(DataFusionError::from)
-            .and_then(move |batch| {
-                let mapping = mapping.clone();
-                let train_schema = train_schema.clone();
-                async move {
-                    // Translate one page's addresses, then convert from the
-                    // serialized schema to the training input schema.
-                    let remapped = FlatIndex::remap_batch_with(batch, &mapping)
-                        .await
-                        .map_err(DataFusionError::from)?;
-                    RecordBatch::try_new(train_schema, remapped.columns().to_vec())
-                        .map_err(DataFusionError::from)
-                }
-            });
+            let remapped_stream = Self::page_stream(sub_index_reader, self.batch_size, readahead)
+                .await?
+                .map_ok(|(_, batch)| batch)
+                .map_err(DataFusionError::from)
+                .and_then(move |batch| {
+                    let mapping = mapping.clone();
+                    let train_schema = train_schema.clone();
+                    async move {
+                        // Translate one page's addresses, then convert from the
+                        // serialized schema to the training input schema.
+                        let remapped = FlatIndex::remap_batch_with(batch, &mapping)
+                            .await
+                            .map_err(DataFusionError::from)?;
+                        RecordBatch::try_new(train_schema, remapped.columns().to_vec())
+                            .map_err(DataFusionError::from)
+                    }
+                });
 
-            let remapped_stream = Box::pin(RecordBatchStreamAdapter::new(
-                train_schema_clone,
+            let remapped_stream: SendableRecordBatchStream = Box::pin(
+                RecordBatchStreamAdapter::new(train_schema_clone, remapped_stream),
+            );
+            let remapped_stream = match reader_batch_bytes {
+                Some(bytes) => accounted_rechunk_stream(
+                    remapped_stream,
+                    bytes,
+                    memory_pool.clone(),
+                    "BTreeRemapRechunk",
+                    Some(0),
+                ),
+                None => remapped_stream,
+            };
+
+            let mut files = write_btree_index_with_memory_pool(
                 remapped_stream,
-            ));
-
-            let mut files =
-                write_btree_index(remapped_stream, dest_store, self.batch_size, None, part_id)
-                    .await?;
+                dest_store,
+                self.batch_size,
+                None,
+                part_id,
+                memory_pool.clone(),
+                BTreeWriteOptions::for_pool(memory_pool.as_ref()),
+                Arc::new(ScalarMemoryStats::default()),
+            )
+            .await?;
             remapped_files.append(&mut files);
         }
 
         if let Some(ranges_to_files) = &self.ranges_to_files {
             let num_parts = ranges_to_files.len();
-            // Merge the lookups if we are a range-based index
+            // Merge the lookups if we are a range-based index, forwarding the
+            // caller's shared MemoryPool so lookup consolidation stays bounded.
             let page_files = (0..num_parts)
                 .map(|part_id| part_page_data_file_path((part_id as u64) << 32))
                 .collect::<Vec<_>>();
             let lookup_files = (0..num_parts)
                 .map(|part_id| part_lookup_file_path((part_id as u64) << 32))
                 .collect::<Vec<_>>();
-            let merged_files = merge_metadata_files(
+            let merged_files = merge_metadata_files_with_memory_pool(
                 dest_store,
                 &page_files,
                 &lookup_files,
                 None,
                 noop_progress(),
+                memory_pool.clone(),
             )
             .await?;
             remapped_files.retain(|file| file.path.ends_with("_page_data.lance"));
@@ -3062,252 +3220,16 @@ impl ScalarIndex for BTreeIndex {
     }
 }
 
-struct BatchStats {
-    min: ScalarValue,
-    max: ScalarValue,
-    null_count: u32,
-}
+mod writer;
+use writer::{
+    BTreeLookupBuffer, BTreePageAccumulator, array_varlen_span_bytes, btree_lookup_schema,
+    btree_merge_batch_budget, constrained_write_store,
+};
+pub use writer::{BTreeSubIndex, train_btree_index};
+pub(crate) use writer::{BTreeWriteOptions, write_btree_index_with_memory_pool};
 
-fn analyze_batch(batch: &RecordBatch) -> Result<BatchStats> {
-    let values = batch.column_by_name(VALUE_COLUMN_NAME).expect_ok()?;
-    if values.is_empty() {
-        return Err(Error::internal(
-            "received an empty batch in btree training".to_string(),
-        ));
-    }
-    let min = ScalarValue::try_from_array(&values, 0)
-        .map_err(|e| Error::internal(format!("failed to get min value from batch: {}", e)))?;
-    let max = ScalarValue::try_from_array(&values, values.len() - 1)
-        .map_err(|e| Error::internal(format!("failed to get max value from batch: {}", e)))?;
-
-    Ok(BatchStats {
-        min,
-        max,
-        null_count: values.logical_null_count() as u32,
-    })
-}
-
-/// A trait that must be implemented by anything that wishes to act as a btree subindex
-#[async_trait]
-pub trait BTreeSubIndex: Debug + Send + Sync + DeepSizeOf {
-    /// Trains the subindex on a single batch of data and serializes it to Arrow
-    async fn train(&self, batch: RecordBatch) -> Result<RecordBatch>;
-
-    /// Deserialize a subindex from Arrow
-    async fn load_subindex(&self, serialized: RecordBatch) -> Result<Arc<dyn ScalarIndex>>;
-
-    /// Retrieve the data used to originally train this page
-    ///
-    /// In order to perform an update we need to merge the old data in with the new data which
-    /// means we need to access the new data.  Right now this is convenient for flat indices but
-    /// we may need to take a different approach if we ever decide to use a sub-index other than
-    /// flat
-    async fn retrieve_data(&self, serialized: RecordBatch) -> Result<RecordBatch>;
-
-    /// The schema of the subindex when serialized to Arrow
-    fn schema(&self) -> &Arc<Schema>;
-
-    /// Given a serialized page, deserialize it, remap the row ids, and re-serialize it
-    async fn remap_subindex(
-        &self,
-        serialized: RecordBatch,
-        mapping: &RowAddrRemap,
-    ) -> Result<RecordBatch>;
-}
-
-struct EncodedBatch {
-    stats: BatchStats,
-    page_number: u32,
-}
-
-async fn train_btree_page(
-    batch: RecordBatch,
-    batch_idx: u32,
-    writer: &mut dyn IndexWriter,
-    schema: Arc<Schema>,
-) -> Result<EncodedBatch> {
-    let stats = analyze_batch(&batch)?;
-
-    // Renames from value/_rowaddr to values/ids
-    let trained = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            batch.column_by_name(VALUE_COLUMN_NAME).expect_ok()?.clone(),
-            batch.column_by_name(ROW_ADDR).expect_ok()?.clone(),
-        ],
-    )?;
-
-    writer.write_record_batch(trained).await?;
-    Ok(EncodedBatch {
-        stats,
-        page_number: batch_idx,
-    })
-}
-
-fn btree_stats_as_batch(stats: Vec<EncodedBatch>, value_type: &DataType) -> Result<RecordBatch> {
-    let mins = if stats.is_empty() {
-        new_empty_array(value_type)
-    } else {
-        ScalarValue::iter_to_array(stats.iter().map(|stat| stat.stats.min.clone()))?
-    };
-    let maxs = if stats.is_empty() {
-        new_empty_array(value_type)
-    } else {
-        ScalarValue::iter_to_array(stats.iter().map(|stat| stat.stats.max.clone()))?
-    };
-    let null_counts = UInt32Array::from_iter_values(stats.iter().map(|stat| stat.stats.null_count));
-    let page_numbers = UInt32Array::from_iter_values(stats.iter().map(|stat| stat.page_number));
-
-    let schema = Arc::new(Schema::new(vec![
-        // min and max can be null if the entire batch is null values
-        Field::new(BTREE_LOOKUP_MIN_COLUMN, mins.data_type().clone(), true),
-        Field::new("max", maxs.data_type().clone(), true),
-        Field::new("null_count", null_counts.data_type().clone(), false),
-        Field::new("page_idx", page_numbers.data_type().clone(), false),
-    ]));
-
-    let columns = vec![
-        mins,
-        maxs,
-        Arc::new(null_counts) as Arc<dyn Array>,
-        Arc::new(page_numbers) as Arc<dyn Array>,
-    ];
-
-    Ok(RecordBatch::try_new(schema, columns)?)
-}
-
-/// Train a BTree index from sorted values and row addresses.
-///
-/// Passing `Some(range_id)` is deprecated. It still writes range-partitioned files
-/// for existing callers. For new distributed builds, pass `None` and build
-/// independent segments over disjoint sets of fragments.
-pub async fn train_btree_index(
-    batches_source: SendableRecordBatchStream,
-    index_store: &dyn IndexStore,
-    batch_size: u64,
-    fragment_ids: Option<Vec<u32>>,
-    range_id: Option<u32>,
-) -> Result<Vec<IndexFile>> {
-    if range_id.is_some() {
-        warn!(
-            "Passing range_id to train_btree_index is deprecated and will be removed in a \
-             future release. Build independent BTree segments and publish them with \
-             commit_existing_index_segments(...)."
-        );
-    }
-    write_btree_index(
-        batches_source,
-        index_store,
-        batch_size,
-        fragment_ids,
-        range_id,
-    )
-    .await
-}
-
-// Remapping preserves the existing layout without requesting a deprecated build.
-async fn write_btree_index(
-    batches_source: SendableRecordBatchStream,
-    index_store: &dyn IndexStore,
-    batch_size: u64,
-    fragment_ids: Option<Vec<u32>>,
-    range_id: Option<u32>,
-) -> Result<Vec<IndexFile>> {
-    crate::resources::admission::check_unscoped_index_build("btree build")?;
-    let batch_size_usize = checked_batch_size(batch_size).map_err(Error::invalid_input)?;
-    // Create `partition_id` for distributed index building.
-    // This ID serves as a high-level mask (first 32 bits of a u64) to ensure
-    // that index partitions generated by different workers do not conflict.
-    // Lance supports two strategies for distributed training: fragment-based and range-based.
-    let partition_id = fragment_ids
-        .as_ref()
-        // --- Fragment-based Partitioning ---
-        // Used when training sub-indexes on a fragment-level-split basis. The `partition_id` is
-        // derived from `fragment_ids` to associate the index pages with their source fragment.
-        .and_then(|frag_ids| frag_ids.first())
-        .map(|&first_frag_id| (first_frag_id as u64) << 32)
-        // --- Range-based Partitioning ---
-        // Built upon data globally sorted by an external compute engine. The `range_id` creates
-        // a unique name for the index pages generated by each worker.
-        .or_else(|| range_id.map(|id| (id as u64) << 32));
-
-    let flat_schema = Arc::new(Schema::new(vec![
-        Field::new(
-            BTREE_VALUES_COLUMN,
-            batches_source.schema().field(0).data_type().clone(),
-            true,
-        ),
-        Field::new(BTREE_IDS_COLUMN, DataType::UInt64, false),
-    ]));
-
-    let mut sub_index_file = match partition_id {
-        None => {
-            index_store
-                .new_index_file(BTREE_PAGES_NAME, flat_schema.clone())
-                .await?
-        }
-        Some(partition_id) => {
-            index_store
-                .new_index_file(
-                    part_page_data_file_path(partition_id).as_str(),
-                    flat_schema.clone(),
-                )
-                .await?
-        }
-    };
-
-    let mut encoded_batches = Vec::new();
-    let mut batch_idx = 0;
-
-    let value_type = batches_source
-        .schema()
-        .field_with_name(VALUE_COLUMN_NAME)?
-        .data_type()
-        .clone();
-
-    let mut batches_source = chunk_concat_stream(batches_source, batch_size_usize);
-
-    while let Some(batch) = batches_source.try_next().await? {
-        encoded_batches.push(
-            train_btree_page(
-                batch,
-                batch_idx,
-                sub_index_file.as_mut(),
-                flat_schema.clone(),
-            )
-            .await?,
-        );
-        batch_idx += 1;
-    }
-    let pages_file = sub_index_file.finish().await?;
-    let record_batch = btree_stats_as_batch(encoded_batches, &value_type)?;
-    let mut file_schema = record_batch.schema().as_ref().clone();
-    file_schema
-        .metadata
-        .insert(BATCH_SIZE_META_KEY.to_string(), batch_size.to_string());
-    file_schema.metadata.insert(
-        RANGE_PARTITIONED_META_KEY.to_string(),
-        range_id.is_some().to_string(),
-    );
-    let mut btree_index_file = match partition_id {
-        None => {
-            index_store
-                .new_index_file(BTREE_LOOKUP_NAME, Arc::new(file_schema))
-                .await?
-        }
-        Some(partition_id) => {
-            index_store
-                .new_index_file(
-                    part_lookup_file_path(partition_id).as_str(),
-                    Arc::new(file_schema),
-                )
-                .await?
-        }
-    };
-    btree_index_file.write_record_batch(record_batch).await?;
-    let lookup_file = btree_index_file.finish().await?;
-    Ok(vec![pages_file, lookup_file])
-}
+#[cfg(test)]
+mod memory_pool_tests;
 
 /// The key type a written lookup file declares: the type of its first column,
 /// the page minimum.
@@ -3487,12 +3409,32 @@ fn is_missing_lookup_error(err: &Error) -> bool {
 /// and this function merges these files into a final metadata file.
 /// - For fragment-based indices, it performs a full K-way sort-merge of page files to create new global page and lookup files.
 /// - For range-based indices, it concatenates lookup files, as data is already globally sorted.
+#[cfg(test)]
 async fn merge_metadata_files(
     store: &dyn IndexStore,
     part_page_files: &[String],
     part_lookup_files: &[String],
     batch_readhead: Option<usize>,
     progress: Arc<dyn IndexBuildProgress>,
+) -> Result<Vec<IndexFile>> {
+    merge_metadata_files_with_memory_pool(
+        store,
+        part_page_files,
+        part_lookup_files,
+        batch_readhead,
+        progress,
+        default_scalar_memory_pool(),
+    )
+    .await
+}
+
+async fn merge_metadata_files_with_memory_pool(
+    store: &dyn IndexStore,
+    part_page_files: &[String],
+    part_lookup_files: &[String],
+    batch_readhead: Option<usize>,
+    progress: Arc<dyn IndexBuildProgress>,
+    memory_pool: Arc<dyn MemoryPool>,
 ) -> Result<Vec<IndexFile>> {
     if part_lookup_files.is_empty() || part_page_files.is_empty() {
         return Err(Error::internal(
@@ -3548,16 +3490,11 @@ async fn merge_metadata_files(
 
     let mut metadata = HashMap::new();
     metadata.insert(BATCH_SIZE_META_KEY.to_string(), batch_size.to_string());
-    let lookup_schema = Arc::new(Schema::new(vec![
-        Field::new(BTREE_LOOKUP_MIN_COLUMN, value_type.clone(), true),
-        Field::new("max", value_type.clone(), true),
-        Field::new("null_count", DataType::UInt32, false),
-        Field::new("page_idx", DataType::UInt32, false),
-    ]));
+    let lookup_schema = btree_lookup_schema(&value_type);
 
     // Step 4: Merge pages and lookups and generate new index files
     if range_partitioned {
-        merge_range_partitioned_lookups(
+        merge_range_partitioned_lookups_with_pool(
             store,
             part_lookup_files,
             lookup_schema,
@@ -3565,6 +3502,8 @@ async fn merge_metadata_files(
             batch_size,
             batch_readhead,
             progress,
+            memory_pool,
+            i32::MAX as u64,
         )
         .await
         .map(|file| vec![file])
@@ -3579,6 +3518,7 @@ async fn merge_metadata_files(
             batch_size,
             batch_readhead,
             progress,
+            memory_pool,
         )
         .await
     }
@@ -3613,7 +3553,58 @@ async fn merge_metadata_files(
 ///
 /// The final, merged `_page_lookup.lance` will have a single `page_idx` column containing
 /// `[0, 1, 2, 3, 4, 5, 6]`.
+#[cfg(test)]
 async fn merge_range_partitioned_lookups(
+    store: &dyn IndexStore,
+    part_lookup_files: &[String],
+    lookup_schema: Arc<Schema>,
+    metadata: HashMap<String, String>,
+    batch_size: u64,
+    batch_readhead: Option<usize>,
+    progress: Arc<dyn IndexBuildProgress>,
+) -> Result<IndexFile> {
+    merge_range_partitioned_lookups_with_pool(
+        store,
+        part_lookup_files,
+        lookup_schema,
+        metadata,
+        batch_size,
+        batch_readhead,
+        progress,
+        default_scalar_memory_pool(),
+        i32::MAX as u64,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn merge_range_partitioned_lookups_with_limit(
+    store: &dyn IndexStore,
+    part_lookup_files: &[String],
+    lookup_schema: Arc<Schema>,
+    metadata: HashMap<String, String>,
+    batch_size: u64,
+    batch_readhead: Option<usize>,
+    progress: Arc<dyn IndexBuildProgress>,
+    max_aggregate_varlen_bytes: u64,
+) -> Result<IndexFile> {
+    merge_range_partitioned_lookups_with_pool(
+        store,
+        part_lookup_files,
+        lookup_schema,
+        metadata,
+        batch_size,
+        batch_readhead,
+        progress,
+        default_scalar_memory_pool(),
+        max_aggregate_varlen_bytes,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_range_partitioned_lookups_with_pool(
     store: &dyn IndexStore,
     part_lookup_files: &[String],
     lookup_schema: Arc<Schema>,
@@ -3621,15 +3612,31 @@ async fn merge_range_partitioned_lookups(
     batch_size: u64,
     batch_readhead: Option<usize>,
     progress: Arc<dyn IndexBuildProgress>,
+    memory_pool: Arc<dyn MemoryPool>,
+    max_aggregate_varlen_bytes: u64,
 ) -> Result<IndexFile> {
     let sorted_part_lookup_files = sort_files_by_partition_id(part_lookup_files)?;
-    let mut lookup_file = store
-        .new_index_file(BTREE_LOOKUP_NAME, lookup_schema)
+    let scoped_store = constrained_write_store(store, memory_pool.as_ref());
+    let write_store: &dyn IndexStore = scoped_store.as_deref().unwrap_or(store);
+    let (per_batch_bytes, constrained) = btree_merge_batch_budget(memory_pool.as_ref(), 1);
+    let readahead = if constrained {
+        1
+    } else {
+        u32::try_from(batch_readhead.unwrap_or(1)).unwrap_or(u32::MAX)
+    };
+    let stats = Arc::new(ScalarMemoryStats::default());
+    let mut reservation =
+        ScalarBuildReservation::new(memory_pool.clone(), "BTreeRangeLookupMerge", stats.clone());
+
+    let mut lookup_file = write_store
+        .new_index_file(BTREE_LOOKUP_NAME, lookup_schema.clone())
         .await?;
 
     // stores partition id and the number of pages in that partition
     let mut pages_per_file: Vec<(u64, u32)> = Vec::with_capacity(sorted_part_lookup_files.len());
     let mut num_pages_written = 0u32;
+    let mut total_min_varlen_bytes = 0u64;
+    let mut total_max_varlen_bytes = 0u64;
 
     progress
         .stage_start(
@@ -3641,27 +3648,81 @@ async fn merge_range_partitioned_lookups(
 
     for (idx, (part_id, part_lookup_file)) in sorted_part_lookup_files.into_iter().enumerate() {
         let lookup_reader = store.open_index_file(&part_lookup_file).await?;
-        let mut stream = lookup_reader
+        let part_num_rows = lookup_reader.num_rows() as u32;
+        let bounded_reader = lookup_reader
             .clone()
-            .read_record_batch_stream(
-                batch_size,
-                u32::try_from(batch_readhead.unwrap_or(1)).unwrap_or(u32::MAX),
-            )
-            .await?;
+            .with_batch_size_bytes(per_batch_bytes as u64)
+            .unwrap_or(lookup_reader);
+        let raw_stream = bounded_reader
+            .read_record_batch_stream(batch_size, readahead)
+            .await?
+            .map_err(DataFusionError::from);
+        let sendable_stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            lookup_schema.clone(),
+            raw_stream,
+        ));
+        let mut stream = accounted_rechunk_stream(
+            sendable_stream,
+            per_batch_bytes,
+            memory_pool.clone(),
+            "BTreeRangeLookupMergeRechunk",
+            None,
+        );
         while let Some(original_batch) = stream.try_next().await? {
-            let modified_batch = add_offset_to_page_idx(&original_batch, num_pages_written)?;
-            lookup_file.write_record_batch(modified_batch).await?;
+            if original_batch.num_rows() == 0 {
+                continue;
+            }
+            if original_batch.num_columns() >= 2 {
+                total_min_varlen_bytes = total_min_varlen_bytes
+                    .saturating_add(array_varlen_span_bytes(original_batch.column(0).as_ref()));
+                total_max_varlen_bytes = total_max_varlen_bytes
+                    .saturating_add(array_varlen_span_bytes(original_batch.column(1).as_ref()));
+                if total_min_varlen_bytes > max_aggregate_varlen_bytes
+                    || total_max_varlen_bytes > max_aggregate_varlen_bytes
+                {
+                    return Err(Error::invalid_input(format!(
+                        "Merged range-partitioned BTree lookup file would exceed Arrow i32 \
+                         variable-length offset limit (min_bytes={total_min_varlen_bytes}, \
+                         max_bytes={total_max_varlen_bytes}, limit={max_aggregate_varlen_bytes})"
+                    )));
+                }
+            }
+            // Charge `original_batch` plus the newly allocated `page_idx` UInt32
+            // column created by `add_offset_to_page_idx` through `write_record_batch`.
+            let batch_bytes = batch_logical_memory_size(&original_batch).saturating_add(
+                original_batch
+                    .num_rows()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            );
+            if reservation.try_grow(batch_bytes).is_err() {
+                reservation.grow_oversize(batch_bytes);
+            }
+            let modified_batch = match add_offset_to_page_idx(&original_batch, num_pages_written) {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(original_batch);
+                    reservation.shrink(batch_bytes);
+                    return Err(e);
+                }
+            };
+            drop(original_batch);
+            let accounted = Accounted::from_split(modified_batch, batch_bytes, &mut reservation);
+            let write_res = lookup_file
+                .write_record_batch(accounted.value().clone())
+                .await;
+            drop(accounted);
+            write_res?;
         }
-        let num_pages = lookup_reader.num_rows() as u32;
         // A remap can drop every row of a part, and readers panic on a part without pages.
-        if num_pages > 0 {
-            pages_per_file.push((part_id, num_pages));
+        if part_num_rows > 0 {
+            pages_per_file.push((part_id, part_num_rows));
         }
-        num_pages_written += num_pages;
+        num_pages_written += part_num_rows;
         progress
             .stage_progress("merge_lookups", idx as u64 + 1)
             .await?;
     }
+    reservation.free();
 
     metadata.insert(RANGE_PARTITIONED_META_KEY.to_string(), "true".to_string());
     metadata.insert(
@@ -3677,7 +3738,7 @@ async fn merge_range_partitioned_lookups(
     Ok(lookup_file)
 }
 
-/// Merges partition files using a K-way sort-merge algorithm.
+/// Merges partition files using a memory-bounded K-way sort-merge algorithm.
 ///
 /// This function assumes its inputs have been pre-validated. It reads from all
 /// partitioned page files simultaneously, merges them into a single sorted stream,
@@ -3693,55 +3754,56 @@ async fn merge_pages_and_lookups(
     batch_size: u64,
     batch_readhead: Option<usize>,
     progress: Arc<dyn IndexBuildProgress>,
+    memory_pool: Arc<dyn MemoryPool>,
 ) -> Result<Vec<IndexFile>> {
+    let scoped_store = constrained_write_store(store, memory_pool.as_ref());
+    let write_store: &dyn IndexStore = scoped_store.as_deref().unwrap_or(store);
+
     // Create a new global page file
     let partition_id = extract_partition_id(part_lookup_files[0].as_str())?;
-    let page_file = page_files_map.get(&partition_id).unwrap();
-    let page_reader = store.open_index_file(page_file).await?;
+    let page_file_name = page_files_map.get(&partition_id).unwrap();
+    let page_reader = store.open_index_file(page_file_name).await?;
     let page_schema = page_reader.schema().clone();
 
     let arrow_schema = Arc::new(Schema::from(&page_schema));
-    let mut page_file = store
+    let value_type = arrow_schema.field(0).data_type().clone();
+    let mut page_file = write_store
         .new_index_file(BTREE_PAGES_NAME, arrow_schema.clone())
         .await?;
+    let options = BTreeWriteOptions::for_pool(memory_pool.as_ref());
+    let mut lookup_buf = BTreeLookupBuffer::new(
+        value_type,
+        lookup_schema,
+        BTREE_LOOKUP_NAME.to_string(),
+        options.lookup_max_buffered_bytes,
+        options.max_aggregate_lookup_varlen_bytes,
+        memory_pool.clone(),
+        Arc::new(ScalarMemoryStats::default()),
+    );
+
     progress.stage_start("merge_pages", None, "pages").await?;
-    let lookup_entries = merge_pages(
+    merge_pages(
         part_lookup_files,
         page_files_map,
         store,
+        write_store,
         batch_size,
         &mut page_file,
+        &mut lookup_buf,
         arrow_schema.clone(),
         batch_readhead,
         progress.clone(),
+        memory_pool,
+        options.max_page_varlen_bytes,
     )
     .await?;
     let page_file = page_file.finish().await?;
     progress.stage_complete("merge_pages").await?;
 
-    let lookup_batch = RecordBatch::try_new(
-        lookup_schema.clone(),
-        vec![
-            ScalarValue::iter_to_array(lookup_entries.iter().map(|(min, _, _, _)| min.clone()))?,
-            ScalarValue::iter_to_array(lookup_entries.iter().map(|(_, max, _, _)| max.clone()))?,
-            Arc::new(UInt32Array::from_iter_values(
-                lookup_entries
-                    .iter()
-                    .map(|(_, _, null_count, _)| *null_count),
-            )),
-            Arc::new(UInt32Array::from_iter_values(
-                lookup_entries.iter().map(|(_, _, _, page_idx)| *page_idx),
-            )),
-        ],
-    )?;
-    let mut lookup_file = store
-        .new_index_file(BTREE_LOOKUP_NAME, lookup_schema)
-        .await?;
     progress
         .stage_start("write_lookup_file", Some(1), "files")
         .await?;
-    lookup_file.write_record_batch(lookup_batch).await?;
-    let lookup_file = lookup_file.finish_with_metadata(metadata).await?;
+    let lookup_file = lookup_buf.finish(write_store, Some(metadata)).await?;
     progress.stage_progress("write_lookup_file", 1).await?;
     progress.stage_complete("write_lookup_file").await?;
 
@@ -3772,24 +3834,26 @@ fn add_offset_to_page_idx(batch: &RecordBatch, offset: u32) -> Result<RecordBatc
     Ok(new_batch)
 }
 
-/// Merge pages using Datafusion's SortPreservingMergeExec
-/// which implements a K-way merge algorithm with fixed-size output batches
+/// Merge partition page files using the linear-space O(k) byte-bounded k-way
+/// merge and streaming sub-batch page accumulator.
 #[allow(clippy::too_many_arguments)]
 async fn merge_pages(
     part_lookup_files: &[String],
     page_files_map: &HashMap<u64, &String>,
     store: &dyn IndexStore,
+    write_store: &dyn IndexStore,
     batch_size: u64,
     page_file: &mut Box<dyn IndexWriter>,
+    lookup_buf: &mut BTreeLookupBuffer,
     arrow_schema: Arc<Schema>,
     batch_readhead: Option<usize>,
     progress: Arc<dyn IndexBuildProgress>,
-) -> Result<Vec<(ScalarValue, ScalarValue, u32, u32)>> {
-    let mut lookup_entries = Vec::new();
-    let mut page_idx = 0u32;
-
+    memory_pool: Arc<dyn MemoryPool>,
+    max_page_varlen_bytes: u64,
+) -> Result<()> {
+    let batch_size_usize = checked_batch_size(batch_size).map_err(Error::invalid_input)?;
     debug!(
-        "Starting SortPreservingMerge with {} partitions",
+        "Starting byte-bounded k-way merge with {} partitions",
         part_lookup_files.len()
     );
 
@@ -3797,8 +3861,16 @@ async fn merge_pages(
     let row_addr_field = arrow_schema.field(1).clone().with_name(ROW_ADDR);
     let stream_schema = Arc::new(Schema::new(vec![value_field, row_addr_field]));
 
-    // Create execution plans for each stream
-    let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+    let num_inputs = part_lookup_files.len().max(1);
+    let (per_input_batch_bytes, constrained) =
+        btree_merge_batch_budget(memory_pool.as_ref(), num_inputs);
+    let readahead = if constrained {
+        1
+    } else {
+        u32::try_from(batch_readhead.unwrap_or(1)).unwrap_or(u32::MAX)
+    };
+
+    let mut inputs: Vec<SendableRecordBatchStream> = Vec::with_capacity(part_lookup_files.len());
     for lookup_file in part_lookup_files {
         let partition_id = extract_partition_id(lookup_file)?;
         let page_file_name = (*page_files_map.get(&partition_id).ok_or_else(|| {
@@ -3810,25 +3882,35 @@ async fn merge_pages(
         .clone();
 
         let reader = store.open_index_file(&page_file_name).await?;
+        let reader = reader
+            .with_batch_size_bytes(per_input_batch_bytes as u64)
+            .unwrap_or(reader);
 
+        let stream_schema_clone = stream_schema.clone();
         let stream = reader
-            .read_record_batch_stream(
-                batch_size,
-                u32::try_from(batch_readhead.unwrap_or(1)).unwrap_or(u32::MAX),
-            )
+            .read_record_batch_stream(batch_size, readahead)
             .await?
             .map_err(DataFusionError::from)
+            .map_ok(move |batch| {
+                RecordBatch::try_new(
+                    stream_schema_clone.clone(),
+                    vec![batch.column(0).clone(), batch.column(1).clone()],
+                )
+                .unwrap()
+            })
             .boxed();
 
-        let sendable_stream =
+        let sendable_stream: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(stream_schema.clone(), stream));
-        inputs.push(Arc::new(OneShotExec::new(sendable_stream)));
+        inputs.push(accounted_rechunk_stream(
+            sendable_stream,
+            per_input_batch_bytes,
+            memory_pool.clone(),
+            "BTreeMergePagesRechunk",
+            Some(0),
+        ));
     }
 
-    // Create Union execution plan to combine all partitions
-    let union_inputs = UnionExec::try_new(inputs)?;
-
-    // Create SortPreservingMerge execution plan
     let value_column_index = stream_schema.index_of(VALUE_COLUMN_NAME)?;
     let sort_expr = PhysicalSortExpr {
         expr: Arc::new(Column::new(VALUE_COLUMN_NAME, value_column_index)),
@@ -3837,44 +3919,57 @@ async fn merge_pages(
             nulls_first: true,
         },
     };
-
-    let merge_exec = Arc::new(SortPreservingMergeExec::new(
+    let runtime_env = runtime_env_with_memory_pool(memory_pool.clone(), None)?;
+    let mut merged = byte_bounded_kway_merge_with_pressure_yield(
+        inputs,
+        stream_schema,
         [sort_expr].into(),
-        union_inputs,
-    ));
+        per_input_batch_bytes,
+        batch_size_usize,
+        memory_pool,
+        runtime_env,
+        "BTreeMergePages",
+    )
+    .await?;
 
-    let unchunked = execute_plan(
-        merge_exec,
-        LanceExecutionOptions {
-            use_spilling: false,
-            ..Default::default()
-        },
-    )?;
-
-    // Use chunk_concat_stream to ensure fixed batch sizes
-    let mut chunked_stream = chunk_concat_stream(unchunked, batch_size as usize);
-
-    // Process chunked stream
-    while let Some(batch) = chunked_stream.try_next().await? {
-        let writer_batch = RecordBatch::try_new(
-            arrow_schema.clone(),
-            vec![batch.column(0).clone(), batch.column(1).clone()],
-        )?;
-
-        page_file.write_record_batch(writer_batch).await?;
-
-        let min_val = ScalarValue::try_from_array(batch.column(0), 0)?;
-        let max_val = ScalarValue::try_from_array(batch.column(0), batch.num_rows() - 1)?;
-        let null_count = batch.column(0).logical_null_count() as u32;
-
-        lookup_entries.push((min_val, max_val, null_count, page_idx));
-        page_idx += 1;
-        progress
-            .stage_progress("merge_pages", page_idx as u64)
+    let mut page_acc = BTreePageAccumulator::with_coalesce_bytes(
+        batch_size_usize,
+        max_page_varlen_bytes,
+        BTreePageAccumulator::coalesce_bytes_for_pool(lookup_buf.reservation.pool().as_ref()),
+    );
+    let mut total_pages = 0u64;
+    while let Some(batch) = merged.try_next().await? {
+        if batch.num_rows() == 0 {
+            page_acc
+                .flush_pending_pieces(&arrow_schema, page_file.as_mut(), lookup_buf)
+                .await?;
+            lookup_buf.flush_for_upstream_pressure(write_store).await?;
+            continue;
+        }
+        let completed = page_acc
+            .write_batch(
+                batch,
+                &arrow_schema,
+                page_file.as_mut(),
+                lookup_buf,
+                write_store,
+                false,
+            )
             .await?;
+        if completed > 0 {
+            total_pages += completed as u64;
+            progress.stage_progress("merge_pages", total_pages).await?;
+        }
+    }
+    if page_acc
+        .finish_partial_page(&arrow_schema, page_file.as_mut(), lookup_buf, write_store)
+        .await?
+    {
+        total_pages += 1;
+        progress.stage_progress("merge_pages", total_pages).await?;
     }
 
-    Ok(lookup_entries)
+    Ok(())
 }
 
 // Sorts file paths by the partition ID extracted from file name.
@@ -4012,6 +4107,7 @@ pub struct BTreeParameters {
 struct BTreeTrainingRequest {
     parameters: BTreeParameters,
     criteria: TrainingCriteria,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
 }
 
 impl BTreeTrainingRequest {
@@ -4022,6 +4118,7 @@ impl BTreeTrainingRequest {
             // physical row addresses rather than row ids, so an FRI can repair
             // them after a rewrite.
             criteria: TrainingCriteria::new(TrainingOrdering::Values).with_row_addr(),
+            memory_pool: None,
         }
     }
 }
@@ -4033,6 +4130,10 @@ impl TrainingRequest for BTreeTrainingRequest {
 
     fn criteria(&self) -> &TrainingCriteria {
         &self.criteria
+    }
+
+    fn set_memory_pool(&mut self, pool: Arc<dyn MemoryPool>) {
+        self.memory_pool = Some(pool);
     }
 }
 
@@ -4095,7 +4196,12 @@ impl BasicTrainer for BTreeIndexPlugin {
         progress
             .stage_start("write_btree_index", None, "files")
             .await?;
-        let files = train_btree_index(
+        let pool = request
+            .memory_pool
+            .clone()
+            .unwrap_or_else(default_scalar_memory_pool);
+        let opts = BTreeWriteOptions::for_pool(pool.as_ref());
+        let files = write_btree_index_with_memory_pool(
             data,
             index_store,
             request
@@ -4104,6 +4210,9 @@ impl BasicTrainer for BTreeIndexPlugin {
                 .unwrap_or(DEFAULT_BTREE_BATCH_SIZE),
             None,
             None,
+            pool,
+            opts,
+            Arc::new(ScalarMemoryStats::default()),
         )
         .await?;
         progress.stage_complete("write_btree_index").await?;
@@ -9947,5 +10056,111 @@ mod tests {
         assert_eq!(state.page_lookup.all_null_pages, vec![0]);
         assert_eq!(state.page_lookup.null_pages, vec![1]);
         assert_state_roundtrips(&state);
+    }
+
+    #[tokio::test]
+    async fn test_btree_estimate_prefilter_cost_zero_payload_reads() {
+        use std::ops::Bound;
+
+        let tmpdir = TempObjDir::default();
+        let test_store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        // 5_000 rows across 10 pages (500 rows/page): 500 NULLs + 4_500 values in [0, 4500).
+        let mut vals: Vec<Option<i32>> = Vec::with_capacity(5_000);
+        let mut addrs: Vec<u64> = Vec::with_capacity(5_000);
+        for i in 0..5_000u64 {
+            if i < 500 {
+                vals.push(None);
+            } else {
+                vals.push(Some((i - 500) as i32));
+            }
+            addrs.push(i);
+        }
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int32, true),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vals)),
+                Arc::new(UInt64Array::from(addrs)),
+            ],
+        )
+        .unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(vec![Ok(batch)]),
+        ));
+        train_btree_index(stream, test_store.as_ref(), 500, None, None)
+            .await
+            .unwrap();
+        let index = BTreeIndex::load(test_store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+
+        // Point query touches 1 page; broad range touches almost all non-null pages.
+        let est_point = index
+            .estimate_search_cost(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(100))),
+                SearchOptions::default(),
+                5_000,
+            )
+            .await
+            .unwrap()
+            .expect("point estimate");
+        let est_broad = index
+            .estimate_search_cost(
+                &SargableQuery::Range(
+                    Bound::Included(ScalarValue::Int32(Some(0))),
+                    Bound::Unbounded,
+                ),
+                SearchOptions::default(),
+                5_000,
+            )
+            .await
+            .unwrap()
+            .expect("broad range estimate");
+        assert!(est_point.estimated_true_rows > 0);
+        assert!(est_broad.estimated_true_rows > est_point.estimated_true_rows);
+        assert!(est_broad.index_payload_bytes > est_point.index_payload_bytes);
+
+        // IsNull touches only null-bearing pages (500 null rows).
+        let est_null = index
+            .estimate_search_cost(&SargableQuery::IsNull(), SearchOptions::default(), 5_000)
+            .await
+            .unwrap()
+            .expect("null estimate");
+        assert_eq!(est_null.estimated_true_rows, 500);
+        assert!(est_null.index_payload_bytes > 0);
+
+        // Missing value outside range touches 0 pages and 0 I/O bytes under 2VL,
+        // while under 3VL (`track_nulls=true`) it reads only the NULL page for unknown rows.
+        let est_miss_2vl = index
+            .estimate_search_cost(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(999_999))),
+                SearchOptions::default().with_track_nulls(false),
+                5_000,
+            )
+            .await
+            .unwrap()
+            .expect("missing value 2VL estimate");
+        assert_eq!(est_miss_2vl.estimated_true_rows, 0);
+        assert_eq!(est_miss_2vl.index_payload_bytes, 0);
+
+        let est_miss_3vl = index
+            .estimate_search_cost(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(999_999))),
+                SearchOptions::default().with_track_nulls(true),
+                5_000,
+            )
+            .await
+            .unwrap()
+            .expect("missing value 3VL estimate");
+        assert_eq!(est_miss_3vl.estimated_true_rows, 0);
+        assert_eq!(est_miss_3vl.estimated_unknown_rows, 500);
     }
 }

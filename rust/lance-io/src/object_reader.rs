@@ -4,6 +4,8 @@
 use std::fs::File;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::local::join_local_io;
 #[cfg(windows)]
@@ -35,7 +37,7 @@ use crate::{
 };
 
 mod streaming;
-pub(crate) use streaming::{read_stream_with_meta, read_with_meta};
+pub(crate) use streaming::{read_exact_range_stream, read_stream_with_meta, read_with_meta};
 
 /// GetResult extension for adapters whose conditional options differ from the
 /// object_store API. Returning an identifier does not imply support for using it.
@@ -90,8 +92,14 @@ pub struct CloudObjectReader {
     io_parallelism: usize,
     download_retry_count: usize,
     observe_transport: bool,
-    expected_generation: Option<(Arc<str>, u64)>,
+    expected_generation: Option<(ReadGeneration, u64)>,
     limit_range_body: bool,
+}
+
+#[derive(Debug)]
+enum ReadGeneration {
+    ETag(Arc<str>),
+    Version(Arc<str>),
 }
 
 impl DeepSizeOf for CloudObjectReader {
@@ -156,7 +164,12 @@ impl CloudObjectReader {
     }
 
     pub(crate) fn with_expected_generation(mut self, etag: &str, size: u64) -> Self {
-        self.expected_generation = Some((etag.into(), size));
+        self.expected_generation = Some((ReadGeneration::ETag(etag.into()), size));
+        self
+    }
+
+    pub(crate) fn with_expected_version(mut self, version: &str, size: u64) -> Self {
+        self.expected_generation = Some((ReadGeneration::Version(version.into()), size));
         self
     }
 
@@ -177,8 +190,11 @@ impl CloudObjectReader {
             range: Some(range.clone()),
             ..Default::default()
         };
-        if let Some((etag, _)) = &self.expected_generation {
-            options.if_match = Some(etag.to_string());
+        if let Some((generation, _)) = &self.expected_generation {
+            match generation {
+                ReadGeneration::ETag(etag) => options.if_match = Some(etag.to_string()),
+                ReadGeneration::Version(version) => options.version = Some(version.to_string()),
+            }
             options.extensions.insert(SnapshotGet);
         }
         let get_request = Arc::new(GetRequest {
@@ -309,6 +325,7 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
     let mut retries = download_retry_count;
     loop {
         let get_request_clone = get_request.clone();
+        let requested_at = stats.as_ref().map(|_| Instant::now());
         let get_result = if expected_range.is_some() {
             // A rejected condition must fall back to the ordinary read path.
             get_request_clone.get_range().await
@@ -316,42 +333,49 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
             do_with_retry_observed(move || get_request_clone.get_range(), stats.as_ref()).await
         }
         .map_err(E::from)?;
-        if let Some((size, range)) = &expected_range
-            && (get_result.meta.e_tag != get_request.options.if_match
-                || get_result.meta.size != *size
-                || &get_result.range != range
-                || get_result
-                    .extensions
-                    .get::<ConditionalGetSupport>()
-                    .is_some_and(|support| !support.has_if_match))
-        {
-            return Err(StorageError::Precondition {
-                path: get_request.path().to_string(),
-                source: "could not establish the object generation for this range".into(),
+        let responded_at = stats.as_ref().map(|_| Instant::now());
+        if let Some((size, range)) = &expected_range {
+            let support = get_result.extensions.get::<ConditionalGetSupport>();
+            let matches_generation = if get_request.options.version.is_some() {
+                get_result.meta.version == get_request.options.version
+                    && support.is_none_or(|support| support.has_version)
+            } else {
+                get_result.meta.e_tag == get_request.options.if_match
+                    && support.is_none_or(|support| support.has_if_match)
+            };
+            if !matches_generation || get_result.meta.size != *size || &get_result.range != range {
+                return Err(StorageError::Precondition {
+                    path: get_request.path().to_string(),
+                    source: "could not establish the object generation for this range".into(),
+                }
+                .into());
             }
-            .into());
         }
-        let (mut body, body_bytes) = match &expected_body {
+        let (get_result, timer) = match (&stats, requested_at, responded_at) {
+            (Some(stats), Some(requested_at), Some(responded_at)) => {
+                let (get_result, progress) = track_body(get_result);
+                let timer = CloudReadTimer {
+                    stats: stats.clone(),
+                    response_time: responded_at.duration_since(requested_at),
+                    responded_at,
+                    progress,
+                };
+                (get_result, Some(timer))
+            }
+            _ => (get_result, None),
+        };
+        let mut body = match &expected_body {
             Some(expected_body) => {
                 // Check before allocating or consuming the response body.
                 let size = expected_body.size(&get_result, get_request.path())?;
-                let body = read_sized_body(get_result, size).await;
-                let body_bytes = if stats.is_some() {
-                    body.as_ref().map_or(0, |bytes| bytes.len() as u64)
-                } else {
-                    0
-                };
-                (body, body_bytes)
+                read_sized_body(get_result, size).await
             }
             None => {
                 buffer_length(&get_result.range).map_err(E::from)?;
-                if stats.is_some() {
-                    read_body_observed(get_result).await
-                } else {
-                    (get_result.bytes().await, 0)
-                }
+                get_result.bytes().await
             }
         };
+        let body_len = body.as_ref().map_or(0, |bytes| bytes.len() as u64);
         if let Some((_, range)) = &expected_range
             && body
                 .as_ref()
@@ -363,8 +387,11 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
             ))
             .into());
         }
-        if let Some(stats) = &stats {
-            stats.record_cloud_reader_attempt(body_bytes, body.is_err());
+        if let Some(timer) = timer {
+            let body_bytes = timer.progress.as_ref().map_or(body_len, |p| p.bytes());
+            timer
+                .stats
+                .record_cloud_reader_attempt(body_bytes, body.is_err());
         }
         match body {
             Ok(bytes) => return Ok(bytes),
@@ -392,46 +419,83 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
     }
 }
 
-async fn read_body_observed(result: GetResult) -> (OSResult<Bytes>, u64) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if matches!(&result.payload, GetResultPayload::File(..)) {
-        let body = result.bytes().await;
-        let observed = body.as_ref().map_or(0, |bytes| bytes.len() as u64);
-        return (body, observed);
-    }
+/// Reports where one attempt's time went when dropped, so a download abandoned
+/// partway, which may be the slowest one, is reported too.
+struct CloudReadTimer {
+    stats: Arc<dyn IoStatsRecorder>,
+    response_time: Duration,
+    responded_at: Instant,
+    progress: Option<Arc<BodyProgress>>,
+}
 
-    let range_hint =
-        usize::try_from(result.range.end.saturating_sub(result.range.start)).unwrap_or_default();
-    let mut stream = result.into_stream();
-    let mut observed = 0_u64;
-
-    let first = match stream.next().await {
-        Some(Ok(chunk)) => chunk,
-        Some(Err(error)) => return (Err(error), observed),
-        None => return (Ok(Bytes::new()), observed),
-    };
-    observed = observed.saturating_add(first.len() as u64);
-
-    let second = match stream.next().await {
-        Some(Ok(chunk)) => chunk,
-        Some(Err(error)) => return (Err(error), observed),
-        None => return (Ok(first), observed),
-    };
-    observed = observed.saturating_add(second.len() as u64);
-    let initial_len = first.len().saturating_add(second.len());
-
-    let mut bytes = BytesMut::with_capacity(range_hint.max(initial_len));
-    bytes.extend_from_slice(&first);
-    bytes.extend_from_slice(&second);
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => return (Err(error), observed),
+impl Drop for CloudReadTimer {
+    fn drop(&mut self) {
+        let body_time = self.responded_at.elapsed();
+        let body_gap = match &self.progress {
+            Some(progress) => progress.longest_gap(),
+            None => body_time,
         };
-        observed = observed.saturating_add(chunk.len() as u64);
-        bytes.extend_from_slice(&chunk);
+        self.stats.record_cloud_read_timing(
+            self.response_time,
+            body_time,
+            self.response_time.max(body_gap),
+        );
     }
-    (Ok(bytes.freeze()), observed)
+}
+
+/// Bytes received of a streamed body, and the waits between its chunks.
+struct BodyProgress {
+    started: Instant,
+    bytes: AtomicU64,
+    /// When the last chunk arrived, since `started`.
+    last_chunk_ns: AtomicU64,
+    longest_gap_ns: AtomicU64,
+}
+
+impl BodyProgress {
+    fn elapsed_ns(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn record_chunk(&self, bytes: usize) {
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        let now = self.elapsed_ns();
+        let previous = self.last_chunk_ns.swap(now, Ordering::Relaxed);
+        self.longest_gap_ns
+            .fetch_max(now.saturating_sub(previous), Ordering::Relaxed);
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// The longest wait so far, including the one still going on.
+    fn longest_gap(&self) -> Duration {
+        let current = self
+            .elapsed_ns()
+            .saturating_sub(self.last_chunk_ns.load(Ordering::Relaxed));
+        Duration::from_nanos(current.max(self.longest_gap_ns.load(Ordering::Relaxed)))
+    }
+}
+
+/// Tracks a streamed body as it is read. A body read from a local file has no
+/// chunks to wait for.
+fn track_body(mut result: GetResult) -> (GetResult, Option<Arc<BodyProgress>>) {
+    let GetResultPayload::Stream(chunks) = result.payload else {
+        return (result, None);
+    };
+    let progress = Arc::new(BodyProgress {
+        started: Instant::now(),
+        bytes: AtomicU64::new(0),
+        last_chunk_ns: AtomicU64::new(0),
+        longest_gap_ns: AtomicU64::new(0),
+    });
+    let tracked = progress.clone();
+    let chunks = chunks.inspect(move |chunk| {
+        tracked.record_chunk(chunk.as_ref().map_or(0, |chunk| chunk.len()));
+    });
+    result.payload = GetResultPayload::Stream(chunks.boxed());
+    (result, Some(progress))
 }
 
 // Keep the existing small-file buffer bounded even if a store returns a body
@@ -1018,6 +1082,7 @@ mod tests {
     use std::fmt::{Display, Formatter};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use futures::stream::BoxStream;
     use rstest::rstest;
@@ -1050,6 +1115,7 @@ mod tests {
         body_polls: Arc<AtomicUsize>,
         head_requests: AtomicUsize,
         body_gate: Option<Arc<tokio::sync::Notify>>,
+        response_delay: Duration,
     }
 
     impl Default for PartialBodyStore {
@@ -1066,6 +1132,7 @@ mod tests {
                 body_polls: Arc::new(AtomicUsize::new(0)),
                 head_requests: AtomicUsize::new(0),
                 body_gate: None,
+                response_delay: Duration::ZERO,
             }
         }
     }
@@ -1095,6 +1162,9 @@ mod tests {
         }
         async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
             let request = self.requests.fetch_add(1, Ordering::SeqCst);
+            if !self.response_delay.is_zero() {
+                tokio::time::sleep(self.response_delay).await;
+            }
             if let Some(responses) = &self.responses {
                 self.request_options.lock().unwrap().push(options);
                 return responses.lock().unwrap().pop_front().unwrap();
@@ -1385,6 +1455,79 @@ mod tests {
         assert!(matches!(error, StorageError::Generic { .. }));
         assert!(error.to_string().contains("single buffer"), "{error}");
         assert_eq!(store.body_polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_copy_streams_when_backend_does_not_support_conditions() {
+        use crate::storage::Storage;
+
+        let mut head = stream_response(0..4, Vec::new()).unwrap();
+        head.meta.size = 4;
+        head.meta.e_tag = Some("inode-id".to_owned());
+        head.meta.version = None;
+        head.extensions.insert(ConditionalGetSupport {
+            has_if_match: false,
+            has_version: false,
+        });
+        let mut body = stream_response(0..4, vec![Ok(Bytes::from_static(b"data"))]).unwrap();
+        body.meta.size = 4;
+        let backend = streaming_store(vec![Ok(head), Ok(body)]);
+        let source = test_storage(backend.clone(), "test-cloud", 4, true);
+        let target = Storage::memory();
+        let path = Path::from("data");
+        source
+            .copy_admitted_index_file(&path, &target, &path, Some(4))
+            .await
+            .unwrap();
+
+        {
+            let requests = backend.request_options.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].head);
+            assert_eq!(requests[1].range, Some(0..4));
+            assert!(requests[1].if_match.is_none());
+            assert!(requests[1].version.is_none());
+        }
+        assert_eq!(target.read_one_all(&path).await.unwrap().as_ref(), b"data");
+    }
+
+    #[tokio::test]
+    async fn admitted_copy_reader_checks_range_before_collecting_body() {
+        let source = Arc::new(PartialBodyStore {
+            metadata_size: 16,
+            returned_range: Some(0..16),
+            body: vec![Bytes::from_static(b"0123456789abcdef")],
+            ..Default::default()
+        });
+        let reader = reader(source.clone(), 0).with_range_body_limit(true);
+        let error = reader.get_range_u64(0..4).await.unwrap_err();
+        assert!(error.to_string().contains("returned range"));
+        assert_eq!(source.body_polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_copy_reader_rejects_excess_body_and_different_version() {
+        let oversized = stream_response(0..4, vec![Ok(Bytes::from_static(b"abcde"))]);
+        let source = streaming_store(vec![oversized]);
+        let admitted = reader(source, 0).with_range_body_limit(true);
+        let error = admitted.get_range_u64(0..4).await.unwrap_err();
+        assert!(error.to_string().contains("exceeds expected 4 bytes"));
+
+        let mut changed = stream_response(0..4, vec![Ok(Bytes::from_static(b"new!"))]).unwrap();
+        changed.meta.size = 16;
+        changed.meta.version = Some("changed-version".to_owned());
+        changed.extensions.insert(ConditionalGetSupport {
+            has_if_match: false,
+            has_version: true,
+        });
+        let source = streaming_store(vec![Ok(changed)]);
+        let admitted = reader(source.clone(), 0)
+            .with_range_body_limit(true)
+            .with_expected_version("original-version", 16);
+        let error = admitted.get_range_u64(0..4).await.unwrap_err();
+        assert!(matches!(error, StorageError::Precondition { .. }));
+        let requests = source.request_options.lock().unwrap();
+        assert_eq!(requests[0].version.as_deref(), Some("original-version"));
     }
 
     #[rstest]
@@ -1941,8 +2084,100 @@ mod tests {
         assert_eq!(stats.attempts.load(Ordering::Relaxed), 2);
     }
 
+    #[derive(Debug, Default)]
+    struct TimingStats(Mutex<Vec<[Duration; 3]>>);
+
+    impl TimingStats {
+        /// The response time, body time and longest gap of the only attempt.
+        fn only_attempt(&self) -> [Duration; 3] {
+            let attempts = self.0.lock().unwrap();
+            assert_eq!(attempts.len(), 1);
+            attempts[0]
+        }
+    }
+
+    impl IoStatsRecorder for TimingStats {
+        fn record_request(&self, _ranges: &[Range<u64>]) {}
+
+        fn records_cloud_reader_attempts(&self) -> bool {
+            true
+        }
+
+        fn record_cloud_read_timing(
+            &self,
+            response_time: Duration,
+            body_time: Duration,
+            longest_gap: Duration,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push([response_time, body_time, longest_gap]);
+        }
+    }
+
+    /// Every download takes as long, but only a trickle keeps receiving data.
+    #[rstest]
+    #[case::trickle(0, [20; 5], false)]
+    #[case::frozen_partway(0, [0, 0, 100, 0, 0], true)]
+    #[case::frozen_before_the_response(100, [0; 5], true)]
     #[tokio::test]
-    async fn observed_body_collects_multiple_chunks_and_empty_streams() {
+    async fn longest_gap_tells_a_frozen_download_from_a_trickle(
+        #[case] response_ms: u64,
+        #[case] chunks_ms: [u64; 5],
+        #[case] is_frozen: bool,
+    ) {
+        let chunks = stream::iter(chunks_ms).then(|wait_ms| async move {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            Ok(Bytes::from_static(b"ab"))
+        });
+        let mut response = stream_response(0..10, vec![]).unwrap();
+        response.payload = GetResultPayload::Stream(chunks.boxed());
+        let store = Arc::new(PartialBodyStore {
+            responses: Some(Mutex::new(VecDeque::from([Ok(response)]))),
+            response_delay: Duration::from_millis(response_ms),
+            ..Default::default()
+        });
+        let stats = Arc::new(TimingStats::default());
+
+        reader(store, 0)
+            .get_range_with_stats_u64(0..10, stats.clone())
+            .await
+            .unwrap();
+
+        let [response_time, body_time, longest_gap] = stats.only_attempt();
+        let total = response_time + body_time;
+        assert!(total >= Duration::from_millis(90), "{total:?}");
+        assert_eq!(response_time > body_time, response_ms > 0);
+        assert_eq!(
+            longest_gap > total / 2,
+            is_frozen,
+            "{longest_gap:?} of {total:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn abandoned_download_still_reports_its_time() {
+        const PATIENCE: Duration = Duration::from_millis(100);
+        let store = Arc::new(PartialBodyStore {
+            failed_downloads: 0,
+            // Never notified, so the body never arrives.
+            body_gate: Some(Arc::new(tokio::sync::Notify::new())),
+            ..Default::default()
+        });
+        let stats = Arc::new(TimingStats::default());
+        let reader = reader(store, 0);
+        let read = reader.get_range_with_stats_u64(0..1024, stats.clone());
+
+        assert!(tokio::time::timeout(PATIENCE, read).await.is_err());
+
+        let [_, body_time, longest_gap] = stats.only_attempt();
+        assert!(body_time >= PATIENCE / 2, "{body_time:?}");
+        assert!(longest_gap >= PATIENCE / 2, "{longest_gap:?}");
+    }
+
+    #[tokio::test]
+    async fn observed_body_counts_every_chunk() {
         let store = PartialBodyStore {
             metadata_size: 96,
             body: vec![
@@ -1953,28 +2188,15 @@ mod tests {
             failed_downloads: 0,
             ..Default::default()
         };
-        let result = store
-            .get_opts(&Path::from("multi"), GetOptions::default())
-            .await
-            .unwrap();
-        let (body, observed) = read_body_observed(result).await;
-        assert_eq!(body.unwrap().len(), 96);
-        assert_eq!(observed, 96);
+        let stats = Arc::new(TransportStats::default());
 
-        let store = PartialBodyStore {
-            metadata_size: 0,
-            body: Vec::new(),
-            failed_downloads: 0,
-            ..Default::default()
-        };
-        let result = store
-            .get_opts(&Path::from("empty"), GetOptions::default())
+        let bytes = reader(Arc::new(store), 0)
+            .get_range_with_stats_u64(0..96, stats.clone())
             .await
             .unwrap();
-        let (body, observed) = read_body_observed(result).await;
-        assert!(body.unwrap().is_empty());
-        assert_eq!(observed, 0);
-        assert_eq!(store.body_polls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(bytes.len(), 96);
+        assert_eq!(stats.body_bytes.load(Ordering::Relaxed), 96);
     }
 
     #[tokio::test]

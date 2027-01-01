@@ -8,11 +8,14 @@
 //! umbrella crate. Anything that needs a `SessionContext`, SQL or the optimizer
 //! belongs in `lance-datafusion`, which re-exports this crate's modules.
 
-mod byte_bounded_sort;
+#[doc(hidden)]
+pub mod byte_bounded_sort;
 pub mod chunker;
 #[cfg(any(test, feature = "datagen"))]
 pub mod datagen;
 pub mod exec;
 pub mod expr;
+mod orderable_scalar;
+pub use orderable_scalar::OrderableScalarValue;
 pub mod udf;
 pub mod utils;

@@ -867,7 +867,8 @@ pub(crate) async fn sample_unseen_training_data(
         Some(drawn_offsets),
         Some(max_drawn),
         ivf_training_sample_block_rows()?,
-    )?;
+    )
+    .await?;
     sample_nullable_fsl(
         column,
         sample_size,
@@ -1121,7 +1122,8 @@ async fn sample_training_data(
             None,
             None,
             block_rows,
-        )?;
+        )
+        .await?;
         return match vector_field.data_type() {
             DataType::FixedSizeList(_, _) => {
                 sample_nullable_fsl(
@@ -1172,7 +1174,8 @@ async fn sample_training_data(
                 None,
                 None,
                 block_rows,
-            )?;
+            )
+            .await?;
             sample_nullable_fsl(
                 column,
                 sample_size_hint,
@@ -1225,7 +1228,7 @@ fn sample_training_data_scan(
 /// `1` draws independent rows. A round draws single rows once it needs fewer
 /// than `block_rows` more.
 #[allow(clippy::too_many_arguments)]
-fn sample_training_data_scan_by_indices(
+async fn sample_training_data_scan_by_indices(
     dataset: &Dataset,
     column: &str,
     num_rows: usize,
@@ -1244,8 +1247,8 @@ fn sample_training_data_scan_by_indices(
     }
 
     let selected_fragments = Arc::new(match fragment_ids {
-        Some(ids) => dataset.get_fragments_from_ids(ids)?,
-        None => dataset.get_fragments(),
+        Some(ids) => dataset.load_file_fragments_by_ids(ids, true).await?,
+        None => dataset.load_file_fragments().await?,
     });
     let dataset = Arc::new(dataset.clone());
     let projection = Arc::new(
@@ -2182,6 +2185,7 @@ mod tests {
             None,
             1,
         )
+        .await
         .unwrap();
         let batch = scan.next().await.unwrap().unwrap();
         assert_eq!(batch.num_rows(), SAMPLE_ROWS);
@@ -2303,6 +2307,7 @@ mod tests {
             None,
             block_rows,
         )
+        .await
         .unwrap();
         let sample = sample_nullable_fsl(
             "vec",
@@ -2407,6 +2412,7 @@ mod tests {
             None,
             BLOCK_ROWS,
         )
+        .await
         .unwrap()
         .inspect_ok(move |_| {
             round_count.fetch_add(1, Ordering::Relaxed);
@@ -3162,6 +3168,7 @@ mod tests {
             None,
             1,
         )
+        .await
         .unwrap();
 
         let mut rows_read = 0;

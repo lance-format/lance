@@ -13,7 +13,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
-use lance_encoding::decoder::{ColumnInfo, PageEncoding};
+use lance_encoding::decoder::{ColumnInfo, PageEncoding, PageInfo};
 use lance_encoding::format::metadata::page_layout::Layout;
 use lance_encoding::{EncodingsIo, SubmittedIoRequest};
 
@@ -23,6 +23,10 @@ pub(super) const SINGLE_GET_MAX_WASTE_BYTES: u64 = 64 * 1024;
 
 /// Hard upper bound on a single-GET span so skewed partitions still stream in chunks.
 pub(super) const SINGLE_GET_HARD_MAX_SPAN_BYTES: u64 = 16 * 1024 * 1024;
+
+const MAX_LAYOUT_PARTITIONS: usize = 65_536;
+const MAX_LAYOUT_BUFFERS_PER_PARTITION: usize = 64;
+const MAX_LAYOUT_BUFFERS: usize = 1 << 20;
 
 /// Compute the maximum span a single-GET may cover for the current reader
 /// options and scheduler capabilities.
@@ -48,20 +52,25 @@ pub(super) fn max_span_bytes(
 
 /// Enabled by default; set `LANCE_FILE_SINGLE_GET_RANGE=0` to disable.
 pub(super) fn single_get_range_enabled() -> bool {
-    match std::env::var("LANCE_FILE_SINGLE_GET_RANGE") {
-        Ok(value) => !matches!(
+    single_get_range_enabled_value(std::env::var("LANCE_FILE_SINGLE_GET_RANGE").ok().as_deref())
+}
+
+pub(super) fn single_get_range_enabled_value(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => !matches!(
             value.trim(),
             "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
         ),
-        Err(_) => true,
+        None => true,
     }
 }
 
 /// Returns true only when every projected top-level field maps 1:1 to a single
 /// physical column whose page row counts are in top-level row units (flat
-/// non-nested types or single-level `FixedSizeList` of a flat non-nested child).
-/// Nested types such as `Struct`, `List`, `Map`, `Union`, or
-/// `FixedSizeList<Struct, N>` return `false` and fall back to the normal reader.
+/// non-nested non-blob types or single-level `FixedSizeList` of a flat
+/// non-nested child). Nested types such as `Struct`, `List`, `Map`, `Union`,
+/// `FixedSizeList<Struct, N>`, and blob fields return `false` and fall back to
+/// the normal reader.
 pub(super) fn is_supported_single_get_schema(
     projected_schema: &Schema,
     column_indices: &[u32],
@@ -70,6 +79,9 @@ pub(super) fn is_supported_single_get_schema(
         return false;
     }
     projected_schema.fields.iter().all(|field| {
+        if field.is_blob() {
+            return false;
+        }
         let dt = field.data_type();
         if !dt.is_nested() {
             true
@@ -78,6 +90,306 @@ pub(super) fn is_supported_single_get_schema(
         } else {
             false
         }
+    })
+}
+
+/// Returns true if a page's encoding is eligible for exact single-GET range
+/// reads: v2.1/v2.2 structural `MiniBlockLayout`, `FullZipLayout`, and
+/// `ConstantLayout` (including inline constant and all-null pages), plus v2.3
+/// `Planar` pages. Rejects `Legacy`, `BlobLayout`, and structural pages missing
+/// a layout.
+pub(super) fn page_is_single_get_eligible(page: &PageInfo) -> bool {
+    match &page.encoding {
+        PageEncoding::Structural(layout) => matches!(
+            layout.layout,
+            Some(Layout::MiniBlockLayout(_) | Layout::FullZipLayout(_) | Layout::ConstantLayout(_))
+        ),
+        PageEncoding::Planar(_) => true,
+        PageEncoding::Legacy(_) => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SingleGetSpan {
+    /// Every matched page in the projection has zero on-disk buffer bytes
+    /// (for example, inline `ConstantLayout` or all-null pages), so reading the
+    /// partition requires 0 storage GETs without issuing a single-GET request.
+    ZeroIo,
+    /// Non-empty on-disk buffers coalesce into one contiguous byte span within
+    /// `max_span_bytes` and `max_waste_bytes`.
+    Range(Range<u64>),
+    /// Span exceeds `max_span_bytes`, non-buffer gap waste exceeds
+    /// `max_waste_bytes`, or range bounds are invalid.
+    Ineligible,
+}
+
+/// Classifies non-empty `(start, end)` buffer intervals against `max_span_bytes`
+/// and `max_waste_bytes`.
+pub(super) fn classify_buffers_span(
+    ranges: &mut [(u64, u64)],
+    max_span_bytes: u64,
+    max_waste_bytes: u64,
+) -> SingleGetSpan {
+    if ranges.is_empty() {
+        return SingleGetSpan::ZeroIo;
+    }
+    if max_span_bytes == 0 {
+        return SingleGetSpan::Ineligible;
+    }
+
+    ranges.sort_unstable();
+    let min_start = ranges[0].0;
+    let mut max_end = ranges[0].1;
+    let mut unique_useful_bytes = 0u64;
+    let mut cur_start = ranges[0].0;
+    let mut cur_end = ranges[0].1;
+    if cur_end < cur_start {
+        return SingleGetSpan::Ineligible;
+    }
+    for &(start, end) in ranges.iter().skip(1) {
+        if end < start {
+            return SingleGetSpan::Ineligible;
+        }
+        if end > max_end {
+            max_end = end;
+        }
+        if start <= cur_end {
+            cur_end = cur_end.max(end);
+        } else {
+            unique_useful_bytes += cur_end - cur_start;
+            cur_start = start;
+            cur_end = end;
+        }
+    }
+    unique_useful_bytes += cur_end - cur_start;
+
+    let Some(span) = max_end.checked_sub(min_start) else {
+        return SingleGetSpan::Ineligible;
+    };
+    if span == 0 || span > max_span_bytes {
+        return SingleGetSpan::Ineligible;
+    }
+    let Some(waste) = span.checked_sub(unique_useful_bytes) else {
+        return SingleGetSpan::Ineligible;
+    };
+    if waste > max_waste_bytes {
+        return SingleGetSpan::Ineligible;
+    }
+    SingleGetSpan::Range(min_start..max_end)
+}
+
+/// Partition-level single-GET coalescing and small-column physical fragmentation
+/// summary returned by [`crate::reader::FileReader::single_get_partition_layout_stats`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SingleGetPartitionLayoutStats {
+    /// Non-empty partitions examined across the file.
+    pub nonempty_partitions: usize,
+    /// Non-empty partitions where the full projection and every requested
+    /// sub-projection satisfy single-GET coalescing (or require zero I/O).
+    pub coalesceable_partitions: usize,
+    /// Non-empty partitions that have at least one non-zero-byte on-disk
+    /// buffer in `run_columns`.
+    pub small_disk_partitions: usize,
+    /// Discontiguous on-disk byte runs across `run_columns` separated by gaps
+    /// strictly greater than `run_gap`.
+    pub small_column_runs: usize,
+}
+
+/// Evaluates partition-level single-GET eligibility and `run_columns` physical
+/// fragmentation over file metadata using the exact same page eligibility,
+/// Pass-1 exact-single-page rule, and interval span classification as
+/// [`SingleGetIndex`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_partition_layout(
+    schema: &Schema,
+    column_infos: &[Arc<ColumnInfo>],
+    file_num_rows: u64,
+    file_size: u64,
+    partition_offsets: &[usize],
+    partition_lengths: &[u32],
+    sub_projections: &[&[usize]],
+    run_columns: &[usize],
+    run_gap: u64,
+    max_span_bytes: u64,
+    max_waste_bytes: u64,
+) -> Option<SingleGetPartitionLayoutStats> {
+    let num_cols = column_infos.len();
+    if partition_offsets.len() != partition_lengths.len()
+        || partition_lengths.len() > MAX_LAYOUT_PARTITIONS
+        || num_cols == 0
+        || max_span_bytes == 0
+    {
+        return None;
+    }
+
+    let all_col_indices: Vec<u32> = (0..num_cols)
+        .map(|i| u32::try_from(i).ok())
+        .collect::<Option<_>>()?;
+    if !is_supported_single_get_schema(schema, &all_col_indices) {
+        return None;
+    }
+    if column_infos.iter().enumerate().any(|(i, c)| {
+        c.index as usize != i || c.buffer_offsets_and_sizes.iter().any(|&(_, size)| size > 0)
+    }) {
+        return None;
+    }
+
+    let mut is_run_col = vec![false; num_cols];
+    for &col_id in run_columns {
+        *is_run_col.get_mut(col_id)? = true;
+    }
+
+    let mut sub_proj_masks = Vec::with_capacity(sub_projections.len());
+    for sub_proj in sub_projections {
+        if sub_proj.is_empty() {
+            return None;
+        }
+        let mut mask = vec![false; num_cols];
+        for &col_id in *sub_proj {
+            *mask.get_mut(col_id)? = true;
+        }
+        sub_proj_masks.push(mask);
+    }
+
+    let mut cursors = vec![0usize; num_cols];
+    let mut buffers: Vec<(u64, u64, usize)> = Vec::with_capacity(MAX_LAYOUT_BUFFERS_PER_PARTITION);
+    let mut span_buf: Vec<(u64, u64)> = Vec::with_capacity(MAX_LAYOUT_BUFFERS_PER_PARTITION);
+    let mut remaining = MAX_LAYOUT_BUFFERS;
+    let mut next_row = 0usize;
+    let mut file_end = 0u64;
+    let mut small_end: Option<u64> = None;
+    let mut small_column_runs = 0usize;
+    let mut small_disk_partitions = 0usize;
+    let mut nonempty_partitions = 0usize;
+    let mut coalesceable_partitions = 0usize;
+    let mut col_exact_page = vec![false; num_cols];
+
+    for (&offset, &length) in partition_offsets.iter().zip(partition_lengths) {
+        let end = offset.checked_add(length as usize)?;
+        if offset != next_row || end as u64 > file_num_rows {
+            return None;
+        }
+        next_row = end;
+        if length == 0 {
+            continue;
+        }
+        nonempty_partitions += 1;
+        buffers.clear();
+        col_exact_page.fill(false);
+
+        for (id, info) in column_infos.iter().enumerate() {
+            let mut left = u64::from(length);
+            let mut col_pages = 0usize;
+            while left != 0 {
+                let page = info.page_infos.get(cursors[id])?;
+                if page.num_rows == 0 || page.num_rows > left || !page_is_single_get_eligible(page)
+                {
+                    return None;
+                }
+                let raw_bufs = page.buffer_offsets_and_sizes.len();
+                if raw_bufs > remaining {
+                    return None;
+                }
+                left -= page.num_rows;
+                col_pages += 1;
+                cursors[id] += 1;
+                remaining -= raw_bufs;
+
+                for &(start, bytes) in page.buffer_offsets_and_sizes.iter() {
+                    if bytes == 0 {
+                        continue;
+                    }
+                    if buffers.len() >= MAX_LAYOUT_BUFFERS_PER_PARTITION {
+                        return None;
+                    }
+                    let buf_end = start.checked_add(bytes)?;
+                    if buf_end > file_size {
+                        return None;
+                    }
+                    buffers.push((start, buf_end, id));
+                }
+            }
+            if col_pages == 1 {
+                col_exact_page[id] = true;
+            }
+        }
+
+        buffers.sort_unstable_by_key(|&(start, end, _)| (start, end));
+        let mut part_has_small_disk = false;
+        for &(start, end, col_id) in &buffers {
+            if start < file_end {
+                return None;
+            }
+            file_end = end;
+            if is_run_col[col_id] {
+                part_has_small_disk = true;
+                if small_end.is_none_or(|last| start - last > run_gap) {
+                    small_column_runs += 1;
+                }
+                small_end = Some(end);
+            }
+        }
+        if part_has_small_disk {
+            small_disk_partitions += 1;
+        }
+
+        let whole_has_exact = col_exact_page.iter().any(|&exact| exact);
+        let mut part_coalesceable = whole_has_exact && {
+            span_buf.clear();
+            span_buf.extend(buffers.iter().map(|&(s, e, _)| (s, e)));
+            !matches!(
+                classify_buffers_span(&mut span_buf, max_span_bytes, max_waste_bytes),
+                SingleGetSpan::Ineligible
+            )
+        };
+
+        if part_coalesceable {
+            for mask in &sub_proj_masks {
+                let sub_has_exact = mask
+                    .iter()
+                    .enumerate()
+                    .any(|(col_id, &in_proj)| in_proj && col_exact_page[col_id]);
+                if !sub_has_exact {
+                    part_coalesceable = false;
+                    break;
+                }
+                span_buf.clear();
+                span_buf.extend(
+                    buffers
+                        .iter()
+                        .filter(|&&(_, _, col_id)| mask[col_id])
+                        .map(|&(s, e, _)| (s, e)),
+                );
+                if matches!(
+                    classify_buffers_span(&mut span_buf, max_span_bytes, max_waste_bytes),
+                    SingleGetSpan::Ineligible
+                ) {
+                    part_coalesceable = false;
+                    break;
+                }
+            }
+        }
+
+        if part_coalesceable {
+            coalesceable_partitions += 1;
+        }
+    }
+
+    if next_row as u64 != file_num_rows
+        || !column_infos
+            .iter()
+            .zip(cursors)
+            .all(|(c, n)| c.page_infos.len() == n)
+    {
+        return None;
+    }
+
+    Some(SingleGetPartitionLayoutStats {
+        nonempty_partitions,
+        coalesceable_partitions,
+        small_disk_partitions,
+        small_column_runs,
     })
 }
 
@@ -134,11 +446,7 @@ impl SingleGetIndex {
 
             let mut row = 0u64;
             for page in col.page_infos.iter() {
-                if matches!(
-                    &page.encoding,
-                    PageEncoding::Structural(layout)
-                        if matches!(layout.layout, Some(Layout::BlobLayout(_)))
-                ) {
+                if !page_is_single_get_eligible(page) {
                     return None;
                 }
                 let page_end = row.checked_add(page.num_rows)?;
@@ -250,39 +558,10 @@ impl SingleGetIndex {
             }
         }
 
-        if ranges.is_empty() {
-            return None;
+        match classify_buffers_span(&mut ranges, max_span_bytes, max_waste_bytes) {
+            SingleGetSpan::Range(span) => Some(span),
+            SingleGetSpan::ZeroIo | SingleGetSpan::Ineligible => None,
         }
-
-        ranges.sort_unstable();
-        let min_start = ranges[0].0;
-        let mut max_end = ranges[0].1;
-        let mut unique_useful_bytes = 0u64;
-        let mut cur_start = ranges[0].0;
-        let mut cur_end = ranges[0].1;
-        for &(start, end) in ranges.iter().skip(1) {
-            if end > max_end {
-                max_end = end;
-            }
-            if start <= cur_end {
-                cur_end = cur_end.max(end);
-            } else {
-                unique_useful_bytes += cur_end - cur_start;
-                cur_start = start;
-                cur_end = end;
-            }
-        }
-        unique_useful_bytes += cur_end - cur_start;
-
-        let span = max_end.checked_sub(min_start)?;
-        if span == 0 || span > max_span_bytes {
-            return None;
-        }
-        let waste = span.checked_sub(unique_useful_bytes)?;
-        if waste > max_waste_bytes {
-            return None;
-        }
-        Some(min_start..max_end)
     }
 }
 
@@ -1700,5 +1979,858 @@ pub(super) mod tests {
         let cols_32 = vec![make_col(0, vec![make_page(100, &[(0, thirty_two)])])];
         let idx_32 = SingleGetIndex::try_build(&schema, &cols_32, &[0], 100).unwrap();
         assert_eq!(idx_32.plan_span(0..100, max_span, 64 * 1024), None);
+    }
+
+    #[test]
+    fn test_single_get_range_enabled_value_parsing() {
+        for enabled in [None, Some("1"), Some("true"), Some("yes"), Some("on")] {
+            assert!(
+                single_get_range_enabled_value(enabled),
+                "expected enabled for {enabled:?}"
+            );
+        }
+        for disabled in ["0", "false", "FALSE", "no", "NO", "off", "OFF", " 0 "] {
+            assert!(
+                !single_get_range_enabled_value(Some(disabled)),
+                "expected disabled for {disabled:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_page_is_single_get_eligible_and_schema_blob_rejection() {
+        use lance_encoding::format::metadata::{ConstantLayout, FullZipLayout};
+
+        let mk = |encoding: PageEncoding, buffers: &[(u64, u64)]| PageInfo {
+            num_rows: 1,
+            encoding,
+            buffer_offsets_and_sizes: Arc::from(buffers.to_vec()),
+            priority: 0,
+        };
+
+        assert!(page_is_single_get_eligible(&mk(
+            PageEncoding::Structural(Box::new(PageLayout {
+                layout: Some(Layout::MiniBlockLayout(MiniBlockLayout::default())),
+            })),
+            &[(0, 64)],
+        )));
+        assert!(page_is_single_get_eligible(&mk(
+            PageEncoding::Structural(Box::new(PageLayout {
+                layout: Some(Layout::FullZipLayout(FullZipLayout::default())),
+            })),
+            &[(0, 64)],
+        )));
+        // Inline 0-buffer ConstantLayout, external 1-buffer, 2-buffer rep/def, 3-buffer, all-null.
+        for bufs in [
+            &[][..],
+            &[(0, 8)][..],
+            &[(0, 4), (4, 4)][..],
+            &[(0, 4), (4, 4), (8, 8)][..],
+        ] {
+            assert!(page_is_single_get_eligible(&mk(
+                PageEncoding::Structural(Box::new(PageLayout {
+                    layout: Some(Layout::ConstantLayout(ConstantLayout::default())),
+                })),
+                bufs,
+            )));
+        }
+        assert!(page_is_single_get_eligible(&mk(
+            PageEncoding::Planar(Box::default()),
+            &[],
+        )));
+
+        // Reject BlobLayout, Structural(None), Legacy.
+        assert!(!page_is_single_get_eligible(&mk(
+            PageEncoding::Structural(Box::new(PageLayout {
+                layout: Some(Layout::BlobLayout(Box::default())),
+            })),
+            &[(0, 64)],
+        )));
+        assert!(!page_is_single_get_eligible(&mk(
+            PageEncoding::Structural(Box::new(PageLayout { layout: None })),
+            &[(0, 64)],
+        )));
+        assert!(!page_is_single_get_eligible(&mk(
+            PageEncoding::Legacy(Default::default()),
+            &[(0, 64)],
+        )));
+
+        // Schema with Blob v1 metadata must be rejected even on flat LargeBinary.
+        let mut blob_meta = std::collections::HashMap::new();
+        blob_meta.insert(lance_arrow::BLOB_META_KEY.to_string(), "true".to_string());
+        let blob_field = ArrowField::new("b", DataType::LargeBinary, true).with_metadata(blob_meta);
+        let blob_schema = Schema::try_from(&ArrowSchema::new(vec![blob_field])).unwrap();
+        assert!(blob_schema.fields[0].is_blob());
+        assert!(!is_supported_single_get_schema(&blob_schema, &[0]));
+    }
+
+    #[test]
+    fn test_classify_buffers_span_zero_io_range_and_ineligible() {
+        assert_eq!(
+            classify_buffers_span(&mut [], 8 << 20, 64 << 10),
+            SingleGetSpan::ZeroIo
+        );
+        assert_eq!(
+            classify_buffers_span(&mut [(100, 200), (200, 300)], 8 << 20, 64 << 10),
+            SingleGetSpan::Range(100..300)
+        );
+        // Overlapping intervals do not double-count useful bytes.
+        assert_eq!(
+            classify_buffers_span(&mut [(100, 250), (200, 300)], 8 << 20, 0),
+            SingleGetSpan::Range(100..300)
+        );
+        // Gap > max_waste_bytes -> Ineligible.
+        assert_eq!(
+            classify_buffers_span(&mut [(0, 100), (100_000, 100_100)], 8 << 20, 64 << 10),
+            SingleGetSpan::Ineligible
+        );
+        // Span > max_span_bytes -> Ineligible.
+        assert_eq!(
+            classify_buffers_span(&mut [(0, 2000)], 1024, 64 << 10),
+            SingleGetSpan::Ineligible
+        );
+        // Inverted interval -> Ineligible.
+        assert_eq!(
+            classify_buffers_span(&mut [(200, 100)], 8 << 20, 64 << 10),
+            SingleGetSpan::Ineligible
+        );
+    }
+
+    #[test]
+    fn test_evaluate_partition_layout_constant_pages_fragmentation_and_bounds() {
+        use lance_encoding::format::metadata::{ConstantLayout, FullZipLayout};
+
+        let make_fz_page = |num_rows: u64, offset: u64, bytes: u64| PageInfo {
+            num_rows,
+            priority: 0,
+            encoding: PageEncoding::Structural(Box::new(PageLayout {
+                layout: Some(Layout::FullZipLayout(FullZipLayout::default())),
+            })),
+            buffer_offsets_and_sizes: Arc::new([(offset, bytes)]),
+        };
+        let make_const_page = |num_rows: u64, buffers: &[(u64, u64)]| PageInfo {
+            num_rows,
+            priority: 0,
+            encoding: PageEncoding::Structural(Box::new(PageLayout {
+                layout: Some(Layout::ConstantLayout(ConstantLayout::default())),
+            })),
+            buffer_offsets_and_sizes: Arc::from(buffers.to_vec()),
+        };
+        let col_fz = |id: u32, pages: &[(u64, u64, u64)]| {
+            make_col(
+                id,
+                pages
+                    .iter()
+                    .map(|&(r, off, sz)| make_fz_page(r, off, sz))
+                    .collect(),
+            )
+        };
+
+        let schema = make_flat_schema(4);
+        let plane0: &[usize] = &[0, 1];
+        let plane1: &[usize] = &[2, 3];
+        let small_cols: &[usize] = &[1, 3];
+        let max_span = crate::reader::DEFAULT_READ_CHUNK_SIZE;
+        let max_waste = SINGLE_GET_MAX_WASTE_BYTES;
+        let unit = 1u64 << 16;
+
+        // 1) Two fragmented multi-row partitions separated by an empty partition (0 rows)
+        //    and a 1-row inline ConstantLayout singleton partition (0 disk buffers on small cols).
+        let offsets = [0usize, 4096, 4096, 4097];
+        let lengths = [4096u32, 0, 1, 4096];
+        let total_rows = 8193u64;
+        // Partition 0: [0..11u], Partition 2 (singleton): code0 at 11u..11u+64, code1 at 11u+64..11u+256,
+        // small cols 1 & 3 are inline ConstantLayout with empty buffers!
+        // Partition 3: [12u..23u].
+        let mut infos = vec![
+            make_col(
+                0,
+                vec![
+                    make_fz_page(4096, 0, unit),
+                    make_fz_page(1, 11 * unit, 64),
+                    make_fz_page(4096, 12 * unit, unit),
+                ],
+            ),
+            make_col(
+                1,
+                vec![
+                    make_fz_page(4096, unit, unit),
+                    make_const_page(1, &[]),
+                    make_fz_page(4096, 13 * unit, unit),
+                ],
+            ),
+            make_col(
+                2,
+                vec![
+                    make_fz_page(4096, 2 * unit, 8 * unit),
+                    make_fz_page(1, 11 * unit + 64, 192),
+                    make_fz_page(4096, 14 * unit, 8 * unit),
+                ],
+            ),
+            make_col(
+                3,
+                vec![
+                    make_fz_page(4096, 10 * unit, unit),
+                    make_const_page(1, &[]),
+                    make_fz_page(4096, 22 * unit, unit),
+                ],
+            ),
+        ];
+        let stats = evaluate_partition_layout(
+            &schema,
+            &infos,
+            total_rows,
+            32 * unit,
+            &offsets,
+            &lengths,
+            &[plane0, plane1],
+            small_cols,
+            4096,
+            max_span,
+            max_waste,
+        )
+        .unwrap();
+        assert_eq!(
+            stats,
+            SingleGetPartitionLayoutStats {
+                nonempty_partitions: 3,
+                coalesceable_partitions: 3,
+                small_disk_partitions: 2,
+                small_column_runs: 4,
+            }
+        );
+
+        // 2) All-constant 0-buffer partition (ZeroIo) across every column in a partition:
+        //    counts as coalesceable without incrementing small_disk_partitions.
+        let zero_io_infos = vec![
+            make_col(0, vec![make_const_page(1, &[]), make_const_page(1, &[])]),
+            make_col(1, vec![make_const_page(1, &[]), make_const_page(1, &[])]),
+            make_col(2, vec![make_const_page(1, &[]), make_const_page(1, &[])]),
+            make_col(3, vec![make_const_page(1, &[]), make_const_page(1, &[])]),
+        ];
+        let zero_stats = evaluate_partition_layout(
+            &schema,
+            &zero_io_infos,
+            2,
+            0,
+            &[0, 1],
+            &[1, 1],
+            &[plane0, plane1],
+            small_cols,
+            4096,
+            max_span,
+            max_waste,
+        )
+        .unwrap();
+        assert_eq!(
+            zero_stats,
+            SingleGetPartitionLayoutStats {
+                nonempty_partitions: 2,
+                coalesceable_partitions: 2,
+                small_disk_partitions: 0,
+                small_column_runs: 0,
+            }
+        );
+
+        // 3) ConstantLayout with 1/2/3 buffers (including zero-byte rep buffer `(0, 0)`).
+        let mixed_const_infos = vec![
+            make_col(
+                0,
+                vec![
+                    make_fz_page(4096, 0, unit),
+                    make_const_page(1, &[(0, 0), (11 * unit, 64)]),
+                ],
+            ),
+            make_col(
+                1,
+                vec![
+                    make_fz_page(4096, unit, unit),
+                    make_const_page(1, &[(0, 0), (11 * unit + 64, 16), (11 * unit + 80, 16)]),
+                ],
+            ),
+            make_col(
+                2,
+                vec![
+                    make_fz_page(4096, 2 * unit, 8 * unit),
+                    make_const_page(1, &[(11 * unit + 96, 128)]),
+                ],
+            ),
+            make_col(
+                3,
+                vec![
+                    make_fz_page(4096, 10 * unit, unit),
+                    make_const_page(1, &[(0, 0)]),
+                ],
+            ),
+        ];
+        let mixed_stats = evaluate_partition_layout(
+            &schema,
+            &mixed_const_infos,
+            4097,
+            32 * unit,
+            &[0, 4096],
+            &[4096, 1],
+            &[plane0, plane1],
+            small_cols,
+            4096,
+            max_span,
+            max_waste,
+        )
+        .unwrap();
+        assert_eq!(mixed_stats.coalesceable_partitions, 2);
+        assert_eq!(mixed_stats.small_disk_partitions, 2);
+
+        // 3b) Low-dim DEEP-like 96d gap regression: ex_code = 262,080 B (< 256 KiB legacy
+        //     CLOUD_GAP), yet wider than S3 block_size (64 KiB) -> small columns stay
+        //     fragmented across all 4 partitions for both whole-partition and two-plane checks.
+        let (sign_b, small0_b, ex_b, small1_b) = (49_140u64, 81_900u64, 262_080u64, 32_760u64);
+        let deep_stride = sign_b + small0_b + ex_b + small1_b;
+        let deep_infos: Vec<_> = [
+            (0u64, sign_b),
+            (sign_b, small0_b),
+            (sign_b + small0_b, ex_b),
+            (sign_b + small0_b + ex_b, small1_b),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (rel, sz))| {
+            let pages: Vec<_> = (0..4u64)
+                .map(|p| (4095, p * deep_stride + rel, sz))
+                .collect();
+            col_fz(i as u32, &pages)
+        })
+        .collect();
+        let deep_offsets = [0usize, 4095, 8190, 12_285];
+        let deep_lengths = [4095u32; 4];
+        for subs in [&[plane0][..], &[plane0, plane1][..]] {
+            let deep_stats = evaluate_partition_layout(
+                &schema,
+                &deep_infos,
+                4 * 4095,
+                4 * deep_stride,
+                &deep_offsets,
+                &deep_lengths,
+                subs,
+                small_cols,
+                64 * 1024,
+                max_span,
+                max_waste,
+            )
+            .unwrap();
+            assert_eq!(deep_stats.nonempty_partitions, 4);
+            assert_eq!(deep_stats.coalesceable_partitions, 4);
+            assert_eq!(deep_stats.small_disk_partitions, 4);
+            // `sign_b` (49,140 B <= 64 KiB) merges adjacent `small1(p)` and `small0(p+1)`,
+            // while `ex_b` (262,080 B > 64 KiB) separates `small0(p)` and `small1(p)` -> 5 runs.
+            assert_eq!(deep_stats.small_column_runs, 5);
+        }
+        // Under a wider gap (>= ex_b), those small-column ranges collapse into 1 run.
+        let deep_wide_gap = evaluate_partition_layout(
+            &schema,
+            &deep_infos,
+            4 * 4095,
+            4 * deep_stride,
+            &deep_offsets,
+            &deep_lengths,
+            &[plane0, plane1],
+            small_cols,
+            ex_b,
+            max_span,
+            max_waste,
+        )
+        .unwrap();
+        assert_eq!(deep_wide_gap.small_column_runs, 1);
+
+        // 4) Negative controls: wide gap collapses runs, sign spanning ex breaks plane 0,
+        //    column-major crossing partitions returns None, bad bounds/overlap/truncation return None.
+        let wide_gap = evaluate_partition_layout(
+            &schema,
+            &infos,
+            total_rows,
+            32 * unit,
+            &offsets,
+            &lengths,
+            &[plane0, plane1],
+            small_cols,
+            16 * unit,
+            max_span,
+            max_waste,
+        )
+        .unwrap();
+        assert_eq!(wide_gap.small_column_runs, 1);
+
+        let sign_spans_ex = vec![
+            col_fz(0, &[(4096, 0, unit), (4096, 11 * unit, unit)]),
+            col_fz(1, &[(4096, 9 * unit, unit), (4096, 20 * unit, unit)]),
+            col_fz(2, &[(4096, unit, 8 * unit), (4096, 12 * unit, 8 * unit)]),
+            col_fz(3, &[(4096, 10 * unit, unit), (4096, 21 * unit, unit)]),
+        ];
+        let bad_plane0 = evaluate_partition_layout(
+            &schema,
+            &sign_spans_ex,
+            8192,
+            32 * unit,
+            &[0, 4096],
+            &[4096, 4096],
+            &[plane0, plane1],
+            small_cols,
+            4096,
+            max_span,
+            max_waste,
+        )
+        .unwrap();
+        assert_eq!(bad_plane0.coalesceable_partitions, 0);
+
+        let col_major = vec![
+            col_fz(0, &[(8192, 0, 2 * unit)]),
+            col_fz(1, &[(8192, 2 * unit, 2 * unit)]),
+            col_fz(2, &[(8192, 4 * unit, 16 * unit)]),
+            col_fz(3, &[(8192, 20 * unit, 2 * unit)]),
+        ];
+        assert!(
+            evaluate_partition_layout(
+                &schema,
+                &col_major,
+                8192,
+                32 * unit,
+                &[0, 4096],
+                &[4096, 4096],
+                &[plane0, plane1],
+                small_cols,
+                4096,
+                max_span,
+                max_waste,
+            )
+            .is_none()
+        );
+
+        // Strict monotonic `start < file_end`, overflow, and truncation must return None.
+        for bad_col2 in [
+            col_fz(2, &[(8193, 2 * unit, 8 * unit)]),
+            col_fz(2, &[(4096, u64::MAX, 1)]),
+            col_fz(
+                2,
+                &[
+                    (4096, unit, 8 * unit),
+                    (1, 11 * unit + 64, 192),
+                    (4096, 14 * unit, 8 * unit),
+                ],
+            ),
+            col_fz(2, &[(4096, 2 * unit, 8 * unit)]),
+        ] {
+            infos[2] = bad_col2;
+            assert!(
+                evaluate_partition_layout(
+                    &schema,
+                    &infos,
+                    total_rows,
+                    32 * unit,
+                    &offsets,
+                    &lengths,
+                    &[plane0, plane1],
+                    small_cols,
+                    4096,
+                    max_span,
+                    max_waste,
+                )
+                .is_none()
+            );
+        }
+
+        // 5) Pass-1 exact single-page parity & plane 1 split handling.
+        let plane1_no_exact = vec![
+            col_fz(0, &[(4096, 0, 2 * unit), (4096, 12 * unit, 2 * unit)]),
+            col_fz(
+                1,
+                &[(4096, 2 * unit, 2 * unit), (4096, 14 * unit, 2 * unit)],
+            ),
+            col_fz(
+                2,
+                &[
+                    (2048, 4 * unit, 3 * unit),
+                    (2048, 7 * unit, 3 * unit),
+                    (4096, 16 * unit, 6 * unit),
+                ],
+            ),
+            col_fz(
+                3,
+                &[
+                    (2048, 10 * unit, unit),
+                    (2048, 11 * unit, unit),
+                    (4096, 22 * unit, 2 * unit),
+                ],
+            ),
+        ];
+        let with_p1 = evaluate_partition_layout(
+            &schema,
+            &plane1_no_exact,
+            8192,
+            32 * unit,
+            &[0, 4096],
+            &[4096, 4096],
+            &[plane0, plane1],
+            small_cols,
+            4096,
+            max_span,
+            max_waste,
+        )
+        .unwrap();
+        assert_eq!(with_p1.coalesceable_partitions, 1);
+        let p0_only = evaluate_partition_layout(
+            &schema,
+            &plane1_no_exact,
+            8192,
+            32 * unit,
+            &[0, 4096],
+            &[4096, 4096],
+            &[plane0],
+            small_cols,
+            4096,
+            max_span,
+            max_waste,
+        )
+        .unwrap();
+        assert_eq!(p0_only.coalesceable_partitions, 2);
+
+        // 6) MAX_LAYOUT_BUFFERS_PER_PARTITION (64 allowed, 65 rejected).
+        let schema1 = make_flat_schema(1);
+        let bufs_64: Vec<(u64, u64)> = (0..64u64).map(|i| (i * 16, 16)).collect();
+        let bufs_65: Vec<(u64, u64)> = (0..65u64).map(|i| (i * 16, 16)).collect();
+        let ok_64 = vec![make_col(0, vec![make_page(10, &bufs_64)])];
+        let bad_65 = vec![make_col(0, vec![make_page(10, &bufs_65)])];
+        assert!(
+            evaluate_partition_layout(
+                &schema1,
+                &ok_64,
+                10,
+                2048,
+                &[0],
+                &[10],
+                &[&[0]],
+                &[0],
+                64,
+                max_span,
+                max_waste,
+            )
+            .is_some()
+        );
+        assert!(
+            evaluate_partition_layout(
+                &schema1,
+                &bad_65,
+                10,
+                2048,
+                &[0],
+                &[10],
+                &[&[0]],
+                &[0],
+                64,
+                max_span,
+                max_waste,
+            )
+            .is_none()
+        );
+    }
+
+    /// Real v2.2 & v2.3 (`Planar`) files with a 1-row constant partition between
+    /// two multi-row partitions verify that `single_get_partition_layout_stats`
+    /// accepts both `ConstantLayout` (v2.2) and `Planar` (v2.3) pages, and that
+    /// reading every partition issues `<= 1` post-open storage submission.
+    #[tokio::test]
+    async fn test_v22_constant_and_v23_planar_partition_layout_stats_and_reads() {
+        let _guard = ENV_LOCK.lock().await;
+        let dir = TempStdDir::default();
+        let store = Arc::new(Storage::local());
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("_rowid", DataType::UInt64, false),
+            ArrowField::new("factor", DataType::Float32, false),
+            ArrowField::new(
+                "code",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::UInt8, true)),
+                    64,
+                ),
+                false,
+            ),
+        ]));
+        let lance_schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+
+        let make_part = |base: u64, rows: usize| -> RecordBatch {
+            let ids = UInt64Array::from_iter_values(base..base + rows as u64);
+            let factors = arrow_array::Float32Array::from_iter_values(
+                (0..rows).map(|i| (base as f32) + (i as f32) * 0.25),
+            );
+            let bytes: Vec<u8> = (0..rows * 64)
+                .map(|i| ((base as usize + i) & 0xff) as u8)
+                .collect();
+            let code = FixedSizeListArray::try_new(
+                Arc::new(ArrowField::new("item", DataType::UInt8, true)),
+                64,
+                Arc::new(arrow_array::UInt8Array::from(bytes)),
+                None,
+            )
+            .unwrap();
+            RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![
+                    Arc::new(ids) as ArrayRef,
+                    Arc::new(factors) as ArrayRef,
+                    Arc::new(code) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+
+        let p0 = make_part(0, 64);
+        let p1 = make_part(64, 1); // 1-row singleton -> ConstantLayout on v2.2!
+        let p2 = make_part(65, 64);
+
+        // SAFETY: Serialized via ENV_LOCK in this test module.
+        unsafe {
+            std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
+        }
+
+        for version in [ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3] {
+            let path = dir.join(format!("const_part_{version}.lance"));
+            let obj_path = ObjPath::from(path.to_str().unwrap());
+            let mut writer = crate::versions::create_writer(
+                version,
+                store.create(&obj_path).await.unwrap(),
+                lance_schema.clone(),
+                FileWriterOptions::default(),
+            )
+            .unwrap();
+            for batch in [&p0, &p1, &p2] {
+                writer.prepare_for_flush();
+                writer.write_batch(batch).await.unwrap();
+            }
+            writer.finish().await.unwrap();
+
+            let file_size = store.size(&obj_path).await.unwrap();
+            let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+            let mut reader = FileReader::try_open(
+                sched
+                    .open_file(&obj_path, &CachedFileSize::new(file_size))
+                    .await
+                    .unwrap(),
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+
+            if version == ConcreteFileVersion::V2_2 {
+                let p1_rowid = &reader.metadata().column_infos[0].page_infos[1];
+                assert!(
+                    matches!(
+                        &p1_rowid.encoding,
+                        PageEncoding::Structural(l) if matches!(l.layout, Some(Layout::ConstantLayout(_)))
+                    ),
+                    "v2.2 1-row _rowid page must use ConstantLayout, got {:?}",
+                    p1_rowid.encoding
+                );
+                assert!(
+                    p1_rowid.buffer_offsets_and_sizes.is_empty(),
+                    "v2.2 1-row _rowid ConstantLayout must inline with 0 disk buffers"
+                );
+            } else {
+                assert!(matches!(
+                    reader.metadata().column_infos[0].page_infos[1].encoding,
+                    PageEncoding::Planar(_)
+                ));
+            }
+
+            let stats = reader
+                .single_get_partition_layout_stats(
+                    &[0, 64, 65],
+                    &[64, 1, 64],
+                    &[&[0, 1, 2]],
+                    &[0, 1],
+                    64,
+                )
+                .unwrap_or_else(|| panic!("version={version}: expected Some layout stats"));
+            assert_eq!(stats.nonempty_partitions, 3, "version={version}");
+            assert_eq!(stats.coalesceable_partitions, 3, "version={version}");
+
+            let submitted = Arc::new(std::sync::Mutex::new(Vec::<Vec<Range<u64>>>::new()));
+            reader.core.scheduler = Arc::new(RangeRecordingIo {
+                inner: reader.core.scheduler.clone(),
+                submitted: submitted.clone(),
+            });
+
+            for (range, expected) in [(0..64usize, &p0), (64..65usize, &p1), (65..129usize, &p2)] {
+                submitted.lock().unwrap().clear();
+                let batches: Vec<RecordBatch> = reader
+                    .read_stream(
+                        ReadBatchParams::Range(range.clone()),
+                        64,
+                        1,
+                        FilterExpression::no_filter(),
+                    )
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let got = arrow_select::concat::concat_batches(&arrow_schema, &batches).unwrap();
+                assert_eq!(&got, expected, "version={version} range={range:?}");
+                let reqs = submitted.lock().unwrap().len();
+                assert!(
+                    reqs <= 1,
+                    "version={version} range={range:?}: expected <= 1 GET, got {reqs}"
+                );
+            }
+        }
+    }
+
+    /// Separate test for an actual payload-budgeted v2.2 `FileReader`
+    /// (`has_payload_read_budget() == true`): verifies `single_get_partition_layout_stats`
+    /// returns `None` (staying synchronized with `reader.rs:3452` single-GET bypass)
+    /// while budgeted reads of 1-row `ConstantLayout` and multi-row partitions decode
+    /// bit-exact data cleanly.
+    #[tokio::test]
+    async fn test_payload_budgeted_v22_reader_declines_single_get_and_decodes_constant_pages() {
+        use lance_io::scheduler::PayloadReadBudget;
+
+        #[derive(Debug)]
+        struct UnlimitedTestBudget;
+
+        impl PayloadReadBudget for UnlimitedTestBudget {
+            fn reserve(&self, _bytes: u64) -> Result<Box<dyn Send + Sync>> {
+                Ok(Box::new(()))
+            }
+        }
+
+        let _guard = ENV_LOCK.lock().await;
+        // SAFETY: Serialized via ENV_LOCK in this test module.
+        unsafe {
+            std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
+        }
+
+        let dir = TempStdDir::default();
+        let path = dir.join("budgeted_const_v22.lance");
+        let obj_path = ObjPath::from(path.to_str().unwrap());
+        let store = Arc::new(Storage::local());
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("_rowid", DataType::UInt64, false),
+            ArrowField::new("factor", DataType::Float32, false),
+        ]));
+        let lance_schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+
+        let make_part = |base: u64, rows: usize| -> RecordBatch {
+            RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![
+                    Arc::new(UInt64Array::from_iter_values(base..base + rows as u64)) as ArrayRef,
+                    Arc::new(arrow_array::Float32Array::from_iter_values(
+                        (0..rows).map(|i| (base + i as u64) as f32),
+                    )) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+        let p0 = make_part(0, 32);
+        let p1 = make_part(32, 1);
+        let p2 = make_part(33, 32);
+
+        let mut writer = crate::versions::create_writer(
+            ConcreteFileVersion::V2_2,
+            store.create(&obj_path).await.unwrap(),
+            lance_schema.clone(),
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        for batch in [&p0, &p1, &p2] {
+            writer.prepare_for_flush();
+            writer.write_batch(batch).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+
+        let file_size = store.size(&obj_path).await.unwrap();
+        let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+        let budget: Arc<dyn PayloadReadBudget> = Arc::new(UnlimitedTestBudget);
+
+        let budgeted_reader = FileReader::try_open(
+            sched
+                .open_file_with_payload_read_budget(
+                    &obj_path,
+                    0,
+                    &CachedFileSize::new(file_size),
+                    budget,
+                )
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(budgeted_reader.core.scheduler.has_payload_read_budget());
+        assert_eq!(
+            budgeted_reader.single_get_partition_layout_stats(
+                &[0, 32, 33],
+                &[32, 1, 32],
+                &[&[0, 1]],
+                &[0, 1],
+                64,
+            ),
+            None,
+            "payload-budgeted FileReader bypasses single-GET at reader.rs:3452 and must return None"
+        );
+
+        // Verify admitted budgeted reads of both ConstantLayout singleton and multi-row partitions succeed.
+        let projection = ReaderProjection {
+            schema: budgeted_reader.schema().clone(),
+            column_indices: vec![0, 1],
+        };
+        for (range, expected) in [(0..32usize, &p0), (32..33usize, &p1), (33..65usize, &p2)] {
+            let admitted = budgeted_reader
+                .admit_flat_index_ranges(std::slice::from_ref(&range), &projection)
+                .await
+                .unwrap()
+                .unwrap();
+            let batches: Vec<RecordBatch> = admitted
+                .read_stream_projected(
+                    ReadBatchParams::Ranges(Arc::from([range.start as u64..range.end as u64])),
+                    32,
+                    1,
+                    projection.clone(),
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let got = arrow_select::concat::concat_batches(&arrow_schema, &batches).unwrap();
+            assert_eq!(&got, expected);
+        }
+
+        // Control: same file opened without a payload read budget returns Some(stats).
+        let unbudgeted_reader = FileReader::try_open(
+            sched
+                .open_file(&obj_path, &CachedFileSize::new(file_size))
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!unbudgeted_reader.core.scheduler.has_payload_read_budget());
+        let stats = unbudgeted_reader
+            .single_get_partition_layout_stats(&[0, 32, 33], &[32, 1, 32], &[&[0, 1]], &[0, 1], 64)
+            .unwrap();
+        assert_eq!(stats.nonempty_partitions, 3);
+        assert_eq!(stats.coalesceable_partitions, 3);
     }
 }

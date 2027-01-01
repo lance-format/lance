@@ -346,21 +346,24 @@ impl Scanner {
         projection: &Projection,
     ) -> Result<Vec<Vec<FragmentSlice>>> {
         let dataset = &self.dataset;
+        let live = dataset.load_fragment_bitmap().await?;
         let mut candidates = match &self.fragments {
-            None => dataset.fragment_bitmap().as_ref().clone(),
+            None => live.into_owned(),
             Some(fragments) => {
                 let mut scope = RoaringBitmap::new();
-                for fragment in fragments {
-                    let current = dataset.find_fragment(fragment.id).ok_or_else(|| {
-                        Error::invalid_input(format!(
-                            "cannot plan splits: with_fragments names fragment_id={}, which is \
-                             not in version {} of dataset {}",
-                            fragment.id,
-                            dataset.version().version,
-                            dataset.uri()
-                        ))
-                    })?;
-                    let fragment_id = current.id as u32;
+                for fragment in fragments.iter() {
+                    let fragment_id = u32::try_from(fragment.id)
+                        .ok()
+                        .filter(|id| live.contains(*id))
+                        .ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "cannot plan splits: with_fragments names fragment_id={}, which is \
+                                 not in version {} of dataset {}",
+                                fragment.id,
+                                dataset.version().version,
+                                dataset.uri()
+                            ))
+                        })?;
                     if !scope.insert(fragment_id) {
                         return Err(Error::invalid_input(format!(
                             "cannot plan splits: with_fragments names fragment_id={fragment_id} \
@@ -373,6 +376,7 @@ impl Scanner {
         };
         let filter = self.get_expr_filter()?;
         let mut indexed = RoaringBitmap::new();
+        let mut all_fragments = None;
         if !candidates.is_empty()
             && let Some(filter) = &filter
         {
@@ -385,14 +389,14 @@ impl Scanner {
                 .await?;
             if self.include_deleted_rows {
                 // Index statistics leave out deleted rows, which this scan returns.
+                let loaded = dataset.table_view().load_all_fragments().await?;
                 kept.extend(
-                    dataset
-                        .manifest
-                        .fragments
+                    loaded
                         .iter()
                         .filter(|fragment| fragment.deletion_file.is_some())
                         .filter_map(|fragment| u32::try_from(fragment.id).ok()),
                 );
+                all_fragments = Some(loaded);
             }
             candidates &= kept;
             if *policy != IndexSplitPolicy::default()
@@ -419,62 +423,68 @@ impl Scanner {
         };
 
         let mut fragments = Vec::with_capacity(candidates.len() as usize);
-        let mut planned = RoaringBitmap::new();
-        for fragment in dataset.manifest.fragments.iter() {
-            let Some(fragment_id) = u32::try_from(fragment.id)
-                .ok()
-                .filter(|id| candidates.contains(*id))
-            else {
-                continue;
+        if !candidates.is_empty() {
+            let all_fragments = match all_fragments {
+                Some(fragments) => fragments,
+                None => dataset.table_view().load_all_fragments().await?,
             };
-            // Manifests from Lance 0.16 and earlier can reuse an ID, and a
-            // slice names its rows by fragment ID.
-            if !planned.insert(fragment_id) {
-                return Err(Error::invalid_input(format!(
-                    "cannot plan splits: version {} of dataset {} has more than one fragment \
-                     with fragment_id={fragment_id}",
-                    dataset.version().version,
-                    dataset.uri()
-                )));
-            }
-            let indexed = indexed.contains(fragment_id) && fragment.overlays.is_empty();
-            let mut bytes = 0_u128;
-            let count_bytes =
-                options.max_bytes.is_some() || (!indexed && policy.unindexed_max_bytes.is_some());
-            for file in &fragment.files {
-                if !count_bytes || !file.fields.iter().any(|id| read_fields.contains(id)) {
+            let mut planned = RoaringBitmap::new();
+            for fragment in all_fragments.iter() {
+                let Some(fragment_id) = u32::try_from(fragment.id)
+                    .ok()
+                    .filter(|id| candidates.contains(*id))
+                else {
                     continue;
+                };
+                // Manifests from Lance 0.16 and earlier can reuse an ID, and a
+                // slice names its rows by fragment ID.
+                if !planned.insert(fragment_id) {
+                    return Err(Error::invalid_input(format!(
+                        "cannot plan splits: version {} of dataset {} has more than one fragment \
+                         with fragment_id={fragment_id}",
+                        dataset.version().version,
+                        dataset.uri()
+                    )));
                 }
-                let size = file.file_size_bytes.get().ok_or_else(|| {
-                    let cap = if options.max_bytes.is_some() {
-                        "max_bytes"
-                    } else {
-                        "unindexed_max_bytes"
-                    };
-                    Error::invalid_input(format!(
-                        "cannot plan splits with {cap}: data file {} of fragment_id={} has \
-                         no recorded size in the manifest",
-                        file.path, fragment_id
-                    ))
-                })?;
-                bytes += u128::from(size.get());
+                let indexed = indexed.contains(fragment_id) && fragment.overlays.is_empty();
+                let mut bytes = 0_u128;
+                let count_bytes = options.max_bytes.is_some()
+                    || (!indexed && policy.unindexed_max_bytes.is_some());
+                for file in &fragment.files {
+                    if !count_bytes || !file.fields.iter().any(|id| read_fields.contains(id)) {
+                        continue;
+                    }
+                    let size = file.file_size_bytes.get().ok_or_else(|| {
+                        let cap = if options.max_bytes.is_some() {
+                            "max_bytes"
+                        } else {
+                            "unindexed_max_bytes"
+                        };
+                        Error::invalid_input(format!(
+                            "cannot plan splits with {cap}: data file {} of fragment_id={} has \
+                             no recorded size in the manifest",
+                            file.path, fragment_id
+                        ))
+                    })?;
+                    bytes += u128::from(size.get());
+                }
+                // A count the manifest cannot vouch for is read from a data file,
+                // so a missing file size is reported first.
+                let rows = match trusted_manifest_physical_rows(dataset.manifest(), fragment) {
+                    Some(rows) => rows,
+                    None => {
+                        FileFragment::new(dataset.clone(), fragment.clone())
+                            .physical_rows()
+                            .await?
+                    }
+                };
+                fragments.push(FragmentSize {
+                    fragment_id,
+                    rows: rows as u64,
+                    bytes,
+                    indexed,
+                });
             }
-            // A count the manifest cannot vouch for is read from a data file,
-            // so a missing file size is reported first.
-            let rows = match trusted_manifest_physical_rows(dataset.manifest(), fragment) {
-                Some(rows) => rows,
-                None => {
-                    FileFragment::new(dataset.clone(), fragment.clone())
-                        .physical_rows()
-                        .await?
-                }
-            };
-            fragments.push(FragmentSize {
-                fragment_id,
-                rows: rows as u64,
-                bytes,
-                indexed,
-            });
         }
         pack(&fragments, *options, *policy)
     }

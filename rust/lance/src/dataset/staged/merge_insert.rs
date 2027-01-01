@@ -70,6 +70,13 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         self
     }
 
+    /// Controls whether an eligible merge joins through the index. When false,
+    /// it keeps the legacy index probe, which never spills carried row lineage.
+    pub fn use_index_join(mut self, use_index_join: bool) -> Self {
+        self.builder.use_index_join(use_index_join);
+        self
+    }
+
     /// Selects how matched rows are written to disk.
     pub fn write_mode(mut self, mode: MergeInsertWriteMode) -> Self {
         self.builder.write_mode(mode);
@@ -303,7 +310,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                 .changes
                 .resolve_created_at_versions(&mut updated_fragments)?;
             let local_committed_ids = super::local_committed_fragment_ids(
-                &self.builder.dataset().manifest.fragments,
+                &self.builder.dataset().load_all_fragments().await?,
                 &local_ids,
                 self.tx.base.manifest.next_row_id,
             )?;

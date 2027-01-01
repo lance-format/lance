@@ -211,7 +211,7 @@ pub(super) async fn collect_blob_files_v1(
 
         let row_addr = row_addrs.value(selection_index);
         let frag_id = RowAddress::from(row_addr).fragment_id();
-        if view.find_fragment(u64::from(frag_id)).is_none() {
+        if view.load_fragment(u64::from(frag_id)).await?.is_none() {
             return Err(Error::invalid_input(format!(
                 "Blob row address {} references missing fragment {}",
                 row_addr, frag_id
@@ -434,7 +434,7 @@ impl<'a> BlobLocator<'a> {
                 position,
                 size,
             } => {
-                let base_id = self.managed_base(base_id, row_addr)?;
+                let base_id = self.managed_base(base_id, row_addr).await?;
                 let root = self.base_root(base_id)?;
                 let store = self.store(base_id).await?;
                 let path = join_base_and_relative_path(&root, uri)?;
@@ -448,18 +448,22 @@ impl<'a> BlobLocator<'a> {
     /// The base that a Managed blob's `uri` is relative to: the descriptor's
     /// explicit base if it has one, otherwise the base of the data file at
     /// `row_addr`.
-    pub fn managed_base(&mut self, explicit: Option<u32>, row_addr: u64) -> Result<Option<u32>> {
+    pub async fn managed_base(
+        &mut self,
+        explicit: Option<u32>,
+        row_addr: u64,
+    ) -> Result<Option<u32>> {
         match explicit {
             Some(base_id) => Ok(Some(base_id)),
-            None => Ok(self.data_file(row_addr)?.base_id),
+            None => Ok(self.data_file(row_addr).await?.base_id),
         }
     }
 
     /// The Packed or Dedicated sidecar `blob_id` of the data file at
     /// `row_addr`, as that data file's base and the sidecar path relative to
     /// the base root.
-    pub fn sidecar(&mut self, row_addr: u64, blob_id: u32) -> Result<(Option<u32>, Path)> {
-        let location = self.data_file(row_addr)?.clone();
+    pub async fn sidecar(&mut self, row_addr: u64, blob_id: u32) -> Result<(Option<u32>, Path)> {
+        let location = self.data_file(row_addr).await?.clone();
         let path = blob_path(&location.data_file_dir, &location.data_file_key, blob_id);
         let root = self.base_root(location.base_id)?;
         let relative = path
@@ -469,7 +473,7 @@ impl<'a> BlobLocator<'a> {
     }
 
     async fn locate_inline(&mut self, row_addr: u64, position: u64, size: u64) -> Result<BlobFile> {
-        let location = self.data_file(row_addr)?.clone();
+        let location = self.data_file(row_addr).await?.clone();
         let store = self.store(location.base_id).await?;
         let path = DataFile::resolve_path(
             location.data_file_dir,
@@ -489,7 +493,7 @@ impl<'a> BlobLocator<'a> {
         size: u64,
         kind: BlobKind,
     ) -> Result<BlobFile> {
-        let location = self.data_file(row_addr)?.clone();
+        let location = self.data_file(row_addr).await?.clone();
         let store = self.store(location.base_id).await?;
         let path = blob_path(&location.data_file_dir, &location.data_file_key, blob_id);
         Ok(self
@@ -510,14 +514,18 @@ impl<'a> BlobLocator<'a> {
         BlobFile::with_source(source, position, size, kind, uri.map(str::to_string))
     }
 
-    fn data_file(&mut self, row_addr: u64) -> Result<&BlobReadLocation> {
+    async fn data_file(&mut self, row_addr: u64) -> Result<&BlobReadLocation> {
         let address = RowAddress::from(row_addr);
         let frag_id = address.fragment_id();
-        let frag = self.view.find_fragment(u64::from(frag_id)).ok_or_else(|| {
-            Error::internal(format!(
-                "Blob row address {row_addr} references missing fragment {frag_id}"
-            ))
-        })?;
+        let frag = self
+            .view
+            .load_fragment(u64::from(frag_id))
+            .await?
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "Blob row address {row_addr} references missing fragment {frag_id}"
+                ))
+            })?;
         // Merged descriptors retain the base row address. Match the overlay
         // reader's newest-wins rule independently for each field and offset.
         let mut provider = None;

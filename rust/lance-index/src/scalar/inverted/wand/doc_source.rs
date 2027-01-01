@@ -4,6 +4,7 @@
 //! Document-side view a `Wand` searches: lengths, visibility and candidate keys.
 
 use std::fmt::Debug;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lance_core::utils::address::RowAddress;
 use lance_select::RowAddrMask;
@@ -51,11 +52,27 @@ pub(in crate::scalar::inverted) trait WandDocuments {
     fn document_key_for_doc_id(&self, doc_id: u32) -> Option<u64>;
     fn candidate_from_key(&self, key: u64) -> Self::Candidate;
     fn flat_documents(&self) -> Option<FlatDocuments<'_>>;
+    /// Optional pre-sorted range iterator over `(doc_id, document_key)` pairs
+    /// in `[min_doc_id, max_doc_id_exclusive)`. Implementations that return
+    /// `Some` guarantee strictly ascending `doc_id` order so `flat_search` can
+    /// stream directly without scanning outside the window, allocating a `Vec`,
+    /// or sorting.
+    fn sorted_flat_documents_in_range(
+        &self,
+        _min_doc_id: u64,
+        _max_doc_id_exclusive: Option<u64>,
+    ) -> Option<FlatDocuments<'_>> {
+        None
+    }
     fn flat_doc_length(&self, doc_id: u64, document_key: u64, compressed: bool) -> u32;
 }
 
 pub(in crate::scalar::inverted) trait ModernVisibility {
     fn selected(&self, doc_id: DocId) -> bool;
+    #[inline]
+    fn selected_with_hint(&self, doc_id: DocId, _run_hint: &mut usize) -> bool {
+        self.selected(doc_id)
+    }
     fn len(&self, total_docs: usize) -> usize;
     /// Whether some document of the partition can be invisible. `len` cannot
     /// answer this: `DocVisibility::Filtered` -- a deletion vector too large
@@ -65,6 +82,13 @@ pub(in crate::scalar::inverted) trait ModernVisibility {
         true
     }
     fn iter(&self) -> Option<Box<dyn Iterator<Item = DocId> + '_>>;
+    fn iter_range(
+        &self,
+        _start: u64,
+        _end_exclusive: Option<u64>,
+    ) -> Option<Box<dyn Iterator<Item = DocId> + '_>> {
+        None
+    }
 }
 
 pub(in crate::scalar::inverted) struct AllModernDocuments;
@@ -94,6 +118,11 @@ impl ModernVisibility for &DocVisibility {
         DocVisibility::selected(self, doc_id)
     }
 
+    #[inline]
+    fn selected_with_hint(&self, doc_id: DocId, run_hint: &mut usize) -> bool {
+        DocVisibility::selected_with_hint(self, doc_id, run_hint)
+    }
+
     fn len(&self, total_docs: usize) -> usize {
         DocVisibility::len(self, total_docs)
     }
@@ -106,11 +135,20 @@ impl ModernVisibility for &DocVisibility {
         DocVisibility::iter(self)
             .map(|doc_ids| Box::new(doc_ids) as Box<dyn Iterator<Item = DocId>>)
     }
+
+    fn iter_range(
+        &self,
+        start: u64,
+        end_exclusive: Option<u64>,
+    ) -> Option<Box<dyn Iterator<Item = DocId> + '_>> {
+        DocVisibility::iter_range(self, start, end_exclusive)
+    }
 }
 
 pub(in crate::scalar::inverted) struct ModernWandDocuments<'a, V> {
     lengths: &'a DocLengths,
     visibility: V,
+    run_hint: AtomicUsize,
 }
 
 impl<'a> ModernWandDocuments<'a, AllModernDocuments> {
@@ -118,6 +156,7 @@ impl<'a> ModernWandDocuments<'a, AllModernDocuments> {
         Self {
             lengths,
             visibility: AllModernDocuments,
+            run_hint: AtomicUsize::new(0),
         }
     }
 }
@@ -127,7 +166,21 @@ impl<'a> ModernWandDocuments<'a, &'a DocVisibility> {
         Self {
             lengths,
             visibility,
+            run_hint: AtomicUsize::new(0),
         }
+    }
+}
+
+impl<V: ModernVisibility> ModernWandDocuments<'_, V> {
+    #[inline]
+    fn is_selected(&self, doc_id: DocId) -> bool {
+        let old_hint = self.run_hint.load(Ordering::Relaxed);
+        let mut hint = old_hint;
+        let ok = self.visibility.selected_with_hint(doc_id, &mut hint);
+        if hint != old_hint {
+            self.run_hint.store(hint, Ordering::Relaxed);
+        }
+        ok
     }
 }
 
@@ -163,7 +216,7 @@ impl<V: ModernVisibility> WandDocuments for ModernWandDocuments<'_, V> {
 
     fn document_key(&self, doc: &DocInfo) -> Option<u64> {
         match doc {
-            DocInfo::Raw(doc) if self.visibility.selected(DocId::new(doc.doc_id)) => {
+            DocInfo::Raw(doc) if self.is_selected(DocId::new(doc.doc_id)) => {
                 Some(u64::from(doc.doc_id))
             }
             DocInfo::Raw(_) => None,
@@ -172,8 +225,7 @@ impl<V: ModernVisibility> WandDocuments for ModernWandDocuments<'_, V> {
     }
 
     fn document_key_for_doc_id(&self, doc_id: u32) -> Option<u64> {
-        self.visibility
-            .selected(DocId::new(doc_id))
+        self.is_selected(DocId::new(doc_id))
             .then_some(u64::from(doc_id))
     }
 
@@ -190,6 +242,23 @@ impl<V: ModernVisibility> WandDocuments for ModernWandDocuments<'_, V> {
             });
             (len, Box::new(docs) as Box<dyn Iterator<Item = (u64, u64)>>)
         })
+    }
+
+    fn sorted_flat_documents_in_range(
+        &self,
+        min_doc_id: u64,
+        max_doc_id_exclusive: Option<u64>,
+    ) -> Option<FlatDocuments<'_>> {
+        self.visibility
+            .iter_range(min_doc_id, max_doc_id_exclusive)
+            .map(|doc_ids| {
+                let len = self.visibility.len(self.lengths.len());
+                let docs = doc_ids.map(|doc_id| {
+                    let value = u64::from(doc_id.get());
+                    (value, value)
+                });
+                (len, Box::new(docs) as Box<dyn Iterator<Item = (u64, u64)>>)
+            })
     }
 
     fn flat_doc_length(&self, doc_id: u64, _document_key: u64, _compressed: bool) -> u32 {
