@@ -187,11 +187,17 @@ A reader opening version 44 still resolves that version directly from version
   (`2^12`) in both `reader_feature_flags` and `writer_feature_flags`, with
   `Manifest.fragments` empty and `Manifest.index_section` absent.
 - **Unknown fields**: Manifest LSM wrapper messages in
-  `protos/manifest_lsm.proto` must have a recognized `oneof` arm and no
-  unknown fields. Embedded `DataFragment`, `DataFile`, `DeletionFile`, `DataOverlayFile`,
-  and `IndexMetadata` payloads remain exempt from unknown-field rejection and
-  follow standard `Manifest` feature-flag rules (preserving writer-only flags
-  such as `FLAG_OBJECT_METADATA` and `FLAG_INDEX_MINOR_VERSIONS`).
+  `protos/manifest_lsm.proto` must have no unknown fields, and every `oneof` in
+  them must have a recognized arm set. The one exception is
+  `PatchDataFiles.last_updated_at_version_sequence`, which is optional. Leaving
+  it unset is valid and preserves the prior sequence. A reader must reject
+  unknown fields before applying this rule, so an arm it doesn't recognize is
+  never treated as unset. Embedded messages from other proto files, such as
+  `DataFragment`, `DataFile`, `DeletionFile`, `DataOverlayFile`,
+  `RowLineageColumn` and `IndexMetadata`, remain exempt from unknown-field
+  rejection and follow standard `Manifest` feature-flag rules (preserving
+  writer-only flags such as `FLAG_OBJECT_METADATA` and
+  `FLAG_INDEX_MINOR_VERSIONS`).
 
 ## Reading a version
 
