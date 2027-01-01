@@ -19,7 +19,7 @@ use crate::{
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchIterator, UInt64Array};
 use arrow_buffer::NullBuffer;
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_plan::replace_children_if_necessary;
 use datafusion::{
@@ -46,7 +46,8 @@ use lance_core::{
 use lance_datafusion::{
     chunker::chunk_stream,
     dataframe::BatchStreamGrouper,
-    exec::{LanceExecutionOptions, provider_to_stream},
+    dictionary_keys::{narrow_dictionary_keys, widen_dictionary_keys},
+    exec::{LanceExecutionOptions, OneShotExec, provider_to_stream},
     utils::{from_datafusion_stream, reader_to_stream},
 };
 use lance_file::version::ConcreteFileVersion;
@@ -385,8 +386,13 @@ impl MergeInsertJob {
         // or competing consumers; indivisible oversized rows pass through with
         // a warning.
         let batch_bytes = MergeInsertBudget::new(spill_execution_options).batch_bytes;
+        // Splitting the rows over partitions, the sorts and the merge of the partitions
+        // can gather more dictionary values into a batch than the keys of a column
+        // address, so the plan starts from wider keys.
+        let widened = widen_dictionary_keys(Arc::new(OneShotExec::new(source)))
+            .execute(0, session_ctx.task_ctx())?;
         let sorted = session_ctx
-            .read_one_shot(source)?
+            .read_one_shot(widened)?
             .with_column(&fragment_column, col(ROW_ADDR) >> lit(32))?
             .sort(vec![col(ROW_ADDR).sort(true, true)])?;
         let sorted_plan = sorted.create_physical_plan().await?;
@@ -407,6 +413,19 @@ impl MergeInsertJob {
                 }
             })?
             .data;
+        // Restore the dictionary keys of the source, which has no fragment column.
+        let restored_schema = Schema::new(
+            capped_plan
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| {
+                    let original = source_schema.field_with_name(field.name());
+                    original.cloned().unwrap_or_else(|_| field.as_ref().clone())
+                })
+                .collect::<Vec<_>>(),
+        );
+        let capped_plan = narrow_dictionary_keys(capped_plan, &restored_schema)?;
         let capped_stream = if analysis::scope(&session_ctx).is_some() {
             // The fragment session has its own budget-derived batch size. Preserve it.
             let mut options = spill_execution_options.clone();

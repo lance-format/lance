@@ -1875,12 +1875,40 @@ pub fn interleave_batches(
         for batch in batches {
             chunks.push(batch.column(i).as_ref());
         }
-        let new_column = interleave(&chunks, indices)?;
+        let new_column = match interleave(&chunks, indices) {
+            Err(ArrowError::DictionaryKeyOverflowError) => {
+                interleave_dictionaries(&chunks, indices)?
+            }
+            result => result?,
+        };
         columns.push(new_column);
         chunks.clear();
     }
 
     RecordBatch::try_new(schema, columns)
+}
+
+/// Interleaves dictionary arrays with a merged dictionary that has no duplicates.
+///
+/// Arrow does not find every duplicate, so it can report more distinct values than
+/// the key type addresses when the values do fit.
+fn interleave_dictionaries(chunks: &[&dyn Array], indices: &[(usize, usize)]) -> Result<ArrayRef> {
+    let data_type = chunks[0].data_type();
+    let DataType::Dictionary(_, value_type) = data_type else {
+        return Err(ArrowError::DictionaryKeyOverflowError);
+    };
+    let wide_type = DataType::Dictionary(Box::new(DataType::Int32), value_type.clone());
+    let wide = chunks
+        .iter()
+        .map(|chunk| arrow_cast::cast(*chunk, &wide_type))
+        .collect::<Result<Vec<_>>>()?;
+    let wide = wide.iter().map(|chunk| chunk.as_ref()).collect::<Vec<_>>();
+    let rows = interleave(&wide, indices)?;
+    // Only entries that a row uses count. Encoding them finds the duplicates.
+    let used = arrow_select::dictionary::garbage_collect_any_dictionary(rows.as_any_dictionary())?;
+    let used = used.as_any_dictionary();
+    let entries = arrow_cast::cast(used.values(), data_type)?;
+    take(&entries, used.keys(), None)
 }
 
 pub trait BufferExt {
@@ -1953,15 +1981,49 @@ impl BufferExt for arrow_buffer::Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::types::{Float32Type, Int32Type};
+    use arrow_array::types::{Float32Type, Int8Type, Int32Type};
     use arrow_array::{
-        BinaryArray, BinaryViewArray, FixedSizeBinaryArray, Float32Array, Int32Array,
-        LargeBinaryArray, ListArray, NullArray, StringArray, StructArray, new_empty_array,
-        new_null_array,
+        BinaryArray, BinaryViewArray, DictionaryArray, FixedSizeBinaryArray, Float32Array,
+        Int32Array, LargeBinaryArray, ListArray, NullArray, StringArray, StructArray,
+        new_empty_array, new_null_array,
     };
     use arrow_buffer::OffsetBuffer;
     use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
     use std::io::Cursor;
+
+    /// Three dictionaries hold the same 120 values in different orders. `Int8` keys
+    /// address 128, but Arrow's own merge reports an overflow.
+    #[test]
+    fn test_interleave_batches_merges_dictionaries_exactly() {
+        let values = |batch: usize| {
+            (0..120)
+                .map(|row| format!("tag-{}", (row * 7 + batch * 13) % 120))
+                .collect::<Vec<_>>()
+        };
+        let batches = (0..3)
+            .map(|batch| {
+                let values = values(batch);
+                let tags = values
+                    .iter()
+                    .map(|value| value.as_str())
+                    .collect::<DictionaryArray<Int8Type>>();
+                RecordBatch::try_from_iter([("tag", Arc::new(tags) as ArrayRef)]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let indices = (0..360).map(|row| (row % 3, row / 3)).collect::<Vec<_>>();
+
+        let merged = interleave_batches(&batches, &indices).unwrap();
+        assert_eq!(merged.schema(), batches[0].schema());
+        let tags = arrow_cast::cast(merged.column(0), &DataType::Utf8).unwrap();
+        let expected = indices
+            .iter()
+            .map(|(batch, row)| values(*batch)[*row].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tags.as_string::<i32>().iter().flatten().collect::<Vec<_>>(),
+            expected
+        );
+    }
 
     #[test]
     fn test_try_new_generic_list_array_rejects_empty_offsets() {
