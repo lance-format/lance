@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::memory_pool::MemoryPool;
 use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::bloomfilter::{
@@ -64,6 +65,17 @@ impl RowMergePlan {
         column: &str,
         criteria: &TrainingCriteria,
     ) -> Result<Option<SendableRecordBatchStream>> {
+        self.take_training_stream_with_pool(dataset, column, criteria, None)
+            .await
+    }
+
+    pub(in crate::index) async fn take_training_stream_with_pool(
+        &mut self,
+        dataset: &Dataset,
+        column: &str,
+        criteria: &TrainingCriteria,
+        memory_pool: Option<Arc<dyn MemoryPool>>,
+    ) -> Result<Option<SendableRecordBatchStream>> {
         let Some(rows) = self.new_data.take() else {
             return Ok(None);
         };
@@ -72,7 +84,10 @@ impl RowMergePlan {
             column,
             criteria,
             Some(rows),
-            TrainingScanOptions::default(),
+            TrainingScanOptions {
+                memory_pool,
+                ..Default::default()
+            },
         )
         .await
         .map(Some)
