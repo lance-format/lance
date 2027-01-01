@@ -1549,7 +1549,7 @@ fn index_file_copy_bound(
 
 type PrefetchPermitEntry = (lance_io::storage::BackendIdentity, Weak<Semaphore>);
 
-fn prefetch_permits_for(store: &Storage) -> Arc<Semaphore> {
+pub(super) fn prefetch_permits_for(store: &Storage) -> Arc<Semaphore> {
     static REGISTRY: OnceLock<Mutex<HashMap<usize, Vec<PrefetchPermitEntry>>>> = OnceLock::new();
     let identity = store.backend_identity();
     let addr = identity.addr();

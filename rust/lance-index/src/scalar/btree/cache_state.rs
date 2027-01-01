@@ -1772,14 +1772,10 @@ mod tests {
                 .is_none(),
             "per-backend semaphore must remain held after all LanceIndexStores are dropped while stalled GET is in flight"
         );
+        let recovery_cache = LanceCache::with_capacity(64 << 20);
         let post_drop_idx = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            BTreeIndex::load(
-                post_drop_store.clone(),
-                None,
-                &LanceCache::with_capacity(64 << 20),
-                true,
-            ),
+            BTreeIndex::load(post_drop_store.clone(), None, &recovery_cache, true),
         )
         .await
         .expect(
@@ -1789,43 +1785,38 @@ mod tests {
         assert!(post_drop_idx.statistics().is_ok());
         assert_eq!(started2.load(Ordering::SeqCst), 1);
 
-        // Unblock the stalled GET -> verify the shared per-backend `prefetch_permits` semaphore
-        // recovers cleanly for a brand-new independent `LanceIndexStore` on `os2`
-        // (issuing a new `page_data.lance` GET), then verify cache seeding and lazy search succeed!
+        // Wait for the cancelled prefetch's physical GET to release the backend permit.
+        let permits = crate::scalar::lance_format::prefetch_permits_for(&os2);
         stall2.store(false, Ordering::SeqCst);
         release2.notify_waiters();
-        let mut recovered_reader = None;
-        for _ in 0..200 {
-            if let Some(reader) = post_drop_store
-                .prefetch_index_file(BTREE_PAGES_NAME)
-                .await
-                .unwrap()
-            {
-                recovered_reader = Some(reader);
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            recovered_reader.is_some(),
-            "prefetch_permits semaphore must recover and allow a new speculative prefetch after stalled GET completes"
-        );
-        assert!(
-            started2.load(Ordering::SeqCst) > 1,
-            "recovered prefetch must execute a new physical page_data.lance GET, got {}",
-            started2.load(Ordering::SeqCst)
-        );
-        let recovery_cache = LanceCache::with_capacity(64 << 20);
-        let _ = BTreeIndex::load(post_drop_store.clone(), None, &recovery_cache, true)
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(5), permits.acquire())
             .await
+            .expect("stalled page GET must release the prefetch permit")
             .unwrap();
+        drop(permit);
+
+        let gets_before_recovery = started2.load(Ordering::SeqCst);
+        let recovered_reader = post_drop_store
+            .prefetch_index_file(BTREE_PAGES_NAME)
+            .await
+            .unwrap()
+            .expect("prefetch must recover after the stalled GET completes");
         assert!(
-            crate::scalar::btree::get_cached_page_reader(&recovery_cache, BTREE_PAGES_NAME)
-                .await
-                .is_some(),
-            "post-recovery BTreeIndex::load must seed the prefetched page reader into index_cache"
+            started2.load(Ordering::SeqCst) > gets_before_recovery,
+            "recovered prefetch must execute a new physical page_data.lance GET"
         );
 
+        // Seed the reader that actually finished. A second load could finish its
+        // lookup before its own speculative prefetch and correctly skip seeding.
+        super::super::page_reader::seed_prefetched_page_file(
+            &post_drop_idx.store,
+            BTREE_PAGES_NAME,
+            &recovered_reader,
+            &recovery_cache,
+        )
+        .await;
+        let lazy_reader = post_drop_idx.page_reader();
+        assert!(!lazy_reader.is_initialized());
         let hit = post_drop_idx
             .search(
                 &SargableQuery::Equals(ScalarValue::Utf8(Some(format!(
@@ -1837,6 +1828,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hit.row_addrs().len(), Some(1));
+        assert!(lazy_reader.is_initialized());
+        assert!(
+            Arc::ptr_eq(&lazy_reader.get().await.unwrap(), &recovered_reader),
+            "lazy search must reuse the recovered page reader from the cache"
+        );
 
         // (b) Invalid `batch_size = 0` lookup on `LimitStore(2)` with stalled chunked page GET
         //     must return `Err` BEFORE unblocking the stalled page GET.
