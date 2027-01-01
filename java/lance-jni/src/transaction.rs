@@ -511,12 +511,14 @@ fn key_existence_filter_from_java(
     Ok(KeyExistenceFilter { field_ids, filter })
 }
 
-fn serialize_bitmap(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(bitmap.serialized_size());
-    bitmap.serialize_into(&mut bytes).map_err(|e| {
-        Error::runtime_error(format!("failed to serialize overlay coverage bitmap: {e}"))
-    })?;
-    Ok(bytes)
+impl IntoJava for &RoaringBitmap {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let mut bytes = Vec::with_capacity(self.serialized_size());
+        self.serialize_into(&mut bytes).map_err(|e| {
+            Error::runtime_error(format!("failed to serialize overlay coverage bitmap: {e}"))
+        })?;
+        Ok(env.byte_array_from_slice(&bytes)?.into())
+    }
 }
 
 impl IntoJava for &DataOverlayFile {
@@ -524,8 +526,7 @@ impl IntoJava for &DataOverlayFile {
         let data_file = self.data_file.into_java(env)?;
         let coverage = match &self.coverage {
             OverlayCoverage::Shared(bitmap) => {
-                let bytes = serialize_bitmap(bitmap)?;
-                let bytes = env.byte_array_from_slice(&bytes)?;
+                let bytes = bitmap.as_ref().into_java(env)?;
                 env.call_static_method(
                     "org/lance/operation/DataOverlay$OverlayCoverage",
                     "shared",
@@ -535,17 +536,7 @@ impl IntoJava for &DataOverlayFile {
                 .l()?
             }
             OverlayCoverage::PerField(bitmaps) => {
-                let list = cached_object!(env, "java/util/ArrayList", "()V", &[])?;
-                for bitmap in bitmaps {
-                    let bytes = serialize_bitmap(bitmap)?;
-                    let bytes = env.auto_local(env.byte_array_from_slice(&bytes)?);
-                    env.call_method(
-                        &list,
-                        "add",
-                        "(Ljava/lang/Object;)Z",
-                        &[JValue::Object(&bytes)],
-                    )?;
-                }
+                let list = export_vec(env, bitmaps.iter().map(Arc::as_ref))?;
                 env.call_static_method(
                     "org/lance/operation/DataOverlay$OverlayCoverage",
                     "perField",
