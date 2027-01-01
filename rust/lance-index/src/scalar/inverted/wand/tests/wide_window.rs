@@ -43,7 +43,7 @@ fn run_wide_path<S: Scorer>(
         .into_iter()
         .map(|hit| {
             (
-                (hit.document, hit.doc_length, hit.freqs),
+                (hit.document, hit.doc_length, hit.freqs.into_vec()),
                 hit.score.to_bits(),
             )
         })
@@ -1338,7 +1338,7 @@ fn auto_routes_impacted_wide_conjunctions_into_bulk(#[case] block_size: usize) {
         .into_iter()
         .map(|hit| {
             (
-                (hit.document, hit.doc_length, hit.freqs),
+                (hit.document, hit.doc_length, hit.freqs.into_vec()),
                 hit.score.to_bits(),
             )
         })

@@ -1921,7 +1921,7 @@ pub(super) fn split_search(
     let hits = hits
         .unwrap()
         .into_iter()
-        .map(|hit| (hit.document, hit.freqs, hit.doc_length));
+        .map(|hit| (hit.document, hit.freqs.into_vec(), hit.doc_length));
     let comparisons = metrics.comparisons.load(Ordering::Relaxed);
     let floor_bits = shared.map(|shared| shared.load(Ordering::Relaxed));
     let stats = std::mem::take(&mut wand.and_window_stats);

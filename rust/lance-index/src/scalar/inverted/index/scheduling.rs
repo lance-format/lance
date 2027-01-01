@@ -424,7 +424,7 @@ mod tests {
             grouped_expansions: Vec::new(),
             candidates: vec![DocCandidate {
                 document: doc_id,
-                freqs: vec![(0, 2)],
+                freqs: smallvec::smallvec![(0, 2)],
                 doc_length: 2,
                 score: 0.0,
             }],

@@ -118,7 +118,7 @@ fn run_reuse_path_budgeted<S: Scorer>(
     let mut rows = hits
         .into_iter()
         .map(|hit| {
-            let mut freqs = hit.freqs;
+            let mut freqs = hit.freqs.into_vec();
             freqs.sort_unstable();
             (hit.document, hit.doc_length, freqs, hit.score.to_bits())
         })
@@ -1303,7 +1303,7 @@ fn search_after_keeps_unshared_narrow_windows() {
             .unwrap()
             .into_iter()
             .map(|hit| {
-                let mut freqs = hit.freqs;
+                let mut freqs = hit.freqs.into_vec();
                 freqs.sort_unstable();
                 (hit.document, hit.doc_length, freqs, hit.score.to_bits())
             })

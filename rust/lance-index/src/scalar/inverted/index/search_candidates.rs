@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::scalar::inverted::search_memory::{
-    FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap,
+    FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap, shrink_bytes,
+    smallvec_heap_bytes,
 };
 use datafusion_execution::memory_pool::MemoryReservation;
 use std::sync::Weak;
@@ -393,15 +394,13 @@ pub(super) fn rescore_candidates_slice_with_memory<C>(
                  ..
              }| {
                 position_scores.fill(0.0);
-                let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();
+                let frequency_bytes = smallvec_heap_bytes(&freqs);
                 for (term_index, freq) in freqs {
                     debug_assert!((term_index as usize) < idf_by_position.len());
                     position_scores[term_index as usize] +=
                         idf_by_position[term_index as usize] * scorer.doc_weight(freq, doc_length);
                 }
-                if let Some(reservation) = candidate_memory {
-                    reservation.shrink(frequency_bytes);
-                }
+                shrink_bytes(candidate_memory, frequency_bytes);
                 let score = position_scores
                     .iter()
                     .fold(0.0_f32, |sum, score| sum + *score);
@@ -443,7 +442,7 @@ pub(super) fn rescore_candidates_slice_with_memory<C>(
              ..
          }| {
             position_scores.fill(0.0);
-            let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();
+            let frequency_bytes = smallvec_heap_bytes(&freqs);
             for (term_index, freq) in freqs {
                 // A group records only its alternatives on the document, in
                 // member order, so each position sums the same terms in the
@@ -456,9 +455,7 @@ pub(super) fn rescore_candidates_slice_with_memory<C>(
                 position_scores[position as usize] +=
                     query_weight * scorer.doc_weight(freq, doc_length);
             }
-            if let Some(reservation) = candidate_memory {
-                reservation.shrink(frequency_bytes);
-            }
+            shrink_bytes(candidate_memory, frequency_bytes);
             // Fold in term-index order, the same left-to-right order WAND
             // used to admit this document. Scoring a different order here
             // could publish a score the admission threshold never saw.

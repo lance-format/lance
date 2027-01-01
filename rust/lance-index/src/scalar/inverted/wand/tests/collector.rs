@@ -40,7 +40,7 @@ fn test_top_k_collector_reuses_frequency_slots() -> Result<()> {
         let expected_freqs = (0..expected_doc % 4 + 1)
             .map(|term| (term as u32, expected_doc as u32))
             .collect::<Vec<_>>();
-        assert_eq!(candidate.freqs, expected_freqs);
+        assert_eq!(candidate.freqs.as_slice(), expected_freqs.as_slice());
         // Replacing the first hits cleared their slots without freeing the
         // allocations that the collector now hands to the candidates.
         assert!(candidate.freqs.capacity() >= INITIAL_TERMS);
@@ -761,5 +761,408 @@ fn deferred_tie_finalization_refusal_drains_sidecar_and_emits_strictly_higher_on
         drop(tight_res);
         assert_eq!(tight_pool.reserved(), 0);
     }
+    Ok(())
+}
+
+#[test]
+fn inline_freqs_zero_pool_ops_and_exact_spilled_accounting() -> Result<()> {
+    use crate::scalar::inverted::index::tests::PeakTrackingPool;
+
+    const NUM_DOCS: usize = 4096;
+
+    for num_terms in [1usize, 2usize] {
+        let scratch_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let results_pool = Arc::new(PeakTrackingPool::new(16 * 1024 * 1024));
+        let results_pool_dyn: Arc<dyn MemoryPool> = results_pool.clone();
+        let scratch_mem = FtsSearchMemory::for_pool(&scratch_pool).unwrap();
+        let results_mem = FtsSearchMemory::for_pool(&results_pool_dyn).unwrap();
+        let results = results_mem.reservation();
+
+        let mut collector = TopKCollector::new_with_search_after(
+            usize::MAX,
+            0,
+            None,
+            &[],
+            Some(&scratch_mem),
+            Some(&results),
+        );
+        for doc in 0..NUM_DOCS {
+            assert!(collector.insert(
+                ScoredDoc::new(doc as u64, (doc + 1) as f32),
+                num_terms as u32,
+                doc as u64,
+                (0..num_terms).map(|term| (term as u32, 1)),
+            )?);
+        }
+        assert_eq!(
+            results.size(),
+            0,
+            "inline {num_terms}-term hits must charge 0 frequency bytes"
+        );
+        assert_eq!(
+            results_pool.try_grow_calls(),
+            0,
+            "inline {num_terms}-term collection must make 0 frequency try_grow calls"
+        );
+        assert_eq!(
+            results_pool.shrink_calls(),
+            0,
+            "inline {num_terms}-term collection must make 0 shrink calls"
+        );
+
+        let candidates = collector.into_candidates(|key| key)?;
+        assert_eq!(candidates.len(), NUM_DOCS);
+        assert!(candidates.iter().all(|c| !c.freqs.spilled()));
+        assert_eq!(
+            results_pool.try_grow_calls(),
+            1,
+            "finalization must reserve only the outer Vec<DocCandidate> once"
+        );
+        assert_eq!(
+            results.size(),
+            candidates.capacity() * std::mem::size_of::<DocCandidate<u64>>()
+        );
+        drop(candidates);
+        drop(results);
+        assert_eq!(scratch_pool.reserved(), 0);
+        assert_eq!(results_pool_dyn.reserved(), 0);
+    }
+
+    // Spilled 4-term hits preserve exact byte-for-byte accounting.
+    let pool: Arc<dyn MemoryPool> = Arc::new(PeakTrackingPool::new(16 * 1024 * 1024));
+    let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+    let results = mem.reservation();
+    let mut collector =
+        TopKCollector::new_with_search_after(usize::MAX, 0, None, &[], Some(&mem), Some(&results));
+    for doc in 0..NUM_DOCS {
+        assert!(collector.insert(
+            ScoredDoc::new(doc as u64, (doc + 1) as f32),
+            4,
+            doc as u64,
+            (0..4u32).map(|term| (term, 1)),
+        )?);
+    }
+    let expected_freq_bytes = NUM_DOCS * 4 * std::mem::size_of::<(u32, u32)>();
+    assert_eq!(results.size(), expected_freq_bytes);
+    let candidates = collector.into_candidates(|key| key)?;
+    assert!(candidates.iter().all(|c| c.freqs.spilled()));
+    let expected_outer = candidates.capacity() * std::mem::size_of::<DocCandidate<u64>>();
+    assert_eq!(results.size(), expected_freq_bytes + expected_outer);
+    drop(candidates);
+    drop(results);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[test]
+fn uncharged_exact_size_non_power_of_two_width_is_preserved() -> Result<()> {
+    // 5-pair exact-size iterator (matching bulk_conjunction.rs) must allocate
+    // exact capacity 5 rather than rounding up to 8 in both push and replace.
+    let mut collector = TopKCollector::new(2, 2);
+    assert!(collector.insert(ScoredDoc::new(0, 1.0), 2, 0, (0..2u32).map(|t| (t, 1)))?);
+    assert!(collector.insert(ScoredDoc::new(1, 2.0), 5, 1, (0..5u32).map(|t| (t, 1)))?);
+    // Replace slot 0 (inline, score 1.0) with a 5-pair exact-size iterator.
+    assert!(collector.insert(ScoredDoc::new(2, 3.0), 5, 2, (0..5u32).map(|t| (t, 2)))?);
+    let mut candidates = collector.into_candidates(|key| key)?;
+    candidates.sort_unstable_by_key(|c| c.document);
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0].document, 1);
+    assert_eq!(candidates[0].freqs.len(), 5);
+    assert_eq!(candidates[0].freqs.capacity(), 5);
+    assert_eq!(candidates[1].document, 2);
+    assert_eq!(candidates[1].freqs.len(), 5);
+    assert_eq!(candidates[1].freqs.capacity(), 5);
+
+    // Inline 2-pair hit stays unspilled.
+    let mut inline_col = TopKCollector::new(1, 1);
+    assert!(inline_col.insert(ScoredDoc::new(10, 1.0), 2, 10, (0..2u32).map(|t| (t, 1)))?);
+    let inline_cands = inline_col.into_candidates(|key| key)?;
+    assert!(!inline_cands[0].freqs.spilled());
+    Ok(())
+}
+
+#[test]
+fn borrowed_reservation_rollback_on_insert_errors() -> Result<()> {
+    let coordinates = [UInt32Array::from_iter_values(0..16u32)];
+
+    for pre_balance in [0usize, 128usize] {
+        // (a) Ordinary insert: coordinate reservation OOM leaves borrowed `results` untouched.
+        // Calibrate pool so `pre_balance + reserve_heap` succeeds, then `fill_doc_coordinates`
+        // (which needs 4 * size_of::<u32>() = 16 B) is refused.
+        let heap_initial_bytes = {
+            let probe_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+            let probe_mem = FtsSearchMemory::for_pool(&probe_pool).unwrap();
+            let probe_res = probe_mem.reservation();
+            let mut probe = TopKCollector::new_with_search_after(
+                4,
+                0,
+                None,
+                &[],
+                Some(&probe_mem),
+                Some(&probe_res),
+            );
+            probe.insert(ScoredDoc::new(0, 1.0), 1, 0, std::iter::once((0, 1)))?;
+            let reserved_after_heap_and_slots = probe_pool.reserved();
+            drop(probe);
+            drop(probe_res);
+            // `reserve_heap` runs before `fill_doc_coordinates`, which runs before
+            // `reserve_vec(&mut self.slots, 1, ...)`. Subtract the 4-slot outer Vec
+            // (4 * size_of::<CandidateFreqs>() = 96 B) to get exact heap-only bytes.
+            reserved_after_heap_and_slots - 4 * std::mem::size_of::<CandidateFreqs>()
+        };
+
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(pre_balance + heap_initial_bytes + 8));
+        let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+        let results = mem.reservation();
+        if pre_balance > 0 {
+            results.try_grow(pre_balance).unwrap();
+        }
+        let mut collector = TopKCollector::new_with_search_after(
+            4,
+            0,
+            None,
+            &coordinates,
+            Some(&mem),
+            Some(&results),
+        );
+        let err = collector
+            .insert(ScoredDoc::new(0, 1.0), 4, 0, (0..4u32).map(|t| (t, 1)))
+            .expect_err("coordinate reservation must fail under calibrated budget");
+        assert!(FtsSearchMemory::is_budget_error(&err));
+        drop(collector);
+        assert_eq!(
+            results.size(),
+            pre_balance,
+            "ordinary coordinate OOM must preserve exact pre_balance={pre_balance}"
+        );
+        drop(results);
+        assert_eq!(pool.reserved(), 0);
+
+        // (b) `insert_deferred_tie` Case 0: coordinate reservation OOM leaves `results` untouched.
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(pre_balance + heap_initial_bytes + 8));
+        let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+        let results = mem.reservation();
+        if pre_balance > 0 {
+            results.try_grow(pre_balance).unwrap();
+        }
+        let mut collector = TopKCollector::new_with_options(
+            4,
+            0,
+            None,
+            Some(DeferredTieConfig::new(1.0)),
+            &coordinates,
+            Some(&mem),
+            Some(&results),
+        );
+        let err = collector
+            .insert(ScoredDoc::new(0, 1.0), 4, 0, (0..4u32).map(|t| (t, 1)))
+            .expect_err("deferred-tie Case 0 coordinate reservation must fail");
+        assert!(FtsSearchMemory::is_budget_error(&err));
+        drop(collector);
+        assert_eq!(
+            results.size(),
+            pre_balance,
+            "deferred-tie Case 0 coordinate OOM must preserve exact pre_balance={pre_balance}"
+        );
+        drop(results);
+        assert_eq!(pool.reserved(), 0);
+
+        // (c) Ordinary push mid-fill 5-term OOM: first 4 terms spill (32 B), 5th term
+        // needs +32 B (cap 4 -> 8) and fails; partial 32 B must be rolled back.
+        let outer_slots_initial = 4 * std::mem::size_of::<CandidateFreqs>();
+        let push_budget = pre_balance + heap_initial_bytes + outer_slots_initial + 32;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(push_budget));
+        let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+        let results = mem.reservation();
+        if pre_balance > 0 {
+            results.try_grow(pre_balance).unwrap();
+        }
+        let mut collector =
+            TopKCollector::new_with_search_after(4, 0, None, &[], Some(&mem), Some(&results));
+        let err = collector
+            .insert(ScoredDoc::new(0, 1.0), 5, 0, (0..5u32).map(|t| (t, 1)))
+            .expect_err("5th pair growth 4->8 must fail under calibrated budget");
+        assert!(FtsSearchMemory::is_budget_error(&err));
+        drop(collector);
+        assert_eq!(
+            results.size(),
+            pre_balance,
+            "mid-fill push OOM must roll back partial 32 B spill (pre_balance={pre_balance})"
+        );
+        drop(results);
+        assert_eq!(pool.reserved(), 0);
+
+        // (d) Ordinary replace mid-fill OOM:
+        // Case d1: replacing an inline slot with 5 terms failing on 4->8 leaves exact pre_balance.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(push_budget));
+        let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+        let results = mem.reservation();
+        if pre_balance > 0 {
+            results.try_grow(pre_balance).unwrap();
+        }
+        let mut collector =
+            TopKCollector::new_with_search_after(1, 0, None, &[], Some(&mem), Some(&results));
+        assert!(collector.insert(ScoredDoc::new(0, 1.0), 1, 0, std::iter::once((0, 1)))?);
+        assert_eq!(results.size(), pre_balance);
+        let err = collector
+            .insert(ScoredDoc::new(1, 2.0), 5, 1, (0..5u32).map(|t| (t, 1)))
+            .expect_err("replace 5th pair growth 4->8 must fail");
+        assert!(FtsSearchMemory::is_budget_error(&err));
+        drop(collector);
+        assert_eq!(
+            results.size(),
+            pre_balance,
+            "replace mid-fill OOM on inline slot must preserve pre_balance={pre_balance}"
+        );
+        drop(results);
+        assert_eq!(pool.reserved(), 0);
+
+        // Case d2: replacing an already-spilled 4-term slot (32 B) with 5 terms failing on
+        // 4->8 releases the dead slot's 32 B so `results.size()` matches remaining live slots.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(push_budget));
+        let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+        let results = mem.reservation();
+        if pre_balance > 0 {
+            results.try_grow(pre_balance).unwrap();
+        }
+        let mut collector =
+            TopKCollector::new_with_search_after(1, 0, None, &[], Some(&mem), Some(&results));
+        assert!(collector.insert(ScoredDoc::new(0, 1.0), 4, 0, (0..4u32).map(|t| (t, 1)))?);
+        assert_eq!(results.size(), pre_balance + 32);
+        let err = collector
+            .insert(ScoredDoc::new(1, 2.0), 5, 1, (0..5u32).map(|t| (t, 1)))
+            .expect_err("replace 5th pair growth 4->8 must fail on spilled slot");
+        assert!(FtsSearchMemory::is_budget_error(&err));
+        drop(collector);
+        assert_eq!(
+            results.size(),
+            pre_balance,
+            "replace mid-fill OOM on spilled slot must leave only remaining live slots"
+        );
+        drop(results);
+        assert_eq!(pool.reserved(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_pool_concurrent_unbounded_collectors_exact_parity() -> Result<()> {
+    // 4 unbounded collectors, each collecting 4,096 four-term hits, sharing a
+    // tight pool sized analytically from baseline `Vec<(u32, u32)>` / heap /
+    // slot / candidate formulas (independent of probing the implementation).
+    use super::super::collector::HEAP_CANDIDATE_SIZE;
+    use crate::scalar::inverted::index::tests::PeakTrackingPool;
+
+    const N: usize = 4096;
+    const PEERS: usize = 4;
+
+    // Exact baseline capacity for N = 4096 (power-of-two doubling from 4 -> 4096):
+    // heap + outer slots Vec<Vec<(u32, u32)>> + N * 4-term Vec<(u32, u32)> heap buffers.
+    let baseline_heap_bytes = N * HEAP_CANDIDATE_SIZE;
+    let baseline_slots_bytes = N * std::mem::size_of::<Vec<(u32, u32)>>();
+    let baseline_freq_bytes = N * 4 * std::mem::size_of::<(u32, u32)>();
+    let single_baseline_bytes = baseline_heap_bytes + baseline_slots_bytes + baseline_freq_bytes;
+    let final_candidates_bytes = N * std::mem::size_of::<DocCandidate<u64>>();
+    let exact_pool_limit = PEERS * single_baseline_bytes + final_candidates_bytes;
+
+    let pool = Arc::new(PeakTrackingPool::new(exact_pool_limit));
+    let pool_dyn: Arc<dyn MemoryPool> = pool.clone();
+    let mem = FtsSearchMemory::for_pool(&pool_dyn).unwrap();
+    let mut reservations = Vec::with_capacity(PEERS);
+    for _ in 0..PEERS {
+        reservations.push(mem.reservation());
+    }
+    let mut collectors: Vec<TopKCollector<'_>> = reservations
+        .iter()
+        .map(|res| {
+            TopKCollector::new_with_search_after(usize::MAX, 0, None, &[], Some(&mem), Some(res))
+        })
+        .collect();
+
+    for doc in 0..N {
+        for collector in &mut collectors {
+            assert!(collector.insert(
+                ScoredDoc::new(doc as u64, (doc + 1) as f32),
+                4,
+                doc as u64,
+                (0..4u32).map(|t| (t, 1)),
+            )?);
+        }
+    }
+    assert_eq!(pool_dyn.reserved(), PEERS * single_baseline_bytes);
+
+    // Every collector finalizes sequentially at the exact analytical baseline
+    // peak without premature OOM.
+    let mut outputs = Vec::with_capacity(PEERS);
+    for collector in collectors {
+        let cands = collector.into_candidates(|key| key)?;
+        assert_eq!(cands.len(), N);
+        outputs.push(cands);
+    }
+    assert_eq!(pool.peak(), exact_pool_limit);
+    drop(outputs);
+    drop(reservations);
+    assert_eq!(pool_dyn.reserved(), 0);
+    Ok(())
+}
+
+#[test]
+fn deferred_tie_sidecar_inline_and_spilled_normalization_and_exact_drain() -> Result<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+    let results = mem.reservation();
+    let mut collector = TopKCollector::new_with_options(
+        2,
+        0,
+        None,
+        Some(DeferredTieConfig {
+            boost: 1.0,
+            max_entries: 64,
+            max_bytes: 1024 * 1024,
+        }),
+        &[],
+        Some(&mem),
+        Some(&results),
+    );
+
+    // Fill heap with two 4-term spilled slots at score 2.0 (2 * 32 B = 64 B).
+    assert!(collector.insert(ScoredDoc::new(0, 2.0), 4, 0, (0..4u32).map(|t| (t, 1)))?);
+    assert!(collector.insert(ScoredDoc::new(1, 2.0), 4, 1, (0..4u32).map(|t| (t, 1)))?);
+    assert_eq!(results.size(), 64);
+    let baseline_sidecar_bytes = collector.sidecar_current_bytes_for_test();
+
+    // Admit one inline 2-term tie (0 freq heap bytes) and one spilled 4-term tie (32 B).
+    assert!(!collector.insert(ScoredDoc::new(2, 2.0), 2, 2, (0..2u32).map(|t| (t, 1)))?);
+    assert_eq!(results.size(), 64);
+    assert!(!collector.insert(ScoredDoc::new(3, 2.0), 4, 3, (0..4u32).map(|t| (t, 1)))?);
+    assert_eq!(results.size(), 96);
+
+    // Advance k-th tier with two 1-term hits:
+    // - Hit 4 (5.0): Case 3b (`new_kth` still 2.0 -> returns `Ok(false)`, retains evicted 4-term
+    //   slot in sidecar and admits inline 1-term winner -> 96 B still live).
+    // - Hit 5 (6.0): Case 3a (`new_kth` advances to 5.0 -> returns `Ok(true)`, drains sidecar and
+    //   normalizes recycled 4-term spilled slot down to inline -> 0 B!).
+    assert!(!collector.insert(ScoredDoc::new(4, 5.0), 1, 4, std::iter::once((0, 1)))?);
+    assert_eq!(results.size(), 96);
+    assert!(collector.insert(ScoredDoc::new(5, 6.0), 1, 5, std::iter::once((0, 1)))?);
+    assert_eq!(
+        results.size(),
+        0,
+        "Case 3a normalization down to inline must release all spilled slot bytes"
+    );
+    assert_eq!(
+        collector.sidecar_current_bytes_for_test(),
+        baseline_sidecar_bytes
+    );
+
+    let (cands, summary) = collector.into_candidates_with_summary(|key| key)?;
+    assert_eq!(cands.len(), 2);
+    assert!(cands.iter().all(|c| !c.freqs.spilled()));
+    assert_eq!(summary.unwrap().overflow, None);
+    drop(cands);
+    drop(results);
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }

@@ -45,6 +45,7 @@ pub(super) use bounds::{
     score_sum_upper_bound_factor,
 };
 pub(super) use cursor::{SingleTermCursor, WandCursor};
+pub(super) use doc_source::CandidateFreqs;
 pub use doc_source::DocCandidate;
 pub use phrase::PhraseTextMatcher;
 // The pre-split `wand::` paths for these two stay valid (issue #10060) even

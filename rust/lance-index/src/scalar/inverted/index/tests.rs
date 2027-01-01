@@ -190,16 +190,22 @@ fn with_eager_same_position_union(index: &InvertedIndex) -> Arc<InvertedIndex> {
 /// (including `memory_limit`, `register`, and `unregister`) to a finite
 /// [`GreedyMemoryPool`] while recording peak reserved bytes.
 #[derive(Debug)]
-struct PeakTrackingPool {
+pub(in crate::scalar::inverted) struct PeakTrackingPool {
     inner: datafusion_execution::memory_pool::GreedyMemoryPool,
     peak: std::sync::atomic::AtomicUsize,
+    grow_calls: std::sync::atomic::AtomicUsize,
+    try_grow_calls: std::sync::atomic::AtomicUsize,
+    shrink_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl PeakTrackingPool {
-    fn new(limit: usize) -> Self {
+    pub(in crate::scalar::inverted) fn new(limit: usize) -> Self {
         Self {
             inner: datafusion_execution::memory_pool::GreedyMemoryPool::new(limit),
             peak: std::sync::atomic::AtomicUsize::new(0),
+            grow_calls: std::sync::atomic::AtomicUsize::new(0),
+            try_grow_calls: std::sync::atomic::AtomicUsize::new(0),
+            shrink_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -208,8 +214,27 @@ impl PeakTrackingPool {
         self.peak.fetch_max(self.inner.reserved(), Ordering::SeqCst);
     }
 
-    fn peak(&self) -> usize {
+    pub(in crate::scalar::inverted) fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::scalar::inverted) fn grow_calls(&self) -> usize {
+        self.grow_calls.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::scalar::inverted) fn try_grow_calls(&self) -> usize {
+        self.try_grow_calls.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::scalar::inverted) fn shrink_calls(&self) -> usize {
+        self.shrink_calls.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::scalar::inverted) fn reset_op_counts(&self) {
+        self.grow_calls.store(0, Ordering::SeqCst);
+        self.try_grow_calls.store(0, Ordering::SeqCst);
+        self.shrink_calls.store(0, Ordering::SeqCst);
     }
 }
 
@@ -229,6 +254,7 @@ impl datafusion_execution::memory_pool::MemoryPool for PeakTrackingPool {
         reservation: &datafusion_execution::memory_pool::MemoryReservation,
         additional: usize,
     ) {
+        self.grow_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.grow(reservation, additional);
         self.record_peak();
     }
@@ -238,6 +264,7 @@ impl datafusion_execution::memory_pool::MemoryPool for PeakTrackingPool {
         reservation: &datafusion_execution::memory_pool::MemoryReservation,
         shrink: usize,
     ) {
+        self.shrink_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.shrink(reservation, shrink);
     }
 
@@ -246,6 +273,7 @@ impl datafusion_execution::memory_pool::MemoryPool for PeakTrackingPool {
         reservation: &datafusion_execution::memory_pool::MemoryReservation,
         additional: usize,
     ) -> datafusion_common::Result<()> {
+        self.try_grow_calls.fetch_add(1, Ordering::SeqCst);
         let res = self.inner.try_grow(reservation, additional);
         if res.is_ok() {
             self.record_peak();
