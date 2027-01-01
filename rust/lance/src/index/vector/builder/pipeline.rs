@@ -1972,7 +1972,7 @@ pub(super) fn merge_partition_graphs<S: IvfSubIndex + 'static, Q: Quantization +
     let storage_of = |positions: &[u32]| {
         let positions = UInt32Array::from(positions.to_vec());
         storage_builder
-            .build(vec![arrow::compute::take_record_batch(&rows, &positions)?])
+            .build(vec![rows.take(&positions)?])
             .map(|store| store.with_f32_l2(build_l2::<S, Q>(distance_type)))
     };
 
