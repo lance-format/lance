@@ -1561,6 +1561,9 @@ pub fn language_model_home() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+mod test_position_lengths;
+
+#[cfg(test)]
 mod tests {
     use crate::pbold;
     use crate::pbold::inverted_index_details::DocumentGranularity as PbDocumentGranularity;
