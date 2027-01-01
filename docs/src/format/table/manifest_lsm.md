@@ -1,5 +1,10 @@
 # Manifest LSM
 
+!!! warning "Experimental"
+
+    This layout is unstable. Readers and writers may change it without
+    keeping compatibility with earlier unstable revisions.
+
 !!! note "Manifest LSM requires feature flag 4096, `FLAG_MANIFEST_LSM`"
 
     Flat manifests remain the default. Writers select Manifest LSM by setting
@@ -20,9 +25,11 @@ reading previous versions.
 ## Overview
 
 A version manifest keeps the table schema (`Manifest.fields`,
-`schema_metadata`) and exact table counts (`total_fragments`, `total_rows`,
-`visible_rows`) directly in the manifest file. Opening a table or running an
-unfiltered `count_rows` therefore requires zero `_meta/` reads.
+`schema_metadata`) and table counts (`total_fragments`, `total_rows`,
+`visible_rows`, `total_data_files`, `total_data_file_bytes`,
+`total_deletion_files`) directly in the manifest file. Opening a table, running
+an unfiltered `count_rows`, or listing versions with their sizes therefore
+requires zero `_meta/` reads.
 
 ### Superblock
 
@@ -122,6 +129,7 @@ across data files.
 _versions/<encoded-version>.manifest
   ├── schema + table metadata + Manifest.manifest_lsm (field 22)
   │     ├── total_fragments, total_rows, visible_rows
+  │     ├── total_data_files, total_data_file_bytes, total_deletion_files
   │     ├── fragment_l0_tail  (inline deltas or _meta/sst/<id>.sst refs)
   │     ├── index_l0_tail     (inline deltas or _meta/sst/<id>.sst refs)
   │     └── superblock ──▶ inline OR _meta/sb/<id>.sb
@@ -228,10 +236,18 @@ omits data files, resolving a fragment touched by it still reads the base
 Every live fragment must have known `physical_rows` (`0` means zero rows) and,
 when `deletion_file` is present, known `num_deleted_rows` (`<= physical_rows`).
 Visible rows equal `physical_rows - num_deleted_rows` (`0` deleted if absent).
-`ManifestLsmMetadata` maintains exact `total_fragments`, `total_rows`, and
-`visible_rows` (`<= total_rows`) by subtracting each touched fragment's old
-contribution and adding its new contribution (with overflow and underflow
-rejected).
+`ManifestLsmMetadata` maintains exact `total_fragments`, `total_rows`,
+`visible_rows` (`<= total_rows`), `total_data_files`, and `total_deletion_files`
+(`<= total_fragments`) by subtracting each touched fragment's old contribution
+and adding its new contribution (with overflow and underflow rejected). Overlay
+files and inline deletion vectors are not counted as files.
+
+`total_data_file_bytes` is maintained the same way but is for reporting only. A
+data file without a recorded size adds `0`, so it can be lower than the real
+total. A writer that replaces or removes a fragment subtracts the sizes in the
+stored record, not sizes it learned later, or the total would drift down.
+Writers clamp it at `0` instead of failing, and readers never reject a version
+because of it.
 
 On superblock load, readers compute exclusive visible-row prefix sums from
 `l2_leaves`:

@@ -13,6 +13,11 @@ import "index_metadata.proto";
  * See docs/src/format/table/manifest_lsm.md for the full specification.
  * Wired onto Manifest.manifest_lsm (field 22), paired feature bit 12
  * (FLAG_MANIFEST_LSM), and Transaction.compact_metadata (field 117).
+ *
+ * EXPERIMENTAL: Manifest LSM is an experimental format feature. These messages
+ * and the files under `_meta/` may change incompatibly without a separate vote,
+ * and the feature is removed if its stabilization vote does not pass. Tables
+ * that do not use it are not affected either way.
  */
 
 /* Snapshot root embedded in Manifest.manifest_lsm (field 22).
@@ -40,6 +45,20 @@ message ManifestLsmMetadata {
    * deletions. Zero means zero visible rows; must not exceed total_rows.
    */
   uint64 visible_rows = 4;
+
+  // Exact number of entries in `DataFragment.files` across all live fragments.
+  uint64 total_data_files = 9;
+
+  /* Sum of the `DataFile.file_size_bytes` values recorded for those files, for
+   * reporting only. A file whose size is not recorded adds zero, so this can be
+   * lower than the real total. Readers must not reject a table because of it.
+   */
+  uint64 total_data_file_bytes = 10;
+
+  /* Exact number of live fragments whose deletion vector is in a deletion file
+   * rather than inline. Must not exceed total_fragments.
+   */
+  uint64 total_deletion_files = 11;
 
   /* The LSM superblock describing L1 and L2 state for both domains.
    *

@@ -727,6 +727,18 @@ pub struct ManifestLsmMetadata {
     /// deletions. Zero means zero visible rows; must not exceed total_rows.
     #[prost(uint64, tag = "4")]
     pub visible_rows: u64,
+    /// Exact number of entries in `DataFragment.files` across all live fragments.
+    #[prost(uint64, tag = "9")]
+    pub total_data_files: u64,
+    /// Sum of the `DataFile.file_size_bytes` values recorded for those files, for
+    /// reporting only. A file whose size is not recorded adds zero, so this can be
+    /// lower than the real total. Readers must not reject a table because of it.
+    #[prost(uint64, tag = "10")]
+    pub total_data_file_bytes: u64,
+    /// Exact number of live fragments whose deletion vector is in a deletion file
+    /// rather than inline. Must not exceed total_fragments.
+    #[prost(uint64, tag = "11")]
+    pub total_deletion_files: u64,
     /// Recent fragment changes not yet folded into fragment_root.
     ///
     /// Ordered by strictly increasing seq, all greater than
