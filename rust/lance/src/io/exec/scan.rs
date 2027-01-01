@@ -160,38 +160,40 @@ fn budgeted_fragment_batches(
             let base_schedulers = base_schedulers.clone();
             let projection = projection.clone();
             let config = config.clone();
-            SpawnedTask::spawn(capture_compute_concurrency(
-                async move {
-                    let mut reader = open_scan_fragment(
-                        read_ctx.clone(),
-                        fragment.clone(),
-                        projection,
-                        scan_scheduler,
-                        base_schedulers,
-                        config,
-                        priority as u32,
-                        force_row_address,
-                        Some(&open_cache),
-                    )
-                    .await?;
-                    // A scan range counts rows after deletions, like `read_range`.
-                    // A whole fragment is read by physical row, like `read_all`,
-                    // which keeps deleted rows when they are made null.
-                    let range = file_fragment.range.map(|range| range.start..range.end);
-                    let rows = match &range {
-                        Some(range) => range.start as u64..range.end as u64,
-                        None => 0..read_ctx.physical_rows(&fragment).await? as u64,
-                    };
-                    if range.is_none() {
-                        reader.observe_widths_for_full_read(std::slice::from_ref(&rows));
+            SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                capture_compute_concurrency(
+                    async move {
+                        let mut reader = open_scan_fragment(
+                            read_ctx.clone(),
+                            fragment.clone(),
+                            projection,
+                            scan_scheduler,
+                            base_schedulers,
+                            config,
+                            priority as u32,
+                            force_row_address,
+                            Some(&open_cache),
+                        )
+                        .await?;
+                        // A scan range counts rows after deletions, like `read_range`.
+                        // A whole fragment is read by physical row, like `read_all`,
+                        // which keeps deleted rows when they are made null.
+                        let range = file_fragment.range.map(|range| range.start..range.end);
+                        let rows = match &range {
+                            Some(range) => range.start as u64..range.end as u64,
+                            None => 0..read_ctx.physical_rows(&fragment).await? as u64,
+                        };
+                        if range.is_none() {
+                            reader.observe_widths_for_full_read(std::slice::from_ref(&rows));
+                        }
+                        let reader = Arc::new(reader);
+                        let units = plan_units(&reader, &[rows], batch_size, &planning).await?;
+                        Ok::<_, DataFusionError>(stream::iter(units.into_iter().map(move |unit| {
+                            Ok::<_, DataFusionError>((reader.clone(), range.is_some(), unit))
+                        })))
                     }
-                    let reader = Arc::new(reader);
-                    let units = plan_units(&reader, &[rows], batch_size, &planning).await?;
-                    Ok::<_, DataFusionError>(stream::iter(units.into_iter().map(move |unit| {
-                        Ok::<_, DataFusionError>((reader.clone(), range.is_some(), unit))
-                    })))
-                }
-                .in_current_span(),
+                    .in_current_span(),
+                ),
             ))
             .map(|res| res.unwrap())
         })
@@ -252,8 +254,10 @@ fn budgeted_fragment_batches(
                         .boxed(),
                 )
             };
-            SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
-                .map(|res| res.unwrap())
+            SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                capture_compute_concurrency(read.in_current_span()),
+            ))
+            .map(|res| res.unwrap())
         })
         .buffered(readahead)
         .boxed()
@@ -533,7 +537,7 @@ impl LanceStream {
                     #[allow(clippy::type_complexity)]
                     let frag_task: BoxFuture<
                         Result<BoxStream<Result<BoxFuture<Result<RecordBatch>>>>>,
-                    > = lance_core::utils::tokio::spawn(
+                    > = lance_core::utils::tokio::spawn(lance_core::cache::with_current_admission(
                         (async move {
                             let reader = open_scan_fragment(
                                 read_ctx,
@@ -567,7 +571,7 @@ impl LanceStream {
                             Result::Ok(batch_stream)
                         })
                         .in_current_span(),
-                    )
+                    ))
                     .map(|res_res| res_res.unwrap())
                     .boxed();
                     Ok(frag_task)

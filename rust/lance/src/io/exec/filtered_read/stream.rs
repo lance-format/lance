@@ -112,7 +112,7 @@ pub(super) fn consolidated_stream(
 ) -> SendableRecordBatchStream {
     let mut builder = RecordBatchReceiverStream::builder(inner.schema(), 4);
     let tx = builder.tx();
-    builder.spawn(async move {
+    builder.spawn(lance_core::cache::with_current_admission(async move {
         let mut stream = coalesce_batches(inner, target).boxed();
         while let Some(item) = stream.next().await {
             if tx.send(item).await.is_err() {
@@ -121,7 +121,7 @@ pub(super) fn consolidated_stream(
             }
         }
         Ok(())
-    });
+    }));
     builder.build()
 }
 
@@ -424,11 +424,13 @@ impl FilteredReadStream {
                     AdaptiveFlattenBuffered::new(
                         futures::stream::iter(scoped_fragments.into_iter().enumerate()),
                         move |(idx, scoped_fragment)| {
-                            SpawnedTask::spawn(capture_compute_concurrency(
-                                opener
-                                    .clone()
-                                    .read_adaptive(scoped_fragment, idx == 0)
-                                    .in_current_span(),
+                            SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                                capture_compute_concurrency(
+                                    opener
+                                        .clone()
+                                        .read_adaptive(scoped_fragment, idx == 0)
+                                        .in_current_span(),
+                                ),
                             ))
                             .map(|thread_result| thread_result.unwrap())
                         },
@@ -438,8 +440,10 @@ impl FilteredReadStream {
                 } else {
                     futures::stream::iter(scoped_fragments)
                         .map(move |scoped_fragment| {
-                            SpawnedTask::spawn(capture_compute_concurrency(
-                                opener.clone().read(scoped_fragment).in_current_span(),
+                            SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                                capture_compute_concurrency(
+                                    opener.clone().read(scoped_fragment).in_current_span(),
+                                ),
                             ))
                             .map(|thread_result| thread_result.unwrap())
                         })

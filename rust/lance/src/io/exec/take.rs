@@ -555,11 +555,13 @@ impl TakeStream {
                 // Taken in input order, the order the batches are emitted in.
                 let admission = this.scan_budget.as_ref().map(ScanBudget::admission);
                 Ok(
-                    SpawnedTask::spawn(capture_compute_concurrency(this.map_batch(
-                        batch,
-                        batch_index as u32,
-                        admission,
-                    )))
+                    SpawnedTask::spawn(lance_core::cache::with_current_admission(
+                        capture_compute_concurrency(this.map_batch(
+                            batch,
+                            batch_index as u32,
+                            admission,
+                        )),
+                    ))
                     .map(|res| res.unwrap()),
                 )
             })

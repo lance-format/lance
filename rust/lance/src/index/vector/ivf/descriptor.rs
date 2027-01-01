@@ -2617,7 +2617,7 @@ mod tests {
 
         // Populate caches via normal query-style open.
         let logical = warm_ds
-            .open_logical_vector_index_for_maintenance("vector", "vec_idx")
+            .open_logical_vector_index("vector", "vec_idx")
             .await
             .unwrap();
         drop(logical);
@@ -3032,7 +3032,7 @@ mod tests {
             .await
             .unwrap();
         let logical = warm_ds
-            .open_logical_vector_index_for_maintenance("vector", "vec_idx")
+            .open_logical_vector_index("vector", "vec_idx")
             .await
             .unwrap();
         drop(logical);
@@ -3786,7 +3786,7 @@ mod tests {
             .await
             .unwrap();
         let logical = warm_ds
-            .open_logical_vector_index_for_maintenance("vector", "rq_mat_idx")
+            .open_logical_vector_index("vector", "rq_mat_idx")
             .await
             .unwrap();
         drop(logical);
@@ -3887,9 +3887,10 @@ mod tests {
         let warm_ds = ds;
 
         // Warm both `IvfIndexStateCacheKey` and `FileMetadataCacheKey` in RAM
-        // on the committed `memory://` dataset (whose manifest omits `files`).
+        // on the committed `memory://` dataset (whose manifest omits `files`)
+        // via a foreground query open.
         let logical = warm_ds
-            .open_logical_vector_index_for_maintenance("vector", "vec_idx")
+            .open_logical_vector_index("vector", "vec_idx")
             .await
             .unwrap();
         drop(logical);

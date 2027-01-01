@@ -837,14 +837,17 @@ async fn open_lance_file(
     let file = scheduler
         .open_file(path, &CachedFileSize::unknown())
         .await?;
-    lance_file::reader::FileReader::try_open(
-        file,
-        None,
-        Default::default(),
-        &dataset.table_state.metadata_cache.file_metadata_cache(path),
-        FileReaderOptions::default(),
-    )
-    .await
+    let meta_cache: &lance_core::cache::LanceCache = dataset.table_state.metadata_cache.as_ref();
+    let file_meta_cache = dataset.table_state.metadata_cache.file_metadata_cache(path);
+    meta_cache
+        .without_admission(lance_file::reader::FileReader::try_open(
+            file,
+            None,
+            Default::default(),
+            &file_meta_cache,
+            FileReaderOptions::default(),
+        ))
+        .await
 }
 
 #[cfg(test)]

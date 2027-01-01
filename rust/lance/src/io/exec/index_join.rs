@@ -313,7 +313,7 @@ impl ExecutionPlan for IndexJoinExec {
         // the index and metrics the task owns.
         let mut builder = RecordBatchReceiverStream::builder(self.schema.clone(), 2);
         let output = builder.tx();
-        builder.spawn(async move {
+        builder.spawn(lance_core::cache::with_current_admission(async move {
             // Finish the uncovered scan before starting a source scan that
             // may compete for the same session's read budget.
             let mut prepared =
@@ -324,7 +324,7 @@ impl ExecutionPlan for IndexJoinExec {
             }
             joiner.index_metrics.flush_io();
             Ok(())
-        });
+        }));
         let stream = builder.build().map(move |batch| {
             if let Ok(batch) = &batch {
                 baseline.record_output(batch.num_rows());

@@ -798,6 +798,7 @@ pub async fn probe_vector_segment_compatibility(
         open_timings: None,
         disable_resident_columns: true,
         validate_quantizer_at_open: true,
+        read_only_file_metadata_cache: None,
     };
 
     let compat = match index_metadata.index_type.as_str() {

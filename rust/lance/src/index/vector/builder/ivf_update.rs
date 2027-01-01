@@ -5,7 +5,16 @@
 
 use super::input::{RawReplay, RawVectorSource, RecordingInput, bound_raw_input};
 use super::*;
+use lance_core::utils::request_planner::{RequestPlanner, RequestPlannerConfig};
+use lance_encoding::decoder::FilterExpression;
+use lance_index::vector::bq::builder::RabitQuantizer;
+use lance_index::vector::flat::index::FlatIndex;
+use lance_index::vector::storage::IvfQuantizationStorage;
+use lance_io::ReadBatchParams;
 use lance_linalg::distance::l2::F32L2Kernel;
+
+const BATCHED_ROW_ID_MAX_ROWS: usize = 1_048_576;
+const BATCHED_ROW_ID_MAX_PARTITIONS: usize = 256;
 
 mod join;
 use join::JoinAssignment;
@@ -518,6 +527,126 @@ async fn scan_partition_row_ids(
     Ok(ids)
 }
 
+fn try_non_resident_rq_storage(
+    source: &ExistingIndex,
+) -> Option<&IvfQuantizationStorage<RabitQuantizer>> {
+    let ivf = source
+        .index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()?;
+    let storage = ivf.storage();
+    (!storage.resident_columns_enabled()).then_some(storage)
+}
+
+fn slice_record_batches(
+    batches: &[RecordBatch],
+    mut offset: usize,
+    mut len: usize,
+) -> Vec<RecordBatch> {
+    let mut slices = Vec::new();
+    for batch in batches {
+        if len == 0 {
+            break;
+        }
+        if offset >= batch.num_rows() {
+            offset -= batch.num_rows();
+            continue;
+        }
+        let take = len.min(batch.num_rows() - offset);
+        slices.push(batch.slice(offset, take));
+        offset = 0;
+        len -= take;
+    }
+    slices
+}
+
+/// Read raw (pre-remap) `_rowid` slices for strictly increasing, in-bounds
+/// `partitions` of a non-resident RQ storage in one projected batched read.
+/// Preserves exact row multiplicity (no deduplication).
+async fn read_rq_partitions_raw_row_ids(
+    storage: &IvfQuantizationStorage<RabitQuantizer>,
+    partitions: &[usize],
+    planner: &Arc<RequestPlanner>,
+) -> Result<Vec<RecordBatch>> {
+    let num_partitions = storage.num_partitions();
+    let projection = lance_file::versions::reader_projection_from_column_names(
+        storage.reader().metadata().version(),
+        storage.file_schema(),
+        &[ROW_ID],
+    )?;
+    let schema = Arc::new(arrow_schema::Schema::from(projection.schema.as_ref()));
+    let mut row_ranges: Vec<std::ops::Range<u64>> = Vec::with_capacity(partitions.len());
+    for &part_id in partitions {
+        if part_id >= num_partitions {
+            return Err(Error::invalid_input(format!(
+                "partition id {part_id} is out of range of {num_partitions} partitions"
+            )));
+        }
+        let range = storage.ivf().row_range(part_id);
+        if !range.is_empty() {
+            row_ranges.push(range.start as u64..range.end as u64);
+        }
+    }
+    if row_ranges.is_empty() {
+        return Ok(vec![RecordBatch::new_empty(schema); partitions.len()]);
+    }
+    if !row_ranges.windows(2).all(|w| w[0].end <= w[1].start) {
+        return Err(Error::internal(
+            "RQ partition row ranges are not strictly monotonic for batched _rowid read"
+                .to_string(),
+        ));
+    }
+    let total_rows: u64 = row_ranges.iter().map(|r| r.end - r.start).sum();
+    let mut merged_ranges: Vec<std::ops::Range<u64>> = Vec::with_capacity(row_ranges.len());
+    for range in &row_ranges {
+        if let Some(prev) = merged_ranges.last_mut()
+            && prev.end == range.start
+        {
+            prev.end = range.end;
+        } else {
+            merged_ranges.push(range.clone());
+        }
+    }
+    let params = if merged_ranges.len() == 1 {
+        let range = &merged_ranges[0];
+        ReadBatchParams::Range(range.start as usize..range.end as usize)
+    } else {
+        ReadBatchParams::Ranges(merged_ranges.into())
+    };
+    let reader = storage.reader().with_request_planner(Arc::clone(planner));
+    let batches = reader
+        .read_stream_projected(
+            params,
+            u32::MAX,
+            1,
+            projection,
+            FilterExpression::no_filter(),
+        )
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let rows_read: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if rows_read as u64 != total_rows {
+        return Err(Error::internal(format!(
+            "batched _rowid read for {} RQ partitions returned {rows_read} rows, expected {total_rows}",
+            row_ranges.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(partitions.len());
+    let mut offset = 0usize;
+    for &part_id in partitions {
+        let len = storage.ivf().row_range(part_id).len();
+        if len == 0 {
+            out.push(RecordBatch::new_empty(schema.clone()));
+        } else {
+            let slices = slice_record_batches(&batches, offset, len);
+            out.push(arrow::compute::concat_batches(&schema, slices.iter())?);
+            offset += len;
+        }
+    }
+    Ok(out)
+}
+
 async fn for_each_partition_row_ids(
     sources: &[ExistingIndex],
     partitions: &[usize],
@@ -533,6 +662,110 @@ async fn for_each_partition_row_ids(
         }
     }
     let filters = resolve_source_filters(sources, &needed).await?;
+
+    let can_batch_rq = partitions.len() >= 2
+        && partitions.windows(2).all(|w| w[0] < w[1])
+        && sources
+            .iter()
+            .any(|source| try_non_resident_rq_storage(source).is_some());
+
+    if can_batch_rq {
+        let planner = Arc::new(RequestPlanner::try_new(RequestPlannerConfig::default())?);
+        let mut win_start = 0usize;
+        while win_start < partitions.len() {
+            let mut win_end = win_start;
+            let mut win_rows = 0usize;
+            while win_end < partitions.len()
+                && (win_end - win_start) < BATCHED_ROW_ID_MAX_PARTITIONS
+            {
+                let part = partitions[win_end];
+                let part_rows: usize = sources
+                    .iter()
+                    .map(|source| {
+                        if part < source.index.ivf_model().num_partitions() {
+                            source.index.partition_size(part)
+                        } else {
+                            0
+                        }
+                    })
+                    .fold(0usize, usize::saturating_add);
+                if win_end > win_start
+                    && win_rows.saturating_add(part_rows) > BATCHED_ROW_ID_MAX_ROWS
+                {
+                    break;
+                }
+                win_rows = win_rows.saturating_add(part_rows);
+                win_end += 1;
+            }
+
+            let win_len = win_end - win_start;
+            // Pre-read raw `_rowid` batches for eligible non-resident RQ sources with >= 2
+            // in-bounds partitions in this window. On I/O fault, leave `None` so per-partition
+            // fallback runs in exact `(part_idx, source_idx)` order.
+            let mut preread: Vec<Vec<Option<RecordBatch>>> =
+                (0..sources.len()).map(|_| vec![None; win_len]).collect();
+            for (source_idx, source) in sources.iter().enumerate() {
+                let Some(storage) = try_non_resident_rq_storage(source) else {
+                    continue;
+                };
+                let num_parts = storage.num_partitions();
+                let mut local_and_part = Vec::new();
+                for (local_idx, &partition) in partitions[win_start..win_end].iter().enumerate() {
+                    if partition < num_parts {
+                        local_and_part.push((local_idx, partition));
+                    }
+                }
+                if local_and_part.len() < 2 {
+                    continue;
+                }
+                let src_parts: Vec<usize> = local_and_part.iter().map(|&(_, p)| p).collect();
+                if let Ok(raw_batches) =
+                    read_rq_partitions_raw_row_ids(storage, &src_parts, &planner).await
+                {
+                    for ((local_idx, _), raw_batch) in local_and_part.into_iter().zip(raw_batches) {
+                        preread[source_idx][local_idx] = Some(raw_batch);
+                    }
+                }
+            }
+
+            for (local_idx, &partition) in partitions[win_start..win_end].iter().enumerate() {
+                let part_idx = win_start + local_idx;
+                for (source_idx, source) in sources.iter().enumerate() {
+                    if partition >= source.index.ivf_model().num_partitions() {
+                        continue;
+                    }
+                    let filter = filters[source_idx];
+                    let ids = if let Some(raw_batch) = preread[source_idx][local_idx].take() {
+                        let storage = try_non_resident_rq_storage(source)
+                            .expect("preread only populated for non-resident RQ storage");
+                        let batch = storage.remap_row_major_batch(raw_batch).await?;
+                        let batch_ids = row_ids(&batch)?;
+                        let mut ids = RoaringTreemap::new();
+                        if let Some(filter) = filter {
+                            let keep = filter.filter_row_ids(batch_ids);
+                            ids.extend(
+                                batch_ids
+                                    .values()
+                                    .iter()
+                                    .zip(keep.values())
+                                    .filter_map(|(id, keep)| keep.then_some(*id)),
+                            );
+                        } else {
+                            ids.extend(batch_ids.values().iter().copied());
+                        }
+                        ids
+                    } else {
+                        scan_partition_row_ids(source, partition, filter).await?
+                    };
+                    on_ids(part_idx, source_idx, ids);
+                }
+            }
+
+            win_start = win_end;
+        }
+        return Ok(());
+    }
+
     let mut part_idx = 0usize;
     let mut source_idx = 0usize;
     let tasks = std::iter::from_fn(move || {
@@ -2066,6 +2299,141 @@ mod tests {
         assert!(!index.supports_row_id_only_partition_reader());
         let sources = [ExistingIndex::unfiltered(index, true)];
         assert_eq!(partition_scan_concurrency(&dataset, &sources), 1);
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    pub(super) struct FailingOnRowIdsRemapper {
+        pub(super) faults: Vec<(u64, String)>,
+    }
+
+    #[lance_derive::async_trait]
+    impl lance_index::scalar::BatchRowIdRemapper for FailingOnRowIdsRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            for (fail_id, message) in &self.faults {
+                if row_ids.contains(fail_id) {
+                    return Err(Error::invalid_input(message.clone()));
+                }
+            }
+            Ok(row_ids.iter().copied().map(Some).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn real_rq_batched_for_each_partition_row_ids_parity_and_error_order() -> Result<()> {
+        use crate::index::DatasetIndexExt;
+        use crate::index::frag_reuse::{OpenPurpose, ResolvedRemapping};
+        use crate::index::vector::VectorIndexParams;
+        use crate::index::vector::ivf::v2::IvfOpenContext;
+        use arrow_array::FixedSizeListArray;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::IndexType;
+        use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+        use lance_linalg::distance::MetricType;
+
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let dim = 16usize;
+        let num_rows = 128usize;
+        let vals: Vec<f32> = (0..num_rows * dim).map(|i| (i % 97) as f32 * 0.1).collect();
+        let vecs = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from(vals),
+            dim as i32,
+        )?;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "vector",
+            vecs.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(vecs) as ArrayRef])?;
+        let mut ds = Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
+            dir.as_str(),
+            None,
+        )
+        .await?;
+        let mut rq = RQBuildParams::new(1);
+        rq.rotation_type = RQRotationType::Fast;
+        let params =
+            VectorIndexParams::with_ivf_rq_params(MetricType::L2, IvfBuildParams::new(8), rq);
+        ds.create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("rq_idx".into()),
+            &params,
+            true,
+        )
+        .await?;
+        let seg = ds.load_indices_by_name("rq_idx").await?[0].clone();
+        let idx = ds
+            .open_vector_index_from_metadata_with_purpose(
+                "vector",
+                &seg,
+                &NoOpMetricsCollector,
+                OpenPurpose::Maintenance,
+            )
+            .await?;
+        let rq_source = ExistingIndex::unfiltered(idx.clone(), true);
+        assert!(try_non_resident_rq_storage(&rq_source).is_some());
+
+        let parts: Vec<usize> = (0..idx.ivf_model().num_partitions()).collect();
+        let mut batched_rows = vec![RoaringTreemap::new(); parts.len()];
+        for_each_partition_row_ids(std::slice::from_ref(&rq_source), &parts, 4, |p, _, ids| {
+            batched_rows[p] |= ids;
+        })
+        .await?;
+
+        for (p, &part_id) in parts.iter().enumerate() {
+            let serial = scan_partition_row_ids(&rq_source, part_id, None).await?;
+            assert_eq!(batched_rows[p], serial, "RQ partition {part_id} mismatch");
+        }
+
+        // Inject competing faults on an earlier AND a later non-empty partition via a
+        // real non-resident IVFIndex::try_new + V1Translate remapper to prove exact
+        // partition-major error ordering on the real RQ batched path.
+        let non_empty: Vec<usize> = parts
+            .iter()
+            .copied()
+            .filter(|&p| !batched_rows[p].is_empty())
+            .collect();
+        assert!(
+            non_empty.len() >= 2,
+            "expected at least 2 non-empty RQ partitions"
+        );
+        let first_p = non_empty[0];
+        let later_p = *non_empty.last().unwrap();
+        let first_row_id = batched_rows[first_p].iter().next().unwrap();
+        let later_row_id = batched_rows[later_p].iter().next().unwrap();
+        let failing_ivf = IVFIndex::<FlatIndex, RabitQuantizer>::try_new(
+            ds.table_state.storage.clone(),
+            ds.indices_dir(),
+            seg.uuid,
+            Some(ResolvedRemapping::V1Translate {
+                remapper: Arc::new(FailingOnRowIdsRemapper {
+                    faults: vec![
+                        (later_row_id, format!("rq-err-part-{later_p}")),
+                        (first_row_id, format!("rq-err-part-{first_p}")),
+                    ],
+                }),
+                fingerprint: [0u8; 32],
+            }),
+            ds.table_state.metadata_cache.as_ref(),
+            ds.index_cache.for_index(&seg.uuid, None),
+            HashMap::new(),
+            IvfOpenContext {
+                disable_resident_columns: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let failing_source = ExistingIndex::unfiltered(Arc::new(failing_ivf), true);
+        assert!(try_non_resident_rq_storage(&failing_source).is_some());
+        let err = for_each_partition_row_ids(&[failing_source], &parts, 4, |_, _, _| {})
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("rq-err-part-{first_p}")),
+            "expected earlier partition fault rq-err-part-{first_p}, got: {err}"
+        );
         Ok(())
     }
 }

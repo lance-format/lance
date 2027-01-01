@@ -73,46 +73,50 @@ pub(in crate::index) async fn refresh_merge(
         ))
     })?;
     let field_path = dataset.schema().field_path(*field_id)?;
-    let plans = frag_reuse::plan_staged_segments(dataset, sources).await?;
-    let mut indices = Vec::with_capacity(sources.len());
-    for source in sources {
-        indices.push(
-            dataset
-                .open_vector_index_from_metadata_with_plan(
-                    &field_path,
-                    source,
-                    plans.as_ref().and_then(|plans| plans.get(&source.uuid)),
-                    OpenPurpose::Maintenance,
-                    &NoOpMetricsCollector,
-                )
-                .await?,
-        );
-    }
-    // Legacy payloads keep their existing maintenance behavior. This refresh
-    // uses the current vector writer and its reusable trained models.
-    if indices.iter().any(|index| index.as_any().is::<IVFIndex>()) {
-        return Ok(None);
-    }
-    validate_shared_vector_model(&indices, "merging vector index overlays")?;
-    let fragments = dataset
-        .load_all_fragments()
-        .await?
-        .iter()
-        .filter(|fragment| coverage.contains(fragment.id as u32))
-        .cloned()
-        .collect::<Vec<_>>();
-    let column = dataset.schema().field(&field_path).ok_or_else(|| {
-        Error::invalid_input(format!("Vector merge field '{field_path}' is missing"))
-    })?;
-    let rebuilt = append_vector_segment(
-        dataset,
-        &field_path,
-        column.nullable,
-        reference,
-        &indices[indices.len() - 1],
-        &fragments,
-        options,
-    )
-    .await?;
-    Ok(Some(rebuilt.into_metadata(reference)))
+    dataset
+        .without_foreground_cache_admission(Box::pin(async move {
+            let plans = frag_reuse::plan_staged_segments(dataset, sources).await?;
+            let mut indices = Vec::with_capacity(sources.len());
+            for source in sources {
+                indices.push(
+                    dataset
+                        .open_vector_index_from_metadata_with_plan(
+                            &field_path,
+                            source,
+                            plans.as_ref().and_then(|plans| plans.get(&source.uuid)),
+                            OpenPurpose::Maintenance,
+                            &NoOpMetricsCollector,
+                        )
+                        .await?,
+                );
+            }
+            // Legacy payloads keep their existing maintenance behavior. This refresh
+            // uses the current vector writer and its reusable trained models.
+            if indices.iter().any(|index| index.as_any().is::<IVFIndex>()) {
+                return Ok(None);
+            }
+            validate_shared_vector_model(&indices, "merging vector index overlays")?;
+            let fragments = dataset
+                .load_all_fragments()
+                .await?
+                .iter()
+                .filter(|fragment| coverage.contains(fragment.id as u32))
+                .cloned()
+                .collect::<Vec<_>>();
+            let column = dataset.schema().field(&field_path).ok_or_else(|| {
+                Error::invalid_input(format!("Vector merge field '{field_path}' is missing"))
+            })?;
+            let rebuilt = append_vector_segment(
+                dataset,
+                &field_path,
+                column.nullable,
+                reference,
+                &indices[indices.len() - 1],
+                &fragments,
+                options,
+            )
+            .await?;
+            Ok(Some(rebuilt.into_metadata(reference)))
+        }))
+        .await
 }

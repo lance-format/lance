@@ -198,6 +198,24 @@ pub async fn build_old_data_filter(
     deleted_old_frags: &RoaringBitmap,
     address_domain: bool,
 ) -> Result<Option<OldIndexDataFilter>> {
+    let metadata_cache: &lance_core::cache::LanceCache =
+        dataset.table_state.metadata_cache.as_ref();
+    metadata_cache
+        .without_admission(Box::pin(build_old_data_filter_inner(
+            dataset,
+            effective_old_frags,
+            deleted_old_frags,
+            address_domain,
+        )))
+        .await
+}
+
+async fn build_old_data_filter_inner(
+    dataset: &Dataset,
+    effective_old_frags: &RoaringBitmap,
+    deleted_old_frags: &RoaringBitmap,
+    address_domain: bool,
+) -> Result<Option<OldIndexDataFilter>> {
     if !address_domain && dataset.manifest.uses_stable_row_ids() {
         let valid_old_row_ids = build_stable_row_id_filter(dataset, effective_old_frags).await?;
         Ok(Some(OldIndexDataFilter::RowIds(valid_old_row_ids)))
@@ -269,6 +287,18 @@ pub async fn build_old_data_filter(
 /// as uncovered. Another logical index being unverifiable says nothing about
 /// the segments asked about here.
 pub async fn tagged_segment_coverage(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
+) -> Result<Option<HashMap<Uuid, RoaringBitmap>>> {
+    dataset
+        .without_foreground_cache_admission(Box::pin(tagged_segment_coverage_inner(
+            dataset, segments, staged,
+        )))
+        .await
+}
+
+async fn tagged_segment_coverage_inner(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
@@ -1003,7 +1033,8 @@ async fn merge_scalar_indices<'a>(
         ));
     }
 
-    let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    let frag_reuse_index =
+        crate::index::frag_reuse::open_frag_reuse_index_without_admission(dataset.as_ref()).await?;
     // Exclude untagged-v0 BloomFilter segments whose pending remap exceeds the
     // bounded summary-remap budget so `optimize_indices()` indexes newly
     // appended fragments into a delta segment while preserving SafeDefer
@@ -1068,13 +1099,15 @@ async fn merge_scalar_indices<'a>(
     }
     let reference_index = dataset
         .open_scalar_index_for_maintenance(field_path, &reference_idx.uuid, &NoOpMetricsCollector)
-        .await?;
+        .await
+        .map_err(|err| segment_open_error(reference_idx, field_path, err))?;
     // A sibling supplies learned parameters, never the data being merged:
     // coverage, filters and removal all refer to the selected source segment.
     let training_reference = if let Some(learned) = learned_json_reference {
         dataset
             .open_scalar_index_for_maintenance(field_path, &learned.uuid, &NoOpMetricsCollector)
-            .await?
+            .await
+            .map_err(|err| segment_open_error(learned, field_path, err))?
     } else {
         reference_index.clone()
     };
@@ -2384,17 +2417,18 @@ async fn merge_indices_impl<'a>(
                         && !selected_is_legacy
                         && removed_segment.local_fragment_aliases.is_empty()
                     {
-                        dataset
-                            .open_frag_reuse_index(&NoOpMetricsCollector)
-                            .await?
-                            .is_some_and(|fri| {
-                                fragment_reuse_affects_segments(&fri, [removed_segment])
-                                    || fragment_reuse_affects_segment(
-                                        &fri,
-                                        &new_fragment_bitmap,
-                                        removed_segment.dataset_version,
-                                    )
-                            })
+                        crate::index::frag_reuse::open_frag_reuse_index_without_admission(
+                            dataset.as_ref(),
+                        )
+                        .await?
+                        .is_some_and(|fri| {
+                            fragment_reuse_affects_segments(&fri, [removed_segment])
+                                || fragment_reuse_affects_segment(
+                                    &fri,
+                                    &new_fragment_bitmap,
+                                    removed_segment.dataset_version,
+                                )
+                        })
                     } else {
                         false
                     };
@@ -2429,25 +2463,28 @@ async fn merge_indices_impl<'a>(
                     let merge_segments = if !opened_suffix.is_empty() {
                         opened_suffix
                     } else {
-                        stream::iter((merge_start..num_selected).map(|idx| {
-                            let ds = dataset.clone();
-                            let fp = field_path.clone();
-                            let metadata = selected_metadatas[idx].clone();
-                            async move {
-                                let index = ds
-                                    .open_vector_index_from_metadata_with_purpose(
-                                        &fp,
-                                        &metadata,
-                                        &NoOpMetricsCollector,
-                                        OpenPurpose::Maintenance,
-                                    )
-                                    .await?;
-                                Ok::<_, Error>((metadata, index))
-                            }
-                        }))
-                        .buffered(io_concurrency)
-                        .try_collect::<Vec<_>>()
-                        .await?
+                        dataset
+                            .without_foreground_cache_admission(Box::pin(
+                                stream::iter((merge_start..num_selected).map(|idx| {
+                                    let ds = dataset.clone();
+                                    let fp = field_path.clone();
+                                    let metadata = selected_metadatas[idx].clone();
+                                    async move {
+                                        let index = ds
+                                            .open_vector_index_from_metadata_with_purpose(
+                                                &fp,
+                                                &metadata,
+                                                &NoOpMetricsCollector,
+                                                OpenPurpose::Maintenance,
+                                            )
+                                            .await?;
+                                        Ok::<_, Error>((metadata, index))
+                                    }
+                                }))
+                                .buffered(io_concurrency)
+                                .try_collect::<Vec<_>>(),
+                            ))
+                            .await?
                     };
                     let merge_logical_index = LogicalVectorIndex::try_new(
                         logical_index_name,
@@ -2543,19 +2580,18 @@ async fn merge_indices_impl<'a>(
                             .iter()
                             .all(|segment| segment.local_fragment_aliases.is_empty())
                     {
-                        dataset
-                            .open_frag_reuse_index(&NoOpMetricsCollector)
-                            .await?
-                            .is_some_and(|fri| {
-                                fragment_reuse_affects_segments(
-                                    &fri,
-                                    removed_indices.iter().copied(),
-                                ) || fragment_reuse_affects_segment(
+                        crate::index::frag_reuse::open_frag_reuse_index_without_admission(
+                            dataset.as_ref(),
+                        )
+                        .await?
+                        .is_some_and(|fri| {
+                            fragment_reuse_affects_segments(&fri, removed_indices.iter().copied())
+                                || fragment_reuse_affects_segment(
                                     &fri,
                                     &frag_bitmap,
                                     oldest_source_version,
                                 )
-                            })
+                        })
                     } else {
                         false
                     };
@@ -2603,6 +2639,11 @@ async fn merge_indices_impl<'a>(
                 .all(|idx| super::segment::segment_has_inverted_details(idx))
             {
                 IndexType::Inverted
+            } else if old_indices
+                .iter()
+                .all(|idx| super::segment::segment_has_btree_details(idx))
+            {
+                IndexType::BTree
             } else {
                 let mut kind = None;
                 for idx in old_indices {
@@ -9312,4 +9353,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod vector_retention_tests;
+pub mod vector_retention_tests;

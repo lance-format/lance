@@ -966,200 +966,223 @@ pub(super) async fn commit_index_merge_results(
     plan: &IndexMergePlan,
     results: Vec<IndexMergeResult>,
 ) -> Result<()> {
-    IndexMergePlan::check_contract_version(plan.contract_version, "index merge plan")?;
-    for task in &plan.tasks {
-        IndexMergePlan::check_contract_version(task.contract_version, "index merge task")?;
-    }
-    plan.check_expected_coverage()?;
-    if results.is_empty() {
-        return Err(Error::invalid_input(
-            "commit_index_merge_results requires at least one merge result".to_owned(),
-        ));
-    }
-    for result in &results {
-        result.check_against(plan)?;
-    }
+    let index_cache = dataset.index_cache.as_ref().0.clone();
+    let metadata_cache: &lance_core::cache::LanceCache =
+        dataset.table_state.metadata_cache.as_ref();
+    let metadata_cache = metadata_cache.clone();
+    let transaction = Dataset::run_without_foreground_cache_admission(
+        index_cache,
+        metadata_cache,
+        Box::pin(async {
+            IndexMergePlan::check_contract_version(plan.contract_version, "index merge plan")?;
+            for task in &plan.tasks {
+                IndexMergePlan::check_contract_version(task.contract_version, "index merge task")?;
+            }
+            plan.check_expected_coverage()?;
+            if results.is_empty() {
+                return Err(Error::invalid_input(
+                    "commit_index_merge_results requires at least one merge result".to_owned(),
+                ));
+            }
+            for result in &results {
+                result.check_against(plan)?;
+            }
 
-    let (results, orphaned) = reconcile_attempts(results)?;
-    check_disjoint_outputs(&results)?;
+            let (results, orphaned) = reconcile_attempts(results)?;
+            check_disjoint_outputs(&results)?;
 
-    // Expected content is derived from the snapshot the workers read. A delete
-    // that lands after execution but before this commit must not change what a
-    // correct task output is allowed to contain.
-    let validation_dataset = dataset.checkout_version(plan.read_version).await?;
+            // Expected content is derived from the snapshot the workers read. A delete
+            // that lands after execution but before this commit must not change what a
+            // correct task output is allowed to contain.
+            let validation_dataset = dataset.checkout_version(plan.read_version).await?;
 
-    // Refresh before validating. The natural flow plans and commits through one
-    // handle still sitting at the plan's read version, and a compare-and-swap
-    // against that snapshot would compare the plan with itself.
-    dataset.checkout_latest().await?;
+            // Refresh before validating. The natural flow plans and commits through one
+            // handle still sitting at the plan's read version, and a compare-and-swap
+            // against that snapshot would compare the plan with itself.
+            dataset.checkout_latest().await?;
 
-    // Every output id, losers included, must be globally fresh. Manifest
-    // construction drops any existing segment with a reused id, so a collision
-    // silently removes coverage from whichever index held it.
-    let live_segment_ids = dataset
-        .load_indices()
-        .await?
-        .iter()
-        .map(|segment| segment.uuid)
-        .collect::<HashSet<_>>();
-    check_output_identity(&results, &orphaned, &live_segment_ids)?;
+            // Every output id, losers included, must be globally fresh. Manifest
+            // construction drops any existing segment with a reused id, so a collision
+            // silently removes coverage from whichever index held it.
+            let live_segment_ids = dataset
+                .load_indices()
+                .await?
+                .iter()
+                .map(|segment| segment.uuid)
+                .collect::<HashSet<_>>();
+            check_output_identity(&results, &orphaned, &live_segment_ids)?;
 
-    // Compare-and-swap the exact source set. Re-deriving replacements from
-    // current coverage would let a merge planned at V republish entries an
-    // indexed-field Update invalidated at V+1, suppressing the flat fallback
-    // that should answer for that fragment.
-    let current = dataset.load_indices_by_name(&plan.index_name).await?;
-    let current_by_uuid = current
-        .iter()
-        .map(|segment| (segment.uuid, segment))
-        .collect::<HashMap<_, _>>();
-    // The conflict resolver compares removed UUIDs in the stored provenance
-    // domain. Query metadata is remapped through the fragment reuse index, so
-    // its bitmap names live destinations while the stored segment still names
-    // the retired source fragments; the CAS must remove the stored entries.
-    let stored_by_uuid = crate::index::loading::load_all_indices(dataset)
-        .await?
-        .iter()
-        .map(|segment| (segment.uuid, segment.clone()))
-        .collect::<HashMap<_, _>>();
-    let mut replaced = Vec::new();
-    let mut replaced_uuids = HashSet::new();
-    for result in &results {
-        let context = format!("commit_index_merge_results (task {})", result.task_id);
-        for source in &result.sources {
-            let Some(segment) = current_by_uuid.get(&source.uuid) else {
-                return Err(Error::invalid_input(format!(
-                    "commit_index_merge_results: source segment {} of task {} of index \
+            // Compare-and-swap the exact source set. Re-deriving replacements from
+            // current coverage would let a merge planned at V republish entries an
+            // indexed-field Update invalidated at V+1, suppressing the flat fallback
+            // that should answer for that fragment.
+            let current = dataset.load_indices_by_name(&plan.index_name).await?;
+            let current_by_uuid = current
+                .iter()
+                .map(|segment| (segment.uuid, segment))
+                .collect::<HashMap<_, _>>();
+            // The conflict resolver compares removed UUIDs in the stored provenance
+            // domain. Query metadata is remapped through the fragment reuse index, so
+            // its bitmap names live destinations while the stored segment still names
+            // the retired source fragments; the CAS must remove the stored entries.
+            let stored_by_uuid = crate::index::loading::load_all_indices(dataset)
+                .await?
+                .iter()
+                .map(|segment| (segment.uuid, segment.clone()))
+                .collect::<HashMap<_, _>>();
+            let mut replaced = Vec::new();
+            let mut replaced_uuids = HashSet::new();
+            for result in &results {
+                let context = format!("commit_index_merge_results (task {})", result.task_id);
+                for source in &result.sources {
+                    let Some(segment) = current_by_uuid.get(&source.uuid) else {
+                        return Err(Error::invalid_input(format!(
+                            "commit_index_merge_results: source segment {} of task {} of index \
                      '{}' is no longer part of the index; a concurrent commit replaced \
                      or pruned it, so this merge would republish stale entries. Re-plan \
                      the merge.",
-                    source.uuid, result.task_id, plan.index_name
-                )));
-            };
-            source.check(segment, &context)?;
-            plan.fingerprint.check(segment, &context)?;
-            if replaced_uuids.insert(source.uuid) {
-                let stored = stored_by_uuid.get(&source.uuid).ok_or_else(|| {
-                    Error::internal(format!(
-                        "commit_index_merge_results: stored metadata for source segment {} \
+                            source.uuid, result.task_id, plan.index_name
+                        )));
+                    };
+                    source.check(segment, &context)?;
+                    plan.fingerprint.check(segment, &context)?;
+                    if replaced_uuids.insert(source.uuid) {
+                        let stored = stored_by_uuid.get(&source.uuid).ok_or_else(|| {
+                            Error::internal(format!(
+                                "commit_index_merge_results: stored metadata for source segment {} \
                          disappeared during validation",
-                        source.uuid
-                    ))
-                })?;
-                replaced.push(stored.clone());
+                                source.uuid
+                            ))
+                        })?;
+                        replaced.push(stored.clone());
+                    }
+                }
             }
-        }
-    }
 
-    let mut validated_outputs = Vec::with_capacity(results.len());
-    for result in &results {
-        let sources = result
-            .sources
-            .iter()
-            .map(|source| {
-                current_by_uuid
-                    .get(&source.uuid)
-                    .map(|segment| (*segment).clone())
-                    .ok_or_else(|| {
-                        Error::invalid_input(format!(
-                            "commit_index_merge_results: source segment {} vanished \
+            let mut validated_outputs = Vec::with_capacity(results.len());
+            for result in &results {
+                let sources = result
+                    .sources
+                    .iter()
+                    .map(|source| {
+                        current_by_uuid
+                            .get(&source.uuid)
+                            .map(|segment| (*segment).clone())
+                            .ok_or_else(|| {
+                                Error::invalid_input(format!(
+                                    "commit_index_merge_results: source segment {} vanished \
                              during validation; re-plan the merge",
-                            source.uuid
-                        ))
+                                    source.uuid
+                                ))
+                            })
                     })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        ensure_no_stale_overlay_merge(&validation_dataset, &sources).await?;
-        validated_outputs.push(
-            validate_merge_output_files(&validation_dataset, &plan.index_name, result, &sources)
-                .await?,
-        );
-    }
+                    .collect::<Result<Vec<_>>>()?;
+                ensure_no_stale_overlay_merge(&validation_dataset, &sources).await?;
+                validated_outputs.push(
+                    validate_merge_output_files(
+                        &validation_dataset,
+                        &plan.index_name,
+                        result,
+                        &sources,
+                    )
+                    .await?,
+                );
+            }
 
-    // Publish only from a coordinator-owned copy whose identity the worker never
-    // learned, so a swap of the validated bytes before publication cannot reach
-    // the manifest. This copies the merged index files once per winning round.
-    let mut published = Vec::with_capacity(validated_outputs.len());
-    for validated in &validated_outputs {
-        published.push(publish_validated_output(dataset, validated).await?);
-    }
-    let mut published_ids = HashSet::with_capacity(published.len());
-    for output in &published {
-        if !published_ids.insert(output.uuid) {
-            return Err(Error::invalid_input(format!(
-                "commit_index_merge_results minted duplicate publication identity {}; \
+            // Publish only from a coordinator-owned copy whose identity the worker never
+            // learned, so a swap of the validated bytes before publication cannot reach
+            // the manifest. This copies the merged index files once per winning round.
+            let mut published = Vec::with_capacity(validated_outputs.len());
+            for validated in &validated_outputs {
+                published.push(publish_validated_output(dataset, validated).await?);
+            }
+            let mut published_ids = HashSet::with_capacity(published.len());
+            for output in &published {
+                if !published_ids.insert(output.uuid) {
+                    return Err(Error::invalid_input(format!(
+                        "commit_index_merge_results minted duplicate publication identity {}; \
                  re-plan the merge",
-                output.uuid
-            )));
-        }
-        if live_segment_ids.contains(&output.uuid) {
-            return Err(Error::invalid_input(format!(
-                "commit_index_merge_results publication identity {} already belongs to a \
+                        output.uuid
+                    )));
+                }
+                if live_segment_ids.contains(&output.uuid) {
+                    return Err(Error::invalid_input(format!(
+                        "commit_index_merge_results publication identity {} already belongs to a \
                  committed segment; a concurrent commit reused it. Re-plan the merge.",
-                output.uuid
-            )));
-        }
-    }
+                        output.uuid
+                    )));
+                }
+            }
 
-    let new_indices = results
-        .iter()
-        .zip(published)
-        .map(|(result, output)| result.output_metadata(&plan.index_name, output.uuid, output.files))
-        .collect::<Vec<_>>();
-    validate_segment_metadata(&plan.index_name, &new_indices)?;
-    validate_segment_index_details(&plan.index_name, &new_indices)?;
-    for segment in &new_indices {
-        segment.validate_covering_fields()?;
-    }
-    // The publication copy is the segment that lands in the manifest, so bind
-    // its staged coverage to this snapshot before the CreateIndex admission
-    // check reads it. Without this receipt the commit refuses to publish an
-    // unverified coverage.
-    for segment in &new_indices {
-        crate::index::provenance::record_built_coverage(dataset, segment).await?;
-    }
+            let new_indices = results
+                .iter()
+                .zip(published)
+                .map(|(result, output)| {
+                    result.output_metadata(&plan.index_name, output.uuid, output.files)
+                })
+                .collect::<Vec<_>>();
+            validate_segment_metadata(&plan.index_name, &new_indices)?;
+            validate_segment_index_details(&plan.index_name, &new_indices)?;
+            for segment in &new_indices {
+                segment.validate_covering_fields()?;
+            }
+            // The publication copy is the segment that lands in the manifest, so bind
+            // its staged coverage to this snapshot before the CreateIndex admission
+            // check reads it. Without this receipt the commit refuses to publish an
+            // unverified coverage.
+            for segment in &new_indices {
+                crate::index::provenance::record_built_coverage(dataset, segment).await?;
+            }
 
-    // Segments outside this round keep answering for their own fragments. An output
-    // reaching into one of them would double-count rows, so refuse rather than let
-    // the merge silently widen.
-    let merged_coverage = new_indices
-        .iter()
-        .filter_map(|segment| segment.fragment_bitmap.as_ref())
-        .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap);
-    for segment in &current {
-        if replaced_uuids.contains(&segment.uuid) {
-            continue;
-        }
-        if let Some(bitmap) = &segment.fragment_bitmap
-            && !bitmap.is_disjoint(&merged_coverage)
-        {
-            return Err(Error::invalid_input(format!(
-                "commit_index_merge_results: merged segments would overlap untouched \
+            // Segments outside this round keep answering for their own fragments. An output
+            // reaching into one of them would double-count rows, so refuse rather than let
+            // the merge silently widen.
+            let merged_coverage = new_indices
+                .iter()
+                .filter_map(|segment| segment.fragment_bitmap.as_ref())
+                .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap);
+            for segment in &current {
+                if replaced_uuids.contains(&segment.uuid) {
+                    continue;
+                }
+                if let Some(bitmap) = &segment.fragment_bitmap
+                    && !bitmap.is_disjoint(&merged_coverage)
+                {
+                    return Err(Error::invalid_input(format!(
+                        "commit_index_merge_results: merged segments would overlap untouched \
                  segment {} of index '{}' on fragments {:?}; re-plan the merge",
-                segment.uuid,
-                plan.index_name,
-                (bitmap & &merged_coverage).iter().collect::<Vec<_>>()
-            )));
-        }
-    }
+                        segment.uuid,
+                        plan.index_name,
+                        (bitmap & &merged_coverage).iter().collect::<Vec<_>>()
+                    )));
+                }
+            }
 
-    // The plan's version is the content snapshot the merged data was read
-    // at, and MemWAL catch-up derives from the declared read version, so
-    // the refreshed coordinator version must not stand in for it. Same-name
-    // commits in the replayed window are not conflicts for this commit: the
-    // exact-source property waives that rule and re-proves safety instead.
-    let transaction = TransactionBuilder::new(
-        plan.read_version,
-        Operation::CreateIndex {
-            new_indices,
-            removed_indices: replaced,
-        },
+            // The plan's version is the content snapshot the merged data was read
+            // at, and MemWAL catch-up derives from the declared read version, so
+            // the refreshed coordinator version must not stand in for it. Same-name
+            // commits in the replayed window are not conflicts for this commit: the
+            // exact-source property waives that rule and re-proves safety instead.
+            let transaction = TransactionBuilder::new(
+                plan.read_version,
+                Operation::CreateIndex {
+                    new_indices,
+                    removed_indices: replaced,
+                },
+            )
+            .transaction_properties(Some(Arc::new(HashMap::from([(
+                EXACT_SOURCE_CAS_PROPERTY.to_owned(),
+                "true".to_owned(),
+            )]))))
+            .build();
+            Ok::<_, Error>(transaction)
+        }),
     )
-    .transaction_properties(Some(Arc::new(HashMap::from([(
-        EXACT_SOURCE_CAS_PROPERTY.to_owned(),
-        "true".to_owned(),
-    )]))))
-    .build();
+    .await?;
+    // Keep `apply_commit` outside `without_admission` so standard commit
+    // metadata caching (`ManifestKey` and `IndexMetadataKey`) runs normally
+    // without admitting segment/vector state, and `lance-table-runtime`
+    // reuses its intra-commit external FRI cache entry instead of re-fetching.
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await?;

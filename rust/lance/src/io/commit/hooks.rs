@@ -285,10 +285,14 @@ impl CommitIndexHook for LanceCommitHook {
             ))
         })?;
         let dataset = self.dataset(table);
-        let index = dataset
-            .open_generic_index(&field.name, &index.uuid, &NoOpMetricsCollector)
-            .await?;
-        index.calculate_included_frags().await
+        dataset
+            .without_foreground_cache_admission(Box::pin(async {
+                let index = dataset
+                    .open_generic_index(&field.name, &index.uuid, &NoOpMetricsCollector)
+                    .await?;
+                index.calculate_included_frags().await
+            }))
+            .await
     }
 
     async fn prepare_new_segments(&self, read: &Table, transaction: &Transaction) {
@@ -300,21 +304,24 @@ impl CommitIndexHook for LanceCommitHook {
         // latest version here would be an ordinary read, which caches what
         // the commit's own catch-up keeps out of the transaction cache.
         let read = self.dataset(read);
-        // A segment built at the read version has no history to walk yet.
-        for segment in new_indices.iter().filter(|segment| {
-            !lance_table::system_index::is_system_index(segment)
-                && segment.dataset_version < read.version_id()
-        }) {
-            match self.unverified_coverage(&read, segment, None).await {
-                Ok(unverified) => self.remember_read_coverage(&read, segment, &unverified),
-                // An attempt checks the segment again and reports the error
-                // in its usual order.
-                Err(error) => log::debug!(
-                    "Preparing the coverage check of index segment {} failed: {error}",
-                    segment.uuid
-                ),
+        read.without_foreground_cache_admission(Box::pin(async {
+            // A segment built at the read version has no history to walk yet.
+            for segment in new_indices.iter().filter(|segment| {
+                !lance_table::system_index::is_system_index(segment)
+                    && segment.dataset_version < read.version_id()
+            }) {
+                match self.unverified_coverage(&read, segment, None).await {
+                    Ok(unverified) => self.remember_read_coverage(&read, segment, &unverified),
+                    // An attempt checks the segment again and reports the error
+                    // in its usual order.
+                    Err(error) => log::debug!(
+                        "Preparing the coverage check of index segment {} failed: {error}",
+                        segment.uuid
+                    ),
+                }
             }
-        }
+        }))
+        .await;
     }
 
     async fn validate_new_segments(
@@ -325,117 +332,121 @@ impl CommitIndexHook for LanceCommitHook {
         indices: &[IndexMetadata],
     ) -> Result<()> {
         let dataset = self.dataset(table);
-        if let Operation::CreateIndex { new_indices, .. } = operation {
-            let registered = if has_frag_reuse_with_stable_row_ids(candidate, indices)
-                && new_indices
-                    .iter()
-                    .any(|index| !lance_table::system_index::is_system_index(index))
-            {
-                Some(table.load_index_metadata().await?)
-            } else {
-                None
-            };
-            let published_v0 = indices
-                .iter()
-                .find(|index| index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 0);
-            let rebased_from = self.transaction_read_version.filter(|version| {
-                !is_detached_version(candidate.version) && *version < table.version_id()
-            });
-            for index in indices.iter().filter(|index| {
-                !lance_table::system_index::is_system_index(index)
-                    && new_indices.iter().any(|new| new.uuid == index.uuid)
-            }) {
-                if let Some(registered) = &registered
-                    && let Err(error) = validate_srid_fri_staged_coverage(
-                        &dataset,
-                        index,
-                        registered,
-                        published_v0,
-                        &self.local_built_indices,
-                        StagedCoverageMode::Commit,
-                    )
-                    .await
-                {
-                    // Concurrent rewrites can retire coverage that was valid
-                    // at the writer's snapshot. Only retry segments that
-                    // passed both coverage checks at that snapshot.
-                    if matches!(error, Error::InvalidInput { .. })
-                        && let Some(read_dataset) = self
-                            .read_dataset
-                            .as_deref()
-                            .filter(|read| rebased_from == Some(read.version_id()))
+        dataset
+            .without_foreground_cache_admission(Box::pin(async {
+                if let Operation::CreateIndex { new_indices, .. } = operation {
+                    let registered = if has_frag_reuse_with_stable_row_ids(candidate, indices)
+                        && new_indices
+                            .iter()
+                            .any(|index| !lance_table::system_index::is_system_index(index))
                     {
-                        let read_registered = read_dataset
-                            .table_view()
-                            .to_table()
-                            .load_index_metadata()
-                            .await?;
-                        let read_published_v0 = read_registered.iter().find(|index| {
-                            index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 0
-                        });
-                        validate_srid_fri_staged_coverage(
-                            read_dataset,
-                            index,
-                            &read_registered,
-                            read_published_v0,
-                            &self.local_built_indices,
-                            StagedCoverageMode::Commit,
-                        )
-                        .await?;
-                        if self
-                            .unverified_at_read(read_dataset, index)
-                            .await?
-                            .is_empty()
+                        Some(table.load_index_metadata().await?)
+                    } else {
+                        None
+                    };
+                    let published_v0 = indices.iter().find(|index| {
+                        index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 0
+                    });
+                    let rebased_from = self.transaction_read_version.filter(|version| {
+                        !is_detached_version(candidate.version) && *version < table.version_id()
+                    });
+                    for index in indices.iter().filter(|index| {
+                        !lance_table::system_index::is_system_index(index)
+                            && new_indices.iter().any(|new| new.uuid == index.uuid)
+                    }) {
+                        if let Some(registered) = &registered
+                            && let Err(error) = validate_srid_fri_staged_coverage(
+                                &dataset,
+                                index,
+                                registered,
+                                published_v0,
+                                &self.local_built_indices,
+                                StagedCoverageMode::Commit,
+                            )
+                            .await
                         {
-                            return Err(Error::retryable_commit_conflict_source(
-                                table.version_id(),
-                                format!(
-                                    "This CreateIndex transaction was preempted by concurrent changes to index coverage after version {}. Please retry.",
-                                    read_dataset.version_id()
+                            // Concurrent rewrites can retire coverage that was valid
+                            // at the writer's snapshot. Only retry segments that
+                            // passed both coverage checks at that snapshot.
+                            if matches!(error, Error::InvalidInput { .. })
+                                && let Some(read_dataset) = self
+                                    .read_dataset
+                                    .as_deref()
+                                    .filter(|read| rebased_from == Some(read.version_id()))
+                            {
+                                let read_registered = read_dataset
+                                    .table_view()
+                                    .to_table()
+                                    .load_index_metadata()
+                                    .await?;
+                                let read_published_v0 = read_registered.iter().find(|index| {
+                                    index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 0
+                                });
+                                validate_srid_fri_staged_coverage(
+                                    read_dataset,
+                                    index,
+                                    &read_registered,
+                                    read_published_v0,
+                                    &self.local_built_indices,
+                                    StagedCoverageMode::Commit,
                                 )
-                                .into(),
-                            ));
+                                .await?;
+                                if self
+                                    .unverified_at_read(read_dataset, index)
+                                    .await?
+                                    .is_empty()
+                                {
+                                    return Err(Error::retryable_commit_conflict_source(
+                                        table.version_id(),
+                                        format!(
+                                            "This CreateIndex transaction was preempted by concurrent changes to index coverage after version {}. Please retry.",
+                                            read_dataset.version_id()
+                                        )
+                                        .into(),
+                                    ));
+                                }
+                            }
+                            return Err(error);
+                        }
+                        let unverified = self
+                            .unverified_coverage(&dataset, index, rebased_from)
+                            .await?;
+                        if !unverified.is_empty() {
+                            let message = format!(
+                                "CreateIndex: cannot publish unverified coverage {:?} for segment {}. Rebuild it from the current dataset",
+                                unverified, index.uuid
+                            );
+                            // A segment valid at the writer's read snapshot can lose
+                            // its coverage proof when rebased over concurrent changes.
+                            // That is a commit conflict, rather than invalid input.
+                            if let Some(read_dataset) = self
+                                .read_dataset
+                                .as_deref()
+                                .filter(|read| rebased_from == Some(read.version_id()))
+                                && self
+                                    .unverified_at_read(read_dataset, index)
+                                    .await?
+                                    .is_empty()
+                            {
+                                return Err(Error::retryable_commit_conflict_source(
+                                    table.version_id(),
+                                    message.into(),
+                                ));
+                            }
+                            return Err(Error::invalid_input(message));
                         }
                     }
-                    return Err(error);
                 }
-                let unverified = self
-                    .unverified_coverage(&dataset, index, rebased_from)
-                    .await?;
-                if !unverified.is_empty() {
-                    let message = format!(
-                        "CreateIndex: cannot publish unverified coverage {:?} for segment {}. Rebuild it from the current dataset",
-                        unverified, index.uuid
-                    );
-                    // A segment valid at the writer's read snapshot can lose
-                    // its coverage proof when rebased over concurrent changes.
-                    // That is a commit conflict, rather than invalid input.
-                    if let Some(read_dataset) = self
-                        .read_dataset
-                        .as_deref()
-                        .filter(|read| rebased_from == Some(read.version_id()))
-                        && self
-                            .unverified_at_read(read_dataset, index)
-                            .await?
-                            .is_empty()
-                    {
-                        return Err(Error::retryable_commit_conflict_source(
-                            table.version_id(),
-                            message.into(),
-                        ));
-                    }
-                    return Err(Error::invalid_input(message));
-                }
-            }
-        }
-        validate_committed_vector_segments(
-            &dataset,
-            operation,
-            candidate,
-            indices,
-            self.prevalidated_vector_contracts.as_ref(),
-        )
-        .await
+                validate_committed_vector_segments(
+                    &dataset,
+                    operation,
+                    candidate,
+                    indices,
+                    self.prevalidated_vector_contracts.as_ref(),
+                )
+                .await
+            }))
+            .await
     }
 
     async fn supports_batch_remapping(
@@ -443,7 +454,12 @@ impl CommitIndexHook for LanceCommitHook {
         table: &Table,
         index: &IndexMetadata,
     ) -> Result<Option<bool>> {
-        segment_supports_batch_remapping(&self.dataset(table), index).await
+        let dataset = self.dataset(table);
+        dataset
+            .without_foreground_cache_admission(Box::pin(async {
+                segment_supports_batch_remapping(&dataset, index).await
+            }))
+            .await
     }
 
     fn validate_stable_row_id_indices(
@@ -455,7 +471,12 @@ impl CommitIndexHook for LanceCommitHook {
     }
 
     async fn superseded_segments(&self, table: &Table) -> Result<Vec<IndexMetadata>> {
-        derive_superseded_segments(&self.dataset(table)).await
+        let dataset = self.dataset(table);
+        dataset
+            .without_foreground_cache_admission(Box::pin(async {
+                derive_superseded_segments(&dataset).await
+            }))
+            .await
     }
 }
 
@@ -524,62 +545,69 @@ impl CommitLifecycleHook for LanceCommitHook {
         // not any delete -- is what the reported hang (even with nothing to
         // remove) was spent on, so bounding it here already fixes that case,
         // before anything destructive is ever considered.
-        let prepare_and_explain = async {
-            let Some(operation) = auto_cleanup_prepare(&dataset, manifest).await? else {
-                return Result::Ok(None);
-            };
-            let explanation = operation.explain().await?;
-            Ok(Some((operation, explanation)))
-        };
-        let (operation, explanation) =
-            match tokio::time::timeout(AUTO_CLEANUP_INLINE_BUDGET, prepare_and_explain).await {
-                Ok(Ok(Some((operation, explanation)))) => {
-                    CLEANUP_TIMED_OUT_AT.lock().unwrap().remove(&table_uri);
-                    (operation, explanation)
-                }
-                Ok(Ok(None)) => {
-                    CLEANUP_TIMED_OUT_AT.lock().unwrap().remove(&table_uri);
-                    return;
-                }
-                Ok(Err(e)) => {
-                    log::warn!(
-                        "Auto cleanup failed to prepare after a successful commit: {}",
-                        e
-                    );
-                    return;
-                }
-                Err(_) => {
-                    CLEANUP_TIMED_OUT_AT
-                        .lock()
-                        .unwrap()
-                        .insert(table_uri.clone(), Instant::now());
-                    log::warn!(
-                        "Auto cleanup did not finish listing within {:?} of a successful commit; \
+        dataset
+            .without_foreground_cache_admission(Box::pin(async {
+                let prepare_and_explain = async {
+                    let Some(operation) = auto_cleanup_prepare(&dataset, manifest).await? else {
+                        return Result::Ok(None);
+                    };
+                    let explanation = operation.explain().await?;
+                    Ok(Some((operation, explanation)))
+                };
+                let (operation, explanation) =
+                    match tokio::time::timeout(AUTO_CLEANUP_INLINE_BUDGET, prepare_and_explain)
+                        .await
+                    {
+                        Ok(Ok(Some((operation, explanation)))) => {
+                            CLEANUP_TIMED_OUT_AT.lock().unwrap().remove(&table_uri);
+                            (operation, explanation)
+                        }
+                        Ok(Ok(None)) => {
+                            CLEANUP_TIMED_OUT_AT.lock().unwrap().remove(&table_uri);
+                            return;
+                        }
+                        Ok(Err(e)) => {
+                            log::warn!(
+                                "Auto cleanup failed to prepare after a successful commit: {}",
+                                e
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            CLEANUP_TIMED_OUT_AT
+                                .lock()
+                                .unwrap()
+                                .insert(table_uri.clone(), Instant::now());
+                            log::warn!(
+                                "Auto cleanup did not finish listing within {:?} of a successful commit; \
                      skipping cleanup for this commit instead of blocking the write on it, and \
                      sitting out the next {:?} for this table",
-                        AUTO_CLEANUP_INLINE_BUDGET,
-                        AUTO_CLEANUP_TIMEOUT_COOLDOWN
-                    );
+                                AUTO_CLEANUP_INLINE_BUDGET,
+                                AUTO_CLEANUP_TIMEOUT_COOLDOWN
+                            );
+                            return;
+                        }
+                    };
+                if explanation.candidate_files.is_empty() && !explanation.candidate_files_truncated
+                {
                     return;
                 }
-            };
-        if explanation.candidate_files.is_empty() && !explanation.candidate_files_truncated {
-            return;
-        }
-        // Something is eligible for removal: run the real, destructive pass
-        // (which re-lists and re-evaluates against the dataset's current
-        // state) to completion unconditionally, however long it takes. A
-        // delete request already submitted to the object store backend
-        // cannot be reliably cancelled client-side, so cutting it off
-        // partway through risks deleting a file after a later operation
-        // (e.g. a `restore`) has republished a reference to it, underneath
-        // a write that already returned successfully.
-        //
-        // Bound the cleanup future's type depth in commit callers.
-        match operation.execute().boxed().await {
-            Ok(stats) => log::info!("Auto cleanup triggered: {:?}", stats),
-            Err(e) => log::warn!("Auto cleanup failed after a successful commit: {}", e),
-        }
+                // Something is eligible for removal: run the real, destructive pass
+                // (which re-lists and re-evaluates against the dataset's current
+                // state) to completion unconditionally, however long it takes. A
+                // delete request already submitted to the object store backend
+                // cannot be reliably cancelled client-side, so cutting it off
+                // partway through risks deleting a file after a later operation
+                // (e.g. a `restore`) has republished a reference to it, underneath
+                // a write that already returned successfully.
+                //
+                // Bound the cleanup future's type depth in commit callers.
+                match operation.execute().boxed().await {
+                    Ok(stats) => log::info!("Auto cleanup triggered: {:?}", stats),
+                    Err(e) => log::warn!("Auto cleanup failed after a successful commit: {}", e),
+                }
+            }))
+            .await;
     }
 
     fn timestamp_nanos(&self) -> u128 {

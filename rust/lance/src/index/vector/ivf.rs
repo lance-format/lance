@@ -1023,7 +1023,8 @@ pub(crate) async fn optimize_vector_indices_v2(
     let distance_type = reference_index.metric_type();
     let num_partitions = ivf_model.num_partitions();
     let index_type = reference_index.sub_index_type();
-    let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    let frag_reuse_index =
+        crate::index::frag_reuse::open_frag_reuse_index_without_admission(dataset).await?;
 
     let format_version = dataset_format_version(dataset);
 

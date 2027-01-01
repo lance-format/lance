@@ -40,12 +40,26 @@ fn check_reader_path() -> Result<()> {
 /// never be persisted back to a manifest: stored segment metadata keeps its
 /// original provenance.
 ///
+#[cfg(test)]
 pub(super) async fn load_indices(
     dataset: &Dataset,
     fri: &IndexMetadata,
     indices: &[IndexMetadata],
 ) -> Result<DerivedIndexListing> {
-    let mapping = FragmentReuseIndex::open(dataset, fri).await?;
+    load_indices_with_admission(dataset, fri, indices, true).await
+}
+
+pub(super) async fn load_indices_with_admission(
+    dataset: &Dataset,
+    fri: &IndexMetadata,
+    indices: &[IndexMetadata],
+    admit_to_cache: bool,
+) -> Result<DerivedIndexListing> {
+    let mapping = if admit_to_cache {
+        FragmentReuseIndex::open(dataset, fri).await?
+    } else {
+        super::frag_reuse::open_tagged_mapping_non_admitting(dataset, fri, None).await?
+    };
     let mut groups: HashMap<&str, Vec<(usize, &IndexMetadata)>> = HashMap::new();
     let mut result = vec![None; indices.len()];
     for (position, index) in indices.iter().enumerate() {
@@ -168,7 +182,7 @@ pub(super) enum CoverageMembership {
     Unverifiable(Error),
 }
 
-/// The membership rule [`load_indices`] applies to every user-index segment,
+/// The membership rule [`load_indices_with_admission`] applies to every user-index segment,
 /// shared with callers that plan a composition the manifest does not list.
 pub(super) async fn coverage_membership(
     dataset: &Dataset,
@@ -409,9 +423,25 @@ pub struct FragmentReuseIndex {
 impl FragmentReuseIndex {
     /// Open the history for this dataset snapshot without reading mapping labels.
     pub async fn open(dataset: &Dataset, index: &IndexMetadata) -> Result<Arc<Self>> {
+        Self::open_with_admission(dataset, index, true, None).await
+    }
+
+    pub(crate) async fn open_with_admission(
+        dataset: &Dataset,
+        index: &IndexMetadata,
+        admit_to_cache: bool,
+        local_block_cache: Option<Arc<lance_core::cache::LanceCache>>,
+    ) -> Result<Arc<Self>> {
         #[cfg(test)]
         check_reader_path()?;
-        let ledger = cache::open_ledger(dataset, index).await?;
+        let ledger = if admit_to_cache {
+            cache::open_ledger(dataset, index).await?
+        } else {
+            dataset
+                .index_cache
+                .without_admission(cache::open_ledger(dataset, index))
+                .await?
+        };
         if ledger.has_unsupported_transitions() {
             log::debug!(
                 "FRI {} has unsupported mappings; only paths reaching live fragments can provide query coverage",
@@ -420,7 +450,15 @@ impl FragmentReuseIndex {
         }
         let mut readers = Vec::with_capacity(ledger.transitions().len());
         for transition in ledger.transitions() {
-            readers.push(cache::open_mapping(dataset, transition).await?);
+            readers.push(
+                cache::open_mapping_with_admission(
+                    dataset,
+                    transition,
+                    admit_to_cache,
+                    local_block_cache.clone(),
+                )
+                .await?,
+            );
         }
         let live_fragments = match dataset.load_fragment_bitmap().await? {
             Cow::Borrowed(borrowed)
@@ -3362,6 +3400,149 @@ pub mod tests {
         .unwrap();
         assert_eq!(carried.index_version, 0);
         assert!(!is_tagged(&carried));
+    }
+
+    #[tokio::test]
+    async fn stable_partition_maintenance_isolates_foreground_and_reuses_local_row_map_cache() {
+        use crate::dataset::ReadParams;
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::index::append::vector_retention_tests::{ReadLog, ReadLogWrapper};
+        use crate::index::frag_reuse::open_tagged_mapping_non_admitting;
+        use crate::session::Session;
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_index::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BYTES;
+        use lance_io::storage::StorageParams;
+
+        // Build a durable on-disk dataset (not memory://) and persist the
+        // assembled StablePartition FRI manifest via `persist_fixture` so
+        // reopening through a fresh logged storage backend reads the real files.
+        let dir = TempStrDir::default();
+        let uri = dir.as_str().to_string();
+        let mut setup = lance_datagen::gen_batch()
+            .col("i", lance_datagen::array::step::<Int32Type>())
+            .into_dataset(&uri, FragmentCount::from(2), FragmentRowCount::from(4))
+            .await
+            .unwrap();
+        let (transition, destinations) = prepare(&setup).await;
+        let fri = install(
+            &mut setup,
+            InlineContent {
+                legacy_versions: vec![],
+                transitions: vec![transition],
+            }
+            .encode_to_vec(),
+            destinations,
+            false,
+        )
+        .await;
+        let indices = setup.load_indices().await.unwrap().as_ref().clone();
+        persist_fixture(&mut setup, indices).await;
+        drop(setup);
+
+        let log = Arc::new(ReadLog::default());
+        let cap = 4 * ROW_MAP_CACHE_CHUNK_BYTES;
+        let session = Session::new(cap, 256 * 1024, Arc::default());
+        let ds = DatasetBuilder::from_uri(&uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(session)),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![Arc::new(ReadLogWrapper(log.clone()))],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+
+        let probe_addr = u64::from(RowAddress::new_from_parts(0, 0));
+
+        // 1. Cold foreground: non-admitting open + repeated post-opener remap_row_ids
+        //    must admit ZERO entries to foreground caches AND reuse its strongly-retained
+        //    local_row_map_cache (origin reads on mapping.lance == 0 on 2nd call).
+        let idx_before = ds.index_cache.size().await;
+        let meta_before = ds.table_state.metadata_cache.as_ref().size().await;
+        let cold_maint = ds
+            .without_foreground_cache_admission(Box::pin(open_tagged_mapping_non_admitting(
+                &ds, &fri, None,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(ds.index_cache.size().await, idx_before);
+        assert_eq!(
+            ds.table_state.metadata_cache.as_ref().size().await,
+            meta_before
+        );
+
+        log.clear();
+        let first_res = cold_maint.remap_row_ids(&[probe_addr]).await.unwrap();
+        let (first_gets, _) = log.file_gets(MAPPING_FILE);
+        assert!(
+            first_gets >= 1,
+            "first post-opener remap must read {MAPPING_FILE} from origin"
+        );
+        assert_eq!(ds.index_cache.size().await, idx_before);
+        assert_eq!(
+            ds.table_state.metadata_cache.as_ref().size().await,
+            meta_before
+        );
+
+        log.clear();
+        let second_res = cold_maint.remap_row_ids(&[probe_addr]).await.unwrap();
+        let (second_gets, _) = log.file_gets(MAPPING_FILE);
+        assert_eq!(second_res, first_res);
+        assert_eq!(
+            second_gets, 0,
+            "repeated post-opener remap must hit strongly-retained local_row_map_cache (origin_reads == 0 on repeat)"
+        );
+        assert_eq!(ds.index_cache.size().await, idx_before);
+        assert_eq!(
+            ds.table_state.metadata_cache.as_ref().size().await,
+            meta_before
+        );
+        drop(cold_maint);
+
+        // 2. Warm foreground: open foreground CachedMapping + warm its label chunk,
+        //    then verify maintenance does NOT reuse the foreground CachedMapping and
+        //    adds zero foreground cache entries.
+        let fg = FragmentReuseIndex::open(&ds, &fri).await.unwrap();
+        let fg_res = fg.remap_row_ids(&[probe_addr]).await.unwrap();
+        assert_eq!(fg_res, first_res);
+        let idx_warm = ds.index_cache.size().await;
+        let meta_warm = ds.table_state.metadata_cache.as_ref().size().await;
+        assert!(
+            idx_warm > idx_before,
+            "foreground open must populate index_cache"
+        );
+
+        let maint = ds
+            .without_foreground_cache_admission(Box::pin(open_tagged_mapping_non_admitting(
+                &ds, &fri, None,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(fg.readers.len(), 1);
+        assert_eq!(maint.readers.len(), 1);
+        assert!(
+            !Arc::ptr_eq(&maint.readers[0], &fg.readers[0]),
+            "maintenance StablePartitionMapping must never reuse foreground CachedMapping"
+        );
+
+        log.clear();
+        let m1 = maint.remap_row_ids(&[probe_addr]).await.unwrap();
+        let (m1_gets, _) = log.file_gets(MAPPING_FILE);
+        assert_eq!(m1, fg_res);
+        assert!(m1_gets >= 1);
+        log.clear();
+        let m2 = maint.remap_row_ids(&[probe_addr]).await.unwrap();
+        let (m2_gets, _) = log.file_gets(MAPPING_FILE);
+        assert_eq!(m2, fg_res);
+        assert_eq!(m2_gets, 0);
+        assert_eq!(ds.index_cache.size().await, idx_warm);
+        assert_eq!(
+            ds.table_state.metadata_cache.as_ref().size().await,
+            meta_warm
+        );
     }
 }
 

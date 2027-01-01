@@ -1226,8 +1226,7 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
     if let Some(entry) = published_v0
         && !retired_sources.is_empty()
     {
-        let details = frag_reuse::load_frag_reuse_index_details(dataset, entry).await?;
-        let reuse = frag_reuse::open_frag_reuse_index(entry.uuid, &details).await?;
+        let reuse = super::loading::open_v0_fri(dataset, entry, &NoOpMetricsCollector).await?;
         let mut projected = coverage.clone();
         reuse.remap_fragment_bitmap_for_index(&mut projected, &segment.name)?;
 

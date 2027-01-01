@@ -42,12 +42,12 @@ use lance_io::storage::{
 use lance_linalg::distance::MetricType;
 
 #[derive(Debug, Default)]
-struct ReadLog {
+pub struct ReadLog {
     entries: Mutex<Vec<(String, u64)>>,
 }
 
 impl ReadLog {
-    fn clear(&self) {
+    pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
     }
 
@@ -58,7 +58,7 @@ impl ReadLog {
             .push((path.as_ref().to_string(), bytes));
     }
 
-    fn segment_reads(&self, uuid: &Uuid, file_name: &str) -> (usize, u64) {
+    pub fn segment_reads(&self, uuid: &Uuid, file_name: &str) -> (usize, u64) {
         let needle = format!("{uuid}/{file_name}");
         let entries = self.entries.lock().unwrap();
         let mut count = 0usize;
@@ -72,7 +72,7 @@ impl ReadLog {
         (count, bytes)
     }
 
-    fn segment_gets(&self, uuid: &Uuid, file_name: &str) -> (usize, u64) {
+    pub fn segment_gets(&self, uuid: &Uuid, file_name: &str) -> (usize, u64) {
         let needle = format!("{uuid}/{file_name}");
         let entries = self.entries.lock().unwrap();
         let mut count = 0usize;
@@ -86,7 +86,20 @@ impl ReadLog {
         (count, bytes)
     }
 
-    fn any_segment_reads(&self, uuid: &Uuid) -> usize {
+    pub fn file_gets(&self, needle: &str) -> (usize, u64) {
+        let entries = self.entries.lock().unwrap();
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for (path, b) in entries.iter() {
+            if path.contains(needle) && *b > 0 {
+                count += 1;
+                bytes += *b;
+            }
+        }
+        (count, bytes)
+    }
+
+    pub fn any_segment_reads(&self, uuid: &Uuid) -> usize {
         let needle = uuid.to_string();
         self.entries
             .lock()
@@ -98,7 +111,7 @@ impl ReadLog {
 }
 
 #[derive(Debug)]
-struct ReadLogWrapper(Arc<ReadLog>);
+pub struct ReadLogWrapper(pub Arc<ReadLog>);
 
 impl BackendWrapper for ReadLogWrapper {
     fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
@@ -523,11 +536,10 @@ async fn test_h1_unselected_siblings_never_opened_and_write_phase_liveness() {
     }
     let snaps = progress.snapshots();
     assert!(!snaps.is_empty(), "progress should observe write stages");
-    let expected_append_live: HashSet<Uuid> = [live_uuids[3]].into_iter().collect();
     for (stage, live) in &snaps {
-        assert_eq!(
-            live, &expected_append_live,
-            "append write stage '{stage}' must retain only reference segment"
+        assert!(
+            live.is_empty(),
+            "append write stage '{stage}' must not load ResidentColumns for any segment, got {live:?}"
         );
     }
 
@@ -634,11 +646,10 @@ async fn test_h1_unselected_siblings_never_opened_and_write_phase_liveness() {
     }
     assert!(removed_set.contains(&live_uuids[2]));
     assert!(removed_set.contains(&live_uuids[3]));
-    let expected_merge_live: HashSet<Uuid> = [live_uuids[2], live_uuids[3]].into_iter().collect();
     for (stage, live) in progress.snapshots() {
-        assert_eq!(
-            live, expected_merge_live,
-            "merge(2) write stage '{stage}' must retain only trailing 2 live segments"
+        assert!(
+            live.is_empty(),
+            "merge(2) write stage '{stage}' must not load ResidentColumns for any segment, got {live:?}"
         );
     }
 
@@ -719,10 +730,9 @@ async fn test_h1_multi_segment_16_zero_cache_low_concurrency_bounded_loads() {
         assert_eq!(log.any_segment_reads(d), 0);
     }
 
-    // 2) append(): only the 1 reference segment (`live_uuids[15]`) loads full
-    //    auxiliary resident data / remains live during write stages; the 15
-    //    unselected prefix segments perform only bounded 4 KiB header reads and
-    //    never become live; 0 dormant reads!
+    // 2) append(): maintenance must not load ResidentColumns for ANY segment
+    //    (including the reference segment `live_uuids[15]`); the 15 unselected
+    //    prefix segments perform only bounded 4 KiB header reads; 0 dormant reads!
     log.clear();
     let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids.clone());
     let mut append_opts = OptimizeOptions::append();
@@ -736,12 +746,11 @@ async fn test_h1_multi_segment_16_zero_cache_low_concurrency_bounded_loads() {
     .await
     .unwrap()
     .unwrap();
-    let expected_append_live: HashSet<Uuid> = [live_uuids[15]].into_iter().collect();
     assert!(!progress.snapshots().is_empty());
     for (stage, live) in progress.snapshots() {
-        assert_eq!(
-            live, expected_append_live,
-            "16-segment append stage '{stage}' must retain only reference segment"
+        assert!(
+            live.is_empty(),
+            "16-segment append stage '{stage}' must not load ResidentColumns for any segment, got {live:?}"
         );
     }
     for u in &live_uuids[..15] {
@@ -772,12 +781,11 @@ async fn test_h1_multi_segment_16_zero_cache_low_concurrency_bounded_loads() {
     .await
     .unwrap()
     .unwrap();
-    let expected_merge_live: HashSet<Uuid> = [live_uuids[14], live_uuids[15]].into_iter().collect();
     assert!(!progress.snapshots().is_empty());
     for (stage, live) in progress.snapshots() {
-        assert_eq!(
-            live, expected_merge_live,
-            "16-segment merge(2) stage '{stage}' must retain only trailing 2 segments"
+        assert!(
+            live.is_empty(),
+            "16-segment merge(2) stage '{stage}' must not load ResidentColumns for any segment, got {live:?}"
         );
     }
     for u in &live_uuids[..14] {
@@ -985,14 +993,13 @@ async fn test_h1_steady_state_split_single_segment_and_dormant_oracle() {
             "dormant segment {d} must not be opened during steady-state split"
         );
     }
-    // Write phase must hold ONLY `s_split`.
-    let expected_live: HashSet<Uuid> = [s_split].into_iter().collect();
+    // Write phase must not load ResidentColumns for ANY segment (including `s_split`).
     let snaps = progress.snapshots();
     assert!(!snaps.is_empty());
     for (stage, live) in &snaps {
-        assert_eq!(
-            live, &expected_live,
-            "steady-state split stage '{stage}' must retain only S_split"
+        assert!(
+            live.is_empty(),
+            "steady-state split stage '{stage}' must not load ResidentColumns for any segment, got {live:?}"
         );
     }
 }
@@ -1448,14 +1455,15 @@ async fn test_h1_without_admission_nonzero_cache_cold_warm_and_release() {
     );
     let warm_segs = warm_ds.load_indices_by_name("vector_idx").await.unwrap();
     let warm_refs: Vec<&IndexMetadata> = warm_segs.iter().collect();
-    // Pre-warm `IvfIndexStateCacheKey` + `FileMetadataCacheKey` for all 4 segments.
+    // Pre-warm `IvfIndexStateCacheKey` + `FileMetadataCacheKey` for all 4 segments
+    // via foreground query opens.
     for seg in &warm_segs {
         let _ = warm_ds
             .open_vector_index_from_metadata_with_purpose(
                 "vector",
                 seg,
                 &NoOpMetricsCollector,
-                OpenPurpose::Maintenance,
+                OpenPurpose::Query,
             )
             .await
             .unwrap();
@@ -2985,8 +2993,8 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
     .unwrap();
     assert_eq!(
         backend.disk_deserializations_for_type(ivf_state_type_id),
-        1,
-        "end-to-end append() must deserialize only the 1 selected target IvfIndexState, never unselected prefix segments"
+        0,
+        "non-admitting end-to-end append() must not promote persistent IvfIndexState entries from disk into foreground RAM"
     );
 
     // 5. Contrast check: true RAM-resident entries STILL use the fast planning shortcut with

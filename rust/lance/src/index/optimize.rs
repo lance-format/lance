@@ -179,7 +179,7 @@ use super::vector::{
     vector_segments_are_address_domain,
 };
 use crate::dataset::Dataset;
-use crate::dataset::transaction::{Operation, TransactionBuilder};
+use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
 use crate::{Error, Result};
 
 /// The indices an optimize pass may rewrite: each entry is one index name
@@ -711,6 +711,17 @@ pub(super) fn check_build_resources(options: &OptimizeOptions) -> Result<()> {
 /// does not need their resources. Split scalar plans open a reference index
 /// during planning and may still require those resources on the driver.
 pub async fn plan_optimize_indices(
+    dataset: &Dataset,
+    options: &OptimizeOptions,
+) -> Result<OptimizeIndicesPlan> {
+    dataset
+        .without_foreground_cache_admission(Box::pin(plan_optimize_indices_scoped(
+            dataset, options,
+        )))
+        .await
+}
+
+async fn plan_optimize_indices_scoped(
     dataset: &Dataset,
     options: &OptimizeOptions,
 ) -> Result<OptimizeIndicesPlan> {
@@ -1520,7 +1531,8 @@ async fn bloomfilter_split_merges(
     if absorbed.is_empty() {
         return Ok(true);
     }
-    let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    let frag_reuse_index =
+        super::frag_reuse::open_frag_reuse_index_without_admission(dataset).await?;
     if let Some(frag_reuse_index) = &frag_reuse_index
         && fragment_reuse_affects_segments(frag_reuse_index, absorbed.iter().copied())
     {
@@ -1594,7 +1606,8 @@ async fn train_model_segment(
     ensure_vector_build_allowed_with_frag_reuse_for_dataset(dataset, address_domain, field_path)
         .await?;
     let uuid = Uuid::new_v4();
-    let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    let frag_reuse_index =
+        super::frag_reuse::open_frag_reuse_index_without_admission(dataset).await?;
     let built = build_vector_model_segment(
         dataset,
         field_path,
@@ -1668,7 +1681,8 @@ async fn split_maintenance_blocker<'a>(
     dataset: &Dataset,
     segments: impl IntoIterator<Item = &'a IndexMetadata>,
 ) -> Result<Option<&'static str>> {
-    if let Some(frag_reuse_index) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+    if let Some(frag_reuse_index) =
+        super::frag_reuse::open_frag_reuse_index_without_admission(dataset).await?
         && fragment_reuse_affects_segments(&frag_reuse_index, segments)
     {
         return Ok(Some("a segment has a pending compaction remap"));
@@ -1884,6 +1898,18 @@ impl OptimizeIndexTask {
         dataset: &Dataset,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<Option<IndexSegmentResult>> {
+        dataset
+            .without_foreground_cache_admission(Box::pin(
+                self.execute_with_progress_scoped(dataset, progress),
+            ))
+            .await
+    }
+
+    async fn execute_with_progress_scoped(
+        &self,
+        dataset: &Dataset,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<Option<IndexSegmentResult>> {
         lance_index::resources::admission::check_unscoped_index_build("optimize build task")?;
         let mut options = OptimizeOptions::default().progress(progress);
         options.num_indices_to_merge = self.num_indices_to_merge;
@@ -2072,6 +2098,21 @@ impl OptimizeIndexMerge {
         task_results: &[IndexSegmentResult],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<Option<IndexSegmentResult>> {
+        dataset
+            .without_foreground_cache_admission(Box::pin(self.execute_with_progress_scoped(
+                dataset,
+                task_results,
+                progress,
+            )))
+            .await
+    }
+
+    async fn execute_with_progress_scoped(
+        &self,
+        dataset: &Dataset,
+        task_results: &[IndexSegmentResult],
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<Option<IndexSegmentResult>> {
         lance_index::resources::admission::check_unscoped_index_build("optimize merge task")?;
         let mut inputs = self.old_segments.clone();
         let mut from_tasks = 0;
@@ -2205,19 +2246,24 @@ async fn merge_vector_segments(
         return Ok(merged);
     }
     let field_path = dataset.schema().field_path(field_id)?;
-    let mut pairs = Vec::with_capacity(inputs.len());
-    for metadata in &inputs {
-        let index = dataset
-            .open_vector_index_from_metadata_with_plan(
-                &field_path,
-                metadata,
-                Some(&SegmentRemappingPlan::Identity),
-                OpenPurpose::Maintenance,
-                &NoOpMetricsCollector,
-            )
-            .await?;
-        pairs.push((metadata.clone(), index));
-    }
+    let pairs = dataset
+        .without_foreground_cache_admission(Box::pin(async {
+            let mut pairs = Vec::with_capacity(inputs.len());
+            for metadata in &inputs {
+                let index = dataset
+                    .open_vector_index_from_metadata_with_plan(
+                        &field_path,
+                        metadata,
+                        Some(&SegmentRemappingPlan::Identity),
+                        OpenPurpose::Maintenance,
+                        &NoOpMetricsCollector,
+                    )
+                    .await?;
+                pairs.push((metadata.clone(), index));
+            }
+            Ok::<_, Error>(pairs)
+        }))
+        .await?;
     let logical_index = LogicalVectorIndex::try_new(last.name.clone(), field_path.clone(), pairs)?;
     let super::vector::ivf::VectorIndexOptimizeResult {
         uuid,
@@ -2302,6 +2348,22 @@ pub async fn commit_optimize_indices(
     commit_optimize_indices_with_config(dataset, results, options, &CommitConfig::default()).await
 }
 
+pub(crate) async fn prepare_commit_optimize_indices_transaction(
+    dataset: &Dataset,
+    results: Vec<IndexSegmentResult>,
+    options: &OptimizeOptions,
+    preserve_order_names: &HashSet<String>,
+) -> Result<Option<Transaction>> {
+    prepare_commit_optimize_indices_transaction_inner(
+        dataset,
+        results,
+        options,
+        preserve_order_names,
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn commit_optimize_indices_with_local_built(
     dataset: &mut Dataset,
     results: Vec<IndexSegmentResult>,
@@ -2309,7 +2371,7 @@ pub(crate) async fn commit_optimize_indices_with_local_built(
     preserve_order_names: &HashSet<String>,
     options: &OptimizeOptions,
 ) -> Result<()> {
-    commit_optimize_indices_inner(
+    commit_optimize_indices_with_config_and_local_built(
         dataset,
         results,
         options,
@@ -2326,7 +2388,7 @@ async fn commit_optimize_indices_with_config(
     options: &OptimizeOptions,
     commit_config: &CommitConfig,
 ) -> Result<()> {
-    commit_optimize_indices_inner(
+    commit_optimize_indices_with_config_and_local_built(
         dataset,
         results,
         options,
@@ -2337,7 +2399,7 @@ async fn commit_optimize_indices_with_config(
     .await
 }
 
-async fn commit_optimize_indices_inner(
+async fn commit_optimize_indices_with_config_and_local_built(
     dataset: &mut Dataset,
     results: Vec<IndexSegmentResult>,
     options: &OptimizeOptions,
@@ -2345,6 +2407,46 @@ async fn commit_optimize_indices_inner(
     local_built_indices: Vec<IndexMetadata>,
     preserve_order_names: &HashSet<String>,
 ) -> Result<()> {
+    let index_cache = dataset.index_cache.as_ref().0.clone();
+    let metadata_cache: &lance_core::cache::LanceCache =
+        dataset.table_state.metadata_cache.as_ref();
+    let metadata_cache = metadata_cache.clone();
+    crate::index::frag_reuse::with_maintenance_scope(Box::pin(async {
+        let transaction = Dataset::run_without_foreground_cache_admission(
+            index_cache,
+            metadata_cache,
+            Box::pin(prepare_commit_optimize_indices_transaction_inner(
+                dataset,
+                results,
+                options,
+                preserve_order_names,
+            )),
+        )
+        .await?;
+        if let Some(transaction) = transaction {
+            // Keep `apply_commit` outside `without_admission` so standard commit
+            // metadata caching (`ManifestKey` and `IndexMetadataKey` with exact
+            // `created_at`) runs normally without admitting segment/vector state.
+            dataset
+                .apply_commit_with_local_built(
+                    transaction,
+                    &Default::default(),
+                    commit_config,
+                    local_built_indices,
+                )
+                .await?;
+        }
+        Ok(())
+    }))
+    .await
+}
+
+async fn prepare_commit_optimize_indices_transaction_inner(
+    dataset: &Dataset,
+    results: Vec<IndexSegmentResult>,
+    options: &OptimizeOptions,
+    preserve_order_names: &HashSet<String>,
+) -> Result<Option<Transaction>> {
     options.index_build_options.validate()?;
     options
         .index_build_options
@@ -2354,7 +2456,7 @@ async fn commit_optimize_indices_inner(
         if !dataset.mem_wal_catch_up_would_advance(&indices)?
             || has_unsupported_frag_reuse_history(dataset, &indices).await?
         {
-            return Ok(());
+            return Ok(None);
         }
         let transaction = TransactionBuilder::new(
             dataset.manifest.version,
@@ -2365,9 +2467,7 @@ async fn commit_optimize_indices_inner(
         )
         .transaction_properties(options.transaction_properties.clone())
         .build();
-        return dataset
-            .apply_commit(transaction, &Default::default(), commit_config)
-            .await;
+        return Ok(Some(transaction));
     }
     let read_version = results[0].read_version;
     if results
@@ -2423,7 +2523,7 @@ async fn commit_optimize_indices_inner(
     let read_version = if consolidation {
         consolidate::validate_commit(dataset, &planned, &mut results).await?;
         if results.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         dataset.manifest.version
     } else {
@@ -2565,15 +2665,7 @@ async fn commit_optimize_indices_inner(
     )
     .transaction_properties(options.transaction_properties.clone())
     .build();
-    dataset
-        .apply_commit_with_local_built(
-            transaction,
-            &Default::default(),
-            commit_config,
-            local_built_indices,
-        )
-        .await?;
-    Ok(())
+    Ok(Some(transaction))
 }
 
 /// The upgrade units `results` replace: whether any ran the single-process

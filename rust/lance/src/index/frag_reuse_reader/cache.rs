@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lance_core::Result;
-use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::fragment_reuse::{MappingReader, OrderedCompactionMapping};
 use lance_table::format::IndexMetadata;
@@ -102,6 +102,11 @@ impl CacheKey for MappingKey {
 pub struct CachedMapping {
     reader: Reader,
     cache: Option<(WeakLanceCache, MappingKey)>,
+    // Strongly retains the operation-local row-map chunk cache when opened
+    // without foreground admission so `RowMapBlockCache`'s `WeakLanceCache`
+    // stays alive for the lifetime of this mapping handle and drops cleanly
+    // with it.
+    _local_block_cache: Option<Arc<LanceCache>>,
     accounted_bytes: AtomicUsize,
 }
 
@@ -179,6 +184,7 @@ impl CachedMapping {
         Arc::new(Self {
             reader: Reader::InMemory(reader),
             cache: None,
+            _local_block_cache: None,
             accounted_bytes: AtomicUsize::new(0),
         })
     }
@@ -187,6 +193,15 @@ impl CachedMapping {
 pub async fn open_mapping(
     dataset: &Dataset,
     transition: &Transition,
+) -> Result<Arc<CachedMapping>> {
+    open_mapping_with_admission(dataset, transition, true, None).await
+}
+
+pub(super) async fn open_mapping_with_admission(
+    dataset: &Dataset,
+    transition: &Transition,
+    admit_to_cache: bool,
+    local_block_cache: Option<Arc<LanceCache>>,
 ) -> Result<Arc<CachedMapping>> {
     let (key, store) = match transition.mapping() {
         Mapping::OrderedCompaction(_) => (
@@ -224,6 +239,60 @@ pub async fn open_mapping(
             )
         }
     };
+
+    if !admit_to_cache {
+        if let Mapping::OrderedCompaction(_) = transition.mapping()
+            && let Some(cached) = dataset.index_cache.get_resident_with_key(&key).await
+        {
+            return Ok(cached);
+        }
+        let (reader, retained_block_cache) = match transition.mapping() {
+            Mapping::OrderedCompaction(remap) => (
+                Reader::InMemory(Arc::new(OrderedCompactionMapping::new(remap.clone()))),
+                None,
+            ),
+            Mapping::StablePartition(reference) => {
+                let (store, directory) = store.ok_or_else(|| {
+                    lance_core::Error::internal("missing stable-partition store binding")
+                })?;
+                // Never reuse a foreground `StablePartition` `CachedMapping`
+                // (whose `RowMapBlockCache` and `refresh_weight` target the
+                // foreground `Session.index_cache` and `metadata_cache`).
+                let metadata_cache = LanceCache::no_cache();
+                let block_cache =
+                    local_block_cache
+                        .as_ref()
+                        .and_then(|cache| match cache.capacity_bytes() {
+                            Some(capacity) if capacity < ROW_MAP_CACHE_CHUNK_BYTES => None,
+                            _ => Some(RowMapBlockCache::new(
+                                WeakLanceCache::from(cache.as_ref()),
+                                *transition.fingerprint(),
+                            )),
+                        });
+                let retained = block_cache.is_some().then_some(local_block_cache).flatten();
+                (
+                    Reader::StablePartition(Arc::new(StablePartitionMapping::try_from_file(
+                        store,
+                        directory.join(MAPPING_FILE),
+                        reference.map_size_bytes,
+                        metadata_cache,
+                        transition.sources().to_vec(),
+                        transition.destinations().to_vec(),
+                        block_cache,
+                    )?)),
+                    retained,
+                )
+            }
+        };
+        let accounted_bytes = AtomicUsize::new(reader.mapping().deep_size_of());
+        return Ok(Arc::new(CachedMapping {
+            reader,
+            cache: None,
+            _local_block_cache: retained_block_cache,
+            accounted_bytes,
+        }));
+    }
+
     let cache = WeakLanceCache::from(&dataset.index_cache);
     dataset
         .index_cache
@@ -277,6 +346,7 @@ pub async fn open_mapping(
             Ok(CachedMapping {
                 reader,
                 cache: Some((cache, key)),
+                _local_block_cache: None,
                 accounted_bytes,
             })
         })

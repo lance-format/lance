@@ -123,7 +123,7 @@ mod input;
 mod ivf_update;
 pub(crate) mod memory_pool;
 pub(super) mod pipeline;
-mod streaming;
+pub(super) mod streaming;
 
 /// Training vectors sampled per centroid when a partition is split.
 const SPLIT_SAMPLE_RATE: usize = 256;
@@ -608,6 +608,14 @@ impl ExistingIndex {
             })
             .await?;
         Ok(filter.as_ref())
+    }
+
+    /// Return the already-initialized row filter without async initialization.
+    pub(crate) fn cached_old_data_filter(&self) -> Option<&OldIndexDataFilter> {
+        self.coverage
+            .as_deref()
+            .and_then(|coverage| coverage.filter.get())
+            .and_then(Option::as_ref)
     }
 }
 
@@ -2348,6 +2356,44 @@ fn build_fresh_partitions_windowed_with_pool(
         .boxed())
 }
 
+fn filter_old_index_batches(
+    part_batches: &mut [RecordBatch],
+    old_data_filter: Option<&OldIndexDataFilter>,
+) -> Result<()> {
+    // Drop rows this segment may no longer contribute. They are physically
+    // still in its index file, and the merged segment covers their live copies
+    // again, so keeping them would emit the same row twice.
+    if let Some(filter) = old_data_filter {
+        for batch in part_batches.iter_mut() {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let keep = filter.filter_row_ids(batch[ROW_ID].as_primitive::<UInt64Type>());
+            if keep.true_count() < batch.num_rows() {
+                *batch = arrow::compute::filter_record_batch(batch, &keep)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_and_filter_rq_batches(
+    part_batches: &mut [RecordBatch],
+    old_data_filter: Option<&OldIndexDataFilter>,
+) -> Result<()> {
+    for batch in part_batches.iter_mut() {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let codes = batch[RABIT_CODE_COLUMN].as_fixed_size_list();
+        let original_codes = unpack_codes(codes);
+        *batch = batch
+            .replace_column_by_name(RABIT_CODE_COLUMN, Arc::new(original_codes))?
+            .drop_column(PART_ID_COLUMN)?;
+    }
+    filter_old_index_batches(part_batches, old_data_filter)
+}
+
 #[instrument(name = "take_partition_batches", level = "debug", skip_all)]
 async fn take_partition_batches(
     part_id: usize,
@@ -2390,32 +2436,13 @@ async fn take_partition_batches(
                         .replace_column_by_name(PQ_CODE_COLUMN, Arc::new(original_codes))?
                         .drop_column(PART_ID_COLUMN)?;
                 }
+                filter_old_index_batches(&mut part_batches, old_data_filter)?;
             }
             QuantizationType::Rabit => {
-                for batch in part_batches.iter_mut() {
-                    if batch.num_rows() == 0 {
-                        continue;
-                    }
-
-                    let codes = batch[RABIT_CODE_COLUMN].as_fixed_size_list();
-                    let original_codes = unpack_codes(codes);
-                    *batch = batch
-                        .replace_column_by_name(RABIT_CODE_COLUMN, Arc::new(original_codes))?
-                        .drop_column(PART_ID_COLUMN)?;
-                }
+                unpack_and_filter_rq_batches(&mut part_batches, old_data_filter)?;
             }
-            _ => {}
-        }
-
-        // Drop rows this segment may no longer contribute. They are physically
-        // still in its index file, and the merged segment covers their live copies
-        // again, so keeping them would emit the same row twice.
-        if let Some(filter) = old_data_filter {
-            for batch in part_batches.iter_mut() {
-                let keep = filter.filter_row_ids(batch[ROW_ID].as_primitive::<UInt64Type>());
-                if keep.true_count() < batch.num_rows() {
-                    *batch = arrow::compute::filter_record_batch(batch, &keep)?;
-                }
+            _ => {
+                filter_old_index_batches(&mut part_batches, old_data_filter)?;
             }
         }
 
@@ -2476,6 +2503,11 @@ struct MergeTarget<'a> {
 /// partition exceeds `FileWriterOptions::data_cache_bytes`.
 const MAX_COLOCATED_AUX_PAGES: usize = 65_536;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::index::vector) static COLOCATE_PARTITION_PAGES_OVERRIDE: bool;
+}
+
 fn should_colocate_partition_pages(
     index_type: &str,
     num_partitions: usize,
@@ -2486,6 +2518,10 @@ fn should_colocate_partition_pages(
     // stay excluded even under env override.
     if !matches!(index_type, "IVF_PQ" | "IVF_RQ" | "IVF_SQ" | "IVF_FLAT") {
         return false;
+    }
+    #[cfg(test)]
+    if let Ok(override_colocate) = COLOCATE_PARTITION_PAGES_OVERRIDE.try_with(|v| *v) {
+        return override_colocate;
     }
     match std::env::var("LANCE_IVF_COLOCATE_PARTITION_PAGES") {
         Ok(value) => !matches!(
@@ -2948,10 +2984,10 @@ async fn shuffle_transformed(
         // Keep admission while the reader finishes a take or decodes a replay
         // batch, including when the caller drops the shuffle during that read.
         let data = stream::try_unfold((data, budget.clone()), |mut state| async move {
-            lance_core::utils::tokio::spawn(async move {
+            lance_core::utils::tokio::spawn(lance_core::cache::with_current_admission(async move {
                 let batch = state.0.try_next().await?;
                 Ok(batch.map(|batch| (batch, state)))
-            })
+            }))
             .await
             .map_err(|err| Error::internal(format!("split shuffle read task failed: {err}")))?
         });
@@ -3036,12 +3072,14 @@ async fn shuffle_transformed(
                     let partition_map = partition_map.clone();
                     let ivf_transformer = transformer.clone();
                     let split_budget = split_budget.clone();
-                    lance_core::utils::tokio::spawn(async move {
-                        // A task can outlive its caller. Retain admission until it
-                        // drops the raw data and any transform intermediates.
-                        let _split_budget = split_budget;
-                        transform_one(batch, partition_map, ivf_transformer)
-                    })
+                    lance_core::utils::tokio::spawn(lance_core::cache::with_current_admission(
+                        async move {
+                            // A task can outlive its caller. Retain admission until it
+                            // drops the raw data and any transform intermediates.
+                            let _split_budget = split_budget;
+                            transform_one(batch, partition_map, ivf_transformer)
+                        },
+                    ))
                 })
                 .buffered(transform_concurrency)
                 .map(|x| {
@@ -3087,13 +3125,14 @@ pub(super) async fn take_vectors_stream(
     prefetch: usize,
     address_domain: bool,
 ) -> Result<impl Stream<Item = Result<RecordBatch>> + Send + 'static> {
+    let dataset =
+        Arc::new(crate::index::frag_reuse::dataset_with_maintenance_metadata_cache(dataset));
     let projection = Arc::new(dataset.schema().project(&[column])?);
     let row_ids = if address_domain {
         dataset.filter_deleted_addresses(row_ids).await?
     } else {
         dataset.filter_deleted_ids(row_ids).await?
     };
-    let dataset = Arc::new(dataset.clone());
     Ok(fetch_in_chunks(
         &row_ids,
         rows_per_chunk,
