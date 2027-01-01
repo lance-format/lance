@@ -46,6 +46,19 @@ def test_file_reader_storage_errors(uri, options, exception, message):
         LanceFileReader(uri, storage_options=options)
 
 
+@pytest.mark.parametrize("api", [LanceFileReader, LanceFileWriter, LanceFileSession])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"namespace_client": object()}, id="client-only"),
+        pytest.param({"table_id": ["table"]}, id="table-id-only"),
+    ],
+)
+def test_file_namespace_arguments(tmp_path, api, kwargs):
+    with pytest.raises(ValueError, match="namespace_client.*table_id"):
+        api(str(tmp_path / "data.lance"), **kwargs)
+
+
 def test_file_writer(tmp_path):
     path = tmp_path / "foo.lance"
     schema = pa.schema([pa.field("a", pa.int64())])

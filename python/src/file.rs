@@ -252,6 +252,24 @@ impl LanceFileWriteSummary {
     }
 }
 
+fn namespace_storage_options_provider(
+    namespace_client: Option<&Bound<'_, PyAny>>,
+    table_id: Option<Vec<String>>,
+) -> PyResult<Option<Arc<dyn lance_io::storage::StorageOptionsProvider>>> {
+    match (namespace_client, table_id) {
+        (Some(client), Some(table_id)) => {
+            let client = extract_namespace_arc(client.py(), client)?;
+            Ok(Some(Arc::new(LanceNamespaceStorageOptionsProvider::new(
+                client, table_id,
+            ))))
+        }
+        (None, None) => Ok(None),
+        _ => Err(PyValueError::new_err(
+            "Both 'namespace_client' and 'table_id' must be provided together.",
+        )),
+    }
+}
+
 #[pyclass]
 pub struct LanceFileWriter {
     inner: Arc<Mutex<Box<FileWriter>>>,
@@ -341,17 +359,7 @@ impl LanceFileWriter {
         keep_original_array: Option<bool>,
         max_page_bytes: Option<u64>,
     ) -> PyResult<Self> {
-        // Create storage options provider from namespace_client and table_id if both are provided
-        let provider = if let (Some(ns_client), Some(tid)) = (&namespace_client, &table_id) {
-            let ns_client = extract_namespace_arc(ns_client.py(), ns_client)?;
-            Some(Arc::new(LanceNamespaceStorageOptionsProvider::new(
-                ns_client,
-                tid.clone(),
-            ))
-                as Arc<dyn lance_io::storage::StorageOptionsProvider>)
-        } else {
-            None
-        };
+        let provider = namespace_storage_options_provider(namespace_client, table_id)?;
 
         rt().block_on(
             None,
@@ -545,17 +553,7 @@ impl LanceFileSession {
         table_id: Option<Vec<String>>,
         session: Option<Session>,
     ) -> PyResult<Self> {
-        // Create storage options provider from namespace_client and table_id if both are provided
-        let provider = if let (Some(ns_client), Some(tid)) = (&namespace_client, &table_id) {
-            let ns_client = extract_namespace_arc(ns_client.py(), ns_client)?;
-            Some(Arc::new(LanceNamespaceStorageOptionsProvider::new(
-                ns_client,
-                tid.clone(),
-            ))
-                as Arc<dyn lance_io::storage::StorageOptionsProvider>)
-        } else {
-            None
-        };
+        let provider = namespace_storage_options_provider(namespace_client, table_id)?;
         rt().block_on(
             None,
             Self::try_new(uri_or_path, storage_options, provider, session),
@@ -1075,17 +1073,7 @@ impl LanceFileReader {
         columns: Option<Vec<String>>,
         session: Option<Session>,
     ) -> PyResult<Self> {
-        // Create storage options provider from namespace_client and table_id if both are provided
-        let provider = if let (Some(ns_client), Some(tid)) = (&namespace_client, &table_id) {
-            let ns_client = extract_namespace_arc(ns_client.py(), ns_client)?;
-            Some(Arc::new(LanceNamespaceStorageOptionsProvider::new(
-                ns_client,
-                tid.clone(),
-            ))
-                as Arc<dyn lance_io::storage::StorageOptionsProvider>)
-        } else {
-            None
-        };
+        let provider = namespace_storage_options_provider(namespace_client, table_id)?;
         rt().block_on(
             None,
             Self::open(path, storage_options, provider, columns, session),
