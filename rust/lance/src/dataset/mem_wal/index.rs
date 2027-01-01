@@ -40,7 +40,7 @@ use pk::{OwnedPk, PkIndex};
 
 pub use btree::{BTreeMemIndex, BTreeMemIndexPlugin};
 pub(crate) use filter::{
-    IndexedFilter, MemIndexCatalog, evaluate as evaluate_index_filter, plan_filter,
+    IndexedFilter, MemIndexCatalog, OWN_KEY_INDEX, evaluate as evaluate_index_filter, plan_filter,
     plan_scoped_filter,
 };
 pub use fts::{FtsEntry, FtsMemIndex, FtsMemIndexPlugin, FtsParams, FtsQueryExpr, SearchOptions};
@@ -48,6 +48,7 @@ pub(crate) use fts::{QueryLocalFtsIndex, QueryLocalFtsStats, search_cross_column
 pub(crate) use hnsw::{DEFAULT_SEARCH_EF as HNSW_DEFAULT_SEARCH_EF, mem_wal_hnsw_default};
 pub use hnsw::{HnswMemIndex, HnswMemIndexPlugin, HnswParams};
 pub use pk_key::encode_pk_tuple;
+pub(crate) use pk_key::encoded_value_upper_bound;
 pub use plugin::{
     FlushContext, FlushOutcome, GenerationWrite, MemIndex, MemIndexBuildContext, MemIndexParams,
     MemIndexPlugin, MemIndexRegistry, MemIndexSpec, PrimaryKeyIndex, ResolveContext, ResolvedIndex,

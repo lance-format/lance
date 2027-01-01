@@ -50,6 +50,15 @@ pub struct MiniBlockBuffers {
     pub metadata_word_bytes: u64,
 }
 
+/// Touched-chunk summary for a selected sub-range of a flat mini-block page,
+/// used internally by `bounded_count` so decoder sizing stays crate-private.
+pub(in super::super) struct SelectedPlainMiniBlockStats {
+    pub(in super::super) touched_chunks: u64,
+    pub(in super::super) max_touched_chunk_items: u64,
+    pub(in super::super) max_selected_in_any_chunk: u64,
+    pub(in super::super) touched_data_bytes: u64,
+}
+
 impl MiniBlockBuffers {
     /// Assigns a page's buffers to their roles from its layout. Fails if the
     /// page has fewer buffers than the layout needs.
@@ -95,6 +104,76 @@ impl MiniBlockBuffers {
         let chunks = self.num_chunks();
         usize::try_from(chunks).ok()?;
         chunks.checked_add(1)?.checked_mul(64)?.checked_add(512)
+    }
+
+    /// Conservative scratch bound for [`Self::selected_chunk_stats`], covering
+    /// per-chunk log analysis, byte and row prefix sums, and per-chunk
+    /// selected-row counts without materializing output byte ranges.
+    pub(in super::super) fn selected_chunk_stats_workspace(&self) -> Option<u64> {
+        let chunks = self.num_chunks();
+        usize::try_from(chunks).ok()?;
+        chunks.checked_add(1)?.checked_mul(40)?.checked_add(512)
+    }
+
+    /// Return touched-chunk statistics for `ranges` in a flat mini-block page.
+    pub(in super::super) fn selected_chunk_stats(
+        &self,
+        layout: &metadata::MiniBlockLayout,
+        chunk_metadata: Bytes,
+        ranges: &[Range<u64>],
+    ) -> Result<SelectedPlainMiniBlockStats> {
+        let words = Words::from_bytes(chunk_metadata, layout.has_large_chunk)?;
+        let (data_start, data_size) = self.chunk_data;
+        let index = build_chunk_index(&words, layout.num_items, data_start, data_size, None)?;
+        let num_chunks = words.len();
+        let mut selected_in_chunk = vec![0u64; num_chunks];
+        for rows in ranges {
+            if rows.start < rows.end {
+                let first = index.find_chunk(rows.start);
+                let last = index.find_chunk(rows.end - 1);
+                for (chunk, count) in selected_in_chunk
+                    .iter_mut()
+                    .enumerate()
+                    .take(last + 1)
+                    .skip(first)
+                {
+                    let chunk_start = index.first_row(chunk);
+                    let chunk_end = chunk_start.saturating_add(index.items_in_chunk(chunk));
+                    let overlap = rows
+                        .end
+                        .min(chunk_end)
+                        .saturating_sub(rows.start.max(chunk_start));
+                    *count = count.saturating_add(overlap);
+                }
+            }
+        }
+        let mut touched_chunks = 0u64;
+        let mut max_touched_chunk_items = 0u64;
+        let mut max_selected_in_any_chunk = 0u64;
+        let mut touched_data_bytes = 0u64;
+        for (chunk, &selected) in selected_in_chunk.iter().enumerate() {
+            if selected == 0 {
+                continue;
+            }
+            touched_chunks += 1;
+            max_touched_chunk_items = max_touched_chunk_items.max(index.items_in_chunk(chunk));
+            max_selected_in_any_chunk = max_selected_in_any_chunk.max(selected);
+            let range = index.byte_range(chunk);
+            touched_data_bytes = touched_data_bytes
+                .checked_add(range.end - range.start)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "miniblock_metadata",
+                        "touched mini-block byte range length overflowed u64",
+                    )
+                })?;
+        }
+        Ok(SelectedPlainMiniBlockStats {
+            touched_chunks,
+            max_touched_chunk_items,
+            max_selected_in_any_chunk,
+            touched_data_bytes,
+        })
     }
 
     /// Return coalesced file byte ranges in `chunk_data` touched by `ranges`.

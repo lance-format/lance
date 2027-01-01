@@ -4,11 +4,12 @@
 //! Filtered reads under a session read memory budget: the read units a
 //! scan's partitions share, and the streams that admit them before reading.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::task::Context;
 
 use futures::stream::FuturesUnordered;
+use lance_core::utils::address::RowAddress;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -1348,7 +1349,10 @@ impl BudgetedRowBatchState {
             {
                 (self.row_stream.count_live_rows(&batch).await?, true)
             } else {
-                (self.row_stream.count_potentially_live_rows(&batch), false)
+                (
+                    self.row_stream.count_potentially_live_rows(&batch).await?,
+                    false,
+                )
             };
         Ok(PendingInputBatch {
             batch,
@@ -1539,44 +1543,60 @@ enum BatchFragmentHint {
 }
 
 impl RowStreamRead {
-    /// Resolves `frag_id` against the explicit fragment scope when
+    /// Resolves `frag_ids` against the explicit fragment scope when
     /// `read_options.fragments` is set (matching `plan_batch_from_addresses`,
     /// including readable fragments absent from the current manifest), or
-    /// against the current dataset manifest otherwise.
-    fn scoped_fragment_descriptor(&self, frag_id: u32) -> Option<&Fragment> {
-        match &self.source.read_options.fragments {
-            Some(fragments) => {
-                let &position = self.source.scoped_fragment_positions.get(&frag_id)?;
-                fragments.get(position)
-            }
-            None => self.dataset.find_fragment(u64::from(frag_id)),
+    /// against the current dataset otherwise. IDs that don't resolve are left out.
+    async fn load_scoped_fragments(
+        &self,
+        frag_ids: impl IntoIterator<Item = u32>,
+    ) -> Result<HashMap<u32, Cow<'_, Fragment>>> {
+        let ids: BTreeSet<u32> = frag_ids.into_iter().collect();
+        if let Some(fragments) = &self.source.read_options.fragments {
+            return Ok(ids
+                .into_iter()
+                .filter_map(|id| {
+                    let &position = self.source.scoped_fragment_positions.get(&id)?;
+                    Some((id, Cow::Borrowed(fragments.get(position)?)))
+                })
+                .collect());
         }
+        let lookup: Vec<u64> = ids.iter().copied().map(u64::from).collect();
+        let loaded = self.dataset.load_fragments(&lookup).await?;
+        Ok(ids
+            .into_iter()
+            .zip(loaded)
+            .filter_map(|(id, fragment)| Some((id, fragment?)))
+            .collect())
     }
 
-    /// Upper bound on potentially live rows in `batch` known without I/O
-    /// (excludes null keys and, on physical-address keys, keys referencing
-    /// fragments outside the scan scope or with `physical_rows == Some(0)`).
-    fn count_potentially_live_rows(&self, batch: &RecordBatch) -> usize {
+    /// Upper bound on potentially live rows in `batch` known without reading
+    /// any deletion file (excludes null keys and, on physical-address keys, keys
+    /// referencing fragments outside the scan scope or with `physical_rows == Some(0)`).
+    async fn count_potentially_live_rows(&self, batch: &RecordBatch) -> DataFusionResult<usize> {
         let Ok(keys) = self.key_array(batch, "input") else {
-            return batch.num_rows();
+            return Ok(batch.num_rows());
         };
         let non_null = keys.len().saturating_sub(keys.null_count());
         if non_null == 0 {
-            return 0;
+            return Ok(0);
         }
         if self.source.key_column != ROW_ADDR && self.dataset.manifest.uses_stable_row_ids() {
-            return non_null;
+            return Ok(non_null);
         }
-        let mut live = 0usize;
-        for key in keys.iter().flatten() {
-            let frag_id = lance_core::utils::address::RowAddress::from(key).fragment_id();
-            if let Some(descriptor) = self.scoped_fragment_descriptor(frag_id)
-                && descriptor.physical_rows != Some(0)
-            {
-                live += 1;
-            }
-        }
-        live
+        let frag_ids = || {
+            keys.iter()
+                .flatten()
+                .map(|key| RowAddress::from(key).fragment_id())
+        };
+        let fragments = self.load_scoped_fragments(frag_ids()).await?;
+        Ok(frag_ids()
+            .filter(|frag_id| {
+                fragments
+                    .get(frag_id)
+                    .is_some_and(|fragment| fragment.physical_rows != Some(0))
+            })
+            .count())
     }
 
     /// Exact (or tight multiplicity-scaled) count of live rows in `batch`,
@@ -1606,7 +1626,7 @@ impl RowStreamRead {
         if self.source.key_column == ROW_ADDR || !self.dataset.manifest.uses_stable_row_ids() {
             let mut live = 0usize;
             for key in keys.iter().flatten() {
-                let addr = lance_core::utils::address::RowAddress::from(key);
+                let addr = RowAddress::from(key);
                 let frag_id = addr.fragment_id();
                 let row_offset = u64::from(addr.row_offset());
                 if let Some(ranges) = internal_plan.rows.get(&frag_id)
@@ -1659,32 +1679,40 @@ impl RowStreamRead {
     /// keys can match any live fragment) or potentially live with an optional
     /// preferred physical fragment ID (strictly when keys are physical
     /// addresses, matching `plan_batch`).
-    fn classify_batch_fragments(&self, batch: &RecordBatch) -> BatchFragmentHint {
+    async fn classify_batch_fragments(
+        &self,
+        batch: &RecordBatch,
+    ) -> DataFusionResult<BatchFragmentHint> {
         let Ok(keys) = self.key_array(batch, "input") else {
-            return BatchFragmentHint::LiveOrUnknown(None);
+            return Ok(BatchFragmentHint::LiveOrUnknown(None));
         };
         if keys.null_count() == keys.len() {
-            return BatchFragmentHint::ProvablyDead;
+            return Ok(BatchFragmentHint::ProvablyDead);
         }
         if self.source.key_column != ROW_ADDR && self.dataset.manifest.uses_stable_row_ids() {
-            return BatchFragmentHint::LiveOrUnknown(None);
+            return Ok(BatchFragmentHint::LiveOrUnknown(None));
         }
+        let frag_ids = || {
+            keys.iter()
+                .flatten()
+                .map(|key| RowAddress::from(key).fragment_id())
+        };
+        let fragments = self.load_scoped_fragments(frag_ids()).await?;
         let mut found_unknown = false;
-        for key in keys.iter().flatten() {
-            let frag_id = lance_core::utils::address::RowAddress::from(key).fragment_id();
-            if let Some(descriptor) = self.scoped_fragment_descriptor(frag_id) {
-                match descriptor.physical_rows {
+        for frag_id in frag_ids() {
+            if let Some(fragment) = fragments.get(&frag_id) {
+                match fragment.physical_rows {
                     Some(0) => continue,
-                    Some(_) => return BatchFragmentHint::LiveOrUnknown(Some(frag_id)),
+                    Some(_) => return Ok(BatchFragmentHint::LiveOrUnknown(Some(frag_id))),
                     None => found_unknown = true,
                 }
             }
         }
-        if found_unknown {
+        Ok(if found_unknown {
             BatchFragmentHint::LiveOrUnknown(None)
         } else {
             BatchFragmentHint::ProvablyDead
-        }
+        })
     }
 
     /// Estimate a whole contiguous fragment for initial row-stream batch
@@ -1694,37 +1722,36 @@ impl RowStreamRead {
         scan: &ScanBudget,
         preferred_fragment_id: Option<u32>,
     ) -> Option<(u64, ReadEstimates)> {
-        let preferred = preferred_fragment_id.and_then(|frag_id| {
-            let descriptor = self.scoped_fragment_descriptor(frag_id)?;
-            let rows = descriptor.physical_rows.unwrap_or(0) as u64;
+        let non_empty = |fragment: &Fragment| {
+            let rows = fragment.physical_rows.unwrap_or(0) as u64;
             (rows > 0).then(|| {
                 (
-                    FileFragment::new(self.dataset.clone(), descriptor.clone()),
+                    FileFragment::new(self.dataset.clone(), fragment.clone()),
                     rows,
                 )
             })
-        });
-        let scoped = || {
-            self.source
-                .read_options
-                .fragments
-                .as_ref()?
-                .iter()
-                .find_map(|meta| {
-                    let rows = meta.physical_rows.unwrap_or(0) as u64;
-                    (rows > 0)
-                        .then(|| (FileFragment::new(self.dataset.clone(), meta.clone()), rows))
-                })
         };
-        let (fragment, physical_rows) = preferred.or_else(scoped).or_else(|| {
-            self.dataset
-                .get_fragments()
-                .into_iter()
-                .find_map(|fragment| {
-                    let rows = fragment.metadata().physical_rows.unwrap_or(0) as u64;
-                    (rows > 0).then_some((fragment, rows))
-                })
-        })?;
+        let preferred = match self.load_scoped_fragments(preferred_fragment_id).await {
+            Ok(fragments) => fragments.values().find_map(|fragment| non_empty(fragment)),
+            Err(err) => {
+                log::debug!("Row-stream initial estimate skipped: {err}");
+                return None;
+            }
+        };
+        let scoped = || {
+            let fragments = self.source.read_options.fragments.as_ref()?;
+            fragments.iter().find_map(non_empty)
+        };
+        let (fragment, physical_rows) = match preferred.or_else(scoped) {
+            Some(found) => found,
+            None => match self.dataset.load_all_fragments().await {
+                Ok(fragments) => fragments.iter().find_map(non_empty)?,
+                Err(err) => {
+                    log::debug!("Row-stream initial estimate skipped: {err}");
+                    return None;
+                }
+            },
+        };
         let schema = crate::dataset::blob::blob_v2_descriptor_schema(
             &self.source.read_options.projection.to_bare_schema(),
         );
@@ -1758,23 +1785,17 @@ impl RowStreamRead {
     ) -> DataFusionResult<PreparedBatchRead> {
         let keys = self.key_array(slice, "input")?;
         let (internal_plan, options) = self.plan_batch(keys).await?;
-        let fragment_count = self
-            .source
-            .read_options
-            .fragments
-            .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments())
-            .len();
+        let fragment_count = self.source.read_options.fragments.as_ref().map_or_else(
+            || self.dataset.count_fragments(),
+            |fragments| fragments.len(),
+        );
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
-        let fragment_descriptors = options
-            .fragments
-            .clone()
-            .unwrap_or_else(|| self.dataset.fragments().clone());
+        let fragments = options.load_fragments(&self.dataset).await?;
         let output_schema =
             options.with_fragment_id_schema(scan_output_schema(&options.projection, false));
         let mut scoped_fragments = FilteredReadStream::plan_to_scoped_fragments(
             &internal_plan,
-            &fragment_descriptors,
+            &fragments,
             &self.dataset,
             &options,
             self.scan_scheduler.clone(),
@@ -1876,12 +1897,16 @@ impl RowStreamRead {
                 ) {
                     state.initial_estimate = InitialEstimateState::FixedWidth(per_row);
                 } else {
-                    match state
-                        .pending_input
-                        .front()
-                        .map(|entry| state.row_stream.classify_batch_fragments(&entry.batch))
-                        .unwrap_or(BatchFragmentHint::LiveOrUnknown(None))
-                    {
+                    let hint = match state.pending_input.front() {
+                        Some(entry) => {
+                            state
+                                .row_stream
+                                .classify_batch_fragments(&entry.batch)
+                                .await?
+                        }
+                        None => BatchFragmentHint::LiveOrUnknown(None),
+                    };
+                    match hint {
                         BatchFragmentHint::ProvablyDead => {
                             // Consume provably dead batches without opening any
                             // fragment or running initial_fragment_estimate.
@@ -1934,7 +1959,8 @@ impl RowStreamRead {
                     // discovered dead rows when `source_live_bound` was only an
                     // unverified upper bound (exact counts already exclude them).
                     if !live_count_is_exact {
-                        let newly_dead = state.row_stream.count_potentially_live_rows(&slice);
+                        let newly_dead =
+                            state.row_stream.count_potentially_live_rows(&slice).await?;
                         if newly_dead > 0 {
                             let _ = source_live_bound.fetch_update(
                                 Ordering::Relaxed,
@@ -2018,7 +2044,8 @@ impl RowStreamRead {
                     continue;
                 }
                 if !live_count_is_exact && prepared.max_multiplicity <= 1 {
-                    let slice_potential = state.row_stream.count_potentially_live_rows(&slice);
+                    let slice_potential =
+                        state.row_stream.count_potentially_live_rows(&slice).await?;
                     let newly_dead = slice_potential.saturating_sub(prepared.rows as usize);
                     if newly_dead > 0 {
                         let _ = source_live_bound.fetch_update(

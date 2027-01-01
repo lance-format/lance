@@ -782,7 +782,7 @@ async fn collect_manifest_statistics(
             bitmap.map(|coverage| coverage - &staleness.withdrawn_fragments)
         } else if check_plain_fts
             && legacy_row_id_staleness.is_none()
-            && legacy_row_id_has_suspect_fragments(dataset, stored)
+            && legacy_row_id_has_suspect_fragments(dataset, stored).await?
         {
             None
         } else {

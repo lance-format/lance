@@ -296,7 +296,10 @@ impl Scanner {
         scan_range: Option<Range<u64>>,
         is_prefilter: bool,
     ) -> Result<PlannedFilteredScan> {
-        let fragments = fragments.unwrap_or(self.dataset.fragments().clone());
+        let fragments = match fragments {
+            Some(fragments) => fragments,
+            None => self.dataset.load_all_fragments().await?,
+        };
         let mut filter_pushed_down = false;
 
         let plan: Arc<dyn ExecutionPlan> = if filter_plan.has_index_query() {
@@ -314,7 +317,7 @@ impl Scanner {
             && !self.filter_references_version_columns(filter_plan)
         {
             filter_pushed_down = true;
-            self.pushdown_scan(false, filter_plan)
+            self.pushdown_scan(false, filter_plan).await
         } else {
             let ordered = if self.ordering.is_some() || self.nearest.is_some() {
                 // If we are sorting the results there is no need to scan in order
@@ -530,10 +533,10 @@ impl Scanner {
         // An external mask is already the row source and reads current values.
         // It has no stale index entries to exclude or replay outside that mask.
         if !use_external_mask && let Some(index_query) = filter_plan.index_query.as_ref() {
-            let candidate_frags = read_options
-                .fragments
-                .clone()
-                .unwrap_or_else(|| self.dataset.fragments().clone());
+            let candidate_frags = match &read_options.fragments {
+                Some(fragments) => fragments.clone(),
+                None => self.dataset.load_all_fragments().await?,
+            };
             overlay_stale_rows = self
                 .overlay_stale_index_rows(index_query, candidate_frags.as_slice())
                 .await?;
@@ -560,7 +563,7 @@ impl Scanner {
         } else if let Some(index_query) = filter_plan.index_query.clone() {
             // A split can restrict the read through physical slices alone. Scope
             // the index and its coverage to the same fragments as the read.
-            let fragments_in_scope = read_options.selected_fragments(&self.dataset);
+            let fragments_in_scope = read_options.load_selected_fragments(&self.dataset).await?;
             let fragment_scope = self
                 .covered_fragments_in_scope(&index_query, &fragments_in_scope)
                 .await?;
@@ -684,7 +687,7 @@ impl Scanner {
             .with_physical_row_addr_prefilter(Arc::new(physical_rows));
         stale_options.fragment_id_column = fragment_id_column;
         if let Some(fragments) = &self.fragments {
-            stale_options = stale_options.with_fragments(Arc::new(fragments.clone()));
+            stale_options = stale_options.with_fragments(fragments.clone());
         }
         let mut stale_node: Arc<dyn ExecutionPlan> = Arc::new(FilteredReadExec::try_new(
             self.dataset.clone(),
@@ -799,7 +802,7 @@ impl Scanner {
             mask
         };
         let index_result = IndexExprResult::exact(mask);
-        let fragments_covered = self.dataset.fragment_bitmap().as_ref().clone();
+        let fragments_covered = self.dataset.load_fragment_bitmap().await?;
         let format = self.index_expr_result_format();
         let batch = index_result.serialize(&fragments_covered, format)?;
         // An index result is one control frame. Preserve both rows even when
@@ -873,17 +876,16 @@ impl Scanner {
             }
             TakeOperation::RowAddrs(addrs) => self.row_addrs_as_take_input(addrs).await,
             TakeOperation::RowOffsets(offsets) => {
-                let mut addrs =
-                    row_offsets_to_row_addresses(&self.dataset.get_fragments(), &offsets).await?;
+                let fragments = self.dataset.load_file_fragments().await?;
+                let mut addrs = row_offsets_to_row_addresses(&fragments, &offsets).await?;
                 addrs.retain(|addr| *addr != RowAddress::TOMBSTONE_ROW);
                 self.row_addrs_as_take_input(addrs).await
             }
         }?;
 
         let mut filtered_read_options = self.read_options(projection)?;
-        if let Some(fragment) = self.fragments.as_ref() {
-            filtered_read_options =
-                filtered_read_options.with_fragments(Arc::new(fragment.clone()));
+        if let Some(fragments) = &self.fragments {
+            filtered_read_options = filtered_read_options.with_fragments(fragments.clone());
         }
         if let Some(rows) = &self.physical_row_addr_prefilter {
             filtered_read_options =
@@ -940,7 +942,7 @@ impl Scanner {
                 .data_storage_format
                 .lance_file_format()
                 != lance_file::version::ConcreteFileVersion::V1
-            && !self.top_k_keeps_every_row(limit)
+            && !self.top_k_keeps_every_row(limit).await?
             && !self.top_k_exceeds_take_threshold(limit)
         {
             // A top-k keeps only `limit` rows, so the take after the limit can fetch the
@@ -1004,7 +1006,7 @@ impl Scanner {
         };
         let (fragments, scan_range) = match scan_range_plan {
             Some(plan) => (plan.fragments, Some(plan.range)),
-            None => (self.fragments.clone().map(Arc::new), None),
+            None => (self.fragments.clone(), None),
         };
 
         self.filtered_read(
@@ -1022,15 +1024,15 @@ impl Scanner {
     /// Whether a top-k keeps every row of the scanned fragments, decided as
     /// `TopKLateMaterialization` does: the sort then drops nothing and a take
     /// would re-read every row. Unknown row counts keep the narrowed read.
-    fn top_k_keeps_every_row(&self, limit: i64) -> bool {
+    async fn top_k_keeps_every_row(&self, limit: i64) -> Result<bool> {
         let fetch = self.offset.unwrap_or(0).saturating_add(limit);
-        self.fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments())
+        Ok(self
+            .load_target_fragments()
+            .await?
             .iter()
             .map(|fragment| fragment.num_rows().or(fragment.physical_rows))
             .sum::<Option<usize>>()
-            .is_some_and(|rows| usize::try_from(fetch).is_ok_and(|fetch| fetch >= rows))
+            .is_some_and(|rows| usize::try_from(fetch).is_ok_and(|fetch| fetch >= rows)))
     }
 
     /// Whether a top-k limit is above the take threshold of non-covering ordered reads,
@@ -1090,12 +1092,12 @@ impl Scanner {
         }
         let mut scope = FilteredReadOptions::new(self.dataset.empty_projection());
         if let Some(fragments) = &self.fragments {
-            scope = scope.with_fragments(Arc::new(fragments.clone()));
+            scope = scope.with_fragments(fragments.clone());
         }
         if let Some(rows) = &self.physical_row_addr_prefilter {
             scope = scope.with_physical_row_addr_prefilter(rows.clone());
         }
-        let fragments_in_scope = scope.selected_fragments(&self.dataset);
+        let fragments_in_scope = scope.load_selected_fragments(&self.dataset).await?;
         let covered = self
             .covered_fragments_in_scope(index_query, &fragments_in_scope)
             .await?;
@@ -1146,15 +1148,12 @@ impl Scanner {
     }
 
     /// Resolve stale vector entries within the requested fragment scope.
-    pub(super) fn overlay_stale_vector_rows(
+    pub(super) async fn overlay_stale_vector_rows(
         &self,
         segments: &[IndexMetadata],
     ) -> Result<IndexVisibility> {
-        let fragments = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
-        IndexVisibility::from_segments(self.dataset.clone(), segments, fragments)
+        let fragments = self.load_target_fragments().await?;
+        IndexVisibility::from_segments(self.dataset.clone(), segments, &fragments)
     }
 
     /// Read a result-domain row-address selection against current values and
@@ -1168,8 +1167,8 @@ impl Scanner {
             .mask_as_take_input(RowAddrMask::from_allowed(rows))
             .await?;
         let mut read_options = FilteredReadOptions::new(projection);
-        if let Some(fragments) = self.fragments.as_ref() {
-            read_options = read_options.with_fragments(Arc::new(fragments.clone()));
+        if let Some(fragments) = &self.fragments {
+            read_options = read_options.with_fragments(fragments.clone());
         }
         if let Some(rows) = &self.physical_row_addr_prefilter {
             read_options = read_options.with_physical_row_addr_prefilter(rows.clone());
@@ -1390,23 +1389,19 @@ impl Scanner {
     }
 
     /// Create an Execution plan with a scan node
-    pub(crate) fn scan(
+    pub(crate) async fn scan(
         &self,
         range: Option<Range<u64>>,
         projection: Arc<Schema>,
-    ) -> Arc<dyn ExecutionPlan> {
-        let fragments = if let Some(fragment) = self.fragments.as_ref() {
-            Arc::new(fragment.clone())
-        } else {
-            self.dataset.fragments().clone()
-        };
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let fragments = self.load_target_fragments().await?;
         let ordered = if self.ordering.is_some() || self.nearest.is_some() {
             // If we are sorting the results there is no need to scan in order
             false
         } else {
             self.ordered
         };
-        self.scan_fragments(
+        Ok(self.scan_fragments(
             ScanOptions {
                 ordered,
                 ..Default::default()
@@ -1414,7 +1409,7 @@ impl Scanner {
             projection,
             fragments,
             range,
-        )
+        ))
     }
 
     pub(super) fn scan_fragments(
@@ -1457,7 +1452,7 @@ impl Scanner {
         ))
     }
 
-    fn pushdown_scan(
+    async fn pushdown_scan(
         &self,
         make_deletions_null: bool,
         filter_plan: &ExprFilterPlan,
@@ -1476,11 +1471,7 @@ impl Scanner {
             file_reader_options: self.resolved_file_reader_options(),
         };
 
-        let fragments = if let Some(fragment) = self.fragments.as_ref() {
-            Arc::new(fragment.clone())
-        } else {
-            self.dataset.fragments().clone()
-        };
+        let fragments = self.load_target_fragments().await?;
 
         Ok(Arc::new(LancePushdownScanExec::try_new(
             self.dataset.clone(),
@@ -1591,7 +1582,7 @@ impl Scanner {
                 read_options = read_options.with_deleted_rows()?;
             }
             if let Some(fragments) = &self.fragments {
-                read_options = read_options.with_fragments(Arc::new(fragments.clone()));
+                read_options = read_options.with_fragments(fragments.clone());
             }
             return Ok(Arc::new(FilteredReadExec::try_new(
                 self.dataset.clone(),

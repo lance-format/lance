@@ -379,13 +379,13 @@ impl Scanner {
             return Ok(None);
         };
 
-        let target_fragments = self.dataset.fragments();
+        let target_fragments = self.dataset.load_all_fragments().await?;
         if target_fragments.is_empty() {
             return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
         }
 
         let preset_segments = match self
-            .fts_overlay_plan(column, DocumentGranularity::Row, target_fragments, false)
+            .fts_overlay_plan(column, DocumentGranularity::Row, &target_fragments, false)
             .await?
         {
             FtsOverlayPlan::Unchanged(segments) => segments,

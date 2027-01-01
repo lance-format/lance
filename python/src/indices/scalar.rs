@@ -305,43 +305,40 @@ impl PyScalarIndexEvaluation {
                 "row addresses require exact physical bounds and complete evaluation coverage",
             ));
         }
-        let fragments = py
-            .detach(|| {
-                // Public metadata lookup only for mask-relevant fragments; no
-                // data/index reads and no traversal of unrelated physical rows.
-                let ids: Box<dyn Iterator<Item = u32> + '_> = match self.bounds.lower.allow_list() {
-                    Some(allow) => Box::new(
-                        allow
-                            .iter()
-                            .map(|(id, _)| *id)
-                            .filter(|id| self.scope.contains(*id)),
-                    ),
-                    None => Box::new(self.scope.iter()),
-                };
-                ids.map(|id| {
-                    let fragment = self.dataset.get_fragment(id as usize).ok_or_else(|| {
-                        lance::Error::invalid_input(format!(
-                            "fragment {id} is not in the pinned snapshot"
-                        ))
-                    })?;
-                    let rows = fragment
-                        .metadata()
-                        .physical_rows
-                        .map(|n| n as u64)
-                        .ok_or_else(|| {
-                            lance::Error::invalid_input(format!(
-                                "fragment {id} has no physical row bound"
-                            ))
-                        })?;
-                    if rows > 1u64 << 32 {
-                        return Err(lance::Error::invalid_input(format!(
-                            "fragment {id} exceeds the row-address offset domain"
-                        )));
-                    }
-                    Ok((id, rows))
-                })
-                .collect::<lance::Result<Vec<_>>>()
+        // Public metadata lookup only for mask-relevant fragments; no
+        // data/index reads and no traversal of unrelated physical rows.
+        let ids: Vec<u32> = match self.bounds.lower.allow_list() {
+            Some(allow) => allow
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| self.scope.contains(*id))
+                .collect(),
+            None => self.scope.iter().collect(),
+        };
+        let lookup: Vec<u64> = ids.iter().copied().map(u64::from).collect();
+        let loaded = rt()
+            .block_on(Some(py), self.dataset.load_fragments(&lookup))?
+            .infer_error()?;
+        let fragments = ids
+            .into_iter()
+            .zip(loaded)
+            .map(|(id, fragment)| {
+                let fragment = fragment.ok_or_else(|| {
+                    lance::Error::invalid_input(format!(
+                        "fragment {id} is not in the pinned snapshot"
+                    ))
+                })?;
+                let rows = fragment.physical_rows.map(|n| n as u64).ok_or_else(|| {
+                    lance::Error::invalid_input(format!("fragment {id} has no physical row bound"))
+                })?;
+                if rows > 1u64 << 32 {
+                    return Err(lance::Error::invalid_input(format!(
+                        "fragment {id} exceeds the row-address offset domain"
+                    )));
+                }
+                Ok((id, rows))
             })
+            .collect::<lance::Result<Vec<_>>>()
             .infer_error()?;
         Ok(PyScalarAddressIterator {
             _dataset: self.dataset.clone(),

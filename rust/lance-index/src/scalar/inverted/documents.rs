@@ -32,6 +32,7 @@ use arc_swap::ArcSwapWeak;
 use arrow::buffer::ScalarBuffer;
 use arrow_array::{Array, RecordBatch, UInt32Array, UInt64Array};
 use datafusion_execution::memory_pool::MemoryReservation;
+use futures::StreamExt;
 use lance_core::cache::{CacheKey, CacheLoadOrigin, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
@@ -256,6 +257,30 @@ impl CacheKey for DocRowIdsKey {
 
     fn type_name() -> &'static str {
         "DocRowIds"
+    }
+}
+
+/// RAM-only cache key for one fixed-stride chunk of a partition's immutable
+/// `DocId -> row address` column.
+///
+/// Reuses [`CachedDocRowIds`] so Moka weighs each cached 256-row chunk at
+/// its exact `u64` byte footprint (2 KiB) while coalescing concurrent cold
+/// sparse reads via Moka single-flight and serving warm repeats with 0 I/O.
+#[derive(Debug, Clone)]
+pub(super) struct DocRowIdChunkKey {
+    pub(crate) partition_id: u64,
+    pub(crate) chunk_idx: u32,
+}
+
+impl CacheKey for DocRowIdChunkKey {
+    type ValueType = CachedDocRowIds;
+
+    fn key(&self) -> Cow<'_, str> {
+        format!("doc-row-ids-chunk-{}-{}", self.partition_id, self.chunk_idx).into()
+    }
+
+    fn type_name() -> &'static str {
+        "DocRowIdChunk"
     }
 }
 
@@ -3136,7 +3161,7 @@ impl PartitionDocuments {
     }
 
     #[inline]
-    fn is_remapped(&self) -> bool {
+    pub(in crate::scalar::inverted) fn is_remapped(&self) -> bool {
         self.remapper.is_some() || self.batch_remapper.is_some()
     }
 
@@ -3572,16 +3597,7 @@ impl PartitionDocuments {
         }
     }
 
-    async fn row_ids_column_with_io_stats(
-        &self,
-        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
-    ) -> Result<Arc<CompactRowAddresses>> {
-        self.row_ids_column_with_cache_and_reservation(&self.index_cache, None, io_stats)
-            .await
-            .map(|(row_ids, _)| row_ids)
-    }
-
-    async fn row_ids_column_with_cache_and_reservation(
+    async fn row_ids_column_with_cache_and_reservation_and_reader(
         &self,
         index_cache: &WeakLanceCache,
         pool_reservation: Option<(
@@ -3589,6 +3605,7 @@ impl PartitionDocuments {
             Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        existing_reader: Option<Arc<dyn IndexReader>>,
     ) -> Result<(
         Arc<CompactRowAddresses>,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
@@ -3608,9 +3625,14 @@ impl PartitionDocuments {
                     partition_id: self.partition_id,
                 },
                 || async move {
-                    let reader = match io_stats {
-                        Some(stats) => store.open_index_file_with_io_stats(&path, stats).await?,
-                        None => store.open_index_file(&path).await?,
+                    let reader = match existing_reader {
+                        Some(reader) => reader,
+                        None => match io_stats {
+                            Some(stats) => {
+                                store.open_index_file_with_io_stats(&path, stats).await?
+                            }
+                            None => store.open_index_file(&path).await?,
+                        },
                     };
                     if windowed {
                         let mut builder = CompactRowAddressesBuilder::new(num_docs);
@@ -4020,7 +4042,7 @@ impl PartitionDocuments {
     /// Concurrent readers sharing the same `(UInt64Array, MemoryPool)` reuse
     /// one reservation without double-charging; readers on different pools
     /// validate and charge their own pool independently.
-    pub(super) fn acquire_resident_address_projection(
+    pub(in crate::scalar::inverted) fn acquire_resident_address_projection(
         &self,
         memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
     ) -> Result<
@@ -4079,6 +4101,16 @@ impl PartitionDocuments {
         memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(ResidentAddressProjection, Option<Arc<MemoryReservation>>)> {
+        self.address_projection_for_search_with_reader(memory_pool, io_stats, None)
+            .await
+    }
+
+    async fn address_projection_for_search_with_reader(
+        &self,
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        existing_reader: Option<Arc<dyn IndexReader>>,
+    ) -> Result<(ResidentAddressProjection, Option<Arc<MemoryReservation>>)> {
         if let Some(resident) = self.acquire_resident_address_projection(memory_pool)? {
             return Ok(resident);
         }
@@ -4095,10 +4127,17 @@ impl PartitionDocuments {
         } else {
             None
         };
-        self.address_projection_with_pool_reservation(memory_pool.zip(reservation), io_stats)
-            .await
+        self.address_projection_with_cache_and_reservation_with_options(
+            &self.index_cache,
+            memory_pool.zip(reservation),
+            io_stats,
+            None,
+            existing_reader,
+        )
+        .await
     }
 
+    #[cfg(test)]
     pub(super) async fn address_projection_with_pool_reservation(
         &self,
         pool_reservation: Option<(
@@ -4131,11 +4170,12 @@ impl PartitionDocuments {
         index_cache: &WeakLanceCache,
         pinned_raw: Option<Arc<CompactRowAddresses>>,
     ) -> Result<ResidentAddressProjection> {
-        self.address_projection_with_cache_and_reservation_and_pinned_raw(
+        self.address_projection_with_cache_and_reservation_with_options(
             index_cache,
             None,
             None,
             pinned_raw,
+            None,
         )
         .await
         .map(|(proj, _)| proj)
@@ -4291,16 +4331,17 @@ impl PartitionDocuments {
         ResidentAddressProjection,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     )> {
-        self.address_projection_with_cache_and_reservation_and_pinned_raw(
+        self.address_projection_with_cache_and_reservation_with_options(
             index_cache,
             pool_reservation,
             io_stats,
+            None,
             None,
         )
         .await
     }
 
-    async fn address_projection_with_cache_and_reservation_and_pinned_raw(
+    async fn address_projection_with_cache_and_reservation_with_options(
         &self,
         index_cache: &WeakLanceCache,
         pool_reservation: Option<(
@@ -4309,6 +4350,7 @@ impl PartitionDocuments {
         )>,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
         pinned_raw: Option<Arc<CompactRowAddresses>>,
+        existing_reader: Option<Arc<dyn IndexReader>>,
     ) -> Result<(
         ResidentAddressProjection,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
@@ -4453,10 +4495,11 @@ impl PartitionDocuments {
                 (row_ids, chosen)
             }
             None => {
-                self.row_ids_column_with_cache_and_reservation(
+                self.row_ids_column_with_cache_and_reservation_and_reader(
                     index_cache,
                     pool_reservation,
                     io_stats,
+                    existing_reader,
                 )
                 .await?
             }
@@ -4641,67 +4684,935 @@ impl PartitionDocuments {
         doc_ids: &[DocId],
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<Vec<u64>> {
+        self.resolve_addresses_with_pool_and_io_stats(doc_ids, None, io_stats)
+            .await
+    }
+
+    /// Resolve final global top-k DocIds to current row addresses, charging
+    /// sparse scratch and cold chunk/range decode buffers to `memory_pool` and
+    /// attributing any cold document file reads to `io_stats` when provided.
+    pub(crate) async fn resolve_addresses_with_pool_and_io_stats(
+        &self,
+        doc_ids: &[DocId],
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Vec<u64>> {
+        self.resolve_addresses_impl(doc_ids, memory_pool, io_stats, false)
+            .await
+    }
+
+    async fn has_matching_cached_row_ids(&self) -> bool {
+        self.index_cache
+            .get_with_key(&DocRowIdsKey {
+                partition_id: self.partition_id,
+            })
+            .await
+            .is_some_and(|cached| self.matches_cached_row_ids(&cached))
+    }
+
+    async fn row_ids_column_for_search(
+        &self,
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<(
+        Arc<CompactRowAddresses>,
+        Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+    )> {
+        if let Some(values) = self.shared_addresses.load().upgrade() {
+            let reservation = match memory_pool {
+                Some(pool) => Some(self.shared_address_reservations.get_or_reserve(
+                    &values,
+                    pool,
+                    values.backing_bytes(),
+                )?),
+                None => self.shared_address_reservations.any_live(&values),
+            };
+            return Ok((values, reservation));
+        }
+        let bytes = self.address_projection_decode_bytes();
+        let reservation = if bytes > 0
+            && let Some(pool) = memory_pool
+        {
+            let reservation =
+                datafusion_execution::memory_pool::MemoryConsumer::new("FtsFinalAddressResolution")
+                    .register(pool);
+            reserve_bytes(Some(&reservation), bytes)?;
+            Some(Arc::new(reservation))
+        } else {
+            None
+        };
+        self.row_ids_column_with_cache_and_reservation_and_reader(
+            &self.index_cache,
+            memory_pool.zip(reservation),
+            io_stats,
+            None,
+        )
+        .await
+    }
+
+    async fn resolve_addresses_impl(
+        &self,
+        doc_ids: &[DocId],
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        populate_projection: bool,
+    ) -> Result<Vec<u64>> {
         if doc_ids.is_empty() {
             return Ok(Vec::new());
         }
         self.validate_doc_ids(doc_ids)?;
-        if let Some(projection) = self.resident_address_projection() {
-            return self.resolve_projected_addresses(&projection, doc_ids);
+        let mut resident_budget_refused = false;
+        match self.acquire_resident_address_projection(memory_pool) {
+            Ok(Some((projection, _reservation))) => {
+                return self.resolve_projected_addresses(&projection, doc_ids);
+            }
+            Ok(None) => {}
+            Err(err) if super::search_memory::FtsSearchMemory::is_budget_error(&err) => {
+                if self.is_remapped() {
+                    return Err(err);
+                }
+                // Tight finite caller pool refused the resident projection;
+                // fall through to budgeted sparse reads without bypassing the
+                // caller's pool limit.
+                resident_budget_refused = true;
+            }
+            Err(err) => return Err(err),
         }
-        if self.remapper.is_some() || self.batch_remapper.is_some() {
+        if self.is_remapped() {
             let (projection, _) = self
-                .address_projection_with_cache_and_reservation(&self.index_cache, None, io_stats)
+                .address_projection_for_search(memory_pool, io_stats)
                 .await?;
             return self.resolve_projected_addresses(&projection, doc_ids);
         }
-        // Only use sparse uncached `read_ranges` for genuinely large cold
-        // partitions (>2 MiB `_rowaddr` column) that are not already in cache.
-        // Smaller partitions load in a single read and populate `DocRowIdsKey`
-        // so subsequent warm queries resolve addresses in O(1) memory with 0 I/O.
-        const SPARSE_ADDRESS_MIN_PARTITION_DOCS: usize = 262_144;
-        if self.len() > SPARSE_ADDRESS_MIN_PARTITION_DOCS
+
+        // Only use sparse chunk-cached / range reads for genuinely large cold
+        // partitions (>2 MiB `_rowaddr` column) that are not already in cache
+        // for this exact index source. Smaller winning partitions (and dense
+        // candidate sets) load through the pool-admitted full-column path
+        // (initializing `VersionAddressProjection` when `populate_projection`
+        // is true, or caching `DocRowIdsKey` alone for Attempt-1 final address
+        // resolution), falling back cleanly to budgeted sparse reads on finite
+        // pool refusal or eviction races.
+        let is_large_cold = !resident_budget_refused
+            && self.len() > Self::SPARSE_ADDRESS_MIN_PARTITION_DOCS
             && self.shared_addresses.load().strong_count() == 0
-            && self.prefer_sparse_document_read(doc_ids.len())
-            && self
-                .index_cache
-                .get_with_key(&DocRowIdsKey {
-                    partition_id: self.partition_id,
-                })
-                .await
-                .is_none()
+            && !self.has_matching_cached_row_ids().await;
+
+        if !resident_budget_refused
+            && (!is_large_cold || !self.prefer_sparse_document_read(doc_ids.len()))
         {
-            let ranges = doc_ids
-                .iter()
-                .map(|doc_id| {
-                    let index = doc_id.as_usize();
-                    index..index + 1
-                })
-                .collect::<Vec<_>>();
-            let identity = self.identity_column;
-            let batch = self
-                .reader_with_io_stats(io_stats)
-                .await?
-                .read_ranges(&ranges, Some(&[identity]))
-                .await?;
+            if populate_projection {
+                match self
+                    .address_projection_for_search(memory_pool, io_stats.clone())
+                    .await
+                {
+                    Ok((projection, _reservation)) => {
+                        return self.resolve_projected_addresses(&projection, doc_ids);
+                    }
+                    Err(err) if super::search_memory::FtsSearchMemory::is_budget_error(&err) => {
+                        return self
+                            .resolve_sparse_row_ids_with_cache(
+                                doc_ids,
+                                memory_pool,
+                                io_stats,
+                                false,
+                            )
+                            .await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            match self
+                .row_ids_column_for_search(memory_pool, io_stats.clone())
+                .await
+            {
+                Ok((row_ids, _reservation)) => {
+                    return Ok(doc_ids
+                        .iter()
+                        .map(|doc_id| row_ids.value(doc_id.as_usize()))
+                        .collect());
+                }
+                Err(err) if super::search_memory::FtsSearchMemory::is_budget_error(&err) => {
+                    return self
+                        .resolve_sparse_row_ids_with_cache(doc_ids, memory_pool, io_stats, false)
+                        .await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        self.resolve_sparse_row_ids_with_cache(
+            doc_ids,
+            memory_pool,
+            io_stats,
+            populate_projection && is_large_cold,
+        )
+        .await
+    }
+
+    /// Minimum partition document count (>2 MiB `_rowaddr` column) before
+    /// cold address resolution uses sparse reads instead of loading
+    /// the full resident column once.
+    const SPARSE_ADDRESS_MIN_PARTITION_DOCS: usize = 262_144;
+
+    /// Fixed-stride chunk size (in dense `DocId`s) for sparse `_rowaddr` /
+    /// `_rowid` caching in `index_cache`. Uses a power-of-two stride (256 rows
+    /// = 2 KiB decoded `UInt64Array`) aligned with Lance v2 power-of-two
+    /// miniblocks (`1 << log_num_values`), avoiding cross-miniblock read
+    /// amplification on large sparse queries while serving warm repeats at
+    /// 0 B I/O and coalescing concurrent cold queries via Moka single-flight.
+    const SPARSE_ROW_ID_CHUNK_DOCS: usize = 256;
+
+    /// Worst-case simultaneously live local scratch bytes for sparse address
+    /// resolution across all phases:
+    /// - Base buffers (`unique_sorted`, `caller_to_unique`, `unique_resolved`,
+    ///   `missed_groups`, `group_done`, and coalesced `Range<usize>`).
+    /// - When `allow_full_crossover` runs `OpenedIndexFile::estimate_read_encoded_bytes`,
+    ///   native estimator workspace remains live alongside the base buffers:
+    ///   `CurrentIndexReader::estimate_read_detail` allocates `Vec<Range<u64>>`
+    ///   (exact capacity, 16 B/range), `FileReaderCore::estimate_read`
+    ///   materializes `overlapping: Vec<(f64, f64)>` (filtered collect with
+    ///   minimum initial capacity 4 and power-of-two growth) plus `loaded:
+    ///   Vec<(f64, f64)>` (exact capacity, 16 B/range).
+    ///
+    /// Underlying file metadata, page decode workspace, dictionary buffers, and
+    /// physical/coalesced I/O are admitted directly by `FileReader::admit_flat_index_ranges`
+    /// and `FileScheduler::submit_admitted_request` via `PayloadReadBudget`.
+    pub(in crate::scalar::inverted) const fn sparse_address_scratch_bytes(
+        num_candidates: usize,
+        allow_full_crossover: bool,
+    ) -> usize {
+        if num_candidates == 0 {
+            return 0;
+        }
+        let base_per_candidate = std::mem::size_of::<usize>()
+            .saturating_mul(2)
+            .saturating_add(std::mem::size_of::<u64>())
+            .saturating_add(std::mem::size_of::<(u32, Range<usize>)>())
+            .saturating_add(std::mem::size_of::<Range<usize>>())
+            .saturating_add(std::mem::size_of::<bool>());
+        let base_bytes = num_candidates.saturating_mul(base_per_candidate);
+        let estimator_bytes = if allow_full_crossover {
+            let overlapping_cap = match num_candidates.checked_next_power_of_two() {
+                Some(cap) if cap >= 4 => cap,
+                Some(_) => 4,
+                None => usize::MAX,
+            };
+            num_candidates
+                .saturating_mul(
+                    std::mem::size_of::<Range<u64>>()
+                        .saturating_add(std::mem::size_of::<(f64, f64)>()),
+                )
+                .saturating_add(overlapping_cap.saturating_mul(std::mem::size_of::<(f64, f64)>()))
+        } else {
+            0
+        };
+        base_bytes.saturating_add(estimator_bytes)
+    }
+
+    /// Execute uncached `reader.read_ranges` using the opened reader's
+    /// page-aware `PayloadReadBudget` (`FileReader::admit_flat_index_ranges` +
+    /// `FileScheduler::submit_admitted_request`). On a finite pool refusal,
+    /// retries with coalescing disabled (`with_coalesce_gap(0)`) before halving
+    /// batch width (and splitting a multi-row range down to single rows),
+    /// propagating `ResourcesExhausted` cleanly when even one row exceeds the
+    /// pool (e.g., an oversized dictionary page).
+    async fn read_sparse_row_id_ranges_budgeted(
+        &self,
+        opened: &crate::scalar::lance_format::OpenedIndexFile,
+        ranges: &[Range<usize>],
+        has_finite_budget: bool,
+        mut on_row: impl FnMut(u64),
+    ) -> Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let identity = self.identity_column;
+        let reader = opened.as_reader();
+        if !has_finite_budget {
+            let expected_docs: usize = ranges.iter().map(Range::len).sum();
+            let batch = reader.read_ranges(ranges, Some(&[identity])).await?;
             let row_ids = required_u64_column(&batch, identity, &self.path)?;
-            if row_ids.null_count() != 0 || row_ids.len() != doc_ids.len() {
+            if row_ids.null_count() != 0 || row_ids.len() != expected_docs {
                 return Err(corrupt_docs(
                     &self.path,
                     format!(
                         "sparse {identity} projection returned {} rows with {} nulls for {} candidates",
                         row_ids.len(),
                         row_ids.null_count(),
-                        doc_ids.len()
+                        expected_docs
                     ),
                 ));
             }
-            return Ok(row_ids.values().to_vec());
+            for idx in 0..row_ids.len() {
+                on_row(row_ids.value(idx));
+            }
+            return Ok(());
         }
 
-        let row_ids = self.row_ids_column_with_io_stats(io_stats).await?;
-        Ok(doc_ids
+        const MAX_UNCACHED_BATCH_RANGES: usize = 256;
+        let can_disable_coalesce = opened.coalesce_gap() > 0;
+        let mut uncoalesced_reader: Option<Arc<dyn IndexReader>> = None;
+        let mut offset = 0usize;
+        let mut max_batch_ranges = ranges.len().min(MAX_UNCACHED_BATCH_RANGES);
+        while offset < ranges.len() {
+            let mut batch_len = (ranges.len() - offset).min(max_batch_ranges);
+            let mut use_coalesced = can_disable_coalesce;
+            loop {
+                let slice = &ranges[offset..offset + batch_len];
+                let slice_docs: usize = slice.iter().map(Range::len).sum();
+                let batch_reader = if use_coalesced {
+                    Arc::clone(&reader)
+                } else {
+                    Arc::clone(uncoalesced_reader.get_or_insert_with(|| {
+                        opened
+                            .reader_with_coalesce_gap(0)
+                            .unwrap_or_else(|| Arc::clone(&reader))
+                    }))
+                };
+                match batch_reader.read_ranges(slice, Some(&[identity])).await {
+                    Ok(batch) => {
+                        let row_ids = required_u64_column(&batch, identity, &self.path)?;
+                        if row_ids.null_count() != 0 || row_ids.len() != slice_docs {
+                            return Err(corrupt_docs(
+                                &self.path,
+                                format!(
+                                    "sparse {identity} projection returned {} rows with {} nulls for {} batch candidates",
+                                    row_ids.len(),
+                                    row_ids.null_count(),
+                                    slice_docs
+                                ),
+                            ));
+                        }
+                        for idx in 0..row_ids.len() {
+                            on_row(row_ids.value(idx));
+                        }
+                        drop(batch);
+                        max_batch_ranges = batch_len;
+                        offset += batch_len;
+                        break;
+                    }
+                    Err(err)
+                        if super::search_memory::FtsSearchMemory::is_budget_error(&err)
+                            && use_coalesced =>
+                    {
+                        use_coalesced = false;
+                    }
+                    Err(err)
+                        if super::search_memory::FtsSearchMemory::is_budget_error(&err)
+                            && batch_len > 1 =>
+                    {
+                        batch_len /= 2;
+                        use_coalesced = can_disable_coalesce;
+                    }
+                    Err(err)
+                        if super::search_memory::FtsSearchMemory::is_budget_error(&err)
+                            && slice_docs > 1 =>
+                    {
+                        // Even a single multi-row range exceeded the tight pool;
+                        // sub-batch its rows on the uncoalesced reader down to
+                        // single-row reads.
+                        let range = &ranges[offset];
+                        let sub_reader = Arc::clone(uncoalesced_reader.get_or_insert_with(|| {
+                            opened
+                                .reader_with_coalesce_gap(0)
+                                .unwrap_or_else(|| Arc::clone(&reader))
+                        }));
+                        let mut pos = range.start;
+                        let mut sub_len = (range.len() / 2).max(1);
+                        while pos < range.end {
+                            let mut try_len = sub_len.min(range.end - pos);
+                            loop {
+                                let sub = pos..pos + try_len;
+                                match sub_reader.read_range(sub.clone(), Some(&[identity])).await {
+                                    Ok(batch) => {
+                                        let row_ids =
+                                            required_u64_column(&batch, identity, &self.path)?;
+                                        if row_ids.null_count() != 0 || row_ids.len() != try_len {
+                                            return Err(corrupt_docs(
+                                                &self.path,
+                                                format!(
+                                                    "sparse {identity} range {sub:?} returned {} rows with {} nulls, expected {try_len}",
+                                                    row_ids.len(),
+                                                    row_ids.null_count(),
+                                                ),
+                                            ));
+                                        }
+                                        for idx in 0..row_ids.len() {
+                                            on_row(row_ids.value(idx));
+                                        }
+                                        drop(batch);
+                                        sub_len = try_len;
+                                        pos += try_len;
+                                        break;
+                                    }
+                                    Err(sub_err)
+                                        if super::search_memory::FtsSearchMemory::is_budget_error(
+                                            &sub_err,
+                                        )
+                                            && try_len > 1 =>
+                                    {
+                                        try_len /= 2;
+                                    }
+                                    Err(sub_err) => return Err(sub_err),
+                                }
+                            }
+                        }
+                        max_batch_ranges = 1;
+                        offset += 1;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve surviving Phase-2B deferred `StoredIds` candidate DocIds to
+    /// canonical row addresses using an encoded-byte crossover
+    /// (`sparse_encoded_bytes * 2 < full_encoded_bytes`) on large cold
+    /// partitions (`> SPARSE_ADDRESS_MIN_PARTITION_DOCS`), while initializing
+    /// `VersionAddressProjection` on small winning partitions and full-read
+    /// crossovers so subsequent queries hit the resident fast path (falling
+    /// back cleanly to sparse chunk-cached / range reads on finite memory-pool
+    /// refusal).
+    pub(in crate::scalar::inverted) async fn resolve_stored_ids_addresses_with_pool(
+        &self,
+        doc_ids: &[DocId],
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Vec<u64>> {
+        self.resolve_addresses_impl(doc_ids, memory_pool, io_stats, true)
+            .await
+    }
+
+    async fn resolve_sparse_row_ids_with_cache(
+        &self,
+        doc_ids: &[DocId],
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        allow_full_crossover: bool,
+    ) -> Result<Vec<u64>> {
+        const SPARSE_ADDRESS_FALLBACK_MAX_CANDIDATES: usize = 2048;
+
+        // Charge worst-case simultaneously live scratch buffers before allocating
+        // via `Self::sparse_address_scratch_bytes` (base buffers + native
+        // `estimate_read_encoded_bytes` workspace when `allow_full_crossover` is
+        // true). Every Vec is pre-sized to its exact upper bound so earlier and
+        // later phases stay strictly below this peak.
+        let _sparse_scratch_reservation = if let Some(pool) = memory_pool {
+            let scratch_bytes =
+                Self::sparse_address_scratch_bytes(doc_ids.len(), allow_full_crossover);
+            let reservation = datafusion_execution::memory_pool::MemoryConsumer::new(
+                "FtsSparseAddressResolution",
+            )
+            .register(pool);
+            reserve_bytes(Some(&reservation), scratch_bytes)?;
+            Some(reservation)
+        } else {
+            None
+        };
+
+        // Deduplicate & sort `doc_ids` while preserving an inverse mapping to
+        // restore arbitrary caller order.
+        let mut indexed: Vec<(usize, usize)> = doc_ids
             .iter()
-            .map(|doc_id| row_ids.value(doc_id.as_usize()))
+            .enumerate()
+            .map(|(caller_idx, doc_id)| (doc_id.as_usize(), caller_idx))
+            .collect();
+        indexed.sort_unstable_by_key(|&(doc_idx, _)| doc_idx);
+
+        let mut unique_sorted = Vec::with_capacity(indexed.len());
+        let mut caller_to_unique = vec![0usize; doc_ids.len()];
+        for (doc_idx, caller_idx) in indexed {
+            if unique_sorted.last().copied() != Some(doc_idx) {
+                unique_sorted.push(doc_idx);
+            }
+            caller_to_unique[caller_idx] = unique_sorted.len() - 1;
+        }
+
+        let chunk_bytes = Self::SPARSE_ROW_ID_CHUNK_DOCS.saturating_mul(std::mem::size_of::<u64>());
+        let can_cache_chunks = self.index_cache.is_enabled()
+            && self
+                .index_cache
+                .capacity_bytes()
+                .is_none_or(|cap| cap >= chunk_bytes);
+
+        let mut unique_resolved = Vec::new();
+        let mut missed_groups: Vec<(u32, Range<usize>)> = Vec::new();
+        if can_cache_chunks {
+            unique_resolved = vec![0u64; unique_sorted.len()];
+            missed_groups = Vec::with_capacity(unique_sorted.len());
+            let mut idx = 0;
+            while idx < unique_sorted.len() {
+                let chunk_idx_usize = unique_sorted[idx] / Self::SPARSE_ROW_ID_CHUNK_DOCS;
+                let group_start = idx;
+                idx += 1;
+                while idx < unique_sorted.len()
+                    && unique_sorted[idx] / Self::SPARSE_ROW_ID_CHUNK_DOCS == chunk_idx_usize
+                {
+                    idx += 1;
+                }
+                let chunk_idx = u32::try_from(chunk_idx_usize).map_err(|_| {
+                    corrupt_docs(
+                        &self.path,
+                        format!(
+                            "document index {} exceeds u32 chunk range",
+                            unique_sorted[group_start]
+                        ),
+                    )
+                })?;
+                let chunk_start = chunk_idx_usize * Self::SPARSE_ROW_ID_CHUNK_DOCS;
+                let chunk_end = (chunk_start + Self::SPARSE_ROW_ID_CHUNK_DOCS).min(self.num_docs);
+                let expected_len = chunk_end - chunk_start;
+                if let Some(cached) = self
+                    .index_cache
+                    .get_with_key(&DocRowIdChunkKey {
+                        partition_id: self.partition_id,
+                        chunk_idx,
+                    })
+                    .await
+                    .filter(|cached| {
+                        cached.matches_source(
+                            &self.store,
+                            &self.path,
+                            self.identity_column,
+                            expected_len,
+                            self.persisted_total_tokens,
+                        )
+                    })
+                {
+                    for unique_idx in group_start..idx {
+                        unique_resolved[unique_idx] = cached
+                            .row_ids
+                            .value(unique_sorted[unique_idx] - chunk_start);
+                    }
+                } else {
+                    missed_groups.push((chunk_idx, group_start..idx));
+                }
+            }
+            if missed_groups.is_empty() {
+                drop(missed_groups);
+                drop(unique_sorted);
+                return Ok(caller_to_unique
+                    .into_iter()
+                    .map(|unique_idx| unique_resolved[unique_idx])
+                    .collect());
+            }
+        }
+
+        fn coalesce_sorted_iter(
+            indices: impl Iterator<Item = usize>,
+            max_len: usize,
+        ) -> Vec<Range<usize>> {
+            let mut ranges: Vec<Range<usize>> = Vec::with_capacity(max_len);
+            for doc_idx in indices {
+                if let Some(last) = ranges.last_mut()
+                    && last.end == doc_idx
+                {
+                    last.end = doc_idx + 1;
+                } else {
+                    ranges.push(doc_idx..doc_idx + 1);
+                }
+            }
+            ranges
+        }
+
+        let identity = self.identity_column;
+        let finite_memory = memory_pool.and_then(super::search_memory::FtsSearchMemory::for_pool);
+        let has_finite_budget = finite_memory.is_some();
+        let payload_budget = finite_memory
+            .as_ref()
+            .map(|mem| Arc::clone(mem) as Arc<dyn lance_io::scheduler::PayloadReadBudget>);
+        let opened =
+            match crate::scalar::lance_format::open_index_file_with_io_stats_and_budget_opened(
+                self.store.as_ref(),
+                &self.path,
+                io_stats.clone(),
+                payload_budget,
+            )
+            .await
+            {
+                Ok(opened) => opened,
+                Err(err) if has_finite_budget && matches!(err, Error::Backpressure { .. }) => {
+                    // Legacy V2.0/V2.1 files and opaque wrapped stores cannot
+                    // bind a V2.2 page-aware `PayloadReadBudget`. Fall back to
+                    // admitted full projection (`address_projection_for_search`,
+                    // which reserves `address_projection_decode_bytes()` upfront
+                    // and fails closed with `ResourcesExhausted` if it does not
+                    // fit in the caller's pool).
+                    drop(missed_groups);
+                    drop(unique_resolved);
+                    drop(unique_sorted);
+                    drop(caller_to_unique);
+                    drop(_sparse_scratch_reservation);
+                    let (projection, _reservation) = self
+                        .address_projection_for_search(memory_pool, io_stats)
+                        .await?;
+                    return self.resolve_projected_addresses(&projection, doc_ids);
+                }
+                Err(err) => return Err(err),
+            };
+
+        let exact_ranges = if can_cache_chunks {
+            Vec::new()
+        } else {
+            coalesce_sorted_iter(unique_sorted.iter().copied(), unique_sorted.len())
+        };
+
+        let use_sparse = if allow_full_crossover {
+            let missed_exact_ranges = if can_cache_chunks {
+                let missed_count: usize = missed_groups.iter().map(|(_, range)| range.len()).sum();
+                coalesce_sorted_iter(
+                    missed_groups
+                        .iter()
+                        .flat_map(|(_, range)| unique_sorted[range.clone()].iter().copied()),
+                    missed_count,
+                )
+            } else {
+                Vec::new()
+            };
+            let estimate_ranges = if can_cache_chunks {
+                missed_exact_ranges.as_slice()
+            } else {
+                exact_ranges.as_slice()
+            };
+            let sparse_bytes = opened
+                .estimate_read_encoded_bytes(estimate_ranges, Some(&[identity]))
+                .await?;
+            let full_bytes = opened
+                .estimate_read_encoded_bytes(&[0..self.num_docs], Some(&[identity]))
+                .await?;
+            match (sparse_bytes, full_bytes) {
+                (Some(sparse), Some(full)) if sparse > 0 && full > 0 => {
+                    sparse.saturating_mul(2) < full
+                }
+                _ => {
+                    unique_sorted.len() <= SPARSE_ADDRESS_FALLBACK_MAX_CANDIDATES
+                        && self.prefer_sparse_document_read(unique_sorted.len())
+                }
+            }
+        } else {
+            true
+        };
+        let reader = opened.as_reader();
+        if !use_sparse {
+            // Never reuse a `PayloadReadBudget`-bound reader when populating
+            // shared Moka `DocRowIdsKey`, or its Arrow buffers would pin this
+            // query's memory reservation inside the cache.
+            let existing_reader = if has_finite_budget {
+                None
+            } else {
+                Some(Arc::clone(&reader))
+            };
+            match self
+                .address_projection_for_search_with_reader(
+                    memory_pool,
+                    io_stats.clone(),
+                    existing_reader,
+                )
+                .await
+            {
+                Ok((projection, _reservation)) => {
+                    return self.resolve_projected_addresses(&projection, doc_ids);
+                }
+                Err(err) if super::search_memory::FtsSearchMemory::is_budget_error(&err) => {
+                    // Tight finite pool refused the full projection decode;
+                    // fall through to sparse reads on the already-opened reader.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if can_cache_chunks {
+            let max_concurrency = self
+                .store
+                .io_parallelism()
+                .clamp(1, 64)
+                .min(missed_groups.len());
+            let num_docs = self.num_docs;
+            let partition_id = self.partition_id;
+            let path = self.path.clone();
+            let index_cache = self.index_cache.clone();
+            // Under finite memory pools, bound coalescing to 0 on single-chunk
+            // reads so a chunk straddling a page boundary cannot bridge an
+            // intervening column page into the physical read buffer.
+            let chunk_reader = if has_finite_budget {
+                opened
+                    .reader_with_coalesce_gap(0)
+                    .unwrap_or_else(|| Arc::clone(&reader))
+            } else {
+                Arc::clone(&reader)
+            };
+
+            #[allow(clippy::too_many_arguments)]
+            #[derive(Clone)]
+            struct SparseChunkFetchCtx {
+                reader: Arc<dyn IndexReader>,
+                store: Arc<dyn IndexStore>,
+                index_cache: WeakLanceCache,
+                path: String,
+                partition_id: u64,
+                num_docs: usize,
+                identity: &'static str,
+                persisted_total_tokens: Option<u64>,
+                has_finite_budget: bool,
+            }
+
+            async fn read_sparse_chunk_values(
+                ctx: &SparseChunkFetchCtx,
+                chunk_idx: u32,
+                chunk_start: usize,
+                chunk_end: usize,
+                expected_len: usize,
+            ) -> Result<Arc<CompactRowAddresses>> {
+                let identity = ctx.identity;
+                let batch = ctx
+                    .reader
+                    .read_range(chunk_start..chunk_end, Some(&[identity]))
+                    .await?;
+                let row_ids = required_u64_column(&batch, identity, &ctx.path)?;
+                if row_ids.null_count() != 0 || row_ids.len() != expected_len {
+                    return Err(corrupt_docs(
+                        &ctx.path,
+                        format!(
+                            "sparse {identity} chunk {chunk_idx} \
+                             ({chunk_start}..{chunk_end}) returned {} \
+                             rows with {} nulls, expected {expected_len}",
+                            row_ids.len(),
+                            row_ids.null_count(),
+                        ),
+                    ));
+                }
+                // Copy <= 256 u64 values into an unleased array when reading
+                // under a finite pool so the cache entry never retains this
+                // query's `PayloadReadBudget` reservation.
+                let detached = if ctx.has_finite_budget {
+                    let copied = UInt64Array::from(row_ids.values().to_vec());
+                    drop(batch);
+                    Arc::new(copied)
+                } else {
+                    Arc::new(row_ids.clone())
+                };
+                Ok(Arc::new(CompactRowAddresses::from_raw_array(detached)))
+            }
+
+            async fn fetch_sparse_chunk(
+                group_idx: usize,
+                chunk_idx: u32,
+                unique_range: Range<usize>,
+                ctx: SparseChunkFetchCtx,
+            ) -> Result<(usize, Range<usize>, usize, Arc<CompactRowAddresses>)> {
+                let chunk_start =
+                    (chunk_idx as usize) * PartitionDocuments::SPARSE_ROW_ID_CHUNK_DOCS;
+                let chunk_end =
+                    (chunk_start + PartitionDocuments::SPARSE_ROW_ID_CHUNK_DOCS).min(ctx.num_docs);
+                let expected_len = chunk_end - chunk_start;
+                let cached = ctx
+                    .index_cache
+                    .get_or_insert_with_key(
+                        DocRowIdChunkKey {
+                            partition_id: ctx.partition_id,
+                            chunk_idx,
+                        },
+                        || {
+                            let ctx = ctx.clone();
+                            async move {
+                                let row_ids = read_sparse_chunk_values(
+                                    &ctx,
+                                    chunk_idx,
+                                    chunk_start,
+                                    chunk_end,
+                                    expected_len,
+                                )
+                                .await?;
+                                Ok(CachedDocRowIds::new(
+                                    row_ids,
+                                    &ctx.store,
+                                    &ctx.path,
+                                    ctx.identity,
+                                    ctx.persisted_total_tokens,
+                                ))
+                            }
+                        },
+                    )
+                    .await?;
+                let row_ids = if cached.matches_source(
+                    &ctx.store,
+                    &ctx.path,
+                    ctx.identity,
+                    expected_len,
+                    ctx.persisted_total_tokens,
+                ) {
+                    cached.row_ids.clone()
+                } else {
+                    // Unprefixed cache held another file under this partition ID;
+                    // read this file's chunk directly without trusting mismatched rows.
+                    read_sparse_chunk_values(&ctx, chunk_idx, chunk_start, chunk_end, expected_len)
+                        .await?
+                };
+                Ok((group_idx, unique_range, chunk_start, row_ids))
+            }
+
+            let fetch_ctx = SparseChunkFetchCtx {
+                reader: Arc::clone(&chunk_reader),
+                store: Arc::clone(&self.store),
+                index_cache,
+                path,
+                partition_id,
+                num_docs,
+                identity,
+                persisted_total_tokens: self.persisted_total_tokens,
+                has_finite_budget,
+            };
+
+            let mut group_done = vec![false; missed_groups.len()];
+            let mut need_range_fallback = false;
+            let mut try_sequential = false;
+            {
+                let mut in_flight = futures::stream::FuturesUnordered::new();
+                let mut next_group = 0usize;
+                while next_group < missed_groups.len() && in_flight.len() < max_concurrency {
+                    let (chunk_idx, ref unique_range) = missed_groups[next_group];
+                    in_flight.push(fetch_sparse_chunk(
+                        next_group,
+                        chunk_idx,
+                        unique_range.clone(),
+                        fetch_ctx.clone(),
+                    ));
+                    next_group += 1;
+                }
+
+                while let Some(res) = in_flight.next().await {
+                    match res {
+                        Ok((group_idx, unique_range, chunk_start, row_ids)) => {
+                            group_done[group_idx] = true;
+                            for unique_idx in unique_range {
+                                unique_resolved[unique_idx] =
+                                    row_ids.value(unique_sorted[unique_idx] - chunk_start);
+                            }
+                            if next_group < missed_groups.len() {
+                                let (chunk_idx, ref unique_range) = missed_groups[next_group];
+                                in_flight.push(fetch_sparse_chunk(
+                                    next_group,
+                                    chunk_idx,
+                                    unique_range.clone(),
+                                    fetch_ctx.clone(),
+                                ));
+                                next_group += 1;
+                            }
+                        }
+                        Err(err)
+                            if has_finite_budget
+                                && super::search_memory::FtsSearchMemory::is_budget_error(&err) =>
+                        {
+                            if max_concurrency > 1 {
+                                try_sequential = true;
+                            } else {
+                                need_range_fallback = true;
+                            }
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+
+            if try_sequential {
+                for (group_idx, (chunk_idx, unique_range)) in missed_groups.iter().enumerate() {
+                    if group_done[group_idx] {
+                        continue;
+                    }
+                    match fetch_sparse_chunk(
+                        group_idx,
+                        *chunk_idx,
+                        unique_range.clone(),
+                        fetch_ctx.clone(),
+                    )
+                    .await
+                    {
+                        Ok((group_idx, unique_range, chunk_start, row_ids)) => {
+                            group_done[group_idx] = true;
+                            for unique_idx in unique_range {
+                                unique_resolved[unique_idx] =
+                                    row_ids.value(unique_sorted[unique_idx] - chunk_start);
+                            }
+                        }
+                        Err(err)
+                            if super::search_memory::FtsSearchMemory::is_budget_error(&err) =>
+                        {
+                            need_range_fallback = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+
+            if !need_range_fallback {
+                drop(group_done);
+                drop(missed_groups);
+                drop(unique_sorted);
+                return Ok(caller_to_unique
+                    .into_iter()
+                    .map(|unique_idx| unique_resolved[unique_idx])
+                    .collect());
+            }
+
+            // Ultra-tiny finite caller pool could not admit a single 256-row
+            // chunk decode; fall back to admitted uncached `read_ranges` for
+            // only the remaining cache-missed DocIds.
+            let missed_count: usize = missed_groups
+                .iter()
+                .enumerate()
+                .filter(|(group_idx, _)| !group_done[*group_idx])
+                .map(|(_, (_, range))| range.len())
+                .sum();
+            let missed_ranges = coalesce_sorted_iter(
+                missed_groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(group_idx, _)| !group_done[*group_idx])
+                    .flat_map(|(_, (_, range))| unique_sorted[range.clone()].iter().copied()),
+                missed_count,
+            );
+            drop(unique_sorted);
+            let mut missed_iter = missed_groups
+                .into_iter()
+                .enumerate()
+                .filter(|(group_idx, _)| !group_done[*group_idx])
+                .flat_map(|(_, (_, range))| range);
+            self.read_sparse_row_id_ranges_budgeted(
+                &opened,
+                &missed_ranges,
+                has_finite_budget,
+                |val| {
+                    if let Some(unique_idx) = missed_iter.next() {
+                        unique_resolved[unique_idx] = val;
+                    }
+                },
+            )
+            .await?;
+            drop(missed_ranges);
+            drop(group_done);
+            return Ok(caller_to_unique
+                .into_iter()
+                .map(|unique_idx| unique_resolved[unique_idx])
+                .collect());
+        }
+
+        let unique_len = unique_sorted.len();
+        drop(unique_sorted);
+        let mut unique_resolved = Vec::with_capacity(unique_len);
+        self.read_sparse_row_id_ranges_budgeted(&opened, &exact_ranges, has_finite_budget, |val| {
+            unique_resolved.push(val)
+        })
+        .await?;
+        drop(exact_ranges);
+        Ok(caller_to_unique
+            .into_iter()
+            .map(|unique_idx| unique_resolved[unique_idx])
             .collect())
     }
 
@@ -4936,14 +5847,16 @@ impl PartitionDocuments {
     }
 
     /// Resolve final global top-k DocIds to their logical FTS document keys,
-    /// attributing any cold document file reads to `io_stats` when provided.
+    /// charging sparse scratch/decode buffers to `memory_pool` and attributing
+    /// any cold document file reads to `io_stats` when provided.
     pub(crate) async fn resolve_document_keys(
         &self,
         doc_ids: &[DocId],
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<Vec<(u64, Vec<u32>)>> {
         let row_ids = self
-            .resolve_addresses_with_io_stats(doc_ids, io_stats.clone())
+            .resolve_addresses_with_pool_and_io_stats(doc_ids, memory_pool, io_stats.clone())
             .await?;
         if self.coordinate_rank == 0 {
             return Ok(row_ids
@@ -8041,5 +8954,172 @@ mod tests {
             owned.immediate_visibility(Arc::new(RowAddrMask::all_rows()), true),
             Some(DocVisibility::Selected(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn shared_cache_distinct_directory_large_sparse_reads_enforce_finite_pool() {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use lance_io::scheduler::IoStats;
+
+        let dir_a = TempObjDir::default();
+        let dir_b = TempObjDir::default();
+        let shared_cache = Arc::new(LanceCache::with_capacity(32 * 1024 * 1024));
+        let part_cache = shared_cache.with_key_prefix("part-0");
+
+        let store_a = Arc::new(LanceIndexStore::with_format_version(
+            Storage::local().into(),
+            dir_a.clone(),
+            shared_cache.clone(),
+            lance_file::version::ConcreteFileVersion::V2_2,
+        ));
+        let store_b = Arc::new(LanceIndexStore::with_format_version(
+            Storage::local().into(),
+            dir_b.clone(),
+            shared_cache.clone(),
+            lance_file::version::ConcreteFileVersion::V2_2,
+        ));
+
+        let path = "part_0_docs.lance";
+        let n = PartitionDocuments::SPARSE_ADDRESS_MIN_PARTITION_DOCS + 1;
+        let lens = UInt32Array::from(vec![10u32; n]);
+        let total_tokens = (10 * n as u64).to_string();
+        let addrs_a: Vec<u64> = (0..n as u64).map(|i| (4u64 << 32) | i).collect();
+        let addrs_b: Vec<u64> = (0..n as u64).map(|i| (9u64 << 32) | i).collect();
+        write_documents(
+            store_a.as_ref(),
+            path,
+            UInt64Array::from(addrs_a),
+            lens.clone(),
+            Some(&total_tokens),
+        )
+        .await;
+        write_documents(
+            store_b.as_ref(),
+            path,
+            UInt64Array::from(addrs_b),
+            lens,
+            Some(&total_tokens),
+        )
+        .await;
+
+        // 1. Prewarm directory A into the shared `part-0` cache so DocRowIdsKey(0)
+        //    is occupied by directory A's foreign column.
+        let docs_a = open_documents(store_a.clone(), path, &part_cache, None)
+            .await
+            .unwrap();
+        docs_a.prewarm().await.unwrap();
+        assert!(
+            part_cache
+                .get_resident_with_key(&DocRowIdsKey { partition_id: 0 })
+                .await
+                .is_some()
+        );
+
+        let docs_b = open_documents(store_b.clone(), path, &part_cache, None)
+            .await
+            .unwrap();
+        let sample_ids = [DocId::new(0), DocId::new(1024), DocId::new((n - 1) as u32)];
+        let expected_b: Vec<u64> = sample_ids
+            .iter()
+            .map(|id| (9u64 << 32) | id.as_usize() as u64)
+            .collect();
+        let full_col_bytes = n * std::mem::size_of::<u64>();
+
+        // 2. Tight finite pool (< full 8*N column): both Attempt 1 and StoredIds
+        //    MUST ignore directory A's foreign DocRowIdsKey, stay on the sparse
+        //    path with bounded I/O and bounded pool admission, and return B's rows.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 * 1024));
+        assert!(512 * 1024 < full_col_bytes);
+
+        let io_attempt1 = IoStats::new();
+        let got_attempt1 = docs_b
+            .resolve_addresses_with_pool_and_io_stats(
+                &sample_ids,
+                Some(&tight_pool),
+                Some(io_attempt1.recorder()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got_attempt1, expected_b);
+        assert_eq!(tight_pool.reserved(), 0);
+        assert!(!docs_b.projection_resident());
+        assert!(
+            (io_attempt1.snapshot().bytes_read as usize) < full_col_bytes / 4,
+            "Attempt 1 sparse read should not fall back to full column (read {} vs full {})",
+            io_attempt1.snapshot().bytes_read,
+            full_col_bytes
+        );
+
+        // 3. Ample finite pool (> full 8*N column): StoredIds with a foreign
+        //    DocRowIdsKey(0) MUST still take the sparse crossover instead of
+        //    loading B's full 8*N column.
+        let docs_b_stored = open_documents(store_b.clone(), path, &part_cache, None)
+            .await
+            .unwrap();
+        let ample_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let fresh_ids = [DocId::new(4096), DocId::new(131_072)];
+        let expected_fresh: Vec<u64> = fresh_ids
+            .iter()
+            .map(|id| (9u64 << 32) | id.as_usize() as u64)
+            .collect();
+        let io_stored = IoStats::new();
+        let got_stored = docs_b_stored
+            .resolve_stored_ids_addresses_with_pool(
+                &fresh_ids,
+                Some(&ample_pool),
+                Some(io_stored.recorder()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got_stored, expected_fresh);
+        assert_eq!(ample_pool.reserved(), 0);
+        assert!(!docs_b_stored.projection_resident());
+        assert!(
+            (io_stored.snapshot().bytes_read as usize) < full_col_bytes / 4,
+            "StoredIds sparse crossover should not load full column (read {} vs full {})",
+            io_stored.snapshot().bytes_read,
+            full_col_bytes
+        );
+
+        // 4. Tight finite pool on a small partition (`<= SPARSE_ADDRESS_MIN_PARTITION_DOCS`)
+        //    forces Attempt 1 onto the full-read fallback path. Under a finite pool
+        //    smaller than `address_projection_decode_bytes()`, it MUST honor the
+        //    pool via `address_projection_for_search` and fall back to budgeted
+        //    sparse reads rather than performing an unbudgeted full-column read.
+        let small_n = 32_768usize;
+        let small_path = "part_0_small_docs.lance";
+        let small_lens = UInt32Array::from(vec![5u32; small_n]);
+        let small_tokens = (5 * small_n as u64).to_string();
+        let small_addrs: Vec<u64> = (0..small_n as u64).map(|i| (11u64 << 32) | i).collect();
+        write_documents(
+            store_b.as_ref(),
+            small_path,
+            UInt64Array::from(small_addrs),
+            small_lens,
+            Some(&small_tokens),
+        )
+        .await;
+        let docs_small = open_documents(store_b, small_path, &part_cache, None)
+            .await
+            .unwrap();
+        let small_full_bytes = docs_small.address_projection_decode_bytes();
+        let small_tight_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(small_full_bytes / 2));
+        let small_ids = [
+            DocId::new(0),
+            DocId::new(1024),
+            DocId::new((small_n - 1) as u32),
+        ];
+        let expected_small: Vec<u64> = small_ids
+            .iter()
+            .map(|id| (11u64 << 32) | id.as_usize() as u64)
+            .collect();
+        let got_small = docs_small
+            .resolve_addresses_with_pool_and_io_stats(&small_ids, Some(&small_tight_pool), None)
+            .await
+            .unwrap();
+        assert_eq!(got_small, expected_small);
+        assert_eq!(small_tight_pool.reserved(), 0);
+        assert!(!docs_small.projection_resident());
     }
 }

@@ -1843,6 +1843,10 @@ async fn test_heterogeneous_cross_batch_cumulative_payload_exceeding_cache_falls
 
 #[tokio::test]
 async fn test_plugin_get_from_cache_rebinds_deferred_reads_to_current_request_store() {
+    use std::sync::Weak;
+
+    use lance_core::cache::CacheBackend;
+
     use crate::scalar::registry::ScalarIndexPlugin;
 
     let dir = TempObjDir::default();
@@ -1851,32 +1855,319 @@ async fn test_plugin_get_from_cache_rebinds_deferred_reads_to_current_request_st
 
     // Share the SAME Storage across s1 and s2 so `is_same_storage_binding` is true
     // while each store carries its own scheduler (matching statistics -> pruning sequence).
-    let cache = shared_quick_cache(16 * 1024 * 1024);
-    let plugin = BloomFilterIndexPlugin;
-    let details =
-        prost_types::Any::from_msg(&crate::pb::BloomFilterIndexDetails::default()).unwrap();
+    // Share ONE CacheBackend between index cache and metadata cache to verify `put_in_cache`
+    // stores a detached snapshot with no Arc retention cycle.
+    let weak_backend: Weak<dyn CacheBackend>;
+    {
+        let shared_backend: Arc<dyn CacheBackend> =
+            Arc::new(QuickCacheBackend::with_capacity(16 * 1024 * 1024));
+        weak_backend = Arc::downgrade(&shared_backend);
+        let cache = LanceCache::with_backend(shared_backend.clone());
+        let metadata_cache = Arc::new(LanceCache::with_backend(shared_backend));
+        let plugin = BloomFilterIndexPlugin;
+        let details =
+            prost_types::Any::from_msg(&crate::pb::BloomFilterIndexDetails::default()).unwrap();
 
-    let s1 = make_local_store(shared_os.clone(), &dir, Arc::new(LanceCache::no_cache()));
-    let s2 = make_local_store(shared_os, &dir, Arc::new(LanceCache::no_cache()));
+        let s1 = make_local_store(shared_os.clone(), &dir, metadata_cache.clone());
+        let s2 = make_local_store(shared_os, &dir, metadata_cache);
 
-    let idx1 = plugin
-        .load_index(s1.clone(), &details, 0, None, &cache)
-        .await
-        .unwrap();
-    plugin.put_in_cache(s1.clone(), &cache, idx1).await.unwrap();
+        let idx1 = plugin
+            .load_index(s1.clone(), &details, 0, None, &cache)
+            .await
+            .unwrap();
+        plugin.put_in_cache(s1.clone(), &cache, idx1).await.unwrap();
 
-    // Subsequent request opens from cache with `s2` -> must hit cache AND rebind lazy store to `s2`.
-    let idx2 = plugin
-        .get_from_cache(s2.clone(), None, &cache)
-        .await
-        .unwrap()
-        .expect("must hit ScalarIndexCacheKey for same storage binding");
-    let bf2 = idx2.as_any().downcast_ref::<BloomFilterIndex>().unwrap();
-    let s2_dyn: Arc<dyn IndexStore> = s2;
+        // Subsequent request opens from cache with `s2` -> must hit cache AND rebind lazy store to `s2`.
+        let idx2 = plugin
+            .get_from_cache(s2.clone(), None, &cache)
+            .await
+            .unwrap()
+            .expect("must hit ScalarIndexCacheKey for same storage binding");
+        let bf2 = idx2.as_any().downcast_ref::<BloomFilterIndex>().unwrap();
+        let s2_dyn: Arc<dyn IndexStore> = s2;
+        assert!(
+            Arc::ptr_eq(&bf2.lazy.as_ref().unwrap().store_for_test(), &s2_dyn),
+            "get_from_cache must rebind lazy deferred I/O to the current request's IndexStore"
+        );
+        let result = idx2
+            .search(
+                &BloomFilterQuery::Equals(ScalarValue::Int64(Some(1))),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+        assert!(result.row_addrs().selected_rows().len().unwrap() > 0);
+        assert!(cache.stats().await.num_entries > 0);
+    }
+
     assert!(
-        Arc::ptr_eq(&bf2.lazy.as_ref().unwrap().store_for_test(), &s2_dyn),
-        "get_from_cache must rebind lazy deferred I/O to the current request's IndexStore"
+        weak_backend.upgrade().is_none(),
+        "put_in_cache must store a detached Bloom snapshot so shared cache backends reclaim cleanly"
     );
+}
+
+#[test]
+fn coalesced_cold_open_rebinds_bloom_payload_to_waiter_runtime() {
+    use std::time::Duration;
+
+    use futures::FutureExt;
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use tokio::runtime::Builder;
+    use tokio::sync::oneshot;
+
+    use crate::scalar::registry::{
+        ScalarIndexPlugin, single_flight_store_bound_open_with_snapshot,
+    };
+
+    let first = Builder::new_current_thread().enable_all().build().unwrap();
+    let second = Builder::new_current_thread().enable_all().build().unwrap();
+    let dir = TempObjDir::default();
+    let storage = Arc::new(Storage::local());
+    let make_store = || {
+        let scheduler = ScanScheduler::new(
+            storage.clone(),
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        assert!(!scheduler.uses_lite_scheduler());
+        Arc::new(
+            LanceIndexStore::new(
+                storage.clone(),
+                (*dir).clone(),
+                Arc::new(LanceCache::no_cache()),
+            )
+            .with_scheduler(scheduler),
+        ) as Arc<dyn IndexStore>
+    };
+    let first_store = first.block_on(async { make_store() });
+    let second_store = second.block_on(async { make_store() });
+    assert!(first_store.is_same_storage_binding(second_store.as_ref()));
+    first
+        .block_on(BloomFilterIndexPlugin::train_bloomfilter_index(
+            make_stream(Arc::new(Int64Array::from(vec![42])), 0, 0),
+            first_store.as_ref(),
+            None,
+            &NoopIndexBuildProgress,
+        ))
+        .unwrap();
+
+    let cache = LanceCache::with_capacity(1024 * 1024);
+    let first_cache = cache.clone();
+    let (entered, loading) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let leader = first.spawn(async move {
+        BloomFilterIndexPlugin
+            .get_or_insert_in_cache(
+                first_store.clone(),
+                None,
+                &first_cache,
+                async {
+                    entered.send(()).unwrap();
+                    resume.await.unwrap();
+                    Ok(
+                        BloomFilterIndex::load(first_store, None, &first_cache).await?
+                            as Arc<dyn ScalarIndex>,
+                    )
+                }
+                .boxed(),
+            )
+            .await
+            .unwrap()
+    });
+    first.block_on(loading).unwrap();
+
+    // Enter the shared opener after a cold miss, while the leader still
+    // owns the load. The waiter must never execute its own loader.
+    let mut waiter = Box::pin(single_flight_store_bound_open_with_snapshot(
+        second_store.clone(),
+        &cache,
+        async { panic!("the cold waiter must coalesce with the leader") }.boxed(),
+        |_| async {
+            BloomFilterIndexPlugin
+                .get_from_cache(second_store.clone(), None, &cache)
+                .await
+        },
+        |index| BloomFilterIndexPlugin.cache_snapshot(index),
+    ));
+    second.block_on(async {
+        assert!(futures::poll!(&mut waiter).is_pending());
+    });
+    release.send(()).unwrap();
+    let leader_view = first.block_on(leader).unwrap();
+    let waiter_view = second.block_on(waiter).unwrap();
+    drop(first);
+
+    let bloom = waiter_view
+        .as_any()
+        .downcast_ref::<BloomFilterIndex>()
+        .unwrap();
+    let lazy = bloom.lazy.as_ref().unwrap();
+    assert!(
+        Arc::ptr_eq(&lazy.store_for_test(), &second_store),
+        "the coalesced Bloom handle must use the waiter's request store"
+    );
+    assert!(!Arc::ptr_eq(&leader_view, &waiter_view));
+    second.block_on(async {
+        assert!(!lazy.is_slab_resident_for_test().await);
+        storage.io_stats_incremental();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            waiter_view.search(
+                &BloomFilterQuery::Equals(ScalarValue::Int64(Some(42))),
+                &NoOpMetricsCollector,
+            ),
+        )
+        .await
+        .expect("cold Bloom payload should be read on the surviving runtime")
+        .unwrap();
+        assert_eq!(result.row_addrs().selected_rows().len(), Some(1));
+        assert!(storage.io_stats_incremental().read_iops > 0);
+    });
+}
+
+#[test]
+fn json_bloom_generic_cache_rebinds_after_opening_runtime_shuts_down() {
+    use std::time::Duration;
+
+    use futures::FutureExt;
+    use lance_index_core::remapping::BatchRowIdRemapper;
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use tokio::runtime::Builder;
+
+    use crate::scalar::json::{JsonIndex, JsonQuery};
+    use crate::scalar::registry::single_flight_store_bound_open_with_snapshot;
+
+    #[derive(Debug)]
+    struct IdentityBatchRemapper;
+
+    #[lance_derive::async_trait]
+    impl BatchRowIdRemapper for IdentityBatchRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
+            Ok(row_ids.iter().copied().map(Some).collect())
+        }
+    }
+
+    let first = Builder::new_current_thread().enable_all().build().unwrap();
+    let second = Builder::new_current_thread().enable_all().build().unwrap();
+    let dir = TempObjDir::default();
+    let storage = Arc::new(Storage::memory());
+    let make_store = || {
+        let scheduler = ScanScheduler::new(
+            storage.clone(),
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        assert!(!scheduler.uses_lite_scheduler());
+        Arc::new(
+            LanceIndexStore::new(
+                storage.clone(),
+                (*dir).clone(),
+                Arc::new(LanceCache::no_cache()),
+            )
+            .with_scheduler(scheduler),
+        ) as Arc<dyn IndexStore>
+    };
+    let first_store = first.block_on(async { make_store() });
+    let second_store = second.block_on(async { make_store() });
+    assert!(first_store.is_same_storage_binding(second_store.as_ref()));
+    first
+        .block_on(BloomFilterIndexPlugin::train_bloomfilter_index(
+            make_stream(Arc::new(Int64Array::from(vec![42])), 0, 0),
+            first_store.as_ref(),
+            None,
+            &NoopIndexBuildProgress,
+        ))
+        .unwrap();
+
+    let details = prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
+        path: "v".into(),
+        target_details: Some(
+            prost_types::Any::from_msg(&crate::pb::BloomFilterIndexDetails::default()).unwrap(),
+        ),
+        target_data_type: crate::pb::JsonTargetDataType::Int64 as i32,
+        target_index_version: Some(0),
+    })
+    .unwrap();
+    let registry = crate::registry::IndexPluginRegistry::with_default_plugins();
+    let plugin = registry.get_plugin_by_name("json").unwrap();
+    let cache = LanceCache::with_capacity(1024 * 1024);
+    let remapping: Arc<dyn BatchRowIdRemapper> = Arc::new(IdentityBatchRemapper);
+
+    let first_view = first
+        .block_on(single_flight_store_bound_open_with_snapshot(
+            first_store.clone(),
+            &cache,
+            plugin.load_index_with_remapping(
+                first_store.clone(),
+                &details,
+                0,
+                Some(remapping.clone()),
+                &cache,
+            ),
+            |index| {
+                std::future::ready(plugin.rebind_with_remapping_and_cache(
+                    index.as_ref(),
+                    first_store.clone(),
+                    Some(remapping.clone()),
+                    &cache,
+                ))
+            },
+            |index| plugin.cache_snapshot(index),
+        ))
+        .unwrap();
+    let second_view = second
+        .block_on(single_flight_store_bound_open_with_snapshot(
+            second_store.clone(),
+            &cache,
+            async { panic!("the warm JSON(Bloom) open must not reload") }.boxed(),
+            |index| {
+                std::future::ready(plugin.rebind_with_remapping_and_cache(
+                    index.as_ref(),
+                    second_store.clone(),
+                    Some(remapping.clone()),
+                    &cache,
+                ))
+            },
+            |index| plugin.cache_snapshot(index),
+        ))
+        .unwrap();
+
+    assert!(
+        !Arc::ptr_eq(&first_view, &second_view),
+        "warm JSON(Bloom) open must rebind per request instead of reusing the live handle"
+    );
+    let json = second_view.as_any().downcast_ref::<JsonIndex>().unwrap();
+    let bloom = json
+        .target_index()
+        .as_any()
+        .downcast_ref::<BloomFilterIndex>()
+        .unwrap();
+    let lazy = bloom.lazy.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&lazy.store_for_test(), &second_store));
+    assert!(!Arc::ptr_eq(&lazy.store_for_test(), &first_store));
+    second.block_on(async {
+        assert!(!lazy.is_slab_resident_for_test().await);
+    });
+    drop(first);
+
+    second.block_on(async {
+        let query = JsonQuery::new(
+            Arc::new(BloomFilterQuery::Equals(ScalarValue::Int64(Some(42)))),
+            "v".into(),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            second_view.search(&query, &NoOpMetricsCollector),
+        )
+        .await
+        .expect("a warm JSON(Bloom) handle must read on the surviving runtime")
+        .unwrap();
+        assert_eq!(result.row_addrs().selected_rows().len(), Some(1));
+    });
 }
 
 #[tokio::test]

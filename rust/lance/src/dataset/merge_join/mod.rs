@@ -459,7 +459,8 @@ async fn merge_fragments_with_options(
 
     let out_schema = Arc::new(right_schema.project(&keep_indices)?);
     let mut new_schema: Schema = left_schema.merge(out_schema.as_ref())?;
-    new_schema.try_set_field_id(Some(target.dataset().manifest.max_field_id()))?;
+    let max_field_id = target.dataset().table_view().load_max_field_id().await?;
+    new_schema.try_set_field_id(Some(max_field_id))?;
     let write_schema = new_schema.project_by_schema(
         out_schema.as_ref(),
         OnMissing::Error,

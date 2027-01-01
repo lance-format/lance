@@ -145,7 +145,7 @@ pub(super) async fn upgrade_units<'a>(
     {
         return Ok(Vec::new());
     }
-    let live = dataset.fragment_bitmap();
+    let live = dataset.load_fragment_bitmap().await?;
     // A stored bitmap is not coverage under a tagged history.
     let derived = if tagged {
         tagged_segment_coverage(dataset, segments, None).await?
@@ -157,10 +157,10 @@ pub(super) async fn upgrade_units<'a>(
         .iter()
         .map(|segment| match &derived {
             Some(derived) => Some(derived.get(&segment.uuid).cloned().unwrap_or_default()),
-            None => segment.effective_fragment_bitmap(live),
+            None => segment.effective_fragment_bitmap(&live),
         })
         .collect::<Vec<_>>();
-    let mut unclaimed = live.as_ref().clone();
+    let mut unclaimed = live.into_owned();
     for coverage in recorded.iter().flatten() {
         unclaimed -= coverage;
     }
@@ -297,7 +297,8 @@ async fn plan_unit_rebuild(
     budget: u64,
 ) -> Result<u64> {
     let mut rows = 0u64;
-    for fragment in dataset.get_fragments_from_ids(&unit.coverage.iter().collect::<Vec<_>>())? {
+    let ids: Vec<u32> = unit.coverage.iter().collect();
+    for fragment in dataset.load_file_fragments_by_ids(&ids, true).await? {
         rows = rows
             .checked_add(fragment.physical_rows().await? as u64)
             .ok_or_else(|| Error::invalid_input("upgrade physical row count overflow"))?;
@@ -345,16 +346,18 @@ async fn plan_scalar_upgrade(
 ) -> Result<u64> {
     let reference = *segments.last().expect("a nonempty unit");
     // A unit rebuilt alone records its coverage.
+    let live = dataset.load_fragment_bitmap().await?;
     let coverage = segments
         .iter()
-        .filter_map(|segment| segment.effective_fragment_bitmap(dataset.fragment_bitmap()))
+        .filter_map(|segment| segment.effective_fragment_bitmap(&live))
         .fold(RoaringBitmap::new(), |covered, coverage| covered | coverage);
     if coverage.is_empty() {
         return Ok(0);
     }
     let mut rows = 0u64;
     let mut inputs = Vec::new();
-    for fragment in dataset.get_fragments_from_ids(&coverage.iter().collect::<Vec<_>>())? {
+    let ids: Vec<u32> = coverage.iter().collect();
+    for fragment in dataset.load_file_fragments_by_ids(&ids, true).await? {
         let count = fragment.physical_rows().await? as u64;
         rows = rows
             .checked_add(count)
@@ -424,9 +427,10 @@ async fn plan_selection(
     let mut fragment_rows = BTreeMap::new();
     // Whether a segment is in the v1 file format, which only a rebuild reads.
     let mut legacy = false;
+    let live_fragments = dataset.load_fragment_bitmap().await?;
     for segment in candidates.iter().rev() {
         let effective = segment
-            .effective_fragment_bitmap(dataset.fragment_bitmap())
+            .effective_fragment_bitmap(&live_fragments)
             .ok_or_else(|| {
                 Error::not_supported("consolidation requires known fragment coverage")
             })?;
@@ -434,7 +438,8 @@ async fn plan_selection(
             continue;
         }
         let mut segment_rows = 0u64;
-        for fragment in dataset.get_fragments_from_ids(&effective.iter().collect::<Vec<_>>())? {
+        let ids: Vec<u32> = effective.iter().collect();
+        for fragment in dataset.load_file_fragments_by_ids(&ids, true).await? {
             let count = fragment.physical_rows().await? as u64;
             segment_rows = segment_rows
                 .checked_add(count)
@@ -634,6 +639,7 @@ pub(super) async fn validate_commit(
             "consolidation result must cover every surviving source fragment exactly",
         )
     };
+    let live_fragments = dataset.load_fragment_bitmap().await?;
     let mut checked = HashSet::new();
     let mut expected: HashMap<String, RoaringBitmap> = HashMap::new();
     for result in results.iter() {
@@ -659,7 +665,7 @@ pub(super) async fn validate_commit(
                 ));
             }
             let live = source
-                .effective_fragment_bitmap(dataset.fragment_bitmap())
+                .effective_fragment_bitmap(&live_fragments)
                 .ok_or_else(|| {
                     Error::not_supported("consolidation requires known source coverage")
                 })?;
@@ -682,7 +688,7 @@ pub(super) async fn validate_commit(
             expected_metadata.created_at = now.created_at;
             if !same_created_at
                 || &expected_metadata != now
-                || now.effective_fragment_bitmap(dataset.fragment_bitmap()) != Some(live.clone())
+                || now.effective_fragment_bitmap(&live_fragments) != Some(live.clone())
             {
                 return Err(Error::invalid_input(format!(
                     "consolidation source {uuid} changed; replan before committing"
@@ -690,26 +696,19 @@ pub(super) async fn validate_commit(
             }
             // Reanchoring must not skip conflicts from updates/overlays that
             // keep fragment IDs but change the vectors encoded by this output.
-            for id in &live {
-                let before = planned
-                    .manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == id as u64)
-                    .ok_or_else(|| {
-                        Error::invalid_input(
-                            "consolidation source fragment was not present when planned",
-                        )
-                    })?;
-                let after = dataset
-                    .manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == id as u64)
-                    .expect("live fragment is in the manifest");
-                let mut unchanged = before.clone();
+            let ids: Vec<u64> = live.iter().map(u64::from).collect();
+            let before = planned.load_fragments(&ids).await?;
+            let after = dataset.load_fragments(&ids).await?;
+            for ((id, before), after) in live.iter().zip(before).zip(after) {
+                let before = before.ok_or_else(|| {
+                    Error::invalid_input(
+                        "consolidation source fragment was not present when planned",
+                    )
+                })?;
+                let after = after.expect("live fragment is in the manifest");
+                let mut unchanged = before.as_ref().clone();
                 unchanged.deletion_file = after.deletion_file.clone();
-                if &unchanged != after {
+                if unchanged != *after {
                     return Err(Error::invalid_input(format!(
                         "consolidation source fragment {id} changed; replan before committing"
                     )));
@@ -718,12 +717,13 @@ pub(super) async fn validate_commit(
                 // again without changing the source UUID or its data files.
                 if before.deletion_file.is_some() && before.deletion_file != after.deletion_file {
                     let deleted_before =
-                        FileFragment::new(Arc::new(planned.clone()), before.clone())
+                        FileFragment::new(Arc::new(planned.clone()), before.into_owned())
                             .get_deletion_vector()
                             .await?;
-                    let deleted_after = FileFragment::new(Arc::new(dataset.clone()), after.clone())
-                        .get_deletion_vector()
-                        .await?;
+                    let deleted_after =
+                        FileFragment::new(Arc::new(dataset.clone()), after.into_owned())
+                            .get_deletion_vector()
+                            .await?;
                     if deleted_before.is_some_and(|before| {
                         before.iter().any(|offset| {
                             !deleted_after
@@ -744,7 +744,7 @@ pub(super) async fn validate_commit(
     for result in results.iter_mut() {
         let coverage = result
             .segment
-            .effective_fragment_bitmap(dataset.fragment_bitmap())
+            .effective_fragment_bitmap(&live_fragments)
             .ok_or_else(|| Error::invalid_input("consolidation result has unknown coverage"))?;
         let covered = actual.entry(result.segment.name.clone()).or_default();
         if !covered.is_disjoint(&coverage) {

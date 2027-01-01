@@ -59,6 +59,7 @@ pub mod lance_format;
 pub mod list_element;
 #[cfg(test)]
 pub(crate) mod lookup_test_util;
+pub(crate) mod memory_pool;
 pub mod minhash_lsh;
 pub mod ngram;
 pub mod registry;

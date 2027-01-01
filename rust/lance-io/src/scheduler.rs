@@ -1668,13 +1668,21 @@ impl ScanScheduler {
         size: &CachedFileSize,
         budget: Arc<dyn PayloadReadBudget>,
     ) -> Result<FileScheduler> {
-        let file_size = size.get().map(u64::from);
+        let file_size = if let Some(size) = size.get() {
+            u64::from(size)
+        } else {
+            let resolved = self.storage.size(path).await?;
+            if let Some(non_zero) = NonZero::new(resolved) {
+                size.set(non_zero);
+            }
+            resolved
+        };
         let reader = self
             .storage
-            .open_admitted_range_reader(path, file_size)
+            .open_admitted_range_reader(path, Some(file_size))
             .await?;
         let mut file = self.open_reader(reader.into()).with_priority(base_priority);
-        file.file_size = file_size;
+        file.file_size = Some(file_size);
         file.with_payload_read_budget(budget)
     }
 

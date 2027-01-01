@@ -1020,9 +1020,8 @@ async fn validate_appended_version(
             .iter()
             .map(|new| {
                 proposed_manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == new.id && fragment.physical_rows.is_some())
+                    .find_present_fragment(new.id)
+                    .filter(|fragment| fragment.physical_rows.is_some())
                     .cloned()
                     .ok_or_else(|| {
                         mismatch(

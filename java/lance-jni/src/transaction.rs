@@ -135,17 +135,15 @@ impl IntoJava for &IndexFile {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
         let path = env.new_string(&self.path)?;
         let metadata_size = match self.file_metadata_size_bytes {
-            Some(size) => env.new_object(
-                "java/lang/Long",
-                "(J)V",
-                &[JValue::Long(u64_to_jlong(
-                    "newIndexFiles.fileMetadataSizeBytes",
-                    size.get(),
-                )?)],
-            )?,
+            Some(size) => JLance(u64_to_jlong(
+                "newIndexFiles.fileMetadataSizeBytes",
+                size.get(),
+            )?)
+            .into_java(env)?,
             None => JObject::null(),
         };
-        Ok(env.new_object(
+        Ok(cached_object!(
+            env,
             "org/lance/index/IndexFile",
             "(Ljava/lang/String;JLjava/lang/Long;)V",
             &[
@@ -241,7 +239,8 @@ impl IntoJava for &RewriteGroup {
         let old_fragments = export_vec(env, &self.old_fragments)?;
         let new_fragments = export_vec(env, &self.new_fragments)?;
 
-        Ok(env.new_object(
+        Ok(cached_object!(
+            env,
             "org/lance/operation/RewriteGroup",
             "(Ljava/util/List;Ljava/util/List;)V",
             &[
@@ -289,7 +288,8 @@ impl IntoJava for &DataReplacementGroup {
         let fragment_id = self.0;
         let new_file = self.1.into_java(env)?;
 
-        Ok(env.new_object(
+        Ok(cached_object!(
+            env,
             "org/lance/operation/DataReplacement$DataReplacementGroup",
             "(JLorg/lance/fragment/DataFile;)V",
             &[
@@ -382,7 +382,7 @@ fn key_existence_filter_into_java<'a>(
     env: &mut JNIEnv<'a>,
     filter: &KeyExistenceFilter,
 ) -> Result<JObject<'a>> {
-    let field_ids = JLance(filter.field_ids.clone()).into_java(env)?;
+    let field_ids = JLance(filter.field_ids.as_slice()).into_java(env)?;
     match &filter.filter {
         FilterType::ExactSet(hashes) => {
             let hashes = JLance(hashes.iter().map(|hash| *hash as i64).collect::<Vec<_>>())
@@ -511,12 +511,14 @@ fn key_existence_filter_from_java(
     Ok(KeyExistenceFilter { field_ids, filter })
 }
 
-fn serialize_bitmap(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(bitmap.serialized_size());
-    bitmap.serialize_into(&mut bytes).map_err(|e| {
-        Error::runtime_error(format!("failed to serialize overlay coverage bitmap: {e}"))
-    })?;
-    Ok(bytes)
+impl IntoJava for &RoaringBitmap {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let mut bytes = Vec::with_capacity(self.serialized_size());
+        self.serialize_into(&mut bytes).map_err(|e| {
+            Error::runtime_error(format!("failed to serialize overlay coverage bitmap: {e}"))
+        })?;
+        Ok(env.byte_array_from_slice(&bytes)?.into())
+    }
 }
 
 impl IntoJava for &DataOverlayFile {
@@ -524,8 +526,7 @@ impl IntoJava for &DataOverlayFile {
         let data_file = self.data_file.into_java(env)?;
         let coverage = match &self.coverage {
             OverlayCoverage::Shared(bitmap) => {
-                let bytes = serialize_bitmap(bitmap)?;
-                let bytes = env.byte_array_from_slice(&bytes)?;
+                let bytes = bitmap.as_ref().into_java(env)?;
                 env.call_static_method(
                     "org/lance/operation/DataOverlay$OverlayCoverage",
                     "shared",
@@ -535,17 +536,7 @@ impl IntoJava for &DataOverlayFile {
                 .l()?
             }
             OverlayCoverage::PerField(bitmaps) => {
-                let list = env.new_object("java/util/ArrayList", "()V", &[])?;
-                for bitmap in bitmaps {
-                    let bytes = serialize_bitmap(bitmap)?;
-                    let bytes = env.byte_array_from_slice(&bytes)?;
-                    env.call_method(
-                        &list,
-                        "add",
-                        "(Ljava/lang/Object;)Z",
-                        &[JValue::Object(&bytes)],
-                    )?;
-                }
+                let list = export_vec(env, bitmaps.iter().map(Arc::as_ref))?;
                 env.call_static_method(
                     "org/lance/operation/DataOverlay$OverlayCoverage",
                     "perField",
@@ -555,7 +546,8 @@ impl IntoJava for &DataOverlayFile {
                 .l()?
             }
         };
-        Ok(env.new_object(
+        Ok(cached_object!(
+            env,
             "org/lance/operation/DataOverlay$DataOverlayFile",
             "(Lorg/lance/fragment/DataFile;Lorg/lance/operation/DataOverlay$OverlayCoverage;J)V",
             &[
@@ -2407,15 +2399,15 @@ fn convert_to_rust_operation(
                 manifest,
                 &op_name,
             )?;
-            let retained_files = if field_id_remap.is_empty() {
-                HashSet::new()
-            } else {
-                manifest
-                    .into_iter()
-                    .flat_map(|manifest| manifest.fragments.iter())
-                    .flat_map(|fragment| fragment.referenced_lance_files())
-                    .map(|file| (file.base_id, file.path.clone()))
-                    .collect()
+            let retained_files = match &read_dataset {
+                Some(dataset) if !field_id_remap.is_empty() => {
+                    block_on(dataset.inner.load_all_fragments())?
+                        .iter()
+                        .flat_map(|fragment| fragment.referenced_lance_files())
+                        .map(|file| (file.base_id, file.path.clone()))
+                        .collect()
+                }
+                _ => HashSet::new(),
             };
             remap_fragment_field_ids(&mut fragments, &field_id_remap, &retained_files)?;
             Operation::Merge {

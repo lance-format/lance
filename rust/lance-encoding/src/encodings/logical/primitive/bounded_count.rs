@@ -25,7 +25,10 @@ use crate::format::metadata::{
 use super::fullzip_decode::inspect_fullzip_frames;
 use super::miniblock_decode::{
     MiniBlockBuffers, inspect_miniblock_frames, inspect_miniblock_values,
+    miniblock_selected_decoder_workspace,
 };
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::bitpacking::{ELEMS_PER_CHUNK, InlineBitpacking};
 
 /// Bound temporary decode memory and the final Arrow output for a flat page
 /// range. The caller already owns the encoded buffers and reserves
@@ -152,6 +155,26 @@ pub fn bounded_page_ranges_decode_bytes_with_sizing(
     });
     // Variable Arrow arrays can use either offsets or inline view descriptors.
     let row_bytes = width.map_or(24, |width| width as u64 + 1);
+    // For selected sub-ranges of single-buffer fixed-width plain mini-block
+    // pages whose chunk metadata is already available through `read`, size
+    // strictly from the touched chunks and the owning codec's scratch contract
+    // rather than whole-page `page.num_rows`.
+    if sizing == PageDecodeSizing::Conservative
+        && ranges != [0..page.num_rows]
+        && let Some(width_bytes) = width.map(|w| w as u64)
+        && let Some(bounds) = try_selected_plain_fixed_miniblock_bytes(
+            page,
+            width_bytes,
+            row_bytes,
+            ranges,
+            selected,
+            encoded,
+            budget,
+            &read,
+        )?
+    {
+        return Ok(bounds);
+    }
     let workspace_rows = if sizing == PageDecodeSizing::FullZipFsstFrames {
         selected
     } else {
@@ -476,6 +499,175 @@ fn admit(bytes: u64, budget: u64, work: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_selected_plain_fixed_miniblock_bytes(
+    page: &PageInfo,
+    width: u64,
+    row_bytes: u64,
+    ranges: &[Range<u64>],
+    selected: u64,
+    encoded: u64,
+    budget: u64,
+    read: &impl Fn(Range<u64>) -> Result<Bytes>,
+) -> Result<Option<(u64, u64)>> {
+    let PageEncoding::Structural(structural) = &page.encoding else {
+        return Ok(None);
+    };
+    let Some(Layout::MiniBlockLayout(layout)) = &structural.layout else {
+        return Ok(None);
+    };
+    if layout.num_items != page.num_rows
+        || layout.num_buffers != 1
+        || layout.rep_compression.is_some()
+        || layout.dictionary.is_some()
+        || layout.repetition_index_depth != 0
+        || !matches!(
+            layout.layers.as_slice(),
+            [layer]
+                if *layer == RepDefLayer::RepdefAllValidItem as i32
+                    || *layer == RepDefLayer::RepdefNullableItem as i32
+        )
+    {
+        return Ok(None);
+    }
+    let bits = width.saturating_mul(8);
+    let Some(value_compression) = layout
+        .value_compression
+        .as_ref()
+        .and_then(|codec| codec.compression.as_ref())
+    else {
+        return Ok(None);
+    };
+    let is_plain_fixed = match value_compression {
+        Compression::Flat(flat) => flat.bits_per_value == bits,
+        Compression::InlineBitpacking(packed) => packed.uncompressed_bits_per_value == bits,
+        Compression::OutOfLineBitpacking(packed) => {
+            packed.uncompressed_bits_per_value == bits
+                && packed
+                    .compressed_bits_per_value
+                    .is_some_and(|packed_bits| packed_bits <= bits)
+        }
+        Compression::Constant(value) => value
+            .value
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() as u64 == width),
+        _ => false,
+    };
+    if !is_plain_fixed {
+        return Ok(None);
+    }
+    let buffers = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, layout)?;
+    if buffers.num_chunks() > page.num_rows {
+        return Ok(None);
+    }
+    let (meta_start, meta_size) = buffers.chunk_metadata;
+    let meta_end = meta_start.checked_add(meta_size).ok_or_else(|| {
+        Error::corrupt_file_named("count data page", "mini-block metadata range overflows")
+    })?;
+    let Ok(meta_bytes) = read(meta_start..meta_end) else {
+        return Ok(None);
+    };
+
+    let output = selected.saturating_add(1).saturating_mul(row_bytes);
+    let staging = output.saturating_mul(2);
+    let min_decoder =
+        miniblock_selected_decoder_workspace(buffers.num_chunks(), 1, ranges.len() as u64)
+            .ok_or_else(|| {
+                Error::backpressure("selected mini-block decoder workspace overflows")
+            })?;
+    admit(
+        min_decoder.saturating_add(staging).saturating_add(output),
+        budget,
+        "page decode workspace",
+    )?;
+    let stats_workspace = buffers
+        .selected_chunk_stats_workspace()
+        .ok_or_else(|| Error::backpressure("mini-block chunk-stats workspace overflows"))?;
+    admit(stats_workspace, budget, "mini-block chunk inspection")?;
+    let stats = buffers.selected_chunk_stats(layout, meta_bytes, ranges)?;
+
+    let decoder_workspace = miniblock_selected_decoder_workspace(
+        buffers.num_chunks(),
+        stats.touched_chunks,
+        ranges.len() as u64,
+    )
+    .ok_or_else(|| Error::backpressure("selected mini-block decoder workspace overflows"))?;
+
+    // Codec-owned single-chunk decode scratch:
+    // - `InlineBitpacking::append_selected_ranges` / `unchunk_range` unpacks
+    //   directly into output for `<= SPARSE_UNPACK_THRESHOLD` (32) selected
+    //   values in a chunk (non-nullable, width <= 8), and otherwise reserves a
+    //   full `ELEMS_PER_CHUNK` (1024) SIMD unpack scratch buffer even on
+    //   partial tail chunks (e.g. 33 values).
+    // - `OutOfLineBitpacking` always unpacks a full `ELEMS_PER_CHUNK` lane.
+    // - `Flat` / `Constant` need at most `max_touched_chunk_items` elements.
+    let value_scratch_items = match value_compression {
+        Compression::InlineBitpacking(_) => {
+            #[cfg(feature = "bitpacking")]
+            {
+                if width == 16
+                    || layout.def_compression.is_some()
+                    || stats.max_selected_in_any_chunk > InlineBitpacking::SPARSE_UNPACK_THRESHOLD
+                {
+                    stats.max_touched_chunk_items.max(ELEMS_PER_CHUNK)
+                } else {
+                    stats.max_selected_in_any_chunk
+                }
+            }
+            #[cfg(not(feature = "bitpacking"))]
+            {
+                return Ok(None);
+            }
+        }
+        Compression::OutOfLineBitpacking(_) => {
+            #[cfg(feature = "bitpacking")]
+            {
+                stats.max_touched_chunk_items.max(ELEMS_PER_CHUNK)
+            }
+            #[cfg(not(feature = "bitpacking"))]
+            {
+                return Ok(None);
+            }
+        }
+        Compression::Flat(_) | Compression::Constant(_) => stats.max_touched_chunk_items,
+        _ => return Ok(None),
+    };
+    let value_scratch_bytes = value_scratch_items
+        .checked_mul(width)
+        .ok_or_else(|| Error::backpressure("selected mini-block codec scratch overflows"))?;
+    let def_scratch_bytes = if let Some(def_codec) = layout.def_compression.as_ref() {
+        let def_items = match def_codec.compression.as_ref() {
+            Some(Compression::InlineBitpacking(_) | Compression::OutOfLineBitpacking(_)) => {
+                #[cfg(feature = "bitpacking")]
+                {
+                    stats.max_touched_chunk_items.max(ELEMS_PER_CHUNK)
+                }
+                #[cfg(not(feature = "bitpacking"))]
+                {
+                    return Ok(None);
+                }
+            }
+            _ => stats.max_touched_chunk_items,
+        };
+        def_items
+            .checked_mul((std::mem::size_of::<u16>() + 1) as u64)
+            .ok_or_else(|| Error::backpressure("selected mini-block def-level scratch overflows"))?
+    } else {
+        0
+    };
+    let chunk_decode_scratch = value_scratch_bytes
+        .checked_add(def_scratch_bytes)
+        .ok_or_else(|| Error::backpressure("selected mini-block scratch overflows"))?;
+    let encoded_live = encoded.max(stats.touched_data_bytes);
+    let temporary = decoder_workspace
+        .checked_add(chunk_decode_scratch)
+        .and_then(|b| b.checked_add(encoded_live))
+        .and_then(|b| b.checked_add(staging))
+        .ok_or_else(|| Error::backpressure("selected mini-block workspace overflows"))?;
+    admit(temporary.saturating_add(output), budget, "page and output")?;
+    Ok(Some((temporary, output)))
 }
 
 fn simple_variable(encoding: &CompressiveEncoding) -> bool {

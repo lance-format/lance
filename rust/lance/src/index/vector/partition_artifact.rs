@@ -1064,6 +1064,34 @@ impl ShuffleReader for PartitionArtifactShuffleReader {
         ))))
     }
 
+    async fn read_partition_bounded(
+        &self,
+        partition_id: usize,
+        budget: lance_index::vector::v3::shuffler::memory::BoundedReadBudget,
+    ) -> Result<Option<Box<dyn RecordBatchStream + Unpin + 'static>>> {
+        let partition = self.partition(partition_id)?;
+        let Some(file) = &partition.file else {
+            return Ok(None);
+        };
+        let reader = file
+            .reader
+            .get_or_try_init(|| self.open_bucket(file))
+            .await?;
+        let schema = Arc::new(arrow_schema::Schema::from(reader.schema().as_ref()));
+        let row_bytes = size_of::<u64>().saturating_add(self.code_width as usize);
+        Ok(Some(
+            lance_index::vector::v3::shuffler::memory::stream_ranges_bounded(
+                reader.clone(),
+                schema,
+                partition.ranges.to_vec(),
+                row_bytes,
+                Some(BUCKET_BUFFER_ROWS as u32),
+                lance_core::memory::cgroup_memory_limit_bytes(),
+                budget,
+            )?,
+        ))
+    }
+
     fn partition_size(&self, partition_id: usize) -> Result<usize> {
         Ok(self.partition(partition_id)?.num_rows)
     }
@@ -2231,5 +2259,111 @@ mod tests {
             max_batch_rows <= expected_cap,
             "PartitionArtifactShuffleReader emitted {max_batch_rows} rows, exceeding cap {expected_cap}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_partition_artifact_read_partition_bounded_parity() {
+        use datafusion::execution::memory_pool::MemoryPool;
+        use lance_index::vector::v3::shuffler::memory::{BoundedReadBudget, MemoryPoolBroker};
+
+        use crate::index::vector::builder::memory_pool::NoGrowMemoryPool;
+
+        let code_width = 64usize;
+        let num_rows = 2_000usize;
+        let artifact = tempfile::tempdir().unwrap();
+        let uri = artifact.path().to_str().unwrap();
+        let mut builder = PartitionArtifactBuilder::try_new(uri, 2, code_width, None)
+            .await
+            .unwrap();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(PART_ID_COLUMN, DataType::UInt32, false),
+            Field::new(
+                PQ_CODE_COLUMN,
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::UInt8, true)),
+                    code_width as i32,
+                ),
+                true,
+            ),
+        ]));
+        let row_ids = UInt64Array::from_iter_values(0..num_rows as u64);
+        let part_ids = UInt32Array::from_iter_values((0..num_rows).map(|r| (r % 2) as u32));
+        let codes = FixedSizeListArray::try_new_from_values(
+            UInt8Array::from_iter_values((0..(num_rows * code_width)).map(|i| (i % 251) as u8)),
+            code_width as i32,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(row_ids), Arc::new(part_ids), Arc::new(codes)],
+        )
+        .unwrap();
+        builder.append_batch(&batch).await.unwrap();
+        builder.finish("metadata.json", None).await.unwrap();
+
+        let reader = PartitionArtifactShuffleReader::try_open(
+            Arc::new(lance_io::storage::StorageRegistry::default()),
+            uri,
+            None,
+            2,
+            code_width as i32,
+        )
+        .await
+        .unwrap();
+
+        let pool = NoGrowMemoryPool::new(16 * 1024);
+        let pool_dyn: Arc<dyn MemoryPool> = pool.clone();
+        let broker = MemoryPoolBroker::new(Arc::clone(&pool_dyn), "test_artifact_bounded");
+
+        for pid in 0..2 {
+            let expected: Vec<RecordBatch> = reader
+                .read_partition(pid)
+                .await
+                .unwrap()
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let expected_ids: Vec<u64> = expected
+                .iter()
+                .flat_map(|b| {
+                    b[ROW_ID]
+                        .as_primitive::<UInt64Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            for budget in [
+                BoundedReadBudget::Dynamic {
+                    broker: Arc::clone(&broker),
+                },
+                BoundedReadBudget::PreReserved { budget_bytes: 8192 },
+            ] {
+                let actual: Vec<RecordBatch> = reader
+                    .read_partition_bounded(pid, budget)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let actual_ids: Vec<u64> = actual
+                    .iter()
+                    .flat_map(|b| {
+                        b[ROW_ID]
+                            .as_primitive::<UInt64Type>()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect();
+                assert_eq!(actual_ids, expected_ids, "partition {pid}");
+            }
+        }
+        assert!(pool.peak_reserved() <= 16 * 1024);
+        drop(broker);
+        assert_eq!(pool.reserved(), 0);
     }
 }

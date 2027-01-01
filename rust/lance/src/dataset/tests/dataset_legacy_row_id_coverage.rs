@@ -312,7 +312,11 @@ async fn test_spark_merge_into_btree_v0_pre_and_post_compaction() {
 
     // Healthy unmutated v0: zero suspect fragments, stays metadata-only.
     let raw_idx = dataset.load_indices_by_name("k_idx").await.unwrap();
-    assert!(!legacy_row_id_has_suspect_fragments(&dataset, &raw_idx[0]));
+    assert!(
+        !legacy_row_id_has_suspect_fragments(&dataset, &raw_idx[0])
+            .await
+            .unwrap()
+    );
 
     // Simulate Spark 0.8.0 MERGE INTO: delete 10 rows and append 10 replacement
     // rows with k = 3 (so 10/200 = 5% stale after compaction), then falsely

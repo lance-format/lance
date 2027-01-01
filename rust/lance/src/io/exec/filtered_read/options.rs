@@ -439,6 +439,30 @@ impl FilteredReadOptions {
             .fragments
             .clone()
             .unwrap_or_else(|| dataset.fragments().clone());
+        self.retain_selected_fragments(fragments)
+    }
+
+    /// [`Self::selected_fragments`], loading the fragments if the options name none.
+    pub(crate) async fn load_selected_fragments(
+        &self,
+        dataset: &Dataset,
+    ) -> crate::Result<Arc<Vec<Fragment>>> {
+        let fragments = self.load_fragments(dataset).await?;
+        Ok(self.retain_selected_fragments(fragments))
+    }
+
+    /// The fragments these options name, or every fragment of `dataset`.
+    pub(super) async fn load_fragments(
+        &self,
+        dataset: &Dataset,
+    ) -> crate::Result<Arc<Vec<Fragment>>> {
+        match &self.fragments {
+            Some(fragments) => Ok(fragments.clone()),
+            None => dataset.load_all_fragments().await,
+        }
+    }
+
+    fn retain_selected_fragments(&self, fragments: Arc<Vec<Fragment>>) -> Arc<Vec<Fragment>> {
         match &self.physical_row_addr_prefilter {
             Some(rows) => Arc::new(
                 fragments
@@ -461,16 +485,20 @@ impl FilteredReadOptions {
     }
 
     /// The filter of every selected fragment when no index answers a part of it.
-    pub(super) fn filters_without_index(&self, dataset: &Dataset) -> HashMap<u32, Arc<Expr>> {
-        self.full_filter
-            .as_ref()
-            .map_or_else(HashMap::new, |filter| {
-                let filter = Arc::new(filter.clone());
-                self.selected_fragments(dataset)
-                    .iter()
-                    .map(|fragment| (fragment.id as u32, filter.clone()))
-                    .collect()
-            })
+    pub(super) async fn filters_without_index(
+        &self,
+        dataset: &Dataset,
+    ) -> crate::Result<HashMap<u32, Arc<Expr>>> {
+        let Some(filter) = &self.full_filter else {
+            return Ok(HashMap::new());
+        };
+        let filter = Arc::new(filter.clone());
+        Ok(self
+            .load_selected_fragments(dataset)
+            .await?
+            .iter()
+            .map(|fragment| (fragment.id as u32, filter.clone()))
+            .collect())
     }
 
     /// Specify the fragments to read.

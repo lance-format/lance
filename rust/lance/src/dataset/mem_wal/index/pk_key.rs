@@ -111,7 +111,7 @@ fn estimate_single_column_pk_key_bytes(col: &dyn Array) -> usize {
 }
 
 /// Worst-case encoded byte length for row `row` of `col` in [`encode_value`].
-fn encoded_value_upper_bound(col: &dyn Array, row: usize) -> usize {
+pub fn encoded_value_upper_bound(col: &dyn Array, row: usize) -> usize {
     use arrow_array::cast::AsArray;
     if col.is_null(row) {
         return 1;
@@ -304,12 +304,53 @@ fn encode_value(out: &mut Vec<u8>, value: &ScalarValue) -> Result<()> {
     Ok(())
 }
 
+/// Exact encoded byte length of one non-null byte slice in [`encode_bytes`].
+#[inline]
+fn encoded_bytes_len(bytes: &[u8]) -> usize {
+    let zero_count = bytes.iter().filter(|&&b| b == 0x00).count();
+    1usize
+        .saturating_add(bytes.len())
+        .saturating_add(zero_count)
+        .saturating_add(2)
+}
+
+/// Exact encoded byte length of a single [`ScalarValue`] in [`encode_value`].
+fn encoded_value_len(value: &ScalarValue) -> usize {
+    if value.is_null() {
+        return 1;
+    }
+    match value {
+        ScalarValue::Int8(Some(_))
+        | ScalarValue::Int16(Some(_))
+        | ScalarValue::Int32(Some(_))
+        | ScalarValue::Int64(Some(_))
+        | ScalarValue::Date32(Some(_))
+        | ScalarValue::Date64(Some(_))
+        | ScalarValue::UInt8(Some(_))
+        | ScalarValue::UInt16(Some(_))
+        | ScalarValue::UInt32(Some(_))
+        | ScalarValue::UInt64(Some(_)) => 9,
+        ScalarValue::Boolean(Some(_)) => 2,
+        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
+            encoded_bytes_len(s.as_bytes())
+        }
+        ScalarValue::Binary(Some(b))
+        | ScalarValue::LargeBinary(Some(b))
+        | ScalarValue::FixedSizeBinary(_, Some(b)) => encoded_bytes_len(b),
+        _ => 0,
+    }
+}
+
 /// Encode a PK tuple (values in PK column order) to one order-preserving key.
 pub fn encode_pk_tuple(values: &[ScalarValue]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(values.len() * 9);
+    let exact_len = values.iter().fold(0usize, |acc, value| {
+        acc.saturating_add(encoded_value_len(value))
+    });
+    let mut out = Vec::with_capacity(exact_len);
     for value in values {
         encode_value(&mut out, value)?;
     }
+    debug_assert_eq!(out.len(), exact_len);
     Ok(out)
 }
 
@@ -500,5 +541,19 @@ mod tests {
             key.len(),
             key.capacity()
         );
+    }
+
+    #[test]
+    fn encode_pk_tuple_allocates_exact_capacity() {
+        let embedded_zeros = format!("prefix\0{}\0suffix", "x".repeat(4096));
+        let values = vec![
+            ScalarValue::Int64(Some(-42)),
+            ScalarValue::Boolean(Some(true)),
+            ScalarValue::Utf8(None),
+            ScalarValue::Utf8(Some(embedded_zeros)),
+            ScalarValue::Binary(Some(vec![0x00, 0x01, 0x00, 0xff])),
+        ];
+        let encoded = encode_pk_tuple(&values).unwrap();
+        assert_eq!(encoded.capacity(), encoded.len());
     }
 }

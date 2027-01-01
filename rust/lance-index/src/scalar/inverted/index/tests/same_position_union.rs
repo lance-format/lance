@@ -573,6 +573,7 @@ async fn test_compressed_same_position_group_reserves_members_and_weights(
     let pool: Arc<dyn MemoryPool> = recording.clone();
     let LoadedPostings {
         postings,
+        postings_memory,
         grouped_expansions,
         ..
     } = load(&pool).await.unwrap();
@@ -581,22 +582,26 @@ async fn test_compressed_same_position_group_reserves_members_and_weights(
     assert_eq!(grouped_expansions[0].query_weights.len(), NUM_ALTERNATIVES);
     // Each member and `beta` hold their block buffers and token, the group
     // its token, the slice of its members and the boxed state of their split
-    // (three lists of member indices, one entry per member each), and the
-    // rescore an `Arc<[f32]>` of the members' query weights.
+    // (three lists of member indices, one entry per member each), the outer
+    // `Vec<PostingIterator>` backing, and the rescore an `Arc<[f32]>` of the
+    // members' query weights.
     let block_bytes = 2 * params.posting_block_size() * size_of::<u32>();
     let token_bytes = (NUM_ALTERNATIVES + 1) * "baaa".len() + "beta".len();
     let split_bytes = size_of::<MemberSplit>()
         + NUM_ALTERNATIVES * (2 * size_of::<usize>() + size_of::<(f32, usize)>());
     let weight_bytes = 2 * size_of::<usize>() + NUM_ALTERNATIVES * size_of::<f32>();
+    let outer_postings_bytes = postings.capacity() * size_of::<PostingIterator>();
     assert_eq!(
         pool.reserved(),
         (NUM_ALTERNATIVES + 1) * block_bytes
             + token_bytes
             + NUM_ALTERNATIVES * size_of::<PostingIterator>()
+            + outer_postings_bytes
             + split_bytes
             + weight_bytes
     );
     drop(postings);
+    drop(postings_memory);
     assert_eq!(pool.reserved(), weight_bytes);
     drop(grouped_expansions);
     assert_eq!(pool.reserved(), 0);

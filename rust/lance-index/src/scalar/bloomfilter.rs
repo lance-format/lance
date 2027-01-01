@@ -10,8 +10,9 @@
 use crate::pb;
 use crate::scalar::expression::{BloomFilterQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
-    BasicTrainer, ScalarIndexCacheKey, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
-    TrainingOrdering, TrainingRequest, single_flight_store_bound_open_with_snapshot,
+    BasicTrainer, ScalarIndexCacheKey, ScalarIndexLoad, ScalarIndexPlugin,
+    StoreBoundScalarIndexCacheEntry, TrainingCriteria, TrainingOrdering, TrainingRequest,
+    single_flight_store_bound_open_with_snapshot,
 };
 use crate::scalar::{
     BloomFilterQuery, BuiltinIndexType, CreatedIndex, IndexFile, ScalarIndexParams, UpdateCriteria,
@@ -276,18 +277,25 @@ impl BloomFilterIndex {
     }
 
     fn cache_snapshot_state(&self) -> Option<Self> {
-        // Lazy handles own no open IndexReaders; snapping off request-bound
-        // remappers lets the cache keep only a weak live handle so each
-        // subsequent request rebinds deferred I/O to its own scheduler/store.
-        self.lazy.as_ref()?;
+        // Snap off request-bound remappers and the request store so cached
+        // Bloom snapshots never retain a request scheduler or caller metadata
+        // cache across queries.
         Some(Self {
-            zones: Vec::new(),
+            zones: if self.lazy.is_some() {
+                Vec::new()
+            } else {
+                self.zones.clone()
+            },
             number_of_items: self.number_of_items,
             probability: self.probability,
-            null_rows: None,
+            null_rows: if self.lazy.is_some() {
+                None
+            } else {
+                self.null_rows.clone()
+            },
             frag_reuse_index: None,
             batch_remapper: None,
-            lazy: self.lazy.clone(),
+            lazy: self.lazy.as_ref().map(|lazy| Box::new(lazy.detach_store())),
         })
     }
 
@@ -847,18 +855,46 @@ impl ScalarIndex for BloomFilterIndex {
     }
 }
 
-fn remap_zone(
-    zone: &BloomFilterStatistics,
+/// Upper bound on extra Bloom filter summary bytes cloned when a synchronous
+/// fragment-reuse remapper splits source zones into multiple destination runs.
+/// Matches `zone_repair`'s `MAX_NEW_SUMMARY_BYTES` (128 MiB) so a coarse filter
+/// split across many destination fragments or discontiguous runs cannot explode
+/// working memory before serialization.
+const MAX_REMAPPED_BLOOMFILTER_EXPANSION_BYTES: usize = 128 * 1024 * 1024;
+/// Per-zone fixed bookkeeping bytes (bounds + flags), matching `zone_repair`.
+const BLOOMFILTER_ZONE_FIXED_BYTES: usize = 29;
+
+enum ZoneFilter<'a> {
+    Owned(Sbbf),
+    Borrowed(&'a Sbbf),
+}
+
+impl ZoneFilter<'_> {
+    fn size_bytes(&self) -> usize {
+        match self {
+            Self::Owned(filter) => filter.size_bytes(),
+            Self::Borrowed(filter) => filter.size_bytes(),
+        }
+    }
+}
+
+fn collect_remapped_runs(
+    bound: &ZoneBound,
     remapper: &dyn RowIdRemapper,
-) -> Vec<BloomFilterStatistics> {
-    let zone_start = (zone.bound.fragment_id << 32).saturating_add(zone.bound.start);
-    let mut remapped = (0..zone.bound.length as u64)
+    fragment_filter: &RoaringBitmap,
+) -> Vec<(u64, u64)> {
+    let zone_start = (bound.fragment_id << 32).saturating_add(bound.start);
+    let mut remapped = (0..bound.length as u64)
         .filter_map(|offset| remapper.remap_row_id(zone_start.saturating_add(offset)))
+        .filter(|row_id| {
+            u32::try_from(row_id >> 32)
+                .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
+        })
         .collect::<Vec<_>>();
     remapped.sort_unstable();
     remapped.dedup();
 
-    let mut zones = Vec::new();
+    let mut runs = Vec::new();
     let mut run_start = None;
     let mut previous = 0u64;
     for row_id in remapped {
@@ -866,31 +902,97 @@ fn remap_zone(
             run_start = Some(row_id);
         } else if row_id != previous.saturating_add(1) || row_id >> 32 != previous >> 32 {
             let start = run_start.take().unwrap();
-            zones.push(BloomFilterStatistics {
-                bound: ZoneBound {
-                    fragment_id: start >> 32,
-                    start: start & u64::from(u32::MAX),
-                    length: (previous - start + 1) as usize,
-                },
-                has_null: zone.has_null,
-                bloom_filter: zone.bloom_filter.clone(),
-            });
+            runs.push((start, previous));
             run_start = Some(row_id);
         }
         previous = row_id;
     }
     if let Some(start) = run_start {
-        zones.push(BloomFilterStatistics {
+        runs.push((start, previous));
+    }
+    runs
+}
+
+struct RemapZoneSource<'a> {
+    bound: &'a ZoneBound,
+    has_null: bool,
+    filter: ZoneFilter<'a>,
+}
+
+struct RemapExpansionBudget {
+    used_bytes: usize,
+    max_bytes: usize,
+}
+
+impl RemapExpansionBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            used_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn charge(&mut self, bound: &ZoneBound, runs: usize, zone_bytes: usize) -> Result<()> {
+        let added_bytes = runs.saturating_sub(1).saturating_mul(zone_bytes);
+        let next = self.used_bytes.saturating_add(added_bytes);
+        if next > self.max_bytes {
+            return Err(Error::not_supported(format!(
+                "remapping BloomFilter zone (fragment_id={}, start={}, length={}) into {} runs \
+                 exceeds expansion budget ({} > {} bytes)",
+                bound.fragment_id, bound.start, bound.length, runs, next, self.max_bytes,
+            )));
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
+}
+
+fn remap_zone_into(
+    source: RemapZoneSource<'_>,
+    remapper: &dyn RowIdRemapper,
+    fragment_filter: &RoaringBitmap,
+    budget: &mut RemapExpansionBudget,
+    out: &mut Vec<BloomFilterStatistics>,
+) -> Result<()> {
+    let RemapZoneSource {
+        bound,
+        has_null,
+        filter,
+    } = source;
+    let runs = collect_remapped_runs(bound, remapper, fragment_filter);
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let zone_bytes = filter
+        .size_bytes()
+        .saturating_add(BLOOMFILTER_ZONE_FIXED_BYTES);
+    budget.charge(bound, runs.len(), zone_bytes)?;
+    let last_idx = runs.len() - 1;
+    let mut filter = Some(filter);
+    out.reserve(runs.len());
+    for (idx, (start, end)) in runs.into_iter().enumerate() {
+        let bloom_filter = if idx == last_idx {
+            match filter.take().expect("filter available for final run") {
+                ZoneFilter::Owned(sbbf) => sbbf,
+                ZoneFilter::Borrowed(sbbf) => sbbf.clone(),
+            }
+        } else {
+            match filter.as_ref().expect("filter available for run") {
+                ZoneFilter::Owned(sbbf) => sbbf.clone(),
+                ZoneFilter::Borrowed(sbbf) => (*sbbf).clone(),
+            }
+        };
+        out.push(BloomFilterStatistics {
             bound: ZoneBound {
                 fragment_id: start >> 32,
                 start: start & u64::from(u32::MAX),
-                length: (previous - start + 1) as usize,
+                length: (end - start + 1) as usize,
             },
-            has_null: zone.has_null,
-            bloom_filter: zone.bloom_filter.clone(),
+            has_null,
+            bloom_filter,
         });
     }
-    zones
+    Ok(())
 }
 
 /// What a stored BloomFilter index file records about itself.
@@ -1101,6 +1203,7 @@ async fn merge_bloomfilter_segments(
     let mut blocks = Vec::new();
     let mut merged_null_rows = RowAddrTreeMap::new();
     let mut has_missing_null_bitmap = false;
+    let mut expansion_budget = RemapExpansionBudget::new(MAX_REMAPPED_BLOOMFILTER_EXPANSION_BYTES);
     for (source, fragment_filter) in source_indices {
         let needs_remapper_check = source.batch_remapper.is_some();
         if !needs_remapper_check && fragment_filter.is_empty() {
@@ -1151,15 +1254,19 @@ async fn merge_bloomfilter_segments(
         match data {
             MaintenanceData::Owned { zones, null_rows } => {
                 if let Some(remapper) = source.frag_reuse_index.as_deref() {
-                    blocks.extend(
-                        zones
-                            .iter()
-                            .flat_map(|block| remap_zone(block, remapper))
-                            .filter(|block| {
-                                u32::try_from(block.bound.fragment_id)
-                                    .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
-                            }),
-                    );
+                    for block in zones {
+                        remap_zone_into(
+                            RemapZoneSource {
+                                bound: &block.bound,
+                                has_null: block.has_null,
+                                filter: ZoneFilter::Owned(block.bloom_filter),
+                            },
+                            remapper,
+                            fragment_filter,
+                            &mut expansion_budget,
+                            &mut blocks,
+                        )?;
+                    }
                 } else {
                     blocks.extend(zones.into_iter().filter(|block| {
                         u32::try_from(block.bound.fragment_id)
@@ -1181,16 +1288,31 @@ async fn merge_bloomfilter_segments(
                 }
             }
             MaintenanceData::Borrowed { zones, null_rows } => {
-                let source_zones = zones.iter().flat_map(|block| {
-                    source.frag_reuse_index.as_deref().map_or_else(
-                        || vec![block.clone()],
-                        |remapper| remap_zone(block, remapper),
-                    )
-                });
-                blocks.extend(source_zones.filter(|block| {
-                    u32::try_from(block.bound.fragment_id)
-                        .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
-                }));
+                if let Some(remapper) = source.frag_reuse_index.as_deref() {
+                    for block in zones {
+                        remap_zone_into(
+                            RemapZoneSource {
+                                bound: &block.bound,
+                                has_null: block.has_null,
+                                filter: ZoneFilter::Borrowed(&block.bloom_filter),
+                            },
+                            remapper,
+                            fragment_filter,
+                            &mut expansion_budget,
+                            &mut blocks,
+                        )?;
+                    }
+                } else {
+                    blocks.extend(
+                        zones
+                            .iter()
+                            .filter(|block| {
+                                u32::try_from(block.bound.fragment_id)
+                                    .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
+                            })
+                            .cloned(),
+                    );
+                }
                 match null_rows {
                     Some(null_rows) => {
                         let mut filtered = source.frag_reuse_index.as_deref().map_or_else(
@@ -2302,6 +2424,27 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
             |index| self.cache_snapshot(index),
         )
         .await
+    }
+
+    async fn put_in_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        cache: &LanceCache,
+        index: Arc<dyn ScalarIndex>,
+    ) -> Result<()> {
+        let snapshot = self.cache_snapshot(index.as_ref())?;
+        cache
+            .insert_unsized_with_key(
+                &ScalarIndexCacheKey,
+                Arc::new(StoreBoundScalarIndexCacheEntry::with_snapshot(
+                    index_store,
+                    index,
+                    snapshot,
+                    cache,
+                )),
+            )
+            .await;
+        Ok(())
     }
 
     fn cache_snapshot(&self, index: &dyn ScalarIndex) -> Result<Option<Arc<dyn ScalarIndex>>> {
@@ -5125,5 +5268,98 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(null_tracker.in_flight(), 0);
+    }
+
+    #[test]
+    fn test_remap_zone_into_bounds_expansion_and_filters_early() {
+        #[derive(Debug)]
+        struct MapRemapper(HashMap<u64, u64>);
+        impl super::RowIdRemapper for MapRemapper {
+            fn remap_row_id(&self, row_id: u64) -> Option<u64> {
+                self.0.get(&row_id).copied()
+            }
+            fn remap_row_addrs_tree_map(&self, rows: &RowAddrTreeMap) -> RowAddrTreeMap {
+                rows.clone()
+            }
+            fn remap_row_ids_roaring_tree_map(
+                &self,
+                rows: &roaring::RoaringTreemap,
+            ) -> roaring::RoaringTreemap {
+                rows.clone()
+            }
+            fn remap_row_ids_record_batch(
+                &self,
+                batch: RecordBatch,
+                _col_idx: usize,
+            ) -> lance_core::Result<RecordBatch> {
+                Ok(batch)
+            }
+        }
+
+        let mut sbbf = super::SbbfBuilder::new()
+            .expected_items(8192)
+            .false_positive_probability(0.001)
+            .build()
+            .unwrap();
+        sbbf.insert(&42i32);
+        let zone_bytes = sbbf.size_bytes() + super::BLOOMFILTER_ZONE_FIXED_BYTES;
+        let bound = ZoneBound {
+            fragment_id: 0,
+            start: 0,
+            length: 8,
+        };
+
+        // Map the 8 rows into 4 discontiguous runs in fragment 1 (rows 0, 10, 20, 30)
+        // and 4 discontiguous runs in excluded fragment 2 (rows 0, 10, 20, 30).
+        let mut mapping = HashMap::new();
+        for i in 0..4u64 {
+            mapping.insert(i, (1u64 << 32) | (i * 10));
+            mapping.insert(4 + i, (2u64 << 32) | (i * 10));
+        }
+        let remapper = MapRemapper(mapping);
+        let keep_frag1 = RoaringBitmap::from_iter([1]);
+
+        // Budget for 2 extra runs fails before cloning any block for 4 kept runs.
+        let mut tight_budget = super::RemapExpansionBudget::new(2 * zone_bytes);
+        let mut out = Vec::new();
+        let err = super::remap_zone_into(
+            super::RemapZoneSource {
+                bound: &bound,
+                has_null: true,
+                filter: super::ZoneFilter::Borrowed(&sbbf),
+            },
+            &remapper,
+            &keep_frag1,
+            &mut tight_budget,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. }),
+            "expected NotSupported on expansion overflow, got: {err}"
+        );
+        assert!(out.is_empty(), "must fail before pushing any cloned blocks");
+        assert_eq!(tight_budget.used_bytes, 0);
+
+        // Budget for exactly 3 extra runs succeeds because excluded fragment 2's
+        // runs are dropped before counting expansion bytes.
+        let mut exact_budget = super::RemapExpansionBudget::new(3 * zone_bytes);
+        super::remap_zone_into(
+            super::RemapZoneSource {
+                bound: &bound,
+                has_null: true,
+                filter: super::ZoneFilter::Owned(sbbf),
+            },
+            &remapper,
+            &keep_frag1,
+            &mut exact_budget,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 4);
+        assert_eq!(exact_budget.used_bytes, 3 * zone_bytes);
+        assert!(out.iter().all(|block| {
+            block.bound.fragment_id == 1 && block.has_null && block.bloom_filter.check(&42i32)
+        }));
     }
 }

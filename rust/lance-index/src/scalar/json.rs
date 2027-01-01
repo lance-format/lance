@@ -6,6 +6,7 @@ use lance_index_core::remapping::{
     BatchRowIdRemapper, RowAddrTranslator, check_batch_remapping_entry,
 };
 use std::{
+    collections::VecDeque,
     mem,
     ops::Bound,
     sync::{Arc, Mutex},
@@ -18,10 +19,12 @@ use datafusion_common::{
     config::ConfigOptions,
     tree_node::{Transformed, TreeNode},
 };
+#[cfg(test)]
+use datafusion_execution::disk_manager::DiskManagerBuilder;
+#[cfg(test)]
+use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 use datafusion_execution::{
-    SendableRecordBatchStream, TaskContext,
-    disk_manager::DiskManagerBuilder,
-    runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
+    SendableRecordBatchStream, TaskContext, memory_pool::MemoryPool, runtime_env::RuntimeEnv,
 };
 use datafusion_expr::{Expr, Operator, ScalarUDF, expr::ScalarFunction};
 use datafusion_physical_expr::{
@@ -40,7 +43,8 @@ use lance_arrow::json::{JsonEncoding, JsonValues, json_field};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_datafusion_exec::exec::{
-    HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec, execute_plan,
+    HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec, execute_plan, execute_plan_with_pool,
+    resolve_scalar_pool_bytes,
 };
 use lance_datafusion_exec::udf::json::{
     JsonbType, json_extract_udf, json_get_bool_udf, json_get_float_udf, json_get_int_udf,
@@ -66,7 +70,14 @@ use crate::{
     scalar::{
         AnyQuery, BloomFilterQuery, CreatedIndex, IndexStore, RowIdRemapper, SargableQuery,
         ScalarIndex, ScalarIndexParams, SearchOptions, SearchResult, TextQuery, UpdateCriteria,
+        bitmap::BitmapIndex,
+        btree::BTreeIndex,
         expression::{IndexedExpression, ScalarIndexExpr, ScalarIndexSearch, ScalarQueryParser},
+        label_list::LabelListIndex,
+        memory_pool::{
+            ScalarBuildReservation, ScalarMemoryStats, default_scalar_memory_pool,
+            pool_limit_bytes, runtime_env_with_memory_pool,
+        },
         registry::{
             BasicTrainer, QueryDomain, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
             TrainingOrdering, TrainingRequest, VALUE_COLUMN_NAME,
@@ -414,6 +425,16 @@ impl JsonIndex {
         &self,
         new_data: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
+        self.prepare_update_data_with_memory_pool(new_data, None)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn prepare_update_data_with_memory_pool(
+        &self,
+        new_data: SendableRecordBatchStream,
+        memory_pool: Option<Arc<dyn MemoryPool>>,
+    ) -> Result<SendableRecordBatchStream> {
         let target_criteria = self.target_index.update_criteria().data_criteria;
         let target_type = self.resolve_target_data_type()?.map(DataType::from).ok_or_else(|| {
             Error::not_supported(format!(
@@ -426,7 +447,7 @@ impl JsonIndex {
         let new_data =
             JsonIndexPlugin::convert_stream_by_type(new_data, target_type, self.path.clone())?;
         let new_data = if target_criteria.ordering == TrainingOrdering::Values {
-            JsonIndexPlugin::sort_stream_by_value(new_data).await?
+            JsonIndexPlugin::sort_stream_by_value_with_pool(new_data, memory_pool).await?
         } else {
             new_data
         };
@@ -524,11 +545,46 @@ impl ScalarIndex for JsonIndex {
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("JSON update")?;
-        let new_data = self.prepare_update_data(new_data).await?;
-        let target_created = self
-            .target_index
-            .update(new_data, dest_store, old_data_filter)
+        let pool = default_scalar_memory_pool();
+        let new_data = self
+            .prepare_update_data_with_memory_pool(new_data, Some(Arc::clone(&pool)))
             .await?;
+        let target_created = if let Some(btree) =
+            self.target_index.as_any().downcast_ref::<BTreeIndex>()
+        {
+            BTreeIndex::merge_segments_with_memory_pool(
+                &[Arc::new(btree.clone())],
+                new_data,
+                dest_store,
+                &[old_data_filter],
+                pool,
+            )
+            .await?
+        } else if let Some(bitmap) = self.target_index.as_any().downcast_ref::<BitmapIndex>() {
+            BitmapIndex::merge_segments_with_memory_pool(
+                &[Arc::new(bitmap.clone())],
+                new_data,
+                dest_store,
+                &[old_data_filter],
+                pool,
+            )
+            .await?
+        } else if let Some(label_list) = self.target_index.as_any().downcast_ref::<LabelListIndex>()
+        {
+            LabelListIndex::merge_segments_with_memory_pool(
+                &[label_list],
+                Some(new_data),
+                dest_store,
+                &[old_data_filter],
+                &crate::progress::NoopIndexBuildProgress,
+                pool,
+            )
+            .await?
+        } else {
+            self.target_index
+                .update(new_data, dest_store, old_data_filter)
+                .await?
+        };
         self.wrap_target(target_created)
     }
 
@@ -1146,6 +1202,7 @@ pub struct JsonTrainingRequest {
     parameters: JsonIndexParameters,
     target_request: Box<dyn TrainingRequest>,
     criteria: TrainingCriteria,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
 }
 
 fn json_scan_criteria(target_criteria: &TrainingCriteria) -> TrainingCriteria {
@@ -1165,6 +1222,7 @@ impl JsonTrainingRequest {
             parameters,
             target_request,
             criteria,
+            memory_pool: None,
         }
     }
 }
@@ -1176,6 +1234,11 @@ impl TrainingRequest for JsonTrainingRequest {
 
     fn criteria(&self) -> &TrainingCriteria {
         &self.criteria
+    }
+
+    fn set_memory_pool(&mut self, pool: Arc<dyn MemoryPool>) {
+        self.target_request.set_memory_pool(Arc::clone(&pool));
+        self.memory_pool = Some(pool);
     }
 }
 
@@ -1311,12 +1374,26 @@ impl JsonIndexPlugin {
         memory_limit: usize,
         runtime: Arc<RuntimeEnv>,
     ) -> Result<(SendableRecordBatchStream, DataType)> {
+        fn batch_mem_bytes(batch: &RecordBatch) -> usize {
+            batch
+                .get_array_memory_size()
+                .saturating_add(mem::size_of::<RecordBatch>())
+                .saturating_add(mem::size_of_val(batch.columns()))
+        }
+
         let schema = stream.schema();
         let mut stream = stream.fuse();
+        let memory_pool = Arc::clone(&runtime.memory_pool);
         let metrics = ExecutionPlanMetricsSet::new();
         let spill_manager =
             SpillManager::new(runtime, SpillMetrics::new(&metrics, 0), schema.clone());
-        let mut buffered_batches = Vec::new();
+        let stats = Arc::new(ScalarMemoryStats::default());
+        let mut reservation = ScalarBuildReservation::new(
+            Arc::clone(&memory_pool),
+            "JsonTypeInference",
+            Arc::clone(&stats),
+        );
+        let mut buffered_batches: VecDeque<(RecordBatch, usize)> = VecDeque::new();
         let mut buffered_bytes = 0usize;
         let mut spill_file = None;
 
@@ -1328,46 +1405,127 @@ impl JsonIndexPlugin {
                 break (Some(batch), data_type);
             }
 
-            if spill_file.is_none() {
-                buffered_bytes = buffered_bytes
-                    .saturating_add(batch.get_array_memory_size())
-                    .saturating_add(mem::size_of::<RecordBatch>())
-                    .saturating_add(mem::size_of_val(batch.columns()));
-                if buffered_bytes <= memory_limit {
-                    buffered_batches.push(batch);
-                    continue;
-                }
+            let batch_bytes = batch_mem_bytes(&batch);
+            if spill_file.is_none()
+                && buffered_bytes.saturating_add(batch_bytes) <= memory_limit
+                && reservation.try_grow(batch_bytes).is_ok()
+            {
+                buffered_bytes = buffered_bytes.saturating_add(batch_bytes);
+                buffered_batches.push_back((batch, batch_bytes));
+                continue;
             }
 
             let manager = spill_manager.clone();
             let file = spill_file.take();
             let buffered = mem::take(&mut buffered_batches);
-            // The blocking task owns the file until the write completes, even on cancellation.
+            let spill_guard = if buffered_bytes > 0 {
+                buffered_bytes = 0;
+                Some(mem::replace(
+                    &mut reservation,
+                    ScalarBuildReservation::new(
+                        Arc::clone(&memory_pool),
+                        "JsonTypeInference",
+                        Arc::clone(&stats),
+                    ),
+                ))
+            } else {
+                None
+            };
+            // Move the reservation guard into `spawn_blocking` so it stays held
+            // until every buffered batch and `batch` are written and dropped,
+            // even if the async caller is cancelled mid-spill.
             spill_file = Some(
                 tokio::task::spawn_blocking(move || {
+                    let _spill_guard = spill_guard;
                     let mut file = match file {
                         Some(file) => file,
                         None => manager.create_in_progress_file("JSON index type inference")?,
                     };
-                    for batch in buffered.into_iter().chain(std::iter::once(batch)) {
-                        file.append_batch(&batch)?;
+                    for (buffered_batch, _) in buffered {
+                        file.append_batch(&buffered_batch)?;
                     }
+                    file.append_batch(&batch)?;
+                    drop(batch);
                     Ok::<_, DataFusionError>(file)
                 })
                 .await??,
             );
         };
 
-        let prefix: BoxStream<'static, _> = if let Some(mut file) = spill_file {
+        let mut spilled_prefix_file = spill_file;
+        if let Some(batch) = typed_batch {
+            if let Some(file) = spilled_prefix_file.take() {
+                // Append `typed_batch` as the final spilled batch so the
+                // in-memory prefix reservation stays at 0 during replay.
+                spilled_prefix_file = Some(
+                    tokio::task::spawn_blocking(move || {
+                        let mut file = file;
+                        file.append_batch(&batch)?;
+                        drop(batch);
+                        Ok::<_, DataFusionError>(file)
+                    })
+                    .await??,
+                );
+            } else {
+                let batch_bytes = batch_mem_bytes(&batch);
+                if buffered_bytes.saturating_add(batch_bytes) <= memory_limit
+                    && reservation.try_grow(batch_bytes).is_ok()
+                {
+                    buffered_batches.push_back((batch, batch_bytes));
+                } else {
+                    // Spill buffered prefix (if any) together with `typed_batch`
+                    // so even a wide first matching batch (empty prefix) is
+                    // never retained unreserved in the replay stream.
+                    let manager = spill_manager.clone();
+                    let buffered = mem::take(&mut buffered_batches);
+                    let spill_guard = if reservation.size() > 0 {
+                        Some(mem::replace(
+                            &mut reservation,
+                            ScalarBuildReservation::new(
+                                Arc::clone(&memory_pool),
+                                "JsonTypeInference",
+                                Arc::clone(&stats),
+                            ),
+                        ))
+                    } else {
+                        None
+                    };
+                    spilled_prefix_file = Some(
+                        tokio::task::spawn_blocking(move || {
+                            let _spill_guard = spill_guard;
+                            let mut file =
+                                manager.create_in_progress_file("JSON index type inference")?;
+                            for (buffered_batch, _) in buffered {
+                                file.append_batch(&buffered_batch)?;
+                            }
+                            file.append_batch(&batch)?;
+                            drop(batch);
+                            Ok::<_, DataFusionError>(file)
+                        })
+                        .await??,
+                    );
+                }
+            }
+        }
+
+        let prefix: BoxStream<'static, _> = if let Some(mut file) = spilled_prefix_file {
+            drop(reservation);
             let file = tokio::task::spawn_blocking(move || file.finish())
                 .await??
                 .ok_or_else(|| Error::internal("JSON inference spill contained no batches"))?;
             spill_manager.read_spill_as_stream_unbuffered(file, None)?
         } else {
-            futures::stream::iter(buffered_batches.into_iter().map(Ok)).boxed()
+            futures::stream::unfold(
+                (buffered_batches, reservation),
+                |(mut batches, mut reservation)| async move {
+                    let (batch, bytes) = batches.pop_front()?;
+                    reservation.shrink(bytes);
+                    Some((Ok(batch), (batches, reservation)))
+                },
+            )
+            .boxed()
         };
-        let typed = futures::stream::iter(typed_batch.into_iter().map(Ok));
-        let replay = prefix.chain(typed).chain(stream);
+        let replay = prefix.chain(stream);
         Ok((
             Box::pin(RecordBatchStreamAdapter::new(schema, replay)),
             inferred_type,
@@ -1626,15 +1784,26 @@ impl JsonIndexPlugin {
     /// as the only sort in the JSON training path: `JsonTrainingRequest` requests
     /// unordered input from the scanner, since the scanner can only sort on the raw
     /// JSON column, not on the value at `path`.
-    async fn sort_stream_by_value(
+    async fn sort_stream_by_value_with_pool(
         data: SendableRecordBatchStream,
+        memory_pool: Option<Arc<dyn MemoryPool>>,
     ) -> Result<SendableRecordBatchStream> {
-        let explicit_pool = std::env::var("LANCE_MEM_POOL_SIZE")
-            .ok()
-            .and_then(|bytes| bytes.parse::<u64>().ok());
+        let explicit_pool = memory_pool
+            .as_deref()
+            .and_then(pool_limit_bytes)
+            .map(|limit| limit as u64)
+            .or_else(|| {
+                std::env::var("LANCE_MEM_POOL_SIZE")
+                    .ok()
+                    .and_then(|bytes| bytes.parse::<u64>().ok())
+            });
         let (plan, options) =
             Self::sort_by_value_plan(data, cgroup_memory_limit_bytes(), explicit_pool)?;
-        execute_plan(plan, options)
+        if let Some(pool) = memory_pool {
+            execute_plan_with_pool(plan, options, pool)
+        } else {
+            execute_plan(plan, options)
+        }
     }
 
     /// Build the plan [`Self::sort_stream_by_value`] executes, given the process
@@ -1652,16 +1821,11 @@ impl JsonIndexPlugin {
         let is_constrained = memory_limit
             .and_then(|l| lance_core::memory::constrained_cgroup_limit_bytes(Some(l)))
             .is_some();
-        if let Some(limit) = memory_limit
-            && explicit_pool.is_none()
-            && options.use_spilling()
+        if options.use_spilling()
+            && let Some(capped) =
+                resolve_scalar_pool_bytes(memory_limit, explicit_pool, options.mem_pool_size())
         {
-            let pool_cap = if is_constrained {
-                (limit / 5).max(1)
-            } else {
-                (limit / 4).max(1)
-            };
-            options.mem_pool_size = Some(options.mem_pool_size().min(pool_cap));
+            options.mem_pool_size = Some(capped);
         }
         let mut input: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
             Arc::new(OneShotExec::new(data));
@@ -1769,6 +1933,10 @@ impl BasicTrainer for JsonIndexPlugin {
             .downcast::<JsonTrainingRequest>()
             .unwrap();
         let path = request.parameters.path.clone();
+        let memory_pool = request
+            .memory_pool
+            .clone()
+            .unwrap_or_else(default_scalar_memory_pool);
 
         let (data_stream, target_type) =
             if let Some(target_data_type) = request.parameters.target_data_type {
@@ -1780,12 +1948,12 @@ impl BasicTrainer for JsonIndexPlugin {
                 progress
                     .stage_start("infer_json_type", None, "rows")
                     .await?;
-                let disk_manager = DiskManagerBuilder::default().with_max_temp_directory_size(
-                    LanceExecutionOptions::default().max_temp_directory_size(),
-                );
-                let runtime = RuntimeEnvBuilder::new()
-                    .with_disk_manager_builder(disk_manager)
-                    .build_arc()?;
+                let max_temp_directory_size =
+                    LanceExecutionOptions::default().max_temp_directory_size();
+                let runtime = runtime_env_with_memory_pool(
+                    Arc::clone(&memory_pool),
+                    Some(max_temp_directory_size),
+                )?;
                 let stream = Self::extract_json(data, path.clone())?;
                 let extracted =
                     Self::infer_json_type(stream, &path, JSON_TYPE_INFERENCE_MEMORY_LIMIT, runtime)
@@ -1812,12 +1980,14 @@ impl BasicTrainer for JsonIndexPlugin {
         // Deliberately `request.target_request.criteria()` here, not `request.criteria()`:
         // the latter is `JsonTrainingRequest`'s own criteria, which is always `None` (that's
         // what asked the scanner for unordered input above) and would never take this branch.
-        let converted_stream =
-            if request.target_request.criteria().ordering == TrainingOrdering::Values {
-                Self::sort_stream_by_value(converted_stream).await?
-            } else {
-                converted_stream
-            };
+        let converted_stream = if request.target_request.criteria().ordering
+            == TrainingOrdering::Values
+        {
+            Self::sort_stream_by_value_with_pool(converted_stream, Some(Arc::clone(&memory_pool)))
+                .await?
+        } else {
+            converted_stream
+        };
 
         let registry = self.registry()?;
         let target_plugin = registry.get_plugin_by_name(&request.parameters.target_index_type)?;
@@ -1827,7 +1997,7 @@ impl BasicTrainer for JsonIndexPlugin {
                 format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", request.parameters.target_index_type).into(),
             )
         })?;
-        let target_request = target_trainer.new_training_request(
+        let mut target_request = target_trainer.new_training_request(
             request
                 .parameters
                 .target_index_parameters
@@ -1835,6 +2005,7 @@ impl BasicTrainer for JsonIndexPlugin {
                 .unwrap_or("{}"),
             &Field::new("", target_type, true),
         )?;
+        target_request.set_memory_pool(memory_pool);
 
         let target_index = target_trainer
             .train_index(
@@ -3567,8 +3738,13 @@ mod tests {
         let source =
             json_inference_source(doc.into_iter().map(|doc| Ok(json_inference_batch(doc, 0))));
         let schema = source.schema();
+        let memory_limit = if doc.is_some() {
+            JSON_TYPE_INFERENCE_MEMORY_LIMIT
+        } else {
+            0
+        };
         let (output, inferred_type) =
-            JsonIndexPlugin::infer_json_type(source, "$.value", 0, runtime.clone())
+            JsonIndexPlugin::infer_json_type(source, "$.value", memory_limit, runtime.clone())
                 .await
                 .unwrap();
 
@@ -5559,5 +5735,288 @@ mod tests {
                 .unwrap(),
             SearchResult::exact(RowAddrTreeMap::from_iter([(9u64 << 32) | 4]))
         );
+    }
+
+    #[tokio::test]
+    async fn test_infer_json_type_reactive_spill_under_small_memory_pool_and_cancel() {
+        use datafusion_execution::memory_pool::{FairSpillPool, PeakRecordingPool};
+        use futures::stream;
+
+        // Exact Astra r2 P1 #3 counterexample: 4 MiB null-only prefix under a
+        // 1 MiB FairSpillPool (well below the 8 MiB default memory_limit cap).
+        let big_pad = "x".repeat(4096);
+        let null_doc = format!(r#"{{"other":"{big_pad}"}}"#);
+        let typed_doc = format!(r#"{{"other":"{big_pad}","target":42}}"#);
+
+        let mut null_batches = Vec::new();
+        for batch_idx in 0..16u64 {
+            let docs = vec![null_doc.as_str(); 64];
+            let addrs: Vec<u64> = (0..64).map(|i| batch_idx * 64 + i).collect();
+            null_batches.push(json_update_batch(&docs, addrs));
+        }
+        let typed_batch = json_update_batch(&[typed_doc.as_str()], vec![1024]);
+        let tail_batch = json_update_batch(&[r#"{"target":99}"#], vec![1025]);
+        let schema = typed_batch.schema();
+
+        let make_stream = || {
+            let mut all = null_batches.clone();
+            all.push(typed_batch.clone());
+            all.push(tail_batch.clone());
+            let raw: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                schema.clone(),
+                stream::iter(all.into_iter().map(Ok)),
+            ));
+            JsonIndexPlugin::extract_json(raw, "target".to_string()).unwrap()
+        };
+
+        // Extracted null-only prefix is ~44 KiB across 16 batches, which is far
+        // below `JSON_TYPE_INFERENCE_MEMORY_LIMIT` (8 MiB) yet exceeds a 16 KiB
+        // `FairSpillPool`, forcing reactive spill via `MemoryPool::try_grow`.
+        let pool_limit = 16 * 1024;
+        let peak_pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+            pool_limit,
+        ))));
+        let dyn_pool: Arc<dyn MemoryPool> = Arc::clone(&peak_pool) as Arc<dyn MemoryPool>;
+        let runtime = runtime_env_with_memory_pool(dyn_pool, None).unwrap();
+
+        let (mut replayed, inferred) = JsonIndexPlugin::infer_json_type(
+            make_stream(),
+            "target",
+            JSON_TYPE_INFERENCE_MEMORY_LIMIT,
+            runtime,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inferred, DataType::Int64);
+        assert!(
+            peak_pool.peak_reserved() > 0 && peak_pool.peak_reserved() <= pool_limit,
+            "expected reactive spill peak in (0, {pool_limit}], got {}",
+            peak_pool.peak_reserved()
+        );
+        // Because the prefix spilled and `typed_batch` was appended to the spill
+        // file, live reservation is 0 before replay even starts.
+        assert_eq!(peak_pool.reserved(), 0);
+
+        let mut total_rows = 0usize;
+        while let Some(batch) = replayed.try_next().await.unwrap() {
+            total_rows += batch.num_rows();
+        }
+        assert_eq!(total_rows, 16 * 64 + 2);
+        assert_eq!(peak_pool.reserved(), 0);
+
+        // In-memory prefix + early drop/cancellation must free 100% of reserved bytes.
+        let small_pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+            32 * 1024 * 1024,
+        ))));
+        let small_runtime =
+            runtime_env_with_memory_pool(Arc::clone(&small_pool) as Arc<dyn MemoryPool>, None)
+                .unwrap();
+        let (replayed_in_mem, inferred2) = JsonIndexPlugin::infer_json_type(
+            make_stream(),
+            "target",
+            JSON_TYPE_INFERENCE_MEMORY_LIMIT,
+            small_runtime,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inferred2, DataType::Int64);
+        assert!(small_pool.peak_reserved() > 0);
+        // Drop before draining to verify RAII release on early cancellation.
+        drop(replayed_in_mem);
+        assert_eq!(small_pool.reserved(), 0);
+
+        // Empty null prefix + wide first typed batch exceeding a tight pool MUST
+        // spill and drop immediately rather than retaining an unaccounted batch.
+        let wide_val = "w".repeat(8 * 1024);
+        let wide_doc = format!(r#"{{"target":"{wide_val}"}}"#);
+        let wide_docs = vec![wide_doc.as_str(); 8];
+        let wide_batch = json_update_batch(&wide_docs, (0..8u64).collect());
+        let wide_raw: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            wide_batch.schema(),
+            stream::iter(vec![
+                Ok(wide_batch),
+                Ok(json_update_batch(&[r#"{"target":"tail"}"#], vec![8])),
+            ]),
+        ));
+        let wide_extracted = JsonIndexPlugin::extract_json(wide_raw, "target".to_string()).unwrap();
+        let tiny_pool_limit = 16 * 1024;
+        let tiny_pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+            tiny_pool_limit,
+        ))));
+        let tiny_runtime =
+            runtime_env_with_memory_pool(Arc::clone(&tiny_pool) as Arc<dyn MemoryPool>, None)
+                .unwrap();
+        let (mut wide_replayed, wide_inferred) = JsonIndexPlugin::infer_json_type(
+            wide_extracted,
+            "target",
+            JSON_TYPE_INFERENCE_MEMORY_LIMIT,
+            tiny_runtime.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wide_inferred, DataType::Utf8);
+        assert!(tiny_pool.peak_reserved() <= tiny_pool_limit);
+        assert_eq!(
+            tiny_pool.reserved(),
+            0,
+            "wide first typed batch must be spilled, not held unreserved in memory"
+        );
+        assert_eq!(
+            tiny_runtime
+                .disk_manager
+                .spilling_progress()
+                .active_files_count,
+            1,
+            "wide first typed batch exceeding tiny pool must create a real spill file"
+        );
+        assert!(
+            tiny_runtime.disk_manager.used_disk_space() > 0,
+            "wide first typed batch spill must write non-zero bytes to disk"
+        );
+        let mut wide_rows = 0usize;
+        while let Some(b) = wide_replayed.try_next().await.unwrap() {
+            wide_rows += b.num_rows();
+        }
+        assert_eq!(wide_rows, 9);
+        assert_eq!(tiny_pool.reserved(), 0);
+        assert_inference_spill_released(&tiny_runtime);
+    }
+
+    #[tokio::test]
+    async fn test_json_index_threads_shared_memory_pool_through_train_and_merge() {
+        use crate::metrics::NoOpMetricsCollector;
+        use crate::progress::noop_progress;
+        use crate::scalar::BuiltinIndexType;
+        use datafusion_execution::memory_pool::{FairSpillPool, PeakRecordingPool};
+        use lance_select::RowAddrTreeMap;
+
+        let registry = Arc::new(IndexPluginRegistry::with_default_plugins());
+        let plugin = JsonIndexPlugin::default();
+        plugin.attach_registry(Arc::clone(&registry));
+
+        for target_type in [BuiltinIndexType::BTree, BuiltinIndexType::Bitmap] {
+            let (store, _dir) = local_json_index_store();
+            let params: ScalarIndexParams = JsonIndexParameters::new(
+                "val",
+                ScalarIndexParams::for_builtin(target_type.clone()),
+            )
+            .into();
+            let field = Field::new("doc", DataType::LargeBinary, true);
+            let mut req = plugin
+                .new_training_request(params.params.as_deref().unwrap(), &field)
+                .unwrap();
+
+            let peak_pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+                16 * 1024 * 1024,
+            ))));
+            req.set_memory_pool(Arc::clone(&peak_pool) as Arc<dyn MemoryPool>);
+
+            let docs: Vec<String> = (0..256).map(|i| format!(r#"{{"val":{i}}}"#)).collect();
+            let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+            let addrs: Vec<u64> = (0..256).collect();
+            let created = plugin
+                .train_index(
+                    json_update_stream(&doc_refs, addrs),
+                    store.as_ref(),
+                    req,
+                    None,
+                    noop_progress(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                peak_pool.peak_reserved() > 0,
+                "JSON target {target_type:?} must record reservations on caller pool"
+            );
+            assert_eq!(peak_pool.reserved(), 0);
+
+            let loaded = plugin
+                .load_index(
+                    store,
+                    &created.index_details,
+                    created.index_version,
+                    None,
+                    &LanceCache::no_cache(),
+                )
+                .await
+                .unwrap();
+            let json = loaded.as_any().downcast_ref::<JsonIndex>().unwrap();
+
+            let merge_pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+                16 * 1024 * 1024,
+            ))));
+            let dyn_merge_pool: Arc<dyn MemoryPool> =
+                Arc::clone(&merge_pool) as Arc<dyn MemoryPool>;
+            let new_docs: Vec<String> = (256..384).map(|i| format!(r#"{{"val":{i}}}"#)).collect();
+            let new_refs: Vec<&str> = new_docs.iter().map(String::as_str).collect();
+            let new_addrs: Vec<u64> = (256..384).collect();
+            let prepared = json
+                .prepare_update_data_with_memory_pool(
+                    json_update_stream(&new_refs, new_addrs),
+                    Some(Arc::clone(&dyn_merge_pool)),
+                )
+                .await
+                .unwrap();
+            let (dest_store, _dest_dir) = local_json_index_store();
+            let merged_target = match target_type {
+                BuiltinIndexType::BTree => {
+                    let btree = json
+                        .target_index()
+                        .as_any()
+                        .downcast_ref::<BTreeIndex>()
+                        .unwrap();
+                    BTreeIndex::merge_segments_with_memory_pool(
+                        &[Arc::new(btree.clone())],
+                        prepared,
+                        dest_store.as_ref(),
+                        &[None],
+                        Arc::clone(&dyn_merge_pool),
+                    )
+                    .await
+                    .unwrap()
+                }
+                BuiltinIndexType::Bitmap => {
+                    let bitmap = json
+                        .target_index()
+                        .as_any()
+                        .downcast_ref::<BitmapIndex>()
+                        .unwrap();
+                    BitmapIndex::merge_segments_with_memory_pool(
+                        &[Arc::new(bitmap.clone())],
+                        prepared,
+                        dest_store.as_ref(),
+                        &[None],
+                        Arc::clone(&dyn_merge_pool),
+                    )
+                    .await
+                    .unwrap()
+                }
+                _ => unreachable!(),
+            };
+            assert!(merge_pool.peak_reserved() > 0);
+            assert_eq!(merge_pool.reserved(), 0);
+            let wrapped = json.wrap_target(merged_target).unwrap();
+            let reloaded = plugin
+                .load_index(
+                    dest_store,
+                    &wrapped.index_details,
+                    wrapped.index_version,
+                    None,
+                    &LanceCache::no_cache(),
+                )
+                .await
+                .unwrap();
+            let query = JsonQuery::new(
+                Arc::new(SargableQuery::Equals(ScalarValue::Int64(Some(300)))),
+                "val".into(),
+            );
+            assert_eq!(
+                reloaded
+                    .search(&query, &NoOpMetricsCollector)
+                    .await
+                    .unwrap(),
+                SearchResult::exact(RowAddrTreeMap::from_iter([300u64]))
+            );
+        }
     }
 }
