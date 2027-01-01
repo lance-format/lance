@@ -645,7 +645,7 @@ impl SharedWriterState {
             }
         }
         let preprocessor = guard.begin_operation()?;
-        let prepared = async {
+        let prepared: Result<_> = async {
             let mut prepared = Vec::with_capacity(batches.len());
             for batch in batches {
                 let output = preprocessor.preprocess_batch(&batch).await?;
@@ -664,6 +664,9 @@ impl SharedWriterState {
                 // unacknowledged puts. Latch a terminal pack failure so even a
                 // flush that was already queued cannot append their descriptors
                 // after the upload is abandoned.
+                let error = Error::writer_poisoned(format!(
+                    "Blob v2 payload write failed, abandoning the shared pack: {error}"
+                ));
                 guard.fail(&error);
                 self.wal_flusher.poison(&error);
                 Err(error)
@@ -2064,8 +2067,12 @@ impl ShardWriter {
                         // Shared preparation may include payloads from earlier
                         // unacknowledged puts, so abandoning it is a terminal
                         // group-commit failure rather than a per-put rollback.
+                        let error = Error::writer_poisoned(format!(
+                            "insert failed after Blob v2 payloads joined the shared pack: {error}"
+                        ));
                         batch_store.fail_blob_pack(&error).await;
                         writer_state.wal_flusher.poison(&error);
+                        return Err(error);
                     }
                     return Err(error);
                 }

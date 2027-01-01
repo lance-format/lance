@@ -376,6 +376,69 @@ async fn test_cancelled_shared_blob_pack_rollover_cannot_ack_missing_payload() {
     assert!(blob_sidecars(store.as_ref(), &base_path).await.is_empty());
 }
 
+#[tokio::test]
+async fn test_failed_shared_blob_pack_prepare_poisons_writer() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let first = create_blob_v2_batch(0, &[BlobTestValue::Bytes(b"first".to_vec())]);
+    // Above the test fixture's dedicated threshold so preprocessing uploads a
+    // blob object immediately while the shared pack is open.
+    let failing = create_blob_v2_batch(1, &[BlobTestValue::Bytes(vec![7; 9])]);
+    let after_recovery = create_blob_v2_batch(2, &[BlobTestValue::Bytes(b"after".to_vec())]);
+    let writer = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        "memory://".to_string(),
+        ShardWriterConfig {
+            shard_id,
+            durable_write: true,
+            max_wal_buffer_size: usize::MAX,
+            max_wal_flush_interval: Some(Duration::from_secs(60)),
+            ..Default::default()
+        },
+        first.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let (_, first_watcher) = writer.put_no_wait(vec![first]).await.unwrap();
+    controls.fail_blob_puts(1);
+    let error = writer.put_no_wait(vec![failing]).await.unwrap_err();
+    assert_eq!(
+        error.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected PersistenceFailure fence reason, got: {error}"
+    );
+    assert!(
+        error.to_string().contains("abandoning the shared pack"),
+        "unexpected error: {error}"
+    );
+
+    let poisoned = writer.wal_flusher.check_poisoned().unwrap_err();
+    assert_eq!(
+        poisoned.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected poisoned flusher to preserve PersistenceFailure, got: {poisoned}"
+    );
+
+    let watcher_err = first_watcher.unwrap().wait().await.unwrap_err();
+    assert_eq!(
+        watcher_err.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected earlier watcher to observe PersistenceFailure, got: {watcher_err}"
+    );
+
+    // Even after object-store writes recover, subsequent writes must see a
+    // typed PersistenceFailure poison rather than an untyped I/O error.
+    let followup_err = writer.put_no_wait(vec![after_recovery]).await.unwrap_err();
+    assert_eq!(
+        followup_err.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected follow-up write to see PersistenceFailure, got: {followup_err}"
+    );
+}
+
 /// A writer schema whose fields carry their ids, a blob's children
 /// included: a blob write is accepted, and the flushed generation keeps the
 /// ids the schema gives the blob's children, so it reads back as the same
