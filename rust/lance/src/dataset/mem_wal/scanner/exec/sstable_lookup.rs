@@ -9,7 +9,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{SchemaBuilder, SchemaRef};
+use arrow_schema::{
+    DataType, Field as ArrowField, Schema as ArrowSchema, SchemaBuilder, SchemaRef,
+};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -24,7 +26,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
 use futures::{Stream, StreamExt, TryStreamExt};
 use lance_arrow::RecordBatchExt;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{Field as LanceField, Schema};
 use lance_core::{Error, Result};
 use lance_core::{ROW_ADDR, ROW_ADDR_FIELD};
 use lance_datafusion::projection::ProjectionPlan;
@@ -135,10 +137,14 @@ impl SsTablePointLookupExec {
     /// Return blob columns in the writer-prepared layout: an inline payload as
     /// bytes, any other as a reference to its stored payload.
     pub(in crate::dataset::mem_wal::scanner) fn with_prepared_blobs(mut self) -> Result<Self> {
-        let mut scanned = SchemaBuilder::from(self.schema().as_ref());
+        let output_schema = self.schema();
+        let mut scanned = SchemaBuilder::from(output_schema.as_ref());
         scanned.push(ROW_ADDR_FIELD.clone());
+        // Narrow non-blob struct children to what this lookup projects while
+        // keeping every dataset field's id and Blob v2 metadata intact.
+        let projected_schema = narrow_lance_schema(self.dataset.schema(), output_schema.as_ref());
         let plan =
-            BlobV2BatchRewritePlan::try_new(self.dataset.schema(), &scanned.finish(), false, true)?;
+            BlobV2BatchRewritePlan::try_new(&projected_schema, &scanned.finish(), false, true)?;
         self.properties = Arc::new(lookup_properties(plan.output_schema().clone()));
         self.prepared_blobs = Some(Arc::new(plan));
         Ok(self)
@@ -300,6 +306,54 @@ fn lookup_properties(schema: SchemaRef) -> PlanProperties {
         EmissionType::Incremental,
         Boundedness::Bounded,
     )
+}
+
+/// Narrow non-blob `Struct` children in `dataset_schema` to match the fields
+/// projected in `projected`, preserving every dataset field id and Blob v2
+/// extension metadata verbatim.
+fn narrow_lance_schema(dataset_schema: &Schema, projected: &ArrowSchema) -> Schema {
+    fn narrow_field(field: &LanceField, projected: &ArrowField) -> LanceField {
+        if field.is_blob_v2() || field.is_blob() {
+            return field.clone();
+        }
+        match (field.data_type(), projected.data_type()) {
+            (DataType::Struct(_), DataType::Struct(projected_children)) => {
+                let mut narrowed = field.clone();
+                narrowed.children = projected_children
+                    .iter()
+                    .filter_map(|proj_child| {
+                        field
+                            .children
+                            .iter()
+                            .find(|c| c.name == *proj_child.name())
+                            .map(|child| narrow_field(child, proj_child))
+                    })
+                    .collect();
+                narrowed
+            }
+            (DataType::List(_), DataType::List(proj_item))
+            | (DataType::LargeList(_), DataType::LargeList(proj_item)) => {
+                let mut narrowed = field.clone();
+                if let Some(child) = narrowed.children.first_mut() {
+                    *child = narrow_field(child, proj_item);
+                }
+                narrowed
+            }
+            _ => field.clone(),
+        }
+    }
+
+    let mut narrowed = dataset_schema.clone();
+    narrowed.fields = projected
+        .fields()
+        .iter()
+        .filter_map(|proj_field| {
+            dataset_schema
+                .field(proj_field.name())
+                .map(|field| narrow_field(field, proj_field))
+        })
+        .collect();
+    narrowed
 }
 
 /// Take `offsets` of `fragment` as one projected batch.

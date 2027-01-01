@@ -229,4 +229,98 @@ async fn test_prepared_lookup_reads_a_memtable_older_than_a_schema_change() {
     assert_blobs(&evolved, &found, "clip");
     let extra = found.column_by_name("extra").unwrap();
     assert_eq!(extra.null_count(), found.num_rows());
+
+    // Calling `with_prepared_blobs()` before `with_identity_schema(...)` must
+    // yield the exact same prepared lookup result after schema evolution.
+    let snapshots = evolved.mem_wal_shard_snapshots().await.unwrap();
+    let memtables = writer.in_memory_memtable_refs().await.unwrap();
+    let collector =
+        LsmDataSourceCollector::without_base_table(evolved.uri().to_string(), snapshots)
+            .with_mem_wal_dir_id(&dir)
+            .with_in_memory_memtables(SHARD, memtables);
+    let reversed = LsmPointLookupPlanner::new(
+        collector,
+        vec!["id".into()],
+        Arc::new(ArrowSchema::from(evolved.schema())),
+    )
+    .unwrap()
+    .with_prepared_blobs()
+    .unwrap()
+    .with_identity_schema(Arc::new(arrow_schema_with_field_ids(evolved.schema())));
+    let cols: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+    let keys: Vec<_> = [1, 4, 5, 6, 7, 8, 9]
+        .iter()
+        .map(|id| vec![k(*id)])
+        .collect();
+    let found_reversed = reversed
+        .lookup_many_keep_tombstone(&keys, Some(&cols))
+        .await
+        .unwrap();
+    let found_reversed =
+        lance_arrow::RecordBatchExt::sort_by_column(&found_reversed, 0, None).unwrap();
+    assert_eq!(found_reversed, found);
+}
+
+/// Projecting a single Blob v2 child out of a multi-child struct succeeds
+/// identically against an active memtable and a flushed SSTable.
+#[rstest::rstest]
+#[case::active_memtable(false)]
+#[case::flushed_sstable(true)]
+#[tokio::test]
+async fn test_prepared_lookup_partial_struct_projection(#[case] flushed: bool) {
+    use crate::dataset::WriteParams;
+    use crate::dataset::mem_wal::write::test_support::{BlobTestValue, create_blob_v2_batch};
+    use arrow_array::{Int32Array, RecordBatchIterator};
+    use arrow_schema::{DataType, Field};
+
+    let make_batch = |id| {
+        let base = create_blob_v2_batch(id, &[BlobTestValue::Bytes(b"hi".to_vec())]);
+        let child = Arc::new(base.schema().field(1).clone().with_name("inner"));
+        let sibling = Arc::new(Field::new("sibling", DataType::Int32, true));
+        let meta = StructArray::new(
+            vec![child, sibling].into(),
+            vec![base.column(1).clone(), Arc::new(Int32Array::from(vec![42]))],
+            None,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            base.schema().field(0).clone(),
+            Field::new("meta", meta.data_type().clone(), true),
+        ]));
+        RecordBatch::try_new(schema, vec![base.column(0).clone(), Arc::new(meta)]).unwrap()
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = format!("file://{}/base", tmp.path().display());
+    let seed = make_batch(1);
+    let reader = RecordBatchIterator::new([Ok(seed.clone())], seed.schema());
+    let mut ds = Dataset::write(
+        reader,
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.initialize_mem_wal().unsharded().execute().await.unwrap();
+    let dir = ds.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+    let mut writer = ds.mem_wal_writer_builder(SHARD).open().await.unwrap();
+    writer.put(vec![make_batch(2)]).await.unwrap();
+    if flushed {
+        writer.close().await.unwrap();
+        writer = ds.mem_wal_writer_builder(SHARD).open().await.unwrap();
+    }
+
+    let p = planner(&ds, &dir, &writer).await;
+    let cols = vec!["id".to_string(), "meta.inner".to_string()];
+    let row = p.lookup(&[k(2)], Some(&cols)).await.unwrap().unwrap();
+    let meta = row.column_by_name("meta").unwrap().as_struct();
+    assert_eq!(meta.num_columns(), 1);
+    assert_eq!(
+        payload(&ds, meta.column(0).as_struct(), 0),
+        Some(b"hi".to_vec())
+    );
+    drop(p);
+    writer.close().await.unwrap();
 }

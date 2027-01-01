@@ -48,7 +48,7 @@ use super::projection::{
     project_to_canonical, validate_projection_names, wants_row_address, wants_row_id,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
-use super::unload_blob_v2_schema;
+use super::{load_prepared_blob_v2_schema, unload_blob_v2_schema};
 use crate::dataset::mem_wal::reconcile::relabel_to;
 use crate::session::Session;
 use lance_io::storage::StorageParams;
@@ -203,8 +203,7 @@ impl LsmPointLookupPlanner {
     /// Only a primary-key index can answer such a lookup. One that would need a
     /// scan (the base table, a memtable without the index, a key of another
     /// type) is refused. A memtable created before a schema change is read
-    /// under the table's current names. Call after
-    /// [`Self::with_identity_schema`].
+    /// under the table's current names.
     pub fn with_prepared_blobs(mut self) -> Result<Self> {
         let prepared = Arc::new(logical_to_prepared_blob_schema(&self.declared_schema)?);
         self.none_target = canonical_output_schema(None, &prepared, &self.pk_columns, false)?;
@@ -217,9 +216,23 @@ impl LsmPointLookupPlanner {
     /// Supply the table's field ids, when `base_schema` was built without them.
     pub fn with_identity_schema(mut self, identity_schema: SchemaRef) -> Self {
         self.declared_schema = Arc::clone(&identity_schema);
-        let identity_schema = Arc::new(unload_blob_v2_schema(&identity_schema));
-        self.in_memory_matches_table = in_memory_matches_table(&self.collector, &identity_schema);
-        self.identity_schema = identity_schema;
+        let unloaded = Arc::new(unload_blob_v2_schema(&identity_schema));
+        self.in_memory_matches_table = in_memory_matches_table(&self.collector, &unloaded);
+        if self.prepared_blobs {
+            let prepared = Arc::new(
+                logical_to_prepared_blob_schema(&identity_schema)
+                    .unwrap_or_else(|_| load_prepared_blob_v2_schema(&identity_schema)),
+            );
+            if let Ok(none_target) =
+                canonical_output_schema(None, &prepared, &self.pk_columns, false)
+            {
+                self.none_target = none_target;
+            }
+            self.base_schema = Arc::clone(&prepared);
+            self.identity_schema = prepared;
+        } else {
+            self.identity_schema = unloaded;
+        }
         self
     }
 
