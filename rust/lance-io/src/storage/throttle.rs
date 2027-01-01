@@ -1125,7 +1125,7 @@ impl HttpService for AimdHttpService {
             // The cloud client owns retry and bulk response handling. Each HTTP
             // attempt draws one token, including retries of a bulk request.
             delete.acquire_token().await;
-            let (_, result) = execute_http_attempt(&self.inner, request).await;
+            let result = execute_http_attempt(&self.inner, request).await;
             let is_throttle = match &result {
                 Ok(response) => matches!(
                     response.status(),
@@ -1148,10 +1148,10 @@ impl HttpService for AimdHttpService {
             return result;
         }
         let Some(write) = self.write.as_ref() else {
-            return execute_http_attempt(&self.inner, request).await.1;
+            return execute_http_attempt(&self.inner, request).await;
         };
         if !is_multipart_upload_request(&request) {
-            return execute_http_attempt(&self.inner, request).await.1;
+            return execute_http_attempt(&self.inner, request).await;
         }
         let is_complete = is_multipart_complete_request(&request);
 
@@ -1165,8 +1165,7 @@ impl HttpService for AimdHttpService {
         };
         for attempt in 0..=max_retries {
             write.acquire_token().await;
-            let (http_attempt, mut result) =
-                execute_http_attempt(&self.inner, request.clone()).await;
+            let mut result = execute_http_attempt(&self.inner, request.clone()).await;
             let mut is_retryable = result.as_ref().err().is_some_and(is_retryable_http_error);
             let mut is_throttle = false;
             let mut response_status = None;
@@ -1182,12 +1181,6 @@ impl HttpService for AimdHttpService {
 
                 let (parts, body) = response.into_parts();
                 let body = body.bytes().await;
-                if let Some(attempt) = http_attempt {
-                    record_current(|| CopyOperationEvent::HttpBodyReturned {
-                        attempt,
-                        success: body.is_ok(),
-                    });
-                }
                 result = match body {
                     Ok(bytes) => {
                         let verdict = classify_multipart_response_body(
@@ -4121,6 +4114,13 @@ mod tests {
             })
             .collect();
         assert_eq!(attempts.len(), 4);
+        assert_eq!(
+            observed
+                .iter()
+                .filter(|e| matches!(e, Event::HttpBodyReturned { .. }))
+                .count(),
+            attempts.len()
+        );
         assert!(attempts.windows(2).all(|ids| ids[0] < ids[1]));
         for (attempt, status) in attempts.into_iter().zip([429, 429, 429, 200]) {
             assert!(observed.contains(&&Event::HttpResponse {
