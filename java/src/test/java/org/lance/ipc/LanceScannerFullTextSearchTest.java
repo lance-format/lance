@@ -29,6 +29,7 @@ import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -50,13 +51,17 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -412,6 +417,78 @@ class LanceScannerFullTextSearchTest {
   void testMultiMatch() throws Exception {
     FullTextQuery multiMatch = FullTextQuery.multiMatch("hello", Arrays.asList("doc", "title"));
     runFtsQuery("memory://fts_java_multimatch", multiMatch, 3);
+  }
+
+  @Test
+  void testMultiMatchKeepsBestScoreOnSameColumn() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full")) {
+      FullTextQuery hello = FullTextQuery.match("hello", "doc");
+      FullTextQuery world =
+          FullTextQuery.match(
+              "world", "doc", 3.0f, Optional.of(0), 50, FullTextQuery.Operator.OR, 0);
+      Map<Integer, Float> expected = scores(dataset, hello);
+      scores(dataset, world).forEach((id, score) -> expected.merge(id, score, Math::max));
+
+      // Rows 0 and 3 match both terms. Row 2 matches only "hello".
+      Map<Integer, Float> actual = scores(dataset, FullTextQuery.multiMatch(List.of(hello, world)));
+      assertEquals(Set.of(0, 2, 3), actual.keySet());
+      assertEquals(expected.keySet(), actual.keySet());
+      expected.forEach((id, score) -> assertEquals(score, actual.get(id), 1e-5f));
+    }
+  }
+
+  @Test
+  void testMultiMatchPreservesPerClauseFuzziness() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full")) {
+      FullTextQuery exact = FullTextQuery.match("cello", "doc");
+      FullTextQuery fuzzy =
+          FullTextQuery.match(
+              "cello", "doc", 1.0f, Optional.of(1), 50, FullTextQuery.Operator.OR, 0);
+      FullTextQuery group = FullTextQuery.multiMatch(List.of(exact, fuzzy));
+
+      // Only the fuzzy clause can match "hello".
+      assertTrue(scores(dataset, FullTextQuery.multiMatch(List.of(exact))).isEmpty());
+      assertEquals(Set.of(0, 2, 3), scores(dataset, group).keySet());
+      FullTextQuery nested =
+          FullTextQuery.booleanQuery(
+              List.of(
+                  new FullTextQuery.BooleanClause(FullTextQuery.Occur.MUST, group),
+                  new FullTextQuery.BooleanClause(
+                      FullTextQuery.Occur.MUST_NOT, FullTextQuery.match("world", "doc"))));
+      assertEquals(Set.of(2), scores(dataset, nested).keySet());
+    }
+  }
+
+  private static Map<Integer, Float> scores(Dataset dataset, FullTextQuery query) throws Exception {
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .columns(List.of("id", "_score"))
+            .fullTextQuery(query, FtsQueryOptions.builder().indexName("simple_idx").build())
+            .build();
+    Map<Integer, Float> scores = new HashMap<>();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        IntVector ids = (IntVector) root.getVector("id");
+        Float4Vector values = (Float4Vector) root.getVector("_score");
+        for (int i = 0; i < root.getRowCount(); i++) {
+          assertNull(scores.put(ids.get(i), values.get(i)), "Duplicate result row");
+        }
+      }
+    }
+    return scores;
+  }
+
+  @Test
+  void testMultiMatchWithDifferentColumnsAndOperators() throws Exception {
+    FullTextQuery doc =
+        FullTextQuery.match(
+            "hello lance", "doc", 1.0f, Optional.of(0), 50, FullTextQuery.Operator.AND, 0);
+    FullTextQuery title = FullTextQuery.match("say", "title");
+    runFtsQuery("memory://", FullTextQuery.multiMatch(List.of(doc, title)), 2);
   }
 
   @Test
