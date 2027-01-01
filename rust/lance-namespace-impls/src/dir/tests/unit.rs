@@ -480,6 +480,36 @@ fn test_build_engine_fts_query_match() {
     }
 }
 
+#[rstest]
+#[case::fuzziness("fuzziness")]
+#[case::max_expansions("max_expansions")]
+#[case::prefix_length("prefix_length")]
+#[case::slop("slop")]
+fn test_build_engine_fts_query_rejects_negative_options(#[case] field: &str) {
+    let mut query = lance_namespace::models::FtsQuery::new();
+    if field == "slop" {
+        let mut phrase = lance_namespace::models::PhraseQuery::new("hello world".into());
+        phrase.slop = Some(-1);
+        query.phrase = Some(Box::new(phrase));
+    } else {
+        let mut m = lance_namespace::models::MatchQuery::new("hello world".into());
+        match field {
+            "fuzziness" => m.fuzziness = Some(-1),
+            "max_expansions" => m.max_expansions = Some(-1),
+            "prefix_length" => m.prefix_length = Some(-1),
+            _ => unreachable!(),
+        }
+        query.r#match = Some(Box::new(m));
+    }
+    let err = build_engine_fts_query(&query).unwrap_err();
+    assert!(matches!(err, NamespaceError::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains(&format!("{field} must be non-negative, got -1")),
+        "{err}"
+    );
+}
+
 /// Wraps a namespace `MatchQuery` (with a column) as an `FtsQuery` for use as a clause in
 /// compound queries (boolean / boost).
 fn ns_match_query(terms: &str, column: &str) -> lance_namespace::models::FtsQuery {
