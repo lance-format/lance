@@ -146,9 +146,8 @@ apply. A withdrawn field may remain in `covering_fields`.
 | `_max_score`           | Float32                 | false    | Maximum score for the token (for query optimization)             |
 | `_length`              | UInt32                  | false    | Number of documents containing the token                         |
 | `_compressed_position` | List<List<LargeBinary>> | true     | Optional compressed position lists for phrase queries            |
-| `_position_lengths`    | LargeBinary             | true     | Optional per-token position-length records (see [Position Lengths](#position-lengths)) |
 
-The posting-list file schema metadata includes `posting_block_size`, the number of documents encoded per compressed posting block; older indexes that do not have this metadata use the legacy block size `128`. It also includes `posting_tail_codec` (`fixed32_v1` or `varint_delta_v1`) and `format_version`, the posting format number (`1`, `2` or `3`). When the positions use a shared stream, it additionally includes `positions_layout` (`shared_stream_v2`) and `positions_codec`; readable values are `varint_doc_delta_v2` and `packed_delta_v1`, and versions 2 and 3 write `packed_delta_v1`. `packed_delta_lengths_v1` is used by length-aware indexes. See [Position Lengths](#position-lengths).
+The table above is the format-version-1 list-file schema; format versions 2 and 3 store one shared position stream per token instead of nested position lists. The posting-list file schema metadata includes `posting_block_size`, the number of documents encoded per compressed posting block; older indexes that do not have this metadata use the legacy block size `128`. It also includes `posting_tail_codec` (`fixed32_v1` or `varint_delta_v1`) and `format_version`, the posting format number (`1`, `2` or `3`). When the positions use a shared stream, it additionally includes `positions_layout` (`shared_stream_v2`) and `positions_codec`; readable values are `varint_doc_delta_v2` and `packed_delta_v1`, and versions 2 and 3 write `packed_delta_v1`. `packed_delta_lengths_v1` is used by length-aware indexes. See [Position Lengths](#position-lengths).
 
 ### Position Lengths
 
@@ -162,7 +161,9 @@ pa.schema(
         pa.field("_posting", pa.list_(pa.large_binary()), nullable=False),
         pa.field("_max_score", pa.float32(), nullable=False),
         pa.field("_length", pa.uint32(), nullable=False),
-        pa.field("_compressed_position", pa.list_(pa.list_(pa.large_binary())), nullable=True),
+        pa.field("_impacts", pa.list_(pa.large_binary()), nullable=False),
+        pa.field("_compressed_position", pa.large_binary(), nullable=False),
+        pa.field("_position_block_offset", pa.list_(pa.uint32()), nullable=False),
         pa.field("_position_lengths", pa.large_binary(), nullable=True),
     ],
     metadata={
@@ -175,7 +176,7 @@ pa.schema(
 )
 ```
 
-`posting_block_size` is 128 or 256. A reader obtains partition IDs from `metadata.lance`, opens `part_<id>_invert.lance` for each partition, and reads `format_version`, `posting_tail_codec`, `positions_layout` and `positions_codec` from that file's schema metadata before decoding `_compressed_position`. It addresses `_position_lengths` by the same token row ordinal used for `_posting` and `_compressed_position`. Readers should load the column's validity bitmap with the partition's per-token metadata so a phrase query whose tokens have no length records issues no additional column read. A null value, or a missing column in an index whose flag is false, means the token has no occurrence longer than 1 in that partition.
+Under `packed_delta_lengths_v1`, `_compressed_position` and `_position_block_offset` encode the shared position stream exactly as under `packed_delta_v1`; only `_position_lengths` is added. `posting_block_size` is 128 or 256. A reader obtains partition IDs from `metadata.lance`, opens `part_<id>_invert.lance` for each partition, and reads `format_version`, `posting_tail_codec`, `positions_layout` and `positions_codec` from that file's schema metadata before decoding `_compressed_position` with `_position_block_offset`. It addresses `_position_lengths` by the same token row ordinal used for `_posting` and `_compressed_position`. Readers should load the column's validity bitmap with the partition's per-token metadata so a phrase query whose tokens have no length records issues no additional column read. A null value, or a missing column in an index whose flag is false, means the token has no occurrence longer than 1 in that partition.
 
 The value for a token is a sequence of triples `(doc_delta, start, len_minus_2)`, each component an unsigned LEB128 varint with no padding and no trailing bytes:
 
