@@ -86,7 +86,7 @@ fn inner_get_fragments<'local>(
 ) -> Result<JObject<'local>> {
     let dataset = clone_dataset(env, &jdataset)?;
     let fragments = block_on(dataset.inner.load_all_fragments())?;
-    export_vec(env, &fragments)
+    export_vec(env, fragments.iter())
 }
 
 #[unsafe(no_mangle)]

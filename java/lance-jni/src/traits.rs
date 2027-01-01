@@ -120,14 +120,15 @@ impl JMapExt for JMap<'_, '_, '_> {
     }
 }
 
-pub fn export_vec<'a, 'b, T>(env: &mut JNIEnv<'a>, vec: &'b [T]) -> Result<JObject<'a>>
-where
-    &'b T: IntoJava,
-{
+pub fn export_vec<'a, T: IntoJava>(
+    env: &mut JNIEnv<'a>,
+    items: impl IntoIterator<Item = T>,
+) -> Result<JObject<'a>> {
     use jni::objects::JMethodID;
     use jni::signature::{Primitive, ReturnType};
     use std::sync::OnceLock;
-    let capacity = i32::try_from(vec.len())
+    let items = items.into_iter();
+    let capacity = i32::try_from(items.size_hint().0)
         .map_err(|_| crate::error::Error::runtime_error("List exceeds Java capacity".into()))?;
     let list = cached_object!(env, "java/util/ArrayList", "(I)V", &[JValue::Int(capacity)])?;
     static ADD: OnceLock<JMethodID> = OnceLock::new();
@@ -138,7 +139,7 @@ where
             ADD.get_or_init(|| id)
         }
     };
-    for item in vec {
+    for item in items {
         // Release all temporary references, including nested collections, after insertion.
         env.with_local_frame(16, |env| -> Result<()> {
             let obj = item.into_java(env)?;
@@ -224,13 +225,13 @@ impl NumericElement for i64 {
 
 pub struct JLance<T>(pub T);
 
-impl IntoJava for JLance<Vec<i32>> {
+impl IntoJava for JLance<&[i32]> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
         let len = i32::try_from(self.0.len()).map_err(|_| {
             crate::error::Error::runtime_error("Array exceeds Java capacity".into())
         })?;
         let arr = env.new_int_array(len)?;
-        env.set_int_array_region(&arr, 0, &self.0)?;
+        env.set_int_array_region(&arr, 0, self.0)?;
         Ok(arr.into())
     }
 }
