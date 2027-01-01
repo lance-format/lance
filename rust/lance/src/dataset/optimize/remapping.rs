@@ -1828,6 +1828,9 @@ mod tests {
             dataset,
             CompactionOptions {
                 target_rows_per_fragment,
+                // Keep the indexed group next to fragment 0 so the ZoneMap rewrite
+                // race can compact them together regardless of task timing.
+                num_threads: Some(1),
                 defer_index_remap: true,
                 ..Default::default()
             },
@@ -2198,6 +2201,9 @@ mod tests {
             }
             _ => unreachable!(),
         }
+        if race != "unknown" {
+            assert!(latest.version_id() > read_version, "{race} did not commit");
+        }
         let error = staged.commit(&mut dataset, &options).await.unwrap_err();
         assert_eq!(dataset.version_id(), read_version);
         assert!(staged_dirs.iter().all(|dir| indices_dir.join(dir).is_dir()));
@@ -2212,7 +2218,6 @@ mod tests {
                 crate::io::commit::ConcurrentVersion::caused(&error),
                 "{error:?}"
             );
-            assert!(latest.version_id() > read_version);
             let reopened = Dataset::open(dir.as_str()).await.unwrap();
             assert_eq!(reopened.version_id(), latest.version_id());
             assert_eq!(
