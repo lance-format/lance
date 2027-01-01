@@ -23,7 +23,7 @@ use tokio::sync::watch;
 
 use super::exec::{
     FtsIndexExec, MemTableBruteForceVectorExec, MemTableDedupScanExec, MemTableScanExec,
-    SCORE_COLUMN, ScalarMemIndexExec, VectorIndexExec,
+    SCORE_COLUMN, ScalarMemIndexExec, TransientFtsIndexSpec, VectorIndexExec,
 };
 use crate::dataset::mem_wal::index::{FtsQueryExpr, IndexedFilter, MemTableVisibility};
 use crate::dataset::mem_wal::scanner::{
@@ -577,6 +577,9 @@ pub struct MemTableScanner {
     /// Whether [`Self::create_dedup_plan`] may answer a filter from the filter
     /// indexes. Off reads every visible row.
     memtable_filter_indexes: bool,
+    /// Optional deferred transient FTS index specification built lazily during
+    /// `FtsIndexExec::execute` under the query's DataFusion `MemoryPool`.
+    transient_fts: Option<TransientFtsIndexSpec>,
 }
 
 impl MemTableScanner {
@@ -628,7 +631,15 @@ impl MemTableScanner {
             with_row_address: false,
             pk_columns: None,
             memtable_filter_indexes: false,
+            transient_fts: None,
         }
+    }
+
+    /// Configure a deferred query-local transient FTS index specification to be
+    /// materialized lazily inside `FtsIndexExec::execute` under `TaskContext::memory_pool()`.
+    pub(crate) fn with_transient_fts(&mut self, spec: TransientFtsIndexSpec) -> &mut Self {
+        self.transient_fts = Some(spec);
+        self
     }
 
     /// Let [`Self::create_dedup_plan`] answer a filter from the filter indexes,
@@ -873,8 +884,12 @@ impl MemTableScanner {
     /// queries are supported; compound queries (boolean/boost/multi-match) are
     /// not yet supported by the MemTable path and return an error.
     pub fn full_text_search(&mut self, query: FullTextSearchQuery) -> Result<&mut Self> {
-        self.search
-            .set_full_text(local_fts_query(query, Some(self.indexes.as_ref()))?);
+        let indexes = if self.transient_fts.is_some() {
+            None
+        } else {
+            Some(self.indexes.as_ref())
+        };
+        self.search.set_full_text(local_fts_query(query, indexes)?);
         Ok(self)
     }
 
@@ -1465,14 +1480,56 @@ impl MemTableScanner {
     /// Uses the effective visibility (min of max_readable and max_indexed) to ensure
     /// queries only see indexed data.
     async fn plan_fts_search(&self, query: &FtsQuery) -> Result<Arc<dyn ExecutionPlan>> {
+        let max_readable = self.readable_count;
+        let projection_indices = self.compute_projection_indices()?;
+        let filter_predicate = self.filter_predicate()?;
+
+        if let Some(ref spec) = self.transient_fts {
+            if !spec.answers(query) {
+                return self.empty_fts_plan(query.document_granularity);
+            }
+            let pk_columns = self
+                .pk_columns
+                .as_deref()
+                .map(|columns| {
+                    if spec.pk_columns.is_empty() {
+                        Ok(columns.to_vec())
+                    } else {
+                        let spec_keys: Vec<String> =
+                            spec.pk_columns.iter().map(|(n, _)| n.clone()).collect();
+                        if columns.len() != spec_keys.len()
+                            || !spec_keys.iter().all(|c| columns.contains(c))
+                        {
+                            return Err(Error::invalid_input(format!(
+                                "primary-key columns {columns:?} differ from the transient FTS key columns {spec_keys:?}"
+                            )));
+                        }
+                        Ok(spec_keys)
+                    }
+                })
+                .transpose()?;
+            if let Some(pk_columns) = &pk_columns {
+                validate_pk_types(&self.schema, pk_columns)?;
+            }
+            let index_exec = FtsIndexExec::new_deferred(
+                self.batch_store.clone(),
+                spec.clone(),
+                query.clone(),
+                max_readable,
+                projection_indices,
+                self.base_output_schema()?,
+                self.with_row_id,
+            )?
+            .with_filter(filter_predicate)
+            .with_pk_columns(pk_columns);
+            return self.apply_post_index_ops(Arc::new(index_exec)).await;
+        }
+
         // A column without an answering index leaves the search unanswered.
         if !query.is_answered_by(&self.indexes) {
             return self.empty_fts_plan(query.document_granularity);
         }
 
-        let max_readable = self.readable_count;
-        let projection_indices = self.compute_projection_indices()?;
-        let filter_predicate = self.filter_predicate()?;
         let pk_columns = self
             .pk_columns
             .as_deref()
