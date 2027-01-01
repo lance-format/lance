@@ -696,15 +696,21 @@ async fn materialize_reserved_blob_v2_binary_batch(
     let mut fields = Vec::with_capacity(output_schema.fields.len());
 
     for field in &output_schema.fields {
-        let input = batch
-            .column_by_name(&field.name)
+        let (col_idx, _) = batch
+            .schema()
+            .column_with_name(&field.name)
             .ok_or_else(|| {
                 Error::internal(format!(
                     "blob v2 binary scan batch missing projected column '{}'",
                     field.name
                 ))
-            })?
-            .clone();
+            })?;
+        let input = batch.column(col_idx).clone();
+        if !field_has_blob_v2_binary_view(field) {
+            columns.push(input);
+            fields.push(batch.schema().field(col_idx).clone());
+            continue;
+        }
         let materialized = materialize_blob_v2_binary_array(
             dataset,
             field,
@@ -714,9 +720,10 @@ async fn materialize_reserved_blob_v2_binary_batch(
             external_sizes,
         )
         .await?;
+        let materialized_data_type = materialized.data_type().clone();
         columns.push(materialized);
         let output_field = public_blob_v2_binary_output_field(field.clone());
-        fields.push(ArrowField::from(&output_field));
+        fields.push(ArrowField::from(&output_field).with_data_type(materialized_data_type));
     }
 
     Ok(RecordBatch::try_new(
@@ -773,6 +780,9 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
     external_sizes: &'a mut ExternalBlobSizes,
 ) -> BoxFuture<'a, Result<u64>> {
     async move {
+        if !field_has_blob_v2_binary_view(field) {
+            return Ok(0);
+        }
         if is_blob_v2_binary_view(field) {
             let descriptions = array.as_struct();
             match blob_version_from_descriptions(descriptions)? {
@@ -910,6 +920,9 @@ fn materialize_blob_v2_binary_array<'a>(
     external_sizes: &'a mut ExternalBlobSizes,
 ) -> BoxFuture<'a, Result<ArrayRef>> {
     async move {
+        if !field_has_blob_v2_binary_view(field) {
+            return Ok(array);
+        }
         if is_blob_v2_binary_view(field) {
             let descriptions = array.as_struct();
             return materialize_blob_v2_descriptors(
@@ -927,27 +940,36 @@ fn materialize_blob_v2_binary_array<'a>(
             ArrowDataType::Struct(_) => {
                 let struct_array = array.as_struct();
                 let mut children = Vec::with_capacity(field.children.len());
-                for (child_field, child_array) in
-                    field.children.iter().zip(struct_array.columns().iter())
+                let mut out_fields = Vec::with_capacity(field.children.len());
+                for ((child_field, child_arrow_field), child_array) in field
+                    .children
+                    .iter()
+                    .zip(struct_array.fields().iter())
+                    .zip(struct_array.columns().iter())
                 {
-                    children.push(
-                        materialize_blob_v2_binary_array(
-                            dataset,
-                            child_field,
-                            child_array.clone(),
-                            row_addrs.clone(),
-                            context,
-                            external_sizes,
-                        )
-                        .await?,
-                    );
+                    if !field_has_blob_v2_binary_view(child_field) {
+                        children.push(child_array.clone());
+                        out_fields.push(child_arrow_field.clone());
+                        continue;
+                    }
+                    let materialized_child = materialize_blob_v2_binary_array(
+                        dataset,
+                        child_field,
+                        child_array.clone(),
+                        row_addrs.clone(),
+                        context,
+                        external_sizes,
+                    )
+                    .await?;
+                    let child_data_type = materialized_child.data_type().clone();
+                    let public_child = public_blob_v2_binary_output_field(child_field.clone());
+                    out_fields.push(Arc::new(
+                        ArrowField::from(&public_child).with_data_type(child_data_type),
+                    ));
+                    children.push(materialized_child);
                 }
-                let public_field = public_blob_v2_binary_output_field(field.clone());
-                let ArrowDataType::Struct(fields) = public_field.data_type() else {
-                    unreachable!("public output field preserved struct type")
-                };
                 Ok(Arc::new(StructArray::try_new(
-                    fields,
+                    out_fields.into(),
                     children,
                     struct_array.nulls().cloned(),
                 )?) as ArrayRef)
@@ -1043,9 +1065,10 @@ async fn materialize_blob_v2_list_array<O: OffsetSizeTrait>(
         external_sizes,
     )
     .await?;
+    let values_data_type = values.data_type().clone();
     let child_field = public_blob_v2_binary_output_field(child.clone());
     let list_array = GenericListArray::<O>::try_new(
-        Arc::new(ArrowField::from(&child_field)),
+        Arc::new(ArrowField::from(&child_field).with_data_type(values_data_type)),
         OffsetBuffer::new(ScalarBuffer::from(normalized_offsets)),
         values,
         list_array.nulls().cloned(),

@@ -121,7 +121,7 @@ fn validity_leaf(field: &Field) -> Option<String> {
 
 /// Top-level names of the projected fields, listing a partially projected
 /// nested field by the paths of its projected leaves.
-pub(super) fn projected_column_names(projection: &Projection) -> Vec<String> {
+pub fn projected_column_names(projection: &Projection) -> Vec<String> {
     fn leaf_count(field: &Field) -> usize {
         if field.children.is_empty() {
             1
@@ -169,6 +169,11 @@ pub struct FilteredReadOptions {
     pub(super) scoped_io_stats: Option<Arc<dyn IoStatsRecorder>>,
     /// A terminal ranked page may attach columns in storage or completion order.
     pub(crate) unordered_row_stream: bool,
+    /// Whether `index_input` is an explicitly cost-gated, reconstructible scalar-index
+    /// prefilter eligible for post-evaluation working-set fallback in `FilteredReadExec`.
+    /// Must remain `false` for literal external masks (`with_row_id_prefilter`) and
+    /// `ScalarIndexPolicy::RequireFull`.
+    pub(crate) scalar_index_cost_gated: bool,
     /// Upper bound on already selected, reorderable search hits, when known.
     pub(crate) selected_page_rows: Option<usize>,
     #[cfg(test)]
@@ -291,6 +296,7 @@ impl FilteredReadOptions {
         Self {
             scoped_io_stats: None,
             unordered_row_stream: false,
+            scalar_index_cost_gated: false,
             selected_page_rows: None,
             #[cfg(test)]
             decode_probe: None,
@@ -433,6 +439,30 @@ impl FilteredReadOptions {
             .fragments
             .clone()
             .unwrap_or_else(|| dataset.fragments().clone());
+        self.retain_selected_fragments(fragments)
+    }
+
+    /// [`Self::selected_fragments`], loading the fragments if the options name none.
+    pub(crate) async fn load_selected_fragments(
+        &self,
+        dataset: &Dataset,
+    ) -> crate::Result<Arc<Vec<Fragment>>> {
+        let fragments = self.load_fragments(dataset).await?;
+        Ok(self.retain_selected_fragments(fragments))
+    }
+
+    /// The fragments these options name, or every fragment of `dataset`.
+    pub(super) async fn load_fragments(
+        &self,
+        dataset: &Dataset,
+    ) -> crate::Result<Arc<Vec<Fragment>>> {
+        match &self.fragments {
+            Some(fragments) => Ok(fragments.clone()),
+            None => dataset.load_all_fragments().await,
+        }
+    }
+
+    fn retain_selected_fragments(&self, fragments: Arc<Vec<Fragment>>) -> Arc<Vec<Fragment>> {
         match &self.physical_row_addr_prefilter {
             Some(rows) => Arc::new(
                 fragments
@@ -455,16 +485,20 @@ impl FilteredReadOptions {
     }
 
     /// The filter of every selected fragment when no index answers a part of it.
-    pub(super) fn filters_without_index(&self, dataset: &Dataset) -> HashMap<u32, Arc<Expr>> {
-        self.full_filter
-            .as_ref()
-            .map_or_else(HashMap::new, |filter| {
-                let filter = Arc::new(filter.clone());
-                self.selected_fragments(dataset)
-                    .iter()
-                    .map(|fragment| (fragment.id as u32, filter.clone()))
-                    .collect()
-            })
+    pub(super) async fn filters_without_index(
+        &self,
+        dataset: &Dataset,
+    ) -> crate::Result<HashMap<u32, Arc<Expr>>> {
+        let Some(filter) = &self.full_filter else {
+            return Ok(HashMap::new());
+        };
+        let filter = Arc::new(filter.clone());
+        Ok(self
+            .load_selected_fragments(dataset)
+            .await?
+            .iter()
+            .map(|fragment| (fragment.id as u32, filter.clone()))
+            .collect())
     }
 
     /// Specify the fragments to read.

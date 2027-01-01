@@ -15,7 +15,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use options::projected_column_names;
+pub(crate) use options::projected_column_names;
 pub use options::{FilteredReadOptions, FilteredReadThreadingMode};
 pub(crate) use options::{filter_read_columns, io_buffer_size};
 pub use stream::coalesce_batches;
@@ -131,7 +131,10 @@ use super::read_budget::{
     self, DecodedColumnWidths, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation,
     UnitSplitter,
 };
-use super::scalar_index::{ScalarIndexExec, attach_shared_opened_indices, finalize_to_row_addrs};
+use super::scalar_index::{
+    ScalarIndexExec, attach_shared_opened_indices, default_working_set_cap_bytes,
+    finalize_to_row_addrs, realized_mask_exceeds_working_set_cap,
+};
 use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, query_read_budget,
     schema_fixes_width,
@@ -643,14 +646,100 @@ impl FilteredReadInternalPlan {
 
     /// Read every live row of the selected fragments. Which rows those are is
     /// left to the reads of the fragments, so this plan needs no I/O.
-    fn for_all_live_rows(dataset: &Dataset, options: &FilteredReadOptions) -> Self {
-        Self {
+    async fn for_all_live_rows(dataset: &Dataset, options: &FilteredReadOptions) -> Result<Self> {
+        Ok(Self {
             ranges_exclude_deletions: true,
             rows: BTreeMap::new(),
             all_live_rows: true,
             physical_selection: None,
-            filters: options.filters_without_index(dataset),
+            filters: options.filters_without_index(dataset).await?,
             scan_range_after_filter: options.scan_range_after_filter.clone(),
+        })
+    }
+
+    /// Stream an evaluated `AllowList` index mask via `physical_selection` so
+    /// per-fragment range expansion and deletion checks happen lazily as each
+    /// fragment opens, avoiding a scan-wide `BTreeMap<u32, Vec<Range<u64>>>`
+    /// working-set spike while still skipping recheck column reads on exact
+    /// covered fragments.
+    fn from_streaming_allow_list(
+        scoped_fragments: &[Fragment],
+        options: &FilteredReadOptions,
+        evaluated: &EvaluatedIndex,
+    ) -> Self {
+        let allowed = evaluated
+            .index_result
+            .upper
+            .allow_list()
+            .expect("from_streaming_allow_list requires an AllowList upper bound");
+        let full_filter = options.full_filter.clone().map(Arc::new);
+        let refine_filter = options.refine_filter.clone().map(Arc::new);
+        let mut selection = RowAddrTreeMap::new();
+        let mut filters = HashMap::new();
+        for fragment in scoped_fragments {
+            let fragment_id = fragment.id as u32;
+            let prefilter_bitmap = match &options.physical_row_addr_prefilter {
+                None => None,
+                Some(prefilter) => match prefilter.get(&fragment_id) {
+                    None => continue,
+                    Some(RowAddrSelection::Full) => None,
+                    Some(RowAddrSelection::Partial(pbm)) if pbm.is_empty() => continue,
+                    Some(RowAddrSelection::Partial(pbm)) => Some(pbm),
+                },
+            };
+            if evaluated.applicable_fragments.contains(fragment_id) {
+                let selected = match (allowed.get(&fragment_id), prefilter_bitmap) {
+                    (None, _) => false,
+                    (Some(RowAddrSelection::Full), None) => {
+                        selection.insert_fragment(fragment_id);
+                        true
+                    }
+                    (Some(RowAddrSelection::Full), Some(pbm)) => {
+                        selection.insert_bitmap(fragment_id, pbm.clone());
+                        true
+                    }
+                    (Some(RowAddrSelection::Partial(bm)), None) if !bm.is_empty() => {
+                        selection.insert_bitmap(fragment_id, bm.clone());
+                        true
+                    }
+                    (Some(RowAddrSelection::Partial(bm)), Some(pbm)) if !bm.is_empty() => {
+                        let intersected = bm & pbm;
+                        if !intersected.is_empty() {
+                            selection.insert_bitmap(fragment_id, intersected);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    (Some(RowAddrSelection::Partial(_)), _) => false,
+                };
+                if selected {
+                    let filter = if evaluated.index_result.is_exact() {
+                        &refine_filter
+                    } else {
+                        &full_filter
+                    };
+                    if let Some(filter) = filter {
+                        filters.insert(fragment_id, filter.clone());
+                    }
+                }
+            } else if !options.only_indexed_fragments {
+                match prefilter_bitmap {
+                    None => selection.insert_fragment(fragment_id),
+                    Some(pbm) => selection.insert_bitmap(fragment_id, pbm.clone()),
+                }
+                if let Some(filter) = &full_filter {
+                    filters.insert(fragment_id, filter.clone());
+                }
+            }
+        }
+        Self {
+            ranges_exclude_deletions: false,
+            rows: BTreeMap::new(),
+            all_live_rows: false,
+            physical_selection: Some(Arc::new(selection)),
+            filters,
+            scan_range_after_filter: None,
         }
     }
 
@@ -681,6 +770,14 @@ impl FilteredReadInternalPlan {
     /// Convert internal plan (ranges) to external plan (bitmap) for distributed execution
     fn to_external_plan(&self, fragments: &[Fragment]) -> FilteredReadPlan {
         let mut rows = RowAddrTreeMap::new();
+        if self.all_live_rows {
+            for fragment in fragments {
+                if fragment.physical_rows == Some(0) {
+                    continue;
+                }
+                rows.insert_fragment(fragment.id as u32);
+            }
+        }
         for (fragment_id, ranges) in &self.rows {
             if !ranges.is_empty() {
                 rows.insert_bitmap(*fragment_id, ranges_to_bitmap(ranges, true));
@@ -824,10 +921,14 @@ impl FilteredReadExec {
             carried_schema.as_ref(),
             &fields_to_read,
         );
-        let output_schema = Arc::new(arrow_schema::Schema::from(
-            &crate::dataset::blob::public_blob_v2_binary_output_schema(
-                &materialization_output_schema,
-            ),
+        let public_output_schema = crate::dataset::blob::public_blob_v2_binary_output_schema(
+            &materialization_output_schema,
+        );
+        let output_schema = Arc::new(super::TakeExec::output_arrow_schema(
+            dataset.schema(),
+            carried_schema.as_ref(),
+            &fields_to_read,
+            &public_output_schema,
         ));
         let bytes_per_row = estimated_bytes_per_row(
             output_schema.as_ref(),
@@ -886,11 +987,16 @@ impl FilteredReadExec {
         } else {
             materialization_output_schema.clone()
         };
-        let mut intermediate_fields = arrow_schema::Schema::from(&intermediate_lance_schema)
-            .fields()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut intermediate_fields = super::TakeExec::output_arrow_schema(
+            dataset.schema(),
+            carried_schema.as_ref(),
+            &fields_to_read,
+            &intermediate_lance_schema,
+        )
+        .fields()
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
         if materialize_blob_v2_binary
             && !intermediate_fields
                 .iter()
@@ -1080,15 +1186,31 @@ impl FilteredReadExec {
         }
     }
 
-    /// Build an internal read plan, optionally restricting fragment planning and
-    /// every selection representation to `candidate_fragments` before opening
-    /// fragment deletion vectors or row-count metadata.
-    async fn build_internal_plan(
-        dataset: Arc<Dataset>,
+    async fn evaluate_index_input(
+        dataset: &Dataset,
         options: &FilteredReadOptions,
-        index_input: Option<&Arc<dyn ExecutionPlan>>,
+        index_input: &Arc<dyn ExecutionPlan>,
         partition: usize,
         ctx: Arc<TaskContext>,
+    ) -> Result<Arc<EvaluatedIndex>> {
+        let mut index_search = index_input.execute(partition, ctx)?;
+        let index_search_result = index_search.next().await.ok_or_else(|| {
+            Error::internal("Index search did not yield any results".to_string())
+        })??;
+        let mut idx = EvaluatedIndex::try_from_arrow(&index_search_result)?;
+        idx.index_result = finalize_to_row_addrs(dataset, idx.index_result).await?;
+        // `overlay_block` is always constructed as a block list (see
+        // `Scanner::stale_rows_block_mask`), so `block_list()` is always `Some`.
+        if let Some(block_list) = options.overlay_block.as_ref().and_then(|b| b.block_list()) {
+            idx = idx.without_rows(block_list);
+        }
+        Ok(Arc::new(idx))
+    }
+
+    async fn build_internal_plan_with_evaluated_index(
+        dataset: Arc<Dataset>,
+        options: &FilteredReadOptions,
+        evaluated_index: Option<Arc<EvaluatedIndex>>,
         candidate_fragments: Option<&RoaringBitmap>,
     ) -> Result<FilteredReadInternalPlan> {
         if let Some(candidates) = candidate_fragments
@@ -1101,13 +1223,13 @@ impl FilteredReadExec {
 
         if let Some(rows) = &options.physical_row_addr_prefilter {
             validate_physical_rows(&dataset, rows).await?;
-            if index_input.is_none() {
+            if evaluated_index.is_none() {
                 let mut plan = FilteredReadInternalPlan {
                     ranges_exclude_deletions: false,
                     rows: BTreeMap::new(),
                     all_live_rows: false,
                     physical_selection: (!options.only_indexed_fragments).then(|| rows.clone()),
-                    filters: options.filters_without_index(&dataset),
+                    filters: options.filters_without_index(&dataset).await?,
                     scan_range_after_filter: options.scan_range_after_filter.clone(),
                 };
                 if let Some(candidates) = candidate_fragments {
@@ -1116,26 +1238,10 @@ impl FilteredReadExec {
                 return Ok(plan);
             }
         }
-        // Execute index if present
-        let mut evaluated_index = None;
-        if let Some(index_input) = index_input {
-            let mut index_search = index_input.execute(partition, ctx)?;
-            let index_search_result = index_search.next().await.ok_or_else(|| {
-                Error::internal("Index search did not yield any results".to_string())
-            })??;
-            let mut idx = EvaluatedIndex::try_from_arrow(&index_search_result)?;
-            idx.index_result = finalize_to_row_addrs(&dataset, idx.index_result).await?;
-            // `overlay_block` is always constructed as a block list (see
-            // `Scanner::stale_rows_block_mask`), so `block_list()` is always `Some`.
-            if let Some(block_list) = options.overlay_block.as_ref().and_then(|b| b.block_list()) {
-                idx = idx.without_rows(block_list);
-            }
-            evaluated_index = Some(Arc::new(idx));
-        }
 
         // Load fragments to compute the plan
         let io_parallelism = dataset.table_state.storage.io_parallelism();
-        let fragments = options.selected_fragments(dataset.as_ref());
+        let fragments = options.load_selected_fragments(&dataset).await?;
         let table = Arc::new(dataset.table_view().to_table());
 
         let with_deleted_rows = options.with_deleted_rows;
@@ -1191,6 +1297,164 @@ impl FilteredReadExec {
         Ok(plan)
     }
 
+    /// Evaluate `index_input` and build an internal plan subject to the
+    /// scalar-index cost gate and realized-mask working-set cap. Shared by both
+    /// local execution (`obtain_stream`) and distributed plan export
+    /// (`get_or_create_plan`) so exported plans never bypass the memory guard.
+    async fn build_internal_plan_for_index(
+        dataset: Arc<Dataset>,
+        options: &FilteredReadOptions,
+        index_input: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+        ctx: Arc<TaskContext>,
+        candidate_fragments: Option<&RoaringBitmap>,
+    ) -> Result<FilteredReadInternalPlan> {
+        if let Some(candidates) = candidate_fragments
+            && candidates.is_empty()
+        {
+            return Ok(FilteredReadInternalPlan::empty(
+                options.scan_range_after_filter.clone(),
+            ));
+        }
+
+        let evaluated =
+            Self::evaluate_index_input(dataset.as_ref(), options, index_input, partition, ctx)
+                .await?;
+
+        let explicit_scalar_gate = index_input
+            .downcast_ref::<ScalarIndexExec>()
+            .and_then(|s| s.cost_gate());
+        let can_fallback_to_full_filter = !options.only_indexed_fragments
+            && options.overlay_block.is_none()
+            && options.full_filter.is_some();
+        let explicit_declined_sentinel = can_fallback_to_full_filter
+            && evaluated.applicable_fragments.is_empty()
+            && !evaluated.index_result.is_exact()
+            && evaluated.index_result.upper == RowAddrMask::all_rows();
+        let gate_active = can_fallback_to_full_filter
+            && (explicit_scalar_gate.is_some() || options.scalar_index_cost_gated);
+        let can_stream_allow_list = !explicit_declined_sentinel
+            && !evaluated.applicable_fragments.is_empty()
+            && matches!(evaluated.index_result.upper, RowAddrMask::AllowList(_))
+            && options.scan_range_before_filter.is_none()
+            && options.scan_range_after_filter.is_none()
+            && options.overlay_block.is_none();
+
+        let declined = if explicit_declined_sentinel
+            || (gate_active && evaluated.applicable_fragments.is_empty())
+        {
+            true
+        } else if gate_active || can_stream_allow_list {
+            let working_set_cap = explicit_scalar_gate
+                .map(|g| g.working_set_cap_bytes)
+                .unwrap_or_else(|| default_working_set_cap_bytes(1));
+            let selected = options.load_selected_fragments(&dataset).await?;
+            let scoped_frags = match candidate_fragments {
+                Some(candidates) => Arc::new(
+                    selected
+                        .iter()
+                        .filter(|f| candidates.contains(f.id as u32))
+                        .cloned()
+                        .collect(),
+                ),
+                None => selected,
+            };
+            let mut exceeds_cap = realized_mask_exceeds_working_set_cap(
+                &scoped_frags,
+                &evaluated.applicable_fragments,
+                &evaluated.index_result.upper,
+                options.physical_row_addr_prefilter.as_deref(),
+                options.only_indexed_fragments,
+                options.scan_range_after_filter.is_some(),
+                options.with_deleted_rows,
+                working_set_cap,
+            );
+            if !exceeds_cap && evaluated.index_result.is_at_least() {
+                exceeds_cap = realized_mask_exceeds_working_set_cap(
+                    &scoped_frags,
+                    &evaluated.applicable_fragments,
+                    &evaluated.index_result.lower,
+                    options.physical_row_addr_prefilter.as_deref(),
+                    options.only_indexed_fragments,
+                    options.scan_range_after_filter.is_some(),
+                    options.with_deleted_rows,
+                    working_set_cap,
+                );
+            }
+            if exceeds_cap && can_stream_allow_list {
+                if let Some(rows) = &options.physical_row_addr_prefilter {
+                    validate_physical_rows(&dataset, rows).await?;
+                }
+                return Ok(FilteredReadInternalPlan::from_streaming_allow_list(
+                    &scoped_frags,
+                    options,
+                    &evaluated,
+                ));
+            }
+            exceeds_cap && gate_active
+        } else {
+            false
+        };
+
+        if declined {
+            if options.reads_all_live_rows() {
+                FilteredReadInternalPlan::for_all_live_rows(&dataset, options).await
+            } else {
+                // Preserve physical_selection / scan_range_before_filter /
+                // with_deleted_rows when reads_all_live_rows() is false.
+                Self::build_internal_plan_with_evaluated_index(
+                    dataset,
+                    options,
+                    None,
+                    candidate_fragments,
+                )
+                .await
+            }
+        } else {
+            Self::build_internal_plan_with_evaluated_index(
+                dataset,
+                options,
+                Some(evaluated),
+                candidate_fragments,
+            )
+            .await
+        }
+    }
+
+    /// Build an internal read plan, optionally restricting fragment planning and
+    /// every selection representation to `candidate_fragments` before opening
+    /// fragment deletion vectors or row-count metadata.
+    async fn build_internal_plan(
+        dataset: Arc<Dataset>,
+        options: &FilteredReadOptions,
+        index_input: Option<&Arc<dyn ExecutionPlan>>,
+        partition: usize,
+        ctx: Arc<TaskContext>,
+        candidate_fragments: Option<&RoaringBitmap>,
+    ) -> Result<FilteredReadInternalPlan> {
+        if let Some(candidates) = candidate_fragments
+            && candidates.is_empty()
+        {
+            return Ok(FilteredReadInternalPlan::empty(
+                options.scan_range_after_filter.clone(),
+            ));
+        }
+
+        if let Some(index_input) = index_input {
+            return Self::build_internal_plan_for_index(
+                dataset,
+                options,
+                index_input,
+                partition,
+                ctx,
+                candidate_fragments,
+            )
+            .await;
+        }
+        Self::build_internal_plan_with_evaluated_index(dataset, options, None, candidate_fragments)
+            .await
+    }
+
     /// Get or create the internal plan
     async fn get_or_create_plan_impl<'a>(
         plan_cell: &'a OnceCell<FilteredReadInternalPlan>,
@@ -1225,12 +1489,8 @@ impl FilteredReadExec {
             ctx,
         )
         .await?;
-        let fragments = self
-            .options
-            .fragments
-            .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments());
-        Ok(internal_plan.to_external_plan(fragments))
+        let fragments = self.options.load_fragments(&self.dataset).await?;
+        Ok(internal_plan.to_external_plan(&fragments))
     }
 
     fn obtain_stream(
@@ -1302,7 +1562,9 @@ impl FilteredReadExec {
                             options.ignored_scalar_index_names.clone(),
                             options.fragments.as_deref().map(Vec::as_slice),
                             shared_opened_indices.clone().unwrap_or_default(),
-                        );
+                        )
+                        .await
+                        .map_err(|e| DataFusionError::External(e.into()))?;
                         let pruner = Arc::new(pruner);
                         if let Some(candidates) = pruner
                             .initial_candidates()
@@ -1335,7 +1597,9 @@ impl FilteredReadExec {
                         static_candidates |= dynamic_filter::non_manifest_fragment_bitmap(
                             dataset.as_ref(),
                             options.fragments.as_deref().map(Vec::as_slice),
-                        );
+                        )
+                        .await
+                        .map_err(|e| DataFusionError::External(e.into()))?;
                         initial_candidates = Some(match initial_candidates {
                             Some(existing) => existing & static_candidates,
                             None => static_candidates,
@@ -1357,9 +1621,9 @@ impl FilteredReadExec {
                 } else if index_input.is_none() && options.reads_all_live_rows() {
                     if let Some(candidates) = &initial_candidates {
                         let narrowed: Vec<Fragment> = options
-                            .fragments
-                            .as_ref()
-                            .unwrap_or_else(|| dataset.fragments())
+                            .load_fragments(&dataset)
+                            .await
+                            .map_err(|e| DataFusionError::External(e.into()))?
                             .iter()
                             .filter(|fragment| candidates.contains(fragment.id as u32))
                             .cloned()
@@ -1367,18 +1631,18 @@ impl FilteredReadExec {
                         options.fragments = Some(Arc::new(narrowed));
                     }
                     FilteredReadInternalPlan::for_all_live_rows(&dataset, &options)
-                } else if has_dynamic_filters || initial_candidates.is_some() {
-                    let scoped_index_input = match (&index_input, &shared_opened_indices) {
-                        (Some(input), Some(cache)) => Some(
-                            attach_shared_opened_indices(input, &dataset, cache)
-                                .map_err(|e| DataFusionError::External(e.into()))?,
-                        ),
-                        (other, _) => other.clone(),
+                        .await
+                        .map_err(|e| DataFusionError::External(e.into()))?
+                } else if let Some(input) = &index_input {
+                    let scoped_index_input = match &shared_opened_indices {
+                        Some(cache) => attach_shared_opened_indices(input, &dataset, cache)
+                            .map_err(|e| DataFusionError::External(e.into()))?,
+                        None => input.clone(),
                     };
-                    let plan = Self::build_internal_plan(
+                    let plan = Self::build_internal_plan_for_index(
                         dataset.clone(),
                         &options,
-                        scoped_index_input.as_ref(),
+                        &scoped_index_input,
                         partition,
                         context.clone(),
                         initial_candidates.as_ref(),
@@ -1387,9 +1651,34 @@ impl FilteredReadExec {
                     .map_err(|e| DataFusionError::External(e.into()))?;
                     if let Some(candidates) = &initial_candidates {
                         let narrowed: Vec<Fragment> = options
-                            .fragments
-                            .as_ref()
-                            .unwrap_or_else(|| dataset.fragments())
+                            .load_fragments(&dataset)
+                            .await
+                            .map_err(|e| DataFusionError::External(e.into()))?
+                            .iter()
+                            .filter(|fragment| candidates.contains(fragment.id as u32))
+                            .cloned()
+                            .collect();
+                        options.fragments = Some(Arc::new(narrowed));
+                    } else if !has_dynamic_filters {
+                        let _ = plan_cell.set(plan.clone());
+                    }
+                    plan
+                } else if has_dynamic_filters || initial_candidates.is_some() {
+                    let plan = Self::build_internal_plan(
+                        dataset.clone(),
+                        &options,
+                        None,
+                        partition,
+                        context.clone(),
+                        initial_candidates.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| DataFusionError::External(e.into()))?;
+                    if let Some(candidates) = &initial_candidates {
+                        let narrowed: Vec<Fragment> = options
+                            .load_fragments(&dataset)
+                            .await
+                            .map_err(|e| DataFusionError::External(e.into()))?
                             .iter()
                             .filter(|fragment| candidates.contains(fragment.id as u32))
                             .cloned()
@@ -1402,7 +1691,7 @@ impl FilteredReadExec {
                         &plan_cell,
                         dataset.clone(),
                         &options,
-                        index_input.as_ref(),
+                        None,
                         partition,
                         context.clone(),
                     )
@@ -1410,6 +1699,7 @@ impl FilteredReadExec {
                     .map_err(|e| DataFusionError::External(e.into()))?
                     .clone()
                 };
+                let used_index = index_input.is_some() && !plan.all_live_rows;
                 // Release the execution-local cache reference before data I/O starts;
                 // non-watching scans drop all retained segments immediately here.
                 drop(shared_opened_indices);
@@ -1422,15 +1712,20 @@ impl FilteredReadExec {
                     )
                     .with_decoded_column_widths(decoded_column_widths)
                 });
+                let fragments = options
+                    .load_fragments(&dataset)
+                    .await
+                    .map_err(|e| DataFusionError::External(e.into()))?;
                 let new_running_stream = FilteredReadStream::try_new(
                     dataset,
                     options,
+                    fragments,
                     Arc::new(FilteredReadGlobalMetrics::new(&metrics)),
                     plan,
                     None,
                     None,
                     None,
-                    index_input.is_some(),
+                    used_index,
                     materialization_context,
                     true,
                     scan_budget,
@@ -1812,23 +2107,32 @@ impl RowStreamRead {
     ) -> Result<(FilteredReadInternalPlan, Vec<Fragment>)> {
         let options = &self.source.read_options;
         let table = Arc::new(self.dataset.table_view().to_table());
+        // Unknown and out-of-scope fragments drop like stale keys.
+        let descriptors: Vec<Option<(usize, Cow<'_, Fragment>)>> = match &options.fragments {
+            Some(fragments) => addrs
+                .iter()
+                .map(|(fragment_id, _)| {
+                    let position = *self.source.scoped_fragment_positions.get(fragment_id)?;
+                    Some((position, Cow::Borrowed(&fragments[position])))
+                })
+                .collect(),
+            None => {
+                let ids: Vec<u64> = addrs.iter().map(|(&id, _)| u64::from(id)).collect();
+                let fragments = self.dataset.load_fragments(&ids).await?;
+                ids.iter()
+                    .zip(fragments)
+                    .map(|(&id, fragment)| Some((id as usize, fragment?)))
+                    .collect()
+            }
+        };
         let fragment_futures = addrs
             .iter()
-            .filter_map(|(&fragment_id, requested)| {
-                // Unknown and out-of-scope fragments drop like stale keys.
-                let (position, descriptor) = match &options.fragments {
-                    Some(fragments) => {
-                        let position = *self.source.scoped_fragment_positions.get(&fragment_id)?;
-                        (position, &fragments[position])
-                    }
-                    None => (
-                        fragment_id as usize,
-                        self.dataset.find_fragment(u64::from(fragment_id))?,
-                    ),
-                };
+            .zip(descriptors)
+            .filter_map(|((&fragment_id, requested), descriptor)| {
+                let (position, descriptor) = descriptor?;
                 let dataset = self.dataset.clone();
                 let table = table.clone();
-                let descriptor = descriptor.clone();
+                let descriptor = descriptor.into_owned();
                 Some(async move {
                     let fragment =
                         FilteredReadStream::load_fragment(dataset, table, descriptor, false, false)
@@ -2081,7 +2385,7 @@ impl RowStreamRead {
                 Some(allowed) => match allowed.get(&fragment_id) {
                     Some(RowAddrSelection::Full) => offsets,
                     Some(RowAddrSelection::Partial(bitmap)) => {
-                        FilteredReadStream::intersect_ranges(&offsets, &bitmap_to_ranges(bitmap))
+                        FilteredReadStream::intersect_ranges_with_bitmap(&offsets, bitmap)
                     }
                     None => continue,
                 },
@@ -2164,24 +2468,23 @@ impl RowStreamRead {
     /// Read the batch's planned ranges through the same executor as a scan,
     /// returning the rows in storage order, deduplicated, with the key
     /// column included
-    fn planned_read(
+    async fn planned_read(
         &self,
         internal_plan: FilteredReadInternalPlan,
         options: FilteredReadOptions,
         batch_index: u32,
     ) -> DataFusionResult<FilteredReadStream> {
-        let fragment_count = self
-            .source
-            .read_options
-            .fragments
-            .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments())
-            .len();
+        let fragment_count = self.source.read_options.fragments.as_ref().map_or_else(
+            || self.dataset.count_fragments(),
+            |fragments| fragments.len(),
+        );
         // Use the full scope as the stride even when this batch reads a subset.
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
+        let fragments = options.load_fragments(&self.dataset).await?;
         Ok(FilteredReadStream::try_new(
             self.dataset.clone(),
             options,
+            fragments,
             self.global_metrics.clone(),
             internal_plan,
             Some(self.scan_scheduler.clone()),
@@ -2373,7 +2676,7 @@ impl DisplayAs for FilteredReadExec {
                         .fragments
                         .as_ref()
                         .map(|f| f.len())
-                        .unwrap_or(self.dataset.fragments().len()),
+                        .unwrap_or_else(|| self.dataset.count_fragments()),
                     self.options.scan_range_before_filter,
                     self.options.scan_range_after_filter,
                     self.options.projection.with_row_id,
@@ -2404,7 +2707,7 @@ impl DisplayAs for FilteredReadExec {
                         .fragments
                         .as_ref()
                         .map(|f| f.len())
-                        .unwrap_or(self.dataset.fragments().len()),
+                        .unwrap_or_else(|| self.dataset.count_fragments()),
                     self.options.scan_range_before_filter,
                     self.options.scan_range_after_filter,
                     self.options.projection.with_row_id,

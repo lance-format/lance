@@ -985,7 +985,9 @@ async fn resolve_query_parsers(
                 continue;
             }
             if matches!(planning, ScalarIndexPlanning::MetadataOnly) {
-                if super::provenance::legacy_row_id_has_suspect_fragments(dataset, pending.index) {
+                if super::provenance::legacy_row_id_has_suspect_fragments(dataset, pending.index)
+                    .await?
+                {
                     return Ok(None);
                 }
                 union_fragment_bitmap(fragment_bitmaps, &pending.field_path, pending.index);

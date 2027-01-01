@@ -3007,8 +3007,11 @@ mod tests {
         let segs = ds.load_indices().await.unwrap();
         assert_eq!(segs.len(), 2);
         let seg_refs: Vec<&TableIndexMetadata> = segs.iter().collect();
-        let (live_segs, dormant_segs) =
-            crate::index::append::partition_dormant_vector_segments(&ds, &seg_refs, None);
+        let (live_segs, dormant_segs) = crate::index::append::partition_dormant_vector_segments(
+            ds.fragment_bitmap(),
+            &seg_refs,
+            None,
+        );
         assert_eq!(live_segs.len(), 1);
         assert_eq!(dormant_segs.len(), 1);
         assert_eq!(dormant_segs[0].uuid, seg0.uuid);

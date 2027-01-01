@@ -190,7 +190,7 @@ impl Scanner {
 
     pub fn from_fragment(dataset: Arc<Dataset>, fragment: Fragment) -> Self {
         Self {
-            fragments: Some(vec![fragment]),
+            fragments: Some(Arc::new(vec![fragment])),
             ..Self::new(dataset)
         }
     }
@@ -210,7 +210,7 @@ impl Scanner {
     /// [`Self::with_index_segments`]. For ordinary scans, [`Self::scan_in_order`] preserves
     /// the fragment list's order; vector search ranks results by distance instead.
     pub fn with_fragments(&mut self, fragments: Vec<Fragment>) -> &mut Self {
-        self.fragments = Some(fragments);
+        self.fragments = Some(Arc::new(fragments));
         self
     }
 

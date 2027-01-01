@@ -1004,9 +1004,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         let col = reuse.map_or(c, |reuse| reuse.physical_of(c));
                         (self.lead[c].term_index(), st.freq[col * cap + i])
                     }),
-                )? && let Some(kth) = candidates.kth_score_if_full()
+                )? && self.on_candidate_inserted(candidates, params.wand_factor)
                 {
-                    self.update_threshold(kth, params.wand_factor);
+                    break;
                 }
             }
         }

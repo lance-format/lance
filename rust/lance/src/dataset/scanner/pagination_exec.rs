@@ -1424,7 +1424,7 @@ impl Scanner {
             )
             .into());
         }
-        self.validate_options()?;
+        self.validate_options().await?;
 
         // 2. Closed-world scope allowlist (ScanKeyset, OrderKeyset, FtsSearchAfter, VectorFrontier).
         if self.nearest.is_some() {
@@ -1946,7 +1946,7 @@ impl Scanner {
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> std::result::Result<QueryResult, MetadataExecutionError> {
-        let manifest_frags = self.dataset.fragments();
+        let manifest_frags = self.dataset.load_all_fragments().await?;
         let frag_id_to_ord: HashMap<u64, u32> = manifest_frags
             .iter()
             .enumerate()
@@ -2039,7 +2039,7 @@ impl Scanner {
         addr_scanner.pagination = None;
         addr_scanner.limit = None;
         addr_scanner.offset = None;
-        addr_scanner.fragments = Some(selected_frags.clone());
+        addr_scanner.fragments = Some(Arc::new(selected_frags.clone()));
         addr_scanner.physical_row_addr_prefilter = boundary_prefilter;
         addr_scanner.ordered = true;
         // If any candidate fragment carries a data overlay, disable scalar index so

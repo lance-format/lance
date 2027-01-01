@@ -14,7 +14,10 @@ use std::sync::Arc;
 
 use roaring::RoaringBitmap;
 
-use arrow_array::{Array, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
+use arrow_array::builder::BooleanBuilder;
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type,
+};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
@@ -568,21 +571,48 @@ impl RowIdRemapper for TombstoneRowIdRemapper {
                     "row-ID column {row_id_idx} must exist and have type UInt64"
                 ))
             })?;
-        let (positions, ids): (Vec<_>, Vec<_>) = ids
-            .iter()
-            .enumerate()
-            .filter_map(|(position, id)| {
-                id.and_then(|id| self.remap_row_id(id))
-                    .map(|id| (position as u64, id))
-            })
-            .unzip();
-        let positions = UInt64Array::from(positions);
-        let mut columns = batch
+        let has_nulls = ids.null_count() > 0;
+        let mut keep_builder = BooleanBuilder::with_capacity(ids.len());
+        let mut kept_ids = Vec::with_capacity(ids.len());
+        for (idx, &id) in ids.values().iter().enumerate() {
+            let kept = if has_nulls && ids.is_null(idx) {
+                None
+            } else {
+                self.remap_row_id(id)
+            };
+            match kept {
+                Some(id) => {
+                    keep_builder.append_value(true);
+                    kept_ids.push(id);
+                }
+                None => keep_builder.append_value(false),
+            }
+        }
+        if kept_ids.is_empty() {
+            return Ok(RecordBatch::new_empty(batch.schema()));
+        }
+        if kept_ids.len() == batch.num_rows() {
+            return Ok(batch);
+        }
+        let keep: BooleanArray = keep_builder.finish();
+        let mut filter_builder = arrow_select::filter::FilterBuilder::new(&keep);
+        if batch.num_columns() > 2 {
+            filter_builder = filter_builder.optimize();
+        }
+        let predicate = filter_builder.build();
+        let new_row_ids: ArrayRef = Arc::new(UInt64Array::from(kept_ids));
+        let columns = batch
             .columns()
             .iter()
-            .map(|array| arrow_select::take::take(array, &positions, None))
+            .enumerate()
+            .map(|(idx, array)| {
+                if idx == row_id_idx {
+                    Ok(new_row_ids.clone())
+                } else {
+                    predicate.filter(array.as_ref())
+                }
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        columns[row_id_idx] = Arc::new(UInt64Array::from(ids));
         Ok(RecordBatch::try_new(batch.schema(), columns)?)
     }
 }
@@ -975,5 +1005,143 @@ mod tests {
             );
             assert_eq!(*rec.chunk_sizes.lock().unwrap(), vec![9]);
         });
+    }
+
+    #[test]
+    fn tombstone_remapper_handles_all_kept_partial_and_empty() {
+        use arrow_array::{FixedSizeListArray, UInt8Array, types::UInt8Type};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let tombstone = lance_core::utils::address::RowAddress::TOMBSTONE_ROW;
+        let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+        let codes = Arc::new(
+            FixedSizeListArray::try_new(
+                item_field,
+                4,
+                Arc::new(UInt8Array::from_iter_values(0u8..12)),
+                None,
+            )
+            .unwrap(),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new("code", codes.data_type().clone(), false),
+        ]));
+
+        // All kept: zero-copy passthrough.
+        let batch_all = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![10, 20, 30])), codes.clone()],
+        )
+        .unwrap();
+        let out_all = TombstoneRowIdRemapper
+            .remap_row_ids_record_batch(batch_all.clone(), 0)
+            .unwrap();
+        assert_eq!(out_all, batch_all);
+
+        // Partial tombstones.
+        let batch_partial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![tombstone, 20, tombstone])),
+                codes.clone(),
+            ],
+        )
+        .unwrap();
+        let out_partial = TombstoneRowIdRemapper
+            .remap_row_ids_record_batch(batch_partial, 0)
+            .unwrap();
+        assert_eq!(out_partial.num_rows(), 1);
+        assert_eq!(
+            out_partial
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[20]
+        );
+        assert_eq!(
+            out_partial
+                .column(1)
+                .as_fixed_size_list()
+                .value(0)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .as_ref(),
+            &[4, 5, 6, 7]
+        );
+
+        // All tombstones.
+        let batch_empty = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from(vec![tombstone, tombstone, tombstone])),
+                codes,
+            ],
+        )
+        .unwrap();
+        let out_empty = TombstoneRowIdRemapper
+            .remap_row_ids_record_batch(batch_empty, 0)
+            .unwrap();
+        assert_eq!(out_empty.num_rows(), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn tombstone_remapper_fixed_size_list_exceeding_u32_child_offset() {
+        use arrow_array::{FixedSizeListArray, UInt8Array, types::UInt8Type};
+        use arrow_schema::{DataType, Field, Schema};
+
+        const DIM: usize = 4096;
+        const OVERFLOW_ROW: usize = (u32::MAX as usize / DIM) + 1; // 1,048,576
+        const NUM_ROWS: usize = OVERFLOW_ROW + 1; // 1,048,577
+
+        let mut raw = vec![0u8; NUM_ROWS * DIM];
+        raw[0..DIM].fill(0x11);
+        raw[OVERFLOW_ROW * DIM..(OVERFLOW_ROW + 1) * DIM].fill(0xAA);
+
+        let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+        let codes = Arc::new(
+            FixedSizeListArray::try_new(
+                item_field,
+                DIM as i32,
+                Arc::new(UInt8Array::from(raw)),
+                None,
+            )
+            .unwrap(),
+        );
+        let tombstone = lance_core::utils::address::RowAddress::TOMBSTONE_ROW;
+        let mut row_ids = vec![tombstone; NUM_ROWS];
+        row_ids[OVERFLOW_ROW] = 42;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new("code", codes.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(row_ids)), codes])
+            .unwrap();
+
+        let remapped = TombstoneRowIdRemapper
+            .remap_row_ids_record_batch(batch, 0)
+            .unwrap();
+        assert_eq!(remapped.num_rows(), 1);
+        assert_eq!(
+            remapped
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[42]
+        );
+        assert!(
+            remapped
+                .column(1)
+                .as_fixed_size_list()
+                .value(0)
+                .as_primitive::<UInt8Type>()
+                .values()
+                .iter()
+                .all(|&b| b == 0xAA),
+            "surviving row 1,048,576 must keep sentinel 0xAA instead of wrapping to row 0 (0x11)"
+        );
     }
 }

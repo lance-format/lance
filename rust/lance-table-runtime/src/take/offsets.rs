@@ -13,7 +13,7 @@ use lance_core::utils::{
     deletion::{DeletionVector, OffsetMapper},
 };
 use lance_core::{Error, Result};
-use lance_table::format::{Fragment, Manifest};
+use lance_table::format::Fragment;
 use lance_table::rowids::{FragmentRowOffset, compute_row_offset_array};
 use roaring::RoaringBitmap;
 
@@ -129,7 +129,7 @@ async fn map_row_offsets_to_row_addresses<'a>(
 #[doc(hidden)]
 pub struct RowOffsetLookup {
     ctx: FragmentReadContext,
-    manifest: Arc<Manifest>,
+    table: Table,
     offsets: HashMap<u32, FragmentRowOffset>,
     // Fragments whose starting offsets are known but whose deletions are not.
     pending: RoaringBitmap,
@@ -147,10 +147,10 @@ impl RowOffsetLookup {
             .map(|addr| RowAddress::from(addr).fragment_id())
             .collect::<RoaringBitmap>();
         if self.offsets.is_empty() {
-            let fragments = &self.manifest.fragments;
+            let fragments = self.table.view().load_all_fragments().await?;
             self.offsets = self
                 .ctx
-                .fragment_row_offsets_for(fragments, Some(&ids))
+                .fragment_row_offsets_for(&fragments, Some(&ids))
                 .await?;
             self.pending = fragments
                 .iter()
@@ -165,16 +165,13 @@ impl RowOffsetLookup {
                 return compute_row_offset_array(addresses, &self.offsets);
             }
             let ctx = &self.ctx;
-            let manifest = &self.manifest;
+            let view = self.table.view();
             let mut reads = stream::iter(ids)
                 .map(|id| async move {
-                    let fragment =
-                        manifest
-                            .find_present_fragment(u64::from(id))
-                            .ok_or_else(|| {
-                                Error::internal(format!("Missing fragment {id} for row offset"))
-                            })?;
-                    let vector = ctx.get_deletion_vector(fragment).await?.ok_or_else(|| {
+                    let fragment = view.load_fragment(u64::from(id)).await?.ok_or_else(|| {
+                        Error::internal(format!("Missing fragment {id} for row offset"))
+                    })?;
+                    let vector = ctx.get_deletion_vector(&fragment).await?.ok_or_else(|| {
                         Error::internal(format!("Missing deletion vector for fragment {id}"))
                     })?;
                     Ok::<_, Error>((id, vector))
@@ -198,7 +195,7 @@ impl TableView<'_> {
     pub fn row_offset_lookup(&self) -> RowOffsetLookup {
         RowOffsetLookup {
             ctx: self.read_context(),
-            manifest: self.manifest.clone(),
+            table: self.to_table(),
             offsets: HashMap::new(),
             pending: RoaringBitmap::new(),
         }

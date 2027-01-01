@@ -974,13 +974,15 @@ impl ExecutionPlan for MatchQueryExec {
                     .map_err(native_search_error)?;
                     (documents, true)
                 } else if address_ranked_eligible {
-                    if !pre_filter.mask().is_select_all() {
-                        // Active deletions or prefilters already load `docs.lance` for
-                        // visibility, so run the exact single-pass `(score DESC, _rowaddr ASC)`
-                        // ranked search directly with `StoredIds` (pinning the address
-                        // projection across visibility, WAND, and candidate extraction).
-                        // On finite-pool exhaustion, fall back to full widened tie completion
-                        // and final reranking.
+                    if !pre_filter.mask().is_select_all() || indices.len() == 1 {
+                        // Active deletions/prefilters already load `docs.lance` for
+                        // visibility, and single-segment queries defer cold `_rowaddr`
+                        // loads across all partitions inside `bm25_search_modern_after`
+                        // before resolving only surviving winners or confirmed overflows.
+                        // Run the unified single-pass `(score DESC, _rowaddr ASC)` search
+                        // directly with `StoredIds` (falling back to widened tie
+                        // completion on finite-pool exhaustion). Multi-segment unfiltered
+                        // queries retain Attempt 1 below for live cross-segment pruning.
                         match search_prepared_segments_with_stable_row_ids(
                             &indices,
                             prepared.clone(),

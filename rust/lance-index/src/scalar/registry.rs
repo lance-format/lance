@@ -1024,18 +1024,38 @@ impl DeepSizeOf for BindingStore {
 struct StoreBoundScalarIndexBinding {
     index_store: BindingStore,
     index: Arc<dyn ScalarIndex>,
-    // With a snapshot, active requests may share a live reader, but the cache
-    // must not extend that reader's lifetime. None preserves live-only plugins.
-    live_index: Option<Weak<dyn ScalarIndex>>,
+    live_index: LiveScalarIndex,
     // The cache wrapper handle used when this binding was constructed so two
     // live sessions sharing a backend and storage never cross-reuse handles.
     cache_handle: WeakLanceCache,
+}
+
+enum LiveScalarIndex {
+    CachedIndex,
+    Weak(Weak<dyn ScalarIndex>),
+    RequestLocal,
 }
 
 impl DeepSizeOf for StoreBoundScalarIndexBinding {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
         self.index_store.deep_size_of_children(context) + self.index.deep_size_of_children(context)
     }
+}
+
+fn is_request_local_scalar_index(index: &dyn ScalarIndex) -> bool {
+    if index
+        .as_any()
+        .is::<crate::scalar::bloomfilter::BloomFilterIndex>()
+    {
+        return true;
+    }
+    if let Some(json) = index
+        .as_any()
+        .downcast_ref::<crate::scalar::json::JsonIndex>()
+    {
+        return is_request_local_scalar_index(json.target_index().as_ref());
+    }
+    false
 }
 
 impl StoreBoundScalarIndexBinding {
@@ -1045,26 +1065,39 @@ impl StoreBoundScalarIndexBinding {
         snapshot: Option<Arc<dyn ScalarIndex>>,
         cache_handle: WeakLanceCache,
     ) -> Self {
+        // Bloom's deferred reads must use the current request's scheduler,
+        // including when wrapped inside a JSON scalar index.
+        // A matching storage binding does not establish scheduler ownership.
+        let request_local = is_request_local_scalar_index(index.as_ref());
         let (index_store, index, live_index) = match snapshot {
             Some(snapshot) => (
                 BindingStore::Weak(Arc::downgrade(&index_store)),
                 snapshot,
-                Some(Arc::downgrade(&index)),
+                LiveScalarIndex::Weak(Arc::downgrade(&index)),
             ),
-            None => (BindingStore::Strong(index_store), index, None),
+            None => (
+                BindingStore::Strong(index_store),
+                index,
+                LiveScalarIndex::CachedIndex,
+            ),
         };
         Self {
             index_store,
             index,
-            live_index,
+            live_index: if request_local {
+                LiveScalarIndex::RequestLocal
+            } else {
+                live_index
+            },
             cache_handle,
         }
     }
 
     fn live_index(&self) -> Option<Arc<dyn ScalarIndex>> {
         match &self.live_index {
-            Some(index) => index.upgrade(),
-            None => Some(self.index.clone()),
+            LiveScalarIndex::CachedIndex => Some(self.index.clone()),
+            LiveScalarIndex::Weak(index) => index.upgrade(),
+            LiveScalarIndex::RequestLocal => None,
         }
     }
 }
@@ -1137,11 +1170,11 @@ impl StoreBoundScalarIndexCacheEntry {
     /// snapshot-only entries whose live handle has dropped fall through without
     /// extra allocations.
     pub fn has_live_index(&self) -> bool {
-        let binding = self.binding.load();
-        binding
-            .live_index
-            .as_ref()
-            .is_none_or(|weak| weak.strong_count() > 0)
+        match &self.binding.load().live_index {
+            LiveScalarIndex::CachedIndex => true,
+            LiveScalarIndex::Weak(index) => index.strong_count() > 0,
+            LiveScalarIndex::RequestLocal => false,
+        }
     }
 
     /// Reuse the cached live index if it is already bound to a default
