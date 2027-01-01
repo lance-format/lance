@@ -8,5 +8,6 @@ mod blob;
 mod claims;
 mod core;
 mod lifecycle;
+mod prepared_lookup;
 mod replay;
 mod support;
