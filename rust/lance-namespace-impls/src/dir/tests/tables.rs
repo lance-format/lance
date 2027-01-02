@@ -331,8 +331,11 @@ fn clustered_vector(id: i32) -> Vec<f32> {
     let cluster = (id as usize) % 4;
     let within = (id as usize) / 4;
     let mut values = Vec::with_capacity(TEST_VECTOR_DIM);
+    // Keep clusters distinct without letting their separation dominate the
+    // 4-bit RQ residuals when IVF trains one centroid for multiple clusters.
+    // The closest cross-cluster pair is >28 apart and every tenth neighbor is <5 away.
     for d in 0..TEST_VECTOR_DIM {
-        let center = if d / 4 == cluster { 50.0 } else { 0.0 };
+        let center = if d / 4 == cluster { 10.0 } else { 0.0 };
         let coord = if d / 4 == cluster {
             (within as f32) * 0.25 + (((within + d) % 5) as f32) * 0.02
         } else {
@@ -468,6 +471,8 @@ async fn assert_vector_index_recall(dataset: &Dataset, queries: &[Vec<f32>], npr
             .copied()
             .collect();
 
+        assert_eq!(truth_ids.len(), K);
+        assert_eq!(indexed_ids.len(), K);
         assert!(
             indexed_ids.is_disjoint(&excluded_ids),
             "indexed search returned deleted or null rows: {indexed_ids:?}"
