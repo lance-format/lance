@@ -13,7 +13,8 @@
 //!   1. scalar     — portable reference, also used for tails
 //!   2. avx2       — zero-extend u8→i16, triple VPMADDWD, 32 elements/iter
 //!   3. avx512vnni — same with VPDPWSSD accumulation, 64 elements/iter
-//!   4. dotprod    — NEON UDOT over four accumulators per term, 64 elements/iter
+//!   4. neon       — widening products and pairwise sums, 16 elements/iter
+//!   5. dotprod    — NEON UDOT over four accumulators per term, 64 elements/iter
 
 use super::{U8_U32_ACCUMULATOR_MAX_LEN, assert_equal_lengths};
 
@@ -45,7 +46,11 @@ lance_core::dispatch! {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            &[arm::COSINE_U8_ACCUM_DOTPROD, COSINE_U8_ACCUM_SCALAR]
+            &[
+                arm::COSINE_U8_ACCUM_DOTPROD,
+                arm::COSINE_U8_ACCUM_NEON,
+                COSINE_U8_ACCUM_SCALAR,
+            ]
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
@@ -268,6 +273,51 @@ mod arm {
     use super::{CosineAccumulators, CosineU8AccumKernel, cosine_u8_accum_scalar};
 
     lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) COSINE_U8_ACCUM_NEON: CosineU8AccumKernel)]
+        /// Accumulate the dot product and both squared norms in one pass.
+        /// Products fit in u16, but their pairwise sums need u32 lanes.
+        pub(super) fn cosine_u8_accum_neon(a: &[u8], b: &[u8]) -> CosineAccumulators {
+            let len = a.len().min(b.len());
+            if len < 8 {
+                return cosine_u8_accum_scalar(&a[..len], &b[..len]);
+            }
+            let (left, left_rest) = a[..len].as_chunks::<16>();
+            let (right, right_rest) = b[..len].as_chunks::<16>();
+            let mut dot = [vdupq_n_u32(0); 2];
+            let mut na = [vdupq_n_u32(0); 2];
+            let mut nb = [vdupq_n_u32(0); 2];
+            for (left, right) in left.iter().zip(right) {
+                // SAFETY: Each chunk holds 16 bytes and NEON permits unaligned loads.
+                let (x, y) = unsafe { (vld1q_u8(left.as_ptr()), vld1q_u8(right.as_ptr())) };
+                let (xl, yl) = (vget_low_u8(x), vget_low_u8(y));
+                dot[0] = vpadalq_u16(dot[0], vmull_u8(xl, yl));
+                na[0] = vpadalq_u16(na[0], vmull_u8(xl, xl));
+                nb[0] = vpadalq_u16(nb[0], vmull_u8(yl, yl));
+                dot[1] = vpadalq_u16(dot[1], vmull_high_u8(x, y));
+                na[1] = vpadalq_u16(na[1], vmull_high_u8(x, x));
+                nb[1] = vpadalq_u16(nb[1], vmull_high_u8(y, y));
+            }
+
+            let (left, left_tail) = left_rest.as_chunks::<8>();
+            let (right, right_tail) = right_rest.as_chunks::<8>();
+            for (left, right) in left.iter().zip(right) {
+                // SAFETY: Both chunks contain eight readable bytes.
+                let (x, y) = unsafe { (vld1_u8(left.as_ptr()), vld1_u8(right.as_ptr())) };
+                dot[0] = vpadalq_u16(dot[0], vmull_u8(x, y));
+                na[0] = vpadalq_u16(na[0], vmull_u8(x, x));
+                nb[0] = vpadalq_u16(nb[0], vmull_u8(y, y));
+            }
+            let tail = cosine_u8_accum_scalar(left_tail, right_tail);
+            CosineAccumulators {
+                dot_ab: vaddvq_u32(vaddq_u32(dot[0], dot[1])).wrapping_add(tail.dot_ab),
+                norm_a_sq: vaddvq_u32(vaddq_u32(na[0], na[1])).wrapping_add(tail.norm_a_sq),
+                norm_b_sq: vaddvq_u32(vaddq_u32(nb[0], nb[1])).wrapping_add(tail.norm_b_sq),
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
         #[target_features("dotprod")]
         #[candidate(pub(super) COSINE_U8_ACCUM_DOTPROD: CosineU8AccumKernel)]
         /// NEON UDOT fused cosine: three UDOT products per 16-byte lane,
@@ -485,14 +535,16 @@ mod tests {
     /// Guards against the tests above silently skipping the NEON kernel.
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn selects_dotprod_kernel_when_supported() {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            assert!(arm::COSINE_U8_ACCUM_DOTPROD.kernel().is_some());
-            assert_eq!(
-                COSINE_U8_ACCUM.selected().name(),
-                arm::COSINE_U8_ACCUM_DOTPROD.name()
-            );
-        }
+    fn selects_best_available_arm_kernel() {
+        let expected = if std::arch::is_aarch64_feature_detected!("dotprod") {
+            arm::COSINE_U8_ACCUM_DOTPROD
+        } else if std::arch::is_aarch64_feature_detected!("neon") {
+            arm::COSINE_U8_ACCUM_NEON
+        } else {
+            COSINE_U8_ACCUM_SCALAR
+        };
+        assert!(expected.kernel().is_some());
+        assert_eq!(COSINE_U8_ACCUM.selected().name(), expected.name());
     }
 
     /// The SIMD kernels are safe functions, so unequal lengths must stay in
