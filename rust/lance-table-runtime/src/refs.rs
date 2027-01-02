@@ -2658,6 +2658,60 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn test_read_listed_ref_skips_only_missing_records() {
+        let found = read_listed_ref(|| async { Ok::<_, Error>(7) })
+            .await
+            .unwrap();
+        assert_eq!(found, Some(7));
+
+        let missing = read_listed_ref(|| async { Err::<u32, _>(Error::not_found("t.json")) })
+            .await
+            .unwrap();
+        assert_eq!(missing, None);
+
+        // Any other failure still fails the listing.
+        let failed = read_listed_ref(|| async { Err::<u32, _>(Error::io("corrupt record")) }).await;
+        assert!(failed.is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_read_listed_ref_retries_delete_pending_records() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn denied() -> Error {
+            Error::io_source(Box::new(std::io::Error::from(ErrorKind::PermissionDenied)))
+        }
+
+        // Denied while the delete completes, then gone: the record is skipped.
+        let attempts = AtomicUsize::new(0);
+        let skipped = read_listed_ref(|| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt < 2 {
+                    Err::<u32, _>(denied())
+                } else {
+                    Err(Error::not_found("t.json"))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(skipped, None);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // A denial that persists is a real permission error.
+        let attempts = AtomicUsize::new(0);
+        let failed = read_listed_ref(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<u32, _>(denied()) }
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 11);
+    }
+
+    #[tokio::test]
     async fn duplicate_branch_paths_use_canonical_metadata_on_every_page() {
         let (store, base) = Storage::from_uri("memory:///table").await.unwrap();
         let root = BranchLocation {
