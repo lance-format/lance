@@ -632,6 +632,7 @@ class LanceFragment(pa.dataset.Fragment):
 
     def scanner(
         self,
+        schema: Optional[pa.Schema] = None,
         *,
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         batch_size: Optional[int] = None,
@@ -658,6 +659,12 @@ class LanceFragment(pa.dataset.Fragment):
 
         Parameters
         ----------
+        schema: pa.Schema, default None
+            Accepted for compatibility with ``pyarrow.dataset.Fragment.scanner``,
+            which passes the dataset schema positionally (DataFusion's
+            ``register_dataset`` does this). Only ``None`` or this dataset's own
+            schema is accepted, on datasets without ``default_scan_options``; it
+            never changes which columns are returned. Use ``columns`` to project.
         scan_stats_callback: Callable[[ScanStatistics], None], default None
             A callback function that will be called with the scan statistics after the
             scan is complete.  Errors raised by the callback will be logged but not
@@ -677,6 +684,22 @@ class LanceFragment(pa.dataset.Fragment):
         _check_positive("batch_size", batch_size)
         _check_non_negative("batch_size_bytes", batch_size_bytes)
         _check_non_negative("io_buffer_size", io_buffer_size)
+
+        if schema is not None:
+            if not isinstance(schema, pa.Schema):
+                raise TypeError(f"schema must be a pyarrow.Schema, got {type(schema)}")
+            # Fragment scans do not apply the dataset's defaults, so honoring a
+            # caller's schema here could silently return rows the view excludes.
+            if self._ds._default_scan_options:
+                raise NotImplementedError(
+                    "LanceFragment.scanner(schema=...) does not apply the dataset's "
+                    f"default_scan_options {sorted(self._ds._default_scan_options)}"
+                )
+            if not schema.equals(self._ds.schema):
+                raise NotImplementedError(
+                    "LanceFragment.scanner only accepts its dataset's schema; "
+                    f"got {schema}, expected {self._ds.schema}"
+                )
 
         if isinstance(filter, pa.compute.Expression):
             filter_str = None

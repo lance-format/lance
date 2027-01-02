@@ -4,6 +4,7 @@
 import duckdb
 import lance
 import pyarrow as pa
+import pyarrow.dataset as pads
 import pytest
 
 
@@ -74,3 +75,28 @@ def test_duckdb_pushdown_struct_field(tmp_path):
     assert actual == [(2,), (3,)]
     actual = duckdb.query("SELECT id FROM ds WHERE meta.y = 'a'").fetchall()
     assert actual == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM t WHERE val > 3 ORDER BY id",
+        "SELECT * FROM t WHERE id >= 20 ORDER BY id",
+        "SELECT count(*) AS c FROM t",
+        "SELECT count(*) AS c FROM t WHERE val > 3",
+    ],
+)
+def test_datafusion_reads_lance_as_pyarrow_dataset(tmp_path, sql):
+    df = pytest.importorskip("datafusion")
+    table = pa.table({"id": list(range(24)), "val": [i % 7 for i in range(24)]})
+    lance.write_dataset(table, str(tmp_path), max_rows_per_file=4)
+    lance.dataset(str(tmp_path)).delete("id = 9")
+    ds = lance.dataset(str(tmp_path))
+
+    def query(dataset):
+        ctx = df.SessionContext()
+        ctx.register_dataset("t", dataset)
+        return pa.Table.from_batches(ctx.sql(sql).collect()).to_pydict()
+
+    # The same query on an ordinary PyArrow dataset is the unaffected control.
+    assert query(ds) == query(pads.dataset(ds.to_table()))
