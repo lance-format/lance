@@ -15,6 +15,13 @@ pub use lance_table_runtime::blob::field_contains_blob_v2;
 /// Used by compaction to preserve payload references or materialize payload bytes.
 pub struct BlobV2BatchRewritePlan(RuntimeRewritePlan);
 
+impl std::fmt::Debug for BlobV2BatchRewritePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BlobV2BatchRewritePlan")
+            .finish_non_exhaustive()
+    }
+}
+
 impl BlobV2BatchRewritePlan {
     /// Build a plan from the dataset schema and scanned batch schema.
     ///

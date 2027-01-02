@@ -9,6 +9,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use arrow_schema::{
+    DataType, Field as ArrowField, Schema as ArrowSchema, SchemaBuilder, SchemaRef,
+};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -22,8 +25,10 @@ use datafusion::physical_plan::{
 use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
 use futures::{Stream, StreamExt, TryStreamExt};
-use lance_core::datatypes::Schema;
+use lance_arrow::RecordBatchExt;
+use lance_core::datatypes::{Field as LanceField, Schema};
 use lance_core::{Error, Result};
+use lance_core::{ROW_ADDR, ROW_ADDR_FIELD};
 use lance_datafusion::projection::ProjectionPlan;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::{SargableQuery, SearchResult};
@@ -32,6 +37,7 @@ use lance_io::storage::Storage;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
 
 use crate::Dataset;
+use crate::dataset::blob::BlobV2BatchRewritePlan;
 use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig};
 use crate::dataset::mem_wal::scanner::block_list::{load_pk_index_with_scheduler, on_disk_pk_key};
 
@@ -53,6 +59,8 @@ pub(in crate::dataset::mem_wal::scanner) struct SsTablePointLookupExec {
     dataset: Arc<Dataset>,
     keys: PkLookupKeys,
     projection: Arc<ProjectionPlan>,
+    /// Set to return blob columns writer-prepared rather than as descriptors.
+    prepared_blobs: Option<Arc<BlobV2BatchRewritePlan>>,
     properties: Arc<PlanProperties>,
     /// Optional per-exec fragment concurrency cap used when multiple SSTables
     /// share the backing store's `io_parallelism` budget.
@@ -119,15 +127,36 @@ impl SsTablePointLookupExec {
             dataset,
             keys,
             projection,
-            properties: Arc::new(PlanProperties::new(
-                EquivalenceProperties::new(schema),
-                Partitioning::UnknownPartitioning(1),
-                EmissionType::Incremental,
-                Boundedness::Bounded,
-            )),
+            prepared_blobs: None,
+            properties: Arc::new(lookup_properties(schema)),
             frag_concurrency_cap: None,
             io_buffer_size: None,
         })
+    }
+
+    /// Return blob columns in the writer-prepared layout: an inline payload as
+    /// bytes, any other as a reference to its stored payload.
+    pub(in crate::dataset::mem_wal::scanner) fn with_prepared_blobs(mut self) -> Result<Self> {
+        let output_schema = self.schema();
+        // Narrow non-blob struct children to what this lookup projects while
+        // keeping every dataset field's id and Blob v2 metadata intact.
+        let projected_schema = narrow_lance_schema(self.dataset.schema(), output_schema.as_ref());
+        // Skip the `_rowaddr` read and rewrite pass when no Blob v2 column is projected.
+        if !projected_schema.fields_pre_order().any(|f| f.is_blob_v2()) {
+            return Ok(self);
+        }
+        let mut scanned = SchemaBuilder::from(output_schema.as_ref());
+        scanned.push(ROW_ADDR_FIELD.clone());
+        let plan =
+            BlobV2BatchRewritePlan::try_new(&projected_schema, &scanned.finish(), false, true)?;
+        self.properties = Arc::new(lookup_properties(plan.output_schema().clone()));
+        self.prepared_blobs = Some(Arc::new(plan));
+        Ok(self)
+    }
+
+    /// Whether this exec rewrites projected Blob v2 columns during execution.
+    pub(in crate::dataset::mem_wal::scanner) fn has_prepared_blob_rewrite(&self) -> bool {
+        self.prepared_blobs.is_some()
     }
 }
 
@@ -206,6 +235,7 @@ impl ExecutionPlan for SsTablePointLookupExec {
         let dataset = self.dataset.clone();
         let keys = self.keys.clone();
         let projection = self.projection.clone();
+        let prepared_blobs = self.prepared_blobs.clone();
         let schema = self.schema();
         // Stop stream adapters' Send proofs at a trait object rather than
         // repeatedly traversing the row read's nested future types.
@@ -222,6 +252,7 @@ impl ExecutionPlan for SsTablePointLookupExec {
                             dataset,
                             key,
                             projection,
+                            prepared_blobs,
                             io_cap,
                             io_buffer_size,
                             has_budget_cap,
@@ -247,15 +278,26 @@ impl ExecutionPlan for SsTablePointLookupExec {
                     let index_scheduler = has_budget_cap
                         .then(|| read_config.scan_scheduler.clone())
                         .flatten();
-                    let matched =
-                        matching_fragments(dataset, &keys, frag_concurrency, index_scheduler)
-                            .await
-                            .map_err(DataFusionError::from)?;
+                    let matched = matching_fragments(
+                        dataset.clone(),
+                        &keys,
+                        frag_concurrency,
+                        index_scheduler,
+                    )
+                    .await
+                    .map_err(DataFusionError::from)?;
                     let inner: BatchStream = if matched.is_empty() {
                         let empty = RecordBatch::new_empty(empty_schema);
                         Box::pin(futures::stream::once(async move { Ok(empty) }))
                     } else {
-                        stream_matched_fragments(matched, projection, frag_concurrency, read_config)
+                        stream_matched_fragments(
+                            dataset,
+                            matched,
+                            projection,
+                            prepared_blobs,
+                            frag_concurrency,
+                            read_config,
+                        )
                     };
                     Ok(inner)
                 });
@@ -264,6 +306,98 @@ impl ExecutionPlan for SsTablePointLookupExec {
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
+}
+
+fn lookup_properties(schema: SchemaRef) -> PlanProperties {
+    PlanProperties::new(
+        EquivalenceProperties::new(schema),
+        Partitioning::UnknownPartitioning(1),
+        EmissionType::Incremental,
+        Boundedness::Bounded,
+    )
+}
+
+/// Narrow non-blob `Struct` children in `dataset_schema` to match the fields
+/// projected in `projected`, preserving every dataset field id and Blob v2
+/// extension metadata verbatim.
+fn narrow_lance_schema(dataset_schema: &Schema, projected: &ArrowSchema) -> Schema {
+    fn narrow_field(field: &LanceField, projected: &ArrowField) -> LanceField {
+        if field.is_blob_v2() || field.is_blob() {
+            return field.clone();
+        }
+        match (field.data_type(), projected.data_type()) {
+            (DataType::Struct(_), DataType::Struct(projected_children)) => {
+                let mut narrowed = field.clone();
+                narrowed.children = projected_children
+                    .iter()
+                    .filter_map(|proj_child| {
+                        field
+                            .children
+                            .iter()
+                            .find(|c| c.name == *proj_child.name())
+                            .map(|child| narrow_field(child, proj_child))
+                    })
+                    .collect();
+                narrowed
+            }
+            (DataType::List(_), DataType::List(proj_item))
+            | (DataType::LargeList(_), DataType::LargeList(proj_item)) => {
+                let mut narrowed = field.clone();
+                if let Some(child) = narrowed.children.first_mut() {
+                    *child = narrow_field(child, proj_item);
+                }
+                narrowed
+            }
+            _ => field.clone(),
+        }
+    }
+
+    let mut narrowed = dataset_schema.clone();
+    narrowed.fields = projected
+        .fields()
+        .iter()
+        .filter_map(|proj_field| {
+            // Match top-level field names literally rather than via
+            // `Schema::field`, which parses `.` as a nested path.
+            dataset_schema
+                .fields
+                .iter()
+                .find(|field| field.name == *proj_field.name())
+                .map(|field| narrow_field(field, proj_field))
+        })
+        .collect();
+    narrowed
+}
+
+/// Take `offsets` of `fragment` as one projected batch.
+async fn take_projected(
+    dataset: &Arc<Dataset>,
+    fragment: &FileFragment,
+    offsets: &[u32],
+    projection: &ProjectionPlan,
+    prepared_blobs: Option<&BlobV2BatchRewritePlan>,
+    read_config: FragReadConfig,
+) -> Result<RecordBatch> {
+    // Dataset-level takes convert JSONB to Arrow JSON. Keep the storage
+    // representation here for generation reconciliation.
+    let physical = projection.physical_projection.to_bare_schema();
+    let Some(prepared_blobs) = prepared_blobs else {
+        let batch = fragment.take_rows(offsets, &physical, read_config).await?;
+        return projection.project_batch(batch).await;
+    };
+    // A descriptor only locates its payload together with the row's address.
+    let batch = fragment
+        .take_rows(offsets, &physical, read_config.with_row_address(true))
+        .await?;
+    let row_addrs = batch
+        .column_by_name(ROW_ADDR)
+        .ok_or_else(|| Error::internal(format!("missing {ROW_ADDR} column in SSTable take batch")))?
+        .clone();
+    let projected = projection
+        .project_batch(batch.drop_column(ROW_ADDR)?)
+        .await?;
+    let scanned = projected.try_with_column(ROW_ADDR_FIELD.clone(), row_addrs)?;
+    prepared_blobs.transform_batch(dataset, scanned).await
 }
 
 fn effective_frag_concurrency(dataset: &Dataset, cap: Option<usize>) -> usize {
@@ -318,14 +452,17 @@ async fn take_matching_row(
     dataset: Arc<Dataset>,
     key: ScalarValue,
     projection: Arc<ProjectionPlan>,
+    prepared_blobs: Option<Arc<BlobV2BatchRewritePlan>>,
     io_parallelism: usize,
     io_buffer_size: u64,
     use_shared_index_scheduler: bool,
 ) -> Result<RecordBatch> {
-    let empty = || {
-        projection
-            .output_schema()
-            .map(|s| RecordBatch::new_empty(Arc::new(s)))
+    let empty = || -> Result<RecordBatch> {
+        let schema = match &prepared_blobs {
+            Some(plan) => plan.output_schema().clone(),
+            None => Arc::new(projection.output_schema()?),
+        };
+        Ok(RecordBatch::new_empty(schema))
     };
     if key.is_null() {
         return empty();
@@ -379,16 +516,15 @@ async fn take_matching_row(
                 if deleted.as_ref().is_some_and(|d| d.contains(offset)) {
                     continue;
                 }
-                // Dataset-level takes convert JSONB to Arrow JSON. Keep the
-                // storage representation here for generation reconciliation.
-                let batch = fragment
-                    .take_rows(
-                        &[offset],
-                        &projection.physical_projection.to_bare_schema(),
-                        read_config,
-                    )
-                    .await?;
-                return projection.project_batch(batch).await;
+                return take_projected(
+                    &dataset,
+                    &fragment,
+                    &[offset],
+                    &projection,
+                    prepared_blobs.as_deref(),
+                    read_config,
+                )
+                .await;
             }
         }
         fragment_start = fragment_end;
@@ -610,29 +746,28 @@ async fn matching_fragments(
 /// manifest order, with bounded concurrency. Stops and drops remaining
 /// in-flight work immediately on the first error.
 fn stream_matched_fragments(
+    dataset: Arc<Dataset>,
     matched: Vec<(FileFragment, Vec<u32>)>,
     projection: Arc<ProjectionPlan>,
+    prepared_blobs: Option<Arc<BlobV2BatchRewritePlan>>,
     take_concurrency: usize,
     read_config: FragReadConfig,
 ) -> Pin<Box<dyn Stream<Item = DFResult<RecordBatch>> + Send>> {
     let futs = matched.into_iter().map(move |(fragment, offsets)| {
-        let projection = projection.clone();
+        let (dataset, projection) = (dataset.clone(), projection.clone());
+        let prepared_blobs = prepared_blobs.clone();
         let read_config = read_config.clone();
         let fut: BoxFuture<'static, DFResult<RecordBatch>> = Box::pin(async move {
-            // Dataset-level takes convert JSONB to Arrow JSON. Keep the
-            // storage representation here for generation reconciliation.
-            let batch = fragment
-                .take_rows(
-                    &offsets,
-                    &projection.physical_projection.to_bare_schema(),
-                    read_config,
-                )
-                .await
-                .map_err(DataFusionError::from)?;
-            projection
-                .project_batch(batch)
-                .await
-                .map_err(DataFusionError::from)
+            take_projected(
+                &dataset,
+                &fragment,
+                &offsets,
+                &projection,
+                prepared_blobs.as_deref(),
+                read_config,
+            )
+            .await
+            .map_err(DataFusionError::from)
         });
         fut
     });
@@ -1196,8 +1331,10 @@ mod tests {
                 SchedulerConfig::default_io_buffer_bytes(),
             );
             let mut stream = stream_matched_fragments(
+                ds.clone(),
                 matched.clone(),
                 projection.clone(),
+                None,
                 concurrency,
                 read_config,
             );

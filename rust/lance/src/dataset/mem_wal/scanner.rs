@@ -48,7 +48,9 @@ use datafusion::sql::sqlparser::ast::{
 };
 use lance_arrow::FieldExt;
 use lance_arrow::floats::{FloatType, coerce_float_vector};
-use lance_core::datatypes::{BLOB_V2_DESC_FIELD, BLOB_V2_DESC_TYPE, LANCE_FIELD_ID_KEY};
+use lance_core::datatypes::{
+    BLOB_V2_DESC_FIELD, BLOB_V2_DESC_TYPE, BLOB_V2_PREPARED_TYPE, LANCE_FIELD_ID_KEY,
+};
 use lance_core::{Error, Result};
 use lance_datafusion::planner::resolve_column;
 use lance_linalg::distance::DistanceType;
@@ -123,6 +125,28 @@ pub(super) fn unload_blob_v2_schema(schema: &ArrowSchema) -> ArrowSchema {
     }
 
     let fields: Vec<Field> = schema.fields().iter().map(|f| unload_field(f)).collect();
+    ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+/// The inverse of [`unload_blob_v2_schema`] for a memtable: Blob v2 fields in
+/// the writer-prepared layout its batches hold, each under its own field id.
+pub(super) fn load_prepared_blob_v2_schema(schema: &ArrowSchema) -> ArrowSchema {
+    fn load_field(field: &Field) -> Field {
+        if field.is_blob_v2() {
+            return field.clone().with_data_type(BLOB_V2_PREPARED_TYPE.clone());
+        }
+        let data_type = match field.data_type() {
+            DataType::Struct(children) => {
+                DataType::Struct(children.iter().map(|c| Arc::new(load_field(c))).collect())
+            }
+            DataType::List(item) => DataType::List(Arc::new(load_field(item))),
+            DataType::LargeList(item) => DataType::LargeList(Arc::new(load_field(item))),
+            _ => return field.clone(),
+        };
+        field.clone().with_data_type(data_type)
+    }
+
+    let fields: Vec<Field> = schema.fields().iter().map(|f| load_field(f)).collect();
     ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
 }
 

@@ -29,7 +29,8 @@ use lance_datafusion::planner::Planner;
 
 use super::exec::ReconcileExec;
 use super::projection::{is_auto_managed, resolve_data_fields_or_drop, top_level_of};
-use super::unload_blob_v2_schema;
+use super::{load_prepared_blob_v2_schema, unload_blob_v2_schema};
+use crate::blob::logical_to_prepared_blob_schema;
 use crate::dataset::mem_wal::reconcile::{Plan, field_id_of, without_field_id};
 use crate::dataset::mem_wal::{TOMBSTONE, arrow_schema_with_field_ids};
 
@@ -84,6 +85,22 @@ impl GenerationRead {
         )
     }
 
+    /// [`Self::new`], with blob columns as the writer-prepared layout a lookup
+    /// that keeps blob payload references produces.
+    pub(super) fn with_prepared_blobs(
+        dataset_schema: &lance_core::datatypes::Schema,
+        table_schema: &SchemaRef,
+        pk_columns: &[String],
+        projection: Vec<String>,
+    ) -> Result<Self> {
+        Ok(Self::from_stored(
+            logical_to_prepared_blob_schema(&arrow_schema_with_field_ids(dataset_schema))?,
+            table_schema,
+            pk_columns,
+            projection,
+        ))
+    }
+
     /// Read a memtable under the table's schema.
     ///
     /// A memtable keeps the schema it was created with, so one created before a
@@ -100,6 +117,36 @@ impl GenerationRead {
             pk_columns,
             projection,
         )
+    }
+
+    /// [`Self::for_memtable`], for rows gathered as the memtable stores them:
+    /// blob columns in the writer-prepared layout. `memtable_schema` is the
+    /// one the memtable scans under, which shows a blob as its descriptor.
+    pub(super) fn for_prepared_memtable(
+        memtable_schema: &Schema,
+        table_schema: &SchemaRef,
+        pk_columns: &[String],
+        projection: Vec<String>,
+    ) -> Result<Self> {
+        Ok(Self::from_stored(
+            load_prepared_blob_v2_schema(memtable_schema),
+            table_schema,
+            pk_columns,
+            projection,
+        ))
+    }
+
+    /// The whole stored columns [`Self::stored_projection`] names, as the
+    /// generation declares them.
+    pub(super) fn stored_columns(&self) -> Result<SchemaRef> {
+        let mut fields: Vec<Field> = Vec::new();
+        for name in self.stored_projection() {
+            let column = top_level_of(name)?;
+            if fields.iter().all(|field| field.name() != &column) {
+                fields.push(self.stored_schema.field_with_name(&column)?.clone());
+            }
+        }
+        Ok(Arc::new(Schema::new(fields)))
     }
 
     fn from_stored(

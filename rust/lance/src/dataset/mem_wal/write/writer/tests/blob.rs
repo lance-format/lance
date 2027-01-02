@@ -2746,7 +2746,7 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
     );
 }
 
-mod lsm_read {
+pub(super) mod lsm_read {
     use super::*;
     use crate::dataset::mem_wal::scanner::{
         LsmDataSourceCollector, LsmPointLookupPlanner, LsmScanner, sstable_cache::RunOnOpen,
@@ -2763,10 +2763,10 @@ mod lsm_read {
     use lance_file::version::LanceFileVersion::V2_2;
     use lance_index::scalar::FullTextSearchQuery;
 
-    const COLS: [&str; 4] = ["id", "blob", "meta", "blobs"];
-    const SHARD: Uuid = Uuid::from_u128(1);
+    pub(in super::super) const COLS: [&str; 4] = ["id", "blob", "meta", "blobs"];
+    pub(in super::super) const SHARD: Uuid = Uuid::from_u128(1);
 
-    fn k(i: i32) -> ScalarValue {
+    pub(in super::super) fn k(i: i32) -> ScalarValue {
         ScalarValue::Int32(Some(i))
     }
 
@@ -2800,7 +2800,9 @@ mod lsm_read {
 
     type ScanFn = Box<dyn Fn(&[&str]) -> LsmScanner + Send>;
 
-    async fn open_ds(rows: &[&str]) -> (tempfile::TempDir, Arc<Dataset>, String) {
+    pub(in super::super) async fn open_ds(
+        rows: &[&str],
+    ) -> (tempfile::TempDir, Arc<Dataset>, String) {
         let (tmp, seed) = (tempfile::tempdir().unwrap(), blob_batch(1, rows));
         let uri = format!("file://{}/base", tmp.path().display());
         let sc = seed.schema();
@@ -2815,7 +2817,7 @@ mod lsm_read {
         (tmp, Arc::new(ds), dir)
     }
 
-    async fn put(ds: &Dataset, id: i32, rows: &[&str]) -> ShardWriter {
+    pub(in super::super) async fn put(ds: &Dataset, id: i32, rows: &[&str]) -> ShardWriter {
         let b = ds.mem_wal_writer_builder(SHARD);
         let w = b.with_max_wal_buffer_size(1).open().await.unwrap();
         w.put(vec![blob_batch(id, rows)]).await.unwrap();

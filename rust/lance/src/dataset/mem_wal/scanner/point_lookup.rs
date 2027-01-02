@@ -13,15 +13,24 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
 use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::{Column, Literal, NotExpr};
-use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+use datafusion::physical_expr::{
+    EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
+};
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PlanProperties, SendableRecordBatchStream,
+};
 use datafusion::prelude::{Expr, SessionContext};
 use futures::TryStreamExt;
 use lance_arrow::RecordBatchExt;
@@ -30,6 +39,7 @@ use lance_core::{Result, is_system_column};
 use lance_datafusion::exec::OneShotExec;
 use tracing::instrument;
 
+use crate::blob::logical_to_prepared_blob_schema;
 use crate::dataset::blob::prepared_blob_batch_to_descriptors;
 use crate::dataset::mem_wal::index::{IndexStore, MemTableVisibility};
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
@@ -129,6 +139,17 @@ pub struct LsmPointLookupPlanner {
     /// fast paths read columns by the table's names, so if any memtable was
     /// created before a schema change, lookups take the slower plan path.
     in_memory_matches_table: bool,
+    /// The base schema as the caller declared it, blob columns not yet
+    /// rewritten to the layout this planner returns.
+    declared_base_schema: SchemaRef,
+    /// The identity schema as the caller declared it (defaults to
+    /// `declared_base_schema` until [`Self::with_identity_schema`] is called).
+    declared_identity_schema: SchemaRef,
+    /// See [`Self::with_prepared_blobs`].
+    prepared_blobs: bool,
+    /// Deferred schema error if [`Self::with_identity_schema`] was called after
+    /// [`Self::with_prepared_blobs`] with a schema that cannot be prepared.
+    prepared_blobs_error: Option<lance_core::error::CloneableError>,
     /// Source scans built so far, so tests can tell which sources a call read.
     #[cfg(test)]
     source_scans: std::sync::atomic::AtomicUsize,
@@ -164,6 +185,8 @@ impl LsmPointLookupPlanner {
         pk_columns: Vec<String>,
         base_schema: SchemaRef,
     ) -> Result<Self> {
+        let declared_base_schema = Arc::clone(&base_schema);
+        let declared_identity_schema = Arc::clone(&base_schema);
         let base_schema = Arc::new(unload_blob_v2_schema(&base_schema));
         let none_target = canonical_output_schema(None, &base_schema, &pk_columns, false)?;
         let in_memory_matches_table = in_memory_matches_table(&collector, &base_schema);
@@ -181,17 +204,68 @@ impl LsmPointLookupPlanner {
             visibility: MemTableVisibility::Published,
             identity_schema: base_schema,
             in_memory_matches_table,
+            declared_base_schema,
+            declared_identity_schema,
+            prepared_blobs: false,
+            prepared_blobs_error: None,
             #[cfg(test)]
             source_scans: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
+    /// Return blob columns in the writer-prepared layout instead of as
+    /// descriptors: an inline payload comes back as bytes and any other as a
+    /// reference to where the WAL stored it, so a caller can carry a row's blob
+    /// into a new write without a second read of the generation.
+    ///
+    /// Only a primary-key index can answer such a lookup. One that would need a
+    /// scan (the base table, a memtable without the index, a key of another
+    /// type) is refused. A memtable created before a schema change is read
+    /// under the table's current names.
+    pub fn with_prepared_blobs(mut self) -> Result<Self> {
+        let prepared_base = Arc::new(logical_to_prepared_blob_schema(&self.declared_base_schema)?);
+        let prepared_identity =
+            if Arc::ptr_eq(&self.declared_identity_schema, &self.declared_base_schema) {
+                Arc::clone(&prepared_base)
+            } else {
+                Arc::new(logical_to_prepared_blob_schema(
+                    &self.declared_identity_schema,
+                )?)
+            };
+        self.none_target = canonical_output_schema(None, &prepared_base, &self.pk_columns, false)?;
+        self.base_schema = prepared_base;
+        self.identity_schema = prepared_identity;
+        self.prepared_blobs = true;
+        self.prepared_blobs_error = None;
+        Ok(self)
+    }
+
     /// Supply the table's field ids, when `base_schema` was built without them.
     pub fn with_identity_schema(mut self, identity_schema: SchemaRef) -> Self {
-        let identity_schema = Arc::new(unload_blob_v2_schema(&identity_schema));
-        self.in_memory_matches_table = in_memory_matches_table(&self.collector, &identity_schema);
-        self.identity_schema = identity_schema;
+        self.declared_identity_schema = Arc::clone(&identity_schema);
+        let unloaded = Arc::new(unload_blob_v2_schema(&identity_schema));
+        self.in_memory_matches_table = in_memory_matches_table(&self.collector, &unloaded);
+        if self.prepared_blobs {
+            match logical_to_prepared_blob_schema(&identity_schema) {
+                Ok(prepared) => {
+                    self.identity_schema = Arc::new(prepared);
+                    self.prepared_blobs_error = None;
+                }
+                Err(error) => {
+                    self.prepared_blobs_error = Some(lance_core::error::CloneableError::new(error));
+                }
+            }
+        } else {
+            self.identity_schema = unloaded;
+        }
         self
+    }
+
+    fn check_prepared_blobs_error(&self) -> Result<()> {
+        if let Some(error) = &self.prepared_blobs_error {
+            return Err(error.clone().into_inner());
+        }
+        Ok(())
     }
 
     /// Read the in-memory memtables at `visibility`. See
@@ -295,6 +369,7 @@ impl LsmPointLookupPlanner {
         pk_values: &[ScalarValue],
         projection: Option<&[String]>,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        self.check_prepared_blobs_error()?;
         validate_projection_names(projection, &self.base_schema, &[])?;
         if pk_values.len() != self.pk_columns.len() {
             return Err(lance_core::Error::invalid_input(format!(
@@ -426,6 +501,7 @@ impl LsmPointLookupPlanner {
         keys: &[Vec<ScalarValue>],
         projection: Option<&[String]>,
     ) -> Result<RecordBatch> {
+        self.check_prepared_blobs_error()?;
         validate_projection_names(projection, &self.base_schema, &[])?;
         let canonical =
             canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?;
@@ -449,7 +525,8 @@ impl LsmPointLookupPlanner {
                 let mut out = Vec::with_capacity(hits.len() + 1);
                 for ((ri, batch_idx), rows) in hits {
                     let store = &refs[ri].0.batch_store;
-                    let gathered = gather_rows(store, batch_idx, &rows, &widened)?;
+                    let gathered =
+                        gather_rows(store, batch_idx, &rows, &widened, self.prepared_blobs)?;
                     let tombstones = rows
                         .iter()
                         .map(|&row| is_tombstone_at(store, batch_idx, row as usize))
@@ -495,6 +572,7 @@ impl LsmPointLookupPlanner {
         pk_values: &[ScalarValue],
         projection: Option<&[String]>,
     ) -> Result<Option<RecordBatch>> {
+        self.check_prepared_blobs_error()?;
         // Fast path: exactly one key value (which must match the single PK
         // column), the key's scalar type exactly matches the PK column's Arrow
         // type, and no system columns in the output. The length check is first
@@ -543,6 +621,7 @@ impl LsmPointLookupPlanner {
                             &pk_values[0],
                             target,
                             m.index_store.prefix_count(self.visibility).min(limit),
+                            self.prepared_blobs,
                         )? {
                             Probe::Hit(batch) => Ok(Some(FastOutcome::Hit(batch))),
                             Probe::Deleted => Ok(Some(FastOutcome::Deleted)),
@@ -602,6 +681,7 @@ impl LsmPointLookupPlanner {
         keys: &[ScalarValue],
         projection: Option<&[String]>,
     ) -> Result<RecordBatch> {
+        self.check_prepared_blobs_error()?;
         let target = match projection {
             None => self.none_target.clone(),
             Some(_) => {
@@ -643,6 +723,7 @@ impl LsmPointLookupPlanner {
                 batch_idx,
                 &rows,
                 &target,
+                self.prepared_blobs,
             )?);
         }
         // Keys absent from every in-memory memtable may live on disk. A key
@@ -700,6 +781,7 @@ impl LsmPointLookupPlanner {
         'keys: for key in keys {
             for (ri, (m, limit)) in refs.iter().copied().enumerate() {
                 let readable_count = m.index_store.prefix_count(self.visibility).min(limit);
+                let key = std::slice::from_ref(key);
                 match probe_position(&m.batch_store, &m.index_store, key, readable_count)? {
                     ProbePos::Found { batch_idx, row } => {
                         if keep_tombstones || !is_tombstone_at(&m.batch_store, batch_idx, row)? {
@@ -1020,6 +1102,118 @@ impl LsmPointLookupPlanner {
         let want_row_addr = wants_row_address(projection);
         let mut budgeted = false;
         let scan: Arc<dyn ExecutionPlan> = match source {
+            LsmDataSource::BaseTable { .. } if self.prepared_blobs => {
+                // SQL `=` never matches NULL, so short-circuit NULL keys;
+                // otherwise defer the base-table refusal to execution so a
+                // single-key coalesced lookup that hits an active memtable or
+                // SSTable succeeds without polling the base arm.
+                if let Some(IndexedPkKeys::Single(values)) = indexed_keys
+                    && values.iter().any(|value| value.is_null())
+                {
+                    Arc::new(EmptyExec::new(target.clone()))
+                } else {
+                    Arc::new(PreparedLookupLeafExec::err(
+                        target.clone(),
+                        "the base table",
+                    ))
+                }
+            }
+            LsmDataSource::ActiveMemTable {
+                batch_store,
+                index_store,
+                schema,
+                shard_id,
+                generation,
+                ..
+            } if self.prepared_blobs => {
+                // The memtable scan converts blobs to descriptors, which drops
+                // an inline payload, so the row is gathered as it is stored.
+                // Refusals defer to execution so a hit in a newer generation
+                // succeeds without polling an older unindexed or differently
+                // typed memtable.
+                match indexed_keys {
+                    Some(IndexedPkKeys::Single(pk_values)) => {
+                        let limit = self
+                            .collector
+                            .memtable_batch_limit(shard_id, generation.as_u64())
+                            .unwrap_or(0);
+                        let readable_count = index_store.prefix_count(self.visibility).min(limit);
+                        // SQL `=` never matches NULL, even for an untyped NULL
+                        // literal, and a memtable with no visible rows cannot
+                        // match any key (even before a PK index is attached).
+                        if pk_values.iter().any(|value| value.is_null())
+                            || !memtable_has_visible_rows(batch_store, readable_count)?
+                        {
+                            Arc::new(EmptyExec::new(target.clone()))
+                        } else if !index_store.has_pk_index() {
+                            Arc::new(PreparedLookupLeafExec::err(
+                                target.clone(),
+                                "a memtable without one",
+                            ))
+                        } else {
+                            // A memtable created before a schema change keeps the names and
+                            // columns it had then. The index finds the row either way, and
+                            // the row is brought to the table's schema as a flushed
+                            // generation of that age is.
+                            let cols = cols_with_tombstone(
+                                &cols,
+                                schema.column_with_name(TOMBSTONE).is_some(),
+                            );
+                            let generation = GenerationRead::for_prepared_memtable(
+                                schema,
+                                &self.identity_schema,
+                                &self.pk_columns,
+                                cols,
+                            )?;
+                            // The index compares a key with the ones it holds as given.
+                            let stored_keys = generation.stored_pk_columns()?;
+                            let typed_as_stored = stored_keys.len() == pk_values.len()
+                                && stored_keys.iter().zip(pk_values).all(|(column, value)| {
+                                    schema
+                                        .field_with_name(column)
+                                        .is_ok_and(|field| field.data_type() == &value.data_type())
+                                });
+                            if !typed_as_stored {
+                                Arc::new(PreparedLookupLeafExec::err(
+                                    target.clone(),
+                                    "a memtable holding the key as another type",
+                                ))
+                            } else {
+                                let stored = generation.stored_columns()?;
+                                let row = match probe_position(
+                                    batch_store,
+                                    index_store,
+                                    pk_values,
+                                    readable_count,
+                                )? {
+                                    ProbePos::Found { batch_idx, row } => {
+                                        let held = batch_store.get(batch_idx).ok_or_else(|| {
+                                            lance_core::Error::internal(
+                                                "point-lookup: gather batch missing",
+                                            )
+                                        })?;
+                                        let columns = stored
+                                            .fields()
+                                            .iter()
+                                            .map(|field| {
+                                                held.data.schema_ref().index_of(field.name())
+                                            })
+                                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                                        held.data.project(&columns)?.slice(row, 1)
+                                    }
+                                    _ => RecordBatch::new_empty(stored),
+                                };
+                                generation
+                                    .reconcile(Arc::new(PreparedLookupLeafExec::from_batch(row)))?
+                            }
+                        }
+                    }
+                    _ => Arc::new(PreparedLookupLeafExec::err(
+                        target.clone(),
+                        "a memtable scan",
+                    )),
+                }
+            }
             LsmDataSource::BaseTable { dataset } => {
                 let mut scanner = dataset.scan();
                 // Resolve against the *source* schema so a nested path narrows the
@@ -1045,86 +1239,123 @@ impl LsmPointLookupPlanner {
                 project_to_canonical(scan, &target)?
             }
             LsmDataSource::SsTable { path, .. } => {
-                let dataset = open_sstable(
-                    path,
-                    self.session.as_ref(),
-                    self.store_params.as_ref(),
-                    self.sstable_cache.as_ref(),
-                    self.warmer.as_ref(),
-                )
-                .await?;
-                // A flushed generation holds the names the table had when it was
-                // frozen, so the projection, the key filter and the output all
-                // go through the same resolution the scanner uses.
-                let cols = cols_with_tombstone(&cols, dataset.schema().field(TOMBSTONE).is_some());
-                let generation = GenerationRead::new(
-                    dataset.schema(),
-                    &self.identity_schema,
-                    &self.pk_columns,
-                    cols,
-                );
-                // Every generation stores every primary key column — a key
-                // cannot be added or dropped — so the key filter always moves.
-                let stored_filter = generation.to_stored(filter).ok_or_else(|| {
-                    lance_core::Error::internal(format!(
-                        "point lookup: `{filter}` names a column generation {} does not store",
-                        source.generation()
-                    ))
-                })?;
-                let stored_projection =
-                    dataset.schema().project(&generation.stored_projection())?;
-                // The index compares typed keys directly. Keep DataFusion's
-                // coercion semantics for literals of a different type, and the
-                // batched IN path's one scan per source.
-                let pk_columns = generation.stored_pk_columns()?;
-                let scan: Arc<dyn ExecutionPlan> = match indexed_keys {
-                    Some(IndexedPkKeys::Single(values))
-                        if pk_columns.iter().zip(values).all(|(column, value)| {
-                            dataset
-                                .schema()
-                                .field(column)
-                                .is_some_and(|field| field.data_type() == value.data_type())
-                        }) =>
-                    {
-                        Arc::new(SsTablePointLookupExec::try_new(
-                            dataset,
-                            values,
-                            stored_projection,
-                        )?)
-                    }
-                    Some(IndexedPkKeys::ManySingleColumn(keys))
-                        if matches!(
-                            pk_columns.as_slice(),
-                            [column] if dataset
-                                .schema()
-                                .field(column)
-                                .is_some_and(|field| !keys.is_empty() && keys.iter().all(|k| {
-                                    k.data_type() == field.data_type()
-                                }))
-                        ) =>
-                    {
-                        budgeted = true;
-                        let mut exec =
-                            SsTablePointLookupExec::try_new_many(dataset, keys, stored_projection)?;
-                        if let Some(cap) = sstable_frag_concurrency {
-                            exec = exec.with_io_parallelism_cap(cap);
+                if self.prepared_blobs
+                    && let Some(IndexedPkKeys::Single(values)) = indexed_keys
+                    && values.iter().any(|value| value.is_null())
+                {
+                    Arc::new(EmptyExec::new(target.clone()))
+                } else {
+                    let dataset = open_sstable(
+                        path,
+                        self.session.as_ref(),
+                        self.store_params.as_ref(),
+                        self.sstable_cache.as_ref(),
+                        self.warmer.as_ref(),
+                    )
+                    .await?;
+                    // A flushed generation holds the names the table had when it was
+                    // frozen, so the projection, the key filter and the output all
+                    // go through the same resolution the scanner uses.
+                    let cols =
+                        cols_with_tombstone(&cols, dataset.schema().field(TOMBSTONE).is_some());
+                    let generation = match self.prepared_blobs {
+                        true => GenerationRead::with_prepared_blobs(
+                            dataset.schema(),
+                            &self.identity_schema,
+                            &self.pk_columns,
+                            cols,
+                        )?,
+                        false => GenerationRead::new(
+                            dataset.schema(),
+                            &self.identity_schema,
+                            &self.pk_columns,
+                            cols,
+                        ),
+                    };
+                    // Every generation stores every primary key column — a key
+                    // cannot be added or dropped — so the key filter always moves.
+                    let stored_filter = generation.to_stored(filter).ok_or_else(|| {
+                        lance_core::Error::internal(format!(
+                            "point lookup: `{filter}` names a column generation {} does not store",
+                            source.generation()
+                        ))
+                    })?;
+                    let stored_projection =
+                        dataset.schema().project(&generation.stored_projection())?;
+                    // The index compares typed keys directly. Keep DataFusion's
+                    // coercion semantics for literals of a different type, and the
+                    // batched IN path's one scan per source.
+                    let pk_columns = generation.stored_pk_columns()?;
+                    let scan: Option<Arc<dyn ExecutionPlan>> = match indexed_keys {
+                        Some(IndexedPkKeys::Single(values))
+                            if pk_columns.iter().zip(values).all(|(column, value)| {
+                                dataset
+                                    .schema()
+                                    .field(column)
+                                    .is_some_and(|field| field.data_type() == value.data_type())
+                            }) =>
+                        {
+                            let exec = SsTablePointLookupExec::try_new(
+                                dataset,
+                                values,
+                                stored_projection,
+                            )?;
+                            Some(match self.prepared_blobs {
+                                true => Arc::new(exec.with_prepared_blobs()?),
+                                false => Arc::new(exec),
+                            })
                         }
-                        if let Some(bytes) = sstable_io_buffer_size {
-                            exec = exec.with_io_buffer_size(bytes);
+                        Some(IndexedPkKeys::ManySingleColumn(keys))
+                            if matches!(
+                                pk_columns.as_slice(),
+                                [column] if dataset
+                                    .schema()
+                                    .field(column)
+                                    .is_some_and(|field| !keys.is_empty() && keys.iter().all(|k| {
+                                        k.data_type() == field.data_type()
+                                    }))
+                            ) =>
+                        {
+                            let mut exec = SsTablePointLookupExec::try_new_many(
+                                dataset,
+                                keys,
+                                stored_projection,
+                            )?;
+                            if let Some(cap) = sstable_frag_concurrency {
+                                exec = exec.with_io_parallelism_cap(cap);
+                            }
+                            if let Some(bytes) = sstable_io_buffer_size {
+                                exec = exec.with_io_buffer_size(bytes);
+                            }
+                            if self.prepared_blobs {
+                                exec = exec.with_prepared_blobs()?;
+                            }
+                            // Rewriting inline blobs opens the SSTable's own
+                            // read handle without the per-source fragment
+                            // concurrency cap, so run it exclusively instead of
+                            // concurrently with other wave arms.
+                            budgeted = !exec.has_prepared_blob_rewrite();
+                            Some(Arc::new(exec))
                         }
-                        Arc::new(exec)
+                        _ if self.prepared_blobs => None,
+                        _ => {
+                            let mut scanner = dataset.scan();
+                            scanner.project_with_schema(&stored_projection)?;
+                            scanner.filter_expr(stored_filter);
+                            Some(Box::pin(scanner.create_plan()).await?)
+                        }
+                    };
+                    // `_tombstone` is carried through so the post-coalesce filter
+                    // can drop a deleted key; a generation written before deletes
+                    // existed lacks it and `project_to_carry` synthesizes `false`.
+                    match scan {
+                        Some(scan) => generation.reconcile(scan)?,
+                        None => Arc::new(PreparedLookupLeafExec::err(
+                            target.clone(),
+                            "a generation scan",
+                        )),
                     }
-                    _ => {
-                        let mut scanner = dataset.scan();
-                        scanner.project_with_schema(&stored_projection)?;
-                        scanner.filter_expr(stored_filter);
-                        Box::pin(scanner.create_plan()).await?
-                    }
-                };
-                // `_tombstone` is carried through so the post-coalesce filter
-                // can drop a deleted key; a generation written before deletes
-                // existed lacks it and `project_to_carry` synthesizes `false`.
-                generation.reconcile(scan)?
+                }
             }
             LsmDataSource::ActiveMemTable {
                 batch_store,
@@ -1236,6 +1467,129 @@ impl LsmPointLookupPlanner {
             canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?;
         Ok(Arc::new(EmptyExec::new(schema)))
     }
+}
+
+/// Re-executable leaf plan for prepared-blob point lookup arms: either yields
+/// a cloned single-row (or empty) batch or emits a deferred refusal error when
+/// polled, so `plan_lookup` plans can be executed repeatedly and newer-arm hits
+/// short-circuit older unindexed or base arms.
+#[derive(Debug)]
+enum PreparedLookupLeaf {
+    Batch(RecordBatch),
+    Error { source: &'static str },
+}
+
+#[derive(Debug)]
+struct PreparedLookupLeafExec {
+    leaf: PreparedLookupLeaf,
+    properties: Arc<PlanProperties>,
+}
+
+impl PreparedLookupLeafExec {
+    fn from_batch(batch: RecordBatch) -> Self {
+        let schema = batch.schema();
+        Self {
+            leaf: PreparedLookupLeaf::Batch(batch),
+            properties: Self::plan_properties(schema),
+        }
+    }
+
+    fn err(schema: SchemaRef, source: &'static str) -> Self {
+        Self {
+            leaf: PreparedLookupLeaf::Error { source },
+            properties: Self::plan_properties(schema),
+        }
+    }
+
+    fn plan_properties(schema: SchemaRef) -> Arc<PlanProperties> {
+        Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ))
+    }
+}
+
+impl DisplayAs for PreparedLookupLeafExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match &self.leaf {
+            PreparedLookupLeaf::Batch(_) => write!(f, "PreparedLookupLeafExec: batch"),
+            PreparedLookupLeaf::Error { source } => {
+                write!(f, "PreparedLookupLeafExec: error({source})")
+            }
+        }
+    }
+}
+
+impl ExecutionPlan for PreparedLookupLeafExec {
+    fn name(&self) -> &str {
+        "PreparedLookupLeafExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(
+                "PreparedLookupLeafExec requires no children".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> DFResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "PreparedLookupLeafExec expected partition 0, got {partition}"
+            )));
+        }
+        let schema = self.schema();
+        match &self.leaf {
+            PreparedLookupLeaf::Batch(batch) => {
+                let batch = batch.clone();
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    schema,
+                    futures::stream::once(async move { Ok(batch) }),
+                )))
+            }
+            PreparedLookupLeaf::Error { source } => {
+                let source = *source;
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    schema,
+                    futures::stream::once(async move {
+                        Err(DataFusionError::from(prepared_blobs_need_pk_index(source)))
+                    }),
+                )))
+            }
+        }
+    }
+}
+
+fn prepared_blobs_need_pk_index(source: &str) -> lance_core::Error {
+    lance_core::Error::not_supported(format!(
+        "point lookup: prepared blobs are read through a primary-key index, not {source}"
+    ))
 }
 
 /// Append `_tombstone` to a scanner projection when the source carries it, so
@@ -1516,6 +1870,22 @@ enum ProbePos {
     NoIndex,
 }
 
+/// Whether `batch_store` holds at least one row within its `readable_count`
+/// visible batch prefix.
+fn memtable_has_visible_rows(batch_store: &BatchStore, readable_count: usize) -> Result<bool> {
+    let len = batch_store.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    let Some(last_visible_idx) = readable_count.min(len).checked_sub(1) else {
+        return Ok(false);
+    };
+    let last = batch_store.get(last_visible_idx).ok_or_else(|| {
+        lance_core::Error::internal("point-lookup: visible batch index out of range")
+    })?;
+    Ok(last.row_offset + last.num_rows as u64 > 0)
+}
+
 /// Resolve the `(batch_idx, row)` of a key's newest *visible* row in one
 /// in-memory memtable with one seek on its primary-key index
 /// ([`IndexStore::pk_newest_visible`]), honoring the MVCC watermark. No
@@ -1523,7 +1893,7 @@ enum ProbePos {
 fn probe_position(
     batch_store: &BatchStore,
     index_store: &IndexStore,
-    pk_value: &ScalarValue,
+    pk_values: &[ScalarValue],
     readable_count: usize,
 ) -> Result<ProbePos> {
     // Visible batches are the committed prefix [0, last_visible_idx]; each
@@ -1553,8 +1923,7 @@ fn probe_position(
     if !index_store.has_pk_index() {
         return Ok(ProbePos::NoIndex);
     }
-    let Some(pos) = index_store.pk_newest_visible(std::slice::from_ref(pk_value), max_visible_row)
-    else {
+    let Some(pos) = index_store.pk_newest_visible(pk_values, max_visible_row) else {
         return Ok(ProbePos::Miss);
     };
     let (batch_idx, row) = resolve_position(batch_store, last_visible_idx, pos)?;
@@ -1600,6 +1969,7 @@ fn gather_rows(
     batch_idx: usize,
     rows: &[u32],
     target: &SchemaRef,
+    prepared_blobs: bool,
 ) -> Result<RecordBatch> {
     let stored = batch_store
         .get(batch_idx)
@@ -1639,7 +2009,10 @@ fn gather_rows(
     // for, or by both. Relabelling needs the two types to agree on their
     // children, so the shape is settled first.
     let gathered = RecordBatch::try_new(Arc::new(Schema::new(stored_fields)), cols)?;
-    let gathered = prepared_blob_batch_to_descriptors(&gathered)?;
+    let gathered = match prepared_blobs {
+        true => gathered,
+        false => prepared_blob_batch_to_descriptors(&gathered)?,
+    };
     let narrowed = gathered.project_by_schema(target)?;
     let cols = narrowed
         .columns()
@@ -1659,8 +2032,10 @@ fn probe_memtable(
     pk_value: &ScalarValue,
     target: &SchemaRef,
     readable_count: usize,
+    prepared_blobs: bool,
 ) -> Result<Probe> {
-    match probe_position(batch_store, index_store, pk_value, readable_count)? {
+    let pk_values = std::slice::from_ref(pk_value);
+    match probe_position(batch_store, index_store, pk_values, readable_count)? {
         ProbePos::NoIndex => Ok(Probe::NoIndex),
         ProbePos::Miss => Ok(Probe::Miss),
         ProbePos::Found { batch_idx, row } => {
@@ -1675,6 +2050,7 @@ fn probe_memtable(
                 batch_idx,
                 &[row as u32],
                 target,
+                prepared_blobs,
             )?))
         }
     }
