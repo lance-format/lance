@@ -4565,6 +4565,31 @@ def test_code_analyzer_optimize_indices_matches_full_rebuild(tmp_path, config):
         assert params["preserve_original"] is config["preserve_original"]
 
 
+@pytest.mark.parametrize(
+    "config, expected_limit, expected_paths",
+    [
+        pytest.param({}, 128, ["src/long.rs"], id="code-default-128"),
+        pytest.param({"max_token_length": 40}, 40, [], id="explicit-40"),
+    ],
+)
+def test_code_index_default_keeps_long_identifiers(
+    tmp_path, config, expected_limit, expected_paths
+):
+    identifier = "LongGeneratedClassNameForTheProductionServiceClientFactoryImp"
+    assert len(identifier) == 61
+    ds = lance.write_dataset(
+        pa.table({"path": ["src/long.rs"], "code": [identifier]}), tmp_path / "ds"
+    )
+    ds.create_scalar_index("code", index_type="INVERTED", analyzer="code", **config)
+
+    params = ds.stats.index_stats("code_idx")["indices"][0]["params"]
+    assert params["max_token_length"] == expected_limit
+    result = ds.to_table(
+        columns=["path"], full_text_query=MatchQuery(identifier, "code")
+    )
+    assert sorted(result["path"].to_pylist()) == expected_paths
+
+
 @pytest.mark.parametrize("defer_index_remap", [True, False])
 @pytest.mark.parametrize("config", CODE_CONFIGS)
 def test_code_analyzer_compact_files_remap_preserves_results(

@@ -5554,12 +5554,13 @@ class LanceDataset(pa.dataset.Dataset):
         language: str, default "English"
             This is for the ``INVERTED`` index. The language for stemming
             and stop words. This is only used when `stem` or `remove_stop_words` is true
-        max_token_length: Optional[int], default 40
+        max_token_length: Optional[int], default 40 (text) or 128 (code)
             This is for the ``INVERTED`` index. The exclusive token length limit
             in UTF-8 bytes, not characters. Tokens of this length or longer are
-            removed. For example, the default removes both 40 ASCII characters
-            and 20 repetitions of ``é`` (40 UTF-8 bytes). Set to ``None`` to
-            disable the limit.
+            removed. Omitting it uses the selected analyzer profile's default:
+            the text limit removes 40 ASCII characters or 20 repetitions of ``é``
+            (40 UTF-8 bytes), while the code limit of 128 keeps long source
+            identifiers. Set to ``None`` to disable the limit.
         lower_case: bool, default True
             This is for the ``INVERTED`` index. If True, the index will convert all
             text to lowercase.
@@ -5583,8 +5584,9 @@ class LanceDataset(pa.dataset.Dataset):
             ``"text"`` (the default) or ``"code"``. The ``"code"`` profile sets
             ``base_tokenizer="code"`` and applies code-oriented defaults:
             ``split_identifiers=False``, ``split_on_numerics=True``,
-            ``preserve_original=True``, ``stem=False``, and
-            ``remove_stop_words=False``. If unset, the profile is inferred from
+            ``preserve_original=True``, ``stem=False``,
+            ``remove_stop_words=False``, and ``max_token_length=128``. If unset,
+            the profile is inferred from
             ``base_tokenizer="code"``. Explicit values override the profile defaults.
             Tokenizer options set to ``None`` use these defaults, except
             ``max_token_length=None``, which disables the length limit.

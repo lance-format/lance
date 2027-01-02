@@ -343,12 +343,24 @@ def test_tokenize_fts_query_validates_analyzer_options():
     with pytest.raises(ValueError, match="unknown base tokenizer"):
         lance.tokenize("hello", base_tokenizer="unknown")
 
+    with pytest.raises(ValueError, match="unknown tokenizer option 'bogus'"):
+        lance.tokenize("hello", bogus=True)
+
 
 def test_tokenize_fts_query_can_disable_max_token_length():
     long_token = "x" * 41
     assert lance.tokenize(long_token, stem=False) == []
     unlimited_tokens = lance.tokenize(long_token, max_token_length=None, stem=False)
     assert [token.text for token in unlimited_tokens] == [long_token]
+
+    code_token = "x" * 61
+    assert [token.text for token in lance.tokenize(code_token, analyzer="code")] == [
+        code_token
+    ]
+    assert lance.tokenize(code_token, analyzer="code", max_token_length=40) == []
+    assert lance.tokenize("x" * 128, analyzer="code") == []
+    unlimited_code = lance.tokenize("x" * 128, analyzer="code", max_token_length=None)
+    assert [token.text for token in unlimited_code] == ["x" * 128]
 
 
 @pytest.mark.parametrize(

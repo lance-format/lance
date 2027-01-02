@@ -47,7 +47,8 @@ public final class InvertedIndexParams {
     private String baseTokenizer;
     private String language;
     private Boolean withPosition;
-    private Integer maxTokenLength = 40;
+    private Integer maxTokenLength;
+    private boolean maxTokenLengthSet;
     private Boolean lowerCase;
     private Boolean stem;
     private Boolean removeStopWords;
@@ -171,8 +172,9 @@ public final class InvertedIndexParams {
     /**
      * Configure the maximum token length.
      *
-     * <p>The default is {@code 40}. Set this to {@code null} to disable the maximum token length
-     * filter.
+     * <p>When unset, the core applies the analyzer profile's default: 40 UTF-8 bytes for {@code
+     * text} and 128 for {@code code}. Set this to {@code null} to disable the maximum token length
+     * filter explicitly. Existing indexes keep the limit persisted at creation.
      *
      * @param maxTokenLength maximum token length, or {@code null} for no limit; non-null values
      *     must be positive
@@ -184,6 +186,7 @@ public final class InvertedIndexParams {
         throw new IllegalArgumentException("maxTokenLength must be positive when specified");
       }
       this.maxTokenLength = maxTokenLength;
+      this.maxTokenLengthSet = true;
       return this;
     }
 
@@ -504,7 +507,9 @@ public final class InvertedIndexParams {
       if (language != null) {
         params.put("language", language);
       }
-      params.put("max_token_length", maxTokenLength);
+      if (maxTokenLengthSet) {
+        params.put("max_token_length", maxTokenLength);
+      }
       if (lowerCase != null) {
         params.put("lower_case", lowerCase);
       }

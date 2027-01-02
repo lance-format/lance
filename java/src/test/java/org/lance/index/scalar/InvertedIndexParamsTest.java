@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -45,6 +46,25 @@ class InvertedIndexParamsTest {
     assertNull(json.get("covering_columns"));
     assertEquals(128, ((Number) json.get("block_size")).intValue());
     assertEquals("row", json.get("document_granularity"));
+    assertFalse(json.containsKey("max_token_length"));
+  }
+
+  @Test
+  void codeAnalyzerLeavesMaxTokenLengthToTheCore() {
+    ScalarIndexParams params =
+        InvertedIndexParams.builder().analyzer("code").formatVersion(3).build();
+
+    Map<String, Object> json = JsonUtils.fromJson(params.getJsonParams().orElseThrow());
+    assertEquals("code", json.get("analyzer"));
+    assertFalse(json.containsKey("max_token_length"));
+  }
+
+  @Test
+  void explicitMaxTokenLengthOverridesTheProfileDefault() {
+    ScalarIndexParams params =
+        InvertedIndexParams.builder().analyzer("code").formatVersion(3).maxTokenLength(40).build();
+
+    Map<String, Object> json = JsonUtils.fromJson(params.getJsonParams().orElseThrow());
     assertEquals(40, ((Number) json.get("max_token_length")).intValue());
   }
 

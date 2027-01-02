@@ -166,7 +166,7 @@ The metadata file contains JSON-serialized configuration and partition informati
 | `base_tokenizer`     | String         | "simple"           | Lexical tokenizer type (see Tokenizers section)                |
 | `language`           | String         | "English"          | Language for stemming and non-ICU built-in stop words           |
 | `with_position`      | Boolean        | false              | Store term positions for phrase queries (increases index size) |
-| `max_token_length`   | UInt32?        | 40                 | Remove tokens whose UTF-8 byte length is greater than or equal to this value. Null disables the limit. |
+| `max_token_length`   | UInt32?        | 40 (code: 128)     | Remove tokens whose UTF-8 byte length is greater than or equal to this value. Null disables the limit. The value is persisted in the index details, so existing indexes keep the limit they were created with. |
 | `lower_case`         | Boolean        | true               | Convert tokens to lowercase                                    |
 | `stem`               | Boolean        | true (code: false) | Apply language-specific stemming                               |
 | `remove_stop_words`  | Boolean        | true (code: false) | Remove stop words using the custom or built-in list             |

@@ -171,7 +171,7 @@ def tokenize(
     analyzer: Optional[Literal["text", "code"]] = None,
     base_tokenizer: Optional[str] = None,
     language: Optional[str] = None,
-    max_token_length: Optional[int] = 40,
+    max_token_length: Optional[int] = ...,
     lower_case: Optional[bool] = None,
     stem: Optional[bool] = None,
     remove_stop_words: Optional[bool] = None,
@@ -188,7 +188,8 @@ def tokenize(
     """Tokenize an FTS query without an index.
 
     ``max_token_length`` is an exclusive limit in UTF-8 bytes, not characters.
-    Tokens of this length or longer are removed. It defaults to 40; pass
+    Tokens of this length or longer are removed. Omitting it uses the selected
+    analyzer profile's default: 40 for ``text`` and 128 for ``code``. Pass
     ``None`` to disable the limit.
     """
     ...
