@@ -3088,7 +3088,8 @@ impl DeepSizeOf for BatchRecordingStore {
 #[async_trait]
 impl IndexStore for BatchRecordingStore {
     fn as_any(&self) -> &dyn std::any::Any {
-        self
+        // Dictionary admission looks up size bounds on the backing LanceIndexStore.
+        self.inner.as_any()
     }
     fn clone_arc(&self) -> Arc<dyn IndexStore> {
         Arc::new(Self {
@@ -3265,9 +3266,15 @@ async fn build_recorded_segment(
         delay,
         fail_with,
     });
-    let index = InvertedIndex::load(store, None, &LanceCache::no_cache())
-        .await
-        .unwrap();
+    // Exercise the recorder under strict dictionary admission on hosts without a cgroup.
+    let index = InvertedIndex::load_with_dictionary_budget_for_test(
+        store,
+        &LanceCache::no_cache(),
+        64 << 20,
+        true,
+    )
+    .await
+    .unwrap();
     (index, tmpdir)
 }
 
@@ -3430,10 +3437,9 @@ async fn test_read_inverted_term_frequencies_error_paths() {
         .live_store()
         .unwrap()
         .as_any()
-        .downcast_ref::<BatchRecordingStore>()
+        .downcast_ref::<LanceIndexStore>()
         .unwrap()
-        .inner
-        .clone();
+        .clone_arc();
 
     // 1. Out-of-bounds token ID fails before issuing read_ranges.
     let oob_rec = Arc::new(BatchReadRecorder::default());

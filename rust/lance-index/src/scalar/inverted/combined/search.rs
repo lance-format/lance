@@ -942,13 +942,20 @@ mod tests {
             .unwrap();
         writer.finish_with_metadata(metadata).await.unwrap();
 
-        let load_store = match store_wrapper {
-            Some(wrap) => wrap(raw_store),
-            None => raw_store,
-        };
-        let index = InvertedIndex::load(load_store, None, &LanceCache::no_cache())
-            .await
-            .unwrap();
+        let cache = LanceCache::no_cache();
+        let index = match store_wrapper {
+            Some(wrap) => {
+                InvertedIndex::load_with_dictionary_budget_for_test(
+                    wrap(raw_store),
+                    &cache,
+                    64 << 20,
+                    true,
+                )
+                .await
+            }
+            None => InvertedIndex::load(raw_store, None, &cache).await,
+        }
+        .unwrap();
         (index, tmpdir)
     }
 
@@ -1320,7 +1327,7 @@ mod tests {
         #[async_trait]
         impl IndexStore for ProbeStore {
             fn as_any(&self) -> &dyn std::any::Any {
-                self
+                self.inner.as_any()
             }
             fn clone_arc(&self) -> Arc<dyn IndexStore> {
                 Arc::new(Self {
