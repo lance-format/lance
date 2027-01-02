@@ -57,6 +57,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -560,7 +561,12 @@ public class CompactionTest {
       boolean hasClusteringId, boolean hasMetadata, @TempDir Path tempDir) throws Exception {
     String datasetPath = tempDir.resolve("grouped_output_properties").toString();
     Long clusteringId = hasClusteringId ? 1L : null;
-    Map<String, String> metadata = hasMetadata ? Map.of("example.region", "west") : Map.of();
+    Map<String, String> metadata = new HashMap<>();
+    if (hasMetadata) {
+      for (int i = 0; i < 128; i++) {
+        metadata.put("region." + i, "west-🌍-" + i);
+      }
+    }
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, datasetPath);
       fixture.createEmptyDataset().close();
