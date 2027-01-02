@@ -295,7 +295,7 @@ impl DirectoryNamespace {
     }
 
     /// Extract table name from table ID
-    pub(super) fn table_name_from_id(id: &Option<Vec<String>>) -> Result<String> {
+    pub(super) fn table_name_from_id(&self, id: &Option<Vec<String>>) -> Result<String> {
         let id = id.as_ref().ok_or_else(|| {
             lance_core::Error::from(NamespaceError::InvalidInput {
                 message: "Directory namespace table ID cannot be empty".to_string(),
@@ -312,10 +312,8 @@ impl DirectoryNamespace {
             .into());
         }
 
-        // `table_full_uri` appends the raw name to the root URI, where these
-        // characters would end the path or decode into a different one.
         manifest::root_table_dir_name(&id[0])?;
-        if id[0].contains(['?', '#', '%']) {
+        if !self.table_discovery_mode.has_manifest() && id[0].contains(['?', '#', '%']) {
             return Err(NamespaceError::InvalidInput {
                 message: format!(
                     "A directory-listed table name must not contain '?', '#' or '%', got {:?}",
@@ -538,7 +536,7 @@ impl DirectoryNamespace {
             return Ok(None);
         }
         // The manifest accepts names that no listed directory can have.
-        let Ok(table_name) = Self::table_name_from_id(id) else {
+        let Ok(table_name) = self.table_name_from_id(id) else {
             return Ok(None);
         };
         let status = self.check_table_status(&table_name).await?;
@@ -842,17 +840,23 @@ impl DirectoryNamespace {
 
     /// The location returned to callers for a root table. A relative root is
     /// absolute here, so the location names this table from any directory.
-    pub(super) fn table_full_uri(&self, table_name: &str) -> String {
+    pub(super) fn table_full_uri(&self, table_name: &str) -> Result<String> {
         Self::table_uri_under(&self.root, table_name)
     }
 
     /// The URI to open a root table at, under the root resolved at build time.
-    pub(super) fn table_open_uri(&self, table_name: &str) -> String {
+    pub(super) fn table_open_uri(&self, table_name: &str) -> Result<String> {
         Self::table_uri_under(&self.resolved_root, table_name)
     }
 
-    pub(super) fn table_uri_under(root: &str, table_name: &str) -> String {
-        format!("{root}/{table_name}.lance")
+    pub(super) fn table_uri_under(root: &str, table_name: &str) -> Result<String> {
+        // Preserve plain filesystem locations for ordinary names. URI delimiters
+        // need the same segment encoding as manifest-backed creates.
+        if table_name.contains(['?', '#', '%']) {
+            manifest::ManifestNamespace::construct_full_uri(root, &format!("{table_name}.lance"))
+        } else {
+            Ok(format!("{root}/{table_name}.lance"))
+        }
     }
 
     /// Get the object store path for a table (relative to base_path)
@@ -891,6 +895,11 @@ impl DirectoryNamespace {
     /// `base_path`, which percent-encodes characters such as `[` (`t%5B1%5D.lance`
     /// for `t[1]`), while the table's data was written under the raw name.
     pub(super) fn legacy_marker_dir(&self, table_name: &str) -> Option<Path> {
+        // Directory-only operations rejected these names. In a manifest-backed
+        // namespace the encoded spelling can name a separate literal table.
+        if self.table_discovery_mode.has_manifest() && table_name.contains(['?', '#', '%']) {
+            return None;
+        }
         let legacy = self
             .base_path
             .clone()

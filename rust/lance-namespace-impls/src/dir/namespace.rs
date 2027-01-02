@@ -314,7 +314,7 @@ impl LanceNamespace for DirectoryNamespace {
             return Err(self.child_namespace_requires_manifest_error());
         }
 
-        let table_name = Self::table_name_from_id(&request.id)?;
+        let table_name = self.table_name_from_id(&request.id)?;
         let table_id = Self::format_table_id_from_request(&request.id);
         if !self.table_discovery_mode.has_directory_listing() {
             return Err(NamespaceError::TableNotFound { message: table_id }.into());
@@ -352,7 +352,7 @@ impl LanceNamespace for DirectoryNamespace {
             // Reads also find a root table that only its directory records, such
             // as one written before the manifest existed. Drop that directory
             // below, unless a table registered under another ID uses it.
-            let Ok(table_name) = Self::table_name_from_id(&request.id) else {
+            let Ok(table_name) = self.table_name_from_id(&request.id) else {
                 return Err(not_found);
             };
             let status = self.check_table_status(&table_name).await?;
@@ -367,8 +367,8 @@ impl LanceNamespace for DirectoryNamespace {
                 .await?;
         }
 
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_name = self.table_name_from_id(&request.id)?;
+        let table_uri = self.table_full_uri(&table_name)?;
         let table_path = self.table_path(&table_name);
 
         let drop_error = |e: StorageError| {
@@ -475,7 +475,7 @@ impl LanceNamespace for DirectoryNamespace {
                         .into());
                     }
                     CreateTableMode::ExistOk => {
-                        let table_uri = self.table_full_uri(&table_name);
+                        let table_uri = self.table_full_uri(&table_name)?;
                         let storage_options = self
                             .get_storage_options_for_table(&table_uri, true, identity.as_deref())
                             .await?;
@@ -506,9 +506,9 @@ impl LanceNamespace for DirectoryNamespace {
         Self::validate_dir_only_properties(request.properties.as_ref(), "create_table")?;
 
         let create_mode = CreateTableMode::parse(request.mode.as_deref())?;
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
-        let open_uri = self.table_open_uri(&table_name);
+        let table_name = self.table_name_from_id(&request.id)?;
+        let table_uri = self.table_full_uri(&table_name)?;
+        let open_uri = self.table_open_uri(&table_name)?;
         let status = self.check_table_status(&table_name).await?;
         let (reader, _num_rows) =
             Self::ipc_reader_from_request_data(&request_data, "create_table")?;
@@ -620,8 +620,8 @@ impl LanceNamespace for DirectoryNamespace {
 
         Self::validate_dir_only_properties(request.properties.as_ref(), "declare_table")?;
 
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_name = self.table_name_from_id(&request.id)?;
+        let table_uri = self.table_full_uri(&table_name)?;
 
         // Validate location if provided
         if let Some(location) = &request.location {
@@ -722,8 +722,8 @@ impl LanceNamespace for DirectoryNamespace {
         }
 
         // V1 mode: create a .lance-deregistered marker file in the table directory
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_name = self.table_name_from_id(&request.id)?;
+        let table_uri = self.table_full_uri(&table_name)?;
 
         // Check table existence and deregistration status.
         // This provides better error messages for common cases.
@@ -783,8 +783,8 @@ impl LanceNamespace for DirectoryNamespace {
         }
 
         // The table is found by directory listing: open it directly via its URI
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_open_uri(&table_name);
+        let table_name = self.table_name_from_id(&request.id)?;
+        let table_uri = self.table_open_uri(&table_name)?;
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -836,8 +836,8 @@ impl LanceNamespace for DirectoryNamespace {
             return manifest_ns.alter_table_alter_columns(request).await;
         }
 
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_open_uri(&table_name);
+        let table_name = self.table_name_from_id(&request.id)?;
+        let table_uri = self.table_open_uri(&table_name)?;
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -885,8 +885,8 @@ impl LanceNamespace for DirectoryNamespace {
             return manifest_ns.alter_table_drop_columns(request).await;
         }
 
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_open_uri(&table_name);
+        let table_name = self.table_name_from_id(&request.id)?;
+        let table_uri = self.table_open_uri(&table_name)?;
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;

@@ -78,13 +78,13 @@ impl DirectoryNamespace {
             return Err(self.child_namespace_requires_manifest_error());
         }
 
-        let table_name = Self::table_name_from_id(&request.id)?;
+        let table_name = self.table_name_from_id(&request.id)?;
         let table_id = Self::format_table_id_from_request(&request.id);
         if !self.table_discovery_mode.has_directory_listing() {
             return Err(NamespaceError::TableNotFound { message: table_id }.into());
         }
 
-        let table_uri = Self::table_uri_under(location_root, &table_name);
+        let table_uri = Self::table_uri_under(location_root, &table_name)?;
 
         // Atomically check table existence and deregistration status
         let status = self.check_table_status(&table_name).await?;
@@ -124,7 +124,7 @@ impl DirectoryNamespace {
             .describe(
                 &request,
                 &table_name,
-                &self.table_open_uri(&table_name),
+                &self.table_open_uri(&table_name)?,
                 is_only_declared,
             )
             .await?;
