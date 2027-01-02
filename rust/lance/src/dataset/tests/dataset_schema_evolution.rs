@@ -1860,6 +1860,80 @@ async fn decimal32_and_decimal64_set_a_sticky_feature_flag() {
     assert_eq!(has_flag(&first), (true, true));
 }
 
+/// Rows appended without `s.a` keep their struct when `s.b` is dropped: a 2.0 file
+/// stores the struct itself, and later versions refuse the drop until the fragment
+/// is rewritten.
+#[rstest]
+#[tokio::test]
+async fn test_drop_only_child_stored_by_a_fragment(
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
+) -> crate::Result<()> {
+    let batch = |children: Vec<(&str, ArrayRef)>| -> crate::Result<RecordBatch> {
+        let children = children
+            .into_iter()
+            .map(|(name, values)| (name, values, true));
+        let s = StructArray::from(RecordBatch::try_from_iter_with_nullable(children)?);
+        Ok(RecordBatch::try_from_iter_with_nullable([(
+            "s",
+            Arc::new(s) as ArrayRef,
+            true,
+        )])?)
+    };
+    let ints = |values: Vec<Option<i32>>| Arc::new(Int32Array::from(values)) as ArrayRef;
+    let full = batch(vec![
+        ("a", ints(vec![Some(1), Some(2)])),
+        ("b", ints(vec![Some(10), Some(20)])),
+    ])?;
+    let only_b = batch(vec![("b", ints(vec![Some(30), Some(40)]))])?;
+    let expected = batch(vec![("a", ints(vec![Some(1), Some(2), None, None]))])?;
+
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(full.clone())], full.schema()),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let mut stale = dataset.clone();
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(only_b.clone())], only_b.schema()),
+            None,
+        )
+        .await?;
+
+    if version != LanceFileVersion::V2_0 {
+        let before = dataset.scan().try_into_batch().await?;
+        // The stale handle plans without the appended fragment, so the commit has
+        // to check again.
+        assert!(stale.plan_drop_columns(&["s.b"]).is_ok());
+        for handle in [&mut dataset, &mut stale] {
+            let error = handle.drop_columns(&["s.b"]).await.unwrap_err();
+            assert!(
+                matches!(error, crate::Error::InvalidInput { .. }),
+                "{error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cannot drop the only children of \"s\" that fragment 1"),
+                "{error}"
+            );
+        }
+        dataset = Dataset::open(&dir).await?;
+        assert_eq!(dataset.scan().try_into_batch().await?, before);
+        compact_files(&mut dataset, CompactionOptions::default(), None).await?;
+    }
+    dataset.drop_columns(&["s.b"]).await?;
+    assert_eq!(dataset.scan().try_into_batch().await?, expected);
+    assert_eq!(dataset.count_rows(Some("s IS NOT NULL".into())).await?, 4);
+    Ok(())
+}
+
 #[rstest]
 #[case::struct_child("struct_child", "s.b")]
 #[case::list_struct_child("list_struct_child", "items.item.b")]
