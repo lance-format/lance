@@ -110,6 +110,26 @@ that conflict with append:
 - Restore
 - UpdateMemWalState
 
+These schema changes conflict with append but can be retried with new data files:
+
+- Merge, if the appended data files store a field ID that the new schema no longer has. For example, casting a column
+  gives it a new field ID.
+- A field ID that the appended data files store is dropped and then assigned to a new column. Field IDs are reusable by
+  default, so the appended values of the dropped column would otherwise be read as values of the new column. The drop can
+  be a Project or a `DropField` action, and the new column can come from a Merge or an `AddField` action.
+
+Dropping a column alone does not conflict: the appended values of that column are dropped with it.
+
+The staged data files of a rejected append were written for the old schema, so committing the same fragments again on top
+of the latest version is not safe. Refresh the dataset, take its new schema, write the data files again with that schema,
+and commit the new fragments:
+
+| Language | Error | Refresh the dataset | Write the files again |
+|----------|-------|---------------------|-----------------------|
+| Rust | `Error::RetryableCommitConflict` | `Dataset::checkout_latest` | `InsertBuilder::execute_uncommitted` |
+| Python | `lance.commit.CommitConflictError` with `retryable` set to `True` | `LanceDataset.checkout_latest` | `lance.fragment.write_fragments` |
+| Java | `RuntimeException` whose message reports a retryable commit conflict | `Dataset.checkoutLatest` | `Fragment.write` |
+
 ### Delete
 
 Marks rows as deleted using deletion vectors.
