@@ -69,6 +69,31 @@ def test_loader_schema_lookups(tmp_path, monkeypatch, columns):
     assert loader.schema.metadata[b"version"] == b"two"
 
 
+@pytest.mark.parametrize("with_row_id", [False, True])
+def test_empty_projection(tmp_path, with_row_id):
+    table = pa.table(
+        {"id": [1, 2, 3], "blob": lance.blob_array([b"a", b"b", b"c"])},
+        metadata={b"source": b"test"},
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    loader = LanceDataset(
+        ds,
+        batch_size=32,
+        columns=[],
+        with_row_id=with_row_id,
+        to_tensor_fn=None,
+        auto_detect_rank=False,
+    )
+
+    expected = ds.to_table(columns=[], with_row_id=with_row_id)
+    actual = pa.Table.from_batches(list(loader))
+    assert actual.shape == (3, int(with_row_id))
+    assert actual.equals(expected, check_metadata=True)
+    assert loader.schema.equals(
+        pa.schema([], metadata=ds.schema.metadata), check_metadata=True
+    )
+
+
 @pytest.mark.parametrize("arange", [np.arange, torch.arange], ids=["numpy", "torch"])
 def test_tensor_dataset_batches_one_dimensional_input(arange):
     dataset = TensorDataset(arange(5), batch_size=2)
