@@ -90,12 +90,19 @@ Every durable WAL append creates one **WAL entry**.
 ### WAL Entry Positions
 
 WAL entry positions are 1-based.
-The first data entry is position 1.
+The first WAL position is 1.
 Position 0 is reserved as the sentinel value meaning no WAL entry has been covered.
 
-Writers append WAL entries in increasing position order.
-If entry `N` is not fully written, entry `N + 1` must not exist.
-Recovery replays from `replay_after_wal_entry_position + 1`.
+Writers assign WAL entry positions in strictly increasing order and must not durably acknowledge entry `N + 1` (or advance durability past `N`) before entry `N` and all earlier entries are durable.
+
+When pipelined WAL writes are enabled (`max_in_flight_wal_puts > 1` in `writer_config_defaults`; default `1`, maximum `4`), a writer may have multiple conditional WAL PUTs in flight at consecutive positions at once.
+The span of allocated uncommitted positions `[next_commit_pos, next_pos)` — counting both in-flight PUTs and completed out-of-order PUTs waiting for an earlier position to commit — must stay at most `max_in_flight_wal_puts` (never exceeding the protocol ceiling of `4`), so the writer must not allocate a new position while `next_pos - next_commit_pos >= max_in_flight_wal_puts` until the contiguous durable prefix advances.
+This bounded uncommitted window guarantees that any post-gap entries left by a crashed pipelined writer stay within `max_in_flight_wal_puts - 1` positions (at most 3) past the first missing position.
+If a pipelined writer crashes or fails mid-flight, entries may exist after a missing position (a gap) — for example, entry `N + 1` may exist without entry `N` — though none of those post-gap entries were durably acknowledged.
+When `max_in_flight_wal_puts` is `1`, at most one PUT is in flight at a time, so entry `N + 1` is not written before entry `N` completes.
+
+Recovery replays from `replay_after_wal_entry_position + 1` and stops at the first missing position (for read-only recovery) or at the claiming writer's primary fence sentinel (see [Writer Fencing](#writer-fencing)), so unacknowledged entries after a gap are never replayed.
+When claiming a shard after a pipelined crash, the new writer writes its primary fence sentinel at the first empty position, fills every subsequent empty slot up through the highest post-gap entry with fence sentinels, and writes a closing fence sentinel after the last such entry before appending new data entries.
 
 ### WAL Entry Format
 
@@ -103,13 +110,25 @@ Each WAL entry is an Apache Arrow IPC stream file.
 The Arrow schema metadata includes:
 
 - `writer_epoch`: decimal string containing the writer epoch that created the entry.
+  Writers always overwrite this key (along with the other reserved WAL entry metadata keys) and strip caller-supplied values.
+  Serial writers (`max_in_flight_wal_puts = 1`) and fence sentinels encode the epoch in canonical decimal form without a leading zero (for example `"6"`).
+  Pipelined writers (`max_in_flight_wal_puts > 1`) encode data entries with a leading zero (`"0{epoch}"`, for example `"06"` for epoch 6), which still parses numerically as the epoch while marking the entry as pipelined (any value starting with `'0'` of length greater than 1).
 - `generation`: decimal string containing the memtable generation the entry's batches belong to. A flush drains one memtable, so an entry never spans two generations. A reader rebuilds generation boundaries from this value. Absent in WAL-only mode, which holds no memtable.
-- `fence_sentinel`: optional marker for a data-less fence sentinel entry.
+- `fence_sentinel`: optional marker (`"true"`) for a data-less fence sentinel entry.
+  A fence sentinel uses an empty Arrow schema, zero record batches, canonical `writer_epoch` (no leading zero), and `fence_sentinel = "true"`.
 - `oldest_write_millis`: decimal string containing a writer wall-clock time, in UTC milliseconds since the Unix epoch, no later than the start of any write in the entry, including uploads of the Managed blob payloads the entry references. Writers stamp entries in WAL order. Absent on entries written before this key existed.
 
 A normal WAL entry contains one or more record batches.
-A fence sentinel entry contains no batches and is skipped during replay.
-Sentinels are used so an older writer collides on the next WAL position and discovers that it has been fenced.
+A fence sentinel entry contains no batches and is skipped during replay (though its `writer_epoch` still participates in fencing checks and epoch tracking).
+Sentinels are used so an older writer collides on the next WAL position and discovers that it has been fenced, and to bridge post-gap holes left by a crashed pipelined writer.
+
+During replay, readers track `max_seen_epoch`, the highest `writer_epoch` observed at any earlier WAL position, and enforce two epoch rules:
+
+- **Higher epoch aborts replay**: if any entry has `writer_epoch` greater than the writer's claimed epoch (or, for read-only recovery, the snapshot manifest's `writer_epoch`), replay must abort (the writer has been fenced, or the read-only reader must reload the manifest and retry).
+- **Lower-epoch pipelined orphans are skipped**: if an entry is marked as pipelined (leading-zero `writer_epoch`) and its `writer_epoch < max_seen_epoch`, replay must skip it without applying its batches, validating its generation order, or advancing the replayed WAL position.
+  Such entries are unacknowledged post-gap orphans left by a crashed pipelined writer whose gap was bridged by a newer epoch's fence sentinel.
+  Unmarked (canonical decimal) entries are never skipped by this rule, preserving acknowledged writes from non-pipelined writers.
+  When `replay_after_wal_entry_position > 0` and replay encounters a pipelined entry, `max_seen_epoch` must also incorporate the epoch of the boundary entry at `replay_after_wal_entry_position` (or, if that entry was removed by WAL garbage collection, the highest `writer_epoch` among surviving entries at positions `<= replay_after_wal_entry_position`; if no earlier anchor survives while a pipelined entry remains above it, replay must fail rather than risk resurrecting an unacknowledged orphan).
 
 ### WAL Storage Layout
 
@@ -320,9 +339,9 @@ For example, `int32` values are four little-endian bytes and `utf8` values are r
 `replay_after_wal_entry_position` is the most recent 1-based WAL position covered by an SSTable.
 The default value 0 means no WAL entry has been covered and recovery starts at position 1.
 
-`wal_entry_position_last_seen` is a best-effort hint for the most recent WAL position observed at manifest update time.
-It is not authoritative because it is not updated on every WAL write.
-Recovery must still probe or list WAL files to find the actual tail.
+`wal_entry_position_last_seen` is a best-effort hint for a WAL position within the contiguous durable prefix observed at manifest update time.
+It may lag behind the true tail because it is not updated on every WAL write, so recovery must still probe or list WAL files to find the actual tail.
+However, writers must never advance `wal_entry_position_last_seen` past the first missing WAL position (gap) in the contiguous durable prefix — otherwise a claiming writer probing forward from the hint could place its primary fence sentinel beyond an earlier gap and cause MemTable replay to abort.
 
 `current_generation` is the generation number to assign to the next SSTable created by flushing the MemTable.
 Each entry in `sstables` records a published SSTable's `generation` and `path`.
@@ -520,6 +539,17 @@ To claim a shard:
 3. Increment `writer_epoch`.
 4. Atomically write a new manifest version.
 5. If the manifest write loses a race, reload and retry.
+6. Unless this is the first epoch (`writer_epoch == 1`, a fresh shard with no predecessor), write a fence sentinel at the first empty WAL position at or after `replay_after_wal_entry_position + 1`, **before replaying**:
+    - Re-check the latest manifest epoch before attempting the put-if-not-exists; abort if a higher epoch has claimed the shard.
+    - If the put collides, re-check the manifest epoch (aborting if fenced), find the next empty WAL position, and retry.
+    - After the primary fence sentinel lands at `p_fence`, inspect for any post-gap entries beyond `p_fence` left by a crashed pipelined writer (across all listed positions when using a directory listing, or across `(p_fence, p_fence + 4)` — the protocol ceiling of 4 in-flight PUTs — when probing forward from the contiguous-prefix `wal_entry_position_last_seen` hint).
+      If any exist, fill every subsequent empty slot with a fence sentinel and write a closing fence sentinel at `p_tail` past the highest existing entry, re-checking the manifest epoch before each put and advancing past any colliding slot.
+      Otherwise `p_tail = p_fence`.
+7. When recovering MemTable state, replay the WAL from `replay_after_wal_entry_position + 1` up to (and stopping at) `p_fence`, then re-check the manifest epoch before accepting writes:
+    - Replay covers every valid entry strictly before `p_fence`, including entries an older epoch wrote after the manifest claim before the sentinel landed.
+    - A missing entry at or before `p_fence` violates the contiguous pre-fence prefix and must abort replay (after checking fencing).
+    - Unacknowledged post-gap entries beyond `p_fence` are not replayed.
+    - Subsequent WAL appends by this writer begin at `p_tail + 1` (in WAL-only mode, skip MemTable replay, seed the next append position at `p_tail + 1`, and re-check the manifest epoch before starting background WAL PUTs).
 
 Before a manifest update, a writer verifies its local epoch is still current:
 
@@ -529,6 +559,9 @@ Before a manifest update, a writer verifies its local epoch is still current:
 WAL append conflicts also detect fencing.
 If an older writer collides with a newer writer's WAL entry at the same position, it reloads the manifest and observes the higher epoch.
 Fence sentinel entries make this collision path explicit without storing data batches.
+
+After writing a startup fence sentinel at `p_fence`, a pipelined writer (`max_in_flight_wal_puts > 1`) keeps WAL PUT concurrency at `1` until both its next position to commit (`next_commit_pos`) and its next position to allocate (`next_pos`) reach `p_fence + 4` (the protocol ceiling of 4 in-flight PUTs) — that is, positions `p_fence + 1` through `p_fence + 3` commit serially, and pipelining begins at position `p_fence + 4`.
+During this serial warm-up, a collision with a late predecessor orphan advances to the next position after verifying the manifest epoch is still current; once past the warm-up window, any first-attempt slot collision self-fences the writer.
 
 ## Background Job Expectations
 
@@ -553,11 +586,14 @@ The garbage collector may remove obsolete SSTables after:
 3. No retained base-table version needs the SSTable for time travel or consistency.
 
 !!! warning
-    Deleting WAL files can weaken writer fencing.
+    Deleting WAL files can weaken writer fencing and pipelined orphan filtering.
 
     Fencing detects a stalled writer when its put-if-not-exists for the next WAL entry collides with a newer writer's entry at the same position.
     If garbage collection has removed that WAL file, the stalled writer may write into empty space with an old `writer_epoch`.
-    Implementations that garbage collect WAL files must compensate by re-checking fence state after WAL writes, partitioning WAL positions by epoch, or otherwise preventing stale writers from landing at positions that have been garbage collected.
+    Implementations that garbage collect WAL files must compensate for fencing by re-checking fence state after WAL writes, partitioning WAL positions by epoch, or otherwise preventing stale writers from landing at positions that have been garbage collected.
+
+    Removing `replay_after_wal_entry_position` (or deleting the highest-epoch entries at or before `replay_after_wal_entry_position`) when `replay_after_wal_entry_position > 0` and higher pipelined entries exist or may subsequently be written weakens or removes the boundary epoch anchor required by replay — causing replay to abort if no entry `<= replay_after_wal_entry_position` survives, or risking resurrection of a lower-epoch pipelined orphan if only lower-epoch entries survive at or before `replay_after_wal_entry_position`.
+    Whenever `replay_after_wal_entry_position > 0` and higher pipelined entries exist or may subsequently be written, implementations that garbage collect WAL files must preserve either the boundary entry at `replay_after_wal_entry_position` or a surviving entry at or before `replay_after_wal_entry_position` whose `writer_epoch` equals the maximum `writer_epoch` across all entries at positions `<= replay_after_wal_entry_position` (not merely an arbitrary lower-epoch entry).
 
 ## Restore
 
@@ -662,16 +698,22 @@ status: ACTIVE
 ```
 
 Writer A loads version 1, claims epoch 6, and writes manifest version 2.
-It appends WAL entries 13, 14, and 15 with `writer_epoch = 6`.
+Before replaying entries 11 and 12 (from epoch 5), Writer A writes a fence sentinel at position 13 (`writer_epoch = "6"`, `fence_sentinel = "true"`), stops replay at sentinel 13, and appends WAL data entries 14 and 15 with `writer_epoch = "6"`.
 
 Writer B then loads version 2, claims epoch 7, and writes manifest version 3.
-It appends WAL entries 16 and 17 with `writer_epoch = 7`.
+Before replaying, Writer B writes a fence sentinel at position 16 (`writer_epoch = "7"`, `fence_sentinel = "true"`).
+(If Writer A had raced and written entry 16 first, Writer B's put at 16 would collide; Writer B would re-check manifest version 3, confirm epoch 7 is still current, place its sentinel at 17 instead, and replay through 16 so Writer A's acknowledged write is included.)
+With its sentinel at 16, Writer B replays entries 11 through 15 (skipping sentinel 13), stops at sentinel 16, and appends WAL data entries 17 and 18 with `writer_epoch = "7"`.
 
-When Writer A later tries to flush or update the shard manifest, it reloads the manifest and sees stored epoch 7 while its local epoch is 6.
-Writer A is fenced and must abort.
+When Writer A later tries to append at position 16, its put-if-not-exists collides with Writer B's sentinel at 16, so it reloads the manifest, sees stored epoch 7 while its local epoch is 6, and aborts.
+The same epoch check fences Writer A if it tries to flush or update the shard manifest.
 
 Recovery starts from `replay_after_wal_entry_position + 1`, which is entry 11.
-Entries 13, 14, 15, 16, and 17 are valid replay inputs because they were written by epochs that were valid at write time and are not greater than the current shard epoch.
+Entries 11, 12, 14, 15, 17, and 18 are valid replay inputs (sentinels 13 and 16 contain no batches and are skipped).
+
+If Writer A had instead used pipelined WAL writes (`max_in_flight_wal_puts > 1`), it would first commit Zone-1 serial warm-up entries 14, 15, and 16 (`writer_epoch = "06"`) after sentinel 13 and begin pipelining at position 17 (`p_fence + 4`).
+If Writer A then crashed after persisting entry 18 (`writer_epoch = "06"`) while entry 17 failed, Writer B (epoch 7) would write its primary fence sentinel at 17, bridge the post-gap tail by writing a closing fence sentinel at 19, stop its own replay at 17 (replaying entries 11, 12, 14, 15, and 16), and append new data starting at 20.
+Any subsequent replay traversing past position 17 observes `max_seen_epoch = 7` at sentinel 17 and skips entry 18 (`"06"`, epoch `6 < 7`), preventing the unacknowledged write from being resurrected.
 
 ### Appendix 2: Concurrent Compactor Example
 
