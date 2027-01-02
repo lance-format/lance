@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JObject, JString, JThrowable, JValue};
 use jni::{JNIEnv, JavaVM};
 use lance_index::progress::IndexBuildProgress;
 
@@ -164,21 +164,23 @@ pub(crate) fn take_pending_java_exception(env: &mut JNIEnv) -> Option<String> {
 
     let throwable = env.exception_occurred().ok();
     let _ = env.exception_clear();
+    throwable.and_then(|throwable| describe_java_exception(env, &throwable))
+}
 
-    let description = throwable.and_then(|throwable| {
-        if throwable.is_null() {
-            return None;
-        }
-        let description = env
-            .call_method(&throwable, "toString", "()Ljava/lang/String;", &[])
-            .and_then(|value| value.l())
-            .ok()?;
-        if description.is_null() {
-            return None;
-        }
-        let description = JString::from(description);
-        env.get_string(&description).ok().map(|value| value.into())
-    });
+/// The `toString()` of an exception that is no longer pending.
+pub(crate) fn describe_java_exception(env: &mut JNIEnv, throwable: &JThrowable) -> Option<String> {
+    if throwable.is_null() {
+        return None;
+    }
+    let description = env
+        .call_method(throwable, "toString", "()Ljava/lang/String;", &[])
+        .and_then(|value| value.l())
+        .ok()
+        .filter(|description| !description.is_null())
+        .and_then(|description| {
+            let description = JString::from(description);
+            env.get_string(&description).ok().map(|value| value.into())
+        });
 
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();

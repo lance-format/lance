@@ -7,10 +7,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use jni::JNIEnv;
-use jni::objects::{GlobalRef, JByteArray, JClass, JMap, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JClass, JMap, JObject, JString, JThrowable, JValue};
 use jni::sys::{jbyteArray, jlong, jobject, jstring};
 use lance_namespace::LanceNamespace as LanceNamespaceTrait;
 use lance_namespace::compat::merge_insert_request_from_json;
+use lance_namespace::error::NamespaceError;
 use lance_namespace::models::*;
 use lance_namespace_impls::{
     ConnectBuilder, DirectoryNamespace, DirectoryNamespaceBuilder, DynamicContextProvider,
@@ -23,6 +24,7 @@ use crate::arrow_compat::{
 };
 use crate::block_on;
 use crate::error::{Error, Result};
+use crate::index_progress::describe_java_exception;
 use crate::utils::to_rust_map;
 
 /// Java-implemented dynamic context provider.
@@ -269,6 +271,69 @@ impl JavaLanceNamespace {
         Ok(JClass::from(class))
     }
 
+    /// Convert a failed call on the Java namespace into a lance error.
+    ///
+    /// A `LanceNamespaceException` keeps its error code, so callers can react to
+    /// e.g. TableNotFound the same way they do for native clients. Any other
+    /// exception becomes an IO error that carries its description.
+    fn java_call_error(
+        env: &mut JNIEnv,
+        class_loader: &GlobalRef,
+        method_name: &str,
+        error: jni::errors::Error,
+    ) -> lance_core::Error {
+        let throwable = env.exception_occurred().ok().filter(|t| !t.is_null());
+        // JNI allows almost no calls while an exception is pending.
+        let _ = env.exception_clear();
+
+        let mut detail = None;
+        if let Some(throwable) = throwable {
+            match Self::namespace_exception_parts(env, class_loader, &throwable) {
+                Ok(Some((code, message))) => {
+                    return NamespaceError::from_code(code, message).into();
+                }
+                Ok(None) => {}
+                // Inspecting the exception can itself throw.
+                Err(_) => {
+                    let _ = env.exception_clear();
+                }
+            }
+            detail = describe_java_exception(env, &throwable);
+        }
+        lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
+            "Failed to call {}: {}",
+            method_name,
+            detail.unwrap_or_else(|| error.to_string())
+        ))))
+    }
+
+    /// The error code and message of a `LanceNamespaceException`, or `None` for
+    /// any other exception.
+    fn namespace_exception_parts(
+        env: &mut JNIEnv,
+        class_loader: &GlobalRef,
+        throwable: &JThrowable,
+    ) -> jni::errors::Result<Option<(u32, String)>> {
+        let class = Self::load_class(
+            env,
+            class_loader,
+            "org/lance/namespace/errors/LanceNamespaceException",
+        )?;
+        if !env.is_instance_of(throwable, &class)? {
+            return Ok(None);
+        }
+        let code = env.call_method(throwable, "getCode", "()I", &[])?.i()? as u32;
+        let message = env
+            .call_method(throwable, "getMessage", "()Ljava/lang/String;", &[])?
+            .l()?;
+        let message = if message.is_null() {
+            String::new()
+        } else {
+            env.get_string(&JString::from(message))?.into()
+        };
+        Ok(Some((code, message)))
+    }
+
     /// Helper to deserialize JSON to Java object using ObjectMapper.
     fn deserialize_request<'a>(
         env: &mut JNIEnv<'a>,
@@ -450,12 +515,7 @@ impl JavaLanceNamespace {
                     &method_sig,
                     &[JValue::Object(&request_obj)],
                 )
-                .map_err(|e| {
-                    lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                        "Failed to call {}: {}",
-                        method_name, e
-                    ))))
-                })?
+                .map_err(|e| Self::java_call_error(&mut env, &class_loader, method_name, e))?
                 .l()
                 .map_err(|e| {
                     lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
@@ -532,12 +592,7 @@ impl JavaLanceNamespace {
                 &method_sig,
                 &[JValue::Object(&request_obj)],
             )
-            .map_err(|e| {
-                lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                    "Failed to call {}: {}",
-                    method_name, e
-                ))))
-            })?;
+            .map_err(|e| Self::java_call_error(&mut env, &class_loader, method_name, e))?;
 
             Ok(())
         })
@@ -594,12 +649,7 @@ impl JavaLanceNamespace {
                     &method_sig,
                     &[JValue::Object(&request_obj)],
                 )
-                .map_err(|e| {
-                    lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                        "Failed to call {}: {}",
-                        method_name, e
-                    ))))
-                })?;
+                .map_err(|e| Self::java_call_error(&mut env, &class_loader, method_name, e))?;
 
             let response_obj = result.l().map_err(|e| {
                 lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
@@ -679,12 +729,7 @@ impl JavaLanceNamespace {
                     &method_sig,
                     &[JValue::Object(&request_obj)],
                 )
-                .map_err(|e| {
-                    lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                        "Failed to call {}: {}",
-                        method_name, e
-                    ))))
-                })?;
+                .map_err(|e| Self::java_call_error(&mut env, &class_loader, method_name, e))?;
 
             let long_obj = result.l().map_err(|e| {
                 lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
@@ -789,12 +834,7 @@ impl JavaLanceNamespace {
                     &method_sig,
                     &[JValue::Object(&request_obj), JValue::Object(&jdata)],
                 )
-                .map_err(|e| {
-                    lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                        "Failed to call {}: {}",
-                        method_name, e
-                    ))))
-                })?
+                .map_err(|e| Self::java_call_error(&mut env, &class_loader, method_name, e))?
                 .l()
                 .map_err(|e| {
                     lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
@@ -872,12 +912,7 @@ impl JavaLanceNamespace {
                     &method_sig,
                     &[JValue::Object(&request_obj)],
                 )
-                .map_err(|e| {
-                    lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                        "Failed to call {}: {}",
-                        method_name, e
-                    ))))
-                })?;
+                .map_err(|e| Self::java_call_error(&mut env, &class_loader, method_name, e))?;
 
             let response_obj = result.l().map_err(|e| {
                 lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
@@ -988,12 +1023,7 @@ impl JavaLanceNamespace {
                         JValue::Object(&extra_string_obj),
                     ],
                 )
-                .map_err(|e| {
-                    lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                        "Failed to call {}: {}",
-                        method_name, e
-                    ))))
-                })?
+                .map_err(|e| Self::java_call_error(&mut env, &class_loader, method_name, e))?
                 .l()
                 .map_err(|e| {
                     lance_core::Error::io_source(Box::new(std::io::Error::other(format!(

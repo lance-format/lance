@@ -15,9 +15,13 @@ package org.lance.namespace;
 
 import org.lance.Dataset;
 import org.lance.LockManager;
+import org.lance.ReadOptions;
+import org.lance.Ref;
 import org.lance.namespace.model.CreateTableRequest;
 import org.lance.namespace.model.CreateTableVersionRequest;
 import org.lance.namespace.model.CreateTableVersionResponse;
+import org.lance.namespace.model.ListTableVersionsRequest;
+import org.lance.namespace.model.ListTableVersionsResponse;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -119,6 +123,47 @@ public class CustomNamespaceTest extends DirectoryNamespaceTest {
           assertEquals("latest", ds.getConfig().get("snapshot"));
         }
       }
+    }
+  }
+
+  @Test
+  void testCreateBranchWithManagedVersioning(@TempDir Path root) throws Exception {
+    try (DirectoryNamespace inner = createManagedVersioningNamespace(root)) {
+      List<String> id = Collections.singletonList("branches");
+      inner.createTable(new CreateTableRequest().id(id), createTestTableData());
+      CustomNamespace custom = new CustomNamespace(inner);
+      // Creating a branch first asks the namespace for its versions. The TableNotFoundException
+      // thrown here means "no such branch yet" and must not fail the call.
+      try (Dataset ds = Dataset.open().namespaceClient(custom).tableId(id).build();
+          Dataset branch = ds.createBranch("dev", Ref.ofMain(1))) {
+        assertEquals(1, branch.version());
+        assertEquals(3, branch.countRows());
+      }
+      ReadOptions onBranch = new ReadOptions.Builder().setRef(Ref.ofBranch("dev")).build();
+      try (Dataset branch =
+          Dataset.open().namespaceClient(custom).tableId(id).readOptions(onBranch).build()) {
+        assertEquals(3, branch.countRows());
+      }
+    }
+  }
+
+  @Test
+  void testOtherExceptionKeepsItsMessage(@TempDir Path root) throws Exception {
+    try (DirectoryNamespace inner = createManagedVersioningNamespace(root)) {
+      List<String> id = Collections.singletonList("outage");
+      inner.createTable(new CreateTableRequest().id(id), createTestTableData());
+      CustomNamespace failing =
+          new CustomNamespace(inner) {
+            @Override
+            public ListTableVersionsResponse listTableVersions(ListTableVersionsRequest request) {
+              throw new IllegalStateException("catalog is down");
+            }
+          };
+      Exception error =
+          assertThrows(
+              Exception.class,
+              () -> Dataset.open().namespaceClient(failing).tableId(id).build().close());
+      assertTrue(error.getMessage().contains("catalog is down"), error.getMessage());
     }
   }
 
