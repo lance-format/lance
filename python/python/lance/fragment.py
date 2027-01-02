@@ -691,6 +691,10 @@ class LanceFragment(pa.dataset.Fragment):
             columns_arg = {"columns_with_transform": list(columns.items())}
         elif isinstance(columns, list):
             columns_arg = {"columns": columns}
+        elif columns is not None:
+            raise TypeError(
+                f"columns must be a list or dict[name, expression], got {type(columns)}"
+            )
 
         if order_by is not None:
             # Native scan and pandas replay must use the same captured sort keys.
@@ -1979,4 +1983,5 @@ class FragmentSession:
         -------
         table : pyarrow.Table
         """
+        _check_take_indices(indices)
         return pa.Table.from_batches([self._session.take(indices)])

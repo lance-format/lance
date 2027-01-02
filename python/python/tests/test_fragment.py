@@ -423,6 +423,24 @@ def test_fragment_session(tmp_path: Path):
     session = frag.open_session(columns=["a", "b"], with_row_address=True)
     assert session.take(range(1, 5)).schema.names == ["a", "b", "_rowaddr"]
 
+    for bad_indices, match in [
+        (pa.array([0, None]), "must not contain nulls"),
+        (pa.array([-1], type=pa.int64()), "non-negative integers"),
+        ([-1], "non-negative integers"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            session.take(bad_indices)
+
+    for bad_columns in ["a", ("a",), 123]:
+        with pytest.raises(
+            TypeError, match=r"columns must be a list or dict\[name, expression\]"
+        ):
+            frag.scanner(columns=bad_columns)
+        with pytest.raises(
+            TypeError, match=r"columns must be a list or dict\[name, expression\]"
+        ):
+            frag.to_table(columns=bad_columns)
+
 
 def test_write_fragments(tmp_path: Path):
     # Should result in two files since each batch is 8MB and max_bytes_per_file is small
