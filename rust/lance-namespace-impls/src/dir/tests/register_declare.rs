@@ -3,7 +3,7 @@
 
 use super::*;
 use lance::dataset::ColumnAlteration;
-use lance_namespace::models::RegisterTableRequest;
+use lance_namespace::models::{MergeInsertIntoTableRequest, RegisterTableRequest};
 
 #[tokio::test]
 async fn test_describe_table_registered_snapshot() {
@@ -1301,6 +1301,66 @@ async fn test_merge_insert_into_declared_table_with_manifest_creates_table() {
     assert_eq!(
         namespace.list_tables(list_req).await.unwrap().tables,
         vec!["test_table".to_string()]
+    );
+}
+
+#[rstest]
+#[case::listing(false)]
+#[case::manifest(true)]
+#[tokio::test]
+async fn test_merge_insert_update_only_into_declared_table(#[case] manifest_enabled: bool) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .dir_listing_enabled(!manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id = Some(vec!["reserved".to_string()]);
+    let mut declare = DeclareTableRequest::new();
+    declare.id = id.clone();
+    namespace.declare_table(declare).await.unwrap();
+
+    let data = Bytes::from(create_non_empty_test_ipc_data());
+    let mut merge = MergeInsertIntoTableRequest::new();
+    merge.id = id.clone();
+    merge.on = Some(vec!["id".to_string()]);
+    merge.when_matched_update_all = Some(true);
+    merge.when_not_matched_insert_all = Some(false);
+    let response = namespace
+        .merge_insert_into_table(merge.clone(), data.clone())
+        .await
+        .unwrap();
+    assert_eq!(response.num_inserted_rows, Some(0));
+    assert_eq!(response.num_updated_rows, Some(0));
+    assert_eq!(response.num_deleted_rows, Some(0));
+    assert_eq!(response.version, Some(1));
+
+    let mut describe = DescribeTableRequest::new();
+    describe.id = id;
+    describe.load_detailed_metadata = Some(true);
+    let table = namespace.describe_table(describe).await.unwrap();
+    assert_eq!(table.is_only_declared, Some(false));
+    assert_eq!(table.version, Some(1));
+    let dataset = Dataset::open(&table.location.unwrap()).await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 0);
+    assert_eq!(
+        arrow::datatypes::Schema::from(dataset.schema()),
+        convert_json_arrow_schema(&create_test_schema()).unwrap()
+    );
+
+    merge.when_not_matched_insert_all = Some(true);
+    let response = namespace
+        .merge_insert_into_table(merge, data)
+        .await
+        .unwrap();
+    assert_eq!(response.num_inserted_rows, Some(2));
+    assert_eq!(response.version, Some(2));
+    let dataset = open_dataset(&namespace, "reserved").await;
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["id"].as_ref(),
+        &arrow::array::Int32Array::from(vec![1, 2])
     );
 }
 

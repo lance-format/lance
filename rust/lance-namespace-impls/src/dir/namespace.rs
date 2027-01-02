@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow::record_batch::RecordBatchIterator;
 use bytes::Bytes;
 use lance::dataset::refs::{check_valid_branch, tag_name_from_selector};
 use lance::dataset::{
@@ -2144,11 +2145,21 @@ impl LanceNamespace for DirectoryNamespace {
         let branch = Self::normalized_branch(request.branch.as_deref())?;
 
         let table_has_manifests = self.table_uri_has_actual_manifests(&table_uri).await?;
-        let (reader, num_rows) =
+        let insert_all = request.when_not_matched_insert_all.unwrap_or(true);
+        let (mut reader, mut num_rows) =
             Self::ipc_reader_from_request_data(&request_data, "merge_insert_into_table")?;
 
         // A branch forks from an existing version, so only a merge on main creates the table.
         if branch.is_none() && !table_has_manifests {
+            // Every source row is unmatched. Publish version 1 with just the schema
+            // when the merge excludes unmatched rows.
+            if !insert_all {
+                reader = Box::new(RecordBatchIterator::new(
+                    std::iter::empty(),
+                    reader.schema(),
+                ));
+                num_rows = 0;
+            }
             let dataset = self
                 .write_reader_to_table(&table_uri, None, reader, WriteMode::Create, None)
                 .await?;
@@ -2189,10 +2200,10 @@ impl LanceNamespace for DirectoryNamespace {
             merge_builder.when_matched(WhenMatched::UpdateAll);
         }
 
-        if matches!(request.when_not_matched_insert_all, Some(false)) {
-            merge_builder.when_not_matched(WhenNotMatched::DoNothing);
-        } else {
+        if insert_all {
             merge_builder.when_not_matched(WhenNotMatched::InsertAll);
+        } else {
+            merge_builder.when_not_matched(WhenNotMatched::DoNothing);
         }
 
         if let Some(filter) = request.when_not_matched_by_source_delete_filt.as_deref() {
