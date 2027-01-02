@@ -7498,6 +7498,28 @@ fn test_seed_v1_round_trip_and_validation() {
     assert!(err.to_string().contains("not supported"));
 }
 
+#[rstest::rstest]
+#[case::utf8_view(Arc::new(arrow_array::StringViewArray::from(vec![
+    Some("a long string view"), Some("a"), None, None,
+])))]
+#[case::binary_view(Arc::new(arrow_array::BinaryViewArray::from(vec![
+    Some(b"\xff\0long binary view".as_slice()), Some(b"\xff"), None, None,
+])))]
+fn test_seed_view_bounds_are_reusable(#[case] values: ArrayRef) {
+    let seed = seed_of(5, 2, values.clone());
+    let validated = super::validate_seed(&seed, Some(4), values.data_type(), true)
+        .unwrap()
+        .expect("view bounds must survive the seed round trip");
+    assert_eq!(validated.records.len(), 2);
+    for (i, zone) in validated.records.iter().enumerate() {
+        let slice = values.slice(i * 2, 2);
+        let (min, max) = expected_min_max(&slice);
+        assert_eq!(zone.min, min);
+        assert_eq!(zone.max, max);
+        assert_eq!(zone.null_count as usize, slice.null_count());
+    }
+}
+
 /// A FixedSizeBinary seed carries non-null bounds in unsigned byte order, so
 /// reuse accepts it instead of rejecting it as unbounded.
 #[test]
