@@ -64,8 +64,8 @@ Set `FLAG_OBJECT_METADATA` (`1 << 17`) in a snapshot's `writer_feature_flags`
 if it contains any of the following:
 
 - Table clustering definitions or a nonzero `max_clustering_id`.
-- Fragment clustering IDs, including records in a fragment metadata tree.
-- Index segment clustering IDs, including records in the index section.
+- Fragment clustering IDs, including records in Manifest LSM.
+- Index segment clustering IDs, including records in the index section or Manifest LSM.
 
 This prevents older writers from dropping information they do not understand.
 No clustering reader flag is required: readers can ignore clustering metadata

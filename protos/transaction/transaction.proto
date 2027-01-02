@@ -395,6 +395,8 @@ message Transaction {
      * manifest field it ignores (#9482).
      */
     lance.transaction.CompositeOperation composite_operation = 116;
+    // Layout-only metadata compaction for one Manifest LSM domain.
+    CompactMetadata compact_metadata = 117;
   }
 
   // Fields 200/202 (`blob_append` / `blob_overwrite`) previously represented blob dataset ops.

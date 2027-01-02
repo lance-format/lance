@@ -5,11 +5,12 @@ syntax = "proto3";
 
 package lance.table;
 
-import "google/protobuf/any.proto";
 import "google/protobuf/timestamp.proto";
 import "file.proto";
 import "clustering.proto";
 import public "fragment_metadata.proto";
+import public "index_metadata.proto";
+import public "manifest_lsm.proto";
 
 /*
 
@@ -29,11 +30,6 @@ Format:
 +----------------------------------------+
  */
 
-// UUID type. encoded as 16 bytes.
-message UUID {
-  bytes uuid = 1;
-}
-
 // Manifest is a global section shared between all the files.
 message Manifest {
   // All fields of the dataset, including the nested fields.
@@ -45,10 +41,11 @@ message Manifest {
   // Fragments of the dataset.
   repeated DataFragment fragments = 2;
 
-  /* Tree tables set this, leave fragments empty, and set bit 12 on both flag
-   * fields. Old readers skip unknown fields and would otherwise see an empty table.
+  /* Manifest LSM tables set this, leave fragments empty, omit index_section,
+   * and set bit 12 on both flag fields. Old readers skip unknown fields and
+   * would otherwise see an empty table.
    */
-  FragmentTreeMetadata fragment_tree = 22;
+  ManifestLsmMetadata manifest_lsm = 22;
 
   // Snapshot version number.
   uint64 version = 3;
@@ -143,8 +140,9 @@ message Manifest {
    *   instead of treating data_format.version as a snapshot-wide identity.
    *   This bit is paired in the reader and writer feature words and is one-way.
    * * 1 << 9: the table uses stable row ids and carries a fragment reuse index.
-   * * 1 << 12: fragment records live in fragment_tree. The fragments list
-   *   must be empty. Readers that do not know this bit must refuse the dataset.
+   * * 1 << 12: fragment and index metadata live in manifest_lsm. The fragments
+   *   list must be empty and index_section must be absent. Readers and writers
+   *   that do not know this bit must refuse the dataset.
    * * 1 << 13: IndexMetadata.fields and covering_fields are independent
    *   declarations. This bit requires 1 << 7 in both the reader and writer
    *   flags, and the two bits are retained together: whenever this bit is set,
@@ -186,6 +184,7 @@ message Manifest {
    *
    * The flag identities are the same as for reader_feature_flags, but the values of
    * reader_feature_flags and writer_feature_flags are not required to be identical.
+   * * 1 << 12: paired with the reader bit for Manifest LSM (Manifest.manifest_lsm).
    * * 1 << 15: the manifest also sets max_allocated_field_id. A writer must
    *   assign new field IDs above that value and advance it in the same commit.
    *   The field and flag must either both be set or both be absent.
@@ -367,188 +366,6 @@ message BasePath {
 message VersionAuxData {
   // key-value metadata.
   map<string, bytes> metadata = 3;
-}
-
-// Metadata describing an index.
-message IndexMetadata {
-  // Unique ID of an index. It is unique across all the dataset versions.
-  UUID uuid = 1;
-
-  /* The columns the index is keyed on, in key order. These refer to file.Field.id.
-   *
-   * On a stable-row-ID table, -3 may reference the logical _rowid column even
-   * though it is absent from the user schema. This identity is independent of
-   * whether a fragment stores its row IDs inline or in a hidden data column.
-   * An index on this field must store physical row addresses as its payload.
-   *
-   * When the manifest has feature flag 1 << 13, this list contains only key
-   * fields. `covering_fields` independently declares the values the index
-   * carries.
-   *
-   * Without feature flag 1 << 13, the legacy contract applies: the carried fields
-   * form the trailing suffix of this list in emission order.
-   */
-  repeated int32 fields = 2;
-
-  // Logical index name shared by all segments of the index.
-  string name = 3;
-
-  // The version of the dataset this index was built from.
-  uint64 dataset_version = 4;
-
-  /* A bitmap of the included fragment ids.
-   *
-   * Stores committed dataset fragment IDs, not local IDs stored inside index
-   * files. When `local_fragment_aliases` is used, a commit or rebase updates
-   * this bitmap and the aliases together without rewriting the index files.
-   *
-   * This may by used to determine how much of the dataset is covered by the
-   * index. This information can be retrieved from the dataset by looking at
-   * the dataset at `dataset_version`. However, since the old version may be
-   * deleted while the index is still in use, this information is also stored
-   * in the index.
-   *
-   * The bitmap is stored as a 32-bit Roaring bitmap.
-   */
-  bytes fragment_bitmap = 5;
-
-  /* Details, specific to the index type, which are needed to load / interpret the index
-   *
-   * Indices should avoid putting large amounts of information in this field, as it will
-   * bloat the manifest.
-   *
-   * Indexes are plugins, and so the format of the details message is flexible and not fully
-   * defined by the table format.  However, there are some conventions that should be followed:
-   *
-   * - When Lance APIs refer to indexes they will use the type URL of the index details as the
-   *   identifier for the index type.  If a user provides a simple string identifier like
-   *   "btree" then it will be converted to "/lance.table.BTreeIndexDetails"
-   * - Type URLs comparisons are case-insensitive.  Thereform an index must have a unique type
-   *   URL ignoring case.
-   */
-  google.protobuf.Any index_details = 6;
-
-  // Index format version for this segment. If unset, use version 0.
-  optional int32 index_version = 7;
-
-  /* Timestamp when the index was created (UTC timestamp in milliseconds since epoch)
-   *
-   * This field is optional for backward compatibility. For existing indices created before
-   * this field was added, this will be None/null.
-   */
-  optional uint64 created_at = 8;
-
-  // Base path ID for the index files. If unset, use the dataset base path.
-  optional uint32 base_id = 9;
-
-  /* List of files and their sizes for this index segment.
-   * This enables skipping HEAD calls when opening indices and allows reporting
-   * of index sizes without extra IO.
-   * If this is empty, the index files sizes are unknown.
-   */
-  repeated IndexFile files = 10;
-
-  /* The fields whose values this index co-locates alongside its own data, so a
-   * query projecting only those columns can be answered from the index without
-   * a take against the base table.
-   *
-   * When the manifest has feature flag 1 << 13, this declaration is independent
-   * of `fields` and has no positional relationship to it. A field may occur in
-   * both lists when the index carries a value it is also keyed on. Consumers
-   * must use the union of `fields` and `covering_fields` as the index dependency
-   * set.
-   *
-   * Without feature flag 1 << 13, the legacy contract applies: the carried columns
-   * form the trailing suffix of `fields` in emission order. A column the
-   * index is both keyed on and carries appears twice, once as a key and once in
-   * the carried suffix.
-   *
-   * Empty for an index that carries no extra columns, which is every index
-   * written before this field existed.
-   *
-   * This declaration is not authoritative for what the segment can actually
-   * serve. The segment's own storage schema is: a reader must confirm the
-   * storage carries a column before answering a query from it, and fall back to
-   * a take against the base table otherwise. A declaration naming columns the
-   * storage does not hold is a legal state, not corruption -- a maintenance
-   * operation that cannot carry the values through a rebuild is permitted to
-   * withdraw the payload while leaving this declaration in place.
-   */
-  repeated int32 covering_fields = 11;
-
-  /* Optional reference to a clustering definition in the same manifest.
-   * When present, the ID must be non-zero. Requires FLAG_OBJECT_METADATA (1 << 17)
-   * in writer_feature_flags; no clustering reader flag is required.
-   */
-  optional uint32 clustering_id = 12;
-
-  /* Arbitrary metadata associated with this index segment, like Manifest.table_metadata.
-   * Entries must remain valid after changes to the segment. Changes to the same
-   * segment preserve all entries, including unknown keys. New segments do not
-   * inherit entries automatically. Requires writer flag 1 << 17 while nonempty.
-   */
-  map<string, string> metadata = 13;
-
-  /* Sparse map from fragment IDs stored in this segment's files to committed
-   * fragment IDs. An empty map means no mapping. Unmapped IDs keep their
-   * value. Each stored ID is translated once.
-   *
-   * Applies to every fragment ID referenced by the segment's files, such as the
-   * fragment half of a physical row address or a zone's fragment ID. A row
-   * address keeps its row offset. Stable logical row IDs and user column values
-   * are not translated.
-   *
-   * Keys and values must be less than 2^32 - 1. u32::MAX (2^32 - 1) is
-   * reserved for RowAddress::TOMBSTONE_FRAG. Two referenced fragment IDs must
-   * not resolve to the same final fragment ID.
-   *
-   * Requires flag 1 << 20 (FLAG_LOCAL_FRAGMENT_ALIASES) in both reader and
-   * writer feature flags while nonempty. Both bits are cleared when no
-   * retained segment has a nonempty map.
-   */
-  map<uint32, uint32> local_fragment_aliases = 14;
-
-  /* Capabilities a client must implement to use this index segment, as a
-   * bitmap. This is the segment-level counterpart of the manifest's feature
-   * words, and it is checked in addition to index_version, not instead of it.
-   *
-   * A client that does not recognize every set bit must not answer queries
-   * from the segment, must not rewrite, merge, or remap it, and must not
-   * extend its fragment_bitmap. It may carry the segment forward unchanged, or
-   * drop it. A reader that skips a segment falls back to scanning the
-   * fragments the segment covers, exactly as for an unsupported index_version.
-   */
-  uint64 index_feature_flags = 15;
-
-  /* Minor version of this segment's layout within its index_version: a
-   * staleness signal for maintenance that readers ignore. Absent reads as 0.
-   * Recorded only in a manifest that sets writer flag 1 << 25
-   * (FLAG_INDEX_MINOR_VERSIONS), and absent otherwise. See "Minor version" in
-   * the index format specification.
-   */
-  optional uint32 minor_version = 16;
-}
-
-// Metadata about a single file within an index segment.
-message IndexFile {
-  // Path relative to the index directory (e.g., "index.idx", "auxiliary.idx")
-  string path = 1;
-  // Size of the file in bytes
-  uint64 size_bytes = 2;
-  /* Size in bytes of the file's metadata suffix, or 0 if unknown.
-   *
-   * For a Lance file of format version 2.0 or later, this is the file size minus
-   * the position of global buffer 0, which holds the file's `FileDescriptor`.
-   * That position is stored in the first entry of the global buffer offset
-   * table, which the footer locates. It is always 0 for legacy (0.1) Lance files
-   * and for files in other formats. Writers record either this exact value or 0.
-   *
-   * This advisory hint lets a reader fetch the last `file_metadata_size_bytes`
-   * bytes of the file before decoding the footer. The footer stays
-   * authoritative: readers must ignore a value larger than the file and read
-   * any metadata the footer references outside the hinted range.
-   */
-  uint64 file_metadata_size_bytes = 3;
 }
 
 // Index Section, containing a list of index metadata for one dataset version.

@@ -64,7 +64,7 @@ pub async fn read_admitted_manifest(
             }
             22 => {
                 return Err(Error::backpressure(
-                    "admitted FTS does not support fragment trees",
+                    "admitted FTS does not support Manifest LSM",
                 ));
             }
             _ => {}
