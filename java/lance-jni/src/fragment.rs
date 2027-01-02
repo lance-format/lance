@@ -39,6 +39,7 @@ use crate::blocking_dataset::clone_dataset;
 use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
+use crate::getter::Getter;
 use crate::session::session_from_handle;
 use crate::traits::{
     FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec, import_vec_from_method,
@@ -1024,15 +1025,12 @@ impl FromJObjectWithEnv<RowDatasetVersionMeta> for JObject<'_> {
 fn extract_nullable_field<T>(
     env: &mut JNIEnv<'_>,
     obj: &JObject<'_>,
-    method: &str,
-    class: &str,
+    getter: &Getter,
 ) -> Result<Option<T>>
 where
     for<'a> JObject<'a>: FromJObjectWithEnv<T>,
 {
-    let result = env
-        .call_method(obj, method, format!("()L{};", class), &[])?
-        .l()?;
+    let result = getter.call(env, obj)?.l()?;
     if result.is_null() {
         Ok(None)
     } else {
@@ -1042,24 +1040,43 @@ where
 
 impl FromJObjectWithEnv<Fragment> for JObject<'_> {
     fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<Fragment> {
-        let id = u64::from(env.call_method(self, "getId", "()I", &[])?.i()? as u32);
-        let file_objs = env
-            .call_method(self, "getFiles", "()Ljava/util/List;", &[])?
+        let id = u64::from(getter!("getId", "()I").call(env, self)?.i()? as u32);
+        let file_objs = getter!("getFiles", "()Ljava/util/List;")
+            .call(env, self)?
             .l()?;
-        let physical_rows = env.call_method(self, "getPhysicalRows", "()J", &[])?.j()? as usize;
+        let physical_rows = getter!("getPhysicalRows", "()J").call(env, self)?.j()? as usize;
         let file_objs = import_vec(env, &file_objs)?;
         let mut files = Vec::with_capacity(file_objs.len());
         for f in file_objs {
             files.push(f.extract_object(env)?);
         }
 
-        let deletion_file =
-            extract_nullable_field(env, self, "getDeletionFile", DELETE_FILE_CLASS)?;
-        let row_id_meta = extract_nullable_field(env, self, "getRowIdMeta", ROW_ID_META_CLASS)?;
-        let created_at_version_meta =
-            extract_nullable_field(env, self, "getCreatedAtVersionMeta", VERSION_META_CLASS)?;
-        let last_updated_at_version_meta =
-            extract_nullable_field(env, self, "getLastUpdatedAtVersionMeta", VERSION_META_CLASS)?;
+        let deletion_file = extract_nullable_field(
+            env,
+            self,
+            getter!("getDeletionFile", "()Lorg/lance/fragment/DeletionFile;"),
+        )?;
+        let row_id_meta = extract_nullable_field(
+            env,
+            self,
+            getter!("getRowIdMeta", "()Lorg/lance/fragment/RowIdMeta;"),
+        )?;
+        let created_at_version_meta = extract_nullable_field(
+            env,
+            self,
+            getter!(
+                "getCreatedAtVersionMeta",
+                "()Lorg/lance/fragment/VersionMeta;"
+            ),
+        )?;
+        let last_updated_at_version_meta = extract_nullable_field(
+            env,
+            self,
+            getter!(
+                "getLastUpdatedAtVersionMeta",
+                "()Lorg/lance/fragment/VersionMeta;"
+            ),
+        )?;
 
         Ok(Fragment {
             id,
@@ -1202,33 +1219,28 @@ impl FromJObjectWithEnv<DeletionFileType> for JObject<'_> {
 
 impl FromJObjectWithEnv<DataFile> for JObject<'_> {
     fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<DataFile> {
-        let path = env
-            .call_method(self, "getPath", "()Ljava/lang/String;", &[])?
+        let path = getter!("getPath", "()Ljava/lang/String;")
+            .call(env, self)?
             .l()?;
         let path: String = env.get_string(&JString::from(path))?.into();
-        let fields = env.call_method(self, "getFields", "()[I", &[])?.l()?;
+        let fields = getter!("getFields", "()[I").call(env, self)?.l()?;
         let fields = JIntArray::from(fields).extract_object(env)?;
-        let column_indices = env
-            .call_method(self, "getColumnIndices", "()[I", &[])?
-            .l()?;
+        let column_indices = getter!("getColumnIndices", "()[I").call(env, self)?.l()?;
         let column_indices = JIntArray::from(column_indices).extract_object(env)?;
-        let file_major_version = env
-            .call_method(self, "getFileMajorVersion", "()I", &[])?
-            .i()? as u32;
-        let file_minor_version = env
-            .call_method(self, "getFileMinorVersion", "()I", &[])?
-            .i()? as u32;
-        let file_size_bytes: Option<i64> = env
-            .call_method(self, "getFileSizeBytes", "()Ljava/lang/Long;", &[])?
+        let file_major_version = getter!("getFileMajorVersion", "()I").call(env, self)?.i()? as u32;
+        let file_minor_version = getter!("getFileMinorVersion", "()I").call(env, self)?.i()? as u32;
+        let file_size_bytes: Option<i64> = getter!("getFileSizeBytes", "()Ljava/lang/Long;")
+            .call(env, self)?
             .l()?
             .extract_object(env)?;
         let file_size_bytes =
             file_size_bytes.map_or(Default::default(), |r| CachedFileSize::new(r as u64));
         let base_id = get_base_id(env, self)?;
-        let file_metadata_size_bytes: Option<i64> = env
-            .call_method(self, "getFileMetadataSizeBytes", "()Ljava/lang/Long;", &[])?
-            .l()?
-            .extract_object(env)?;
+        let file_metadata_size_bytes: Option<i64> =
+            getter!("getFileMetadataSizeBytes", "()Ljava/lang/Long;")
+                .call(env, self)?
+                .l()?
+                .extract_object(env)?;
         Ok(DataFile {
             path,
             fields: fields.into(),

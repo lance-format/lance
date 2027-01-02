@@ -41,6 +41,8 @@ macro_rules! ok_or_throw_with_return {
 
 #[macro_use]
 mod constructor;
+#[macro_use]
+mod getter;
 
 mod arrow_compat;
 mod async_scanner;

@@ -75,6 +75,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -870,6 +871,32 @@ public class TransactionTest {
         fragment.getReferencedLanceFiles(),
         clusteringId,
         metadata);
+  }
+
+  @Test
+  void testFragmentGetterDispatchAndException(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("getters").toString());
+      try (Dataset dataset = fixture.createEmptyDataset()) {
+        FragmentMetadata first = fixture.createNewFragment(5);
+        IllegalStateException failure = new IllegalStateException("files unavailable");
+        FragmentMetadata second =
+            new FragmentMetadata(1, List.of(), 5L, null, null) {
+              @Override
+              public List<DataFile> getFiles() {
+                throw failure;
+              }
+            };
+        Append append = Append.builder().fragments(List.of(first, second)).build();
+        try (Transaction txn = new Transaction(dataset.version(), append)) {
+          assertSame(
+              failure,
+              assertThrows(
+                  IllegalStateException.class, () -> new CommitBuilder(dataset).execute(txn)));
+        }
+      }
+    }
   }
 
   @Test
