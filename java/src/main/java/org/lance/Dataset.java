@@ -31,6 +31,8 @@ import org.lance.index.IndexCriteria;
 import org.lance.index.IndexDescription;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
+import org.lance.index.IndexScanStatistics;
+import org.lance.index.IndexScanStatisticsOptions;
 import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
@@ -2773,6 +2775,64 @@ public class Dataset implements Closeable {
 
   private native String nativeGetIndexStatisticsFromSegments(
       String indexName, List<IndexSegmentStatistics> segmentStatistics);
+
+  /**
+   * Inspect a named index using only the manifest of this dataset version. Unknown coverage or
+   * measurements are returned as empty optionals.
+   *
+   * <pre>{@code
+   * IndexScanStatistics stats = dataset.getIndexScanStatistics("text_idx");
+   * Optional<Long> rows = stats.getCoverage().flatMap(c -> c.getUncoveredFragmentLiveRows());
+   * }</pre>
+   */
+  public IndexScanStatistics getIndexScanStatistics(String indexName) {
+    return getIndexScanStatistics(indexName, IndexScanStatisticsOptions.builder().build());
+  }
+
+  /**
+   * Inspect a named index at this snapshot without modifying the dataset. Options control
+   * additional storage reads. Stored entries can include stale or deleted rows.
+   *
+   * <pre>{@code
+   * IndexScanStatistics stats = dataset.getIndexScanStatistics("text_idx",
+   *     IndexScanStatisticsOptions.builder().includeFtsStats(true).build());
+   * }</pre>
+   */
+  public IndexScanStatistics getIndexScanStatistics(
+      String indexName, IndexScanStatisticsOptions options) {
+    return getIndexScanStatisticsMany(List.of(indexName), options).get(0);
+  }
+
+  /**
+   * Inspect named indices in input order using only this snapshot's manifest. See {@link
+   * #getIndexScanStatisticsMany(List, IndexScanStatisticsOptions)}.
+   */
+  public List<IndexScanStatistics> getIndexScanStatisticsMany(List<String> indexNames) {
+    return getIndexScanStatisticsMany(indexNames, IndexScanStatisticsOptions.builder().build());
+  }
+
+  /**
+   * Inspect named indices together at this snapshot. Repeated names share inspection work and
+   * appear in input order. An empty list requires no reads. The first missing name fails the call.
+   *
+   * <pre>{@code
+   * List<IndexScanStatistics> stats = dataset.getIndexScanStatisticsMany(
+   *     List.of("title_idx", "body_idx"),
+   *     IndexScanStatisticsOptions.builder().includeSegmentStats(true).build());
+   * }</pre>
+   */
+  public List<IndexScanStatistics> getIndexScanStatisticsMany(
+      List<String> indexNames, IndexScanStatisticsOptions options) {
+    Preconditions.checkNotNull(options, "options");
+    List<String> names = List.copyOf(indexNames);
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetIndexScanStatisticsMany(names, options);
+    }
+  }
+
+  private native List<IndexScanStatistics> nativeGetIndexScanStatisticsMany(
+      List<String> indexNames, IndexScanStatisticsOptions options);
 
   /**
    * Build global BM25 statistics for a full-text query across every committed segment of its
