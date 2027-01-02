@@ -153,6 +153,11 @@ impl SsTablePointLookupExec {
         self.prepared_blobs = Some(Arc::new(plan));
         Ok(self)
     }
+
+    /// Whether this exec rewrites projected Blob v2 columns during execution.
+    pub(in crate::dataset::mem_wal::scanner) fn has_prepared_blob_rewrite(&self) -> bool {
+        self.prepared_blobs.is_some()
+    }
 }
 
 impl DisplayAs for SsTablePointLookupExec {

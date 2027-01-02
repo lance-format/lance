@@ -431,9 +431,157 @@ async fn test_prepared_lookup_surfaces_bad_identity_schema_error() {
     let err = planner.lookup(&[k(1)], None).await.unwrap_err();
     assert!(
         matches!(
-            err,
+            err.find_root(),
             crate::Error::InvalidInput { .. } | crate::Error::Schema { .. }
         ),
         "expected schema/invalid-input error from bad identity schema, got {err:?}"
+    );
+}
+
+/// Untyped `ScalarValue::Null` keys return no match without being rejected by
+/// the stored-key type check on either active memtables or flushed SSTables.
+#[tokio::test]
+async fn test_prepared_lookup_handles_untyped_null_key() {
+    use datafusion::common::ScalarValue;
+
+    let (_tmp, ds, dir, writer) = generation_and_memtable().await;
+    let p = planner(&ds, &dir, &writer).await;
+    assert!(
+        p.lookup(&[ScalarValue::Null], None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let many = p
+        .lookup_many_keep_tombstone(&[vec![ScalarValue::Null], vec![k(5)]], None)
+        .await
+        .unwrap();
+    assert_eq!(many.num_rows(), 1);
+    assert_eq!(
+        many.column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>()
+            .value(0),
+        5
+    );
+}
+
+/// `with_identity_schema` supplies field ids without overriding a subset or
+/// reordered caller `base_schema` in prepared mode.
+#[tokio::test]
+async fn test_prepared_lookup_preserves_caller_base_schema_with_identity_schema() {
+    let (_tmp, ds, dir, writer) = generation_and_memtable().await;
+    let full_arrow = ArrowSchema::from(ds.schema());
+    let subset_base = Arc::new(ArrowSchema::new(vec![
+        full_arrow.field_with_name("blob").unwrap().clone(),
+        full_arrow.field_with_name("id").unwrap().clone(),
+    ]));
+    let identity = Arc::new(arrow_schema_with_field_ids(ds.schema()));
+
+    let snapshots = ds.mem_wal_shard_snapshots().await.unwrap();
+    let memtables = writer.in_memory_memtable_refs().await.unwrap();
+    for reversed in [false, true] {
+        let collector =
+            LsmDataSourceCollector::without_base_table(ds.uri().to_string(), snapshots.clone())
+                .with_mem_wal_dir_id(&dir)
+                .with_in_memory_memtables(SHARD, memtables.clone());
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".into()], Arc::clone(&subset_base))
+                .unwrap();
+        let planner = if reversed {
+            planner
+                .with_prepared_blobs()
+                .unwrap()
+                .with_identity_schema(Arc::clone(&identity))
+        } else {
+            planner
+                .with_identity_schema(Arc::clone(&identity))
+                .with_prepared_blobs()
+                .unwrap()
+        };
+
+        let row = planner.lookup(&[k(6)], None).await.unwrap().unwrap();
+        let names: Vec<&str> = row
+            .schema_ref()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(names, vec!["blob", "id"]);
+        assert_eq!(
+            payload(&ds, row.column_by_name("blob").unwrap().as_struct(), 0),
+            Some(b"mem".to_vec())
+        );
+    }
+}
+
+/// A prepared lookup plan built via `plan_lookup` can be executed more than once.
+#[tokio::test]
+async fn test_prepared_lookup_plan_is_reexecutable() {
+    use datafusion::physical_plan::collect;
+
+    let (_tmp, ds, dir, writer) = generation_and_memtable().await;
+    let p = planner(&ds, &dir, &writer).await;
+    let plan = p.plan_lookup(&[k(6)], None).await.unwrap();
+    let ctx = datafusion::prelude::SessionContext::new().task_ctx();
+    for _ in 0..2 {
+        let batches = collect(Arc::clone(&plan), Arc::clone(&ctx)).await.unwrap();
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 1);
+    }
+}
+
+/// An older unindexed memtable defers its refusal to execution so a single-key
+/// prepared lookup that hits a newer indexed memtable still succeeds.
+#[tokio::test]
+async fn test_prepared_lookup_defers_older_unindexed_memtable_refusal() {
+    use crate::dataset::mem_wal::index::IndexStore;
+    use crate::dataset::mem_wal::scanner::InMemoryMemTableRef;
+
+    let (_tmp, ds, dir, writer) = generation_and_memtable().await;
+    let snapshots = ds.mem_wal_shard_snapshots().await.unwrap();
+    let mut memtables = writer.in_memory_memtable_refs().await.unwrap();
+    let newer = memtables.active.clone();
+    // Place an unindexed memtable at an older generation behind the indexed one.
+    let older_unindexed = InMemoryMemTableRef {
+        batch_store: newer.batch_store.clone(),
+        index_store: Arc::new(IndexStore::new()),
+        schema: newer.schema.clone(),
+        generation: newer.generation.saturating_sub(1),
+    };
+    memtables.frozen.push(older_unindexed);
+
+    let collector = LsmDataSourceCollector::without_base_table(ds.uri().to_string(), snapshots)
+        .with_mem_wal_dir_id(&dir)
+        .with_in_memory_memtables(SHARD, memtables);
+    let planner = LsmPointLookupPlanner::new(
+        collector,
+        vec!["id".into()],
+        Arc::new(ArrowSchema::from(ds.schema())),
+    )
+    .unwrap()
+    .with_identity_schema(Arc::new(arrow_schema_with_field_ids(ds.schema())))
+    .with_prepared_blobs()
+    .unwrap();
+
+    // Key 6 hits the newer indexed memtable without polling the older unindexed arm.
+    let hit = planner
+        .lookup_keep_tombstone(&[k(6)], None)
+        .await
+        .unwrap()
+        .expect("newer indexed memtable hit must succeed");
+    assert_eq!(
+        payload(&ds, hit.column_by_name("blob").unwrap().as_struct(), 0),
+        Some(b"mem".to_vec())
+    );
+
+    // A missing key falls through to the older unindexed memtable and refuses.
+    let err = planner
+        .lookup_keep_tombstone(&[k(999)], None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, lance_core::Error::NotSupported { .. }),
+        "expected NotSupported when polling older unindexed memtable, got: {err}"
     );
 }
