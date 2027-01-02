@@ -1052,13 +1052,15 @@ async fn test_commit_handler(handler: Arc<dyn CommitHandler>, should_succeed: bo
 
     // Create 10 concurrent tasks to write into the table
     // Record how many succeed and how many fail
-    let tasks = (0..10).map(|_| {
-        let mut dataset = dataset.clone();
+    let tasks = (0..10).map(|writer| {
+        let dataset = Arc::new(dataset.clone());
         tokio::task::spawn(async move {
-            dataset
-                .delete("x = 2")
+            // Each writer needs a commit even if a retry finds the row already gone.
+            DeleteBuilder::new(dataset, "x = 2")
+                .with_transaction_properties(HashMap::from([("writer".into(), writer.to_string())]))
+                .execute()
                 .await
-                .map(|_| dataset.manifest.version)
+                .map(|result| result.new_dataset.version_id())
         })
     });
 

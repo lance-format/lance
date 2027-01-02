@@ -1820,7 +1820,7 @@ async fn test_clone_transaction_from_detached_version_is_rejected() {
 #[derive(Debug, Clone, Copy)]
 enum WriteFromDetached {
     Append,
-    Delete,
+    Delete(&'static str),
     UpdateConfig,
     Compact,
     RawCommit,
@@ -1831,7 +1831,8 @@ enum WriteFromDetached {
 /// report. It is invalid input instead, and the dataset is left as it was.
 #[rstest]
 #[case::append(WriteFromDetached::Append)]
-#[case::delete(WriteFromDetached::Delete)]
+#[case::delete(WriteFromDetached::Delete("i < 3"))]
+#[case::empty_delete(WriteFromDetached::Delete("i = 42"))]
 #[case::update_config(WriteFromDetached::UpdateConfig)]
 #[case::compact(WriteFromDetached::Compact)]
 #[case::raw_commit(WriteFromDetached::RawCommit)]
@@ -1865,7 +1866,7 @@ async fn test_attached_commit_from_detached_version_is_rejected(#[case] write: W
                 )
                 .await
         }
-        WriteFromDetached::Delete => checkout.delete("i < 3").await.map(|_| ()),
+        WriteFromDetached::Delete(predicate) => checkout.delete(predicate).await.map(|_| ()),
         WriteFromDetached::UpdateConfig => {
             checkout.update_config([("key", "value")]).await.map(|_| ())
         }
