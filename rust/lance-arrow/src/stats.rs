@@ -60,13 +60,19 @@
 //! Structs are not currently supported.
 
 mod nan;
+mod simd;
 pub use nan::{NanCounts, count_nans, count_nans_signed};
+
+use std::ops::Range;
+use std::sync::Arc;
 
 use crate::bfloat16::{BFLOAT16_EXT_NAME, is_bfloat16_field};
 use crate::scalar::ArrowScalar;
+use arrow_array::OffsetSizeTrait;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray};
+use arrow_buffer::NullBuffer;
 use arrow_schema::{ArrowError, DataType, Field};
 use half::bf16;
 
@@ -265,115 +271,295 @@ impl StatisticsAccumulator {
         self.null_count += array.logical_null_count() as u64;
 
         match array.data_type() {
-            DataType::List(_) => {
-                let list = array.as_list::<i32>();
-                self.update_items(
-                    (0..list.len())
-                        .filter(|&i| !list.is_null(i))
-                        .map(|i| list.value(i)),
-                )
-            }
-            DataType::LargeList(_) => {
-                let list = array.as_list::<i64>();
-                self.update_items(
-                    (0..list.len())
-                        .filter(|&i| !list.is_null(i))
-                        .map(|i| list.value(i)),
-                )
-            }
+            DataType::List(_) => self.update_list_array(array.as_list::<i32>()),
+            DataType::LargeList(_) => self.update_list_array(array.as_list::<i64>()),
             DataType::FixedSizeList(_, _) => {
-                let list = array.as_fixed_size_list();
-                self.update_items(
-                    (0..list.len())
-                        .filter(|&i| !list.is_null(i))
-                        .map(|i| list.value(i)),
-                )
+                self.update_fixed_size_list(array.as_fixed_size_list())
             }
-            _ => {
-                if let Some(ref mut nan_count) = self.nan_count {
-                    let counts = if self.bfloat16 {
-                        count_bfloat16_nans(array)
-                    } else {
-                        count_nans_signed(array)
-                    };
-                    *nan_count += counts.total;
-                    if let Some(ref mut negative) = self.negative_nan_count {
-                        *negative += counts.negative;
+            _ => self.update_leaf_array(array),
+        }
+    }
+
+    fn update_list_array<O: OffsetSizeTrait>(
+        &mut self,
+        list: &arrow_array::GenericListArray<O>,
+    ) -> Result<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        let offsets = list.value_offsets();
+        let mut ranges = Vec::new();
+        collect_list_ranges(
+            offsets,
+            list.logical_nulls().as_ref(),
+            0,
+            list.len(),
+            &mut ranges,
+        );
+        self.update_child_ranges(list.values(), &ranges)
+    }
+
+    fn update_fixed_size_list(&mut self, list: &arrow_array::FixedSizeListArray) -> Result<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        let value_len = list.value_length() as usize;
+        if value_len == 0 {
+            return Ok(());
+        }
+        let base = list.offset() * value_len;
+        let mut ranges = Vec::new();
+        collect_fsl_ranges(
+            base,
+            value_len,
+            list.logical_nulls().as_ref(),
+            0,
+            list.len(),
+            &mut ranges,
+        );
+        self.update_child_ranges(list.values(), &ranges)
+    }
+
+    /// Recursively traverse contiguous non-null child slices `[start..end)` of
+    /// a list column without per-row `Arc` allocations.
+    fn update_child_ranges(&mut self, values: &ArrayRef, ranges: &[Range<usize>]) -> Result<()> {
+        if ranges.is_empty() || values.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref mut item_nulls) = self.item_nulls {
+            let logical_nulls = values.logical_nulls();
+            for range in ranges {
+                if range.start < range.end {
+                    *item_nulls += logical_null_count_in_range(
+                        values.data_type(),
+                        logical_nulls.as_ref(),
+                        range.clone(),
+                    );
+                }
+            }
+        }
+        match values.data_type() {
+            DataType::List(_) => {
+                let list = values.as_list::<i32>();
+                let offsets = list.value_offsets();
+                let nulls = list.logical_nulls();
+                let mut sub_ranges = Vec::new();
+                for range in ranges {
+                    if range.start < range.end {
+                        collect_list_ranges(
+                            offsets,
+                            nulls.as_ref(),
+                            range.start,
+                            range.end,
+                            &mut sub_ranges,
+                        );
                     }
                 }
-                let (batch_min, batch_max) = if self.bfloat16 {
-                    find_bfloat16_min_max(array)?
-                } else {
-                    find_min_max(array)?
-                };
-                self.update_min(batch_min);
-                self.update_max(batch_max);
+                self.update_child_ranges(list.values(), &sub_ranges)
+            }
+            DataType::LargeList(_) => {
+                let list = values.as_list::<i64>();
+                let offsets = list.value_offsets();
+                let nulls = list.logical_nulls();
+                let mut sub_ranges = Vec::new();
+                for range in ranges {
+                    if range.start < range.end {
+                        collect_list_ranges(
+                            offsets,
+                            nulls.as_ref(),
+                            range.start,
+                            range.end,
+                            &mut sub_ranges,
+                        );
+                    }
+                }
+                self.update_child_ranges(list.values(), &sub_ranges)
+            }
+            DataType::FixedSizeList(_, _) => {
+                let list = values.as_fixed_size_list();
+                let value_len = list.value_length() as usize;
+                if value_len == 0 {
+                    return Ok(());
+                }
+                let base = list.offset() * value_len;
+                let nulls = list.logical_nulls();
+                let mut sub_ranges = Vec::new();
+                for range in ranges {
+                    if range.start < range.end {
+                        collect_fsl_ranges(
+                            base,
+                            value_len,
+                            nulls.as_ref(),
+                            range.start,
+                            range.end,
+                            &mut sub_ranges,
+                        );
+                    }
+                }
+                self.update_child_ranges(list.values(), &sub_ranges)
+            }
+            _ => {
+                for range in ranges {
+                    if range.start >= range.end {
+                        continue;
+                    }
+                    self.update_leaf_range(values, range.clone())?;
+                }
                 Ok(())
             }
         }
     }
 
-    /// Process items from list entries, updating min/max, nan_count, and item_nulls.
-    fn update_items(&mut self, items: impl Iterator<Item = ArrayRef>) -> Result<()> {
-        for item_array in items {
-            self.update_item(&item_array)?;
+    fn update_leaf_array(&mut self, array: &ArrayRef) -> Result<()> {
+        if array.is_empty() {
+            return Ok(());
         }
+        if let Some(fused) = simd::try_fused_float_leaf(array, self.bfloat16) {
+            self.apply_fused_float_leaf(fused)?;
+            return Ok(());
+        }
+        if let Some(ref mut nan_count) = self.nan_count {
+            let counts = if self.bfloat16 {
+                count_bfloat16_nans(array)
+            } else {
+                count_nans_signed(array)
+            };
+            *nan_count += counts.total;
+            if let Some(ref mut negative) = self.negative_nan_count {
+                *negative += counts.negative;
+            }
+        }
+        let (batch_min, batch_max) = if self.bfloat16 {
+            find_bfloat16_min_max(array)?
+        } else {
+            find_min_max(array)?
+        };
+        self.update_min(batch_min);
+        self.update_max(batch_max);
         Ok(())
     }
 
-    /// Process a single item array. If it is itself a list type, recurse into
-    /// its non-null entries; otherwise treat it as a leaf and compute min/max.
-    fn update_item(&mut self, item_array: &ArrayRef) -> Result<()> {
-        if item_array.is_empty() {
+    fn update_leaf_range(&mut self, values: &ArrayRef, range: Range<usize>) -> Result<()> {
+        if range.start >= range.end {
             return Ok(());
         }
-        if let Some(ref mut item_nulls) = self.item_nulls {
-            *item_nulls += item_array.logical_null_count() as u64;
+        // Fast path for contiguous float16 / float32 / float64 / bfloat16 list slices:
+        // zero `Arc` allocation and single-pass SIMD fused extrema + NaN count.
+        match values.data_type() {
+            DataType::Float16 => {
+                let typed = values.as_primitive::<Float16Type>();
+                let slice = &typed.values()[range.start..range.end];
+                let nulls = sliced_nulls(typed.nulls(), range.start, range.len());
+                let (min, max, nans) = simd::f16_values_and_nans(slice, nulls.as_ref());
+                return self.apply_fused_float_leaf(simd::FusedFloatLeaf::Float16 {
+                    min,
+                    max,
+                    nans,
+                });
+            }
+            DataType::Float32 => {
+                let typed = values.as_primitive::<Float32Type>();
+                let slice = &typed.values()[range.start..range.end];
+                let nulls = sliced_nulls(typed.nulls(), range.start, range.len());
+                let (min, max, nans) = simd::f32_values_and_nans(slice, nulls.as_ref());
+                return self.apply_fused_float_leaf(simd::FusedFloatLeaf::Float32 {
+                    min,
+                    max,
+                    nans,
+                });
+            }
+            DataType::Float64 => {
+                let typed = values.as_primitive::<Float64Type>();
+                let slice = &typed.values()[range.start..range.end];
+                let nulls = sliced_nulls(typed.nulls(), range.start, range.len());
+                let (min, max, nans) = simd::f64_values_and_nans(slice, nulls.as_ref());
+                return self.apply_fused_float_leaf(simd::FusedFloatLeaf::Float64 {
+                    min,
+                    max,
+                    nans,
+                });
+            }
+            DataType::FixedSizeBinary(2) if self.bfloat16 => {
+                let typed = values.as_fixed_size_binary();
+                let byte_start = (typed.offset() + range.start) * 2;
+                let byte_end = byte_start + range.len() * 2;
+                let raw = &typed.value_data()[byte_start..byte_end];
+                let nulls = sliced_nulls(typed.nulls(), range.start, range.len());
+                let (min, max, nans) = simd::bf16_values_and_nans(raw, nulls.as_ref());
+                return self.apply_fused_float_leaf(simd::FusedFloatLeaf::BFloat16 {
+                    min,
+                    max,
+                    nans,
+                });
+            }
+            _ => {}
         }
-        match item_array.data_type() {
-            DataType::List(_) => {
-                let list = item_array.as_list::<i32>();
-                for i in 0..list.len() {
-                    if !list.is_null(i) {
-                        self.update_item(&list.value(i))?;
-                    }
-                }
-            }
-            DataType::LargeList(_) => {
-                let list = item_array.as_list::<i64>();
-                for i in 0..list.len() {
-                    if !list.is_null(i) {
-                        self.update_item(&list.value(i))?;
-                    }
-                }
-            }
-            DataType::FixedSizeList(_, _) => {
-                let list = item_array.as_fixed_size_list();
-                for i in 0..list.len() {
-                    if !list.is_null(i) {
-                        self.update_item(&list.value(i))?;
-                    }
-                }
-            }
-            _ => {
+
+        let slice = if range.start == 0 && range.end == values.len() {
+            Arc::clone(values)
+        } else {
+            values.slice(range.start, range.len())
+        };
+        self.update_leaf_array(&slice)
+    }
+
+    fn apply_fused_float_leaf(&mut self, fused: simd::FusedFloatLeaf) -> Result<()> {
+        match fused {
+            simd::FusedFloatLeaf::Float16 { min, max, nans } => {
                 if let Some(ref mut nan_count) = self.nan_count {
-                    let counts = if self.bfloat16 {
-                        count_bfloat16_nans(item_array)
-                    } else {
-                        count_nans_signed(item_array)
-                    };
-                    *nan_count += counts.total;
-                    if let Some(ref mut negative) = self.negative_nan_count {
-                        *negative += counts.negative;
-                    }
+                    *nan_count += nans.total;
                 }
-                let (batch_min, batch_max) = if self.bfloat16 {
-                    find_bfloat16_min_max(item_array)?
-                } else {
-                    find_min_max(item_array)?
-                };
-                self.update_min(batch_min);
-                self.update_max(batch_max);
+                if let Some(ref mut negative) = self.negative_nan_count {
+                    *negative += nans.negative;
+                }
+                if let Some(v) = min {
+                    self.update_min(Some(ArrowScalar::from(v)));
+                }
+                if let Some(v) = max {
+                    self.update_max(Some(ArrowScalar::from(v)));
+                }
+            }
+            simd::FusedFloatLeaf::Float32 { min, max, nans } => {
+                if let Some(ref mut nan_count) = self.nan_count {
+                    *nan_count += nans.total;
+                }
+                if let Some(ref mut negative) = self.negative_nan_count {
+                    *negative += nans.negative;
+                }
+                if let Some(v) = min {
+                    self.update_min(Some(ArrowScalar::from(v)));
+                }
+                if let Some(v) = max {
+                    self.update_max(Some(ArrowScalar::from(v)));
+                }
+            }
+            simd::FusedFloatLeaf::Float64 { min, max, nans } => {
+                if let Some(ref mut nan_count) = self.nan_count {
+                    *nan_count += nans.total;
+                }
+                if let Some(ref mut negative) = self.negative_nan_count {
+                    *negative += nans.negative;
+                }
+                if let Some(v) = min {
+                    self.update_min(Some(ArrowScalar::from(v)));
+                }
+                if let Some(v) = max {
+                    self.update_max(Some(ArrowScalar::from(v)));
+                }
+            }
+            simd::FusedFloatLeaf::BFloat16 { min, max, nans } => {
+                if let Some(ref mut nan_count) = self.nan_count {
+                    *nan_count += nans.total;
+                }
+                if let Some(ref mut negative) = self.negative_nan_count {
+                    *negative += nans.negative;
+                }
+                if let Some(v) = min {
+                    self.update_min(Some(bfloat16_arrow_scalar(v)?));
+                }
+                if let Some(v) = max {
+                    self.update_max(Some(bfloat16_arrow_scalar(v)?));
+                }
             }
         }
         Ok(())
@@ -557,41 +743,98 @@ macro_rules! find_extrema_primitive {
     }};
 }
 
-macro_rules! find_extrema_float {
-    ($array:expr, $arrow_type:ty) => {{
-        let typed = $array.as_primitive::<$arrow_type>();
-        let values = typed.values();
-        let mut min_idx: Option<usize> = None;
-        let mut max_idx: Option<usize> = None;
-        let mut min_val = <$arrow_type as arrow_array::types::ArrowPrimitiveType>::Native::INFINITY;
-        let mut max_val =
-            <$arrow_type as arrow_array::types::ArrowPrimitiveType>::Native::NEG_INFINITY;
-        let mut scan = |start: usize, end: usize| {
-            for (offset, &v) in values[start..end].iter().enumerate() {
-                if v.is_nan() {
-                    continue;
-                }
-                // Use total_cmp for a consistent total ordering that
-                // distinguishes -0.0 from 0.0 (matching ArrowScalar's Ord).
-                if min_idx.is_none() || v.total_cmp(&min_val) == std::cmp::Ordering::Less {
-                    min_val = v;
-                    min_idx = Some(start + offset);
-                }
-                if max_idx.is_none() || v.total_cmp(&max_val) == std::cmp::Ordering::Greater {
-                    max_val = v;
-                    max_idx = Some(start + offset);
-                }
-            }
-        };
-        if typed.null_count() == 0 {
-            scan(0, values.len());
-        } else if let Some(nulls) = typed.nulls() {
-            for (start, end) in nulls.valid_slices() {
-                scan(start, end);
-            }
+// Float extrema are handled by `simd::try_find_primitive_extrema_indices`.
+
+fn bfloat16_arrow_scalar(value: bf16) -> Result<ArrowScalar> {
+    let single: ArrayRef = Arc::new(FixedSizeBinaryArray::new(
+        2,
+        value.to_le_bytes().to_vec().into(),
+        None,
+    ));
+    ArrowScalar::try_from_array(single)
+}
+
+fn sliced_nulls(nulls: Option<&NullBuffer>, start: usize, len: usize) -> Option<NullBuffer> {
+    nulls
+        .filter(|n| n.null_count() != 0)
+        .map(|n| n.slice(start, len))
+}
+
+fn logical_null_count_in_range(
+    data_type: &DataType,
+    logical_nulls: Option<&NullBuffer>,
+    range: Range<usize>,
+) -> u64 {
+    if matches!(data_type, DataType::Null) {
+        return (range.end - range.start) as u64;
+    }
+    match logical_nulls {
+        Some(nb) if nb.null_count() != 0 => nb.slice(range.start, range.len()).null_count() as u64,
+        _ => 0,
+    }
+}
+
+fn collect_list_ranges<O: OffsetSizeTrait>(
+    offsets: &[O],
+    nulls: Option<&NullBuffer>,
+    row_start: usize,
+    row_end: usize,
+    out: &mut Vec<Range<usize>>,
+) {
+    let Some(nb) = nulls.filter(|n| n.null_count() != 0) else {
+        let start = offsets[row_start].to_usize().unwrap();
+        let end = offsets[row_end].to_usize().unwrap();
+        if start < end {
+            out.push(start..end);
         }
-        (min_idx, max_idx)
-    }};
+        return;
+    };
+    let row_nb = if row_start == 0 && row_end == nb.len() {
+        None
+    } else {
+        Some(nb.slice(row_start, row_end - row_start))
+    };
+    let nb_ref = row_nb.as_ref().unwrap_or(nb);
+    if nb_ref.null_count() == row_end - row_start {
+        return;
+    }
+    for (rel_start, rel_end) in nb_ref.valid_slices() {
+        let r0 = row_start + rel_start;
+        let r1 = row_start + rel_end;
+        let start = offsets[r0].to_usize().unwrap();
+        let end = offsets[r1].to_usize().unwrap();
+        if start < end {
+            out.push(start..end);
+        }
+    }
+}
+
+fn collect_fsl_ranges(
+    base: usize,
+    value_len: usize,
+    nulls: Option<&NullBuffer>,
+    row_start: usize,
+    row_end: usize,
+    out: &mut Vec<Range<usize>>,
+) {
+    let Some(nb) = nulls.filter(|n| n.null_count() != 0) else {
+        out.push((base + row_start * value_len)..(base + row_end * value_len));
+        return;
+    };
+    let row_nb = if row_start == 0 && row_end == nb.len() {
+        None
+    } else {
+        Some(nb.slice(row_start, row_end - row_start))
+    };
+    let nb_ref = row_nb.as_ref().unwrap_or(nb);
+    if nb_ref.null_count() == row_end - row_start {
+        return;
+    }
+    for (rel_start, rel_end) in nb_ref.valid_slices() {
+        let r0 = row_start + rel_start;
+        let r1 = row_start + rel_end;
+        out.push((base + r0 * value_len)..(base + r1 * value_len));
+    }
 }
 
 macro_rules! find_extrema_bytes {
@@ -601,18 +844,34 @@ macro_rules! find_extrema_bytes {
         let mut max_idx: Option<usize> = None;
         let mut min_val = None;
         let mut max_val = None;
-        for i in 0..typed.len() {
-            if typed.is_null(i) {
-                continue;
+        let mut scan = |start: usize, end: usize| {
+            for i in start..end {
+                let v = typed.value(i);
+                match (min_val, max_val) {
+                    (None, None) => {
+                        min_val = Some(v);
+                        max_val = Some(v);
+                        min_idx = Some(i);
+                        max_idx = Some(i);
+                    }
+                    (Some(mn), Some(mx)) => {
+                        if v < mn {
+                            min_val = Some(v);
+                            min_idx = Some(i);
+                        } else if v > mx {
+                            max_val = Some(v);
+                            max_idx = Some(i);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
             }
-            let v = typed.value(i);
-            if min_val.is_none() || v < min_val.unwrap() {
-                min_val = Some(v);
-                min_idx = Some(i);
-            }
-            if max_val.is_none() || v > max_val.unwrap() {
-                max_val = Some(v);
-                max_idx = Some(i);
+        };
+        if typed.null_count() == 0 {
+            scan(0, typed.len());
+        } else if let Some(nulls) = typed.nulls() {
+            for (start, end) in nulls.valid_slices() {
+                scan(start, end);
             }
         }
         (min_idx, max_idx)
@@ -759,91 +1018,21 @@ fn find_min_max(array: &ArrayRef) -> Result<(Option<ArrowScalar>, Option<ArrowSc
 fn find_min_max_indices(array: &ArrayRef) -> Result<(Option<usize>, Option<usize>)> {
     use DataType::*;
 
+    if let Some(res) = simd::try_find_primitive_extrema_indices(array) {
+        return Ok(res);
+    }
+
     let result = match array.data_type() {
-        // Integer types
+        // 8/16-bit integers and Decimal128/256 use the scalar primitive extrema path.
         Int8 => find_extrema_primitive!(array, Int8Type),
         Int16 => find_extrema_primitive!(array, Int16Type),
-        Int32 => find_extrema_primitive!(array, Int32Type),
-        Int64 => find_extrema_primitive!(array, Int64Type),
         UInt8 => find_extrema_primitive!(array, UInt8Type),
         UInt16 => find_extrema_primitive!(array, UInt16Type),
-        UInt32 => find_extrema_primitive!(array, UInt32Type),
-        UInt64 => find_extrema_primitive!(array, UInt64Type),
-
-        // Float types (skip NaN)
-        Float16 => find_extrema_float!(array, Float16Type),
-        Float32 => find_extrema_float!(array, Float32Type),
-        Float64 => find_extrema_float!(array, Float64Type),
-
-        // Decimal types
-        Decimal32(_, _) => find_extrema_primitive!(array, Decimal32Type),
-        Decimal64(_, _) => find_extrema_primitive!(array, Decimal64Type),
         Decimal128(_, _) => find_extrema_primitive!(array, Decimal128Type),
         Decimal256(_, _) => find_extrema_primitive!(array, Decimal256Type),
 
-        // Temporal types
-        Date32 => find_extrema_primitive!(array, Date32Type),
-        Date64 => find_extrema_primitive!(array, Date64Type),
-        Time32(arrow_schema::TimeUnit::Second) => {
-            find_extrema_primitive!(array, Time32SecondType)
-        }
-        Time32(arrow_schema::TimeUnit::Millisecond) => {
-            find_extrema_primitive!(array, Time32MillisecondType)
-        }
-        Time64(arrow_schema::TimeUnit::Microsecond) => {
-            find_extrema_primitive!(array, Time64MicrosecondType)
-        }
-        Time64(arrow_schema::TimeUnit::Nanosecond) => {
-            find_extrema_primitive!(array, Time64NanosecondType)
-        }
-        Timestamp(arrow_schema::TimeUnit::Second, _) => {
-            find_extrema_primitive!(array, TimestampSecondType)
-        }
-        Timestamp(arrow_schema::TimeUnit::Millisecond, _) => {
-            find_extrema_primitive!(array, TimestampMillisecondType)
-        }
-        Timestamp(arrow_schema::TimeUnit::Microsecond, _) => {
-            find_extrema_primitive!(array, TimestampMicrosecondType)
-        }
-        Timestamp(arrow_schema::TimeUnit::Nanosecond, _) => {
-            find_extrema_primitive!(array, TimestampNanosecondType)
-        }
-        Duration(arrow_schema::TimeUnit::Second) => {
-            find_extrema_primitive!(array, DurationSecondType)
-        }
-        Duration(arrow_schema::TimeUnit::Millisecond) => {
-            find_extrema_primitive!(array, DurationMillisecondType)
-        }
-        Duration(arrow_schema::TimeUnit::Microsecond) => {
-            find_extrema_primitive!(array, DurationMicrosecondType)
-        }
-        Duration(arrow_schema::TimeUnit::Nanosecond) => {
-            find_extrema_primitive!(array, DurationNanosecondType)
-        }
-
-        // Boolean
-        Boolean => {
-            let typed = array.as_boolean();
-            let mut min_idx: Option<usize> = None;
-            let mut max_idx: Option<usize> = None;
-            let mut min_val: Option<bool> = None;
-            let mut max_val: Option<bool> = None;
-            for i in 0..typed.len() {
-                if typed.is_null(i) {
-                    continue;
-                }
-                let v = typed.value(i);
-                if min_val.is_none() || (!v && min_val.unwrap()) {
-                    min_val = Some(v);
-                    min_idx = Some(i);
-                }
-                if max_val.is_none() || (v && !max_val.unwrap()) {
-                    max_val = Some(v);
-                    max_idx = Some(i);
-                }
-            }
-            (min_idx, max_idx)
-        }
+        // Boolean: word-level 64-bit scan with early exit once both false and true are seen.
+        Boolean => find_boolean_extrema_indices(array.as_boolean()),
 
         // String types
         Utf8 => find_extrema_bytes!(array, as_string::<i32>),
@@ -862,6 +1051,99 @@ fn find_min_max_indices(array: &ArrayRef) -> Result<(Option<usize>, Option<usize
     };
 
     Ok(result)
+}
+
+/// Word-level 64-bit extrema scan for `BooleanArray` with early exit once both
+/// `false` (`min`) and `true` (`max`) have been located. Handles arbitrary
+/// non-zero value and validity bit offsets.
+fn find_boolean_extrema_indices(
+    typed: &arrow_array::BooleanArray,
+) -> (Option<usize>, Option<usize>) {
+    let len = typed.len();
+    if len == 0 {
+        return (None, None);
+    }
+    if typed.null_count() == len {
+        return (None, None);
+    }
+    let val_bits = typed.values();
+    let val_buf = val_bits.inner().as_slice();
+    let val_offset = val_bits.offset();
+    let nulls = typed.nulls().filter(|n| n.null_count() != 0);
+    let null_buf_and_off = nulls.map(|n| (n.inner().inner().as_slice(), n.offset()));
+
+    let mut first_valid: Option<usize> = None;
+    let mut min_idx: Option<usize> = None;
+    let mut max_idx: Option<usize> = None;
+    let mut pos = 0usize;
+    while pos < len && (first_valid.is_none() || min_idx.is_none() || max_idx.is_none()) {
+        let chunk = (len - pos).min(64);
+        let val_word = read_u64_bits(val_buf, val_offset + pos, chunk);
+        let valid_word = match null_buf_and_off {
+            None => {
+                if chunk == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << chunk) - 1
+                }
+            }
+            Some((nb, noff)) => read_u64_bits(nb, noff + pos, chunk),
+        };
+        if valid_word != 0 {
+            if first_valid.is_none() {
+                first_valid = Some(pos + valid_word.trailing_zeros() as usize);
+            }
+            let true_word = val_word & valid_word;
+            let false_word = (!val_word) & valid_word;
+            if min_idx.is_none() && false_word != 0 {
+                min_idx = Some(pos + false_word.trailing_zeros() as usize);
+            }
+            if max_idx.is_none() && true_word != 0 {
+                max_idx = Some(pos + true_word.trailing_zeros() as usize);
+            }
+        }
+        pos += chunk;
+    }
+    let Some(first) = first_valid else {
+        return (None, None);
+    };
+    (
+        Some(min_idx.unwrap_or(first)),
+        Some(max_idx.unwrap_or(first)),
+    )
+}
+
+#[inline]
+fn read_u64_bits(bitmap: &[u8], bit_offset: usize, remaining: usize) -> u64 {
+    if remaining >= 64 {
+        let byte_idx = bit_offset >> 3;
+        let bit_shift = bit_offset & 7;
+        let lo = u64::from_le_bytes([
+            bitmap[byte_idx],
+            bitmap[byte_idx + 1],
+            bitmap[byte_idx + 2],
+            bitmap[byte_idx + 3],
+            bitmap[byte_idx + 4],
+            bitmap[byte_idx + 5],
+            bitmap[byte_idx + 6],
+            bitmap[byte_idx + 7],
+        ]);
+        if bit_shift == 0 {
+            lo
+        } else {
+            let hi = u64::from(bitmap[byte_idx + 8]);
+            (lo >> bit_shift) | (hi << (64 - bit_shift))
+        }
+    } else {
+        let mut word = 0u64;
+        for i in 0..remaining {
+            let b = bit_offset + i;
+            if (bitmap[b >> 3] >> (b & 7)) & 1 != 0 {
+                word |= 1u64 << i;
+            }
+        }
+        word
+    }
 }
 
 #[cfg(test)]
