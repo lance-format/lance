@@ -152,16 +152,27 @@ pub fn comparison_expr(
     let (op, value) = match comparison {
         Comparison::Literal(op, value) => (op, value),
         // Domain bounds keep NULL rows NULL and stay indexable.
-        Comparison::Constant(value) => (
-            if value { Operator::GtEq } else { Operator::Lt },
-            ScalarValue::min(data_type)?,
-        ),
+        Comparison::Constant(value) => {
+            let min = match data_type {
+                DataType::Dictionary(key_type, value_type) => {
+                    dictionary_scalar(key_type, ScalarValue::min(value_type)?)
+                }
+                _ => ScalarValue::min(data_type)?,
+            };
+            (if value { Operator::GtEq } else { Operator::Lt }, min)
+        }
     };
     Some(Expr::BinaryExpr(BinaryExpr::new(
         Box::new(column.clone()),
         op,
         Box::new(lit(value)),
     )))
+}
+
+/// `value` as a literal of a dictionary column with keys of `key_type`, which is
+/// how `safe_coerce_scalar` writes a literal compared with such a column.
+fn dictionary_scalar(key_type: &DataType, value: ScalarValue) -> ScalarValue {
+    ScalarValue::Dictionary(Box::new(key_type.clone()), Box::new(value))
 }
 
 fn is_decimal(data_type: &DataType) -> bool {
@@ -175,11 +186,38 @@ fn is_decimal(data_type: &DataType) -> bool {
 }
 
 fn lower(column: &Expr, op: Operator, operand: &Expr, schema: &dyn ColumnTypes) -> Option<Lowered> {
-    use Operator::*;
     let data_type = resolve_column_type(column, schema)?;
     if is_decimal(&data_type) {
         return lower_decimal(column, op, operand, data_type);
     }
+    // A dictionary of integers compares like a plain integer column.
+    let DataType::Dictionary(key_type, value_type) = &data_type else {
+        return lower_integer(column, op, operand, data_type);
+    };
+    let lowered = lower_integer(column, op, operand, value_type.as_ref().clone())?;
+    let comparison = match lowered.comparison {
+        Comparison::Literal(op, value) => {
+            Comparison::Literal(op, dictionary_scalar(key_type, value))
+        }
+        constant => constant,
+    };
+    Some(Lowered {
+        column: lowered.column,
+        data_type,
+        comparison,
+        needs_rewrite: lowered.needs_rewrite,
+    })
+}
+
+/// Lowers a comparison of a column whose values have the integer type
+/// `data_type`. Returns `None` for any other type.
+fn lower_integer(
+    column: &Expr,
+    op: Operator,
+    operand: &Expr,
+    data_type: DataType,
+) -> Option<Lowered> {
+    use Operator::*;
     let (min, max) = int_bounds(&data_type)?;
     let scalar = extract_literal(operand)?;
     let is_float = matches!(
@@ -420,7 +458,7 @@ fn lower_decimal(
 
 /// Rewrites integer and decimal column comparisons against operands the
 /// existing coercion rejects or rounds: floats and integers outside the column
-/// type for integer columns, and
+/// type for integer columns and dictionaries of integers, and
 /// integers and decimals whose exact value differs from what the coercion
 /// produces for decimal columns. Returns `None` for any other filter, so it
 /// keeps its current shape.
@@ -827,9 +865,11 @@ mod tests {
     use crate::planner::Planner;
     use arrow_array::{
         ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
-        Float32Array, Int64Array, RecordBatch, UInt64Array, cast::AsArray, record_batch,
+        DictionaryArray, Float32Array, Int8Array, Int32Array, Int64Array, RecordBatch, StructArray,
+        UInt64Array, cast::AsArray, record_batch,
     };
     use arrow_cast::display::array_value_to_string;
+    use arrow_schema::Field;
     use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
     use datafusion::prelude::col;
     use datafusion_common::tree_node::TreeNodeRecursion;
@@ -914,6 +954,62 @@ mod tests {
         let planner = Planner::new(batch.schema());
         let expr = planner
             .parse_filter(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner.create_physical_expr(&expr).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(3).unwrap();
+        assert_eq!(
+            result.as_boolean(),
+            &BooleanArray::from(expected.to_vec()),
+            "{sql}"
+        );
+    }
+
+    /// A dictionary of integers, such as a pandas categorical, selects the rows
+    /// a plain column of the same integers does.
+    #[rstest]
+    #[case::fraction_gte("x >= 3.5", [Some(false), Some(true), None])]
+    #[case::fraction_lt("x < 3.5", [Some(true), Some(false), None])]
+    #[case::fraction_eq("x = 3.5", [Some(false), Some(false), None])]
+    #[case::fraction_ne("x != 3.5", [Some(true), Some(true), None])]
+    #[case::whole_double("x = 5.0", [Some(false), Some(true), None])]
+    #[case::reversed("3.5 < x", [Some(false), Some(true), None])]
+    #[case::constant_arithmetic("x > 7 / 2.0", [Some(false), Some(true), None])]
+    #[case::cast("x > CAST(3.5 AS DOUBLE)", [Some(false), Some(true), None])]
+    #[case::above_type("x < 1000", [Some(true), Some(true), None])]
+    #[case::above_type_eq("x = 1000", [Some(false), Some(false), None])]
+    #[case::below_type("x > -1000", [Some(true), Some(true), None])]
+    #[case::not("NOT (x < 3.5)", [Some(false), Some(true), None])]
+    #[case::between("x BETWEEN 0.5 AND 3.5", [Some(true), Some(false), None])]
+    #[case::not_between("x NOT BETWEEN 0.5 AND 3.5", [Some(false), Some(true), None])]
+    #[case::in_list("x IN (3.5, 5)", [Some(false), Some(true), None])]
+    #[case::not_in_list("x NOT IN (3.5, 1000)", [Some(true), Some(true), None])]
+    #[case::null_in_list("x IN (3.5, 5, NULL)", [None, Some(true), None])]
+    #[case::distinct("x IS DISTINCT FROM 3.5", [Some(true), Some(true), Some(true)])]
+    #[case::null_double("x = CAST(NULL AS DOUBLE)", [None, None, None])]
+    fn dictionary_of_integers(
+        #[case] sql: &str,
+        #[case] expected: [Option<bool>; 3],
+        #[values(false, true)] in_dictionary: bool,
+        #[values(false, true)] in_struct: bool,
+    ) {
+        let mut x: ArrayRef = Arc::new(Int8Array::from(vec![Some(1), Some(5), None]));
+        if in_dictionary {
+            let keys = Int32Array::from(vec![Some(0), Some(1), None]);
+            let values = Arc::new(Int8Array::from(vec![1, 5]));
+            x = Arc::new(DictionaryArray::new(keys, values));
+        }
+        let (name, sql) = if in_struct {
+            let field = Arc::new(Field::new("x", x.data_type().clone(), true));
+            x = Arc::new(StructArray::from(vec![(field, x)]));
+            ("s", sql.replace('x', "s.x"))
+        } else {
+            ("x", sql.to_string())
+        };
+        let batch = RecordBatch::try_from_iter([(name, x)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .parse_filter(&sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
         let expr = planner.optimize_expr(expr).unwrap();
         let result = planner.create_physical_expr(&expr).unwrap();
