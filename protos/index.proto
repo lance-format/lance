@@ -230,6 +230,27 @@ message VectorIndexDetails {
    * Unrecognized keys must be silently ignored by all runtimes.
    */
   map<string, string> runtime_hints = 9;
+
+  /* Optional identity of this segment's IVF coarse quantizer. Readers may
+   * share partition selection across segments with the same valid fingerprint.
+   * If the identity is absent or invalid, readers must select partitions
+   * independently for this segment.
+   * Field 10 is reserved for v1. See "IVF Coarse Quantizer Fingerprint" in
+   * docs/src/format/index/vector/index.md for encoding and compatibility rules.
+   */
+  CoarseRoutingIdentity coarse_routing_identity = 10;
+}
+
+// Binds an IVF coarse quantizer fingerprint to one physical segment.
+message CoarseRoutingIdentity {
+  /* The physical segment's 16-byte UUID at write time. Readers must verify
+   * that it matches the segment's manifest UUID before using the fingerprint.
+   */
+  bytes segment_uuid = 1;
+  /* The raw 32-byte BLAKE3 fingerprint of the IVF coarse quantizer.
+   * The segment UUID is excluded from the hash input.
+   */
+  bytes fingerprint = 2;
 }
 
 // Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.

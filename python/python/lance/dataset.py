@@ -82,6 +82,7 @@ from .bitmap import Bitmap  # noqa: TC001
 from .blob import DEFAULT_BLOB_BUFFER_SIZE, BlobFile, _validate_buffer_size
 from .cuvs import is_cuvs_accelerator
 from .dependencies import (
+    _NUMPY_AVAILABLE,
     _check_for_numpy,
     _check_for_torch,
     _is_pydantic_base_model_class,
@@ -184,6 +185,25 @@ _ROW_METADATA_COLUMNS = (
     "_row_created_at_version",
     "_row_last_updated_at_version",
 )
+
+
+def _take_array(values):
+    """Share plain NumPy integer buffers with the native Arrow take paths."""
+    # Subclasses (including masked arrays) may define their own iteration.
+    if (
+        _NUMPY_AVAILABLE
+        and type(values) is np.ndarray
+        and values.ndim == 1
+        # Below a thousand offsets, setting up the Arrow conversion can cost
+        # more than extracting the scalar values directly.
+        and values.size >= 1024
+        and values.dtype.kind in "iu"
+        and values.dtype.isnative
+        and values.flags.c_contiguous
+        and values.flags.aligned
+    ):
+        return pa.array(values, from_pandas=False)
+    return values
 
 
 def _resolve_blob_selection(
@@ -1511,7 +1531,25 @@ class LanceDataset(pa.dataset.Dataset):
     @property
     def lance_schema(self) -> "LanceSchema":
         """
-        The LanceSchema for this dataset
+        The Lance schema for this dataset, including field IDs.
+
+        Use a dotted path to look up a nested field. Renaming a field preserves
+        its ID within the dataset. A missing path returns ``None``.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> data = pa.table({"s": [{"a": 1}]})
+        >>> ds = lance.write_dataset(data, "memory://field_ids")
+        >>> field = ds.lance_schema.field("s.a")
+        >>> field.to_arrow().name
+        'a'
+        >>> ds.alter_columns({"path": "s.a", "name": "b"})
+        >>> ds.lance_schema.field("s.b").id() == field.id()
+        True
+        >>> ds.lance_schema.field("s.a") is None
+        True
         """
         return self._ds.lance_schema
 
@@ -2974,7 +3012,7 @@ class LanceDataset(pa.dataset.Dataset):
         return pa.Table.from_batches(
             [
                 self._ds.take(
-                    indices,
+                    _take_array(indices),
                     columns,
                     columns_with_transform,
                     io_parallelism=io_parallelism,
@@ -3062,7 +3100,7 @@ class LanceDataset(pa.dataset.Dataset):
         return pa.Table.from_batches(
             [
                 self._ds.take_rows(
-                    row_ids,
+                    _take_array(row_ids),
                     columns,
                     columns_with_transform,
                     ignore_deletions=ignore_deletions,
@@ -3139,7 +3177,7 @@ class LanceDataset(pa.dataset.Dataset):
         return pa.Table.from_batches(
             [
                 self._ds.take_row_addrs(
-                    row_addrs,
+                    _take_array(row_addrs),
                     columns,
                     columns_with_transform,
                     ignore_deletions=ignore_deletions,
@@ -5474,7 +5512,9 @@ class LanceDataset(pa.dataset.Dataset):
         with_position: bool, default False
             This is for the ``INVERTED`` index. If True, the index will store the
             positions of the words in the document, so that you can conduct phrase
-            query. This will significantly increase the index size.
+            query. This will significantly increase the index size. Without
+            positions, a phrase query fails unless it sets ``allow_text_fallback``; see
+            :class:`lance.query.PhraseQuery`.
             It won't impact the performance of non-phrase queries even if it is set to
             True.
             This option is not supported with the ``ngram`` tokenizer when creating

@@ -449,7 +449,8 @@ impl AddressFilter {
 #[derive(Debug)]
 struct FragmentStates {
     dataset: Arc<Dataset>,
-    /// Fragment id to its position in `dataset.fragments()` and `slots`.
+    fragments: Arc<Vec<Fragment>>,
+    /// Fragment id to its position in `fragments` and `slots`.
     positions: HashMap<u32, usize>,
     slots: Vec<FragmentSlot>,
 }
@@ -466,21 +467,22 @@ struct LoadedFragment {
 }
 
 impl FragmentStates {
-    fn new(dataset: Arc<Dataset>) -> Self {
-        let positions = dataset
-            .fragments()
+    async fn load(dataset: Arc<Dataset>) -> Result<Self> {
+        let fragments = dataset.load_all_fragments().await?;
+        let positions = fragments
             .iter()
             .enumerate()
             .map(|(position, fragment)| (fragment.id as u32, position))
             .collect();
         let slots = std::iter::repeat_with(FragmentSlot::default)
-            .take(dataset.fragments().len())
+            .take(fragments.len())
             .collect();
-        Self {
+        Ok(Self {
             dataset,
+            fragments,
             positions,
             slots,
-        }
+        })
     }
 
     fn ids(&self) -> impl Iterator<Item = u32> + '_ {
@@ -489,7 +491,7 @@ impl FragmentStates {
 
     /// The fragment's metadata and cells.
     fn get(&self, position: usize) -> (&Fragment, &FragmentSlot) {
-        (&self.dataset.fragments()[position], &self.slots[position])
+        (&self.fragments[position], &self.slots[position])
     }
 
     /// The row count and deletions of each live fragment in `ids`.
@@ -655,7 +657,7 @@ impl Prepared {
         partition: usize,
     ) -> DFResult<Self> {
         let spec = &joiner.spec;
-        let fragments = FragmentStates::new(spec.provider.dataset());
+        let fragments = FragmentStates::load(spec.provider.dataset()).await?;
         let lookup_filter = if spec.key.index.results_are_row_addresses() {
             LookupFilter::RowAddrs(AddressFilter::new(&fragments, spec.key.clone()))
         } else if fragments.dataset.manifest.uses_stable_row_ids() {
@@ -714,8 +716,7 @@ impl Prepared {
         if mapped.is_some()
             && let Some(indexed_rows) = spec
                 .key
-                .dataset()
-                .fragments()
+                .fragments
                 .iter()
                 .map(Fragment::num_rows)
                 .sum::<Option<usize>>()
@@ -1794,7 +1795,7 @@ mod tests {
             HashMap::from([(0, RoaringBitmap::from_iter([4]))]),
         )
         .await;
-        let fragments = FragmentStates::new(Arc::new(dataset));
+        let fragments = FragmentStates::load(Arc::new(dataset)).await.unwrap();
         let filter = AddressFilter::new(&fragments, key);
 
         let rows = vec![

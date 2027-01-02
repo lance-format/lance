@@ -31,7 +31,41 @@ use lance_linalg::distance::{DistanceType, MetricType};
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::index::dataset_format_version;
+use crate::index::vector::LogicalIvfView;
+use crate::index::vector::builder::ExistingIndex;
 use crate::index::vector::ivf::io::write_pq_partitions;
+
+/// Pair every segment with the coverage that decides which of its rows this optimize
+/// pass may still copy into the new index.
+///
+/// A segment that predates fragment bitmaps has unknown coverage, so it keeps every
+/// row it holds. Turning coverage into a filter is deferred to the first partition
+/// that actually reads the segment, because under stable row ids it costs a row-id
+/// sequence load per covered fragment and most passes only append a delta.
+pub(super) async fn existing_index_sources(
+    dataset: &Dataset,
+    logical_index: &LogicalIvfView<'_>,
+) -> Result<Vec<ExistingIndex>> {
+    let live = dataset.load_fragment_bitmap().await?;
+    Ok(logical_index
+        .segments()
+        .map(|(metadata, index)| {
+            let (Some(effective), Some(deleted)) = (
+                metadata.effective_fragment_bitmap(&live),
+                metadata.deleted_fragment_bitmap(&live),
+            ) else {
+                return ExistingIndex::unfiltered(index.clone(), metadata.results_are_row_addrs());
+            };
+            ExistingIndex::from_dataset(
+                index.clone(),
+                dataset.clone(),
+                effective,
+                deleted,
+                metadata.results_are_row_addrs(),
+            )
+        })
+        .collect())
+}
 
 /// Build specific partitions of IVF index.
 ///
@@ -96,7 +130,8 @@ async fn load_precomputed_partitions(
     let ds = builder.load().await?;
     let stream = ds.scan().try_into_stream().await?;
     let lookup = src_dataset
-        .fragments()
+        .load_all_fragments()
+        .await?
         .iter()
         .map(|frag| {
             vec![

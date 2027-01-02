@@ -1024,7 +1024,7 @@ pub async fn open_update_writer_in_base_with_options(
             for field in &mut schema.fields {
                 field.promote_blob_v2()?;
             }
-            schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
+            schema.try_set_field_id(Some(dataset.view().load_max_field_id().await?))?;
         }
         if sync_managed_policy {
             match dataset_managed {

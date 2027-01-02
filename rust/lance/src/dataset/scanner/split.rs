@@ -346,21 +346,24 @@ impl Scanner {
         projection: &Projection,
     ) -> Result<Vec<Vec<FragmentSlice>>> {
         let dataset = &self.dataset;
+        let live = dataset.load_fragment_bitmap().await?;
         let mut candidates = match &self.fragments {
-            None => dataset.table_view().current_fragment_bitmap().into_owned(),
+            None => live.into_owned(),
             Some(fragments) => {
                 let mut scope = RoaringBitmap::new();
-                for fragment in fragments {
-                    let current = dataset.find_fragment(fragment.id).ok_or_else(|| {
-                        Error::invalid_input(format!(
-                            "cannot plan splits: with_fragments names fragment_id={}, which is \
-                             not in version {} of dataset {}",
-                            fragment.id,
-                            dataset.version().version,
-                            dataset.uri()
-                        ))
-                    })?;
-                    let fragment_id = current.id as u32;
+                for fragment in fragments.iter() {
+                    let fragment_id = u32::try_from(fragment.id)
+                        .ok()
+                        .filter(|id| live.contains(*id))
+                        .ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "cannot plan splits: with_fragments names fragment_id={}, which is \
+                                 not in version {} of dataset {}",
+                                fragment.id,
+                                dataset.version().version,
+                                dataset.uri()
+                            ))
+                        })?;
                     if !scope.insert(fragment_id) {
                         return Err(Error::invalid_input(format!(
                             "cannot plan splits: with_fragments names fragment_id={fragment_id} \

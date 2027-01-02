@@ -32,30 +32,33 @@ const RARE_TOKEN_COUNT: usize = 4_096;
 const TEST_CACHE_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum `PostingListGroup` entries expected for 4,096 rare `df = 1` tokens
-/// under default 32 KiB byte-bounded grouping (`DEFAULT_POSTING_GROUP_BYTES`).
-/// Calibrated against post-#14376 compact singleton grouping (measured: 7).
-const MAX_RARE_4K_GROUP_ENTRIES: u64 = 12;
+/// under default adaptive byte-bounded grouping
+/// (`DEFAULT_POSTING_GROUP_BYTES` = 32 KiB retained ceiling,
+/// `DEFAULT_ADAPTIVE_POSTING_GROUP_SOURCE_BYTES` = 128 KiB logical source cap).
+/// Calibrated against measured: 2 groups (down from 7 under 32 KiB source-only).
+const MAX_RARE_4K_GROUP_ENTRIES: u64 = 4;
 
 /// Upper bound on accounted `PostingListGroup` bytes per rare `df = 1` token
-/// under default 32 KiB byte-bounded grouping (measured: 6.60 B/token on V3/V2,
-/// vs ~73-79 B/token for packed Arrow groups and ~276 B/token materialized).
-const MAX_RARE_POSTING_GROUP_BYTES_PER_TOKEN: f64 = 10.0;
+/// under default adaptive byte-bounded grouping (measured: 6.17 B/token on V3/V2,
+/// vs 6.60 B/token under 32 KiB source-only, ~73-79 B/token for packed Arrow
+/// groups, and ~276 B/token materialized).
+const MAX_RARE_POSTING_GROUP_BYTES_PER_TOKEN: f64 = 8.5;
 
 /// Upper bound on accounted `PostingListGroup` bytes per rare `df = 1` token
 /// under fixed 128-token grouping (32 groups => slightly higher fixed group
-/// header share per token than 32 KiB byte grouping).
+/// header share per token than byte grouping).
 const MAX_FIXED_128_POSTING_GROUP_BYTES_PER_TOKEN: f64 = 12.0;
 
 /// Upper bound on accounted total `index_cache` bytes per rare `df = 1` token
 /// across physical-cache entries (`PostingListGroup`, `PartitionPostingMetadata`,
 /// `PostingGroupBoundaries`, docset arrays, and `FtsPhysicalIndex`).
-/// Calibrated against measured 28.37 B/token at 4,096 tokens.
-const MAX_RARE_TOTAL_CACHE_BYTES_PER_TOKEN: f64 = 38.0;
+/// Calibrated against measured 27.94 B/token at 4,096 tokens.
+const MAX_RARE_TOTAL_CACHE_BYTES_PER_TOKEN: f64 = 36.0;
 
 /// Upper bound on total accounted `index_cache` bytes divided by total on-disk
 /// index bytes for the 4,096-token synthetic rare-token fixture
-/// (measured: 0.375x on V3 and V2).
-const MAX_RARE_4K_CACHE_TO_DISK_RATIO: f64 = 0.55;
+/// (measured: 0.369x on V3 and V2).
+const MAX_RARE_4K_CACHE_TO_DISK_RATIO: f64 = 0.50;
 
 /// Upper bound on accounted `PostingListGroup` bytes per token for the mixed
 /// rare (`3,072` `df = 1`) + multi-doc (`128` `df = 32`) held-back fixture.

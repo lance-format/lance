@@ -3110,6 +3110,24 @@ def test_take(tmp_path: Path):
     assert table2 == table1
 
 
+def test_take_numpy_positions(tmp_path: Path):
+    table = pa.table({"a": range(5)})
+    ds = lance.write_dataset(table, tmp_path)
+    positions = np.tile(np.array([4, 3, 0, 3], dtype=np.int32), 512)
+    for offsets in [positions[1:], positions[::-1], positions.astype(">i4")]:
+        assert ds.take(offsets) == table.take(offsets.tolist())
+
+    class CustomPositions(np.ndarray):
+        def __iter__(self):
+            return iter([1, 2])
+
+    assert ds.take(positions.view(CustomPositions)) == table.take([1, 2])
+    # Stable IDs are disabled and the table has one fragment.
+    expected = table.take(positions.tolist())
+    assert ds.take_row_ids(positions) == expected
+    assert ds.take_row_addrs(positions.astype(np.uint64)) == expected
+
+
 class _RowIdList(list):
     # A list's contents are its row ids, whatever its other attributes are.
     chunks = [pa.array([0], pa.uint64())]
@@ -3424,6 +3442,12 @@ def test_take_row_addrs_deleted_and_missing(tmp_path: Path):
             id="null_extension_scalar_in_list",
         ),
         pytest.param([0, -3], OverflowError, "position 1 is -3", id="negative_in_list"),
+        pytest.param(
+            np.array([0, -3] * 512),
+            OverflowError,
+            "position 1 is -3",
+            id="negative_in_numpy",
+        ),
         pytest.param(
             [0, _IntWithOtherIndex(-3)],
             OverflowError,
@@ -5851,6 +5875,22 @@ def test_create_from_commit(tmp_path: Path, as_transaction: bool):
     reopened = lance.dataset(base_dir, session=lance.Session())
     assert reopened.version == 1
     assert reopened.to_table().equals(table, check_metadata=True)
+
+
+def test_overwrite_rejects_invalid_initial_bases(tmp_path: Path):
+    table = pa.table({"id": [1, 2]})
+    dataset = lance.write_dataset(table, tmp_path)
+    base = lance.DatasetBasePath(str(tmp_path / "base"), id=1)
+    operation = lance.LanceOperation.Overwrite(
+        table.schema, [], initial_bases=[base, "invalid"]
+    )
+
+    with pytest.raises(TypeError, match="DatasetBasePath"):
+        lance.LanceDataset.commit(tmp_path, operation, read_version=dataset.version)
+
+    reopened = lance.dataset(tmp_path, session=lance.Session())
+    assert reopened.version == dataset.version
+    assert reopened.to_table() == table
 
 
 def test_strict_overwrite(tmp_path: Path):
@@ -17227,6 +17267,20 @@ def test_overlay_writer_finish_without_writes_returns_none(
     assert _overlay_files_on_disk(base_dir, dataset) == set()
     with pytest.raises(RuntimeError, match="already been finished"):
         writer.finish()
+
+
+def test_overlay_writer_drop_discards_staged_file_when_cancelled(
+    tmp_path: Path, enable_unstable_data_overlay_files
+):
+    dataset = _overlay_writer_dataset(tmp_path)
+    writer = dataset.get_fragment(0).write_overlay(["val"])
+    assert _overlay_files_on_disk(tmp_path, dataset)
+
+    token = lance.CancelToken()
+    token.cancel()
+    with token:
+        del writer
+    assert _overlay_files_on_disk(tmp_path, dataset) == set()
 
 
 def test_overlay_writer_abort_discards_staged_file(

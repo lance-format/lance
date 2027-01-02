@@ -1724,14 +1724,18 @@ async fn test_fts_9058_phrase_corpus(
     #[case] candidate_ids: &[i32],
     #[values(0, 1, 2)] indexed_fragments: usize,
     #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] with_position: bool,
 ) {
     let mut dataset = phrase_dataset(
         &phrase_corpus_fragments(),
         indexed_fragments,
-        true,
+        with_position,
         stable_row_ids,
     )
     .await;
+    let query = PhraseQuery::new("alpha beta".to_owned())
+        .with_column(Some("text".to_owned()))
+        .with_allow_text_fallback(!with_position);
     let mut observations = Vec::with_capacity(4);
     for stage in ["partial_index", "complete_index"] {
         if stage == "complete_index" {
@@ -1744,7 +1748,7 @@ async fn test_fts_9058_phrase_corpus(
                 create_fragmented_fts_index_with_groups(
                     &mut dataset,
                     "text",
-                    true,
+                    with_position,
                     vec![fragment_ids],
                 )
                 .await;
@@ -1757,13 +1761,15 @@ async fn test_fts_9058_phrase_corpus(
         }
         for limit in [Some(1), None] {
             observations.push(
-                restricted_fts_observation(&dataset, domain, stage, limit, phrase_corpus_query())
+                restricted_fts_observation(&dataset, domain, stage, limit, query.clone().into())
                     .await,
             );
         }
     }
     assert_restricted_oracle(
-        &format!("9058-phrase-{domain:?}-indexed-{indexed_fragments}.json"),
+        &format!(
+            "9058-phrase-{domain:?}-indexed-{indexed_fragments}-positions-{with_position}.json"
+        ),
         &PHRASE_CORPUS,
         raw_phrase_oracle(&PHRASE_CORPUS, "alpha beta"),
         domain,

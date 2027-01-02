@@ -70,20 +70,22 @@ versioned artifacts. Stable releases are also available from Maven Central.
 * create empty dataset
 
 ```java
-void createDataset() throws IOException, URISyntaxException {
-    String datasetPath = tempDir.resolve("write_stream").toString();
+void createDataset(String datasetPath) {
     Schema schema =
             new Schema(
                     Arrays.asList(
                             Field.nullable("id", new ArrowType.Int(32, true)),
                             Field.nullable("name", new ArrowType.Utf8())),
                     null);
-    try (BufferAllocator allocator = new RootAllocator();) {
-        Dataset.create(allocator, datasetPath, schema, new WriteParams.Builder().build());
-        try (Dataset dataset = Dataset.create(allocator, datasetPath, schema, new WriteParams.Builder().build());) {
-            dataset.version();
-            dataset.latestVersion();
-        }
+    try (BufferAllocator allocator = new RootAllocator();
+         Dataset dataset = Dataset.write()
+                 .allocator(allocator)
+                 .uri(datasetPath)
+                 .schema(schema)
+                 .mode(WriteParams.WriteMode.CREATE)
+                 .execute()) {
+        dataset.version();
+        dataset.latestVersion();
     }
 }
 ```
@@ -91,9 +93,7 @@ void createDataset() throws IOException, URISyntaxException {
 * create and write a Lance dataset
 
 ```java
-void createAndWriteDataset() throws IOException, URISyntaxException {
-    Path path = "";     // the original source path
-    String datasetPath = "";    // specify a path point to a dataset
+void createAndWriteDataset(Path path, String datasetPath) throws IOException {
     try (BufferAllocator allocator = new RootAllocator();
         ArrowFileReader reader =
             new ArrowFileReader(

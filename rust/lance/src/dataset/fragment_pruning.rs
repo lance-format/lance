@@ -115,7 +115,7 @@ impl Dataset {
                 "The filter {expr} does not return a boolean"
             )));
         }
-        let all_fragments = self.table_view().current_fragment_bitmap();
+        let all_fragments = self.load_fragment_bitmap().await?;
         if all_fragments.is_empty()
             || self.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
         {
@@ -146,7 +146,7 @@ impl Dataset {
         cache: &mut Option<CachedPruningIndices>,
         opened_segments: Option<&OpenedScalarIndexCache>,
     ) -> Result<RoaringBitmap> {
-        let all_fragments = self.table_view().current_fragment_bitmap();
+        let all_fragments = self.load_fragment_bitmap().await?;
         if all_fragments.is_empty()
             || self.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
         {
@@ -392,7 +392,8 @@ impl Dataset {
             .iter()
             .filter(|index| index.name == search.index_name)
             .collect();
-        let overlaid = overlaid_fragments(self.fragments());
+        let fragments = self.load_all_fragments().await?;
+        let overlaid = overlaid_fragments(&fragments);
         let mut unknown = RoaringBitmap::new();
         // Segment remapping must reuse this listing because a manifest without
         // an ETag can require a storage read on every metadata lookup.
@@ -408,7 +409,7 @@ impl Dataset {
             }
         };
         let coverages = match plan {
-            Some(plan) => tagged_segment_coverages(self, &segments, stored, plan)?,
+            Some(plan) => tagged_segment_coverages(self, &segments, stored, plan).await?,
             None => resolve_query_segment_coverages_from_metadata(self, &segments, stored).await?,
         };
         let mut fresh_segments = Vec::with_capacity(segments.len());

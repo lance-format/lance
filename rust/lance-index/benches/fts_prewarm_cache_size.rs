@@ -50,12 +50,13 @@ const DEFAULT_PARTITIONS: usize = 10;
 const DEFAULT_CACHE_CAPACITY_MIB: usize = 4_096;
 
 /// Default regression bounds for the 10M V3/V2 rare-token no-position
-/// benchmark. Calibrated against measured post-#14376 values (0.354x ratio,
-/// 6.62 B/token `PostingListGroup`, 17,720 groups / 10M tokens); see
+/// benchmark. Calibrated against adaptive dual-cap grouping (32 KiB retained /
+/// 128 KiB logical source cap; measured: 0.348x ratio, 6.16 B/token
+/// `PostingListGroup`, 4,430 groups / 10M tokens); see
 /// `benchmarks/fts-prewarm-cache/README.md` before updating.
-const DEFAULT_MAX_CACHE_TO_DISK_RATIO: f64 = 0.50;
-const DEFAULT_MAX_POSTING_GROUP_BYTES_PER_TOKEN: f64 = 9.0;
-const DEFAULT_MAX_POSTING_GROUP_ENTRIES_PER_MILLION: f64 = 2_400.0;
+const DEFAULT_MAX_CACHE_TO_DISK_RATIO: f64 = 0.46;
+const DEFAULT_MAX_POSTING_GROUP_BYTES_PER_TOKEN: f64 = 8.0;
+const DEFAULT_MAX_POSTING_GROUP_ENTRIES_PER_MILLION: f64 = 650.0;
 
 #[derive(Debug, Clone, Copy)]
 enum FormatArg {

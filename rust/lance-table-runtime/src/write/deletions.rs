@@ -321,7 +321,8 @@ async fn write_deletions_raw(
     }
 
     let legacy_table = OnceLock::new();
-    let fragments = view.fragments();
+    let fragments = view.load_all_fragments().await?;
+    let fragments = fragments.as_slice();
     // Index the slice so the async stream stays Send across DataFusion plans.
     let writes = (0..fragments.len()).filter_map(|index| {
         let fragment = &fragments[index];
@@ -380,7 +381,7 @@ pub async fn apply_deletions_with_options(
     options: &DeletionWriteOptions,
 ) -> Result<AppliedDeletions> {
     let outcomes = write_deletions_raw(view, row_addrs, options).await?;
-    let fragments = view.fragments();
+    let fragments = view.load_all_fragments().await?;
     let mut applied = AppliedDeletions::default();
     for (index, fragment_id, outcome) in outcomes {
         match outcome {

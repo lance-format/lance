@@ -109,10 +109,8 @@ impl Scanner {
                 ))
             })?;
 
-        let target_fragments: &[Fragment] = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+        let target_fragments = self.load_target_fragments().await?;
+        let target_fragments: &[Fragment] = &target_fragments;
 
         let (segments, params, unindexed_fragments) = if let Some(index) = self
             .dataset
@@ -123,7 +121,10 @@ impl Scanner {
             )
             .await?
         {
-            let segments = self.dataset.load_indices_by_name(&index.name).await?;
+            let segments = self
+                .dataset
+                .load_indices_with_verified_legacy_json_coverage(&index.name)
+                .await?;
             if segments.is_empty()
                 || segments
                     .iter()
@@ -234,19 +235,20 @@ impl Scanner {
         // Rows whose value was replaced by a data overlay newer than the index
         // have stale signatures: the index branch blocks them and the flat
         // branch re-scores them from their current value.
-        let stale_rows =
-            IndexVisibility::from_segments(self.dataset.clone(), &segments, target_fragments)?;
+        let stale_rows = IndexVisibility::from_scalar_segments(
+            self.dataset.clone(),
+            &segments,
+            target_fragments,
+        )
+        .await?;
 
         let indexed_plan = if all_unindexed {
             None
         } else {
             let overlay_block = stale_rows.block_mask().await?;
+            let indexed_frags = self.get_indexed_frags(&segments).await?;
             let prefilter_source = self
-                .prefilter_source(
-                    filter_plan,
-                    self.get_indexed_frags(&segments),
-                    MaskDomain::RowId,
-                )
+                .prefilter_source(filter_plan, indexed_frags, MaskDomain::RowId)
                 .await?;
             let segments: Vec<_> = self
                 .prune_minhash_segments(segments)
@@ -341,9 +343,10 @@ impl Scanner {
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect();
-        if target == **self.dataset.fragment_bitmap()
-            || validate_segment_params_compatible(&[], &segments).is_err()
-        {
+        let Ok(live) = self.dataset.load_fragment_bitmap().await else {
+            return segments;
+        };
+        if target == *live || validate_segment_params_compatible(&[], &segments).is_err() {
             // Keep the full set so the execution node still reports mismatched parameters.
             return segments;
         }

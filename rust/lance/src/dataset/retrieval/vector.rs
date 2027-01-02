@@ -906,7 +906,8 @@ pub async fn flat_search_fragments(
         .map(|fragment| fragment.id as u32)
         .collect();
     for fragment in fragments {
-        let fragment = table.get_fragment(fragment.id as usize).ok_or_else(|| {
+        let loaded = table.load_file_fragment(fragment.id as usize).await?;
+        let fragment = loaded.ok_or_else(|| {
             Error::invalid_input(format!(
                 "fragment {} is absent from the snapshot",
                 fragment.id

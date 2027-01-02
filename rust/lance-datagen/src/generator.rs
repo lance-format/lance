@@ -7,8 +7,8 @@ use arrow::{
     array::{ArrayData, AsArray, Float32Builder, GenericBinaryBuilder, GenericStringBuilder},
     buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer},
     datatypes::{
-        ArrowPrimitiveType, Float32Type, Int32Type, Int64Type, IntervalDayTime,
-        IntervalMonthDayNano, UInt32Type,
+        ArrowPrimitiveType, Float16Type, Float32Type, Float64Type, Int32Type, Int64Type,
+        IntervalDayTime, IntervalMonthDayNano, UInt32Type,
     },
 };
 use arrow_array::{
@@ -178,6 +178,27 @@ pub struct CycleNanGenerator {
     idx: usize,
 }
 
+impl CycleNanGenerator {
+    fn apply<T: ArrowPrimitiveType>(
+        &mut self,
+        array: &PrimitiveArray<T>,
+        nan: T::Native,
+    ) -> Arc<dyn Array> {
+        let mut values = array.values().to_vec();
+        let pattern = self.nan_pattern.iter().cycle().skip(self.idx);
+        for (value, &replace) in values.iter_mut().zip(pattern) {
+            if replace {
+                *value = nan;
+            }
+        }
+        self.idx = (self.idx + array.len()) % self.nan_pattern.len();
+        Arc::new(PrimitiveArray::<T>::new(
+            values.into(),
+            array.nulls().cloned(),
+        ))
+    }
+}
+
 impl ArrayGenerator for CycleNanGenerator {
     fn generate(
         &mut self,
@@ -186,82 +207,12 @@ impl ArrayGenerator for CycleNanGenerator {
     ) -> Result<Arc<dyn arrow_array::Array>, ArrowError> {
         let array = self.generator.generate(length, rng)?;
 
-        // Only apply NaN pattern to float types
-        match array.data_type() {
-            DataType::Float16 => {
-                let float_array = array
-                    .as_any()
-                    .downcast_ref::<arrow_array::Float16Array>()
-                    .unwrap();
-                let mut values: Vec<half::f16> = float_array.values().to_vec();
-
-                for (i, &should_be_nan) in self
-                    .nan_pattern
-                    .iter()
-                    .cycle()
-                    .skip(self.idx)
-                    .take(length.0 as usize)
-                    .enumerate()
-                {
-                    if should_be_nan {
-                        values[i] = half::f16::NAN;
-                    }
-                }
-
-                self.idx = (self.idx + (length.0 as usize)) % self.nan_pattern.len();
-                Ok(Arc::new(arrow_array::Float16Array::from(values)))
-            }
-            DataType::Float32 => {
-                let float_array = array
-                    .as_any()
-                    .downcast_ref::<arrow_array::Float32Array>()
-                    .unwrap();
-                let mut values: Vec<f32> = float_array.values().to_vec();
-
-                for (i, &should_be_nan) in self
-                    .nan_pattern
-                    .iter()
-                    .cycle()
-                    .skip(self.idx)
-                    .take(length.0 as usize)
-                    .enumerate()
-                {
-                    if should_be_nan {
-                        values[i] = f32::NAN;
-                    }
-                }
-
-                self.idx = (self.idx + (length.0 as usize)) % self.nan_pattern.len();
-                Ok(Arc::new(arrow_array::Float32Array::from(values)))
-            }
-            DataType::Float64 => {
-                let float_array = array
-                    .as_any()
-                    .downcast_ref::<arrow_array::Float64Array>()
-                    .unwrap();
-                let mut values: Vec<f64> = float_array.values().to_vec();
-
-                for (i, &should_be_nan) in self
-                    .nan_pattern
-                    .iter()
-                    .cycle()
-                    .skip(self.idx)
-                    .take(length.0 as usize)
-                    .enumerate()
-                {
-                    if should_be_nan {
-                        values[i] = f64::NAN;
-                    }
-                }
-
-                self.idx = (self.idx + (length.0 as usize)) % self.nan_pattern.len();
-                Ok(Arc::new(arrow_array::Float64Array::from(values)))
-            }
-            _ => {
-                // For non-float types, just return the original array unchanged
-                Ok(array)
-            }
-        }
+        Ok(match array.data_type() {
+            DataType::Float16 => self.apply(array.as_primitive::<Float16Type>(), half::f16::NAN),
+            DataType::Float32 => self.apply(array.as_primitive::<Float32Type>(), f32::NAN),
+            DataType::Float64 => self.apply(array.as_primitive::<Float64Type>(), f64::NAN),
+            _ => array,
+        })
     }
 
     fn data_type(&self) -> &DataType {
@@ -427,7 +378,7 @@ pub trait ArrayGeneratorExt {
     fn with_random_nulls(self, null_probability: f64) -> Box<dyn ArrayGenerator>;
     /// Replaces the validity bitmap of generated arrays with the inverse of `nulls`, cycling if needed
     fn with_nulls(self, nulls: &[bool]) -> Box<dyn ArrayGenerator>;
-    /// Replaces the values of generated arrays with NaN values, cycling if needed
+    /// Replaces values with NaN where the cycling pattern is true, preserving existing nulls.
     ///
     /// Will have no effect if the data type is not a floating point data type
     fn with_nans(self, nans: &[bool]) -> Box<dyn ArrayGenerator>;
@@ -2825,8 +2776,8 @@ pub mod array {
     pub fn rand_time64(resolution: &TimeUnit) -> Box<dyn ArrayGenerator> {
         let start = 0_i64;
         let end: i64 = match resolution {
-            TimeUnit::Microsecond => 86_400_000,
-            TimeUnit::Nanosecond => 86_400_000_000,
+            TimeUnit::Microsecond => 86_400_000_000,
+            TimeUnit::Nanosecond => 86_400_000_000_000,
             _ => panic!(),
         };
 
@@ -3589,6 +3540,21 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::microseconds(TimeUnit::Microsecond, 86_400_000_000)]
+    #[case::nanoseconds(TimeUnit::Nanosecond, 86_400_000_000_000)]
+    fn test_rng_time64(#[case] unit: TimeUnit, #[case] day: i64) {
+        let data_type = DataType::Time64(unit);
+        let times = array::rand_type(&data_type)
+            .generate_default(RowCount(64))
+            .unwrap();
+        assert_eq!(times.data_type(), &data_type);
+        let ticks = arrow::compute::cast(&times, &DataType::Int64).unwrap();
+        let values = ticks.as_primitive::<Int64Type>().values();
+        assert!(values.iter().all(|&t| (0..day).contains(&t)));
+        assert!(values.iter().any(|&t| t >= day / 2));
+    }
+
     #[test]
     fn test_rng_list() {
         // Note: these tests are heavily dependent on the default seed.
@@ -3599,7 +3565,7 @@ mod tests {
         let arr = arr.as_list::<i32>();
         assert!(arr.iter().any(|l| l.unwrap().is_empty()));
         // Shouldn't generate any giant lists (don't kill performance in normal datagen)
-        assert!(arr.iter().any(|l| l.unwrap().len() < 11));
+        assert!((0..arr.len()).all(|i| arr.value_length(i) <= 10));
     }
 
     #[test]
@@ -3664,6 +3630,30 @@ mod tests {
         assert!((3..5).all(|idx| arr.is_valid(idx)));
         assert!(arr.is_null(5));
         assert!(arr.is_valid(6));
+    }
+
+    #[rstest]
+    #[case::float16(array::fill::<Float16Type>(half::f16::ONE))]
+    #[case::float32(array::fill::<Float32Type>(1.0))]
+    #[case::float64(array::fill::<Float64Type>(1.0))]
+    fn test_nans_preserve_nulls(#[case] generator: Box<dyn ArrayGenerator>) {
+        let data_type = generator.data_type().clone();
+        let mut generator = generator
+            .with_nulls(&[true, false, false])
+            .with_nans(&[true, false]);
+        for expected in [
+            [None, Some(false), Some(true)],
+            [None, Some(true), Some(false)],
+        ] {
+            let array = generator.generate_default(RowCount(3)).unwrap();
+            assert_eq!(array.data_type(), &data_type);
+            let floats = arrow::compute::cast(&array, &DataType::Float32).unwrap();
+            let actual = floats
+                .as_primitive::<Float32Type>()
+                .iter()
+                .map(|v| v.map(f32::is_nan));
+            assert_eq!(actual.collect::<Vec<_>>(), expected);
+        }
     }
 
     #[derive(Debug)]

@@ -8,6 +8,7 @@ pub mod arena_skiplist;
 mod btree;
 mod filter;
 mod fts;
+mod fts_memory;
 mod hnsw;
 mod pk;
 mod pk_key;
@@ -26,10 +27,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
+use datafusion::execution::memory_pool::MemoryReservation;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_index::scalar::InvertedIndexParams;
-use lance_index::scalar::inverted::DocumentGranularity;
+use lance_index::scalar::inverted::{DocumentGranularity, FtsSearchMemory, reserve_bytes};
 use lance_linalg::distance::DistanceType;
 use rayon::prelude::*;
 use tracing::instrument;
@@ -40,14 +42,18 @@ use pk::{OwnedPk, PkIndex};
 
 pub use btree::{BTreeMemIndex, BTreeMemIndexPlugin};
 pub(crate) use filter::{
-    IndexedFilter, MemIndexCatalog, evaluate as evaluate_index_filter, plan_filter,
+    IndexedFilter, MemIndexCatalog, OWN_KEY_INDEX, evaluate as evaluate_index_filter, plan_filter,
     plan_scoped_filter,
 };
 pub use fts::{FtsEntry, FtsMemIndex, FtsMemIndexPlugin, FtsParams, FtsQueryExpr, SearchOptions};
-pub(crate) use fts::{QueryLocalFtsIndex, QueryLocalFtsStats, search_cross_column};
+pub(crate) use fts::{
+    QueryLocalFtsIndex, QueryLocalFtsStats, ReservedEntries, search_cross_column_with_memory,
+};
+pub(crate) use fts_memory::TokenizerMemoryProfile;
 pub(crate) use hnsw::{DEFAULT_SEARCH_EF as HNSW_DEFAULT_SEARCH_EF, mem_wal_hnsw_default};
 pub use hnsw::{HnswMemIndex, HnswMemIndexPlugin, HnswParams};
 pub use pk_key::encode_pk_tuple;
+pub(crate) use pk_key::encoded_value_upper_bound;
 pub use plugin::{
     FlushContext, FlushOutcome, GenerationWrite, MemIndex, MemIndexBuildContext, MemIndexParams,
     MemIndexPlugin, MemIndexRegistry, MemIndexSpec, PrimaryKeyIndex, ResolveContext, ResolvedIndex,
@@ -367,6 +373,140 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Add a query-local full-text index (background maintenance disabled)
+    /// with an already-resolved traversal.
+    pub(crate) fn add_query_local_fts_with_resolved_field(
+        &mut self,
+        name: String,
+        field_id: i32,
+        column: String,
+        params: InvertedIndexParams,
+        resolved_field: crate::index::scalar::inverted::ResolvedFtsField,
+    ) -> Result<()> {
+        self.add_index(
+            name,
+            Arc::new(FtsMemIndex::try_with_resolved_field_and_maintenance(
+                field_id,
+                column,
+                params,
+                resolved_field,
+                false,
+            )?),
+        );
+        Ok(())
+    }
+
+    /// Insert a single batch serially into a query-local `IndexStore` while
+    /// pre-admitting FTS extraction, tokenization, posting publication, and
+    /// primary-key index growth against `memory`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_with_batch_position_and_memory(
+        &self,
+        batch: &RecordBatch,
+        row_offset: RowPosition,
+        batch_position: Option<usize>,
+        pk_columns: &[String],
+        memory: Option<&FtsSearchMemory>,
+        transient_res: Option<&MemoryReservation>,
+        retained_analyzer_bytes: usize,
+        stem_cache_charged: &mut BTreeMap<String, usize>,
+    ) -> Result<()> {
+        let Some(memory) = memory else {
+            return self.insert_with_batch_position(batch, row_offset, batch_position);
+        };
+        self.has_rows.store(true, Ordering::Release);
+        let track_overrides = self.should_track_pk_overrides();
+        let superseded_opt =
+            (track_overrides && self.superseded_log_is_complete()).then_some(&self.superseded_log);
+
+        let mut had_existing = false;
+        let mut exact_recorded = true;
+
+        // 1. Named indexes (serial, pre-admitted for FtsMemIndex).
+        for (name, index) in &self.indexes {
+            if let Some(fts) = (index.as_ref() as &dyn std::any::Any).downcast_ref::<FtsMemIndex>()
+            {
+                let per_index_stem = stem_cache_charged.entry(name.clone()).or_insert(0);
+                fts.insert_batch_with_memory(
+                    batch,
+                    row_offset,
+                    Some(memory),
+                    transient_res,
+                    per_index_stem,
+                )?;
+                continue;
+            }
+            if let Some(pk) = self.shared_pk_named(name).filter(|_| track_overrides) {
+                let pk_peak = self.estimate_pk_insert_peak_bytes(batch, row_offset, pk_columns)?;
+                let pk_scratch = memory.reservation();
+                reserve_bytes(Some(&pk_scratch), pk_peak)?;
+                let (seen, exact) = if let (Some(log), Some(btree)) = (
+                    superseded_opt,
+                    (index.as_ref() as &dyn std::any::Any).downcast_ref::<BTreeMemIndex>(),
+                ) {
+                    (
+                        btree.insert_and_record_superseded(batch, row_offset, log)?,
+                        true,
+                    )
+                } else {
+                    let seen = pk.insert_and_report_existing(batch, row_offset)?;
+                    (seen, !seen)
+                };
+                had_existing |= seen;
+                exact_recorded &= exact;
+                drop(pk_scratch);
+            } else {
+                index.insert(batch, row_offset)?;
+            }
+        }
+
+        let reconcile_transient = |res: &MemoryReservation| -> Result<()> {
+            let mut total_stem_cache = 0usize;
+            for &charged in stem_cache_charged.values() {
+                total_stem_cache = total_stem_cache.checked_add(charged).ok_or_else(|| {
+                    Error::invalid_input("MemWAL transient FTS stem cache size overflow")
+                })?;
+            }
+            let target = retained_analyzer_bytes
+                .checked_add(self.resident_bytes())
+                .and_then(|v| v.checked_add(total_stem_cache))
+                .ok_or_else(|| {
+                    Error::invalid_input("MemWAL transient FTS resident size overflow")
+                })?;
+            if target > res.size() {
+                reserve_bytes(Some(res), target - res.size())?;
+            } else if target < res.size() {
+                res.shrink(res.size() - target);
+            }
+            Ok(())
+        };
+
+        // 2. Owned PK index with peak pre-admission + resident reconciliation.
+        if let Some(pk) = self.pk_index.as_ref().and_then(PkIndex::owned) {
+            let pk_peak = self.estimate_pk_insert_peak_bytes(batch, row_offset, pk_columns)?;
+            let pk_scratch = memory.reservation();
+            reserve_bytes(Some(&pk_scratch), pk_peak)?;
+            let seen = pk.insert(batch, row_offset, track_overrides, superseded_opt)?;
+            had_existing |= seen;
+            // Reconcile retained analyzer dictionaries + resident bytes of the
+            // entire transient store + per-index stem caches BEFORE dropping
+            // pk_scratch so overlap is always covered.
+            if let Some(res) = transient_res {
+                reconcile_transient(res)?;
+            }
+            drop(pk_scratch);
+        } else if let Some(res) = transient_res {
+            reconcile_transient(res)?;
+        }
+
+        // Set before the indexed count advances, matching `index_rows`.
+        self.mark_pk_overrides(had_existing, exact_recorded);
+        if let Some(position) = batch_position {
+            self.advance_indexed_count(position + 1);
+        }
+        Ok(())
+    }
+
     /// Insert a batch into every index.
     pub fn insert(&self, batch: &RecordBatch, row_offset: RowPosition) -> Result<()> {
         self.insert_with_batch_position(batch, row_offset, None)
@@ -554,6 +694,41 @@ impl IndexStore {
     /// How many named indexes the store holds.
     pub fn len(&self) -> usize {
         self.indexes.len()
+    }
+
+    /// Estimate the worst-case peak additional bytes required to index `batch`
+    /// into this store's primary-key BTree index + [`SupersededLog`], starting
+    /// at physical row offset `total_rows_before`.
+    ///
+    /// Used by external-budget `PrimaryKeyOnly` read-only recovery to admit PK
+    /// key encoding, arena chunk growth, and `SupersededLog` growth BEFORE
+    /// calling [`Self::insert_batches`].
+    pub(crate) fn estimate_pk_insert_peak_bytes(
+        &self,
+        batch: &RecordBatch,
+        total_rows_before: u64,
+        pk_columns: &[String],
+    ) -> Result<usize> {
+        let rows = batch.num_rows();
+        if rows == 0 || pk_columns.is_empty() || self.pk_index.is_none() {
+            return Ok(0);
+        }
+        let existing_pk_bytes = self
+            .pk_index
+            .as_ref()
+            .and_then(PkIndex::owned)
+            .map_or(0, |pk| pk.btree().resident_bytes());
+        let key_mem = pk_key::estimate_pk_batch_key_bytes(batch, pk_columns)?;
+        let arena_growth = arena_skiplist::estimate_arena_growth_bytes(existing_pk_bytes, rows);
+        let superseded_growth = self
+            .superseded_log
+            .estimate_growth_bytes(total_rows_before, rows);
+        let phase_b = key_mem
+            .insert_transient
+            .saturating_add(key_mem.retained_keys)
+            .saturating_add(arena_growth)
+            .saturating_add(superseded_growth);
+        Ok(key_mem.encode_peak.max(phase_b))
     }
 
     /// Heap bytes held by every index. Not part of `MemTable::row_bytes`; add

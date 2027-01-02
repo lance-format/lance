@@ -2682,8 +2682,11 @@ impl InvertedIndex {
 
     /// Prewarm postings and, optionally, positions into the index cache.
     ///
-    /// Modern posting groups default to a 32 KiB logical row-buffer budget.
-    /// `LANCE_FTS_POSTING_GROUP_MAX_BYTES` overrides that budget; an oversized
+    /// Modern posting groups default to adaptive expected-in-memory sizing with
+    /// a 32 KiB retained budget (and a bounded logical source cap), packing
+    /// rare canonical `df = 1` singletons tightly while preserving common-token
+    /// group bounds. Setting `LANCE_FTS_POSTING_GROUP_MAX_BYTES` explicitly
+    /// overrides this with a strict logical row-buffer budget; an oversized
     /// posting remains a singleton. Positions and cache serialization overhead
     /// are excluded. Group boundaries are cached alongside postings, so source
     /// index files do not change and existing indices need no rebuild.

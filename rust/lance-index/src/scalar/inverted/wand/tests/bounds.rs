@@ -255,3 +255,115 @@ fn score_sum_rejection_matches_rounded_bound_for_random_inputs() {
         assert_score_sum_rejection_matches_rounded_bound(partial, remaining, floor, factor);
     }
 }
+
+#[test]
+fn partial_score_limit_matches_predicate_both_modes() {
+    use super::super::bounds::partial_score_limit;
+
+    let mut seed = 0x517C_C1B7_2722_0A95_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut checked = 0usize;
+    for mode in [
+        CompetitiveFloorMode::Exclusive,
+        CompetitiveFloorMode::Inclusive,
+    ] {
+        for case in 0..1_500 {
+            let floor = if case % 7 == 0 {
+                f32::from_bits((next() as u32) & 0x7F7F_FFFF)
+            } else {
+                (next() % 10_000) as f32 / 37.0 + 1e-6
+            };
+            let remaining = if case % 5 == 0 {
+                f64::from(f32::from_bits((next() as u32) & 0x7F7F_FFFF))
+            } else {
+                (next() % 10_000) as f64 / 41.0
+            };
+            let num_lists = 2 + (next() % 6) as usize;
+            let factor = score_sum_upper_bound_factor(num_lists);
+            let limit = partial_score_limit(remaining, floor, factor, mode);
+            let mut probes = vec![
+                0.0_f32,
+                f32::MIN_POSITIVE,
+                floor,
+                f32::MAX,
+                f32::MIN,
+                ((f64::from(floor) / factor) - remaining) as f32,
+            ];
+            if let Some(limit) = limit {
+                let mut up = limit;
+                let mut down = limit;
+                for _ in 0..4 {
+                    probes.push(up);
+                    probes.push(down);
+                    up = next_up_f32(up);
+                    down = next_down_f32(down);
+                }
+            }
+            for score in probes {
+                let expected = score_sum_cannot_compete(score, remaining, floor, factor, mode);
+                let actual = limit.is_some_and(|limit| score <= limit);
+                assert_eq!(
+                    expected, actual,
+                    "mode={mode:?} score={score:?} limit={limit:?} floor={floor:?} remaining={remaining:?}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 30_000);
+}
+
+#[test]
+fn unboosted_exclusive_floor_boost_0_8_collision_and_multi_boost() {
+    use crate::scalar::inverted::query::normalize_fts_score;
+    use crate::scalar::inverted::wand::collector::{unboosted_exclusive_floor, unboosted_floor};
+
+    // Explicit `boost = 0.8` raw collision: both 0x403fba10 and 0x403fba11
+    // multiply by 0.8 to 0x401961a7.
+    let raw_lo = f32::from_bits(0x403f_ba10);
+    let raw_hi = f32::from_bits(0x403f_ba11);
+    let boost = 0.8_f32;
+    let boosted = normalize_fts_score(raw_lo * boost);
+    assert_eq!(boosted.to_bits(), 0x4019_61a7);
+    assert_eq!(normalize_fts_score(raw_hi * boost).to_bits(), 0x4019_61a7);
+
+    let excl = unboosted_exclusive_floor(boosted, boost);
+    let incl = unboosted_floor(boosted, boost);
+    assert!(
+        excl >= raw_hi,
+        "exclusive floor ({excl:?}) must cover highest colliding raw ({raw_hi:?})"
+    );
+    assert!(
+        incl < raw_lo,
+        "conservative shared floor ({incl:?}) must stay strictly below lowest colliding raw ({raw_lo:?})"
+    );
+    assert!(normalize_fts_score(excl * boost) <= boosted);
+    assert!(normalize_fts_score(next_up_f32(excl) * boost) > boosted);
+
+    for boost in [0.5_f32, 0.8, 1.0, 1.3, 2.0] {
+        for kth in [0.001_f32, 0.25, 1.0, 2.396_585_2, 10.0, 1234.5] {
+            let excl = unboosted_exclusive_floor(kth, boost);
+            let incl = unboosted_floor(kth, boost);
+            assert!(
+                normalize_fts_score(excl * boost) <= kth,
+                "boost={boost} kth={kth} excl={excl}"
+            );
+            let next = next_up_f32(excl);
+            if next.is_finite() && (next * boost).is_finite() {
+                assert!(
+                    normalize_fts_score(next * boost) > kth,
+                    "boost={boost} kth={kth} excl={excl} next={next}"
+                );
+            }
+            assert!(
+                incl <= excl,
+                "shared floor ({incl}) must never exceed exclusive floor ({excl}) for boost={boost} kth={kth}"
+            );
+        }
+    }
+}

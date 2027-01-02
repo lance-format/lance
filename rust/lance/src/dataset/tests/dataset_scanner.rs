@@ -576,7 +576,7 @@ async fn test_vector_filter_fts_search() {
         .full_text_search(FullTextSearchQuery::new("text".to_string()))
         .unwrap()
         .prefilter(true)
-        .filter_query(QueryFilter::Vector(case1_vector_query))
+        .filter_query(QueryFilter::Vector(case1_vector_query.clone()))
         .unwrap()
         .try_into_stream()
         .await
@@ -616,7 +616,7 @@ async fn test_vector_filter_fts_search() {
         )))
         .unwrap()
         .prefilter(true)
-        .filter_query(QueryFilter::Vector(vector_query.clone()))
+        .filter_query(QueryFilter::Vector(case1_vector_query.clone()))
         .unwrap()
         .try_into_stream()
         .await
@@ -624,7 +624,7 @@ async fn test_vector_filter_fts_search() {
     check_results(
         stream,
         schema.try_with_column(SCORE_FIELD.clone()).unwrap().into(),
-        &[299, 300],
+        &[300, 299],
     )
     .await;
 
@@ -703,7 +703,7 @@ async fn test_vector_filter_fts_search() {
         .full_text_search(phrase_query.clone())
         .unwrap()
         .prefilter(true)
-        .filter_query(QueryFilter::Vector(vector_query.clone()))
+        .filter_query(QueryFilter::Vector(case1_vector_query))
         .unwrap()
         .limit(Some(2), None)
         .unwrap()
@@ -713,7 +713,7 @@ async fn test_vector_filter_fts_search() {
     check_results(
         stream,
         schema.try_with_column(SCORE_FIELD.clone()).unwrap().into(),
-        &[299, 300],
+        &[300, 299],
     )
     .await;
 

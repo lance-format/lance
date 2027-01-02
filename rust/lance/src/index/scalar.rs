@@ -13,7 +13,7 @@ pub(crate) mod inverted;
 pub(crate) mod json;
 pub(crate) mod label_list;
 pub(crate) mod list_element;
-pub(in crate::index) mod merge;
+pub(crate) mod merge;
 pub(crate) mod minhash_lsh;
 pub(crate) mod ngram;
 pub(crate) mod segment_merge;
@@ -29,6 +29,7 @@ pub use inverted::{
 
 pub use crate::index::scalar_logical::{LogicalScalarIndex, load_named_scalar_segments};
 
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use uuid::Uuid;
@@ -47,6 +48,7 @@ use crate::{
 };
 use arrow_schema::DataType;
 use datafusion::common::Column;
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, PeakRecordingPool};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -59,7 +61,7 @@ use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_byt
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::utils::tracing::{IO_TYPE_OPEN_SCALAR, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
-use lance_datafusion::exec::LanceExecutionOptions;
+use lance_datafusion::exec::{LanceExecutionOptions, resolve_scalar_pool_bytes};
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::pb::{
@@ -174,6 +176,8 @@ tokio::task_local! {
     pub(crate) static TEST_TRAINING_IO_BUFFER_SIZE: u64;
     /// Overrides the cgroup memory limit for constrained training tests without mutating env vars.
     pub(crate) static TEST_TRAINING_MEMORY_LIMIT: u64;
+    /// Records `(peak_reserved, final_reserved)` from the per-build scalar pool in tests.
+    pub(crate) static TEST_SCALAR_BUILD_POOL_OBS: Arc<std::sync::Mutex<Vec<(usize, usize)>>>;
 }
 
 /// Which rows [`scan_training_data`] reads.
@@ -185,12 +189,12 @@ pub(crate) enum TrainingRows {
 }
 
 /// The fragments with these ids, in id order, erroring on an unknown id.
-fn fragments_by_id(dataset: &Dataset, ids: Vec<u32>) -> Result<Vec<Fragment>> {
-    let ids: Vec<u32> = ids.into_iter().sorted().dedup().collect();
+async fn fragments_by_id(dataset: &Dataset, ids: Vec<u32>) -> Result<Vec<Fragment>> {
+    let ids: Vec<u64> = ids.into_iter().sorted().dedup().map(u64::from).collect();
     ids.iter()
-        .zip(dataset.get_frags_from_ordered_ids(&ids))
+        .zip(dataset.load_fragments(&ids).await?)
         .map(|(id, fragment)| {
-            fragment.map(|f| f.metadata().clone()).ok_or_else(|| {
+            fragment.map(Cow::into_owned).ok_or_else(|| {
                 Error::invalid_input_source(format!("No fragment with id {}", id).into())
             })
         })
@@ -208,6 +212,53 @@ pub(crate) struct TrainingScanOptions {
     fragment_readahead: Option<usize>,
     /// I/O buffer budget in bytes for the training scan.
     io_buffer_size: Option<u64>,
+    /// Optional per-build memory pool shared across scan, sort, and index builder.
+    pub(in crate::index) memory_pool: Option<Arc<dyn MemoryPool>>,
+}
+
+/// Construct a single per-build/per-merge [`PeakRecordingPool`] using the
+/// canonical shared policy so every stage of a scalar index build or merge
+/// shares one memory budget and reports one whole-build peak.
+pub(in crate::index) fn new_scalar_build_memory_pool() -> Arc<PeakRecordingPool> {
+    #[cfg(test)]
+    let memory_limit_override = TEST_TRAINING_MEMORY_LIMIT.try_with(|limit| *limit).ok();
+    #[cfg(not(test))]
+    let memory_limit_override = None;
+    lance_datafusion::exec::new_scalar_build_memory_pool(memory_limit_override)
+}
+
+pub(in crate::index) fn record_scalar_build_pool_completion(
+    stage: &str,
+    column: &str,
+    index_type: &str,
+    build_pool: &PeakRecordingPool,
+) {
+    let peak_reserved_bytes = build_pool.peak_reserved();
+    let leaked_reserved_bytes = build_pool.reserved();
+    #[cfg(test)]
+    let _ = TEST_SCALAR_BUILD_POOL_OBS.try_with(|obs| {
+        obs.lock()
+            .unwrap()
+            .push((peak_reserved_bytes, leaked_reserved_bytes));
+    });
+    log::debug!(
+        "Completed scalar index {stage} on column '{column}' (type={index_type}): \
+         peak_reserved_bytes={peak_reserved_bytes}, leaked_reserved_bytes={leaked_reserved_bytes}"
+    );
+    debug_assert_eq!(
+        leaked_reserved_bytes, 0,
+        "scalar index {stage} on column '{column}' (type={index_type}) leaked \
+         {leaked_reserved_bytes} reserved bytes"
+    );
+}
+
+impl TrainingScanOptions {
+    pub(crate) fn with_expected_rows(expected_rows: u64) -> Self {
+        Self {
+            expected_rows: Some(expected_rows),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -242,24 +293,8 @@ fn resolve_value_sorted_training_bounds(
     }
 
     const AUTOMATIC_BATCH_TARGET_BYTES: u64 = 16 << 20;
-    let is_constrained = memory_limit
-        .and_then(|l| constrained_cgroup_limit_bytes(Some(l)))
-        .is_some();
-    let mem_pool_size = match (memory_limit, explicit_pool_override) {
-        (Some(limit), None) => {
-            // Under constrained cgroups (< 2 GiB), cap the sort pool at limit / 5
-            // (~51.2 MiB at 256 MiB) so single and multi-run 12 MiB keys fit cleanly
-            // under ByteBoundedSortExec while keeping total RSS bounded. Larger
-            // production pods (>= 2 GiB) keep limit / 4 headroom.
-            let pool_cap = if is_constrained {
-                (limit / 5).max(1)
-            } else {
-                (limit / 4).max(1)
-            };
-            Some(default_pool_size.min(pool_cap))
-        }
-        _ => None,
-    };
+    let mem_pool_size =
+        resolve_scalar_pool_bytes(memory_limit, explicit_pool_override, default_pool_size);
     let effective_pool = explicit_pool_override
         .or(mem_pool_size)
         .unwrap_or(default_pool_size);
@@ -432,14 +467,26 @@ pub(crate) async fn scan_training_data(
         scan.io_buffer_size(io_buffer_size);
     }
 
+    // Always apply pool sizing for all scalar builds (including
+    // `TrainingOrdering::None`, such as JSON/LabelList/ListElement wrappers
+    // whose downstream sort/inference/builders share the pool).
+    if let Some(pool_bytes) = options
+        .memory_pool
+        .as_ref()
+        .and_then(|pool| match pool.memory_limit() {
+            MemoryLimit::Finite(limit) => Some(limit as u64),
+            _ => None,
+        })
+        .or(bounds.mem_pool_size)
+    {
+        exec_options.mem_pool_size = Some(pool_bytes);
+    }
+
     // Note: we don't need to sort for TrainingOrdering::Addresses because
     // Lance will return data in the order of the row_address by default.
     if TrainingOrdering::Values == criteria.ordering {
         scan.order_by_for_index_training(ColumnOrdering::asc_nulls_first(column.to_string()))?;
 
-        if let Some(pool_bytes) = bounds.mem_pool_size {
-            exec_options.mem_pool_size = Some(pool_bytes);
-        }
         if let Some(batch_size) = bounds.sort_batch_size {
             exec_options.batch_size = Some(batch_size);
         }
@@ -480,13 +527,20 @@ pub(crate) async fn scan_training_data(
         }
         Some(TrainingRows::RowAddrs(rows)) => {
             let ids = rows.iter().map(|(id, _)| *id).collect();
-            scan.with_fragments(fragments_by_id(dataset, ids)?)
+            scan.with_fragments(fragments_by_id(dataset, ids).await?)
                 .with_physical_row_addr_prefilter(rows);
         }
         None => {}
     }
 
-    let batches = scan.try_into_dfstream(exec_options).await?;
+    let batches = if let Some(memory_pool) = options.memory_pool {
+        let task_ctx =
+            lance_datafusion::exec::new_session_task_context_with_pool(&exec_options, memory_pool)?;
+        scan.try_into_dfstream_with_context(exec_options, task_ctx)
+            .await?
+    } else {
+        scan.try_into_dfstream(exec_options).await?
+    };
 
     let schema = batches.schema();
     let mut rows_processed = 0;
@@ -541,10 +595,9 @@ pub(crate) async fn load_training_data(
     if train {
         // Use the training request to scan data with fragment filtering
         if let Some(ref fragment_ids) = training_request.fragment_ids {
-            let selection = Some(TrainingRows::Fragments(fragments_by_id(
-                dataset,
-                fragment_ids.clone(),
-            )?));
+            let selection = Some(TrainingRows::Fragments(
+                fragments_by_id(dataset, fragment_ids.clone()).await?,
+            ));
             scan_training_data(dataset, column, criteria, selection, options).await
         } else {
             scan_training_data(dataset, column, criteria, selection, options).await
@@ -1000,6 +1053,9 @@ pub(super) async fn build_scalar_index(
     // at, which in turn names its document identity column -- the relabeling
     // below covers the types whose version is a single fixed constant.
     training_request.set_stable_row_ids(dataset.manifest.uses_stable_row_ids());
+    let build_pool = new_scalar_build_memory_pool();
+    let dyn_build_pool: Arc<dyn MemoryPool> = Arc::clone(&build_pool) as Arc<dyn MemoryPool>;
+    training_request.set_memory_pool(Arc::clone(&dyn_build_pool));
 
     // A zone map trained from the table reuses the write seeds its fragments
     // already carry and scans only the fragments without one. A caller that
@@ -1074,7 +1130,10 @@ pub(super) async fn build_scalar_index(
                 None,
                 train,
                 fragment_ids.clone(),
-                TrainingScanOptions::default(),
+                TrainingScanOptions {
+                    memory_pool: Some(Arc::clone(&dyn_build_pool)),
+                    ..Default::default()
+                },
             )
             .await?
         }
@@ -1090,6 +1149,7 @@ pub(super) async fn build_scalar_index(
             progress,
         )
         .await?;
+    record_scalar_build_pool_completion("build", column, &params.index_type, build_pool.as_ref());
 
     // A list-element index names its keys; record which fields they are, so
     // the index follows them through renames.
@@ -1682,26 +1742,51 @@ pub(crate) fn fragment_pruning_has_file_size(index: &IndexMetadata) -> bool {
     })
 }
 
-pub(crate) async fn open_scalar_index_for_pruning(
-    dataset: &Dataset,
-    column: &str,
-    index: &IndexMetadata,
-    stored: &[IndexMetadata],
-    plan: Option<&SegmentRemappingPlan>,
-    shared: Option<&IndexReadSchedulers>,
-) -> Result<Arc<dyn ScalarIndex>> {
-    let (opened, _) = open_scalar_index_for_pruning_admitted(
+/// Open a query-visible segment from a verified listing, reusing the stored
+/// snapshot metadata to resolve fragment-reuse translation.
+pub(crate) fn open_scalar_index_from_metadata<'a>(
+    dataset: &'a Dataset,
+    column: &'a str,
+    index: &'a IndexMetadata,
+    stored: &'a [IndexMetadata],
+    plan: Option<&'a SegmentRemappingPlan>,
+    shared: Option<&'a IndexReadSchedulers>,
+    metrics: &'a dyn MetricsCollector,
+) -> futures::future::BoxFuture<'a, Result<Arc<dyn ScalarIndex>>> {
+    Box::pin(async move {
+        let (opened, _) = open_scalar_index_from_metadata_admitted(
+            dataset,
+            column,
+            index,
+            stored,
+            plan,
+            shared,
+            metrics,
+            || async {},
+            |_, _| {},
+        )
+        .await?;
+        Ok(opened)
+    })
+}
+
+pub(crate) fn open_scalar_index_for_pruning<'a>(
+    dataset: &'a Dataset,
+    column: &'a str,
+    index: &'a IndexMetadata,
+    stored: &'a [IndexMetadata],
+    plan: Option<&'a SegmentRemappingPlan>,
+    shared: Option<&'a IndexReadSchedulers>,
+) -> futures::future::BoxFuture<'a, Result<Arc<dyn ScalarIndex>>> {
+    open_scalar_index_from_metadata(
         dataset,
         column,
         index,
         stored,
         plan,
         shared,
-        || async {},
-        |_, _| {},
+        &NoOpMetricsCollector,
     )
-    .await?;
-    Ok(opened)
 }
 
 async fn try_warm_cached_scalar_index(
@@ -1733,19 +1818,20 @@ async fn try_warm_cached_scalar_index(
     ))
 }
 
-/// Like [`open_scalar_index_for_pruning`], but gates cold cache misses with
+/// Like [`open_scalar_index_from_metadata`], but gates cold cache misses with
 /// `admit_cold_load` and passes the decoded index to `on_cold_loaded` before
 /// returning the guard alongside the opened handle so callers can hold the
 /// admission until the handle is dropped. Warm `LanceCache` hits bypass
 /// `admit_cold_load` and return `None` for the guard.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_scalar_index_for_pruning_admitted<G, F, Fut, R>(
+pub(crate) async fn open_scalar_index_from_metadata_admitted<G, F, Fut, R>(
     dataset: &Dataset,
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
     plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
+    metrics: &dyn MetricsCollector,
     admit_cold_load: F,
     on_cold_loaded: R,
 ) -> Result<(Arc<dyn ScalarIndex>, Option<G>)>
@@ -1755,7 +1841,6 @@ where
     Fut: std::future::Future<Output = G> + Send,
     R: Fn(&mut G, &dyn ScalarIndex) + Send + Sync,
 {
-    let metrics = &NoOpMetricsCollector;
     let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
         dataset,
         index,
@@ -2152,6 +2237,7 @@ pub struct AdmittedFtsSnapshot<'a> {
     dataset: &'a Dataset,
     memory: Arc<FtsSearchMemory>,
     indices: lance_table_runtime::AdmittedIndexSection,
+    live_fragments: Cow<'a, roaring::RoaringBitmap>,
 }
 
 /// The complete selected segment roster for one column of a pinned snapshot.
@@ -2250,7 +2336,8 @@ impl<'a> AdmittedFtsSnapshot<'a> {
     pub async fn open(dataset: &'a Dataset, memory: Arc<FtsSearchMemory>) -> Result<Self> {
         if dataset.staged_indices.is_some()
             || dataset
-                .fragments()
+                .load_all_fragments()
+                .await?
                 .iter()
                 .any(|fragment| fragment.deletion_file.is_some() || !fragment.overlays.is_empty())
         {
@@ -2258,6 +2345,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
                 "admitted FTS requires committed coverage without overlays or deletions",
             ));
         }
+        let live_fragments = dataset.load_fragment_bitmap().await?;
         let snapshot = dataset.manifest();
         let location = dataset.manifest_location();
         if location.version != snapshot.version {
@@ -2280,6 +2368,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             dataset,
             memory,
             indices: section,
+            live_fragments,
         })
     }
 
@@ -2313,7 +2402,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             0,
             Some(self.memory.as_ref()),
         )?;
-        for frag_id in self.dataset.fragment_bitmap().iter() {
+        for frag_id in self.live_fragments.iter() {
             let covered = column.segments.iter().any(|segment| {
                 segment
                     .fragment_bitmap
@@ -2386,7 +2475,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             self.validate_complete_coverage(&segments)?;
         } else {
             let covered = self.validate_disjoint_coverage(&segments)?;
-            if covered < self.dataset.fragment_bitmap().len() {
+            if covered < self.live_fragments.len() {
                 let top_scalar = self
                     .dataset
                     .schema()
@@ -2420,7 +2509,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
     /// column before starting corpus statistics. With disjoint subsets, the
     /// total cardinality proves coverage without allocating a bitmap union.
     pub fn validate_complete_coverage(&self, segments: &[IndexMetadata]) -> Result<()> {
-        if self.validate_disjoint_coverage(segments)? != self.dataset.fragment_bitmap().len() {
+        if self.validate_disjoint_coverage(segments)? != self.live_fragments.len() {
             return Err(Error::backpressure(
                 "admitted FTS requires indexed coverage for every pinned fragment",
             ));
@@ -2429,7 +2518,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
     }
 
     fn validate_disjoint_coverage(&self, segments: &[IndexMetadata]) -> Result<u64> {
-        let live = self.dataset.fragment_bitmap();
+        let live = &self.live_fragments;
         let mut covered = 0_u64;
         for (ordinal, segment) in segments.iter().enumerate() {
             let bitmap = segment.fragment_bitmap.as_ref().ok_or_else(|| {
@@ -2497,9 +2586,8 @@ impl<'a> AdmittedFtsSnapshot<'a> {
         let coverage = stored.fragment_bitmap.as_ref();
         if stored.uuid != uuid
             || coverage != Some(expected_coverage)
-            || coverage.is_none_or(|bitmap| {
-                bitmap.is_empty() || !bitmap.is_subset(dataset.fragment_bitmap())
-            })
+            || coverage
+                .is_none_or(|bitmap| bitmap.is_empty() || !bitmap.is_subset(&self.live_fragments))
         {
             return Err(Error::backpressure(
                 "admitted FTS requires committed coverage without overlays, deletions or remapping",
@@ -3581,7 +3669,9 @@ mod tests {
         source.fragment_bitmap = Some([0].into_iter().collect());
         let rescan = [1].into_iter().collect::<roaring::RoaringBitmap>();
         let refresh =
-            merge::RefreshScope::from_segments(&dataset, &[&source], None, rescan.clone()).unwrap();
+            merge::RefreshScope::from_segments(&dataset, &[&source], None, rescan.clone())
+                .await
+                .unwrap();
         assert_eq!(refresh.affected_fragments(), rescan);
     }
 
@@ -5756,13 +5846,14 @@ mod tests {
             // 3. ZoneMap pruning open hits warm fast path, bypasses cold admission, and returns guard=None.
             let cold_admits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let admit_count = cold_admits.clone();
-            let (z1, g1) = open_scalar_index_for_pruning_admitted(
+            let (z1, g1) = open_scalar_index_from_metadata_admitted(
                 &ds,
                 "id",
                 zm_meta,
                 indices.as_ref(),
                 None,
                 None,
+                &NoOpMetricsCollector,
                 || {
                     let admit_count = admit_count.clone();
                     async move {
@@ -5778,13 +5869,14 @@ mod tests {
             assert_eq!(cold_admits.load(std::sync::atomic::Ordering::Relaxed), 1);
 
             let admit_count = cold_admits.clone();
-            let (z2, g2) = open_scalar_index_for_pruning_admitted(
+            let (z2, g2) = open_scalar_index_from_metadata_admitted(
                 &ds,
                 "id",
                 zm_meta,
                 indices.as_ref(),
                 None,
                 None,
+                &NoOpMetricsCollector,
                 || {
                     let admit_count = admit_count.clone();
                     async move {
@@ -6204,6 +6296,162 @@ mod tests {
                 !Arc::ptr_eq(&bf1, &bf2),
                 "BloomFilterIndex must continue rebinding per request"
             );
+        }
+
+        #[tokio::test]
+        async fn test_scalar_build_and_merge_share_single_peak_recording_pool_with_zero_leaks() {
+            use arrow_array::{
+                RecordBatch, RecordBatchIterator, StringArray,
+                builder::{ListBuilder, StringBuilder},
+            };
+            use lance_arrow::json::{JsonArray, json_field};
+            use lance_index::optimize::OptimizeOptions;
+            use lance_index::scalar::json::JsonIndexParameters;
+
+            let obs = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+            let make_batch = |start: i32, count: i32| {
+                let mut labels = ListBuilder::new(StringBuilder::new());
+                let mut jsons = Vec::with_capacity(count as usize);
+                let mut strs = Vec::with_capacity(count as usize);
+                let mut cats = Vec::with_capacity(count as usize);
+                for i in start..(start + count) {
+                    strs.push(format!("key_{i:06}"));
+                    cats.push(format!("cat_{}", i % 16));
+                    labels.values().append_value(format!("lbl_{}", i % 12));
+                    labels.append(true);
+                    jsons.push(format!(r#"{{"score":{i}}}"#));
+                }
+                let json_arr =
+                    JsonArray::try_from_iter(jsons.iter().map(|s| Some(s.as_str()))).unwrap();
+                let schema = Arc::new(ArrowSchema::new(vec![
+                    ArrowField::new("k", DataType::Utf8, false),
+                    ArrowField::new("cat", DataType::Utf8, false),
+                    ArrowField::new(
+                        "tags",
+                        DataType::List(Arc::new(ArrowField::new("item", DataType::Utf8, true))),
+                        true,
+                    ),
+                    json_field("doc", true),
+                ]));
+                RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(StringArray::from(strs)),
+                        Arc::new(StringArray::from(cats)),
+                        Arc::new(labels.finish()),
+                        Arc::new(json_arr.into_inner()),
+                    ],
+                )
+                .unwrap()
+            };
+
+            let batch1 = make_batch(0, 512);
+            let schema = batch1.schema();
+            let mut ds = Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch1)], schema.clone()),
+                "memory://scalar_shared_memory_pool_e2e",
+                None,
+            )
+            .await
+            .unwrap();
+
+            TEST_TRAINING_MEMORY_LIMIT
+                .scope(128 << 20, async {
+                    TEST_SCALAR_BUILD_POOL_OBS
+                        .scope(Arc::clone(&obs), async {
+                            ds.create_index(
+                                &["k"],
+                                IndexType::BTree,
+                                Some("k_btree".into()),
+                                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                                true,
+                            )
+                            .await
+                            .unwrap();
+                            ds.create_index(
+                                &["cat"],
+                                IndexType::Bitmap,
+                                Some("cat_bitmap".into()),
+                                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                                true,
+                            )
+                            .await
+                            .unwrap();
+                            ds.create_index(
+                                &["tags"],
+                                IndexType::LabelList,
+                                Some("tags_ll".into()),
+                                &ScalarIndexParams::for_builtin(BuiltinIndexType::LabelList),
+                                true,
+                            )
+                            .await
+                            .unwrap();
+                            let json_params: ScalarIndexParams = JsonIndexParameters::new(
+                                "score",
+                                ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                            )
+                            .into();
+                            ds.create_index(
+                                &["doc"],
+                                IndexType::Scalar,
+                                Some("doc_json".into()),
+                                &json_params,
+                                true,
+                            )
+                            .await
+                            .unwrap();
+
+                            // Append a second fragment and run optimize_indices (delta + merge)
+                            // to exercise RowMergePlan::execute across all four scalar families.
+                            let batch2 = make_batch(512, 512);
+                            ds.append(
+                                RecordBatchIterator::new(vec![Ok(batch2)], schema.clone()),
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                            ds.optimize_indices(&OptimizeOptions::merge(1))
+                                .await
+                                .unwrap();
+                        })
+                        .await;
+                })
+                .await;
+
+            let observations = obs.lock().unwrap().clone();
+            assert!(
+                observations.len() >= 8,
+                "expected build + merge pool observations across all 4 scalar families, got {}",
+                observations.len()
+            );
+            for (i, (peak, leaked)) in observations.iter().enumerate() {
+                assert!(
+                    *peak > 0,
+                    "observation {i} recorded peak_reserved == 0 (pool not threaded)"
+                );
+                assert_eq!(
+                    *leaked, 0,
+                    "observation {i} leaked {leaked} reserved bytes after completion"
+                );
+            }
+
+            // Query parity across all four indices post-merge.
+            let btree_rows = ds
+                .scan()
+                .filter("k = 'key_000777'")
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(btree_rows.num_rows(), 1);
+            let bitmap_rows = ds
+                .scan()
+                .filter("cat = 'cat_3'")
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(bitmap_rows.num_rows(), 64);
         }
     }
 }

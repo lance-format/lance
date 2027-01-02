@@ -363,7 +363,10 @@ pub(super) fn build_engine_fts_query(
             phrase = phrase.with_column(Some(column.clone()));
         }
         if let Some(slop) = p.slop {
-            phrase = phrase.with_slop(slop as u32);
+            let slop = u32::try_from(slop).map_err(|_| NamespaceError::InvalidInput {
+                message: format!("slop must be non-negative, got {slop}"),
+            })?;
+            phrase = phrase.with_slop(slop);
         }
         Ok(FtsQuery::Phrase(phrase))
     } else if let Some(ref mm) = query.multi_match {
@@ -413,10 +416,17 @@ fn build_engine_match_query(
         match_query = match_query.with_boost(boost);
     }
     if let Some(fuzziness) = m.fuzziness {
-        match_query = match_query.with_fuzziness(Some(fuzziness as u32));
+        let fuzziness = u32::try_from(fuzziness).map_err(|_| NamespaceError::InvalidInput {
+            message: format!("fuzziness must be non-negative, got {fuzziness}"),
+        })?;
+        match_query = match_query.with_fuzziness(Some(fuzziness));
     }
     if let Some(max_expansions) = m.max_expansions {
-        match_query = match_query.with_max_expansions(max_expansions as usize);
+        let max_expansions =
+            usize::try_from(max_expansions).map_err(|_| NamespaceError::InvalidInput {
+                message: format!("max_expansions must be non-negative, got {max_expansions}"),
+            })?;
+        match_query = match_query.with_max_expansions(max_expansions);
     }
     if let Some(ref operator) = m.operator {
         let op =
@@ -426,7 +436,11 @@ fn build_engine_match_query(
         match_query = match_query.with_operator(op);
     }
     if let Some(prefix_length) = m.prefix_length {
-        match_query = match_query.with_prefix_length(prefix_length as u32);
+        let prefix_length =
+            u32::try_from(prefix_length).map_err(|_| NamespaceError::InvalidInput {
+                message: format!("prefix_length must be non-negative, got {prefix_length}"),
+            })?;
+        match_query = match_query.with_prefix_length(prefix_length);
     }
     Ok(match_query)
 }

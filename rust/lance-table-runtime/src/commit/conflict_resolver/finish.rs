@@ -4,6 +4,20 @@
 use super::*;
 use crate::io::deletion::{inline_deletions_max_bytes, revives_rows};
 
+/// Exact metadata identity check normalized to manifest-persisted timestamp
+/// precision (milliseconds), while retaining exact `fragment_bitmap` and all
+/// other metadata comparisons.
+fn index_metadata_unchanged_at_manifest_precision(
+    before: &IndexMetadata,
+    after: &IndexMetadata,
+) -> bool {
+    let same_created_at = before.created_at.map(|t| t.timestamp_millis())
+        == after.created_at.map(|t| t.timestamp_millis());
+    let mut normalized = before.clone();
+    normalized.created_at = after.created_at;
+    same_created_at && &normalized == after
+}
+
 impl<'a> TransactionRebase<'a> {
     /// Finish the rebase, writing merged deletion vectors when required.
     pub async fn finish(self, dataset: &Table) -> Result<Transaction> {
@@ -42,10 +56,12 @@ impl<'a> TransactionRebase<'a> {
         index_hook: Option<&dyn CommitIndexHook>,
     ) -> Result<(Transaction, Option<Arc<TaggedRewriteAssembly>>, Option<u64>)> {
         if matches!(&self.transaction.operation, Operation::Rewrite { .. }) {
-            let (transaction, assembly) = self.finish_rewrite(dataset, index_hook).await?;
+            let (transaction, assembly) =
+                Box::pin(self.finish_rewrite(dataset, index_hook)).await?;
             return Ok((transaction, assembly, None));
         }
-        let (transaction, newly_deleted_rows) = self.finish_other(dataset, index_hook).await?;
+        let (transaction, newly_deleted_rows) =
+            Box::pin(self.finish_other(dataset, index_hook)).await?;
         Ok((transaction, None, newly_deleted_rows))
     }
 
@@ -94,8 +110,10 @@ impl<'a> TransactionRebase<'a> {
             updated_fragments, ..
         } = &mut self.transaction.operation
         {
-            for updated in updated_fragments {
-                if let Some(current) = dataset.manifest.find_present_fragment(updated.id)
+            let ids: Vec<u64> = updated_fragments.iter().map(|updated| updated.id).collect();
+            let current = dataset.view().load_fragments(&ids).await?;
+            for (updated, current) in updated_fragments.iter_mut().zip(current) {
+                if let Some(current) = current
                     && updated.files != current.files
                 {
                     // The manifest applies only the deletion file to the current
@@ -112,14 +130,16 @@ impl<'a> TransactionRebase<'a> {
             } = &mut self.transaction.operation
             && matches!(update_mode, Some(UpdateMode::RewriteRows) | None)
         {
-            for updated in updated_fragments {
+            let ids: Vec<u64> = updated_fragments.iter().map(|updated| updated.id).collect();
+            let current = dataset.view().load_fragments(&ids).await?;
+            for (updated, current) in updated_fragments.iter_mut().zip(current) {
                 let Some((read, _)) = self.initial_fragments.get(&updated.id) else {
                     continue;
                 };
                 if update_mode.is_none() && !is_deletion_only_post_image(updated, read) {
                     continue;
                 }
-                if let Some(current) = dataset.manifest.find_present_fragment(updated.id) {
+                if let Some(current) = current {
                     // This post-image changes deletions only. A disjoint
                     // overlay can have stamped another row that stays here.
                     updated.last_updated_at_version_meta =
@@ -168,16 +188,12 @@ impl<'a> TransactionRebase<'a> {
                 }
                 // We read the deletion files on the *current* dataset.
                 let files_to_read = dataset
-                    .fragments()
-                    .as_slice()
-                    .iter()
-                    .filter_map(|fragment| {
-                        if fragments_to_read.contains(&fragment.id) {
-                            Some((fragment.id, fragment.deletion_file.clone()))
-                        } else {
-                            None
-                        }
-                    })
+                    .view()
+                    .load_fragments(&fragments_to_read)
+                    .await?
+                    .into_iter()
+                    .flatten()
+                    .map(|fragment| (fragment.id, fragment.deletion_file.clone()))
                     .collect::<Vec<_>>();
                 let existing_deletion_vecs = futures::stream::iter(files_to_read)
                     .map(|(fragment_id, deletion_file)| async move {
@@ -383,12 +399,7 @@ impl<'a> TransactionRebase<'a> {
         }
 
         for (fragment_id, coverage) in coverage_by_fragment {
-            let Some(current_fragment) = dataset
-                .fragments()
-                .as_slice()
-                .iter()
-                .find(|f| f.id == fragment_id)
-            else {
+            let Some(current_fragment) = dataset.view().load_fragment(fragment_id).await? else {
                 // The fragment is gone entirely; the overlay is orphaned.
                 return Err(Error::retryable_commit_conflict_source(
                     dataset.manifest.version,
@@ -400,7 +411,7 @@ impl<'a> TransactionRebase<'a> {
                 ));
             };
             let current_deletions =
-                read_fragment_deletion_bitmap(dataset, current_fragment).await?;
+                read_fragment_deletion_bitmap(dataset, &current_fragment).await?;
             let initial_deletions = match self.initial_fragments.get(&fragment_id) {
                 Some((initial_fragment, _)) => {
                     read_fragment_deletion_bitmap(dataset, initial_fragment).await?
@@ -458,7 +469,8 @@ impl<'a> TransactionRebase<'a> {
                 for removed in removed_indices.iter() {
                     let current = live.iter().find(|segment| segment.uuid == removed.uuid);
                     let unchanged = current.is_some_and(|segment| {
-                        segment.fragment_bitmap == removed.fragment_bitmap
+                        segment.name == removed.name
+                            && segment.fragment_bitmap == removed.fragment_bitmap
                             && segment.dataset_version == removed.dataset_version
                             && segment.base_id == removed.base_id
                     });
@@ -513,6 +525,115 @@ impl<'a> TransactionRebase<'a> {
                                 new_index.uuid, new_index.name, segment.uuid
                             )));
                         }
+                    }
+                }
+            } else if !self.staged_replay
+                && !self_is_superseded_prune
+                && !is_tagged_trim_operation(new_indices, removed_indices)
+                && dataset.manifest.version != self.transaction.read_version
+                && (!new_indices.is_empty() || !removed_indices.is_empty())
+            {
+                // Re-prove removal ownership and output UUID freshness against
+                // the latest manifest on every rebased publication attempt
+                // (including retries whose conflict window only inspects newer
+                // versions). Manifest construction removes/deduplicates
+                // segments globally by UUID across all logical names, so
+                // removing or reusing a UUID now owned by another logical index
+                // (or newly committed) would silently drop that segment.
+                //
+                // Preserve `Operation::CreateIndex`'s documented same-UUID
+                // replacement contract (relisting an existing segment's UUID
+                // without explicit `removed_indices`) only when that segment
+                // already existed under the same logical name at the read
+                // snapshot and remained unchanged (at manifest millisecond
+                // timestamp precision) up to `dataset`.
+                let loaded_live;
+                let live: &[IndexMetadata] = match self
+                    .untagged_reuse
+                    .as_deref()
+                    .filter(|reuse| reuse.loaded_from_manifest)
+                {
+                    Some(reuse) => &reuse.latest_manifest_indices,
+                    None => {
+                        loaded_live = load_all_indices(dataset, None).await?;
+                        &loaded_live
+                    }
+                };
+                for removed in removed_indices.iter() {
+                    if let Some(live_segment) = live.iter().find(|segment| {
+                        segment.uuid == removed.uuid && segment.name != removed.name
+                    }) {
+                        return Err(Error::retryable_commit_conflict_source(
+                            dataset.manifest.version,
+                            format!(
+                                "removed segment {} of index '{}' is currently committed under \
+                                 different index '{}'; removing it would silently drop that segment",
+                                removed.uuid, removed.name, live_segment.name
+                            )
+                            .into(),
+                        ));
+                    }
+                }
+                let mut seen_new = HashSet::with_capacity(new_indices.len());
+                let mut loaded_read_indices: Option<Arc<Vec<IndexMetadata>>> = None;
+                for new_index in new_indices.iter() {
+                    if !seen_new.insert(new_index.uuid) {
+                        return Err(Error::retryable_commit_conflict_source(
+                            dataset.manifest.version,
+                            format!(
+                                "output segment {} of index '{}' appears more than once in new_indices",
+                                new_index.uuid, new_index.name
+                            )
+                            .into(),
+                        ));
+                    }
+                    if removed_indices.iter().any(|segment| {
+                        segment.uuid == new_index.uuid && segment.name == new_index.name
+                    }) {
+                        continue;
+                    }
+                    let Some(live_segment) =
+                        live.iter().find(|segment| segment.uuid == new_index.uuid)
+                    else {
+                        continue;
+                    };
+                    let read_indices: Option<&[IndexMetadata]> =
+                        match loaded_read_indices.as_deref() {
+                            Some(indices) => Some(indices.as_slice()),
+                            None => match self
+                                .read_fragments
+                                .as_deref()
+                                .and_then(|read| read.dataset.as_ref())
+                                .filter(|rd| rd.manifest.version == self.transaction.read_version)
+                            {
+                                Some(rd) => {
+                                    loaded_read_indices = Some(load_all_indices(rd, None).await?);
+                                    loaded_read_indices.as_deref().map(Vec::as_slice)
+                                }
+                                None => None,
+                            },
+                        };
+                    let allowed_same_uuid_replacement = read_indices.is_some_and(|indices| {
+                        live_segment.name == new_index.name
+                            && indices.iter().any(|read_segment| {
+                                read_segment.uuid == new_index.uuid
+                                    && read_segment.name == new_index.name
+                                    && index_metadata_unchanged_at_manifest_precision(
+                                        read_segment,
+                                        live_segment,
+                                    )
+                            })
+                    });
+                    if !allowed_same_uuid_replacement {
+                        return Err(Error::retryable_commit_conflict_source(
+                            dataset.manifest.version,
+                            format!(
+                                "output segment {} of index '{}' is already a committed segment; \
+                                 publishing it would silently drop that segment",
+                                new_index.uuid, new_index.name
+                            )
+                            .into(),
+                        ));
                     }
                 }
             }
@@ -602,19 +723,19 @@ impl<'a> TransactionRebase<'a> {
             // checks. Added columns and further deletions keep coverage, but a
             // revived row was never indexed by this build.
             if dataset.manifest.version != self.transaction.read_version
-                && let Some(read) = &self.read_fragments
+                && let Some(read) = self.read_fragments.as_deref()
             {
+                let current_fragments = dataset.view().load_all_fragments().await?;
                 let mut rewrites =
-                    Transaction::merge_rewritten_fields(&read.fragments, dataset.fragments());
+                    Transaction::merge_rewritten_fields(&read.fragments, &current_fragments);
                 if let Some(moved) = &read.moved_files {
-                    keep_unmoved_rewrites(&mut rewrites, dataset.fragments(), moved);
+                    keep_unmoved_rewrites(&mut rewrites, &current_fragments, moved);
                 }
                 // A restore can remove or bring back an overlay without
                 // changing any base file. The query path only masks overlays
                 // committed after the build.
                 let read_version = self.transaction.read_version;
-                let historical_overlays = dataset
-                    .fragments()
+                let historical_overlays = current_fragments
                     .iter()
                     .filter(|fragment| {
                         fragment
@@ -624,21 +745,31 @@ impl<'a> TransactionRebase<'a> {
                     })
                     .map(|fragment| fragment.id)
                     .collect::<HashSet<_>>();
-                let current = dataset.view();
-                rewrites.extend(read.fragments.iter().filter_map(|before| {
-                    if before.overlays.is_empty() && !historical_overlays.contains(&before.id) {
-                        return None;
-                    }
-                    let after = current.find_fragment(before.id)?;
-                    let mut fields = missing_overlay_fields(before, after, read_version);
-                    fields.extend(missing_overlay_fields(after, before, read_version));
-                    (!fields.is_empty()).then_some((before.id, fields))
-                }));
+                let overlaid: Vec<&Fragment> = read
+                    .fragments
+                    .iter()
+                    .filter(|before| {
+                        !before.overlays.is_empty() || historical_overlays.contains(&before.id)
+                    })
+                    .collect();
+                let ids: Vec<u64> = overlaid.iter().map(|before| before.id).collect();
+                let after = dataset.view().load_fragments(&ids).await?;
+                rewrites.extend(
+                    overlaid
+                        .into_iter()
+                        .zip(after)
+                        .filter_map(|(before, after)| {
+                            let after = after?;
+                            let mut fields = missing_overlay_fields(before, &after, read_version);
+                            fields.extend(missing_overlay_fields(&after, before, read_version));
+                            (!fields.is_empty()).then_some((before.id, fields))
+                        }),
+                );
                 Transaction::withdraw_in_place_rewrites(
                     new_indices,
                     rewrites,
                     dataset.schema(),
-                    dataset.fragment_bitmap().as_ref(),
+                    &*dataset.view().load_fragment_bitmap().await?,
                     self.current_lineage.as_ref(),
                 );
 
@@ -655,7 +786,7 @@ impl<'a> TransactionRebase<'a> {
                     .collect::<HashMap<_, _>>();
                 let mut revived_fragments = RoaringBitmap::new();
                 // Both deletion files are addressable through the current dataset.
-                for current in dataset.fragments().iter() {
+                for current in current_fragments.iter() {
                     if covered_fragments.contains(current.id as u32)
                         && let Some(previous) = previously_deleted_fragments.get(&current.id)
                         && revives_rows(
@@ -725,7 +856,7 @@ impl<'a> TransactionRebase<'a> {
                 // submitted through: a handle already past the rewrite does
                 // not list its sources, which would leave their pre-rewrite
                 // liveness unrestored and clear the untouched remainder.
-                let pre_rewrite_live = match self.read_fragments.as_ref() {
+                let pre_rewrite_live = match self.read_fragments.as_deref() {
                     Some(read) => {
                         let read_live: RoaringBitmap = read
                             .fragments

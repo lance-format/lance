@@ -1963,9 +1963,15 @@ indistinguishable from files being written by an in-progress operation, so their
 **age** is the only evidence that no operation still owns them: by default Lance
 removes an unverifiable file only if it is at least **7 days** old.
 
-Cleanup will never delete the current (active) version. This means passing
-`older_than=timedelta(0)` is safe and will delete all versions except the current
-one.
+Cleanup will never delete the current (active) version. Passing
+`older_than=timedelta(0)` makes historical versions eligible for removal, but
+tagged versions and branch dependencies remain protected. If any tagged version
+matches the cleanup parameters, the default `error_if_tagged_old_versions=True`
+raises an exception; setting it to `False` skips those versions instead.
+
+Choose a retention window that keeps snapshots still in use by readers and
+writers. Use `explain_cleanup_old_versions` to preview the removal candidates
+without deleting files.
 
 The `delete_unverified` flag enables a more aggressive strategy that will also
 delete unverified files regardless of their age:

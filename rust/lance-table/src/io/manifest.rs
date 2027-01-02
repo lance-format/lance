@@ -72,6 +72,7 @@ async fn read_manifest_tail(
     known_size: Option<u64>,
 ) -> Result<(Bytes, u64, u64)> {
     const PREFETCH_SIZE: u64 = 64 * 1024;
+    const SMALL_MANIFEST: u64 = 512 * 1024;
     let size_hint = known_size.filter(|&size| size >= 16);
     let mut can_refresh_size = size_hint.is_some();
     let mut file_size = match size_hint {
@@ -86,7 +87,14 @@ async fn read_manifest_tail(
                 format!("Invalid format: manifest is only {file_size} bytes (minimum 16)"),
             ));
         }
-        let tail_start = file_size.saturating_sub(PREFETCH_SIZE);
+        // Listing versions gives us the manifest length. Avoid a
+        // second round trip for small manifests, but cap the amount of
+        // unrelated index or transaction data we might read before the footer.
+        let tail_start = if can_refresh_size && file_size <= SMALL_MANIFEST {
+            0
+        } else {
+            file_size.saturating_sub(PREFETCH_SIZE)
+        };
         file_size = match storage.read_range_raw(path, tail_start..file_size).await {
             Ok(buf) => {
                 // A bounded read can be clipped at EOF while still ending in a valid footer.
@@ -879,9 +887,41 @@ mod test {
     }
 
     #[rstest]
+    #[case::listed_small(100_000, true, 1)]
+    #[case::unknown_size(100_000, false, 2)]
+    #[case::listed_large(525_000, true, 2)]
+    #[tokio::test]
+    async fn manifest_range_reads(
+        #[case] message_size: usize,
+        #[case] listed: bool,
+        #[case] reads: u64,
+    ) {
+        let prefix = 1000;
+        let (mut store, path, expected) = write_test_manifest(prefix, message_size).await;
+        let size = store.stat(&path).await.unwrap().size;
+        let tracker = lance_io::utils::tracking_store::IOTracker::default();
+        store.apply_wrapper(&tracker);
+        let actual = read_manifest(&store, &path, listed.then_some(size))
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+        let io = tracker.stats();
+        assert_eq!(io.read_iops, reads + u64::from(!listed)); // HEAD without a size hint
+        assert_eq!(
+            io.read_bytes,
+            if reads == 1 {
+                size
+            } else {
+                size - prefix as u64
+            }
+        );
+    }
+
+    #[rstest]
     #[case::undersized(-1)]
     #[case::oversized(1)]
-    #[case::tail_starts_at_eof(64 * 1024)]
+    #[case::clipped_tail(64 * 1024)]
+    #[case::tail_starts_past_eof(512 * 1024)]
     #[tokio::test]
     async fn test_read_manifest_retries_stale_known_size(#[case] size_delta: i64) {
         // With a chunked manifest, an oversized range can stop at EOF and still

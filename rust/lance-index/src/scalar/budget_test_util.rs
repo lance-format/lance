@@ -188,3 +188,27 @@ impl CacheBackend for BelowRamCache {
         self.0.size_bytes().await
     }
 }
+
+/// Request-intercepting [`lance_io::storage::BackendWrapper`] that preserves
+/// physical store identity for credential-rebind and cache-sharing tests.
+#[derive(Debug, Default)]
+pub struct RequestWrapper {
+    pub policy: Arc<std::sync::Mutex<lance_io::utils::testing::ProxyBackendPolicy>>,
+}
+
+impl lance_io::storage::BackendWrapper for RequestWrapper {
+    fn wrap(
+        &self,
+        _store_prefix: &str,
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
+        Arc::new(lance_io::utils::testing::ProxyBackend::new(
+            original,
+            self.policy.clone(),
+        ))
+    }
+
+    fn preserves_physical_store_identity(&self) -> bool {
+        true
+    }
+}

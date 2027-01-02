@@ -109,6 +109,7 @@ pub enum ManifestSource {
 struct SnapshotIdentity {
     backend: lance_io::storage::BackendIdentity,
     cache_scope: OnceLock<String>,
+    max_field_id: OnceLock<i32>,
 }
 
 impl SnapshotIdentity {
@@ -116,6 +117,7 @@ impl SnapshotIdentity {
         Self {
             backend: storage.backend_identity(),
             cache_scope: OnceLock::new(),
+            max_field_id: OnceLock::new(),
         }
     }
 }
@@ -1077,7 +1079,8 @@ impl<'a> TableView<'a> {
     /// Returns `Ok(None)` when `id` is absent. Borrows directly from the loaded
     /// manifest without cloning; legacy manifests with out-of-order or duplicate
     /// fragment IDs follow [`Manifest::find_present_fragment`].
-    pub(crate) async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
+    #[doc(hidden)]
+    pub async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
         Ok(self.find_fragment(id).map(Cow::Borrowed))
     }
 
@@ -1104,12 +1107,32 @@ impl<'a> TableView<'a> {
         Ok(self.manifest.fragments.clone())
     }
 
+    /// Load the IDs of all fragments in this snapshot.
+    #[doc(hidden)]
+    pub async fn load_fragment_bitmap(&self) -> Result<Cow<'a, RoaringBitmap>> {
+        Ok(self.current_fragment_bitmap())
+    }
+
+    /// Load the highest field ID that may not be allocated again, as
+    /// [`Manifest::max_field_id`] defines it.
+    ///
+    /// Finding it can walk every data file, so the walk runs once per snapshot.
+    #[doc(hidden)]
+    pub async fn load_max_field_id(&self) -> Result<i32> {
+        if !self.state.is_same_manifest(self.manifest) {
+            return Ok(self.manifest.max_field_id());
+        }
+        let max_field_id = &self.state.snapshot.max_field_id;
+        Ok(*max_field_id.get_or_init(|| self.manifest.max_field_id()))
+    }
+
     /// Count live rows in this snapshot.
     pub async fn count_rows(&self) -> Result<usize> {
         let trust_metadata = self.manifest.writer_version.is_some();
+        let fragments = self.load_all_fragments().await?;
         let mut num_rows = 0;
         let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
+        for fragment in fragments.iter() {
             if trust_metadata
                 && !fragment.files.is_empty()
                 && let Some(rows) = fragment.num_rows()
@@ -1137,9 +1160,10 @@ impl<'a> TableView<'a> {
 
     /// Count deleted rows in this snapshot.
     pub async fn count_deleted_rows(&self) -> Result<usize> {
+        let fragments = self.load_all_fragments().await?;
         let mut deleted_rows = 0;
         let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
+        for fragment in fragments.iter() {
             match &fragment.deletion_file {
                 None => {}
                 Some(DeletionFile {
@@ -2100,6 +2124,29 @@ impl Table {
             .collect()
     }
 
+    /// Async counterpart to [`Self::get_fragments`].
+    #[doc(hidden)]
+    pub async fn load_file_fragments(&self) -> Result<Vec<FileFragment>> {
+        let fragments = self.view().load_all_fragments().await?;
+        let table = Arc::new(self.clone());
+        Ok(fragments
+            .iter()
+            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
+            .collect())
+    }
+
+    /// Async counterpart to [`Self::get_fragment`].
+    #[doc(hidden)]
+    pub async fn load_file_fragment(&self, id: usize) -> Result<Option<FileFragment>> {
+        let Some(fragment) = self.view().load_fragment(id as u64).await? else {
+            return Ok(None);
+        };
+        Ok(Some(FileFragment::new(
+            Arc::new(self.clone()),
+            fragment.into_owned(),
+        )))
+    }
+
     /// Get a readable fragment by its persisted id.
     ///
     /// Returns `None` when the id is absent from this snapshot.
@@ -2450,5 +2497,48 @@ impl Table {
     /// The commit handler used to resolve this table's manifests.
     pub fn commit_handler(&self) -> Arc<dyn CommitHandler> {
         self.state.commit_handler.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::record_batch;
+
+    use super::*;
+    use crate::write::InsertBuilder;
+
+    #[tokio::test]
+    async fn test_load_max_field_id_walks_files_once_per_snapshot() {
+        let batch = record_batch!(("a", Int32, [1]), ("b", Int32, [2])).unwrap();
+        let mut table = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        // Only tables without a stored maximum have to walk their files.
+        assert!(!table.manifest.uses_non_reusable_field_ids());
+        let cached = |table: &Table| table.state.snapshot.max_field_id.get().copied();
+        assert_eq!(cached(&table), None);
+
+        // Fragments share the answer with the table they came from.
+        let fragment = table.get_fragment(0).unwrap();
+        let view = fragment.table().view();
+        assert_eq!(view.load_max_field_id().await.unwrap(), 1);
+        assert_eq!(cached(&table), Some(1));
+
+        // An edited manifest is walked by itself.
+        let mut edited = table.manifest.as_ref().clone();
+        Arc::make_mut(&mut edited.fragments)[0].files[0].fields = Arc::from([0, 5]);
+        let edited = Arc::new(edited);
+        let view = TableView::new(&table.state, &edited, &table.refs);
+        assert_eq!(view.load_max_field_id().await.unwrap(), 5);
+        assert_eq!(cached(&table), Some(1));
+
+        // A new version starts over.
+        let location = table.manifest_location().clone();
+        table
+            .state
+            .set_manifest(&mut table.manifest, edited, location);
+        assert_eq!(cached(&table), None);
+        assert_eq!(table.view().load_max_field_id().await.unwrap(), 5);
     }
 }

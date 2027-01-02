@@ -600,7 +600,7 @@ async fn fragments_of_row_ids(
 ) -> lance::Result<RoaringBitmap> {
     let projection = dataset.schema().project(&[column])?;
     let mut fragments = RoaringBitmap::new();
-    for fragment in dataset.get_fragments() {
+    for fragment in dataset.load_file_fragments().await? {
         let deletions = fragment.get_deletion_vector().await?;
         let physical_row_ids: Vec<u64> = if dataset.manifest.uses_stable_row_ids() {
             load_row_id_sequence(dataset, fragment.metadata())

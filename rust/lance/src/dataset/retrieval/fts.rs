@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use futures::{FutureExt, future::BoxFuture};
 use lance_core::utils::address::RowAddress;
@@ -168,19 +168,23 @@ pub async fn resolve_fts_target(
     }
 
     let segment_only = selected.is_some() && requested_fragments.is_none();
-    let fragments: Vec<Fragment> = dataset
-        .fragments()
-        .iter()
-        .filter(|fragment| {
-            requested_fragments.is_none_or(|scope| scope.contains(fragment.id as u32))
-        })
-        .cloned()
-        .collect();
-    let live_fragments = dataset.fragment_bitmap().as_ref();
+    let fragments: Vec<Fragment> = match requested_fragments {
+        Some(scope) => {
+            let ids: Vec<u64> = scope.iter().map(u64::from).collect();
+            let fragments = dataset.load_fragments(&ids).await?;
+            fragments
+                .into_iter()
+                .flatten()
+                .map(Cow::into_owned)
+                .collect()
+        }
+        None => dataset.load_all_fragments().await?.to_vec(),
+    };
+    let live_fragments = dataset.load_fragment_bitmap().await?;
     let indexed_fragments = metadata
         .iter()
         .try_fold(RoaringBitmap::new(), |mut coverage, segment| {
-            coverage |= segment.effective_fragment_bitmap(live_fragments)?;
+            coverage |= segment.effective_fragment_bitmap(&live_fragments)?;
             Some(coverage)
         })
         .map(|coverage| match requested_fragments {
@@ -199,11 +203,16 @@ pub async fn resolve_fts_target(
     };
 
     let visibility = IndexVisibility::from_segments(dataset.clone(), &metadata, &fragments)?;
-    let replay_unknown = if visibility.has_stale_unknown_coverage() {
+    let has_legacy_withdrawals = dataset
+        .fts_segments_have_legacy_withdrawals(&metadata)
+        .await?;
+    let replay_unknown = if visibility.has_stale_unknown_coverage() || has_legacy_withdrawals {
         if segment_only {
-            return Err(Error::not_supported(
-                "cannot answer segment-only FTS search when a segment with unknown fragment coverage has stale overlay rows",
-            ));
+            return Err(Error::not_supported(if has_legacy_withdrawals {
+                "cannot answer segment-only FTS search when a legacy row-ID-domain segment has withdrawn fragment coverage"
+            } else {
+                "cannot answer segment-only FTS search when a segment with unknown fragment coverage has stale overlay rows"
+            }));
         }
         true
     } else {

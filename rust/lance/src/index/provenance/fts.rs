@@ -78,14 +78,15 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
     }
     let withdrawals = dataset.fts_withdrawals(&reference.name).await?;
     let listing = dataset.derive_index_listing(stored).await?;
+    let live = dataset.load_fragment_bitmap().await?;
     let mut copyable = HashMap::with_capacity(segments.len());
-    let mut missing = dataset.fragment_bitmap().as_ref().clone();
+    let mut missing = live.as_ref().clone();
     for &source in segments {
         let Some(mut coverage) = listing
             .indices
             .iter()
             .find(|index| index.uuid == source.uuid)
-            .and_then(|index| index.effective_fragment_bitmap(dataset.fragment_bitmap()))
+            .and_then(|index| index.effective_fragment_bitmap(&live))
         else {
             return Ok(None);
         };
@@ -108,10 +109,10 @@ pub(in crate::index) fn local_build_version(
 
 fn rewrite_candidates(
     dataset: &Dataset,
+    fragments: &[Fragment],
     index: &IndexMetadata,
     claimed: &RoaringBitmap,
 ) -> RoaringBitmap {
-    let fragments = dataset.fragments();
     let build_version = local_build_version(dataset, index);
     claimed
         .iter()
@@ -126,16 +127,17 @@ fn rewrite_candidates(
 }
 
 /// Fragment claims that cannot be ruled out as late row moves from metadata alone.
-pub(in crate::index) fn plain_fts_rewrite_candidates(
+pub(in crate::index) async fn plain_fts_rewrite_candidates(
     dataset: &Dataset,
     index: &IndexMetadata,
-) -> RoaringBitmap {
+) -> Result<RoaringBitmap> {
     if plain_fts_coverage_requires_verification(index)
         && let Some(claimed) = &index.fragment_bitmap
     {
-        rewrite_candidates(dataset, index, claimed)
+        let fragments = dataset.load_all_fragments().await?;
+        Ok(rewrite_candidates(dataset, &fragments, index, claimed))
     } else {
-        RoaringBitmap::new()
+        Ok(RoaringBitmap::new())
     }
 }
 
@@ -157,13 +159,16 @@ async fn unchanged_row_rewrite_outputs(dataset: &Dataset, version: u64) -> Resul
             return Ok(RoaringBitmap::new());
         }
         let before = dataset.checkout_version(version - 1).await?;
-        let new_fragments = after.fragment_bitmap().as_ref() - before.fragment_bitmap().as_ref();
+        let new_fragments = after.load_fragment_bitmap().await?.as_ref()
+            - before.load_fragment_bitmap().await?.as_ref();
+        let ids: Vec<u64> = new_fragments.iter().map(u64::from).collect();
+        let written = after.load_fragments(&ids).await?;
+        let current = dataset.load_fragments(&ids).await?;
         Ok(new_fragments
             .into_iter()
-            .filter(|&id| {
-                let id = u64::from(id);
-                after.find_fragment(id) == dataset.find_fragment(id)
-            })
+            .zip(written.iter().zip(&current))
+            .filter(|(_, (written, current))| written == current)
+            .map(|(id, _)| id)
             .collect())
     }
     .await;
@@ -213,8 +218,10 @@ async fn prove_older_fts_merge(
     const MAX_REWRITE_VERSIONS: usize = 8;
     let mut fragments = HashMap::new();
     let mut remaining_rows = budget.rows;
-    for id in candidates {
-        let Some(fragment) = dataset.find_fragment(u64::from(id)) else {
+    let ids: Vec<u64> = candidates.iter().map(u64::from).collect();
+    let loaded = dataset.load_fragments(&ids).await?;
+    for (id, fragment) in candidates.into_iter().zip(loaded) {
+        let Some(fragment) = fragment else {
             continue;
         };
         if fragment.deletion_file.is_some()
@@ -298,15 +305,14 @@ impl Dataset {
             .cloned()
     }
 
-    /// Restrict claims to verified coverage and return the fragments that need a scan.
-    /// Keep the definition and tokenizer even if no postings can be reused.
-    pub(crate) async fn verify_fts_coverage(
+    async fn verify_fts_coverage_inner(
         &self,
         segments: &mut [IndexMetadata],
+        confirmed_legacy_only: bool,
     ) -> Result<RoaringBitmap> {
         let mut withdrawn = RoaringBitmap::new();
         if self.manifest.uses_stable_row_ids() {
-            for segment in segments {
+            for segment in segments.iter_mut() {
                 if plain_fts_coverage_requires_verification(segment)
                     && let Some(removed) = self
                         .fts_withdrawals(&segment.name)
@@ -316,10 +322,65 @@ impl Dataset {
                 {
                     withdrawn |= &*coverage & removed;
                     *coverage -= removed;
+                } else if segment_has_inverted_details(segment) {
+                    withdrawn |= if confirmed_legacy_only {
+                        self.apply_confirmed_legacy_row_id_withdrawals(std::slice::from_mut(
+                            segment,
+                        ))
+                        .await?
+                    } else {
+                        self.apply_legacy_row_id_withdrawals(std::slice::from_mut(segment))
+                            .await?
+                    };
                 }
             }
         }
         Ok(withdrawn)
+    }
+
+    /// Restrict claims to verified coverage and return the fragments that need a scan.
+    /// Keep the definition and tokenizer even if no postings can be reused.
+    pub(crate) async fn verify_fts_coverage(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        self.verify_fts_coverage_inner(segments, false).await
+    }
+
+    /// Maintenance-time FTS coverage verification: preserves address-domain FTS
+    /// withdrawals while restricting legacy row-ID-domain Inverted withdrawals
+    /// to `confirmed_damaged` segments so `OptimizeOptions::merge(1)` never
+    /// triggers a false bit-18 writer fence on healthy/unverified v0..v3 FTS.
+    pub(crate) async fn verify_fts_maintenance_coverage(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        self.verify_fts_coverage_inner(segments, true).await
+    }
+
+    /// Returns `true` if any legacy row-ID-domain FTS segment in `segments`
+    /// has query-time withdrawn fragments whose stale postings or immutable
+    /// corpus statistics may still reside on disk.
+    pub(crate) async fn fts_segments_have_legacy_withdrawals(
+        &self,
+        segments: &[IndexMetadata],
+    ) -> Result<bool> {
+        if !self.manifest.uses_stable_row_ids() {
+            return Ok(false);
+        }
+        for segment in segments {
+            if !segment.can_follow_stable_row_ids() {
+                continue;
+            }
+            let staleness = self.legacy_row_id_scalar_staleness(&segment.name).await?;
+            if staleness
+                .get(&segment.uuid)
+                .is_some_and(|s| !s.withdrawn_fragments.is_empty())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -346,6 +407,7 @@ async fn unverified_plain_fts_coverage(
         Some(fri) => Some(FragmentReuseIndex::open(dataset, fri).await?),
         None => None,
     };
+    let fragments = dataset.load_all_fragments().await?;
     let mut group = Vec::new();
     for index in indices
         .iter()
@@ -361,11 +423,12 @@ async fn unverified_plain_fts_coverage(
                 let ownership = tagged.segment_ownership(claimed);
                 rewrite_candidates(
                     dataset,
+                    &fragments,
                     index,
                     &(&ownership.stored | &ownership.descendants),
                 )
             }
-            None => rewrite_candidates(dataset, index, claimed),
+            None => rewrite_candidates(dataset, &fragments, index, claimed),
         };
         if tagged.is_some() || !candidates.is_empty() {
             group.push((index, candidates));

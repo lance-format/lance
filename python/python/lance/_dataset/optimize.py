@@ -51,6 +51,7 @@ class DatasetOptimizer:
         source_budget_mode: Optional[Literal["hard", "soft"]] = None,
         excluded_fragment_ids: Optional[list[int]] = None,
         data_storage_version: Optional[str] = None,
+        max_overlays_per_fragment: Optional[int] = None,
         max_data_files_per_fragment: Optional[int] = None,
         reclaim_dead_columns: bool = False,
         scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]] = None,
@@ -101,6 +102,7 @@ class DatasetOptimizer:
         ``lance.compaction.max_source_fragments``,
         ``lance.compaction.max_source_rows``,
         ``lance.compaction.max_source_bytes``,
+        ``lance.compaction.max_overlays_per_fragment``,
         ``lance.compaction.max_data_files_per_fragment``,
         ``lance.compaction.source_budget_mode``,
         ``lance.compaction.data_storage_version``.
@@ -217,6 +219,11 @@ class DatasetOptimizer:
             Uses the compaction config target when set, otherwise the dataset's
             default write version. Does not change that default or the versions
             of unselected files. V1/V2 cross-family targets are rejected.
+        max_overlays_per_fragment: int, optional
+            Maximum number of data overlays a fragment may carry before it is
+            rewritten into a fresh fragment with its overlays materialized into
+            the base data. Set to 0 to fold every fragment carrying an overlay.
+            If not specified, uses the manifest config value, or 10.
         max_data_files_per_fragment: int, optional
             Maximum number of data files a fragment may hold columns in before
             its columns are repacked into fewer files. Each ``add_columns``
@@ -283,6 +290,7 @@ class DatasetOptimizer:
                 source_budget_mode=source_budget_mode,
                 excluded_fragment_ids=excluded_fragment_ids,
                 data_storage_version=data_storage_version,
+                max_overlays_per_fragment=max_overlays_per_fragment,
                 max_data_files_per_fragment=max_data_files_per_fragment,
                 reclaim_dead_columns=reclaim_dead_columns,
                 scope=scope,
@@ -540,23 +548,43 @@ class DatasetOptimizer:
         max_rows_to_consolidate: optional, int, default None
             Consolidate the newest segments of each vector index within this
             budget of physical rows, reusing the newest selected segment's
-            model instead of training. At least two whole segments must fit;
-            older segments and unindexed fragments are left untouched. A
-            segment counts the greater of its physical index entries and the
-            physical rows of the fragments it covers, deleted rows included.
-            Cannot be combined with `retrain`, `num_indices_to_merge` or
-            `max_rows_per_segment`; `max_rows_per_task` may bound the
-            re-encoding tasks, each of which must fit its fragments.
+            quantizer and centroids instead of a full model retrain whenever
+            consolidated partitions stay within the per-partition skew ceiling
+            (`400,000` rows for flat IVF sub-indices; `2,097,152` rows for HNSW
+            sub-indices). If any consolidated partition exceeds that ceiling,
+            consolidation selectively sub-splits only the oversized
+            partition(s) via bounded local k-means while keeping the remaining
+            centroids and quantizer intact; if skew cannot be resolved within
+            the partition cap (`max(K_ref, min(2 * K_ref, 8,000))`) or split
+            depth (for example, unsplittable zero-variance duplicates),
+            consolidation fails closed (raising `OSError` here, or
+            `NotImplementedError` via `OptimizeIndices.plan` / `commit`; use
+            `retrain=True` or `segments_to_consolidate` with
+            `max_rows_per_segment` instead).
+            At least two whole segments must fit; older segments and unindexed
+            fragments are left untouched. A segment counts the greater of its
+            physical index entries and the physical rows of the fragments it
+            covers, deleted rows included. Cannot be combined with `retrain`,
+            `num_indices_to_merge` or `max_rows_per_segment`;
+            `max_rows_per_task` may bound the re-encoding tasks, each of which
+            must fit its fragments.
         segments_to_consolidate: Iterable[str | uuid.UUID], default None
             Consolidate these physical segments of one vector index, which
-            `index_names` must name exactly, with distinct ids. The output
-            reuses the newest selected segment's model, or is retrained as a
-            whole when the selected segments disagree; selected rows are
-            re-encoded, dropping deleted ones, and selected segments the
-            dataset no longer has are skipped. This is the only option that
-            takes `max_rows_per_segment`, packing the output into several
-            segments and splitting a selected segment larger than the limit.
-            Cannot be combined with `max_rows_to_consolidate`, `retrain`,
+            `index_names` must name exactly, with distinct ids. When the
+            selected segments share one model, compatible selections (single
+            output segment, no partial deletions or overlay refresh, and within
+            the per-partition skew ceiling and memory bounds) merge directly;
+            otherwise they re-encode using its quantizer and centroids
+            (selectively sub-splitting only partitions exceeding the
+            per-partition skew ceiling, and failing closed with `OSError` here
+            or `NotImplementedError` via `OptimizeIndices.plan` / `commit` if
+            skew cannot be resolved within the partition cap or split depth).
+            Selections spanning different models are retrained as a whole.
+            Re-encoding drops deleted rows, and selected segments the dataset
+            no longer has are skipped. This is the only option that takes
+            `max_rows_per_segment`, packing the output into several segments
+            and splitting a selected segment larger than the limit. Cannot be
+            combined with `max_rows_to_consolidate`, `retrain`,
             `num_indices_to_merge` or `enable_partition_rebalancing`.
         max_rows_to_upgrade: optional, int, default None
             Rebuild segments behind their type's current minor version from

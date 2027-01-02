@@ -1698,20 +1698,22 @@ pub async fn merge_zonemap_indices_with_filters(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment merge")?;
     collect_zonemap_sources_with_remapping(sources, dest_store)
         .await?
         .write_segment(dest_store)
         .await
 }
 
-/// Collect retained zones, loading lazy null rows when address validation or
-/// translation needs them, before optionally adding freshly trained zones.
+/// Collect retained zones in memory without writing files, loading lazy null
+/// rows when address validation or translation needs them. Merge and write
+/// entrypoints (`merge_zonemap_indices`, `merge_zonemap_indices_with_filters`,
+/// `write_segment`, `write_index`) enforce unscoped build admission.
 #[doc(hidden)]
 pub async fn collect_zonemap_sources_with_remapping(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
     dest_store: &dyn IndexStore,
 ) -> Result<ZoneMapIndexBuilder> {
-    crate::resources::admission::check_unscoped_index_build("zone map segment merge")?;
     let mut preloaded_nulls: Vec<Option<Arc<RowAddrTreeMap>>> = vec![None; sources.len()];
     let qualifying: Vec<(usize, &ZoneMapIndex)> = sources
         .iter()

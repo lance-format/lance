@@ -590,24 +590,24 @@ impl InvertedIndexBuilder {
     ) -> Result<Vec<IndexFile>> {
         self.validate_build()?;
         let can_copy = !src_store.is_same_storage_binding(dest_store);
-        let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
+        let policy = self.memory_policy();
         let covering_read_bytes = if covered.is_empty() && document_columns(dest_store).is_none() {
             None
         } else {
             policy.covering_read_bytes
         };
-        let raw_budget_bytes = if self.params.memory_limit_mb == Some(0) {
+        let raw_budget_bytes = if self.memory.explicit_limit_bytes == Some(0) {
             1 << 20
         } else {
-            usize::try_from(finalize_budget_bytes(
-                &self.params,
-                policy.worker_memory_limit_bytes,
-            ))
+            usize::try_from(
+                self.memory
+                    .finalize_budget_bytes(policy.worker_memory_limit_bytes),
+            )
             .unwrap_or(usize::MAX)
         };
         let strict_memory_limit = policy.constrained_cgroup_limit.is_some()
-            || self.params.memory_limit_mb.is_some()
-            || lance_core::memory::cgroup_memory_limit_bytes().is_some();
+            || self.memory.explicit_limit_bytes.is_some()
+            || self.memory.cgroup_limit.is_some();
         let resident_open_bytes: usize = existing_tokens
             .values()
             .map(|tokens| tokens.deep_size_of())
@@ -624,8 +624,8 @@ impl InvertedIndexBuilder {
         );
         let max_concurrency = concurrency_plan.max_concurrency;
         let (write_store, applied_write_buffer_bytes) = {
-            let explicit_write_buffer = self.params.memory_limit_mb.map(|mb| {
-                let limit = (mb << 20).max(1 << 20);
+            let explicit_write_buffer = self.memory.explicit_limit_bytes.map(|bytes| {
+                let limit = bytes.max(1 << 20);
                 (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
             });
             let multi_partition_write_buffer = concurrency_plan.multi_partition_write_buffer_bytes;
@@ -679,7 +679,7 @@ impl InvertedIndexBuilder {
         // `memory_limit_mb` budgets; under cgroup limits, dynamically serialize
         // whenever `stage2_parallel_with_upload > allowed_bytes` so partitions
         // that fit comfortably still overlap their object-store PUT RTTs.
-        let serialize_token_and_doc_writes = self.params.memory_limit_mb.is_some();
+        let serialize_token_and_doc_writes = self.memory.explicit_limit_bytes.is_some();
 
         // Only list partition file sizes when coordinating multiple partitions;
         // single-partition segments (e.g. 180-segment tables) run exclusively
@@ -3719,7 +3719,8 @@ impl InvertedIndexBuilder {
         match sizes {
             Ok(sizes) => remap_concurrency(
                 max_partitions,
-                finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes),
+                self.memory
+                    .finalize_budget_bytes(policy.worker_memory_limit_bytes),
                 // Merging holds two inputs where a rewrite holds one, so its
                 // measured working set bounds a rewrite conservatively.
                 estimated_merge_working_set_bytes(

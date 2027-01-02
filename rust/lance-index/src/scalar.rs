@@ -59,6 +59,7 @@ pub mod lance_format;
 pub mod list_element;
 #[cfg(test)]
 pub(crate) mod lookup_test_util;
+pub(crate) mod memory_pool;
 pub mod minhash_lsh;
 pub mod ngram;
 pub mod registry;
@@ -676,6 +677,49 @@ fn next_unicode_char(c: char) -> Option<char> {
     };
 
     char::from_u32(next_cp)
+}
+
+/// Zero-payload search cost and peak working-set estimate for a built-in scalar
+/// index segment. Used across crate boundaries by `lance` and `sophon` cost
+/// gating; not part of the public Lance API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InternalScalarIndexCostEstimate {
+    pub read_pages: usize,
+    pub total_pages: usize,
+    pub postings_to_merge: usize,
+    pub index_payload_bytes: u64,
+    pub search_peak_bytes: u64,
+    pub estimated_true_rows: u64,
+    pub estimated_unknown_rows: u64,
+    pub selectivity: f64,
+}
+
+/// Estimate the I/O payload and peak intermediate memory of evaluating `query`
+/// against `index` without reading bulk index payload pages.
+///
+/// Returns `Ok(None)` for index or query types without a built-in estimator.
+#[doc(hidden)]
+pub async fn estimate_scalar_index_search_cost(
+    index: &dyn crate::Index,
+    query: &dyn AnyQuery,
+    options: SearchOptions,
+    segment_rows: u64,
+) -> Result<Option<InternalScalarIndexCostEstimate>> {
+    let Some(sargable) = query.as_any().downcast_ref::<SargableQuery>() else {
+        return Ok(None);
+    };
+    if let Some(btree) = index.as_any().downcast_ref::<btree::BTreeIndex>() {
+        return btree
+            .estimate_search_cost(sargable, options, segment_rows)
+            .await;
+    }
+    if let Some(bitmap) = index.as_any().downcast_ref::<bitmap::BitmapIndex>() {
+        return bitmap
+            .estimate_search_cost(sargable, options, segment_rows)
+            .await;
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

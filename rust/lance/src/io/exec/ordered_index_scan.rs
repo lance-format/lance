@@ -340,7 +340,9 @@ impl OrderedIndexScanExec {
 
             // Dropping the stale rows is not enough: a row whose overlay moved its
             // key into the requested range would be missing from the output.
-            if let Some((version, fragment_id)) = newer_key_overlay(&dataset, segment, &scope)? {
+            if let Some((version, fragment_id)) =
+                newer_key_overlay(&dataset, segment, &scope).await?
+            {
                 return Err(Error::not_supported(format!(
                     "ordered index scan cannot read segment {} of index '{}' in key order: a \
                      data overlay committed at version {version} changed column '{column}' in \
@@ -514,14 +516,17 @@ impl OrderedIndexScanExec {
     /// Enumerate up to one default B-tree page's worth of matching addresses.
     /// The bound limits the take, independently of the query's fetch and output
     /// batch size. A whole-fragment selection keeps the streaming index path.
-    fn small_filter_matches(&self, filter: &RowAddrMask) -> Option<Vec<u64>> {
+    fn small_filter_matches(
+        &self,
+        filter: &RowAddrMask,
+        visible_fragments: &RoaringBitmap,
+    ) -> Option<Vec<u64>> {
         let selected = filter.allow_list()?;
         let max_rows = if self.take_sparse_matches {
             DEFAULT_BTREE_BATCH_SIZE
         } else {
             0
         };
-        let visible_fragments = self.dataset.fragment_bitmap();
         let mut addrs = Vec::new();
         for (&fragment_id, selection) in selected.iter() {
             // Index coverage can still include fragments removed by a delete.
@@ -628,9 +633,10 @@ impl OrderedIndexScanExec {
         );
         let metrics = RowMetrics::new(&self.metrics, partition);
         let schema = self.schema();
+        let visible_fragments = self.dataset.load_fragment_bitmap().await?;
         let mut streams = if let Some(addrs) = filter_mask
             .as_deref()
-            .and_then(|mask| self.small_filter_matches(mask))
+            .and_then(|mask| self.small_filter_matches(mask, &visible_fragments))
         {
             if addrs.is_empty() || self.fetch == Some(0) {
                 Vec::new()
@@ -683,12 +689,13 @@ impl OrderedIndexScanExec {
 
 /// The version and fragment of the newest data overlay that was committed
 /// after `segment` and changes indexed rows in a fragment in `scope`.
-fn newer_key_overlay(
+async fn newer_key_overlay(
     dataset: &Dataset,
     segment: &IndexMetadata,
     scope: &RoaringBitmap,
 ) -> Result<Option<(u64, u32)>> {
-    let mut overlaid = overlaid_fragments(dataset.fragments());
+    let fragments = dataset.load_all_fragments().await?;
+    let mut overlaid = overlaid_fragments(&fragments);
     overlaid.retain(|fragment_id, _| scope.contains(*fragment_id));
     let mut stale = HashMap::new();
     collect_overlay_stale_rows_for_segment(segment, &overlaid, &mut stale, dataset.schema())?;
@@ -787,9 +794,11 @@ impl LiveRows {
                 .map(|&addr| RowAddress::from(addr).fragment_id()),
         );
         let unloaded = (reached & &self.scope) - &self.loaded_fragments;
+        let ids: Vec<u64> = unloaded.iter().map(u64::from).collect();
+        let fragments = self.dataset.load_fragments(&ids).await?;
         let mut deletion_files = Vec::new();
-        for fragment_id in &unloaded {
-            match self.dataset.find_fragment(fragment_id.into()) {
+        for (fragment_id, fragment) in unloaded.iter().zip(fragments) {
+            match fragment {
                 None => self.deleted.insert_fragment(fragment_id),
                 Some(fragment) => {
                     if let Some(deletion_file) = &fragment.deletion_file {

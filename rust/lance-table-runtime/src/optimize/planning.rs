@@ -1328,7 +1328,8 @@ impl DefaultCompactionPlanner {
         // The manifest's own copy of each fragment is what gets planned, so a
         // caller's stale listing cannot carry outdated files or counts.
         let present: HashMap<u64, FileFragment> = dataset
-            .get_fragments()
+            .load_file_fragments()
+            .await?
             .into_iter()
             .map(|fragment| (fragment.id() as u64, fragment))
             .collect();
@@ -1810,7 +1811,7 @@ impl DefaultCompactionPlanner {
                 .iter()
                 .flat_map(|(task, _)| task.fragments.iter().map(|fragment| fragment.id))
                 .collect();
-            all_tasks.extend(self.plan_repacks(dataset, &rewritten)?);
+            all_tasks.extend(self.plan_repacks(dataset, &rewritten).await?);
         }
 
         let (tasks, source_budget) =
@@ -1862,7 +1863,7 @@ impl DefaultCompactionPlanner {
     ) -> Result<Vec<(TaskData, usize)>> {
         // get_fragments should be returning fragments in sorted order (by id)
         // and fragment ids should be unique
-        let fragments = dataset.get_fragments();
+        let fragments = dataset.load_file_fragments().await?;
 
         debug_assert!(
             fragments.windows(2).all(|w| w[0].id() < w[1].id()),
@@ -2072,7 +2073,7 @@ impl DefaultCompactionPlanner {
     /// columns in more than `max_data_files_per_fragment` files, as
     /// [`Table::column_layout_stats`] counts them, and
     /// `repack::plan_fragment_repack` decides what to merge.
-    fn plan_repacks(
+    async fn plan_repacks(
         &self,
         dataset: &Table,
         rewritten: &HashSet<u64>,
@@ -2093,15 +2094,14 @@ impl DefaultCompactionPlanner {
             return Ok(Vec::new());
         }
         let schema = dataset.schema();
-        let stats = dataset.column_layout_stats();
+        let resolved_fragments = dataset.view().load_all_fragments().await?;
+        let stats = crate::optimize::column_layout_stats(schema, resolved_fragments.as_slice());
         let reclaim = (self.reclaim_dead_columns && stats.iter().any(|s| s.dead_slot_ratio > 0.0))
             .then(|| {
                 let schema_ids = schema.fields_pre_order().map(|field| field.id).collect();
                 // Dropping one reference to a shared file cannot reclaim it.
                 let mut seen = HashSet::new();
-                let shared_paths = dataset
-                    .manifest
-                    .fragments
+                let shared_paths = resolved_fragments
                     .iter()
                     .flat_map(Fragment::referenced_lance_files)
                     .filter(|file| file.base_id.is_none())
@@ -2110,9 +2110,7 @@ impl DefaultCompactionPlanner {
                     .collect();
                 (schema_ids, shared_paths)
             });
-        let tasks = dataset
-            .manifest
-            .fragments
+        let tasks = resolved_fragments
             .iter()
             .zip(stats)
             .filter(|(fragment, _)| {
@@ -2200,9 +2198,8 @@ async fn dictionary_limited_rewrite_boundaries(dataset: &Table) -> Result<HashSe
     // The transaction can record the outputs before the commit gave them ids, so they
     // are found by their data files. One that took on deletions or overlays at commit
     // has changed since.
-    let unchanged = dataset
-        .manifest
-        .fragments
+    let resolved_fragments = dataset.view().load_all_fragments().await?;
+    let unchanged = resolved_fragments
         .iter()
         .filter(|fragment| fragment.deletion_file.is_none() && fragment.overlays.is_empty())
         .filter_map(|fragment| {

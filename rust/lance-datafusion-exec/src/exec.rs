@@ -21,7 +21,10 @@ use datafusion_execution::{
     TaskContext,
     config::SessionConfig,
     disk_manager::DiskManagerBuilder,
-    memory_pool::{FairSpillPool, MemoryPool, PeakRecordingPool, TrackConsumersPool},
+    memory_pool::{
+        FairSpillPool, MemoryLimit, MemoryPool, PeakRecordingPool, TrackConsumersPool,
+        UnboundedMemoryPool,
+    },
     runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
 };
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
@@ -40,7 +43,9 @@ use futures::{Stream, StreamExt, stream};
 use lance_arrow::SchemaExt;
 use lance_core::{
     Error, Result,
-    memory::{Component, register_component},
+    memory::{
+        Component, cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes, register_component,
+    },
     utils::{
         futures::FinallyStreamExt,
         tracing::{EXECUTION_PLAN_RUN, TRACE_EXECUTION},
@@ -53,7 +58,8 @@ use crate::{
     utils::{
         BYTES_READ_METRIC, INDEX_CACHE_HITS_METRIC, INDEX_CACHE_MISSES_METRIC,
         INDEX_COMPARISONS_METRIC, INDICES_LOADED_METRIC, IOPS_METRIC, MetricsExt,
-        PARTS_LOADED_METRIC, PEAK_RESERVED_BYTES_METRIC, REQUESTS_METRIC,
+        PARTS_LOADED_METRIC, PEAK_RESERVED_BYTES_METRIC, READ_MAX_GAP_TIME_NS_METRIC,
+        READ_MAX_TIME_NS_METRIC, REQUESTS_METRIC,
     },
 };
 
@@ -656,6 +662,133 @@ pub fn track_execution_memory(
     task_context.with_runtime(Arc::new(runtime))
 }
 
+/// Create a tracked, peak-recording spillable memory pool for a single
+/// operation and register it once with process memory telemetry.
+#[doc(hidden)]
+pub fn new_tracked_memory_pool(pool_size: usize) -> Arc<PeakRecordingPool> {
+    let inner: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(
+        FairSpillPool::new(pool_size),
+        NonZero::try_from(16).unwrap(),
+    ));
+    let pool = Arc::new(PeakRecordingPool::new(inner));
+    let dyn_pool: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    register_component(Component::DataFusionPool, &dyn_pool, pool_reserved_bytes);
+    pool
+}
+
+/// Resolve the per-build scalar memory-pool size override given an optional
+/// cgroup `memory_limit`, an optional explicit pool override (e.g.
+/// `LANCE_MEM_POOL_SIZE` or an injected pool limit), and `default_pool_size`.
+///
+/// Returns `Some(capped_bytes)` when `memory_limit` is present and no explicit
+/// override supersedes it: under constrained cgroups (`< 2 GiB`), caps at
+/// `limit / 5`; at `>= 2 GiB`, caps at `limit / 4`. Returns `None` when no
+/// override applies.
+#[doc(hidden)]
+pub fn resolve_scalar_pool_bytes(
+    memory_limit: Option<u64>,
+    explicit_pool_override: Option<u64>,
+    default_pool_size: u64,
+) -> Option<u64> {
+    match (memory_limit, explicit_pool_override) {
+        (Some(limit), None) => {
+            let divisor = if constrained_cgroup_limit_bytes(Some(limit)).is_some() {
+                5
+            } else {
+                4
+            };
+            Some(default_pool_size.min((limit / divisor).max(1)))
+        }
+        _ => None,
+    }
+}
+
+/// Construct a single per-build/per-merge [`PeakRecordingPool`] using the
+/// canonical scalar index memory-pool sizing policy:
+///
+/// 1. Honors `LANCE_BYPASS_SPILLING` (`UnboundedMemoryPool` wrapped in `PeakRecordingPool`).
+/// 2. Honors explicit `LANCE_MEM_POOL_SIZE` (> 0).
+/// 3. Caps `LanceExecutionOptions::default().mem_pool_size()` by `memory_limit_override`
+///    (or `cgroup_memory_limit_bytes()`) via [`resolve_scalar_pool_bytes`].
+/// 4. Wraps `FairSpillPool` in `TrackConsumersPool(16)` + `PeakRecordingPool` and registers
+///    once with process memory telemetry (`Component::DataFusionPool`).
+#[doc(hidden)]
+pub fn new_scalar_build_memory_pool(memory_limit_override: Option<u64>) -> Arc<PeakRecordingPool> {
+    let exec_options = LanceExecutionOptions {
+        use_spilling: true,
+        ..Default::default()
+    };
+    if !exec_options.use_spilling() {
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(
+            UnboundedMemoryPool::default(),
+        )));
+        let dyn_pool: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        register_component(Component::DataFusionPool, &dyn_pool, pool_reserved_bytes);
+        return pool;
+    }
+    let explicit_env = std::env::var("LANCE_MEM_POOL_SIZE")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let default_bytes = exec_options.mem_pool_size();
+    let memory_limit = memory_limit_override.or_else(cgroup_memory_limit_bytes);
+    let pool_bytes = explicit_env
+        .or_else(|| resolve_scalar_pool_bytes(memory_limit, explicit_env, default_bytes))
+        .unwrap_or(default_bytes);
+    let pool_bytes = usize::try_from(pool_bytes).unwrap_or(usize::MAX).max(1);
+    new_tracked_memory_pool(pool_bytes)
+}
+
+/// Builds a [`RuntimeEnv`] backed by an already-constructed `memory_pool`.
+///
+/// Unlike [`new_runtime_env`], this does not allocate a fresh pool or register
+/// a duplicate process memory component, allowing multiple stages of one build
+/// or merge to share one pool.
+#[doc(hidden)]
+pub fn new_runtime_env_with_pool(
+    options: &LanceExecutionOptions,
+    memory_pool: Arc<dyn MemoryPool>,
+) -> Arc<RuntimeEnv> {
+    let mut runtime_env_builder = RuntimeEnvBuilder::new().with_memory_pool(memory_pool);
+    if options.use_spilling() {
+        let disk_manager_builder = DiskManagerBuilder::default()
+            .with_max_temp_directory_size(options.max_temp_directory_size());
+        runtime_env_builder = runtime_env_builder.with_disk_manager_builder(disk_manager_builder);
+    }
+    runtime_env_builder.build_arc().unwrap()
+}
+
+/// Returns a new task context backed by an already-constructed `memory_pool`.
+///
+/// Preserves the exact caller `Arc<dyn MemoryPool>` without wrapping it in a
+/// duplicate [`PeakRecordingPool`], so a single per-build pool observes all
+/// stages executed under this context.
+#[doc(hidden)]
+pub fn new_task_context_with_pool(
+    options: &LanceExecutionOptions,
+    memory_pool: Arc<dyn MemoryPool>,
+) -> Result<Arc<TaskContext>> {
+    let mut sizing_options = options.clone();
+    if sizing_options.mem_pool_size.is_none()
+        && let MemoryLimit::Finite(limit) = memory_pool.memory_limit()
+    {
+        sizing_options.mem_pool_size = Some(limit as u64);
+    }
+    let mut session_config = new_session_config(&sizing_options);
+    if let Some(batch_size) = options.validated_batch_size()? {
+        session_config.options_mut().execution.batch_size = ConfigNonZeroUsize::try_new(batch_size)
+            .map_err(|_| {
+                Error::invalid_input(format!(
+                    "batch_size must be greater than 0, got {batch_size}"
+                ))
+            })?;
+    }
+    let task_context = TaskContext::default()
+        .with_session_config(session_config)
+        .with_runtime(new_runtime_env_with_pool(&sizing_options, memory_pool));
+    Ok(Arc::new(task_context))
+}
+
 /// Returns a new task context to execute one plan with `options`.
 ///
 /// The context has no registered functions, so it can only execute plans
@@ -873,6 +1006,12 @@ fn collect_unvisited_metrics(
                 IOPS_METRIC => counts.iops += gauge.value(),
                 REQUESTS_METRIC => counts.requests += gauge.value(),
                 BYTES_READ_METRIC => counts.bytes_read += gauge.value(),
+                // Longest single reads, so adding them up would describe no read.
+                READ_MAX_TIME_NS_METRIC | READ_MAX_GAP_TIME_NS_METRIC => {
+                    let name = metric_name.as_ref().to_string();
+                    let longest = counts.all_counts.entry(name).or_default();
+                    *longest = gauge.value().max(*longest);
+                }
                 _ => {}
             }
         }
@@ -963,6 +1102,22 @@ pub fn execute_plan(
     options: LanceExecutionOptions,
 ) -> Result<SendableRecordBatchStream> {
     let task_context = new_task_context(&options)?;
+    execute_plan_with_context(plan, options, task_context)
+}
+
+/// Executes a plan under a task context sharing an existing `memory_pool`.
+#[doc(hidden)]
+pub fn execute_plan_with_pool(
+    plan: Arc<dyn ExecutionPlan>,
+    mut options: LanceExecutionOptions,
+    memory_pool: Arc<dyn MemoryPool>,
+) -> Result<SendableRecordBatchStream> {
+    if options.mem_pool_size.is_none()
+        && let MemoryLimit::Finite(limit) = memory_pool.memory_limit()
+    {
+        options.mem_pool_size = Some(limit as u64);
+    }
+    let task_context = new_task_context_with_pool(&options, memory_pool)?;
     execute_plan_with_context(plan, options, task_context)
 }
 

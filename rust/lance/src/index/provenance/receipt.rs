@@ -335,7 +335,7 @@ async fn record_built_coverage_parts(
     segment_files: &[lance_table::format::IndexFile],
 ) -> Result<()> {
     let snapshot_etag = dataset.manifest_location().e_tag.clone();
-    let covered = bitmap & dataset.fragment_bitmap().as_ref();
+    let covered = bitmap & dataset.load_fragment_bitmap().await?.as_ref();
     if covered.is_empty() {
         return Ok(());
     }
@@ -495,8 +495,8 @@ pub(super) async fn check_staged_coverage_record(
     } else {
         None
     };
-    let built = Snapshot::new(built);
-    let current = Snapshot::new(dataset.clone());
+    let built = Snapshot::new(built).await?;
+    let current = Snapshot::new(dataset.clone()).await?;
     let fields = indexed.iter().copied().collect::<Vec<_>>();
     let mut verified = RoaringBitmap::new();
     for id in record.fragments {

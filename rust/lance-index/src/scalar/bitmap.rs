@@ -30,6 +30,7 @@ use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, UInt64Array, new_nu
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion_common::ScalarValue;
+use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_physical_plan::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
@@ -56,7 +57,12 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
-use super::lance_format::{BinaryReadWindow, CurrentIndexReader, LanceIndexStore, OpenedIndexFile};
+use super::lance_format::{
+    BinaryReadWindow, CurrentIndexReader, DirectPostingBuffer, LanceIndexStore, OpenedIndexFile,
+};
+use super::memory_pool::{
+    ScalarBuildReservation, ScalarMemoryStats, default_scalar_memory_pool, pool_limit_bytes,
+};
 use super::{
     AnyQuery, IndexFile, IndexStore, LOOKUP_BATCH_SIZE, ScalarIndex, SearchOptions, lookup_batch,
 };
@@ -75,7 +81,6 @@ use crate::{
         registry::{
             BasicTrainer, DefaultTrainingRequest, QueryDomain, ScalarIndexLoad, ScalarIndexPlugin,
             TrainingCriteria, TrainingOrdering, TrainingRequest, VALUE_COLUMN_NAME,
-            single_flight_open,
         },
     },
 };
@@ -112,6 +117,10 @@ const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STATE_LOOKUP_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 const MAX_ROWS_PER_CHUNK: usize = 2 * 1024;
+/// Threshold above which a bitmap index defers reading its NULL posting on
+/// open and instead loads it on demand as a separately weighted `BitmapKey`
+/// entry in `self.index_cache`.
+const LAZY_NULL_BITMAP_THRESHOLD_BYTES: u64 = 256 * 1024;
 /// Cap concurrent `BitmapIndex::prewarm` chunk reads to bound peak transient
 /// `RecordBatch` and bitmap remap memory on high-parallelism object stores.
 const MAX_PREWARM_CONCURRENCY: usize = 4;
@@ -265,6 +274,13 @@ impl LazyIndexReader {
         Ok(self.opened().await?.into_reader())
     }
 
+    async fn uses_custom_reader(&self) -> bool {
+        matches!(
+            *self.index_reader.lock().await,
+            Some(OpenedIndexFile::Other(_))
+        )
+    }
+
     async fn opened(&self) -> Result<OpenedIndexFile> {
         let mut reader = self.index_reader.lock().await;
         if reader.is_none() {
@@ -378,6 +394,34 @@ fn in_list_offset(
     Ok(offset.copied())
 }
 
+/// Immutable, fixed-weight representation of a [`BitmapIndex`]'s NULL posting.
+///
+/// Storing only coordinates for large NULL bitmaps keeps cached index states
+/// free of post-insertion `DeepSizeOf` growth (`QuickEntry` retains its
+/// insertion-time weight); on-demand loads go through
+/// [`BitmapIndex::load_bitmap_at`], creating a separately weighted `BitmapKey`
+/// entry in `self.index_cache`.
+mod cost;
+use cost::BitmapFileMetadata;
+
+#[derive(Clone, Debug)]
+enum NullBitmapState {
+    Loaded(Arc<RowAddrTreeMap>),
+    Lazy {
+        null_location: usize,
+        null_page_bytes: Option<u64>,
+    },
+}
+
+impl DeepSizeOf for NullBitmapState {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        match self {
+            Self::Loaded(map) => map.deep_size_of_children(context),
+            Self::Lazy { .. } => 0,
+        }
+    }
+}
+
 /// A scalar index that stores a bitmap for each possible value
 ///
 /// This index works best for low-cardinality columns, where the number of unique values is small.
@@ -393,7 +437,7 @@ pub struct BitmapIndex {
     /// for quickly locating the row and reading it out
     index_map: Arc<BTreeMap<OrderableScalarValue, usize>>,
 
-    null_map: Arc<RowAddrTreeMap>,
+    null_state: NullBitmapState,
 
     value_type: DataType,
 
@@ -409,6 +453,13 @@ pub struct BitmapIndex {
     batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
 
     lazy_reader: LazyIndexReader,
+
+    /// Footer-level page/file byte metadata captured on open (zero payload I/O).
+    metadata: Option<BitmapFileMetadata>,
+
+    /// Per-query lazy footer cache for disk-cache-restored [`BitmapIndexState`]
+    /// handles where `metadata` is initially `None`. Never stored in `LanceCache`.
+    metadata_cell: Arc<tokio::sync::OnceCell<BitmapFileMetadata>>,
 
     /// Whether this segment's bitmaps hold physical row addresses (`true`)
     /// or row ids directly (`false`, a legacy segment persisted before
@@ -522,25 +573,18 @@ impl DeepSizeOf for BitmapIndexState {
 }
 
 impl BitmapIndexState {
-    pub(crate) fn from_index(index: &BitmapIndex) -> Self {
-        Self {
-            null_map: index.null_map.clone(),
+    pub(crate) fn from_index(index: &BitmapIndex) -> Result<Self> {
+        let NullBitmapState::Loaded(null_map) = &index.null_state else {
+            return Err(Error::internal(
+                "BitmapIndexState::from_index requires an eagerly loaded null_map".to_string(),
+            ));
+        };
+        Ok(Self {
+            null_map: null_map.clone(),
             value_type: index.value_type.clone(),
             index_map: index.index_map.clone(),
             results_are_row_addresses: index.results_are_row_addresses,
-        }
-    }
-
-    fn from_scalar_index(index: &dyn ScalarIndex) -> Result<Self> {
-        let bitmap = index
-            .as_any()
-            .downcast_ref::<BitmapIndex>()
-            .ok_or_else(|| {
-                Error::internal(
-                    "BitmapIndexState::from_scalar_index called with a non-bitmap index",
-                )
-            })?;
-        Ok(Self::from_index(bitmap))
+        })
     }
 
     pub(crate) fn to_bitmap_index(
@@ -549,13 +593,14 @@ impl BitmapIndexState {
         index_cache: &LanceCache,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Arc<BitmapIndex>> {
-        Ok(Arc::new(BitmapIndex::new(
+        Ok(Arc::new(BitmapIndex::new_with_state(
             self.index_map.clone(),
-            self.null_map.clone(),
+            NullBitmapState::Loaded(self.null_map.clone()),
             self.value_type.clone(),
             store,
             WeakLanceCache::from(index_cache),
             frag_reuse_index,
+            None,
             self.results_are_row_addresses,
         )))
     }
@@ -755,53 +800,197 @@ impl CacheKey for BitmapIndexStateKey {
     }
 }
 
+/// Memory-only, reader-free snapshot of a [`BitmapIndex`] that preserves
+/// fixed-weight [`NullBitmapState::Lazy`] coordinates and footer metadata
+/// without serializing lazy NULLs to disk cache.
+#[derive(Debug, Clone)]
+struct BitmapIndexLazyState {
+    null_state: NullBitmapState,
+    value_type: DataType,
+    index_map: Arc<BTreeMap<OrderableScalarValue, usize>>,
+    metadata: Option<BitmapFileMetadata>,
+    results_are_row_addresses: bool,
+}
+
+impl DeepSizeOf for BitmapIndexLazyState {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.null_state.deep_size_of_children(context)
+            + self.index_map.deep_size_of_children(context)
+            + self
+                .metadata
+                .as_ref()
+                .map_or(0, |meta| meta.deep_size_of_children(context))
+    }
+}
+
+impl BitmapIndexLazyState {
+    fn from_index(index: &BitmapIndex) -> Self {
+        Self {
+            null_state: index.null_state.clone(),
+            value_type: index.value_type.clone(),
+            index_map: index.index_map.clone(),
+            metadata: index.metadata.clone(),
+            results_are_row_addresses: index.results_are_row_addresses,
+        }
+    }
+
+    fn from_scalar_index(index: &dyn ScalarIndex) -> Result<Self> {
+        let bitmap = index
+            .as_any()
+            .downcast_ref::<BitmapIndex>()
+            .ok_or_else(|| {
+                Error::internal(
+                    "BitmapIndexLazyState::from_scalar_index called with a non-bitmap index",
+                )
+            })?;
+        Ok(Self::from_index(bitmap))
+    }
+
+    fn to_loaded_disk_state(&self) -> Option<BitmapIndexState> {
+        match &self.null_state {
+            NullBitmapState::Loaded(null_map) => Some(BitmapIndexState {
+                null_map: null_map.clone(),
+                value_type: self.value_type.clone(),
+                index_map: self.index_map.clone(),
+                results_are_row_addresses: self.results_are_row_addresses,
+            }),
+            NullBitmapState::Lazy { .. } => None,
+        }
+    }
+
+    fn to_bitmap_index(
+        &self,
+        store: Arc<dyn IndexStore>,
+        index_cache: &LanceCache,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    ) -> Result<Arc<BitmapIndex>> {
+        Ok(Arc::new(BitmapIndex::new_with_state(
+            self.index_map.clone(),
+            self.null_state.clone(),
+            self.value_type.clone(),
+            store,
+            WeakLanceCache::from(index_cache),
+            frag_reuse_index,
+            self.metadata.clone(),
+            self.results_are_row_addresses,
+        )))
+    }
+}
+
+/// Memory-only cache key for [`BitmapIndexLazyState`] (`codec() -> None`).
+struct BitmapIndexLazyStateKey;
+
+impl CacheKey for BitmapIndexLazyStateKey {
+    type ValueType = BitmapIndexLazyState;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        "lazy-state".into()
+    }
+
+    fn type_name() -> &'static str {
+        "BitmapIndexLazyState"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.bitmap-index-lazy-state-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_variant(0);
+    }
+
+    fn codec() -> Option<CacheCodec> {
+        None
+    }
+}
+
 impl BitmapIndex {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    fn new_with_state(
         index_map: Arc<BTreeMap<OrderableScalarValue, usize>>,
-        null_map: Arc<RowAddrTreeMap>,
+        null_state: NullBitmapState,
         value_type: DataType,
         store: Arc<dyn IndexStore>,
         index_cache: WeakLanceCache,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        metadata: Option<BitmapFileMetadata>,
         results_are_row_addresses: bool,
     ) -> Self {
         let lazy_reader = LazyIndexReader::new(store.clone());
         Self {
             index_map,
-            null_map,
+            null_state,
             value_type,
             store,
             index_cache,
             frag_reuse_index,
             batch_remapper: None,
             lazy_reader,
+            metadata,
+            metadata_cell: Arc::new(tokio::sync::OnceCell::new()),
             results_are_row_addresses,
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_with_batch_remapping(
+    fn new_with_batch_remapping_state(
         index_map: Arc<BTreeMap<OrderableScalarValue, usize>>,
-        null_map: Arc<RowAddrTreeMap>,
+        null_state: NullBitmapState,
         value_type: DataType,
         store: Arc<dyn IndexStore>,
         index_cache: WeakLanceCache,
         batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
+        metadata: Option<BitmapFileMetadata>,
         results_are_row_addresses: bool,
     ) -> Self {
-        let mut index = Self::new(
+        let mut index = Self::new_with_state(
             index_map,
-            null_map,
+            null_state,
             value_type,
             store,
             index_cache,
             None,
+            metadata,
             results_are_row_addresses,
         );
         index.batch_remapper = batch_remapper;
         debug_assert!(index.frag_reuse_index.is_none() || index.batch_remapper.is_none());
         index
+    }
+
+    async fn open_lookup_file(store: &dyn IndexStore) -> Result<OpenedIndexFile> {
+        if let Some(lance_store) = store.as_any().downcast_ref::<LanceIndexStore>() {
+            lance_store.open_bitmap_postings(BITMAP_LOOKUP_NAME).await
+        } else {
+            Ok(OpenedIndexFile::Other(
+                store.open_index_file(BITMAP_LOOKUP_NAME).await?,
+            ))
+        }
+    }
+
+    async fn should_defer_null_bitmap(
+        store: &dyn IndexStore,
+        index_cache: &WeakLanceCache,
+        metadata: &BitmapFileMetadata,
+        null_loc: usize,
+    ) -> (bool, Option<u64>) {
+        if metadata.page_spans.is_some() {
+            let null_bytes = metadata
+                .load_row_bytes_for_defer_check(
+                    store,
+                    index_cache,
+                    null_loc,
+                    LAZY_NULL_BITMAP_THRESHOLD_BYTES,
+                )
+                .await;
+            let defer = null_bytes.is_none_or(|b| b > LAZY_NULL_BITMAP_THRESHOLD_BYTES);
+            (defer, null_bytes)
+        } else {
+            let defer = metadata
+                .file_size
+                .is_none_or(|size| size > LAZY_NULL_BITMAP_THRESHOLD_BYTES);
+            (defer, metadata.file_size)
+        }
     }
 
     pub(crate) async fn load(
@@ -810,41 +999,63 @@ impl BitmapIndex {
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
-        let page_lookup_file = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+        let opened = Self::open_lookup_file(store.as_ref()).await?;
+        let page_lookup_file = opened.clone().into_reader();
         let total_rows = page_lookup_file.num_rows();
         let value_type = page_lookup_file.schema().fields[0].data_type();
+        let metadata = BitmapFileMetadata::from_opened(store.as_ref(), &opened);
+        let weak_cache = WeakLanceCache::from(index_cache);
 
         if total_rows == 0 {
-            return Ok(Arc::new(Self::new(
+            return Ok(Arc::new(Self::new_with_state(
                 Arc::new(BTreeMap::new()),
-                Arc::new(RowAddrTreeMap::default()),
+                NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
                 value_type,
                 store,
-                WeakLanceCache::from(index_cache),
+                weak_cache,
                 frag_reuse_index,
+                Some(metadata),
                 results_are_row_addresses,
             )));
         }
 
         let (index_map, null_location) =
             Self::load_key_map(page_lookup_file.as_ref(), total_rows).await?;
-        let mut null_map = Arc::new(RowAddrTreeMap::default());
-        if let Some(null_loc) = null_location {
-            let mut bitmap = Self::read_null_bitmap(page_lookup_file.as_ref(), null_loc).await?;
-            // Apply fragment remapping if needed
-            if let Some(fri) = &frag_reuse_index {
-                bitmap = fri.remap_row_addrs_tree_map(&bitmap);
+        let null_state = match null_location {
+            None => NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
+            Some(null_loc) => {
+                let (defer, null_page_bytes) = Self::should_defer_null_bitmap(
+                    store.as_ref(),
+                    &weak_cache,
+                    &metadata,
+                    null_loc,
+                )
+                .await;
+                if defer {
+                    NullBitmapState::Lazy {
+                        null_location: null_loc,
+                        null_page_bytes,
+                    }
+                } else {
+                    let mut bitmap =
+                        Self::read_null_bitmap(page_lookup_file.as_ref(), null_loc).await?;
+                    // Apply fragment remapping if needed
+                    if let Some(fri) = &frag_reuse_index {
+                        bitmap = fri.remap_row_addrs_tree_map(&bitmap);
+                    }
+                    NullBitmapState::Loaded(Arc::new(bitmap))
+                }
             }
-            null_map = Arc::new(bitmap);
-        }
+        };
 
-        Ok(Arc::new(Self::new(
+        Ok(Arc::new(Self::new_with_state(
             Arc::new(index_map),
-            null_map,
+            null_state,
             value_type,
             store,
-            WeakLanceCache::from(index_cache),
+            weak_cache,
             frag_reuse_index,
+            Some(metadata),
             results_are_row_addresses,
         )))
     }
@@ -858,43 +1069,151 @@ impl BitmapIndex {
         results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        let page_lookup_file = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+        let opened = Self::open_lookup_file(store.as_ref()).await?;
+        let page_lookup_file = opened.clone().into_reader();
         let total_rows = page_lookup_file.num_rows();
         let value_type = page_lookup_file.schema().fields[0].data_type();
+        let metadata = BitmapFileMetadata::from_opened(store.as_ref(), &opened);
+        let weak_cache = WeakLanceCache::from(index_cache);
 
         if total_rows == 0 {
-            return Ok(Arc::new(Self::new_with_batch_remapping(
+            return Ok(Arc::new(Self::new_with_batch_remapping_state(
                 Arc::new(BTreeMap::new()),
-                Arc::new(RowAddrTreeMap::default()),
+                NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
                 value_type,
                 store,
-                WeakLanceCache::from(index_cache),
+                weak_cache,
                 remapping,
+                Some(metadata),
                 results_are_row_addresses,
             )));
         }
 
         let (index_map, null_location) =
             Self::load_key_map(page_lookup_file.as_ref(), total_rows).await?;
-        let mut null_map = Arc::new(RowAddrTreeMap::default());
-        if let Some(null_loc) = null_location {
-            let mut bitmap = Self::read_null_bitmap(page_lookup_file.as_ref(), null_loc).await?;
-            // Apply fragment remapping if needed
-            if let Some(remapper) = &remapping {
-                bitmap = remap_row_addrs_tree_map_async(remapper.as_ref(), &bitmap).await?;
+        let null_state = match null_location {
+            None => NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
+            Some(null_loc) => {
+                let (defer, null_page_bytes) = Self::should_defer_null_bitmap(
+                    store.as_ref(),
+                    &weak_cache,
+                    &metadata,
+                    null_loc,
+                )
+                .await;
+                if defer {
+                    NullBitmapState::Lazy {
+                        null_location: null_loc,
+                        null_page_bytes,
+                    }
+                } else {
+                    let mut bitmap =
+                        Self::read_null_bitmap(page_lookup_file.as_ref(), null_loc).await?;
+                    // Apply fragment remapping if needed
+                    if let Some(remapper) = &remapping {
+                        bitmap = remap_row_addrs_tree_map_async(remapper.as_ref(), &bitmap).await?;
+                    }
+                    NullBitmapState::Loaded(Arc::new(bitmap))
+                }
             }
-            null_map = Arc::new(bitmap);
-        }
+        };
 
-        Ok(Arc::new(Self::new_with_batch_remapping(
+        Ok(Arc::new(Self::new_with_batch_remapping_state(
             Arc::new(index_map),
-            null_map,
+            null_state,
             value_type,
             store,
-            WeakLanceCache::from(index_cache),
+            weak_cache,
             remapping,
+            Some(metadata),
             results_are_row_addresses,
         )))
+    }
+
+    pub(crate) fn has_null_entries(&self) -> bool {
+        match &self.null_state {
+            NullBitmapState::Loaded(map) => !map.is_empty(),
+            NullBitmapState::Lazy { .. } => true,
+        }
+    }
+
+    /// Materialize the NULL posting if it was deferred so callers that embed
+    /// [`BitmapIndexState`] (e.g. [`super::label_list::LabelListIndex`]) can
+    /// serialize a `Loaded` state.
+    pub(crate) async fn into_eager_null_map(self: Arc<Self>) -> Result<Arc<Self>> {
+        if matches!(self.null_state, NullBitmapState::Loaded(_)) {
+            return Ok(self);
+        }
+        let null_map = self.load_null_map(None).await?;
+        let mut owned = (*self).clone();
+        owned.null_state = NullBitmapState::Loaded(Arc::new((*null_map).clone()));
+        Ok(Arc::new(owned))
+    }
+
+    async fn load_null_map(
+        &self,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Held<RowAddrTreeMap>> {
+        match &self.null_state {
+            NullBitmapState::Loaded(map) => Ok(Held::unheld(map.clone())),
+            NullBitmapState::Lazy { null_location, .. } => {
+                // Delegate directly to `load_bitmap_at` so the materialized
+                // NULL posting is cached as its own separately weighted
+                // `BitmapKey` entry in `self.index_cache` with exact
+                // `DeepSizeOf` eviction, single-flight coalescing, read-budget
+                // reservation, and row-address remapping.
+                self.load_bitmap_at(*null_location, metrics, true).await
+            }
+        }
+    }
+
+    /// Load the NULL posting for merge or remap under `writer`'s unified
+    /// `MemoryPool` ledger. Already-loaded or cached NULL postings are reused
+    /// without re-decoding; cache-miss deferred `Lazy` postings route through
+    /// [`writer::read_admitted_bitmap_row`] so pre-decode admission runs
+    /// strictly before deserialization without polluting the query cache.
+    async fn load_admitted_null_map(
+        &self,
+        writer: &mut BitmapBatchWriter,
+        old: Option<&mut OldSegments<'_>>,
+    ) -> Result<AdmittedBitmap> {
+        match &self.null_state {
+            NullBitmapState::Loaded(map) => Ok(AdmittedBitmap::Shared(Arc::clone(map))),
+            NullBitmapState::Lazy { null_location, .. } => {
+                let key = BitmapKey::try_new(*null_location)?;
+                if let Some(cached) = self.index_cache.get_with_key(&key).await {
+                    return Ok(AdmittedBitmap::Shared(cached));
+                }
+                Ok(AdmittedBitmap::Owned(
+                    writer::read_admitted_bitmap_row(self, *null_location, writer, old).await?,
+                ))
+            }
+        }
+    }
+
+    async fn file_metadata(&self) -> Result<&BitmapFileMetadata> {
+        if let Some(meta) = &self.metadata {
+            return Ok(meta);
+        }
+        self.metadata_cell
+            .get_or_try_init(|| async {
+                let opened = self.lazy_reader.opened().await?;
+                Ok(BitmapFileMetadata::from_opened(
+                    self.store.as_ref(),
+                    &opened,
+                ))
+            })
+            .await
+    }
+
+    #[cfg(test)]
+    fn null_map_for_test(&self) -> &RowAddrTreeMap {
+        match &self.null_state {
+            NullBitmapState::Loaded(map) => map.as_ref(),
+            NullBitmapState::Lazy { .. } => {
+                panic!("null_map_for_test called on a BitmapIndex with lazy null_state")
+            }
+        }
     }
 
     /// Stream the page lookup file's keys column in bounded batches (never the
@@ -950,7 +1269,7 @@ impl BitmapIndex {
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<Held<RowAddrTreeMap>> {
         if key.0.is_null() {
-            return Ok(Held::unheld(self.null_map.clone()));
+            return self.load_null_map(metrics).await;
         }
 
         // A value that isn't in `index_map` never reaches the loader or the
@@ -1168,7 +1487,9 @@ impl BitmapIndex {
     async fn load_all_rows(&self, metrics: &dyn MetricsCollector) -> Result<RowAddrTreeMap> {
         let offsets = self.index_map.values().copied().collect();
         let mut rows = self.load_contiguous_range(offsets, metrics).await?;
-        rows |= self.null_map.as_ref();
+        if self.has_null_entries() {
+            rows |= self.load_null_map(Some(metrics)).await?.as_ref();
+        }
         Ok(rows)
     }
 
@@ -1457,16 +1778,61 @@ impl BitmapIndex {
         Ok(())
     }
 
-    /// Read one row set straight from the lookup file, remapped through the
-    /// fragment-reuse index but neither served from nor written to the index
-    /// cache.
-    async fn read_bitmap_at(&self, row_offset: usize) -> Result<RowAddrTreeMap> {
+    /// Read one raw serialized bitmap row straight from the lookup file without
+    /// deserializing or touching the index cache.
+    async fn read_raw_bitmap_row(&self, row_offset: usize) -> Result<RawBitmapRow> {
+        if let Some(lance_store) = self.store.as_any().downcast_ref::<LanceIndexStore>()
+            && !lance_store.has_payload_read_budget()
+            && !self.lazy_reader.uses_custom_reader().await
+            && let Some(metadata) = self.metadata.as_ref().or_else(|| self.metadata_cell.get())
+            && let Some((range, direct_buffer)) = metadata
+                .cached_direct_posting_range(&self.index_cache, row_offset)
+                .await
+        {
+            let raw = lance_store
+                .read_file_range(BITMAP_LOOKUP_NAME, range, metadata.file_size)
+                .await?;
+            let payload_offset = match direct_buffer {
+                DirectPostingBuffer::LegacyRaw { .. } => Some(0),
+                DirectPostingBuffer::FullZipLenPrefixed32 { .. } => raw.get(..4).and_then(|hdr| {
+                    let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+                    (len == raw.len() - 4).then_some(4)
+                }),
+            };
+            if let Some(payload_offset) = payload_offset {
+                return Ok(RawBitmapRow::Direct {
+                    raw,
+                    payload_offset,
+                });
+            }
+        }
+
         let page_lookup_file = self.lazy_reader.get().await?;
         let batch = page_lookup_file
             .read_range(row_offset..row_offset + 1, Some(&["bitmaps"]))
             .await?;
+        let values = batch
+            .column_by_name("bitmaps")
+            .and_then(|column| column.as_any().downcast_ref::<BinaryArray>())
+            .ok_or_else(|| {
+                Error::corrupt_file_named(BITMAP_LOOKUP_NAME, "invalid bitmap column type")
+            })?;
+        if values.len() != 1 || values.is_null(0) {
+            return Err(Error::corrupt_file_named(
+                BITMAP_LOOKUP_NAME,
+                "expected one non-null bitmap",
+            ));
+        }
+        Ok(RawBitmapRow::Batch(values.clone()))
+    }
 
-        self.remap_stored_bitmap(decode_posting(&batch)?).await
+    /// Read one row set straight from the lookup file, remapped through the
+    /// fragment-reuse index but neither served from nor written to the index
+    /// cache.
+    async fn read_bitmap_at(&self, row_offset: usize) -> Result<RowAddrTreeMap> {
+        let raw = self.read_raw_bitmap_row(row_offset).await?;
+        self.remap_stored_bitmap(deserialize_bitmap(raw.payload(), BITMAP_LOOKUP_NAME)?)
+            .await
     }
 
     /// Translate a bitmap as stored in the lookup file into current row
@@ -1520,8 +1886,15 @@ impl BitmapIndex {
         let mut merged: BTreeMap<OrderableScalarValue, RowAddrTreeMap> = BTreeMap::new();
         let total_rows = reader.num_rows();
         if total_rows > 0 {
-            let mut stream =
-                stream_lookup_rows(reader, 0..total_rows, &["keys", "bitmaps"], 4096, 2).await?;
+            let mut stream = stream_lookup_rows(
+                reader,
+                0..total_rows,
+                &["keys", "bitmaps"],
+                4096,
+                2,
+                BITMAP_BATCH_BYTES,
+            )
+            .await?;
             while let Some(batch) = stream.try_next().await? {
                 let keys = batch.column_by_name("keys").ok_or_else(|| {
                     Error::corrupt_file_named(
@@ -1577,6 +1950,45 @@ impl BitmapIndex {
         dest_store: &dyn IndexStore,
         old_data_filters: &[Option<super::OldIndexDataFilter>],
     ) -> Result<CreatedIndex> {
+        Self::merge_segments_with_memory_pool(
+            segments,
+            new_data,
+            dest_store,
+            old_data_filters,
+            default_scalar_memory_pool(),
+        )
+        .await
+    }
+
+    /// Workspace-internal hook threading an explicit per-build DataFusion
+    /// `MemoryPool` through Bitmap segment merge, reader windows, and writer.
+    #[doc(hidden)]
+    pub async fn merge_segments_with_memory_pool(
+        segments: &[Arc<Self>],
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        old_data_filters: &[Option<super::OldIndexDataFilter>],
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Result<CreatedIndex> {
+        let (created, _stats) = Self::merge_segments_with_memory_pool_and_stats(
+            segments,
+            new_data,
+            dest_store,
+            old_data_filters,
+            memory_pool,
+        )
+        .await?;
+        Ok(created)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn merge_segments_with_memory_pool_and_stats(
+        segments: &[Arc<Self>],
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        old_data_filters: &[Option<super::OldIndexDataFilter>],
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Result<(CreatedIndex, Arc<ScalarMemoryStats>)> {
         crate::resources::admission::check_unscoped_index_build("bitmap merge segments")?;
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
@@ -1631,25 +2043,31 @@ impl BitmapIndex {
             })
             .collect();
 
-        let file = BitmapIndexPlugin::streaming_build_and_write(
+        let stats = Arc::new(ScalarMemoryStats::default());
+        let file = BitmapIndexPlugin::streaming_build_and_write_with_pool(
             new_data,
             old_segments,
             dest_store,
             BITMAP_LOOKUP_NAME,
+            memory_pool,
+            stats.clone(),
         )
         .await?;
 
-        Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pbold::BitmapIndexDetails::default())
-                .unwrap(),
-            // Preserve the source segments' own domain (checked above to
-            // agree) rather than the latest version this build can write:
-            // merging row-id-domain segments (valid on a dataset without
-            // stable row ids) must not silently flip the result to
-            // address-domain.
-            index_version: bitmap_version_for_domain(first.results_are_row_addresses),
-            files: vec![file],
-        })
+        Ok((
+            CreatedIndex {
+                index_details: prost_types::Any::from_msg(&pbold::BitmapIndexDetails::default())
+                    .unwrap(),
+                // Preserve the source segments' own domain (checked above to
+                // agree) rather than the latest version this build can write:
+                // merging row-id-domain segments (valid on a dataset without
+                // stable row ids) must not silently flip the result to
+                // address-domain.
+                index_version: bitmap_version_for_domain(first.results_are_row_addresses),
+                files: vec![file],
+            },
+            stats,
+        ))
     }
 }
 
@@ -1766,7 +2184,7 @@ impl Index for BitmapIndex {
 
     fn statistics(&self) -> Result<serde_json::Value> {
         let stats = BitmapStatistics {
-            num_bitmaps: self.index_map.len() + if !self.null_map.is_empty() { 1 } else { 0 },
+            num_bitmaps: self.index_map.len() + usize::from(self.has_null_entries()),
         };
         serde_json::to_value(stats).map_err(|e| {
             Error::internal(format!(
@@ -1815,7 +2233,7 @@ impl BitmapIndex {
         for idx in 0..chunk.num_rows() {
             let key = OrderableScalarValue(ScalarValue::try_from_array(dict_keys, idx)?);
 
-            if key.0.is_null() {
+            if key.0.is_null() && matches!(self.null_state, NullBitmapState::Loaded(_)) {
                 continue;
             }
 
@@ -1853,12 +2271,30 @@ impl BitmapIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        self.remap_with_memory_pool(
+            mapping,
+            dest_store,
+            default_scalar_memory_pool(),
+            Arc::new(ScalarMemoryStats::default()),
+        )
+        .await
+    }
+
+    async fn remap_with_memory_pool(
+        &self,
+        mapping: RowAddrTranslatorRef<'_>,
+        dest_store: &dyn IndexStore,
+        memory_pool: Arc<dyn MemoryPool>,
+        stats: Arc<ScalarMemoryStats>,
+    ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("Bitmap remap")?;
-        let mut writer = new_bounded_bitmap_batch_writer(
+        let mut writer = new_bounded_bitmap_batch_writer_with_pool(
             dest_store,
             BITMAP_LOOKUP_NAME,
             &self.value_type,
             cgroup_memory_limit_bytes(),
+            memory_pool,
+            stats,
         )
         .await?;
         remap_index_map(self, &mut PostingRemap::new(mapping), &mut writer).await?;
@@ -1898,14 +2334,6 @@ impl ScalarIndex for BitmapIndex {
     ) -> Result<SearchResult> {
         let query = query.as_any().downcast_ref::<SargableQuery>().unwrap();
 
-        let tracked_null_rows = || {
-            if options.track_nulls() && !self.null_map.is_empty() {
-                Some((*self.null_map).clone())
-            } else {
-                None
-            }
-        };
-
         let (row_ids, null_row_ids) = match query {
             SargableQuery::Equals(val) => {
                 metrics.record_comparisons(1);
@@ -1919,7 +2347,13 @@ impl ScalarIndex for BitmapIndex {
                 } else {
                     let key = OrderableScalarValue(val.clone());
                     let bitmap = self.load_bitmap(&key, Some(metrics)).await?;
-                    ((*bitmap).clone(), tracked_null_rows())
+                    let null_rows = if options.track_nulls() && self.has_null_entries() {
+                        let nulls = self.load_null_map(Some(metrics)).await?;
+                        (!nulls.is_empty()).then(|| (*nulls).clone())
+                    } else {
+                        None
+                    };
+                    ((*bitmap).clone(), null_rows)
                 }
             }
             SargableQuery::Range(start, end) => {
@@ -1931,8 +2365,14 @@ impl ScalarIndex for BitmapIndex {
                 metrics.record_comparisons(offsets.len());
 
                 let result = self.load_contiguous_range(offsets, metrics).await?;
+                let null_rows = if options.track_nulls() && self.has_null_entries() {
+                    let nulls = self.load_null_map(Some(metrics)).await?;
+                    (!nulls.is_empty()).then(|| (*nulls).clone())
+                } else {
+                    None
+                };
 
-                (result, tracked_null_rows())
+                (result, null_rows)
             }
             SargableQuery::IsIn(values) => {
                 metrics.record_comparisons(values.len());
@@ -1943,15 +2383,23 @@ impl ScalarIndex for BitmapIndex {
                 } else if options.track_nulls() && values.logical_null_count() > 0 {
                     // NULL in the list makes every non-matching row unknown.
                     Some(self.load_all_rows(metrics).await? - &result)
+                } else if options.track_nulls() && self.has_null_entries() {
+                    let nulls = self.load_null_map(Some(metrics)).await?;
+                    (!nulls.is_empty()).then(|| (*nulls).clone())
                 } else {
-                    tracked_null_rows()
+                    None
                 };
                 (result, null_rows)
             }
             SargableQuery::IsNull() => {
                 metrics.record_comparisons(1);
                 // Querying FOR nulls - they are the TRUE result, not NULL result
-                ((*self.null_map).clone(), None)
+                let nulls = if self.has_null_entries() {
+                    (*self.load_null_map(Some(metrics)).await?).clone()
+                } else {
+                    RowAddrTreeMap::default()
+                };
+                (nulls, None)
             }
             SargableQuery::FullTextSearch(_) => {
                 return Err(Error::not_supported_source(
@@ -2109,628 +2557,20 @@ impl ScalarIndex for BitmapIndex {
     }
 }
 
-/// Contiguous key accumulator for [`BitmapBatchWriter`].
-///
-/// Variable-width string/binary types write directly into Arrow builders so
-/// high-cardinality builds avoid per-key heap allocations and the flush-time
-/// copy of `ScalarValue::iter_to_array`. Fixed-width and composite scalars stay
-/// in `Vec<ScalarValue>` and charge `ScalarValue::size()` directly.
-enum BitmapKeyBuffer {
-    Utf8(StringBuilder),
-    LargeUtf8(LargeStringBuilder),
-    Utf8View(StringViewBuilder),
-    Binary(BinaryBuilder),
-    LargeBinary(LargeBinaryBuilder),
-    BinaryView(BinaryViewBuilder),
-    Generic(Vec<ScalarValue>),
-}
+mod writer;
+#[cfg(test)]
+use writer::BitmapKeyBuffer;
+pub(super) use writer::deserialize_bitmap;
+#[cfg(test)]
+pub(crate) use writer::new_bitmap_batch_writer;
+pub(crate) use writer::{BitmapBatchWriter, OldSegment, new_bounded_bitmap_batch_writer_with_pool};
+use writer::{OldSegments, decode_posting};
 
-impl BitmapKeyBuffer {
-    fn new(value_type: &DataType) -> Self {
-        match value_type {
-            DataType::Utf8 => Self::Utf8(StringBuilder::new()),
-            DataType::LargeUtf8 => Self::LargeUtf8(LargeStringBuilder::new()),
-            DataType::Utf8View => Self::Utf8View(StringViewBuilder::new()),
-            DataType::Binary => Self::Binary(BinaryBuilder::new()),
-            DataType::LargeBinary => Self::LargeBinary(LargeBinaryBuilder::new()),
-            DataType::BinaryView => Self::BinaryView(BinaryViewBuilder::new()),
-            _ => Self::Generic(Vec::new()),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Utf8(b) => b.is_empty(),
-            Self::LargeUtf8(b) => b.is_empty(),
-            Self::Utf8View(b) => b.is_empty(),
-            Self::Binary(b) => b.is_empty(),
-            Self::LargeBinary(b) => b.is_empty(),
-            Self::BinaryView(b) => b.is_empty(),
-            Self::Generic(v) => v.is_empty(),
-        }
-    }
-
-    fn check_single_entry_fits(&self, key: &ScalarValue) -> Result<()> {
-        match (self, key) {
-            (Self::Utf8(_), ScalarValue::Utf8(Some(s))) if s.len() > i32::MAX as usize => {
-                Err(Error::internal(format!(
-                    "bitmap Utf8 key length ({} bytes) exceeds Arrow Utf8 i32 offset limit",
-                    s.len()
-                )))
-            }
-            (Self::Binary(_), ScalarValue::Binary(Some(b))) if b.len() > i32::MAX as usize => {
-                Err(Error::internal(format!(
-                    "bitmap Binary key length ({} bytes) exceeds Arrow Binary i32 offset limit",
-                    b.len()
-                )))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn would_overflow_i32(&self, key: &ScalarValue) -> bool {
-        match (self, key) {
-            (Self::Utf8(b), ScalarValue::Utf8(Some(s))) => {
-                b.values_slice().len().saturating_add(s.len()) > i32::MAX as usize
-            }
-            (Self::Binary(b), ScalarValue::Binary(Some(v))) => {
-                b.values_slice().len().saturating_add(v.len()) > i32::MAX as usize
-            }
-            _ => false,
-        }
-    }
-
-    fn entry_bytes(&self, key: &ScalarValue) -> Result<usize> {
-        match (self, key) {
-            (Self::Utf8(_), ScalarValue::Utf8(opt)) => Ok(opt
-                .as_ref()
-                .map_or(0, String::len)
-                .saturating_add(std::mem::size_of::<i32>() + 1)),
-            (Self::LargeUtf8(_), ScalarValue::LargeUtf8(opt)) => Ok(opt
-                .as_ref()
-                .map_or(0, String::len)
-                .saturating_add(std::mem::size_of::<i64>() + 1)),
-            (Self::Utf8View(_), ScalarValue::Utf8View(opt)) => {
-                let out_of_line = opt
-                    .as_ref()
-                    .map_or(0, |s| if s.len() > 12 { s.len() } else { 0 });
-                Ok(std::mem::size_of::<u128>()
-                    .saturating_add(out_of_line)
-                    .saturating_add(1))
-            }
-            (Self::Binary(_), ScalarValue::Binary(opt)) => Ok(opt
-                .as_ref()
-                .map_or(0, Vec::len)
-                .saturating_add(std::mem::size_of::<i32>() + 1)),
-            (Self::LargeBinary(_), ScalarValue::LargeBinary(opt)) => Ok(opt
-                .as_ref()
-                .map_or(0, Vec::len)
-                .saturating_add(std::mem::size_of::<i64>() + 1)),
-            (Self::BinaryView(_), ScalarValue::BinaryView(opt)) => {
-                let out_of_line = opt
-                    .as_ref()
-                    .map_or(0, |b| if b.len() > 12 { b.len() } else { 0 });
-                Ok(std::mem::size_of::<u128>()
-                    .saturating_add(out_of_line)
-                    .saturating_add(1))
-            }
-            (Self::Generic(_), _) => Ok(key.size()),
-            (_, other) => Err(Error::internal(format!(
-                "bitmap writer key type mismatch: unexpected scalar value {other:?}"
-            ))),
-        }
-    }
-
-    fn push(&mut self, key: ScalarValue) -> Result<()> {
-        const EXACT_RESERVE_THRESHOLD: usize = 1024 * 1024;
-        match (self, key) {
-            (Self::Utf8(b), ScalarValue::Utf8(opt)) => {
-                if b.is_empty()
-                    && let Some(s) = opt.as_deref()
-                    && s.len() >= EXACT_RESERVE_THRESHOLD
-                {
-                    *b = StringBuilder::with_capacity(1, s.len());
-                }
-                b.append_option(opt.as_deref());
-            }
-            (Self::LargeUtf8(b), ScalarValue::LargeUtf8(opt)) => {
-                if b.is_empty()
-                    && let Some(s) = opt.as_deref()
-                    && s.len() >= EXACT_RESERVE_THRESHOLD
-                {
-                    *b = LargeStringBuilder::with_capacity(1, s.len());
-                }
-                b.append_option(opt.as_deref());
-            }
-            (Self::Utf8View(b), ScalarValue::Utf8View(opt)) => b.append_option(opt.as_deref()),
-            (Self::Binary(b), ScalarValue::Binary(opt)) => {
-                if b.is_empty()
-                    && let Some(v) = opt.as_deref()
-                    && v.len() >= EXACT_RESERVE_THRESHOLD
-                {
-                    *b = BinaryBuilder::with_capacity(1, v.len());
-                }
-                b.append_option(opt.as_deref());
-            }
-            (Self::LargeBinary(b), ScalarValue::LargeBinary(opt)) => {
-                if b.is_empty()
-                    && let Some(v) = opt.as_deref()
-                    && v.len() >= EXACT_RESERVE_THRESHOLD
-                {
-                    *b = LargeBinaryBuilder::with_capacity(1, v.len());
-                }
-                b.append_option(opt.as_deref());
-            }
-            (Self::BinaryView(b), ScalarValue::BinaryView(opt)) => b.append_option(opt.as_deref()),
-            (Self::Generic(v), key) => v.push(key),
-            (_, other) => {
-                return Err(Error::internal(format!(
-                    "bitmap writer key type mismatch: unexpected scalar value {other:?}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<ArrayRef> {
-        let array: ArrayRef = match self {
-            Self::Utf8(b) => Arc::new(b.finish()),
-            Self::LargeUtf8(b) => Arc::new(b.finish()),
-            Self::Utf8View(b) => Arc::new(b.finish()),
-            Self::Binary(b) => Arc::new(b.finish()),
-            Self::LargeBinary(b) => Arc::new(b.finish()),
-            Self::BinaryView(b) => Arc::new(b.finish()),
-            Self::Generic(v) => ScalarValue::iter_to_array(std::mem::take(v))?,
-        };
-        Ok(array)
-    }
-}
-
-/// Buffers serialized (key, bitmap) pairs into contiguous Arrow builders and
-/// flushes them as record batches to the index file once they reach
-/// `max_buffered_bytes`.
-pub(crate) struct BitmapBatchWriter {
-    file: Box<dyn super::IndexWriter>,
-    keys: BitmapKeyBuffer,
-    bitmaps_builder: BinaryBuilder,
-    bytes: usize,
-    num_bitmaps: usize,
-    max_buffered_bytes: usize,
-    trim_on_flush: bool,
-    /// Record batches handed to `file` so far, so tests can assert the writer
-    /// actually flushed rather than buffering everything.
-    #[cfg(test)]
-    batches_written: usize,
-    /// Global-buffer keys and the buffer index each was written to. Recorded
-    /// as file metadata at finish so readers can find them.
-    buffer_indices: HashMap<String, String>,
-}
-
-impl BitmapBatchWriter {
-    fn new(file: Box<dyn super::IndexWriter>, value_type: &DataType) -> Self {
-        Self {
-            file,
-            keys: BitmapKeyBuffer::new(value_type),
-            bitmaps_builder: BinaryBuilder::new(),
-            bytes: 0,
-            num_bitmaps: 0,
-            max_buffered_bytes: MAX_BUFFERED_BYTES,
-            trim_on_flush: false,
-            #[cfg(test)]
-            batches_written: 0,
-            buffer_indices: HashMap::new(),
-        }
-    }
-
-    pub(super) fn with_max_buffered_bytes(mut self, bytes: usize) -> Self {
-        self.max_buffered_bytes = bytes.min(MAX_BUFFERED_BYTES);
-        self
-    }
-
-    pub(super) fn with_trim_on_flush(mut self, trim: bool) -> Self {
-        self.trim_on_flush = trim;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn batches_written(&self) -> usize {
-        self.batches_written
-    }
-
-    /// Attach a global buffer to the file, recording its index under `key` so
-    /// that a reader can find it from the file metadata.
-    ///
-    /// Callable at any point: the underlying writer records the current offset
-    /// and writes the buffer immediately, so its position relative to the data
-    /// pages does not matter.
-    pub(crate) async fn add_global_buffer(&mut self, key: String, data: Bytes) -> Result<()> {
-        let buffer_idx = self.file.add_global_buffer(data).await?;
-        self.buffer_indices.insert(key, buffer_idx.to_string());
-        Ok(())
-    }
-
-    /// Serialize and buffer a single (key, bitmap) pair, flushing the current
-    /// batch to disk if adding it would exceed `max_buffered_bytes` or Arrow's
-    /// `i32` offset ceiling.
-    ///
-    /// A key whose bitmap is empty is not written at all. This is the single
-    /// choke point for every write path, so it is the one rule for all of them.
-    pub(crate) async fn emit(&mut self, key: ScalarValue, bitmap: &RowAddrTreeMap) -> Result<()> {
-        // An old-data filter or a remap can remove every row of a key. Writing
-        // that key anyway would put it back into `index_map` on load -- which is
-        // built from the keys column alone and so cannot tell it from a live key
-        // -- where nothing prunes it, and each later merge would re-read and
-        // re-emit it. Absent and present-but-empty are query-equivalent, since
-        // both match no rows. Both filter variants drop emptied fragments, so an
-        // `is_empty` set really holds no rows.
-        if bitmap.is_empty() {
-            return Ok(());
-        }
-        self.emit_serialized(key, bitmap.serialized_size(), |w| bitmap.serialize_into(w))
-            .await
-    }
-
-    /// Serialize and buffer a `(key, posting)` directly from a reusable
-    /// [`RowAddrTreeMapBuilder`] without constructing intermediate `RoaringBitmap`
-    /// containers.
-    pub(crate) async fn emit_builder(
-        &mut self,
-        key: ScalarValue,
-        builder: &mut RowAddrTreeMapBuilder,
-    ) -> Result<()> {
-        if builder.is_empty() {
-            return Ok(());
-        }
-        let prepared = builder.prepare();
-        self.emit_serialized(key, prepared.serialized_size(), |w| {
-            prepared.serialize_into(w)
-        })
-        .await
-    }
-
-    async fn emit_serialized(
-        &mut self,
-        key: ScalarValue,
-        serialized_len: usize,
-        write_fn: impl FnOnce(&mut BinaryBuilder) -> Result<()>,
-    ) -> Result<()> {
-        if serialized_len > i32::MAX as usize {
-            return Err(Error::internal(format!(
-                "bitmap posting serialized size ({serialized_len} bytes) exceeds Arrow Binary i32 offset limit"
-            )));
-        }
-        self.keys.check_single_entry_fits(&key)?;
-        let key_bytes = self.keys.entry_bytes(&key)?;
-        let entry_bytes = key_bytes
-            .saturating_add(serialized_len)
-            .saturating_add(std::mem::size_of::<i32>());
-
-        if !self.keys.is_empty()
-            && (self.bytes.saturating_add(entry_bytes) > self.max_buffered_bytes
-                || self
-                    .bitmaps_builder
-                    .values_slice()
-                    .len()
-                    .saturating_add(serialized_len)
-                    > i32::MAX as usize
-                || self.keys.would_overflow_i32(&key))
-        {
-            self.flush().await?;
-        }
-
-        // Write posting bytes straight into the contiguous BinaryBuilder buffer
-        // via `std::io::Write` (zero per-key Vec<u8> allocation and zero flush copy).
-        write_fn(&mut self.bitmaps_builder)?;
-        self.bitmaps_builder.append_value(b"");
-        self.keys.push(key)?;
-        self.bytes = self.bytes.saturating_add(entry_bytes);
-        self.num_bitmaps += 1;
-        // Flush immediately once a batch reaches the buffer threshold (e.g. an
-        // oversized key larger than `max_buffered_bytes`) so its builder storage
-        // is released before the next key is materialized.
-        if self.bytes >= self.max_buffered_bytes {
-            self.flush().await?;
-        }
-        Ok(())
-    }
-
-    /// Write the current batch to disk.
-    async fn flush(&mut self) -> Result<()> {
-        if self.keys.is_empty() {
-            return Ok(());
-        }
-        let keys_array = self.keys.finish()?;
-        let bitmaps_array = Arc::new(self.bitmaps_builder.finish()) as Arc<dyn Array>;
-        let batch = BitmapIndexPlugin::get_batch_from_arrays(keys_array, bitmaps_array)?;
-        self.file.write_record_batch(batch).await?;
-        self.bytes = 0;
-        if self.trim_on_flush {
-            lance_core::memory::trim_glibc_heap();
-        }
-        #[cfg(test)]
-        {
-            self.batches_written += 1;
-        }
-        Ok(())
-    }
-
-    /// Flush any remaining data, write index statistics and any global-buffer
-    /// indices, and finalize the file.
-    pub(crate) async fn finish(mut self) -> Result<IndexFile> {
-        self.flush().await?;
-        let stats_json = serde_json::to_string(&BitmapStatistics {
-            num_bitmaps: self.num_bitmaps,
-        })
-        .map_err(|e| Error::internal(format!("failed to serialize bitmap statistics: {e}")))?;
-        let mut metadata = std::mem::take(&mut self.buffer_indices);
-        metadata.insert(INDEX_STATS_METADATA_KEY.to_string(), stats_json);
-        self.file.finish_with_metadata(metadata).await
-    }
-}
-
-fn decode_posting(batch: &RecordBatch) -> Result<RowAddrTreeMap> {
-    let values = batch
-        .column_by_name("bitmaps")
-        .and_then(|column| column.as_any().downcast_ref::<BinaryArray>())
-        .ok_or_else(|| {
-            Error::corrupt_file_named(BITMAP_LOOKUP_NAME, "invalid bitmap column type")
-        })?;
-    if values.len() != 1 || values.is_null(0) {
-        return Err(Error::corrupt_file_named(
-            BITMAP_LOOKUP_NAME,
-            "expected one non-null bitmap",
-        ));
-    }
-    deserialize_bitmap(values.value(0), BITMAP_LOOKUP_NAME)
-}
-
-pub(super) fn deserialize_bitmap(bitmap_bytes: &[u8], file_name: &str) -> Result<RowAddrTreeMap> {
-    RowAddrTreeMap::deserialize_from(bitmap_bytes).map_err(|error| {
-        Error::corrupt_file(
-            Path::from(file_name),
-            format!("Failed to deserialize bitmap bytes: {error}"),
-        )
-    })
-}
-
-pub(crate) async fn new_bitmap_batch_writer(
-    index_store: &dyn IndexStore,
-    file_name: &str,
-    value_type: &DataType,
-) -> Result<BitmapBatchWriter> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new(BITMAP_LOOKUP_KEYS_COLUMN, value_type.clone(), true),
-        Field::new("bitmaps", DataType::Binary, true),
-    ]));
-    let index_file = index_store.new_index_file(file_name, schema).await?;
-    Ok(BitmapBatchWriter::new(index_file, value_type))
-}
-
-/// Create a [`BitmapBatchWriter`] whose staging buffer and underlying file
-/// writer cache are tightened under constrained Linux cgroup limits.
-///
-/// At 2 GiB+ cgroups or on uncapped hosts (`memory_limit == None`), preserves
-/// the existing 32 MiB writer buffer and 16 MiB (8 MiB × 2 columns) file
-/// encoder cache unchanged.
-pub(super) async fn new_bounded_bitmap_batch_writer(
-    index_store: &dyn IndexStore,
-    file_name: &str,
-    value_type: &DataType,
-    memory_limit: Option<u64>,
-) -> Result<BitmapBatchWriter> {
-    let bitmap_buffer = memory_limit.map(|limit| (limit / 64).max(1));
-    // The lookup file has two columns with a default cache of 8 MiB each.
-    let bounded_store = if let Some(bytes) = bitmap_buffer.filter(|bytes| *bytes < (16 << 20)) {
-        match index_store.with_write_buffer_size(bytes) {
-            Ok(store) => Some(store),
-            Err(Error::NotSupported { .. }) => None,
-            Err(err) => return Err(err),
-        }
-    } else {
-        None
-    };
-    let store = bounded_store.as_deref().unwrap_or(index_store);
-    let mut writer = new_bitmap_batch_writer(store, file_name, value_type).await?;
-    if let Some(bytes) = bitmap_buffer {
-        writer = writer.with_max_buffered_bytes(usize::try_from(bytes).unwrap_or(usize::MAX));
-    }
-    if lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some() {
-        writer = writer.with_trim_on_flush(true);
-    }
-    Ok(writer)
-}
+#[cfg(test)]
+mod memory_pool_tests;
 
 #[derive(Debug, Default)]
 pub struct BitmapIndexPlugin;
-
-/// Drop the rows an old posting should no longer expose -- rows whose fragment
-/// was removed, or (under stable row ids) rows rewritten by an update -- keeping
-/// only those `filter` still considers valid. A no-op when `filter` is `None`.
-fn retain_valid<'a>(
-    bitmap: Cow<'a, RowAddrTreeMap>,
-    filter: Option<&super::OldIndexDataFilter>,
-) -> Cow<'a, RowAddrTreeMap> {
-    match filter {
-        Some(filter) => {
-            let mut bitmap = bitmap.into_owned();
-            filter.retain_old_rows(&mut bitmap);
-            Cow::Owned(bitmap)
-        }
-        // Passes the input through uncopied. Worth a `Cow` rather than an owned
-        // parameter because the update path walks one old posting per key and
-        // never has a filter, so an owned parameter deep-copied every posting in
-        // the index just to hand it straight back to `emit`.
-        None => bitmap,
-    }
-}
-
-/// One source segment on the old side of a bitmap build, with the filter that
-/// decides which of its rows survive. `None` keeps every row.
-pub(crate) struct OldSegment<'a> {
-    pub(crate) index: &'a BitmapIndex,
-    pub(crate) filter: Option<&'a super::OldIndexDataFilter>,
-}
-
-/// The already-indexed side of a bitmap build: K source segments presented as a
-/// single ascending-key stream of filtered postings.
-///
-/// Drives each source through its `index_map` -- a sorted `BTreeMap` rebuilt at
-/// load time -- rather than through the rows of its file. Bitmap lookup files are
-/// not reliably key-sorted on disk: LabelList files written before spill-based
-/// builds landed are unsorted, and an update appends an old-only null row last.
-/// `index_map` order can be trusted for old and new files alike, which is what
-/// makes this work without an index version bump.
-///
-/// Sources whose file rows follow key order are streamed in one pass through
-/// [`SequentialBitmapReader`]. When too many sources can pin local file
-/// descriptors, those sources use bounded range reads. Unsorted files read
-/// individual rows. All paths apply fragment-reuse remapping and skip the
-/// index cache: every source entry is read exactly once
-/// and the sources are retired right after, so caching would only evict live
-/// entries. Reading raw bytes without remapping would emit addresses pointing
-/// at fragments compaction has already retired.
-///
-/// Every source is sorted, so the smallest key any of them is currently
-/// positioned on is the next key overall. A min-heap holding one entry per live
-/// source finds it in `log(sources)`. Entries borrow their key from the source's
-/// `index_map` rather than cloning it: seeding the heap touches every source key,
-/// so cloning would cost an allocation per key per source for string keys.
-///
-/// The transient state is the merged bitmap for the current key plus one loaded
-/// bitmap per participating source. Each source's `index_map`, decoded reader
-/// batches and readahead, and the output writer stay outside it.
-struct OldSegments<'a> {
-    segments: Vec<OldSegment<'a>>,
-    key_iters: Vec<std::collections::btree_map::Iter<'a, OrderableScalarValue, usize>>,
-    heap: BinaryHeap<Reverse<(&'a OrderableScalarValue, usize, usize)>>,
-    readers: Vec<MergeBitmapReader<'a>>,
-    /// Source entries drained so far: one per (source, key) pair, the unit
-    /// [`merge_source_entry_count`] declares up front.
-    consumed: u64,
-    null_taken: bool,
-}
-
-impl<'a> OldSegments<'a> {
-    async fn new(segments: Vec<OldSegment<'a>>) -> Result<Self> {
-        let mut key_iters: Vec<_> = segments
-            .iter()
-            .map(|segment| segment.index.index_map.iter())
-            .collect();
-        let mut heap = BinaryHeap::with_capacity(segments.len());
-        let mut readers = Vec::with_capacity(segments.len());
-        let bound_local_readers = segments
-            .iter()
-            .filter(|s| {
-                !s.index.index_map.is_empty() && s.index.store.readers_may_pin_local_files()
-            })
-            .count()
-            > MAX_OPEN_LOCAL_MERGE_SOURCES;
-        for (source_idx, keys) in key_iters.iter_mut().enumerate() {
-            if let Some((key, row_offset)) = keys.next() {
-                heap.push(Reverse((key, source_idx, *row_offset)));
-            }
-            let index = segments[source_idx].index;
-            let reader = if bound_local_readers && index.store.readers_may_pin_local_files() {
-                MergeBitmapReader::Window {
-                    window: BitmapWindow::default(),
-                    rows_per_read: if index.rows_follow_key_order() {
-                        MERGE_BITMAP_BATCH_ROWS as usize
-                    } else {
-                        1
-                    },
-                }
-            } else if let Some(reader) = SequentialBitmapReader::open_if_sorted(index).await? {
-                MergeBitmapReader::Stream(reader)
-            } else {
-                MergeBitmapReader::Random
-            };
-            readers.push(reader);
-        }
-        Ok(Self {
-            segments,
-            key_iters,
-            heap,
-            readers,
-            consumed: 0,
-            null_taken: false,
-        })
-    }
-
-    fn consumed(&self) -> u64 {
-        self.consumed
-    }
-
-    fn has_pending_keys(&self) -> bool {
-        !self.heap.is_empty()
-    }
-
-    /// Union every source's filtered posting for the smallest pending key, if
-    /// that key satisfies `predicate`. `None` when no source has a pending key or
-    /// the smallest one fails the predicate; the postings stay pending then.
-    ///
-    /// Drains only the sources positioned on that key. A source's next key is
-    /// strictly greater, so re-pushing it cannot re-enter the same key.
-    async fn take_smallest_if(
-        &mut self,
-        predicate: impl FnOnce(&OrderableScalarValue) -> bool,
-    ) -> Result<Option<(ScalarValue, RowAddrTreeMap)>> {
-        let Some(Reverse((key, _, _))) = self.heap.peek().copied() else {
-            return Ok(None);
-        };
-        if !predicate(key) {
-            return Ok(None);
-        }
-
-        let mut merged = RowAddrTreeMap::default();
-        while let Some(Reverse((next, source_idx, row_offset))) = self.heap.peek().copied() {
-            if next != key {
-                break;
-            }
-            self.heap.pop();
-            self.consumed += 1;
-            let segment = &self.segments[source_idx];
-            let mut bitmap = self.readers[source_idx]
-                .read(segment.index, row_offset)
-                .await?;
-            if let Some(filter) = segment.filter {
-                filter.retain_old_rows(&mut bitmap);
-            }
-            merged |= &bitmap;
-            if let Some((next, row_offset)) = self.key_iters[source_idx].next() {
-                self.heap.push(Reverse((next, source_idx, *row_offset)));
-            }
-        }
-
-        // The one clone per emitted key, because the writer takes an owned key.
-        Ok(Some((key.0.clone(), merged)))
-    }
-
-    /// Union of every source's filtered null posting, or `None` once taken or if
-    /// no source stores any. Nulls live in `null_map`, outside `index_map`, so
-    /// they are not part of the key merge and are unioned in one step.
-    fn take_null_bitmap(&mut self) -> Option<RowAddrTreeMap> {
-        if self.null_taken {
-            return None;
-        }
-        self.null_taken = true;
-
-        let mut merged: Option<RowAddrTreeMap> = None;
-        for segment in &self.segments {
-            if segment.index.null_map.is_empty() {
-                continue;
-            }
-            let nulls = retain_valid(
-                Cow::Borrowed(segment.index.null_map.as_ref()),
-                segment.filter,
-            );
-            match &mut merged {
-                Some(acc) => *acc |= &*nulls,
-                None => merged = Some(nulls.into_owned()),
-            }
-        }
-        merged
-    }
-}
 
 impl BitmapIndexPlugin {
     fn get_batch_from_arrays(
@@ -2752,30 +2592,33 @@ impl BitmapIndexPlugin {
         index_store: &dyn IndexStore,
     ) -> Result<IndexFile> {
         crate::resources::admission::check_unscoped_index_build("bitmap build")?;
-        Self::streaming_build_and_write(data, Vec::new(), index_store, BITMAP_LOOKUP_NAME).await
+        Self::streaming_build_and_write_with_pool(
+            data,
+            Vec::new(),
+            index_store,
+            BITMAP_LOOKUP_NAME,
+            default_scalar_memory_pool(),
+            Arc::new(ScalarMemoryStats::default()),
+        )
+        .await
     }
 
-    /// Builds and writes a bitmap index in a streaming fashion from value-sorted
-    /// input. Only one new value's aggregate bitmap is held at a time instead of
-    /// an aggregate map containing every value. The input pipeline, the existing
-    /// segments and their cache, and the output writer retain separate memory.
-    ///
-    /// `old_segments` are merged with the new data via a k-way sorted merge-join
-    /// (each segment's `index_map` is a `BTreeMap`, already sorted by value), so
-    /// the old side holds one posting per segment for the key being unioned, plus
-    /// that union, rather than all of them at once.
-    async fn streaming_build_and_write(
+    async fn streaming_build_and_write_with_pool(
         data_source: SendableRecordBatchStream,
         old_segments: Vec<OldSegment<'_>>,
         index_store: &dyn IndexStore,
         output_file_name: &str,
+        memory_pool: Arc<dyn MemoryPool>,
+        stats: Arc<ScalarMemoryStats>,
     ) -> Result<IndexFile> {
         let value_type = data_source.schema().field(0).data_type().clone();
-        let mut writer = new_bounded_bitmap_batch_writer(
+        let mut writer = new_bounded_bitmap_batch_writer_with_pool(
             index_store,
             output_file_name,
             &value_type,
             cgroup_memory_limit_bytes(),
+            memory_pool,
+            stats,
         )
         .await?;
         // A genuine Bitmap index always trains on physical row addresses --
@@ -2795,37 +2638,79 @@ impl BitmapIndexPlugin {
         emitted_null: &mut bool,
         writer: &mut BitmapBatchWriter,
     ) -> Result<()> {
-        let old_bitmap = if key.is_null() {
-            // Null values are stored separately in each old segment's null_map.
-            let old_nulls = old.take_null_bitmap();
+        let (key, old_bitmap) = if key.is_null() {
+            // Null values are stored separately in each old segment's null_state.
+            let old_nulls = old.take_null_bitmap(writer).await?;
             *emitted_null = true;
-            old_nulls
+            (key, old_nulls)
         } else if old.has_pending_keys() {
-            let orderable = OrderableScalarValue(key.clone());
+            // Move `key` into `OrderableScalarValue` with zero clone.
+            let orderable = OrderableScalarValue(key);
 
             // Emit old-only entries that sort before this key.
-            while let Some((old_key, old_bitmap)) =
-                old.take_smallest_if(|old_key| *old_key < orderable).await?
+            while let Some((old_key, old_bitmap)) = old
+                .take_smallest_if(|old_key| *old_key < orderable, writer)
+                .await?
             {
-                writer.emit(old_key, &old_bitmap).await?;
+                let res = writer
+                    .emit_with_evict(old_key, &old_bitmap, Some(old))
+                    .await;
+                drop(old_bitmap);
+                writer.sync_transient_merge_bytes(0).await?;
+                res?;
             }
 
             // If the old side also has this key, merge its postings.
-            old.take_smallest_if(|old_key| *old_key == orderable)
+            let matched = old
+                .take_smallest_if(|old_key| *old_key == orderable, writer)
                 .await?
-                .map(|(_, bitmap)| bitmap)
+                .map(|(_, bitmap)| bitmap);
+            (orderable.0, matched)
         } else {
-            None
+            (key, None)
         };
 
         if let Some(old_bitmap) = old_bitmap {
             let mut bitmap = old_bitmap;
-            bitmap |= posting.prepare().into_tree_map()?;
-            writer.emit(key, &bitmap).await
-        } else {
-            let res = writer.emit_builder(key, posting).await;
-            posting.clear();
+            let before_bytes = posting.deep_size_of();
+            let prepared = posting.prepare();
+            let after_bytes = prepared.builder_deep_size_of();
+            let prepare_delta = after_bytes.saturating_sub(before_bytes);
+            if prepare_delta > 0 {
+                writer
+                    .grow_posting_builder_delta_with_evict(prepare_delta, Some(old))
+                    .await?;
+            }
+            let new_tree = prepared.into_tree_map()?;
+            let cleared_bytes = posting.deep_size_of();
+            let accounted = before_bytes.saturating_add(prepare_delta);
+            if accounted > cleared_bytes {
+                writer.shrink_posting_builder_delta(accounted - cleared_bytes);
+            }
+            // Account both live bitmaps during union so simultaneous residency
+            // triggers writer flush / LRU eviction before reconciling down.
+            writer
+                .sync_transient_merge_bytes_with_evict(
+                    writer::decoded_posting_memory_bytes(&bitmap)
+                        .saturating_add(writer::decoded_posting_memory_bytes(&new_tree)),
+                    Some(old),
+                )
+                .await?;
+            bitmap |= new_tree;
+            writer
+                .sync_transient_merge_bytes_with_evict(
+                    writer::decoded_posting_memory_bytes(&bitmap),
+                    Some(old),
+                )
+                .await?;
+            let res = writer.emit_with_evict(key, &bitmap, Some(old)).await;
+            drop(bitmap);
+            writer.sync_transient_merge_bytes(0).await?;
             res
+        } else {
+            writer
+                .emit_builder_with_evict(key, posting, Some(old))
+                .await
         }
     }
 }
@@ -2879,7 +2764,7 @@ fn check_run_order(
     let Some(previous) = last_non_null else {
         return Ok(());
     };
-    if OrderableScalarValue(next.clone()) <= OrderableScalarValue(previous.clone()) {
+    if OrderableScalarValue::cmp_values(next, previous).is_le() {
         return Err(Error::invalid_input(format!(
             "bitmap index: input must be sorted by value, but {next} follows {previous}"
         )));
@@ -2909,18 +2794,31 @@ pub(crate) async fn build_index_map(
     id_column: &str,
 ) -> Result<()> {
     let value_type = data_source.schema().field(0).data_type().clone();
+    let pool = writer.memory_pool();
 
-    let mut old = OldSegments::new(old_segments).await?;
+    let mut old = OldSegments::new(old_segments, pool.as_ref()).await?;
 
     // Track whether we emitted a null bitmap (old index stores nulls
     // separately in null_map, not in index_map).
     let mut emitted_null = false;
 
     if value_type == DataType::Boolean {
-        for (key, mut posting) in group_boolean_runs(&mut data_source, id_column).await? {
+        let mut groups = group_boolean_runs(&mut data_source, id_column, &mut old, writer).await?;
+        let mut remaining_bytes: usize = groups.iter().map(|(_, p)| p.deep_size_of()).sum();
+        writer
+            .sync_posting_builder_bytes_with_evict(remaining_bytes, Some(&mut old))
+            .await?;
+        while let Some((key, mut posting)) = groups.pop_front() {
+            let this_bytes = posting.deep_size_of();
             BitmapIndexPlugin::finish_run(key, &mut posting, &mut old, &mut emitted_null, writer)
                 .await?;
+            drop(posting);
+            remaining_bytes = remaining_bytes.saturating_sub(this_bytes);
+            writer
+                .sync_posting_builder_bytes_with_evict(remaining_bytes, Some(&mut old))
+                .await?;
         }
+        writer.sync_posting_builder_bytes(0).await?;
     } else {
         emit_sorted_runs(
             &mut data_source,
@@ -2933,17 +2831,28 @@ pub(crate) async fn build_index_map(
     }
 
     // Emit any remaining old-only entries.
-    while let Some((key, bitmap)) = old.take_smallest_if(|_| true).await? {
-        writer.emit(key, &bitmap).await?;
+    while let Some((key, bitmap)) = old.take_smallest_if(|_| true, writer).await? {
+        let res = writer.emit_with_evict(key, &bitmap, Some(&mut old)).await;
+        drop(bitmap);
+        writer.sync_transient_merge_bytes(0).await?;
+        res?;
     }
 
     // Emit old null bitmap if we didn't already merge it with new nulls.
-    if !emitted_null && let Some(null_bitmap) = old.take_null_bitmap() {
+    if !emitted_null && let Some(null_bitmap) = old.take_null_bitmap(writer).await? {
         let null_key = new_null_array(&value_type, 1);
         let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
-        writer.emit(null_key, &null_bitmap).await?;
+        let res = writer
+            .emit_with_evict(null_key, &null_bitmap, Some(&mut old))
+            .await;
+        drop(null_bitmap);
+        writer.sync_transient_merge_bytes(0).await?;
+        res?;
     }
 
+    old.release_all(writer);
+    writer.sync_posting_builder_bytes(0).await?;
+    writer.sync_transient_merge_bytes(0).await?;
     Ok(())
 }
 
@@ -3043,6 +2952,20 @@ fn same_value_run_end(values: &dyn Array, start: usize, current: &ScalarValue) -
     }
 }
 
+/// Live bytes retained across rows/batches by `emit_sorted_runs`
+/// (`current_posting` plus retained `current_key` and `last_non_null_key`).
+#[inline]
+fn retained_run_bytes(
+    current_posting: &RowAddrTreeMapBuilder,
+    current_key: Option<&ScalarValue>,
+    last_non_null_key: Option<&ScalarValue>,
+) -> usize {
+    current_posting
+        .deep_size_of()
+        .saturating_add(current_key.map_or(0, ScalarValue::size))
+        .saturating_add(last_non_null_key.map_or(0, ScalarValue::size))
+}
+
 /// Emit the runs of value-sorted new data, merging each with `old`.
 async fn emit_sorted_runs(
     data_source: &mut SendableRecordBatchStream,
@@ -3065,13 +2988,31 @@ async fn emit_sorted_runs(
         let row_id_column = row_ids.as_any().downcast_ref::<UInt64Array>().unwrap();
         let row_id_values = row_id_column.values();
 
+        const POSTING_SYNC_CHUNK: usize = 65_536;
         let mut i = 0;
         while i < values.len() {
             if let Some(cur) = current_key.as_ref()
                 && let Some(run_end) = same_value_run_end(values.as_ref(), i, cur)
                 && run_end > i
             {
-                current_posting.extend_from_slice(&row_id_values[i..run_end]);
+                let mut pos = i;
+                while pos < run_end {
+                    let next = (pos + POSTING_SYNC_CHUNK).min(run_end);
+                    current_posting.extend_from_slice(&row_id_values[pos..next]);
+                    pos = next;
+                    if pos < run_end {
+                        writer
+                            .sync_posting_builder_bytes_with_evict(
+                                retained_run_bytes(
+                                    &current_posting,
+                                    current_key.as_ref(),
+                                    last_non_null_key.as_ref(),
+                                ),
+                                Some(old),
+                            )
+                            .await?;
+                    }
+                }
                 i = run_end;
                 continue;
             }
@@ -3086,6 +3027,9 @@ async fn emit_sorted_runs(
                 }
                 _ => {
                     // Value changed — flush the previous run.
+                    let wide_transition = key.size() >= 4096
+                        || current_key.as_ref().is_some_and(|k| k.size() >= 4096)
+                        || last_non_null_key.as_ref().is_some_and(|k| k.size() >= 4096);
                     if let Some(prev_key) = current_key.take() {
                         // When `prev_key` is non-null it is the most recent non-null key,
                         // avoiding a duplicate full-key clone on every run boundary.
@@ -3100,6 +3044,21 @@ async fn emit_sorted_runs(
                         } else if !key.is_null() {
                             last_non_null_key = None;
                         }
+                        // Account every live owned key (`prev_key`, successor
+                        // `key`, and `last_non_null_key`) and any in-batch
+                        // `current_posting` growth BEFORE awaiting `finish_run`
+                        // (which may spill during `prepare()` or read old segments).
+                        let pre_finish_bytes = retained_run_bytes(
+                            &current_posting,
+                            Some(&prev_key),
+                            last_non_null_key.as_ref(),
+                        )
+                        .saturating_add(key.size());
+                        if wide_transition || pre_finish_bytes > writer.posting_builder_bytes() {
+                            writer
+                                .sync_posting_builder_bytes_with_evict(pre_finish_bytes, Some(old))
+                                .await?;
+                        }
                         BitmapIndexPlugin::finish_run(
                             prev_key,
                             &mut current_posting,
@@ -3108,12 +3067,48 @@ async fn emit_sorted_runs(
                             writer,
                         )
                         .await?;
+                        // Reconcile retained bytes after `prev_key` drops and
+                        // `current_posting` clears (keeping successor `key` +
+                        // `last_non_null_key` accounted).
+                        writer
+                            .sync_posting_builder_bytes_with_evict(
+                                retained_run_bytes(
+                                    &current_posting,
+                                    Some(&key),
+                                    last_non_null_key.as_ref(),
+                                ),
+                                Some(old),
+                            )
+                            .await?;
+                    } else if wide_transition {
+                        writer
+                            .sync_posting_builder_bytes_with_evict(
+                                retained_run_bytes(
+                                    &current_posting,
+                                    Some(&key),
+                                    last_non_null_key.as_ref(),
+                                ),
+                                Some(old),
+                            )
+                            .await?;
                     }
                     current_key = Some(key);
                     current_posting.push(row_id);
                 }
             }
         }
+        // Batch-granularity accounting covering both `current_posting` and any
+        // `current_key` / `last_non_null_key` retained across batch boundaries.
+        writer
+            .sync_posting_builder_bytes_with_evict(
+                retained_run_bytes(
+                    &current_posting,
+                    current_key.as_ref(),
+                    last_non_null_key.as_ref(),
+                ),
+                Some(old),
+            )
+            .await?;
     }
 
     // Flush the last accumulated run from new data.
@@ -3121,6 +3116,9 @@ async fn emit_sorted_runs(
         BitmapIndexPlugin::finish_run(last_key, &mut current_posting, old, emitted_null, writer)
             .await?;
     }
+    drop(last_non_null_key);
+    drop(current_posting);
+    writer.sync_posting_builder_bytes(0).await?;
     Ok(())
 }
 
@@ -3129,7 +3127,9 @@ async fn emit_sorted_runs(
 async fn group_boolean_runs(
     data_source: &mut SendableRecordBatchStream,
     id_column: &str,
-) -> Result<Vec<(ScalarValue, RowAddrTreeMapBuilder)>> {
+    old: &mut OldSegments<'_>,
+    writer: &mut BitmapBatchWriter,
+) -> Result<std::collections::VecDeque<(ScalarValue, RowAddrTreeMapBuilder)>> {
     // 16,384 × 8 B = 128 KiB per slot (384 KiB total across all three slots).
     const BOOLEAN_CHUNK_CAPACITY: usize = 16_384;
     let mut groups = [
@@ -3167,6 +3167,10 @@ async fn group_boolean_runs(
                 groups[slot].push(row_id);
             }
         }
+        let total_bytes: usize = groups.iter().map(DeepSizeOf::deep_size_of).sum();
+        writer
+            .sync_posting_builder_bytes_with_evict(total_bytes, Some(old))
+            .await?;
     }
     let keys = [
         ScalarValue::Boolean(None),
@@ -3178,6 +3182,38 @@ async fn group_boolean_runs(
         .zip(groups)
         .filter(|(_, posting)| !posting.is_empty())
         .collect())
+}
+
+/// Remap a single loaded source posting (NULL or non-NULL) while accounting
+/// simultaneous source + destination residency on `writer`'s shared
+/// `MemoryPool`, dropping `src` before emitting so buffered writer state
+/// flushes reactively under pool pressure.
+async fn remap_and_emit_posting(
+    key: ScalarValue,
+    src: AdmittedBitmap,
+    mapping: &mut PostingRemap<'_>,
+    writer: &mut BitmapBatchWriter,
+) -> Result<()> {
+    let src_bytes = writer::decoded_posting_memory_bytes(src.as_ref());
+    // Reserve decoded source + anticipated destination BEFORE `mapping.apply`
+    // so simultaneous source and destination residency triggers reactive
+    // writer flush prior to allocating the remapped posting.
+    writer
+        .sync_transient_merge_bytes(src_bytes.saturating_mul(2))
+        .await?;
+    let remapped = mapping.apply(src.as_ref()).await?;
+    let remapped_bytes = writer::decoded_posting_memory_bytes(&remapped);
+    // Reconcile exact simultaneous source + destination bytes BEFORE dropping
+    // `src`, then shrink to destination bytes once `src` drops.
+    writer
+        .sync_transient_merge_bytes(src_bytes.saturating_add(remapped_bytes))
+        .await?;
+    drop(src);
+    writer.sync_transient_merge_bytes(remapped_bytes).await?;
+    let res = writer.emit(key, &remapped).await;
+    drop(remapped);
+    writer.sync_transient_merge_bytes(0).await?;
+    res
 }
 
 /// Apply `mapping` to every row address in `index` without materializing every
@@ -3195,23 +3231,43 @@ pub(super) async fn remap_index_map(
     mapping: &mut PostingRemap<'_>,
     writer: &mut BitmapBatchWriter,
 ) -> Result<()> {
-    if !index.null_map.is_empty() {
-        let null_key = new_null_array(index.value_type(), 1);
-        let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
-        writer
-            .emit(null_key, &mapping.apply(&index.null_map).await?)
-            .await?;
+    if index.has_null_entries() {
+        let null_map = index.load_admitted_null_map(writer, None).await?;
+        if !null_map.as_ref().is_empty() {
+            let null_key = new_null_array(index.value_type(), 1);
+            let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
+            remap_and_emit_posting(null_key, null_map, mapping, writer).await?;
+        } else {
+            writer.sync_transient_merge_bytes(0).await?;
+        }
     }
 
-    let mut reader = SequentialBitmapReader::open_if_sorted(index).await?;
+    let pool = writer.memory_pool();
+    let pool_limit = pool_limit_bytes(pool.as_ref());
+    let constrained = pool_limit.is_some_and(|l| l < 256 * 1024 * 1024);
+    let max_batch_bytes = match pool_limit {
+        Some(limit) => (limit / 3).clamp(64 * 1024, BITMAP_BATCH_BYTES as usize) as u64,
+        None => BITMAP_BATCH_BYTES,
+    };
+    let readahead = if constrained {
+        1
+    } else {
+        MERGE_BITMAP_READAHEAD
+    };
+
+    let mut reader =
+        SequentialBitmapReader::open_if_sorted_with_options(index, max_batch_bytes, readahead)
+            .await?;
     for (key, &row) in index.index_map.iter() {
-        let remapped = if let Some(reader) = &mut reader {
-            mapping.apply(&reader.read(row).await?).await?
+        let src = if let Some(reader) = &mut reader {
+            AdmittedBitmap::Owned(reader.read(row, writer).await?)
         } else {
-            let bitmap = index.load_bitmap_at(row, None, true).await?;
-            mapping.apply(&bitmap).await?
+            AdmittedBitmap::Owned(writer::read_admitted_bitmap_row(index, row, writer, None).await?)
         };
-        writer.emit(key.0.clone(), &remapped).await?;
+        remap_and_emit_posting(key.0.clone(), src, mapping, writer).await?;
+    }
+    if let Some(reader) = &mut reader {
+        reader.release(writer);
     }
     Ok(())
 }
@@ -3349,11 +3405,15 @@ async fn stream_lookup_rows(
     columns: &[&str],
     batch_rows: u64,
     readahead: u32,
+    max_batch_bytes: u64,
 ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
-    let limited = if reader.guarantees_byte_splitting() {
-        None
+    // Always apply `with_batch_size_bytes` when `max_batch_bytes` is tighter
+    // than `BITMAP_BATCH_BYTES` (even when `guarantees_byte_splitting()` is
+    // already true) or when the reader does not yet guarantee byte splitting.
+    let limited = if max_batch_bytes < BITMAP_BATCH_BYTES || !reader.guarantees_byte_splitting() {
+        reader.with_batch_size_bytes(max_batch_bytes)
     } else {
-        reader.with_batch_size_bytes(BITMAP_BATCH_BYTES)
+        None
     };
     let reader = limited.as_deref().unwrap_or(reader);
     let batch_rows = if reader.guarantees_byte_splitting() {
@@ -3366,21 +3426,75 @@ async fn stream_lookup_rows(
         .await
 }
 
+enum AdmittedBitmap {
+    Owned(RowAddrTreeMap),
+    Shared(Arc<RowAddrTreeMap>),
+}
+
+impl AsRef<RowAddrTreeMap> for AdmittedBitmap {
+    fn as_ref(&self) -> &RowAddrTreeMap {
+        match self {
+            Self::Owned(m) => m,
+            Self::Shared(m) => m.as_ref(),
+        }
+    }
+}
+
+enum RawBitmapRow {
+    Direct { raw: Bytes, payload_offset: usize },
+    Batch(BinaryArray),
+}
+
+impl RawBitmapRow {
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Direct {
+                raw,
+                payload_offset,
+            } => &raw[*payload_offset..],
+            Self::Batch(arr) => arr.value(0),
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Direct { raw, .. } => raw.len(),
+            Self::Batch(arr) => arr.get_array_memory_size(),
+        }
+    }
+}
+
 // Binary offsets are relative to one Arrow array. Keep the decoded batches
 // separate even when their combined payload exceeds the i32 offset range.
 #[derive(Default)]
 struct BitmapWindow {
     range: std::ops::Range<usize>,
-    batches: Vec<(usize, BinaryArray)>,
+    /// `(start_row, batch_bytes, batch)` for each loaded sub-batch.
+    batches: Vec<(usize, usize, BinaryArray)>,
+    total_bytes: usize,
+    last_used_tick: u64,
 }
 
 impl BitmapWindow {
-    async fn load(reader: &dyn IndexReader, range: std::ops::Range<usize>) -> Result<Self> {
+    async fn load(
+        reader: &dyn IndexReader,
+        range: std::ops::Range<usize>,
+        max_window_bytes: usize,
+    ) -> Result<Self> {
         let batch_rows = range.len() as u64;
-        let mut stream =
-            stream_lookup_rows(reader, range.clone(), &["bitmaps"], batch_rows, 1).await?;
+        let max_batch_bytes = (max_window_bytes as u64).clamp(1, BITMAP_BATCH_BYTES);
+        let mut stream = stream_lookup_rows(
+            reader,
+            range.clone(),
+            &["bitmaps"],
+            batch_rows,
+            1,
+            max_batch_bytes,
+        )
+        .await?;
         let mut batches = Vec::new();
         let mut next = range.start;
+        let mut total_bytes = 0usize;
         while let Some(batch) = stream.try_next().await? {
             let values = batch
                 .column_by_name("bitmaps")
@@ -3395,51 +3509,74 @@ impl BitmapWindow {
                 ));
             }
             if !values.is_empty() {
-                batches.push((next, values.clone()));
+                let arr = values.clone();
+                let b_bytes = arr.get_array_memory_size();
+                batches.push((next, b_bytes, arr));
                 next += values.len();
+                total_bytes = total_bytes.saturating_add(b_bytes);
+                if total_bytes >= max_window_bytes {
+                    break;
+                }
             }
         }
-        if next != range.end {
+        if next == range.start && !range.is_empty() {
             return Err(Error::corrupt_file(
                 Path::from(BITMAP_LOOKUP_NAME),
                 "incomplete bitmap range",
             ));
         }
-        Ok(Self { range, batches })
+        Ok(Self {
+            range: range.start..next,
+            batches,
+            total_bytes,
+            last_used_tick: 0,
+        })
     }
 
+    #[cfg(test)]
     fn bitmap(&self, row: usize) -> Result<RowAddrTreeMap> {
-        let position = self.batches.partition_point(|(start, _)| *start <= row);
-        let (start, batch) = &self.batches[position - 1];
-        deserialize_bitmap(batch.value(row - start), BITMAP_LOOKUP_NAME)
+        deserialize_bitmap(self.raw_bitmap_slice(row), BITMAP_LOOKUP_NAME)
     }
-}
 
-impl MergeBitmapReader<'_> {
-    async fn read(&mut self, index: &BitmapIndex, row: usize) -> Result<RowAddrTreeMap> {
-        match self {
-            Self::Stream(reader) => reader.read(row).await,
-            Self::Random => index.read_bitmap_at(row).await,
-            Self::Window {
-                window,
-                rows_per_read,
-            } => {
-                if !window.range.contains(&row) {
-                    let reader = index.store.open_index_file(BITMAP_LOOKUP_NAME).await?;
-                    let first = row / *rows_per_read * *rows_per_read;
-                    let end = first.saturating_add(*rows_per_read).min(reader.num_rows());
-                    if row >= end {
-                        return Err(Error::corrupt_file(
-                            Path::from(BITMAP_LOOKUP_NAME),
-                            format!("bitmap row {row} exceeds lookup file length"),
-                        ));
-                    }
-                    *window = BitmapWindow::load(reader.as_ref(), first..end).await?;
-                }
-                let bitmap = window.bitmap(row)?;
-                index.remap_stored_bitmap(bitmap).await
+    fn raw_bitmap_slice(&self, row: usize) -> &[u8] {
+        let position = self.batches.partition_point(|(start, _, _)| *start <= row);
+        let (start, _, batch) = &self.batches[position - 1];
+        batch.value(row - start)
+    }
+
+    fn estimate_bitmap_bytes(&self, row: usize) -> usize {
+        writer::estimate_decoded_posting_bytes(self.raw_bitmap_slice(row))
+    }
+
+    fn deserialize_bitmap_at(&self, row: usize) -> Result<RowAddrTreeMap> {
+        deserialize_bitmap(self.raw_bitmap_slice(row), BITMAP_LOOKUP_NAME)
+    }
+
+    /// Release the sub-batch covering `row` once `row` is its final entry.
+    /// Must be called AFTER decoded admission and reconciliation so the
+    /// serialized batch remains accounted during simultaneous decode residency.
+    fn release_if_exhausted(&mut self, row: usize) -> usize {
+        let position = self.batches.partition_point(|(start, _, _)| *start <= row);
+        let idx = position - 1;
+        let (start, b_bytes, batch) = &self.batches[idx];
+        let batch_end = *start + batch.len();
+        if row + 1 >= batch_end {
+            let freed = *b_bytes;
+            self.batches.remove(idx);
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+            if self.batches.is_empty() {
+                self.range = 0..0;
             }
+            freed
+        } else {
+            0
         }
+    }
+
+    fn evict(&mut self) -> usize {
+        self.range = 0..0;
+        self.batches.clear();
+        std::mem::take(&mut self.total_bytes)
     }
 }
 
@@ -3450,6 +3587,7 @@ struct SequentialBitmapReader<'a> {
     index: &'a BitmapIndex,
     batches: Pin<Box<dyn RecordBatchStream>>,
     batch: Option<BinaryArray>,
+    batch_bytes: usize,
     /// Row offset of the first row of `batch`.
     batch_start: usize,
     /// Row offset of the first row after `batch`.
@@ -3457,7 +3595,11 @@ struct SequentialBitmapReader<'a> {
 }
 
 impl<'a> SequentialBitmapReader<'a> {
-    async fn open_if_sorted(index: &'a BitmapIndex) -> Result<Option<Self>> {
+    async fn open_if_sorted_with_options(
+        index: &'a BitmapIndex,
+        max_batch_bytes: u64,
+        readahead: u32,
+    ) -> Result<Option<Self>> {
         if index.index_map.is_empty() || !index.rows_follow_key_order() {
             return Ok(None);
         }
@@ -3469,21 +3611,33 @@ impl<'a> SequentialBitmapReader<'a> {
             0..num_rows,
             &["bitmaps"],
             MERGE_BITMAP_BATCH_ROWS,
-            MERGE_BITMAP_READAHEAD,
+            readahead,
+            max_batch_bytes,
         )
         .await?;
         Ok(Some(Self {
             index,
             batches,
             batch: None,
+            batch_bytes: 0,
             batch_start: 0,
             batch_end: 0,
         }))
     }
 
+    fn release(&mut self, writer: &mut BitmapBatchWriter) {
+        self.batch = None;
+        let freed = std::mem::take(&mut self.batch_bytes);
+        writer.shrink_reader_bytes(freed);
+    }
+
     /// Read the bitmap stored at `row_offset`. Offsets must be requested in
     /// increasing order.
-    async fn read(&mut self, row_offset: usize) -> Result<RowAddrTreeMap> {
+    async fn read(
+        &mut self,
+        row_offset: usize,
+        writer: &mut BitmapBatchWriter,
+    ) -> Result<RowAddrTreeMap> {
         if row_offset < self.batch_start {
             return Err(Error::internal(format!(
                 "sequential bitmap read went backwards: row {row_offset} requested after the \
@@ -3492,6 +3646,10 @@ impl<'a> SequentialBitmapReader<'a> {
             )));
         }
         while row_offset >= self.batch_end {
+            // Release previous batch BEFORE pulling successor.
+            if self.batch.take().is_some() {
+                writer.shrink_reader_bytes(std::mem::take(&mut self.batch_bytes));
+            }
             let Some(batch) = self.batches.try_next().await? else {
                 return Err(Error::corrupt_file(
                     Path::from(BITMAP_LOOKUP_NAME),
@@ -3508,19 +3666,70 @@ impl<'a> SequentialBitmapReader<'a> {
                 .downcast_ref::<BinaryArray>()
                 .ok_or_else(|| Error::internal("Invalid bitmap column type".to_string()))?
                 .clone();
+            let b_bytes = bitmaps.get_array_memory_size();
+            let is_singleton = bitmaps.len() == 1;
+            writer
+                .reserve_sequential_reader_bytes(b_bytes, is_singleton)
+                .await?;
             self.batch_start = self.batch_end;
             self.batch_end += bitmaps.len();
+            self.batch_bytes = b_bytes;
             self.batch = Some(bitmaps);
         }
-        let Some(bitmaps) = self.batch.as_ref() else {
-            return Err(Error::internal(format!(
-                "no bitmap batch loaded for row {row_offset}"
-            )));
+        // Reserve conservative decoded + Roaring header scratch bytes BEFORE
+        // deserializing while `self.batch` is still accounted in
+        // `reader_batch_bytes`, so reactive writer flush runs prior to
+        // allocating the decoded posting.
+        let estimated_bytes = {
+            let Some(bitmaps) = self.batch.as_ref() else {
+                return Err(Error::internal(format!(
+                    "no bitmap batch loaded for row {row_offset}"
+                )));
+            };
+            writer::estimate_decoded_posting_bytes(bitmaps.value(row_offset - self.batch_start))
         };
-        let bitmap = deserialize_bitmap(
-            bitmaps.value(row_offset - self.batch_start),
-            BITMAP_LOOKUP_NAME,
-        )?;
+        writer
+            .grow_transient_merge_delta_with_evict(estimated_bytes, None)
+            .await?;
+        let bitmap = {
+            let Some(bitmaps) = self.batch.as_ref() else {
+                writer.shrink_transient_merge_delta(estimated_bytes);
+                return Err(Error::internal(format!(
+                    "no bitmap batch loaded for row {row_offset}"
+                )));
+            };
+            match deserialize_bitmap(
+                bitmaps.value(row_offset - self.batch_start),
+                BITMAP_LOOKUP_NAME,
+            ) {
+                Ok(bitmap) => bitmap,
+                Err(err) => {
+                    writer.shrink_transient_merge_delta(estimated_bytes);
+                    return Err(err);
+                }
+            }
+        };
+        // Reconcile to exact decoded size BEFORE releasing the exhausted
+        // serialized batch so simultaneous serialized + decoded residency is
+        // visible to the unified MemoryPool ledger.
+        let decoded_bytes = writer::decoded_posting_memory_bytes(&bitmap);
+        if decoded_bytes > estimated_bytes {
+            if let Err(err) = writer
+                .grow_transient_merge_delta_with_evict(decoded_bytes - estimated_bytes, None)
+                .await
+            {
+                writer.shrink_transient_merge_delta(estimated_bytes);
+                return Err(err);
+            }
+        } else if estimated_bytes > decoded_bytes {
+            writer.shrink_transient_merge_delta(estimated_bytes - decoded_bytes);
+        }
+        // Immediately drop & shrink exhausted batches (including 1-row
+        // singletons) so N sequential sources never hoard N consumed batches.
+        if row_offset + 1 >= self.batch_end {
+            self.batch = None;
+            writer.shrink_reader_bytes(std::mem::take(&mut self.batch_bytes));
+        }
         self.index.remap_stored_bitmap(bitmap).await
     }
 }
@@ -3554,12 +3763,18 @@ pub(crate) async fn merge_index_maps(
     };
     let value_type = first.index.value_type().clone();
     let entry_count = merge_source_entry_count(sources.iter().map(|source| source.index));
-    let mut old = OldSegments::new(sources).await?;
+    let pool = writer.memory_pool();
+    let mut old = OldSegments::new(sources, pool.as_ref()).await?;
 
-    if let Some(merged_nulls) = old.take_null_bitmap() {
+    if let Some(merged_nulls) = old.take_null_bitmap(writer).await? {
         let null_key = new_null_array(&value_type, 1);
         let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
-        writer.emit(null_key, &merged_nulls).await?;
+        let res = writer
+            .emit_with_evict(null_key, &merged_nulls, Some(&mut old))
+            .await;
+        drop(merged_nulls);
+        writer.sync_transient_merge_bytes(0).await?;
+        res?;
     }
 
     // Cap reporting at roughly a hundred times across the merge. `stage_progress`
@@ -3571,8 +3786,11 @@ pub(crate) async fn merge_index_maps(
     let report_every = (entry_count / 100).max(1);
     let mut last_reported = 0u64;
 
-    while let Some((key, merged)) = old.take_smallest_if(|_| true).await? {
-        writer.emit(key, &merged).await?;
+    while let Some((key, merged)) = old.take_smallest_if(|_| true, writer).await? {
+        let res = writer.emit_with_evict(key, &merged, Some(&mut old)).await;
+        drop(merged);
+        writer.sync_transient_merge_bytes(0).await?;
+        res?;
 
         // Counted whether or not `emit` wrote the key: one the filter emptied
         // still consumed its source entries, and skipping it would stall the
@@ -3585,6 +3803,9 @@ pub(crate) async fn merge_index_maps(
             progress.stage_progress(stage, consumed).await?;
         }
     }
+
+    old.release_all(writer);
+    writer.sync_transient_merge_bytes(0).await?;
 
     // Always reported, so the declared total is reached exactly whatever the
     // throttle above skipped -- including when there were no keys at all (every
@@ -3674,7 +3895,7 @@ impl BasicTrainer for BitmapIndexPlugin {
         &self,
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
-        _request: Box<dyn TrainingRequest>,
+        request: Box<dyn TrainingRequest>,
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
@@ -3683,7 +3904,20 @@ impl BasicTrainer for BitmapIndexPlugin {
         progress
             .stage_start("write_bitmap_index", None, "files")
             .await?;
-        let file = Self::train_bitmap_index(data, index_store).await?;
+        let pool = request
+            .as_any()
+            .downcast_ref::<DefaultTrainingRequest>()
+            .and_then(|req| req.memory_pool())
+            .unwrap_or_else(default_scalar_memory_pool);
+        let file = Self::streaming_build_and_write_with_pool(
+            data,
+            Vec::new(),
+            index_store,
+            BITMAP_LOOKUP_NAME,
+            pool,
+            Arc::new(ScalarMemoryStats::default()),
+        )
+        .await?;
         progress.stage_complete("write_bitmap_index").await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pbold::BitmapIndexDetails::default())
@@ -3833,6 +4067,10 @@ impl ScalarIndexPlugin for BitmapIndexPlugin {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        if let Some(state) = cache.get_with_key(&BitmapIndexLazyStateKey).await {
+            let index = state.to_bitmap_index(index_store, cache, frag_reuse_index)?;
+            return Ok(Some(index as Arc<dyn ScalarIndex>));
+        }
         let Some(state) = cache.get_with_key(&BitmapIndexStateKey).await else {
             return Ok(None);
         };
@@ -3846,9 +4084,14 @@ impl ScalarIndexPlugin for BitmapIndexPlugin {
         cache: &LanceCache,
         index: Arc<dyn ScalarIndex>,
     ) -> Result<()> {
-        let state = BitmapIndexState::from_scalar_index(index.as_ref())?;
+        let lazy_state = BitmapIndexLazyState::from_scalar_index(index.as_ref())?;
+        if let Some(disk_state) = lazy_state.to_loaded_disk_state() {
+            cache
+                .insert_with_key(&BitmapIndexStateKey, Arc::new(disk_state))
+                .await;
+        }
         cache
-            .insert_with_key(&BitmapIndexStateKey, Arc::new(state))
+            .insert_with_key(&BitmapIndexLazyStateKey, Arc::new(lazy_state))
             .await;
         Ok(())
     }
@@ -3860,17 +4103,26 @@ impl ScalarIndexPlugin for BitmapIndexPlugin {
         cache: &LanceCache,
         load: ScalarIndexLoad<'_>,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        single_flight_open(
-            cache,
-            BitmapIndexStateKey,
-            load,
-            BitmapIndexState::from_scalar_index,
-            move |state| {
-                Ok(state.to_bitmap_index(index_store, cache, frag_reuse_index)?
-                    as Arc<dyn ScalarIndex>)
-            },
-        )
-        .await
+        if let Some(state) = cache.get_with_key(&BitmapIndexLazyStateKey).await {
+            return Ok(state.to_bitmap_index(index_store, cache, frag_reuse_index)?
+                as Arc<dyn ScalarIndex>);
+        }
+        if let Some(state) = cache.get_with_key(&BitmapIndexStateKey).await {
+            return Ok(state.to_bitmap_index(index_store, cache, frag_reuse_index)?
+                as Arc<dyn ScalarIndex>);
+        }
+        let state = cache
+            .get_or_insert_with_key(BitmapIndexLazyStateKey, move || async move {
+                let index = load.await?;
+                BitmapIndexLazyState::from_scalar_index(index.as_ref())
+            })
+            .await?;
+        if let Some(disk_state) = state.to_loaded_disk_state() {
+            cache
+                .insert_with_key(&BitmapIndexStateKey, Arc::new(disk_state))
+                .await;
+        }
+        Ok(state.to_bitmap_index(index_store, cache, frag_reuse_index)? as Arc<dyn ScalarIndex>)
     }
 
     async fn load_statistics(
@@ -4462,7 +4714,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(index.index_map.len(), 4); // 4 non-null unique values (red, blue, green, yellow)
-        assert!(index.null_map.is_empty()); // No nulls in test data
+        assert!(index.null_map_for_test().is_empty()); // No nulls in test data
 
         // Test 1: Search for "red"
         let query = SargableQuery::Equals(ScalarValue::Utf8(Some("red".to_string())));
@@ -5866,13 +6118,15 @@ mod tests {
         };
         BitmapIndex {
             index_map: Arc::new(BTreeMap::new()),
-            null_map: Arc::new(RowAddrTreeMap::default()),
+            null_state: NullBitmapState::Loaded(Arc::new(RowAddrTreeMap::default())),
             value_type: DataType::Utf8,
             store,
             index_cache: WeakLanceCache::from(cache),
             frag_reuse_index: None,
             batch_remapper: None,
             lazy_reader,
+            metadata: None,
+            metadata_cell: Arc::new(tokio::sync::OnceCell::new()),
             results_are_row_addresses: true,
         }
     }
@@ -6125,7 +6379,7 @@ mod tests {
 
         // Verify initial state
         assert_eq!(index.index_map.len(), 2); // 2 non-null values (1 and 2)
-        assert!(!index.null_map.is_empty()); // Should have null values
+        assert!(!index.null_map_for_test().is_empty()); // Should have null values
 
         // Perform remap
         index.remap(&remap, test_store.as_ref()).await.unwrap();
@@ -6141,7 +6395,7 @@ mod tests {
             RowAddress::new_from_parts(3, 1).into(),
         ];
         let actual_null_addrs: Vec<u64> = reloaded_idx
-            .null_map
+            .null_map_for_test()
             .row_addrs()
             .unwrap()
             .map(u64::from)
@@ -7424,7 +7678,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                *merged.null_map,
+                *merged.null_map_for_test(),
                 expected.get(&None).cloned().unwrap_or_default(),
                 "seed {seed}: null row sets differ"
             );
@@ -7473,7 +7727,7 @@ mod tests {
         );
         assert_eq!(search_addrs(&merged, Some("kept")).await, vec![addr(0, 0)]);
         assert!(
-            merged.null_map.is_empty(),
+            merged.null_map_for_test().is_empty(),
             "an emptied null row must not be materialised"
         );
     }
@@ -7704,12 +7958,22 @@ mod tests {
 
         // Small postings share a batch, whatever ends one before its offsets overflow.
         {
-            let mut reader = SequentialBitmapReader::open_if_sorted(&left)
-                .await
-                .unwrap()
-                .unwrap();
-            reader.read(0).await.unwrap();
+            let (_tmp_w, w_store) = test_util::index_store();
+            let mut w =
+                new_bitmap_batch_writer(w_store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Utf8)
+                    .await
+                    .unwrap();
+            let mut reader = SequentialBitmapReader::open_if_sorted_with_options(
+                &left,
+                BITMAP_BATCH_BYTES,
+                MERGE_BITMAP_READAHEAD,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            reader.read(0, &mut w).await.unwrap();
             assert!(reader.batch_end > 1);
+            reader.release(&mut w);
         }
 
         let (_dest_dir, dest_store) = test_util::index_store();
@@ -7835,7 +8099,7 @@ mod tests {
                 12
             }
         }
-        let window = BitmapWindow::load(&SplitReader, 8..12).await?;
+        let window = BitmapWindow::load(&SplitReader, 8..12, BITMAP_BATCH_BYTES as usize).await?;
         for row in [10, 9, 11, 8] {
             assert_eq!(window.bitmap(row)?, RowAddrTreeMap::from_iter([row as u64]));
         }
@@ -7864,12 +8128,19 @@ mod tests {
             !reader.guarantees_byte_splitting(),
             "current BITMAP lookup files split by row count alone"
         );
-        let batches = stream_lookup_rows(reader.as_ref(), 0..4, &["bitmaps"], 4096, 1)
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
+        let batches = stream_lookup_rows(
+            reader.as_ref(),
+            0..4,
+            &["bitmaps"],
+            4096,
+            1,
+            BITMAP_BATCH_BYTES,
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
         assert_eq!(batches.len(), 1, "small postings share a batch");
 
         struct RecordingReader {
@@ -8242,7 +8513,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !old_index.null_map.is_empty(),
+            !old_index.null_map_for_test().is_empty(),
             "fixture must give the old index a null posting"
         );
 
@@ -8287,7 +8558,7 @@ mod tests {
     ///
     /// Sorts, because both consumers require value-sorted input; a helper that
     /// did not would just be a footgun with fewer lines.
-    fn utf8_value_stream<S: AsRef<str>>(
+    pub(super) fn utf8_value_stream<S: AsRef<str>>(
         values: impl IntoIterator<Item = Option<S>>,
         addrs: impl IntoIterator<Item = u64>,
     ) -> SendableRecordBatchStream {
@@ -8583,7 +8854,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            *loaded.null_map,
+            *loaded.null_map_for_test(),
             RowAddrTreeMap::from_iter([10u64, 20]),
             "both null dict key and valid key -> null dict value must land in null_map"
         );
@@ -8701,7 +8972,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            *loaded.null_map,
+            *loaded.null_map_for_test(),
             RowAddrTreeMap::from_iter(expected_map.remove(&None).unwrap())
         );
         for (k, expected_addrs) in expected_map {
@@ -8859,7 +9130,10 @@ mod tests {
         let loaded = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded.null_map, RowAddrTreeMap::from_iter(null_addrs));
+        assert_eq!(
+            *loaded.null_map_for_test(),
+            RowAddrTreeMap::from_iter(null_addrs)
+        );
         for (k, expected) in [(1i64, key1_addrs), (2, key2_addrs), (3, key3_addrs)] {
             let key = OrderableScalarValue(ScalarValue::Int64(Some(k)));
             let actual = loaded.load_bitmap(&key, None).await.unwrap();
@@ -8935,7 +9209,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            *merged.null_map,
+            *merged.null_map_for_test(),
             RowAddrTreeMap::from_iter([1u64, 2, 3, (1u64 << 32) | 9])
         );
         let mut expected_10 = RowAddrTreeMap::from_iter([100u64, 101]);
@@ -9036,7 +9310,10 @@ mod tests {
         let loaded1 = BitmapIndex::load(store1, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded1.null_map, RowAddrTreeMap::from_iter(expected_null));
+        assert_eq!(
+            *loaded1.null_map_for_test(),
+            RowAddrTreeMap::from_iter(expected_null)
+        );
         assert_eq!(
             *loaded1
                 .load_bitmap(
@@ -9081,7 +9358,7 @@ mod tests {
         let loaded2 = BitmapIndex::load(store2, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert!(loaded2.null_map.is_empty());
+        assert!(loaded2.null_map_for_test().is_empty());
         assert_eq!(
             *loaded2
                 .load_bitmap(
@@ -9144,7 +9421,10 @@ mod tests {
         let loaded1 = BitmapIndex::load(store1, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded1.null_map, RowAddrTreeMap::from_iter([10u64, 11]));
+        assert_eq!(
+            *loaded1.null_map_for_test(),
+            RowAddrTreeMap::from_iter([10u64, 11])
+        );
         assert_eq!(
             *loaded1
                 .load_bitmap(&OrderableScalarValue(ScalarValue::Int8(Some(-5))), None)
@@ -9196,7 +9476,10 @@ mod tests {
         let loaded2 = BitmapIndex::load(store2, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded2.null_map, RowAddrTreeMap::from_iter([0u64, 1, 2]));
+        assert_eq!(
+            *loaded2.null_map_for_test(),
+            RowAddrTreeMap::from_iter([0u64, 1, 2])
+        );
         assert_eq!(
             *loaded2
                 .load_bitmap(&OrderableScalarValue(ScalarValue::Date32(Some(100))), None)
@@ -9236,7 +9519,10 @@ mod tests {
         let loaded3 = BitmapIndex::load(store3, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        assert_eq!(*loaded3.null_map, RowAddrTreeMap::from_iter([0u64]));
+        assert_eq!(
+            *loaded3.null_map_for_test(),
+            RowAddrTreeMap::from_iter([0u64])
+        );
         assert_eq!(
             *loaded3
                 .load_bitmap(
@@ -9279,7 +9565,7 @@ mod tests {
             RowAddrTreeMap::from_iter([100u64, 101])
         );
         assert_eq!(
-            *loaded_tn.null_map,
+            *loaded_tn.null_map_for_test(),
             RowAddrTreeMap::from_iter([102u64, 103])
         );
 

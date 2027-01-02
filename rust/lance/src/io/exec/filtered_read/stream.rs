@@ -83,6 +83,8 @@ pub(super) struct FilteredReadStream {
     threading_mode: FilteredReadThreadingMode,
     /// Range to apply to the result stream if not already pushed down in planning phase
     scan_range_after_filter: Option<Range<u64>>,
+    /// Optional adaptive fragment readahead state for unindexed filtered LIMIT scans
+    adaptive: Option<Arc<AdaptiveReadaheadState>>,
     /// Fragments planned non-empty, and their total planned rows; the output
     /// side uses these to detect take-shaped plans (batch size resolves at
     /// execute time, so the detection lives there too)
@@ -265,6 +267,37 @@ pub(super) fn indexed_fragment_window<'a>(
 }
 
 impl FilteredReadStream {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_test_parts(
+        output_schema: SchemaRef,
+        task_stream: BoxStream<'static, Result<MaterializedReadBatchesFut>>,
+        budgeted_tasks: Option<SharedAdmittedTasks>,
+        scan_scheduler: Arc<ScanScheduler>,
+        metrics: Arc<FilteredReadGlobalMetrics>,
+        threading_mode: FilteredReadThreadingMode,
+        scan_range_after_filter: Option<Range<u64>>,
+        adaptive: Option<Arc<AdaptiveReadaheadState>>,
+        touched_fragments: usize,
+        planned_rows: u64,
+        storage: Arc<Storage>,
+    ) -> Self {
+        Self {
+            output_schema,
+            task_stream: Arc::new(AsyncMutex::new(task_stream)),
+            budgeted_tasks,
+            scan_scheduler,
+            metrics,
+            active_partitions_counter: Arc::new(AtomicUsize::new(0)),
+            threading_mode,
+            scan_range_after_filter,
+            adaptive,
+            touched_fragments,
+            planned_rows,
+            storage,
+        }
+    }
+
     /// Create a new FilteredReadStream from a pre-computed internal plan.
     /// Fragment handles are constructed I/O-free from the manifest
     /// descriptors, only for the fragments the plan selects. A `None`
@@ -276,6 +309,7 @@ impl FilteredReadStream {
     pub(super) fn try_new(
         dataset: Arc<Dataset>,
         options: FilteredReadOptions,
+        fragment_descriptors: Arc<Vec<Fragment>>,
         global_metrics: Arc<FilteredReadGlobalMetrics>,
         plan: FilteredReadInternalPlan,
         scan_scheduler: Option<Arc<ScanScheduler>>,
@@ -297,10 +331,6 @@ impl FilteredReadStream {
 
         let io_parallelism = dataset.table_state.storage.io_parallelism();
         let storage = dataset.table_state.storage.clone();
-        let fragment_descriptors = options
-            .fragments
-            .clone()
-            .unwrap_or_else(|| dataset.fragments().clone());
 
         let output_schema = options.with_fragment_id_schema(scan_output_schema(
             &options.projection,
@@ -346,6 +376,22 @@ impl FilteredReadStream {
             }
         }
 
+        let adaptive = if scan_budget
+            .as_ref()
+            .is_some_and(|budget| budget.is_whole_read())
+        {
+            None
+        } else {
+            AdaptiveReadaheadState::try_new(
+                &options,
+                *DEFAULT_FRAGMENT_READAHEAD,
+                indexed_scan,
+                scan_range_after_filter.as_ref(),
+                &scoped_fragments,
+                fragment_readahead,
+            )
+        };
+
         let opener = FragmentOpener {
             dataset,
             global_metrics: global_metrics.clone(),
@@ -353,6 +399,7 @@ impl FilteredReadStream {
             materialization_context,
             dynamic_pruner,
             pushed_dynamic_filter,
+            adaptive: adaptive.clone(),
         };
         #[cfg(test)]
         let decode_probe = options.decode_probe.clone();
@@ -370,17 +417,37 @@ impl FilteredReadStream {
                 &storage,
                 #[cfg(test)]
                 decode_probe.clone(),
+                adaptive.clone(),
             ),
             None => {
-                let fragment_streams = futures::stream::iter(scoped_fragments)
-                    .map(move |scoped_fragment| {
-                        SpawnedTask::spawn(capture_compute_concurrency(
-                            opener.clone().read(scoped_fragment).in_current_span(),
-                        ))
-                        .map(|thread_result| thread_result.unwrap())
-                    })
-                    .buffered(fragment_readahead);
-                (fragment_streams.try_flatten().boxed(), None)
+                let task_stream = if let Some(state) = adaptive.clone() {
+                    AdaptiveFlattenBuffered::new(
+                        futures::stream::iter(scoped_fragments.into_iter().enumerate()),
+                        move |(idx, scoped_fragment)| {
+                            SpawnedTask::spawn(capture_compute_concurrency(
+                                opener
+                                    .clone()
+                                    .read_adaptive(scoped_fragment, idx == 0)
+                                    .in_current_span(),
+                            ))
+                            .map(|thread_result| thread_result.unwrap())
+                        },
+                        state,
+                    )
+                    .boxed()
+                } else {
+                    futures::stream::iter(scoped_fragments)
+                        .map(move |scoped_fragment| {
+                            SpawnedTask::spawn(capture_compute_concurrency(
+                                opener.clone().read(scoped_fragment).in_current_span(),
+                            ))
+                            .map(|thread_result| thread_result.unwrap())
+                        })
+                        .buffered(fragment_readahead)
+                        .try_flatten()
+                        .boxed()
+                };
+                (task_stream, None)
             }
         };
         #[cfg(test)]
@@ -429,6 +496,7 @@ impl FilteredReadStream {
             active_partitions_counter: Arc::new(AtomicUsize::new(0)),
             threading_mode,
             scan_range_after_filter,
+            adaptive,
             touched_fragments,
             planned_rows,
             storage,
@@ -453,7 +521,7 @@ impl FilteredReadStream {
         options: &FilteredReadOptions,
     ) -> Result<Vec<LoadedFragment>> {
         let io_parallelism = dataset.table_state.storage.io_parallelism();
-        let fragments = options.selected_fragments(dataset.as_ref());
+        let fragments = options.load_selected_fragments(dataset).await?;
         let table = Arc::new(dataset.table_view().to_table());
         // Ideally we don't need to collect here but if we don't we get "implementation of FnOnce is
         // not general enough" false positives from rustc
@@ -939,7 +1007,7 @@ impl FilteredReadStream {
                 None => Vec::new(),
                 Some(RowAddrSelection::Full) => to_read.to_vec(),
                 Some(RowAddrSelection::Partial(bitmap)) => {
-                    Self::intersect_ranges(to_read, &bitmap_to_ranges(bitmap))
+                    Self::intersect_ranges_with_bitmap(to_read, bitmap)
                 }
             }
         } else {
@@ -950,13 +1018,102 @@ impl FilteredReadStream {
                 None => to_read.to_vec(),
                 Some(RowAddrSelection::Full) => Vec::new(),
                 Some(RowAddrSelection::Partial(bitmap)) => {
-                    Self::subtract_ranges(to_read, &bitmap_to_ranges(bitmap))
+                    Self::subtract_bitmap_from_ranges(to_read, bitmap)
                 }
             }
         }
     }
 
+    /// Intersect sorted, non-overlapping `ranges` with `bitmap` without
+    /// materializing an intermediate `Vec<Range<u64>>` for the full bitmap.
+    pub(super) fn intersect_ranges_with_bitmap(
+        ranges: &[Range<u64>],
+        bitmap: &RoaringBitmap,
+    ) -> Vec<Range<u64>> {
+        if ranges.is_empty() || bitmap.is_empty() {
+            return Vec::new();
+        }
+        let mut result = Vec::new();
+        let mut ri = 0;
+        let mut iter = bitmap.iter();
+        let mut cur_bm = iter.next_range();
+        while ri < ranges.len() {
+            let Some(bm_r) = cur_bm.as_ref() else {
+                break;
+            };
+            let a = &ranges[ri];
+            let b_start = u64::from(*bm_r.start());
+            let b_end = u64::from(*bm_r.end()) + 1;
+            if b_end <= a.start {
+                cur_bm = iter.next_range();
+                continue;
+            }
+            if b_start >= a.end {
+                ri += 1;
+                continue;
+            }
+            let start = a.start.max(b_start);
+            let end = a.end.min(b_end);
+            if start < end {
+                result.push(start..end);
+            }
+            if a.end <= b_end {
+                ri += 1;
+            } else {
+                cur_bm = iter.next_range();
+            }
+        }
+        result
+    }
+
+    /// Subtract `bitmap` holes from sorted, non-overlapping `ranges` without
+    /// materializing an intermediate `Vec<Range<u64>>` for the full bitmap.
+    pub(super) fn subtract_bitmap_from_ranges(
+        ranges: &[Range<u64>],
+        bitmap: &RoaringBitmap,
+    ) -> Vec<Range<u64>> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        if bitmap.is_empty() {
+            return ranges.to_vec();
+        }
+        let mut result = Vec::new();
+        let mut iter = bitmap.iter();
+        let mut cur_hole = iter.next_range();
+        for range in ranges {
+            let mut cur = range.start;
+            while cur < range.end {
+                while cur_hole.as_ref().is_some_and(|h| u64::from(*h.end()) < cur) {
+                    cur_hole = iter.next_range();
+                }
+                match cur_hole.as_ref() {
+                    Some(hole) if u64::from(*hole.start()) < range.end => {
+                        let h_start = u64::from(*hole.start());
+                        let h_end = u64::from(*hole.end()) + 1;
+                        if h_start > cur {
+                            result.push(cur..h_start);
+                        }
+                        cur = h_end.min(range.end);
+                        if h_end > range.end {
+                            // This hole extends past `range` — leave `cur_hole`
+                            // pointing at it so the next range's pass can still subtract it.
+                            break;
+                        }
+                        cur_hole = iter.next_range();
+                    }
+                    _ => {
+                        result.push(cur..range.end);
+                        break;
+                    }
+                }
+            }
+        }
+        result
+    }
+
     /// Subtract `holes` from `ranges`. Both must be sorted, non-overlapping ranges.
+    #[cfg(test)]
     pub(super) fn subtract_ranges(ranges: &[Range<u64>], holes: &[Range<u64>]) -> Vec<Range<u64>> {
         let mut result = Vec::new();
         let mut hi = 0;
@@ -1171,7 +1328,12 @@ impl FilteredReadStream {
                     });
 
                 let batch_stream = if let Some(ref range) = self.scan_range_after_filter {
-                    Self::apply_hard_range(base_batch_stream, range.clone()).boxed()
+                    Self::apply_hard_range_with_adaptive(
+                        base_batch_stream,
+                        range.clone(),
+                        self.adaptive.clone(),
+                    )
+                    .boxed()
                 } else {
                     // Need to box here otherwise the if/else returns incompatible types
                     base_batch_stream.boxed()
@@ -1277,29 +1439,36 @@ impl FilteredReadStream {
         rows_read: Arc<AtomicUsize>,
     ) -> impl Stream<Item = Result<MaterializedReadBatchesFut>>
     where
-        S: Stream<Item = Result<MaterializedReadBatchesFut>>,
+        S: Stream<Item = Result<MaterializedReadBatchesFut>> + Send + 'static,
     {
-        stream
-            .take_while({
-                let rows_read = rows_read.clone();
-                move |_| future::ready(rows_read.load(Ordering::Relaxed) < limit as usize)
-            })
-            .map(move |batch_fut_result| {
-                let rows_read = rows_read.clone();
-                batch_fut_result.map(move |batch_fut| {
+        futures::stream::unfold(
+            (stream.boxed(), rows_read),
+            move |(mut stream, rows_read)| async move {
+                if rows_read.load(Ordering::Relaxed) >= limit as usize {
+                    return None;
+                }
+                let batch_fut_result = stream.next().await?;
+                if rows_read.load(Ordering::Relaxed) >= limit as usize {
+                    return None;
+                }
+                let rows_read_for_batch = rows_read.clone();
+                let wrapped = batch_fut_result.map(move |batch_fut| {
                     batch_fut
                         .map(move |batch_result| {
                             batch_result.inspect(|batches| {
                                 let batch_rows =
                                     batches.iter().map(|b| b.batch().num_rows()).sum::<usize>();
-                                rows_read.fetch_add(batch_rows, Ordering::Relaxed);
+                                rows_read_for_batch.fetch_add(batch_rows, Ordering::Relaxed);
                             })
                         })
                         .boxed()
-                })
-            })
+                });
+                Some((wrapped, (stream, rows_read)))
+            },
+        )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn apply_hard_range<S>(
         stream: S,
         range: Range<u64>,
@@ -1307,15 +1476,30 @@ impl FilteredReadStream {
     where
         S: Stream<Item = Result<RecordBatch>>,
     {
+        Self::apply_hard_range_with_adaptive(stream, range, None)
+    }
+
+    pub(super) fn apply_hard_range_with_adaptive<S>(
+        stream: S,
+        range: Range<u64>,
+        adaptive: Option<Arc<AdaptiveReadaheadState>>,
+    ) -> impl Stream<Item = Result<RecordBatch>>
+    where
+        S: Stream<Item = Result<RecordBatch>>,
+    {
         let take = range.end.saturating_sub(range.start);
         futures::stream::try_unfold(
-            (take > 0).then_some((Box::pin(stream), range.start, take)),
+            (take > 0).then_some((Box::pin(stream), range.start, take, adaptive)),
             |state| async move {
-                let Some((mut stream, mut remaining_skip, mut remaining_take)) = state else {
+                let Some((mut stream, mut remaining_skip, mut remaining_take, adaptive)) = state
+                else {
                     return Ok(None);
                 };
                 while let Some(batch) = stream.try_next().await? {
                     let rows = batch.num_rows() as u64;
+                    if let Some(adaptive) = &adaptive {
+                        adaptive.record_ordered_matched(rows);
+                    }
                     let skip = remaining_skip.min(rows);
                     remaining_skip -= skip;
                     let take = remaining_take.min(rows - skip);
@@ -1329,8 +1513,12 @@ impl FilteredReadStream {
                     };
                     remaining_take -= take;
                     // Release pending I/O as soon as we yield the final batch.
-                    let next =
-                        (remaining_take > 0).then_some((stream, remaining_skip, remaining_take));
+                    let next = (remaining_take > 0).then_some((
+                        stream,
+                        remaining_skip,
+                        remaining_take,
+                        adaptive,
+                    ));
                     return Ok(Some((batch, next)));
                 }
                 Ok(None)

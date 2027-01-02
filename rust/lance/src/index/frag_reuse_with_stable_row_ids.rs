@@ -16,9 +16,7 @@ use prost_types::Any;
 
 use super::scalar::IndexDetails;
 use super::segment::{index_details_have_reader, index_is_usable, unsupported_index_version};
-use super::vector::{
-    VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, VectorIndexParams, vector_build_stores_row_addrs,
-};
+use super::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY;
 use crate::Dataset;
 
 pub mod history;
@@ -288,11 +286,15 @@ pub fn validate_stable_row_id_user_indices(
 }
 
 /// The recording check as compaction planning composes it: table format, then indices.
-#[cfg(test)]
-fn ensure_frag_reuse_recording_allowed(
+///
+/// Returns `Ok(())` immediately on manifests that do not use stable row IDs.
+pub fn ensure_frag_reuse_recording_allowed(
     manifest: &Manifest,
     indices: &[IndexMetadata],
 ) -> Result<()> {
+    if !manifest.uses_stable_row_ids() {
+        return Ok(());
+    }
     lance_table_runtime::frag_reuse::validate_stable_row_id_recording_format(manifest, indices)?;
     validate_compaction_index_recording(indices)
 }
@@ -333,17 +335,19 @@ pub fn ensure_index_allowed_with_frag_reuse(
 }
 
 /// Refuses, before training, a vector build that would store stable row IDs.
-/// The built index's metadata is checked again by
-/// [`ensure_index_allowed_with_frag_reuse`] once the build finishes.
-pub fn ensure_vector_build_allowed_with_frag_reuse(
+/// The caller supplies the effective domain, including any inherited from a segment.
+/// Metadata is loaded only for a row-ID build on a dataset with stable row IDs.
+/// The built index is checked again by [`ensure_index_allowed_with_frag_reuse`].
+pub async fn ensure_vector_build_allowed_with_frag_reuse_for_dataset(
     dataset: &Dataset,
-    existing_indices: &[IndexMetadata],
-    params: &VectorIndexParams,
+    stores_row_addrs: bool,
     column: &str,
 ) -> Result<()> {
-    if vector_build_stores_row_addrs(dataset, params)
-        || !has_frag_reuse_with_stable_row_ids(&dataset.manifest, existing_indices)
-    {
+    if !dataset.manifest.uses_stable_row_ids() || stores_row_addrs {
+        return Ok(());
+    }
+    let existing_indices = super::loading::load_all_indices(dataset).await?;
+    if !has_frag_reuse_with_stable_row_ids(&dataset.manifest, &existing_indices) {
         return Ok(());
     }
     Err(Error::invalid_input(format!(
@@ -356,21 +360,6 @@ pub fn ensure_vector_build_allowed_with_frag_reuse(
          only indices that store row addresses and apply the fragment reuse index can be \
          created"
     )))
-}
-
-/// Refuses, before training, a vector build that would store stable row IDs,
-/// loading the dataset's index metadata only when the dataset uses stable row
-/// IDs and the build would store row IDs.
-pub async fn ensure_vector_build_allowed_with_frag_reuse_for_dataset(
-    dataset: &Dataset,
-    params: &VectorIndexParams,
-    column: &str,
-) -> Result<()> {
-    if !dataset.manifest.uses_stable_row_ids() || vector_build_stores_row_addrs(dataset, params) {
-        return Ok(());
-    }
-    let existing_indices = super::loading::load_all_indices(dataset).await?;
-    ensure_vector_build_allowed_with_frag_reuse(dataset, &existing_indices, params, column)
 }
 
 /// Only meaningful where [`has_frag_reuse_with_stable_row_ids`] holds.
@@ -841,7 +830,8 @@ pub mod tests {
             assert!(error.to_string().contains("tagged"), "{error}");
         }
 
-        let result = ensure_frag_reuse_recording_allowed(&manifest, &[zone_map, bitmap]);
+        let result =
+            ensure_frag_reuse_recording_allowed(&manifest, &[zone_map.clone(), bitmap.clone()]);
         assert!(
             !result
                 .as_ref()
@@ -850,6 +840,17 @@ pub mod tests {
                 .contains("`zone_map`")
         );
         assert_rejected(result, "`bitmap`");
+
+        // Non-SRID manifests always pass regardless of sticky tagged-FRI flag,
+        // tagged entry, or legacy row-ID indices.
+        let mut non_srid_flagged = flagged;
+        non_srid_flagged.reader_feature_flags &= !FLAG_STABLE_ROW_IDS;
+        non_srid_flagged.writer_feature_flags &= !FLAG_STABLE_ROW_IDS;
+        ensure_frag_reuse_recording_allowed(
+            &non_srid_flagged,
+            &[frag_reuse_entry(1), zone_map, bitmap],
+        )
+        .unwrap();
 
         // Field dependencies are maintained by ordinary schema commits. The
         // recording gate only needs to establish row-address compatibility.
@@ -1297,6 +1298,7 @@ pub mod tests {
         #[case] index_type: IndexType,
         #[case] params: VectorIndexParams,
         #[case] is_opted_in: bool,
+        #[values(false, true)] segment_build: bool,
     ) {
         let mut dataset = stable_row_id_dataset("memory://").await;
         if is_opted_in {
@@ -1307,7 +1309,14 @@ pub mod tests {
             .await
             .unwrap();
 
-        let result = create_index(&mut dataset, "vec", index_type, &params).await;
+        let result = if segment_build {
+            crate::index::IndexSegmentBuilder::new(&dataset, &["vec"], index_type, &params)
+                .execute()
+                .await
+                .map(|_| ())
+        } else {
+            create_index(&mut dataset, "vec", index_type, &params).await
+        };
         let message = result.as_ref().unwrap_err().to_string();
         assert!(
             message.contains(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY),
@@ -1318,7 +1327,7 @@ pub mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_vector_definition_training_is_refused_before_training_under_frag_reuse(
+    async fn test_vector_definition_training_preserves_domain_under_frag_reuse(
         #[values(None, Some(20))] max_rows_per_task: Option<u64>,
         #[values(None, Some(20))] max_rows_per_segment: Option<u64>,
     ) {
@@ -1348,17 +1357,18 @@ pub mod tests {
             .max_rows_per_task(max_rows_per_task)
             .max_rows_per_segment(max_rows_per_segment)
             .progress(progress.clone());
-        let result = dataset.optimize_indices(&options).await;
+        dataset.optimize_indices(&options).await.unwrap();
+        assert!(!progress.recorded_events().is_empty());
+        let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+        assert!(!segments.is_empty());
+        assert!(segments.iter().all(|index| index.results_are_row_addrs()));
         assert!(
-            progress.recorded_events().is_empty(),
-            "an incompatible definition must be rejected before training starts"
+            dataset
+                .unindexed_fragments("vec_idx")
+                .await
+                .unwrap()
+                .is_empty()
         );
-        let message = result.as_ref().unwrap_err().to_string();
-        assert!(
-            message.contains(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY),
-            "{message}"
-        );
-        assert_rejected(result, "Cannot create a vector index on column `vec`");
     }
 
     #[rstest]
@@ -2589,7 +2599,7 @@ pub mod tests {
             .unwrap();
 
         dataset.index_cache.clear().await;
-        for &(name, _, _) in specs {
+        for &(name, _, ref target) in specs {
             let seg = dataset.load_index_by_name(name).await.unwrap().unwrap();
             let resolved = open_row_id_remapping(&dataset, &seg, &NoOpMetricsCollector)
                 .await
@@ -2612,8 +2622,10 @@ pub mod tests {
                 "{name}: first open should be a cold load"
             );
 
-            // Second open while retaining `first` (exercises genuine warm-handle hit
-            // including for snapshot-backed lazy BloomFilter!).
+            // Second open while retaining `first`: non-Bloom JSON targets reuse the
+            // cached live `Arc<dyn ScalarIndex>`, while lazy BloomFilter targets
+            // rebind per request from the cached snapshot without reloading from
+            // storage so deferred reads stay bound to the caller's scheduler.
             let warm_metrics = LocalMetricsCollector::default();
             let second = open_scalar_index(&dataset, "json", &seg, &warm_metrics)
                 .await
@@ -2625,10 +2637,17 @@ pub mod tests {
                 0,
                 "{name}: second open must hit warm index cache without reloading"
             );
-            assert!(
-                Arc::ptr_eq(&first, &second),
-                "{name}: warm hit should reuse the cached Arc<dyn ScalarIndex>"
-            );
+            if matches!(target, BuiltinIndexType::BloomFilter) {
+                assert!(
+                    !Arc::ptr_eq(&first, &second),
+                    "{name}: warm hit must rebind lazy BloomFilter per request"
+                );
+            } else {
+                assert!(
+                    Arc::ptr_eq(&first, &second),
+                    "{name}: warm hit should reuse the cached Arc<dyn ScalarIndex>"
+                );
+            }
 
             // Release both live handles, then open again to confirm post-release warm/rebind works
             // without triggering a cold reload.

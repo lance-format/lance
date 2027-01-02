@@ -50,7 +50,7 @@ use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use lance_linalg::distance::MetricType;
 use lance_select::{MaskDomain, RowAddrMask};
 use lance_table::format::{Fragment, IndexMetadata};
-use lance_table_runtime::rowids::resolve::resolve_take_row_ids;
+use lance_table_runtime::rowids::resolve::{RowIdLookup, resolve_take_row_ids};
 use roaring::RoaringBitmap;
 
 use crate::dataset::SnapshotIdentity;
@@ -793,7 +793,8 @@ impl<'a> FrontierScanContext<'a> {
             let stale_frags: Vec<Fragment> = self
                 .scanner
                 .dataset
-                .fragments()
+                .load_all_fragments()
+                .await?
                 .iter()
                 .filter(|f| physical_map.contains_key(&(f.id as u32)))
                 .cloned()
@@ -1428,7 +1429,7 @@ impl Scanner {
                         chosen_index_metric = Some(index_metric);
                         let all_segs = self.dataset.load_indices_by_name(&index.name).await?;
                         let index_segments = self.retain_relevant_index_segments(all_segs);
-                        let index_frags = self.get_indexed_frags(&index_segments);
+                        let index_frags = self.get_indexed_frags(&index_segments).await?;
                         if !index_segments.is_empty() && !index_frags.is_empty() {
                             Some((index.name.clone(), index_segments, index_metric))
                         } else {
@@ -1522,7 +1523,7 @@ impl Scanner {
                 fallback_fragments = self
                     .fragments_missing_from_index_segments(&index_name, &non_def_segments)
                     .await?;
-                stale_rows = self.overlay_stale_vector_rows(&non_def_segments)?;
+                stale_rows = self.overlay_stale_vector_rows(&non_def_segments).await?;
                 (native_distance_scale, ann_score_scale) = self
                     .indexed_distance_scales(&resolved_query, &non_def_segments)
                     .await?;
@@ -1653,17 +1654,14 @@ impl Scanner {
                 global_partitions = tier0_floor_partitions;
                 global_partitions.extend(tier1_rest_partitions);
             } else if let Some(target_frags) = &self.fragments {
-                fallback_fragments = target_frags.clone();
+                fallback_fragments = target_frags.to_vec();
             } else if self.index_segments.is_none() {
                 // Automatic selection with only definition-only segment(s) falls back to flat scan;
                 // explicit `with_index_segments` preserves its empty scope (0 rows).
-                fallback_fragments = self.dataset.fragments().as_ref().clone();
+                fallback_fragments = self.dataset.load_all_fragments().await?.to_vec();
             }
         } else {
-            fallback_fragments = self
-                .fragments
-                .clone()
-                .unwrap_or_else(|| self.dataset.fragments().as_ref().clone());
+            fallback_fragments = self.load_target_fragments().await?.to_vec();
         }
 
         let is_quantized = resolved_segments
@@ -2176,22 +2174,22 @@ impl Scanner {
         let distances: Vec<f32> = rows.iter().map(|r| r.distance()).collect();
 
         let view = self.dataset.table_view();
-        let addrs: Vec<u64> =
-            if let Some(resolved) = resolve_take_row_ids(view, &row_ids, true).await? {
-                let mut out = Vec::with_capacity(row_ids.len());
-                for (idx, addr_opt) in resolved.into_iter().enumerate() {
-                    let addr = addr_opt.ok_or_else(|| {
-                        Error::internal(format!(
-                            "vector pagination row_id {} missing from snapshot during hydration",
-                            row_ids[idx]
-                        ))
-                    })?;
-                    out.push(u64::from(addr));
-                }
-                out
-            } else {
-                row_ids
-            };
+        let resolved = resolve_take_row_ids(view, &row_ids, true, RowIdLookup::Fragments).await?;
+        let addrs: Vec<u64> = if let Some(resolved) = resolved {
+            let mut out = Vec::with_capacity(row_ids.len());
+            for (idx, addr_opt) in resolved.into_iter().enumerate() {
+                let addr = addr_opt.ok_or_else(|| {
+                    Error::internal(format!(
+                        "vector pagination row_id {} missing from snapshot during hydration",
+                        row_ids[idx]
+                    ))
+                })?;
+                out.push(u64::from(addr));
+            }
+            out
+        } else {
+            row_ids
+        };
 
         let (deliverable_addrs, row_known_bytes, truncated_by_blob_plan, incremental_hydration) =
             self.inspect_blob_page_plan_with_budget(

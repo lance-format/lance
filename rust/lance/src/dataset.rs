@@ -292,10 +292,14 @@ pub struct Dataset {
     pub refs: Refs,
     pub(crate) session: Arc<Session>,
     pub(crate) index_cache: Arc<DSIndexCache>,
+    pub(crate) scalar_index_cache_snapshot: u64,
     pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
     /// Pin successful FTS coverage verification across planning and execution.
     /// A build's historical transaction may disappear while a query is running.
     pub(crate) fts_coverage_withdrawals: Arc<crate::index::provenance::FtsCoverageCache>,
+    /// Pin legacy row-ID-domain scalar/FTS staleness verification across
+    /// planning, visibility, and execution on this snapshot.
+    pub(crate) legacy_row_id_coverage: Arc<crate::index::provenance::LegacyRowIdCoverageCache>,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
     /// Index metadata held in memory for an uncommitted staged dataset.
@@ -602,8 +606,10 @@ impl Dataset {
             refs,
             session,
             index_cache,
+            scalar_index_cache_snapshot: crate::index::scalar_logical::next_cache_snapshot(),
             opened_vector_indices: Arc::default(),
             fts_coverage_withdrawals: Arc::default(),
+            legacy_row_id_coverage: Arc::default(),
             filter_schema: Default::default(),
             staged_indices: None,
         }
@@ -675,8 +681,10 @@ impl Dataset {
     /// Drop cached live index references, full-text coverage proofs and the
     /// filter schema, which all describe a single snapshot.
     fn reset_snapshot_caches(&mut self) {
+        self.scalar_index_cache_snapshot = crate::index::scalar_logical::next_cache_snapshot();
         self.opened_vector_indices = Arc::default();
         self.fts_coverage_withdrawals = Arc::default();
+        self.legacy_row_id_coverage = Arc::default();
         self.filter_schema = Default::default();
     }
 
@@ -1144,6 +1152,92 @@ impl Dataset {
     /// [`CommitHandler::version_tag_resolver`] for a namespace-managed table.
     pub fn commit_handler(&self) -> Arc<dyn CommitHandler> {
         self.table_state.commit_handler.clone()
+    }
+
+    /// Load fragment metadata for `id` in this snapshot.
+    #[doc(hidden)]
+    pub async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'_, Fragment>>> {
+        self.table_view().load_fragment(id).await
+    }
+
+    /// Load fragment metadata for each requested ID in order, preserving duplicates
+    /// and returning `None` for IDs absent from this snapshot.
+    #[doc(hidden)]
+    pub async fn load_fragments(&self, ids: &[u64]) -> Result<Vec<Option<Cow<'_, Fragment>>>> {
+        self.table_view().load_fragments(ids).await
+    }
+
+    /// Load all live fragments in this snapshot.
+    #[doc(hidden)]
+    pub async fn load_all_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        self.table_view().load_all_fragments().await
+    }
+
+    /// Load the IDs of all fragments in this snapshot.
+    #[doc(hidden)]
+    pub async fn load_fragment_bitmap(&self) -> Result<Cow<'_, RoaringBitmap>> {
+        self.table_view().load_fragment_bitmap().await
+    }
+
+    /// Async counterpart to [`Self::get_fragment`].
+    #[doc(hidden)]
+    pub async fn load_file_fragment(&self, id: usize) -> Result<Option<FileFragment>> {
+        let Some(metadata) = self.load_fragment(id as u64).await? else {
+            return Ok(None);
+        };
+        let dataset = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        Ok(Some(FileFragment::from_table(
+            dataset,
+            table,
+            metadata.into_owned(),
+        )))
+    }
+
+    /// Async counterpart to [`Self::get_fragments`].
+    #[doc(hidden)]
+    pub async fn load_file_fragments(&self) -> Result<Vec<FileFragment>> {
+        let fragments = self.load_all_fragments().await?;
+        let dataset = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        Ok(fragments
+            .iter()
+            .map(|fragment| {
+                FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone())
+            })
+            .collect())
+    }
+
+    pub(crate) async fn load_file_fragments_by_ids(
+        &self,
+        fragment_ids: &[u32],
+        reject_missing: bool,
+    ) -> Result<Vec<FileFragment>> {
+        let ordered_ids = Self::normalize_fragment_ids(fragment_ids);
+        if ordered_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids_u64: Vec<u64> = ordered_ids.iter().copied().map(u64::from).collect();
+        let loaded = self.load_fragments(&ids_u64).await?;
+        let dataset = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        let mut out = Vec::with_capacity(ordered_ids.len());
+        for (expected_id, frag) in ordered_ids.into_iter().zip(loaded) {
+            match frag {
+                Some(frag) => out.push(FileFragment::from_table(
+                    dataset.clone(),
+                    table.clone(),
+                    frag.into_owned(),
+                )),
+                None if reject_missing => {
+                    return Err(Error::invalid_input(format!(
+                        "Unknown fragment id {expected_id} in fragment filter; not part of the current dataset version"
+                    )));
+                }
+                None => {}
+            }
+        }
+        Ok(out)
     }
 
     pub fn branch_location(&self) -> BranchLocation {
@@ -1715,13 +1809,25 @@ impl Dataset {
         build_config: &ManifestBuildConfig,
         commit_config: &CommitConfig,
     ) -> Result<()> {
-        self.apply_commit_with_options(
+        self.apply_commit_with_local_built(transaction, build_config, commit_config, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn apply_commit_with_local_built(
+        &mut self,
+        transaction: Transaction,
+        build_config: &ManifestBuildConfig,
+        commit_config: &CommitConfig,
+        local_built_indices: Vec<lance_table::format::IndexMetadata>,
+    ) -> Result<()> {
+        self.apply_commit_with_options_and_local_built(
             transaction,
             CommitTransactionOptions::new(
                 build_config,
                 commit_config,
                 self.table_state.manifest_location.naming_scheme,
             ),
+            local_built_indices,
         )
         .await
     }
@@ -1770,15 +1876,37 @@ impl Dataset {
         transaction: Transaction,
         options: CommitTransactionOptions<'_>,
     ) -> Result<()> {
+        self.apply_commit_with_options_and_local_built(transaction, options, Vec::new())
+            .await
+    }
+
+    async fn apply_commit_with_options_and_local_built(
+        &mut self,
+        transaction: Transaction,
+        options: CommitTransactionOptions<'_>,
+        local_built_indices: Vec<lance_table::format::IndexMetadata>,
+    ) -> Result<()> {
         // Keep the retry and rebase state machine out of every caller's future.
-        let (manifest, manifest_location) = Box::pin(commit_transaction(
-            self,
-            self.table_state.storage.as_ref(),
-            self.table_state.commit_handler.as_ref(),
-            &transaction,
-            options,
-        ))
-        .await?;
+        let (manifest, manifest_location) = if local_built_indices.is_empty() {
+            Box::pin(commit_transaction(
+                self,
+                self.table_state.storage.as_ref(),
+                self.table_state.commit_handler.as_ref(),
+                &transaction,
+                options,
+            ))
+            .await?
+        } else {
+            Box::pin(crate::io::commit::commit_transaction_with_local_built(
+                self,
+                self.table_state.storage.as_ref(),
+                self.table_state.commit_handler.as_ref(),
+                &transaction,
+                options,
+                local_built_indices,
+            ))
+            .await?
+        };
 
         self.set_manifest(Arc::new(manifest), manifest_location);
 
@@ -2353,6 +2481,7 @@ impl Dataset {
             cloned.table_state.storage.clone(),
             cloned.table_state.commit_handler.clone(),
         );
+        cloned.scalar_index_cache_snapshot = crate::index::scalar_logical::next_cache_snapshot();
         cloned
     }
 
@@ -2465,6 +2594,7 @@ impl Dataset {
             ds.table_state.allow_external_blob_outside_bases = allow;
         }
         ds.table_state.validate_base_paths(&ds.manifest)?;
+        ds.scalar_index_cache_snapshot = crate::index::scalar_logical::next_cache_snapshot();
 
         Ok(ds)
     }
@@ -3267,7 +3397,7 @@ impl Dataset {
     }
 
     pub(crate) async fn count_rows_in_fragments(&self, fragment_ids: &[u32]) -> Result<usize> {
-        let fragments = self.get_fragments_from_ids(fragment_ids)?;
+        let fragments = self.load_file_fragments_by_ids(fragment_ids, true).await?;
         self.count_rows_in_resolved_fragments(fragments).await
     }
 
@@ -3275,7 +3405,7 @@ impl Dataset {
         &self,
         fragment_ids: &[u32],
     ) -> Result<usize> {
-        let fragments = self.get_existing_fragments_from_ids(fragment_ids);
+        let fragments = self.load_file_fragments_by_ids(fragment_ids, false).await?;
         self.count_rows_in_resolved_fragments(fragments).await
     }
 
@@ -3338,7 +3468,18 @@ impl Dataset {
             .map(|addr| RowAddress::from(*addr).fragment_id())
             .dedup()
             .collect::<Vec<_>>();
-        let frags = self.get_frags_from_ordered_ids(&referenced_frag_ids);
+        let ids_u64: Vec<u64> = referenced_frag_ids.iter().copied().map(u64::from).collect();
+        let loaded = self.load_fragments(&ids_u64).await?;
+        let ds_arc = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        let frags: Vec<Option<FileFragment>> = loaded
+            .into_iter()
+            .map(|opt| {
+                opt.map(|frag| {
+                    FileFragment::from_table(ds_arc.clone(), table.clone(), frag.into_owned())
+                })
+            })
+            .collect();
         let dv_futs = frags
             .iter()
             .map(|frag| {
@@ -3465,7 +3606,10 @@ impl Dataset {
     /// much less efficient than reading a single file because the separate files
     /// split up what would otherwise be single IO requests into multiple.
     pub async fn num_small_files(&self, max_rows_per_group: usize) -> usize {
-        futures::stream::iter(self.get_fragments())
+        let Ok(fragments) = self.load_file_fragments().await else {
+            return 0;
+        };
+        futures::stream::iter(fragments)
             .map(|f| async move { f.physical_rows().await })
             .buffered(self.table_state.storage.io_parallelism())
             .try_filter(|row_count| futures::future::ready(*row_count < max_rows_per_group))
@@ -3474,16 +3618,16 @@ impl Dataset {
     }
 
     pub async fn validate(&self) -> Result<()> {
+        let fragments = self.load_all_fragments().await?;
+
         // All fragments have unique ids
-        let id_counts =
-            self.manifest
-                .fragments
-                .iter()
-                .map(|f| f.id)
-                .fold(HashMap::new(), |mut acc, id| {
-                    *acc.entry(id).or_insert(0) += 1;
-                    acc
-                });
+        let id_counts = fragments
+            .iter()
+            .map(|f| f.id)
+            .fold(HashMap::new(), |mut acc, id| {
+                *acc.entry(id).or_insert(0) += 1;
+                acc
+            });
         for (id, count) in id_counts {
             if count > 1 {
                 return Err(Error::corrupt_file(
@@ -3497,8 +3641,7 @@ impl Dataset {
         }
 
         // Fragments are sorted in increasing fragment id order
-        self.manifest
-            .fragments
+        fragments
             .iter()
             .map(|f| f.id)
             .try_fold(0, |prev, id| {
@@ -3513,7 +3656,7 @@ impl Dataset {
             })?;
 
         // All fragments have equal lengths
-        futures::stream::iter(self.get_fragments())
+        futures::stream::iter(self.load_file_fragments().await?)
             .map(|f| async move { f.validate().await })
             .buffer_unordered(self.table_state.storage.io_parallelism())
             .try_collect::<Vec<()>>()
@@ -3657,7 +3800,7 @@ impl Dataset {
             return Ok(());
         }
 
-        let mut fragments = self.manifest.fragments.as_ref().clone();
+        let mut fragments = self.load_all_fragments().await?.as_ref().clone();
         // Restore carries the high-water mark forward across a version that
         // predates activation, so a re-migration must allocate above it rather
         // than reissue ids the earlier versions still hold.
