@@ -497,11 +497,13 @@ impl QuickCacheBackend {
                 &mut dropped,
                 &mut resized,
             );
-            // Replacements are explicit writes, not size removals.
-            let replaced = entries.remove(&key);
+            // Replacements are explicit writes, not size removals; `replace_insert`
+            // keeps replacement accounting separate while preserving protection and
+            // ghost-promotion state across reloads.
             let size = key_footprint(&key).saturating_add(item.size_bytes);
             let effective = Self::effective_priority(priority, item.type_name);
-            dropped.extend(entries.insert(key, item, size, effective, capacity));
+            let (replaced, evicted) = entries.replace_insert(key, item, size, effective, capacity);
+            dropped.extend(evicted);
             (dropped, replaced, previous, capacity > 0 && size > capacity)
         };
         if !dropped.is_empty() {
@@ -3442,5 +3444,146 @@ mod tests {
             transition.join().unwrap();
         });
         assert!(futures::executor::block_on(backend.size_bytes()) <= 4096);
+    }
+
+    fn scan_test_key(id: u64) -> InternalCacheKey {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&id.to_le_bytes());
+        InternalCacheKey::from_bytes(bytes)
+    }
+
+    #[tokio::test]
+    async fn structural_pinning_preserves_scan_resistance_for_hot_non_structural_entries() {
+        let entry_payload = 64;
+        let entry_weight = key_footprint(&scan_test_key(0)) + entry_payload; // 80 B
+        let capacity = 10 * entry_weight; // 800 B
+        let cache = QuickCacheBackend::with_capacity(capacity);
+        let state_ctx = CacheOperationContext::new("IvfIndexState", CacheLoadOrigin::Demand);
+        let resident_ctx =
+            CacheOperationContext::new("IvfRqResidentColumns", CacheLoadOrigin::Demand);
+        let pq_ctx = CacheOperationContext::new("IVFPQPartitionData", CacheLoadOrigin::Demand);
+        let codes_ctx = CacheOperationContext::new("IVFPartitionCodes", CacheLoadOrigin::Demand);
+
+        // Pin structural entries at priority 4 (2 * 80 = 160 B), leaving 640 B
+        // for priority 3 (protected cap = 512 B, probation = 128 B).
+        let ivf_state = scan_test_key(1);
+        let rq_cols = scan_test_key(2);
+        cache
+            .insert_with_context(&ivf_state, Arc::new(1u64), entry_payload, None, state_ctx)
+            .await;
+        cache
+            .insert_with_context(&rq_cols, Arc::new(2u64), entry_payload, None, resident_ctx)
+            .await;
+
+        // Warm 3 hot metadata/PQ entries at priority 3 (240 B <= 512 B protected cap).
+        let hot_keys = [scan_test_key(10), scan_test_key(11), scan_test_key(12)];
+        for (idx, hk) in hot_keys.iter().enumerate() {
+            cache
+                .insert_with_context(
+                    hk,
+                    Arc::new(100u64 + idx as u64),
+                    entry_payload,
+                    None,
+                    pq_ctx,
+                )
+                .await;
+            assert!(cache.get_resident(hk).await.is_some());
+        }
+
+        // Stream 4x cache capacity of one-shot IVFPartitionCodes scan entries.
+        for scan_id in 1000..1040 {
+            cache
+                .insert_with_context(
+                    &scan_test_key(scan_id),
+                    Arc::new(scan_id),
+                    entry_payload,
+                    None,
+                    codes_ctx,
+                )
+                .await;
+            assert!(cache.size_bytes().await <= capacity);
+        }
+
+        assert!(cache.peek_resident(&ivf_state).await);
+        assert!(cache.peek_resident(&rq_cols).await);
+        for hk in &hot_keys {
+            assert!(
+                cache.peek_resident(hk).await,
+                "hot non-structural entry must survive one-shot scan under structural pinning"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn priority_admission_promotes_ghost_without_intervening_hit() {
+        let entry_payload = 64;
+        let entry_weight = key_footprint(&scan_test_key(0)) + entry_payload; // 80 B
+        let capacity = 6 * entry_weight; // 480 B
+        let cache = QuickCacheBackend::with_capacity(capacity);
+        let state_ctx = CacheOperationContext::new("IvfIndexState", CacheLoadOrigin::Demand);
+        let pq_ctx = CacheOperationContext::new("IVFPQPartitionData", CacheLoadOrigin::Demand);
+        let codes_ctx = CacheOperationContext::new("IVFPartitionCodes", CacheLoadOrigin::Demand);
+
+        // Activate priority mode via structural entry (80 B), leaving 400 B for
+        // priority 3 (protected cap = 320 B, probation = 80 B).
+        let ivf_state = scan_test_key(1);
+        cache
+            .insert_with_context(&ivf_state, Arc::new(1u64), entry_payload, None, state_ctx)
+            .await;
+
+        // Insert a PQ entry without touching it via `get`, then evict it with a scan burst.
+        let pq = scan_test_key(10);
+        cache
+            .insert_with_context(&pq, Arc::new(10u64), entry_payload, None, pq_ctx)
+            .await;
+        for scan_id in 100..112 {
+            cache
+                .insert_with_context(
+                    &scan_test_key(scan_id),
+                    Arc::new(scan_id),
+                    entry_payload,
+                    None,
+                    codes_ctx,
+                )
+                .await;
+        }
+        assert!(!cache.peek_resident(&pq).await);
+
+        // Reload `pq` via normal QuickCache admission WITHOUT any intervening `get()`:
+        // `admit_priority` uses `replace_insert`, so the ghost hit promotes `pq`
+        // directly to Protected.
+        cache
+            .insert_with_context(&pq, Arc::new(11u64), entry_payload, None, pq_ctx)
+            .await;
+        assert!(cache.peek_resident(&pq).await);
+
+        // Stream another 4x scan burst with zero `get()` calls on `pq`: `pq` must survive.
+        for scan_id in 200..224 {
+            cache
+                .insert_with_context(
+                    &scan_test_key(scan_id),
+                    Arc::new(scan_id),
+                    entry_payload,
+                    None,
+                    codes_ctx,
+                )
+                .await;
+        }
+        assert!(cache.peek_resident(&ivf_state).await);
+        assert!(
+            cache.peek_resident(&pq).await,
+            "reloaded PQ entry must be ghost-promoted through QuickCacheBackend::admit_priority"
+        );
+
+        // Explicit replacement of a resident entry must not be counted as a size removal.
+        let before_removals = cache.diagnostics().size_removals.unwrap();
+        cache
+            .insert_with_context(&pq, Arc::new(12u64), entry_payload, None, pq_ctx)
+            .await;
+        assert_eq!(
+            cache.diagnostics().size_removals.unwrap(),
+            before_removals,
+            "explicit replacement must not increment size_removals"
+        );
     }
 }
