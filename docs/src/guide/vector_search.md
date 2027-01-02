@@ -310,7 +310,10 @@ For L2, cosine and dot, Auto uses the calibrated profiles through `k=100000`
 on unfiltered data. Through `k=10000`, a filter that provides a segment-local
 row count raises the initial probe budget as if `k` were divided by the eligible
 fraction: when 1% of the rows are eligible, `k=10` uses the budget of `k=1000`.
-The budget of `k=100000` is the limit. Above `k=10000`, a filter or deletions
+The budget of `k=100000` is the limit. The eligible rows can also lie away from
+the query, for example in another category. Once the probed partitions hold `k` of
+them, Auto counts all rows it passed on the way, eligible or not, and goes on to the
+budget of that many neighbors. Above `k=10000`, a filter or deletions
 can increase the initial probe budget. When the filter provides a segment-local row count,
 Auto uses the eligible fraction to estimate the work needed for additional
 matches. With deletions alone, L2 also accounts for the query's centroid
