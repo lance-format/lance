@@ -14,7 +14,8 @@
 //!   1. scalar     — portable reference, also used for tails
 //!   2. avx2       — VPMADDWD on u16-widened halves, 32 elements/iter
 //!   3. avx512vnni — VPDPBUSD with XOR-0x80 bias trick, 64 elements/iter
-//!   4. dotprod    — NEON UDOT over four accumulators, 64 elements/iter
+//!   4. neon       — widening products with pairwise accumulation, 32 elements/iter
+//!   5. dotprod    — NEON UDOT over four accumulators, 64 elements/iter
 //!
 //! ## The VNNI bias trick
 //!
@@ -43,7 +44,7 @@ lance_core::dispatch! {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            &[arm::DOT_U8_DOTPROD, DOT_U8_SCALAR]
+            &[arm::DOT_U8_DOTPROD, arm::DOT_U8_NEON, DOT_U8_SCALAR]
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
@@ -181,6 +182,36 @@ mod arm {
     use super::{DotU8Kernel, dot_u8_scalar};
 
     lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) DOT_U8_NEON: DotU8Kernel)]
+        /// Widen each product to u16, then add pairs directly into u32 lanes.
+        /// Even two maximal products would overflow a u16 sum.
+        pub(super) fn dot_u8_neon(a: &[u8], b: &[u8]) -> u32 {
+            let len = a.len().min(b.len());
+            let (left, left_rest) = a[..len].as_chunks::<32>();
+            let (right, right_rest) = b[..len].as_chunks::<32>();
+            let mut sums = [vdupq_n_u32(0); 4];
+            for (left, right) in left.iter().zip(right) {
+                // SAFETY: Each chunk holds 32 bytes and NEON permits unaligned loads.
+                let (x, y) = unsafe { (vld1q_u8_x2(left.as_ptr()), vld1q_u8_x2(right.as_ptr())) };
+                sums[0] = vpadalq_u16(sums[0], vmull_u8(vget_low_u8(x.0), vget_low_u8(y.0)));
+                sums[1] = vpadalq_u16(sums[1], vmull_high_u8(x.0, y.0));
+                sums[2] = vpadalq_u16(sums[2], vmull_u8(vget_low_u8(x.1), vget_low_u8(y.1)));
+                sums[3] = vpadalq_u16(sums[3], vmull_high_u8(x.1, y.1));
+            }
+            let mut sum = vaddq_u32(vaddq_u32(sums[0], sums[1]), vaddq_u32(sums[2], sums[3]));
+            let (left, left_tail) = left_rest.as_chunks::<8>();
+            let (right, right_tail) = right_rest.as_chunks::<8>();
+            for (left, right) in left.iter().zip(right) {
+                // SAFETY: Each remaining chunk holds eight bytes.
+                let (x, y) = unsafe { (vld1_u8(left.as_ptr()), vld1_u8(right.as_ptr())) };
+                sum = vpadalq_u16(sum, vmull_u8(x, y));
+            }
+            vaddvq_u32(sum).wrapping_add(dot_u8_scalar(left_tail, right_tail))
+        }
+    }
+
+    lance_core::target_kernel! {
         #[target_features("dotprod")]
         #[candidate(pub(super) DOT_U8_DOTPROD: DotU8Kernel)]
         /// NEON UDOT path. 64 elements/iter, then 16 elements/iter.
@@ -314,10 +345,14 @@ mod tests {
     /// Guards against the tests above silently skipping the NEON kernel.
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn selects_dotprod_kernel_when_supported() {
+    fn selects_best_available_arm_kernel() {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             assert!(arm::DOT_U8_DOTPROD.kernel().is_some());
             assert_eq!(DOT_U8.selected().name(), arm::DOT_U8_DOTPROD.name());
+        } else if std::arch::is_aarch64_feature_detected!("neon") {
+            assert_eq!(DOT_U8.selected().name(), arm::DOT_U8_NEON.name());
+        } else {
+            assert_eq!(DOT_U8.selected().name(), DOT_U8_SCALAR.name());
         }
     }
 
