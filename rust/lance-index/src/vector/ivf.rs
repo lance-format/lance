@@ -33,6 +33,7 @@ use super::{PART_ID_COLUMN, PQ_CODE_COLUMN, SQ_CODE_COLUMN};
 use super::{quantizer::Quantizer, residual::compute_residual};
 
 pub mod builder;
+pub(crate) mod norm_stats;
 pub mod shuffler;
 pub mod storage;
 mod transform;
@@ -61,13 +62,36 @@ pub fn new_ivf_transformer_with_quantizer(
     quantizer: Quantizer,
     range: Option<Range<u32>>,
 ) -> Result<IvfTransformer> {
-    new_ivf_transformer_with_pre_transform(
+    new_ivf_transformer_with_pre_transform_and_observer(
         centroids,
         metric_type,
         vector_column,
         quantizer,
         range,
         None,
+        None,
+    )
+}
+
+/// Same as [`new_ivf_transformer_with_quantizer`], attaching an optional
+/// [`storage::NormStatsAccumulator`] right after partition assignment and
+/// optional range filtering (before quantization) when `metric_type == Dot`.
+pub fn new_ivf_transformer_with_quantizer_and_observer(
+    centroids: FixedSizeListArray,
+    metric_type: MetricType,
+    vector_column: &str,
+    quantizer: Quantizer,
+    range: Option<Range<u32>>,
+    norm_observer: Option<Arc<storage::NormStatsAccumulator>>,
+) -> Result<IvfTransformer> {
+    new_ivf_transformer_with_pre_transform_and_observer(
+        centroids,
+        metric_type,
+        vector_column,
+        quantizer,
+        range,
+        None,
+        norm_observer,
     )
 }
 
@@ -85,24 +109,54 @@ pub fn new_ivf_transformer_with_pre_transform(
     range: Option<Range<u32>>,
     pre_transform: Option<Arc<dyn Transformer>>,
 ) -> Result<IvfTransformer> {
+    new_ivf_transformer_with_pre_transform_and_observer(
+        centroids,
+        metric_type,
+        vector_column,
+        quantizer,
+        range,
+        pre_transform,
+        None,
+    )
+}
+
+fn new_ivf_transformer_with_pre_transform_and_observer(
+    centroids: FixedSizeListArray,
+    metric_type: MetricType,
+    vector_column: &str,
+    quantizer: Quantizer,
+    range: Option<Range<u32>>,
+    pre_transform: Option<Arc<dyn Transformer>>,
+    norm_observer: Option<Arc<norm_stats::NormStatsAccumulator>>,
+) -> Result<IvfTransformer> {
     if pre_transform.is_some() && !matches!(&quantizer, Quantizer::Rabit(_)) {
         return Err(Error::not_supported(
             "vector pre-transforms are only supported for RQ quantization",
         ));
     }
+    let norm_observer = if metric_type == MetricType::Dot && pre_transform.is_none() {
+        norm_observer
+    } else {
+        if let Some(obs) = norm_observer {
+            obs.mark_unknown();
+        }
+        None
+    };
     match quantizer {
-        Quantizer::Flat(_) | Quantizer::FlatBin(_) => Ok(IvfTransformer::new_flat(
+        Quantizer::Flat(_) | Quantizer::FlatBin(_) => Ok(IvfTransformer::new_flat_with_observer(
             centroids,
             metric_type,
             vector_column,
             range,
+            norm_observer,
         )),
-        Quantizer::Product(pq) => Ok(IvfTransformer::with_pq(
+        Quantizer::Product(pq) => Ok(IvfTransformer::with_pq_and_observer(
             centroids,
             metric_type,
             vector_column,
             pq,
             range,
+            norm_observer,
         )),
         Quantizer::Scalar(sq) => Ok(IvfTransformer::with_sq(
             centroids,
@@ -110,14 +164,16 @@ pub fn new_ivf_transformer_with_pre_transform(
             vector_column,
             sq,
             range,
+            norm_observer,
         )),
-        Quantizer::Rabit(rq) => IvfTransformer::with_rq(
+        Quantizer::Rabit(rq) => IvfTransformer::with_rq_and_observer(
             centroids,
             metric_type,
             vector_column,
             rq,
             range,
             pre_transform,
+            norm_observer,
         ),
     }
 }
@@ -222,6 +278,41 @@ impl IvfTransformer {
         range: Option<Range<u32>>,
         f32_l2: F32L2Kernel,
     ) -> Self {
+        Self::new_flat_with_l2_and_observer(
+            centroids,
+            distance_type,
+            vector_column,
+            range,
+            f32_l2,
+            None,
+        )
+    }
+
+    fn new_flat_with_observer(
+        centroids: FixedSizeListArray,
+        distance_type: DistanceType,
+        vector_column: &str,
+        range: Option<Range<u32>>,
+        norm_observer: Option<Arc<norm_stats::NormStatsAccumulator>>,
+    ) -> Self {
+        Self::new_flat_with_l2_and_observer(
+            centroids,
+            distance_type,
+            vector_column,
+            range,
+            F32L2Kernel::Standard,
+            norm_observer,
+        )
+    }
+
+    fn new_flat_with_l2_and_observer(
+        centroids: FixedSizeListArray,
+        distance_type: DistanceType,
+        vector_column: &str,
+        range: Option<Range<u32>>,
+        f32_l2: F32L2Kernel,
+        norm_observer: Option<Arc<norm_stats::NormStatsAccumulator>>,
+    ) -> Self {
         let mut transformer = Self::new_partition_transformer_with_l2(
             centroids,
             distance_type,
@@ -235,6 +326,19 @@ impl IvfTransformer {
                     PART_ID_COLUMN,
                     range,
                 )));
+        }
+
+        if let Some(observer) = norm_observer {
+            let stage = if transformer.distance_type == DistanceType::Dot {
+                norm_stats::VectorNormStatsObserver::with_centroids(
+                    vector_column,
+                    transformer.centroids.clone(),
+                    observer,
+                )
+            } else {
+                norm_stats::VectorNormStatsObserver::new(vector_column, observer)
+            };
+            transformer.transforms.push(Arc::new(stage));
         }
 
         transformer
@@ -251,6 +355,17 @@ impl IvfTransformer {
         vector_column: &str,
         pq: ProductQuantizer,
         range: Option<Range<u32>>,
+    ) -> Self {
+        Self::with_pq_and_observer(centroids, distance_type, vector_column, pq, range, None)
+    }
+
+    fn with_pq_and_observer(
+        centroids: FixedSizeListArray,
+        distance_type: DistanceType,
+        vector_column: &str,
+        pq: ProductQuantizer,
+        range: Option<Range<u32>>,
+        norm_observer: Option<Arc<norm_stats::NormStatsAccumulator>>,
     ) -> Self {
         let mut transforms: Vec<Arc<dyn Transformer>> =
             vec![Arc::new(super::transform::Flatten::new(vector_column))];
@@ -279,6 +394,19 @@ impl IvfTransformer {
             )));
         }
 
+        if let Some(observer) = norm_observer {
+            let stage = if distance_type == DistanceType::Dot {
+                norm_stats::VectorNormStatsObserver::with_centroids(
+                    vector_column,
+                    centroids.clone(),
+                    observer,
+                )
+            } else {
+                norm_stats::VectorNormStatsObserver::new(vector_column, observer)
+            };
+            transforms.push(Arc::new(stage));
+        }
+
         if ProductQuantizer::use_residual(distance_type) {
             transforms.push(Arc::new(ResidualTransform::new(
                 centroids.clone(),
@@ -301,6 +429,7 @@ impl IvfTransformer {
         vector_column: &str,
         sq: ScalarQuantizer,
         range: Option<Range<u32>>,
+        norm_observer: Option<Arc<norm_stats::NormStatsAccumulator>>,
     ) -> Self {
         let mut transforms: Vec<Arc<dyn Transformer>> =
             vec![Arc::new(super::transform::Flatten::new(vector_column))];
@@ -329,6 +458,19 @@ impl IvfTransformer {
             )));
         }
 
+        if let Some(observer) = norm_observer {
+            let stage = if distance_type == DistanceType::Dot {
+                norm_stats::VectorNormStatsObserver::with_centroids(
+                    vector_column,
+                    centroids.clone(),
+                    observer,
+                )
+            } else {
+                norm_stats::VectorNormStatsObserver::new(vector_column, observer)
+            };
+            transforms.push(Arc::new(stage));
+        }
+
         transforms.push(Arc::new(SQTransformer::new(
             sq,
             vector_column.to_owned(),
@@ -338,6 +480,7 @@ impl IvfTransformer {
         Self::new(centroids, distance_type, transforms)
     }
 
+    #[cfg(test)]
     fn with_rq(
         centroids: FixedSizeListArray,
         distance_type: DistanceType,
@@ -345,6 +488,26 @@ impl IvfTransformer {
         rq: RabitQuantizer,
         range: Option<Range<u32>>,
         pre_transform: Option<Arc<dyn Transformer>>,
+    ) -> Result<Self> {
+        Self::with_rq_and_observer(
+            centroids,
+            distance_type,
+            vector_column,
+            rq,
+            range,
+            pre_transform,
+            None,
+        )
+    }
+
+    fn with_rq_and_observer(
+        centroids: FixedSizeListArray,
+        distance_type: DistanceType,
+        vector_column: &str,
+        rq: RabitQuantizer,
+        range: Option<Range<u32>>,
+        pre_transform: Option<Arc<dyn Transformer>>,
+        norm_observer: Option<Arc<norm_stats::NormStatsAccumulator>>,
     ) -> Result<Self> {
         let mut transforms: Vec<Arc<dyn Transformer>> =
             vec![Arc::new(super::transform::Flatten::new(vector_column))];
@@ -373,6 +536,19 @@ impl IvfTransformer {
                 PART_ID_COLUMN,
                 range,
             )));
+        }
+
+        if let Some(observer) = norm_observer {
+            let stage = if distance_type == DistanceType::Dot {
+                norm_stats::VectorNormStatsObserver::with_centroids(
+                    vector_column,
+                    centroids.clone(),
+                    observer,
+                )
+            } else {
+                norm_stats::VectorNormStatsObserver::new(vector_column, observer)
+            };
+            transforms.push(Arc::new(stage));
         }
 
         transforms.push(Arc::new(ResidualTransform::new(

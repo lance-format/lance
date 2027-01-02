@@ -1947,9 +1947,10 @@ async fn build_vector_index_impl(
                         ivf: None,
                         quantizer: None,
                         vectors: if train_only {
-                            VectorInput::Prepared(Arc::new(
-                                lance_index::vector::v3::shuffler::EmptyReader,
-                            ))
+                            VectorInput::Prepared {
+                                reader: Arc::new(lance_index::vector::v3::shuffler::EmptyReader),
+                                norm_stats: None,
+                            }
                         } else {
                             VectorInput::Dataset
                         },
@@ -1983,9 +1984,10 @@ async fn build_vector_index_impl(
                         ivf: None,
                         quantizer: None,
                         vectors: if train_only {
-                            VectorInput::Prepared(Arc::new(
-                                lance_index::vector::v3::shuffler::EmptyReader,
-                            ))
+                            VectorInput::Prepared {
+                                reader: Arc::new(lance_index::vector::v3::shuffler::EmptyReader),
+                                norm_stats: None,
+                            }
                         } else {
                             VectorInput::Dataset
                         },
@@ -2067,9 +2069,12 @@ async fn build_vector_index_impl(
                             ivf: None,
                             quantizer: None,
                             vectors: if train_only {
-                                VectorInput::Prepared(Arc::new(
-                                    lance_index::vector::v3::shuffler::EmptyReader,
-                                ))
+                                VectorInput::Prepared {
+                                    reader: Arc::new(
+                                        lance_index::vector::v3::shuffler::EmptyReader,
+                                    ),
+                                    norm_stats: None,
+                                }
                             } else {
                                 VectorInput::Dataset
                             },
@@ -2112,9 +2117,10 @@ async fn build_vector_index_impl(
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
-                        VectorInput::Prepared(Arc::new(
-                            lance_index::vector::v3::shuffler::EmptyReader,
-                        ))
+                        VectorInput::Prepared {
+                            reader: Arc::new(lance_index::vector::v3::shuffler::EmptyReader),
+                            norm_stats: None,
+                        }
                     } else {
                         VectorInput::Dataset
                     },
@@ -2156,9 +2162,10 @@ async fn build_vector_index_impl(
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
-                        VectorInput::Prepared(Arc::new(
-                            lance_index::vector::v3::shuffler::EmptyReader,
-                        ))
+                        VectorInput::Prepared {
+                            reader: Arc::new(lance_index::vector::v3::shuffler::EmptyReader),
+                            norm_stats: None,
+                        }
                     } else {
                         VectorInput::Dataset
                     },
@@ -2200,9 +2207,12 @@ async fn build_vector_index_impl(
                             ivf: None,
                             quantizer: None,
                             vectors: if train_only {
-                                VectorInput::Prepared(Arc::new(
-                                    lance_index::vector::v3::shuffler::EmptyReader,
-                                ))
+                                VectorInput::Prepared {
+                                    reader: Arc::new(
+                                        lance_index::vector::v3::shuffler::EmptyReader,
+                                    ),
+                                    norm_stats: None,
+                                }
                             } else {
                                 VectorInput::Dataset
                             },
@@ -2236,9 +2246,12 @@ async fn build_vector_index_impl(
                             ivf: None,
                             quantizer: None,
                             vectors: if train_only {
-                                VectorInput::Prepared(Arc::new(
-                                    lance_index::vector::v3::shuffler::EmptyReader,
-                                ))
+                                VectorInput::Prepared {
+                                    reader: Arc::new(
+                                        lance_index::vector::v3::shuffler::EmptyReader,
+                                    ),
+                                    norm_stats: None,
+                                }
                             } else {
                                 VectorInput::Dataset
                             },
@@ -2286,9 +2299,10 @@ async fn build_vector_index_impl(
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
-                        VectorInput::Prepared(Arc::new(
-                            lance_index::vector::v3::shuffler::EmptyReader,
-                        ))
+                        VectorInput::Prepared {
+                            reader: Arc::new(lance_index::vector::v3::shuffler::EmptyReader),
+                            norm_stats: None,
+                        }
                     } else {
                         VectorInput::Dataset
                     },
@@ -2334,9 +2348,10 @@ async fn build_vector_index_impl(
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
-                        VectorInput::Prepared(Arc::new(
-                            lance_index::vector::v3::shuffler::EmptyReader,
-                        ))
+                        VectorInput::Prepared {
+                            reader: Arc::new(lance_index::vector::v3::shuffler::EmptyReader),
+                            norm_stats: None,
+                        }
                     } else {
                         VectorInput::Dataset
                     },
@@ -2380,9 +2395,10 @@ async fn build_vector_index_impl(
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
-                        VectorInput::Prepared(Arc::new(
-                            lance_index::vector::v3::shuffler::EmptyReader,
-                        ))
+                        VectorInput::Prepared {
+                            reader: Arc::new(lance_index::vector::v3::shuffler::EmptyReader),
+                            norm_stats: None,
+                        }
                     } else {
                         VectorInput::Dataset
                     },
