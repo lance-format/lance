@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Warnings for large unindexed searches (#804, #4884) and for lost vector
-//! index coverage after deferred compaction (#9527).
+//! Warnings for IVF partition sizing (#6201), large unindexed searches (#804,
+//! #4884) and lost vector index coverage after deferred compaction (#9527).
 //!
 //! This lives in its own integration binary because it installs a process-global logger.
 
@@ -52,6 +52,53 @@ fn take_warnings(message: &str) -> Vec<String> {
         .unwrap()
         .extract_if(.., |m| m.contains(message))
         .collect()
+}
+
+#[tokio::test]
+async fn warn_when_automatic_ivf_partition_count_is_capped() -> lance::Result<()> {
+    capture_warnings();
+    let rows = lance_datagen::gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "vec",
+            array::cycle_vec(array::step::<Float32Type>(), 2.into()),
+        )
+        .into_reader_rows(RowCount::from(4097), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        rows,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2048,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams {
+            max_iters: 1,
+            ..IvfBuildParams::with_target_partition_size(1)
+        },
+    );
+    let index = dataset
+        .create_index(&["vec"], IndexType::Vector, None, &params, false)
+        .await?;
+    let logged = take_warnings("IVF partition count");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("4097") && logged[0].contains("4096"));
+    assert!(logged[0].contains("target_partition_size=1"));
+    let stats: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics(&index.name).await?).unwrap();
+    assert_eq!(stats["indices"][0]["num_partitions"], 4096);
+
+    let query = Float32Array::from(vec![0., 1.]);
+    let result = dataset
+        .scan()
+        .nearest("vec", &query, 1)?
+        .try_into_batch()
+        .await?;
+    assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0]);
+    Ok(())
 }
 
 /// Plans a nearest query on `column` and returns the brute-force warnings it logged.
