@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import io
 import math
 from datetime import date, datetime
 from pathlib import Path
@@ -91,6 +92,68 @@ def test_image_hf_dataset_with_null_image(tmp_path: Path, mode, file_format):
         assert isinstance(images[idx], Image.Image)
         assert images[idx].mode == expected.mode
         np.testing.assert_array_equal(images[idx], expected)
+
+
+@pytest.mark.parametrize(("mode", "decode"), [(None, True), ("L", True), (None, False)])
+@pytest.mark.parametrize(
+    "orientation", [None, "description_only", 1, 2, 3, 4, 5, 6, 7, 8]
+)
+@pytest.mark.parametrize("file_format", ["JPEG", "PNG", "TIFF"])
+def test_image_hf_dataset_exif_orientation(
+    tmp_path: Path, mode, decode, orientation, file_format
+):
+    pytest.importorskip("torch")
+    from lance.torch.data import LanceDataset
+    from PIL import Image
+
+    # Distinct colors and a non-square shape reveal both flips and rotations.
+    pixels = np.array(
+        [
+            [[240, 0, 0], [0, 240, 0], [0, 0, 240]],
+            [[0, 240, 240], [240, 0, 240], [240, 240, 0]],
+        ],
+        dtype=np.uint8,
+    )
+    exif = Image.Exif()
+    if orientation == "description_only":
+        exif[270] = "Example image"
+    elif orientation is not None:
+        exif[274] = orientation
+    buffer = io.BytesIO()
+    Image.fromarray(pixels).save(
+        buffer,
+        format=file_format,
+        exif=exif if orientation is not None else b"",
+    )
+    encoded = buffer.getvalue()
+    path = tmp_path / f"image.{file_format.lower()}"
+    path.write_bytes(encoded)
+    source = datasets.Dataset.from_dict(
+        {"i": [{"bytes": encoded, "path": None}, None, str(path)]},
+        features=datasets.Features({"i": datasets.Image(mode=mode, decode=decode)}),
+    )
+    ds = lance.write_dataset(source, tmp_path / "images", max_rows_per_file=2)
+    images = [
+        image
+        for batch in LanceDataset(ds, columns=["i"], batch_size=2)
+        for image in batch
+    ]
+    assert len(images) == 3
+    assert images[1] is None
+    for idx in (0, 2):
+        actual = images[idx]
+        # Keep the loader's existing lazy raw-image behavior for decode=False.
+        expected = source[idx]["i"] if decode else Image.open(io.BytesIO(encoded))
+        if mode is None and (
+            not decode or orientation in (None, "description_only", 1)
+        ):
+            # No transpose is needed; the original lazy Pillow image is kept.
+            assert actual.fp is not None
+        assert actual.size == expected.size
+        assert actual.mode == expected.mode
+        np.testing.assert_array_equal(actual, expected)
+        # A missing orientation and orientation=1 both mean no further transform.
+        assert actual.getexif().get(274, 1) == expected.getexif().get(274, 1)
 
 
 def test_iterable_dataset(tmp_path: Path):
