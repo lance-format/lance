@@ -1816,6 +1816,9 @@ pub async fn flat_bm25_search_stream_with_fuzzy_scorer_and_emit_mask(
                                         }
                                     }
                                     if retain_doc {
+                                        // Fix the f32 accumulation order so hash iteration cannot
+                                        // change scores between identical documents or searches.
+                                        term_freqs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                                         let doc_indices = input_doc_indices
                                             .iter()
                                             .map(|col| col.value(row_index))

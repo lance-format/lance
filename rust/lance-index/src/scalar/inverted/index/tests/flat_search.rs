@@ -1444,6 +1444,68 @@ async fn flat_bm25_search_fuzzy_bounded_and_exact_parity() {
     );
 }
 
+#[rstest::rstest]
+#[case::fuzzy(Some(1), false)]
+#[case::prefix(Some(0), true)]
+#[tokio::test]
+async fn flat_bm25_expanded_scores_are_deterministic(
+    #[case] fuzziness: Option<u32>,
+    #[case] last_as_prefix: bool,
+) {
+    let text = "cat cats cats catt catt catt cata cata cata cata cate cate cate cate cate";
+    let batch = arrow_array::record_batch!(
+        ("text", Utf8, vec![text; 40]),
+        ("_rowaddr", UInt64, (0_u64..40).collect::<Vec<_>>())
+    )
+    .unwrap();
+    // Lexical term order is cat, cata, cate, cats, catt. Require bitwise
+    // equality: a tolerance would hide the rounding that breaks pagination.
+    let weight = idf(40, 40);
+    let expected: f32 = [1.0, 4.0, 5.0, 2.0, 3.0]
+        .into_iter()
+        .map(|freq| weight * bm25_tf_factor(freq, bm25_length_norm(15.0, 15.0)))
+        .sum();
+    for _ in 0..32 {
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([Ok(batch.clone())]),
+        ));
+        let params = InvertedIndexParams::default().stem(false);
+        let (mut output, _, _) = flat_bm25_search_stream_with_fuzzy_and_scorer(
+            input,
+            "text".into(),
+            "cat".into(),
+            params.build().unwrap(),
+            params.build().unwrap(),
+            &[],
+            None,
+            FlatBm25SearchOptions {
+                target_batch_size: 10,
+                elapsed_compute: None,
+                document_granularity: DocumentGranularity::Row,
+                operator: Operator::Or,
+                boost: 1.0,
+                phrase_slop: None,
+            },
+            FlatBm25FuzzyOptions {
+                fuzziness,
+                last_as_prefix,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut rows = 0;
+        while let Some(batch) = output.try_next().await.unwrap() {
+            rows += batch.num_rows();
+            for score in batch["_score"].as_primitive::<Float32Type>().values() {
+                assert_eq!(score.to_bits(), expected.to_bits());
+            }
+        }
+        assert_eq!(rows, 40);
+    }
+}
+
 #[test]
 fn test_flat_bm25_query_weights() {
     let scorer = MemBM25Scorer::new(
