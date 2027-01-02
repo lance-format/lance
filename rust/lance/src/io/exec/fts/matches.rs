@@ -465,7 +465,7 @@ pub(super) fn reserved_scalar_buffer<T: ArrowNativeType>(
     ScalarBuffer::new(buffer, 0, len)
 }
 
-pub(super) fn native_search_error(error: Error) -> DataFusionError {
+pub fn native_search_error(error: Error) -> DataFusionError {
     match error {
         Error::External { source } => match source.downcast::<DataFusionError>() {
             Ok(error) if matches!(*error, DataFusionError::ResourcesExhausted(_)) => *error,

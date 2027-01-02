@@ -50,6 +50,39 @@ pub use scheduler::{MiniBlockBuffers, MiniBlockScheduler};
 use scheduler::{MiniBlockCacheableState, MiniBlockSchedulerDictionary, ensure_scheduled_rows};
 pub(super) use scheduler::{inspect_miniblock_frames, inspect_miniblock_values};
 
+/// Decoder-owned workspace for scheduling and draining `touched_chunks` and
+/// `num_ranges` in `MiniBlockDecoder` + `DecodeMiniBlockTask`, derived directly
+/// from `std::mem::size_of` of the owning decoder's own state types.
+pub(super) fn miniblock_selected_decoder_workspace(
+    num_chunks: u64,
+    touched_chunks: u64,
+    num_ranges: u64,
+) -> Option<u64> {
+    // `MiniBlockCacheableState::chunk_index`: byte + optional row prefix sums
+    // (`Vec<u64>` each) plus transient `logs: Vec<u8>` during initialization.
+    let chunk_index_bytes = num_chunks
+        .checked_add(1)?
+        .checked_mul((2 * std::mem::size_of::<u64>() + std::mem::size_of::<u8>()) as u64)?;
+    let inst_slots = touched_chunks
+        .checked_add(num_ranges)?
+        .checked_next_power_of_two()?
+        .max(4);
+    let chunk_slots = touched_chunks.max(1).checked_next_power_of_two()?.max(4);
+    // `MiniBlockDecoder::instructions` + `DecodeMiniBlockTask::instructions`,
+    // `MiniBlockDecoder::loaded_chunks` + `DecodeMiniBlockTask::chunks`, and
+    // transient `io_ranges: Vec<Range<u64>>` during scheduling.
+    let inst_bytes = inst_slots.checked_mul(
+        (std::mem::size_of::<ChunkInstructions>() + std::mem::size_of::<ChunkDrainInstructions>())
+            as u64,
+    )?;
+    let chunk_bytes = chunk_slots.checked_mul(
+        (2 * std::mem::size_of::<LoadedChunk>() + std::mem::size_of::<Range<u64>>()) as u64,
+    )?;
+    chunk_index_bytes
+        .checked_add(inst_bytes)?
+        .checked_add(chunk_bytes)
+}
+
 use super::chunk_index::MiniBlockChunkIndex;
 #[cfg(test)]
 use super::repetition_index::RepetitionIndex;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use lance_core::{Error, Result};
 use lance_table::format::{DataFile, Fragment};
@@ -41,14 +41,8 @@ pub async fn materialize_column_rewrites(
         return Ok(Vec::new());
     }
 
-    let needed_ids: HashSet<u64> = rewrites.iter().map(|r| r.fragment_id).collect();
-    let existing_fragments: HashMap<u64, &Fragment> = view
-        .manifest
-        .fragments
-        .iter()
-        .filter(|fragment| needed_ids.contains(&fragment.id))
-        .map(|fragment| (fragment.id, fragment))
-        .collect();
+    let ids: Vec<u64> = rewrites.iter().map(|r| r.fragment_id).collect();
+    let originals = view.load_fragments(&ids).await?;
 
     let stable_row_ids = view.manifest.uses_stable_row_ids();
     let spilled_lineage = if stable_row_ids {
@@ -58,16 +52,15 @@ pub async fn materialize_column_rewrites(
     };
 
     let mut updated_fragments = Vec::with_capacity(rewrites.len());
-    for rewrite in rewrites {
-        let original = existing_fragments
-            .get(&rewrite.fragment_id)
+    for (rewrite, original) in rewrites.into_iter().zip(originals) {
+        let mut fragment = original
             .ok_or_else(|| {
                 Error::internal(format!(
                     "Rewritten fragment {} not found in table manifest version {}",
                     rewrite.fragment_id, view.manifest.version
                 ))
-            })?;
-        let mut fragment = (*original).clone();
+            })?
+            .into_owned();
         rewrite.apply_to_fragment(
             &mut fragment,
             current_version,

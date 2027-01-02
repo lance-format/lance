@@ -1003,6 +1003,46 @@ async fn merge_scalar_indices<'a>(
         ));
     }
 
+    let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    // Exclude untagged-v0 BloomFilter segments whose pending remap exceeds the
+    // bounded summary-remap budget so `optimize_indices()` indexes newly
+    // appended fragments into a delta segment while preserving SafeDefer
+    // instead of aborting with NotSupported or triggering an unbounded rebuild.
+    if index_type == IndexType::BloomFilter
+        && !upgrade
+        && !options.retrain
+        && live_claim.is_none()
+        && !zone_has_stale_claim
+        && let Some(fri) = frag_reuse_index.as_deref()
+        && !selected_old_indices.is_empty()
+    {
+        let mut kept = Vec::with_capacity(selected_old_indices.len());
+        let mut deferred_any = false;
+        for segment in selected_old_indices {
+            if super::scalar::merge::bloomfilter_pending_remap_exceeds_budget(
+                dataset.as_ref(),
+                segment,
+                fri,
+            )
+            .await?
+            {
+                deferred_any = true;
+            } else {
+                kept.push(segment);
+            }
+        }
+        selected_old_indices = kept;
+        if deferred_any {
+            let has_refresh_target = !refresh.is_empty()
+                && selected_old_indices
+                    .iter()
+                    .any(|segment| refresh.iter().any(|r| r.uuid == segment.uuid));
+            if unindexed.is_empty() && selected_old_indices.len() <= 1 && !has_refresh_target {
+                return Ok(None);
+            }
+        }
+    }
+
     // For the delta case (`selected` empty) the reference is purely
     // for reading params; fall back to the last old index then.
     let reference_idx = selected_old_indices
@@ -1116,7 +1156,6 @@ async fn merge_scalar_indices<'a>(
         .index_details
         .as_deref()
         .and_then(super::scalar::json::merge_target_type);
-    let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let ngram_requires_rebuild = (index_type == IndexType::NGram
         || json_merge_target == Some(IndexType::NGram))
         && frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
@@ -1327,6 +1366,30 @@ async fn merge_scalar_indices<'a>(
                     field_path,
                     new_uuid,
                     rebuild_frags.iter().collect(),
+                    options.progress.clone(),
+                )
+                .await?
+            }
+            Err(Error::NotSupported { .. })
+                if pending_unmaterialized_remap
+                    && tagged_coverage.is_none()
+                    && index_type == IndexType::BloomFilter =>
+            {
+                // A BloomFilter zone whose remapped runs overflowed the
+                // in-memory expansion budget must stay deferred rather than
+                // aborting or falling back to an unbounded full rebuild.
+                if unindexed.is_empty() {
+                    return Ok(None);
+                }
+                selected_old_indices.clear();
+                frag_bitmap = base_unindexed_bitmap.clone();
+                copied_minor_version = None;
+                rebuild_scalar_segment(
+                    dataset.as_ref(),
+                    &training_reference,
+                    field_path,
+                    new_uuid,
+                    base_unindexed_bitmap.iter().collect(),
                     options.progress.clone(),
                 )
                 .await?

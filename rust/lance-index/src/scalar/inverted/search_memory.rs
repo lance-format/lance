@@ -107,6 +107,10 @@ impl FtsSearchMemory {
         self.consumer.new_empty()
     }
 
+    pub(super) fn pool(&self) -> &Arc<dyn MemoryPool> {
+        &self.pool
+    }
+
     pub(crate) fn budget_identity(
         self: &Arc<Self>,
     ) -> crate::scalar::lance_format::AdmittedBudgetIdentity {
@@ -462,6 +466,21 @@ pub(super) fn resize_reservation(
     Ok(())
 }
 
+/// Next retained buffer capacity used by bounded `reserve_vec` / `reserve_heap`
+/// growth and sidecar preflight capacity prediction (single source of truth).
+#[inline]
+pub(super) fn next_reserved_capacity(len: usize, capacity: usize, additional: usize) -> usize {
+    if additional == 0 {
+        return capacity;
+    }
+    let required = len.saturating_add(additional);
+    if required <= capacity {
+        capacity
+    } else {
+        required.max(capacity.saturating_mul(2)).max(4)
+    }
+}
+
 // Reserve capacity before allocation when a bounded search grows its buffers.
 // Keep the allocation policy of Vec and BinaryHeap for unbounded searches.
 macro_rules! reserve_capacity {
@@ -469,9 +488,12 @@ macro_rules! reserve_capacity {
         if let Some(reservation) = $reservation {
             let len = $items.len();
             let capacity = $items.capacity();
-            let required = len.saturating_add($additional);
-            if required > capacity {
-                let next = required.max(capacity.saturating_mul(2)).max(4);
+            let next = $crate::scalar::inverted::search_memory::next_reserved_capacity(
+                len,
+                capacity,
+                $additional,
+            );
+            if next > capacity {
                 reserve_bytes(
                     Some(reservation),
                     (next - capacity).saturating_mul(size_of::<$element>()),

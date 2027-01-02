@@ -19,7 +19,7 @@ write:
 4. the built artifacts are committed into the dataset manifest
 
 For vector indices and segment-native scalar indices, the worker outputs are
-segments stored directly under `indices/<segment_uuid>/`. Lance can turn these
+segments stored directly under `_indices/<segment_uuid>/`. Lance can turn these
 outputs into one or more physical segments and then commit them as one logical
 index.
 
@@ -30,7 +30,7 @@ index.
 This guide uses the following terms consistently:
 
 - **Segment**: one worker output written by `execute_uncommitted()` under
-  `indices/<segment_uuid>/`
+  `_indices/<segment_uuid>/`
 - **Physical segment**: one index segment that is ready to be committed into
   the manifest
 - **Logical index**: the user-visible index identified by name; a logical index
@@ -39,15 +39,15 @@ This guide uses the following terms consistently:
 For example, a distributed vector build may create a layout like:
 
 ```text
-indices/<segment_uuid_0>/
+_indices/<segment_uuid_0>/
 ├── index.idx
 └── auxiliary.idx
 
-indices/<segment_uuid_1>/
+_indices/<segment_uuid_1>/
 ├── index.idx
 └── auxiliary.idx
 
-indices/<segment_uuid_2>/
+_indices/<segment_uuid_2>/
 ├── index.idx
 └── auxiliary.idx
 ```
@@ -55,11 +55,11 @@ indices/<segment_uuid_2>/
 After segment build, Lance produces one or more segment directories:
 
 ```text
-indices/<physical_segment_uuid_0>/
+_indices/<physical_segment_uuid_0>/
 ├── index.idx
 └── auxiliary.idx
 
-indices/<physical_segment_uuid_1>/
+_indices/<physical_segment_uuid_1>/
 ├── index.idx
 └── auxiliary.idx
 ```
@@ -91,7 +91,7 @@ First, multiple workers build segments in parallel:
 1. on each worker, call a shard-build API such as
    `create_index_builder(...).fragments(...).execute_uncommitted()`
    or Python `create_index_uncommitted(..., fragment_ids=...)`
-2. each worker writes one segment under `indices/<segment_uuid>/`
+2. each worker writes one segment under `_indices/<segment_uuid>/`
 
 ### Worker Shuffle Memory
 

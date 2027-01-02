@@ -28,7 +28,7 @@ use std::task::{Context, Wake, Waker};
 use std::time::Instant;
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-use object_store::client::{HttpClient, HttpError, HttpRequest, HttpResponse};
+use object_store::client::{HttpClient, HttpError, HttpRequest, HttpResponse, HttpResponseBody};
 use tokio::task::Id;
 
 /// One Lance operation. Range ends are exclusive and part indices start at zero.
@@ -77,20 +77,80 @@ tokio::task_local! { static CURRENT: (Operation, CopyOperationObserver); }
 pub(super) async fn execute_http_attempt(
     client: &HttpClient,
     request: HttpRequest,
-) -> (Option<u64>, Result<HttpResponse, HttpError>) {
-    let attempt = start_http_attempt();
-    let result = client.execute(request).await;
-    if let Some(attempt) = attempt {
-        record_current(|| match &result {
-            Ok(response) => CopyOperationEvent::HttpResponse {
-                attempt,
-                status: response.status().as_u16(),
-                request_id: provider_request_id(response.headers()).map(str::to_owned),
-            },
-            Err(_) => CopyOperationEvent::HttpError { attempt },
-        });
+) -> Result<HttpResponse, HttpError> {
+    let Some((attempt, operation, observer)) = start_http_attempt() else {
+        return client.execute(request).await;
+    };
+    let response = client.execute(request).await.inspect_err(|_| {
+        operation.report(
+            &observer,
+            CopyOperationEvent::HttpError { attempt },
+            tokio::task::try_id(),
+        );
+    })?;
+    operation.report(
+        &observer,
+        CopyOperationEvent::HttpResponse {
+            attempt,
+            status: response.status().as_u16(),
+            request_id: provider_request_id(response.headers()).map(str::to_owned),
+        },
+        tokio::task::try_id(),
+    );
+
+    // The caller may consume the body after the dispatching operation has returned.
+    Ok(response.map(|inner| {
+        HttpResponseBody::new(ObservedBody {
+            inner,
+            attempt,
+            operation,
+            observer: Some(observer),
+        })
+    }))
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+struct ObservedBody {
+    inner: HttpResponseBody,
+    attempt: u64,
+    operation: Operation,
+    observer: Option<CopyOperationObserver>,
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+impl http_body::Body for ObservedBody {
+    type Data = bytes::Bytes;
+    type Error = HttpError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+
+        let frame = std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_frame(cx));
+        if matches!(frame, None | Some(Err(_)))
+            && let Some(observer) = self.observer.take()
+        {
+            self.operation.report(
+                &observer,
+                CopyOperationEvent::HttpBodyReturned {
+                    attempt: self.attempt,
+                    success: frame.is_none(),
+                },
+                tokio::task::try_id(),
+            );
+        }
+        Poll::Ready(frame)
     }
-    (attempt, result)
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -113,7 +173,7 @@ fn provider_request_id(headers: &http::HeaderMap) -> Option<&str> {
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-fn start_http_attempt() -> Option<u64> {
+fn start_http_attempt() -> Option<(u64, Operation, CopyOperationObserver)> {
     CURRENT
         .try_with(|(operation, observer)| {
             static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
@@ -123,7 +183,7 @@ fn start_http_attempt() -> Option<u64> {
                 CopyOperationEvent::HttpDispatch { attempt },
                 tokio::task::try_id(),
             );
-            attempt
+            (attempt, *operation, observer.clone())
         })
         .ok()
 }
@@ -201,7 +261,9 @@ pub enum CopyOperationEvent {
     HttpError {
         attempt: u64,
     },
-    /// The native multipart retry layer finished collecting this response body.
+    /// The response body reached EOF or returned a read error. Success refers to
+    /// the read, regardless of HTTP status. Dropping an unread or partial body emits no event.
+    /// This can follow the dispatching operation's return for streaming reads.
     HttpBodyReturned {
         attempt: u64,
         success: bool,
@@ -442,11 +504,10 @@ mod tests {
         let client = HttpClient::new(fixture);
         let (diagnostics, events) = CopyDiagnostics::recording();
         let result = diagnostics
-            .run(CopyOperation::SourceMetadata, async {
-                execute_http_attempt(&client, http::Request::new(HttpRequestBody::empty()))
-                    .await
-                    .1
-            })
+            .run(
+                CopyOperation::SourceMetadata,
+                execute_http_attempt(&client, http::Request::new(HttpRequestBody::empty())),
+            )
             .await;
         let events = events.lock().unwrap();
         let mut transport = events.iter().filter_map(|op| match &op.event {

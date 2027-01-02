@@ -422,10 +422,10 @@ impl Scanner {
             });
         };
         let (fetch, prefix_fetch) = match kind {
-            OrderedReadKind::Bounded => (Some(self.ordered_fetch(column)?), None),
-            OrderedReadKind::Prefix => (None, Some(self.ordered_fetch(column)?)),
+            OrderedReadKind::Bounded => (Some(self.ordered_fetch(column).await?), None),
+            OrderedReadKind::Prefix => (None, Some(self.ordered_fetch(column).await?)),
             OrderedReadKind::Cursor => {
-                self.check_ordered_scan_eligibility(column)?;
+                self.check_ordered_scan_eligibility(column).await?;
                 (None, None)
             }
         };
@@ -434,7 +434,8 @@ impl Scanner {
         {
             Some((
                 fetch as u64,
-                self.auto_prefix_budget(orderings, filter_plan, fetch)?,
+                self.auto_prefix_budget(orderings, filter_plan, fetch)
+                    .await?,
             ))
         } else {
             None
@@ -476,7 +477,7 @@ impl Scanner {
         if let Some(expr) = filter_plan.post_materialization_expr() {
             return Err(residual_filter(format!("filter `{expr}`")));
         }
-        let fragments = self.dataset.fragments();
+        let fragments = self.load_ordered_fragments(column).await?;
         // Cursor pagination retains a single same-column search and complete index coverage.
         // An unindexed input would also need to honor the cursor's resume bound.
         let exact_index_query = match (&expr_filter.index_query, &expr_filter.full_expr) {
@@ -870,10 +871,20 @@ impl Scanner {
         Err(decline)
     }
 
+    async fn load_ordered_fragments(
+        &self,
+        column: &str,
+    ) -> Result<Arc<Vec<Fragment>>, OrderedIndexDecline> {
+        self.dataset
+            .load_all_fragments()
+            .await
+            .map_err(|source| OrderedIndexDecline::unreadable(column, None, source))
+    }
+
     /// Skip metadata and index reads when the suffix take is unlikely to beat
     /// a sequential Top-K scan. For eligible scans, return the combined budget
     /// for the number of fetched rows and rows tied at the final key.
-    fn auto_prefix_budget(
+    async fn auto_prefix_budget(
         &self,
         orderings: &[ColumnOrdering],
         filter_plan: &FilterPlan,
@@ -902,8 +913,8 @@ impl Scanner {
             ));
         }
         let rows = self
-            .dataset
-            .fragments()
+            .load_ordered_fragments(column)
+            .await?
             .iter()
             .try_fold(0_usize, |rows, fragment| {
                 rows.checked_add(fragment.num_rows()?)
@@ -937,7 +948,7 @@ impl Scanner {
 
     /// Returns `offset + limit` when the dataset and the scan's options let an
     /// ordered read stop there, or the reason they do not.
-    fn ordered_fetch(&self, column: &str) -> Result<usize, OrderedIndexDecline> {
+    async fn ordered_fetch(&self, column: &str) -> Result<usize, OrderedIndexDecline> {
         let offset = self.offset.unwrap_or(0);
         let Some(limit) = self.limit else {
             return Err(OrderedIndexDecline::NoLimit {
@@ -957,12 +968,15 @@ impl Scanner {
                 .into(),
             });
         };
-        self.check_ordered_scan_eligibility(column)?;
+        self.check_ordered_scan_eligibility(column).await?;
         Ok(fetch)
     }
 
-    fn check_ordered_scan_eligibility(&self, column: &str) -> Result<(), OrderedIndexDecline> {
-        let dataset_fragments = self.dataset.fragments();
+    async fn check_ordered_scan_eligibility(
+        &self,
+        column: &str,
+    ) -> Result<(), OrderedIndexDecline> {
+        let dataset_fragments = self.load_ordered_fragments(column).await?;
         let unsupported: Option<Cow<'static, str>> = if self
             .dataset
             .manifest()
@@ -974,7 +988,7 @@ impl Scanner {
         } else if let Some(fragments) = self
             .fragments
             .as_ref()
-            .filter(|fragments| *fragments != dataset_fragments)
+            .filter(|fragments| **fragments != dataset_fragments)
         {
             // The node applies the dataset's deletion files, not the list's, and has to
             // skip the index rows of every other fragment, which can be most of the index.

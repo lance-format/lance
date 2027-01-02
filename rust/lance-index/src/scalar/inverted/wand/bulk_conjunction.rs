@@ -18,10 +18,8 @@ use crate::scalar::inverted::{DocInfo, FtsSearchMemory, QueryPosting, RawDocInfo
 
 use super::WideWindowMode;
 use super::bounds::{
-    CompetitiveFloorMode, exclusive_partial_score_limit, score_sum_cannot_compete,
-    score_sum_upper_bound_factor, widened_score_sum,
+    partial_score_limit, score_sum_cannot_compete, score_sum_upper_bound_factor, widened_score_sum,
 };
-use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
 #[cfg(target_arch = "x86_64")]
 use super::posting::find_next_geq_avx2;
@@ -52,6 +50,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     fn shared_and_admitted(&self) -> bool {
         self.lead.len() <= SHARED_AND_MAX_LOGICAL_CLAUSES
             && self.search_after.is_none()
+            && self.deferred_tie.is_none()
             && self.max_doc_id_exclusive.is_none()
             && self.memory.is_none()
             && self.candidate_memory.is_none()
@@ -752,14 +751,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
         }
 
-        let mut candidates = TopKCollector::new_with_search_after(
-            limit,
-            std::cmp::min(limit, BLOCK_SIZE * 10),
-            self.search_after,
-            self.tiebreak_coordinates,
-            self.memory,
-            self.candidate_memory,
-        );
+        let mut candidates = self.new_collector(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
         let mut num_comparisons: usize = 0;
         // Narrow-window scratch buffers. Pure-wide queries (`wide_enabled ==
         // true`, which requires `self.memory.is_none()`) defer these heap
@@ -1199,13 +1191,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     let (freq_bound_lut, min_pos_bound) = freq_bound_lut
                         .as_ref()
                         .expect("positive threshold should initialize the frequency bound LUT");
-                    // `exclusive_partial_score_limit` inverts the *exclusive* predicate
-                    // (`score <= limit` rejects), so it cannot express an inclusive
-                    // floor. While a sibling partition holds the floor up, a tie at it
-                    // may still win on partition ordinal in the merge, so disable this
-                    // fast path rather than prune the candidate away.
-                    let can_prune_pos = !self.floor_mode.is_inclusive()
-                        && self.threshold.is_finite()
+                    let can_prune_pos = self.threshold.is_finite()
                         && others_block_max.is_finite()
                         && *min_pos_bound < f32::INFINITY
                         && score_sum_cannot_compete(
@@ -1213,15 +1199,20 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             others_block_max,
                             self.threshold,
                             score_sum_upper_bound_factor(num_lists),
-                            CompetitiveFloorMode::Exclusive,
+                            self.floor_mode,
                         );
                     if can_prune_pos {
-                        let key = (self.threshold.to_bits(), others_block_max.to_bits(), false);
+                        let key = (
+                            self.threshold.to_bits(),
+                            others_block_max.to_bits(),
+                            self.floor_mode.is_inclusive(),
+                        );
                         if first_score_limit_key != Some(key) {
-                            first_score_limit = exclusive_partial_score_limit(
+                            first_score_limit = partial_score_limit(
                                 others_block_max,
                                 self.threshold,
                                 score_sum_upper_bound_factor(num_lists),
+                                self.floor_mode,
                             );
                             first_score_limit_key = Some(key);
                         }
@@ -1500,16 +1491,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             self.floor_mode.is_inclusive(),
                         );
                         if first_score_limit_key != Some(key) {
-                            // Exclusive by construction; see the sibling-floor note above.
-                            first_score_limit = if self.floor_mode.is_inclusive() {
-                                None
-                            } else {
-                                exclusive_partial_score_limit(
-                                    others_block_max,
-                                    self.threshold,
-                                    score_sum_upper_bound_factor(num_lists),
-                                )
-                            };
+                            first_score_limit = partial_score_limit(
+                                others_block_max,
+                                self.threshold,
+                                score_sum_upper_bound_factor(num_lists),
+                                self.floor_mode,
+                            );
                             first_score_limit_key = Some(key);
                         }
                         if first_score_limit.is_some_and(|limit| first_score <= limit) {
@@ -1703,7 +1690,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         metrics.record_comparisons(num_comparisons);
 
-        candidates.into_candidates(|key| self.documents.candidate_from_key(key))
+        self.finish_collector(candidates)
     }
 }
 

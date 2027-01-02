@@ -129,19 +129,7 @@ pub(super) async fn load_attempt_lineage(
     };
 
     if !targets.is_empty() {
-        load_versions(
-            table.view(),
-            table.manifest.fragments.iter().filter(|f| {
-                targets.contains(&f.id)
-                    && matches!(
-                        f.last_updated_at_version_meta,
-                        Some(RowDatasetVersionMeta::Column)
-                    )
-            }),
-            RowVersionKind::LastUpdatedAt,
-            &mut spilled,
-        )
-        .await?;
+        load_last_updated_at(table.view(), &targets, &mut spilled).await?;
     }
     Ok(Some(Arc::new(spilled)))
 }
@@ -210,20 +198,29 @@ async fn load_last_updated_at_lineage(
         return Ok(SpilledRowLineage::new());
     }
     let mut spilled = SpilledRowLineage::new();
+    load_last_updated_at(view, fragment_ids, &mut spilled).await?;
+    Ok(spilled)
+}
+
+async fn load_last_updated_at(
+    view: TableView<'_>,
+    fragment_ids: &HashSet<u64>,
+    spilled: &mut SpilledRowLineage,
+) -> Result<()> {
+    let ids: Vec<u64> = fragment_ids.iter().copied().collect();
+    let fragments = view.load_fragments(&ids).await?;
     load_versions(
         view,
-        view.manifest.fragments.iter().filter(|f| {
-            fragment_ids.contains(&f.id)
-                && matches!(
-                    f.last_updated_at_version_meta,
-                    Some(RowDatasetVersionMeta::Column)
-                )
+        fragments.iter().flatten().map(Cow::as_ref).filter(|f| {
+            matches!(
+                f.last_updated_at_version_meta,
+                Some(RowDatasetVersionMeta::Column)
+            )
         }),
         RowVersionKind::LastUpdatedAt,
-        &mut spilled,
+        spilled,
     )
-    .await?;
-    Ok(spilled)
+    .await
 }
 
 async fn load_update_sources(
@@ -241,7 +238,7 @@ async fn load_update_sources(
             needed.extend(read_row_ids(bytes)?.iter());
         }
     }
-    let fragments = view.manifest.fragments.as_slice();
+    let fragments = view.load_all_fragments().await?;
     if needed.is_empty()
         || !fragments.iter().any(|fragment| {
             matches!(fragment.row_id_meta, Some(RowIdMeta::Column))

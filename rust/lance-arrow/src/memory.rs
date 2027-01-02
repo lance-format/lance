@@ -75,6 +75,23 @@ impl MemoryAccumulator {
     pub fn total(&self) -> usize {
         self.total
     }
+
+    /// Compute the total deduplicated buffer bytes across `batches` that are
+    /// not already covered by `self`.
+    #[doc(hidden)]
+    pub fn additional_bytes_for_batches<'a>(
+        &self,
+        batches: impl IntoIterator<Item = &'a RecordBatch>,
+    ) -> usize {
+        let mut merged = Self {
+            ranges: self.ranges.clone(),
+            total: self.total,
+        };
+        for batch in batches {
+            merged.record_batch(batch);
+        }
+        merged.total.saturating_sub(self.total)
+    }
 }
 
 /// Visits data and validity buffers recursively. Shared buffers can be visited more than once.

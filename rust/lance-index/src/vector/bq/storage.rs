@@ -81,7 +81,7 @@ use crate::vector::bq::{
 };
 use crate::vector::graph::{OrderedFloat, OrderedNode};
 use crate::vector::pairwise::{PairKernel, PairScorer};
-use crate::vector::pq::storage::transpose;
+use crate::vector::pq::storage::transpose_u8_into;
 use crate::vector::quantizer::{Quantization, QuantizerMetadata, QuantizerStorage};
 use crate::vector::storage::{
     DistCalculator, DistanceCalculatorOptions, QueryResidual, RabitRawQueryContext, VectorStore,
@@ -4321,19 +4321,13 @@ fn pack_code_values(codes: &FixedSizeListArray) -> UInt8Array {
         }
     }
 
-    // for the left codes, transpose them for better cache locality
-    let transposed_codes = transpose(
-        &codes.values().as_primitive::<UInt8Type>().slice(
-            num_packed_vectors * code_len,
-            (codes.len() - num_packed_vectors) * code_len,
-        ),
-        codes.len() - num_packed_vectors,
-        code_len,
-    );
-
-    let offset = codes.values().len() - transposed_codes.len();
-    for (i, v) in transposed_codes.values().iter().enumerate() {
-        blocks[offset + i] = *v;
+    // For the leftover `< 32` tail rows, transpose directly into `blocks[offset..]`
+    // so packing never allocates a duplicate scratch buffer alongside `blocks`.
+    let tail_rows = codes.len() - num_packed_vectors;
+    if tail_rows > 0 {
+        let offset = num_packed_vectors * code_len;
+        let tail_src = &codes.values().as_primitive::<UInt8Type>().values()[offset..];
+        transpose_u8_into(tail_src, &mut blocks[offset..], tail_rows, code_len);
     }
 
     assert_eq!(blocks.len(), codes.values().len());
