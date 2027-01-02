@@ -73,16 +73,26 @@ const PARTITION_PREFETCH_WINDOW_COUNT_ENV: &str =
 const DEFAULT_MAX_SHARD_CONCURRENCY: usize = 16;
 const CONSTRAINED_MAX_SHARD_CONCURRENCY: usize = 2;
 
+fn parse_positive_env_usize(name: &str, raw: &str) -> Option<usize> {
+    match lance_core::utils::parse::parse_env_int(name, raw, 1) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            log::warn!("{err}; ignoring override");
+            None
+        }
+    }
+}
+
 static PARTITION_WINDOW_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var(PARTITION_WINDOW_SIZE_ENV)
         .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|raw| parse_positive_env_usize(PARTITION_WINDOW_SIZE_ENV, &raw))
         .unwrap_or(DEFAULT_PARTITION_WINDOW_SIZE)
 });
 static PARTITION_PREFETCH_WINDOW_COUNT_OVERRIDE: LazyLock<Option<usize>> = LazyLock::new(|| {
     std::env::var(PARTITION_PREFETCH_WINDOW_COUNT_ENV)
         .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|raw| parse_positive_env_usize(PARTITION_PREFETCH_WINDOW_COUNT_ENV, &raw))
 });
 
 #[cfg(any(test, feature = "test-oracle"))]
@@ -6279,5 +6289,29 @@ mod tests {
             "expected DiskCapExceeded from coordinator digest, got: {err:?}"
         );
         assert_eq!(capped_coord.metrics().snapshot().live_files, 0);
+    }
+
+    #[test]
+    fn test_parse_positive_env_usize() {
+        assert_eq!(
+            parse_positive_env_usize(PARTITION_WINDOW_SIZE_ENV, "256"),
+            Some(256)
+        );
+        assert_eq!(
+            parse_positive_env_usize(PARTITION_PREFETCH_WINDOW_COUNT_ENV, " 4 \n"),
+            Some(4)
+        );
+        assert_eq!(
+            parse_positive_env_usize(PARTITION_WINDOW_SIZE_ENV, "0"),
+            None
+        );
+        assert_eq!(
+            parse_positive_env_usize(PARTITION_WINDOW_SIZE_ENV, "-2"),
+            None
+        );
+        assert_eq!(
+            parse_positive_env_usize(PARTITION_PREFETCH_WINDOW_COUNT_ENV, "invalid"),
+            None
+        );
     }
 }
