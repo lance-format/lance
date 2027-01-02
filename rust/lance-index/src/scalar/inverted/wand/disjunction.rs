@@ -27,6 +27,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     pub(super) fn next(&mut self) -> Result<Option<(DocInfo, f32)>> {
         if self.operator == Operator::And {
             let candidate = self.next_and_candidate();
+            if candidate.is_none() {
+                // The candidate loop also ends when the search is cancelled.
+                self.cancellation.check()?;
+            }
             #[cfg(test)]
             {
                 if candidate.is_some() {
@@ -37,6 +41,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
 
         loop {
+            self.cancellation.check()?;
             let Some(target) = self.head_doc() else {
                 if self.advance_tail_to_next_or_window() {
                     continue;

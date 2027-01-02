@@ -13,6 +13,7 @@ use datafusion_execution::memory_pool::MemoryReservation;
 use itertools::Itertools;
 use lance_core::Result;
 use lance_core::utils::cpu::{Dispatch, Kernel};
+use lance_core::utils::tokio::CpuCancellation;
 use smallvec::SmallVec;
 
 use crate::metrics::MetricsCollector;
@@ -504,6 +505,9 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     memory: Option<&'a FtsSearchMemory>,
     candidate_memory: Option<&'a MemoryReservation>,
     scratch: Option<MemoryReservation>,
+    // Checked once per scored window or, where there are no windows, per
+    // candidate, so a search nobody waits for stops early.
+    cancellation: CpuCancellation,
 }
 
 /// Monotonically raise an f32 stored in an `AtomicU32` to `val`. CAS loop (not a
@@ -692,6 +696,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             memory: None,
             candidate_memory: None,
             scratch: None,
+            cancellation: CpuCancellation::current(),
         }
     }
 
@@ -1422,6 +1427,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut num_comparisons = 0;
         let mut candidates = self.new_collector(limit, 0);
         for (doc_id, document_key) in documents {
+            self.cancellation.check()?;
             if self.search_after.is_some() || self.deferred_tie.is_some() {
                 self.raise_to_shared_floor(params.wand_factor);
                 if self.cursor_tie_prunes_remaining() {

@@ -6,6 +6,7 @@
 use std::cell::OnceCell;
 use std::sync::Arc;
 
+use lance_core::utils::tokio::CpuCancellation;
 use lance_core::{Error, Result};
 use smallvec::SmallVec;
 
@@ -43,6 +44,7 @@ pub(in crate::scalar::inverted) struct SingleTermCursor<'a, D: WandDocuments> {
     comparisons: usize,
     metrics_recorded: bool,
     metrics: &'a dyn MetricsCollector,
+    cancellation: CpuCancellation,
 }
 
 impl<'a, D: WandDocuments> SingleTermCursor<'a, D> {
@@ -71,6 +73,7 @@ impl<'a, D: WandDocuments> SingleTermCursor<'a, D> {
             comparisons: 0,
             metrics_recorded: false,
             metrics,
+            cancellation: CpuCancellation::current(),
         }
     }
 
@@ -147,6 +150,7 @@ impl<'a, D: WandDocuments> SingleTermCursor<'a, D> {
     }
 
     pub(in crate::scalar::inverted) fn next(&mut self) -> Result<Option<u64>> {
+        self.cancellation.check()?;
         if !self.positioned {
             self.positioned = true;
             return Ok(self.position_at_or_after(0));
@@ -164,6 +168,7 @@ impl<'a, D: WandDocuments> SingleTermCursor<'a, D> {
         if self.positioned && self.current_doc_id.is_some_and(|doc| doc >= target) {
             return Ok(self.current_doc_id);
         }
+        self.cancellation.check()?;
         self.positioned = true;
         Ok(self.position_at_or_after(target))
     }

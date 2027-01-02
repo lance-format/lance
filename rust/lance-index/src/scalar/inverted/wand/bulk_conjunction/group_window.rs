@@ -545,6 +545,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             {
                 self.and_window_stats.windows_sliced += 1;
             }
+            self.cancellation.check()?;
             self.raise_to_shared_floor(params.wand_factor);
             if self.cursor_tie_prunes_remaining() {
                 break;

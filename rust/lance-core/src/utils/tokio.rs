@@ -4,7 +4,7 @@
 use std::cell::UnsafeCell;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, atomic};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -518,11 +518,72 @@ pub async fn with_cpu_work_owner<F: Future>(owner: Arc<dyn Send + Sync>, future:
     CPU_WORK_OWNER.scope(owner, future).await
 }
 
+tokio::task_local! {
+    static CPU_CANCELLATION: CpuCancellation;
+}
+
+/// Tells a running [`spawn_cpu`] closure that its future was dropped, so nobody
+/// will read its result.
+///
+/// Checking costs one relaxed atomic load.
+///
+/// ```
+/// # use lance_core::Result;
+/// use lance_core::utils::tokio::{CpuCancellation, spawn_cpu};
+///
+/// async fn sum(blocks: Vec<Vec<u64>>) -> Result<u64> {
+///     spawn_cpu(move || {
+///         let cancellation = CpuCancellation::current();
+///         let mut total = 0;
+///         for block in blocks {
+///             cancellation.check()?;
+///             total += block.iter().sum::<u64>();
+///         }
+///         Ok(total)
+///     })
+///     .await
+/// }
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct CpuCancellation(Option<Arc<AtomicBool>>);
+
+impl CpuCancellation {
+    /// The signal of the `spawn_cpu` closure running on this thread. Outside
+    /// such a closure, a signal that is never cancelled.
+    pub fn current() -> Self {
+        CPU_CANCELLATION.try_with(Self::clone).unwrap_or_default()
+    }
+
+    /// Whether the future returned by `spawn_cpu` was dropped before the closure
+    /// finished.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        // Relaxed: the flag only ends work early and publishes no other data.
+        self.0
+            .as_ref()
+            .is_some_and(|is_cancelled| is_cancelled.load(Ordering::Relaxed))
+    }
+
+    /// Return an error if [`Self::is_cancelled`], to leave the closure with `?`.
+    /// The error is discarded with the closure's result.
+    #[inline]
+    pub fn check(&self) -> crate::Result<()> {
+        if self.is_cancelled() {
+            return Err(Error::execution(
+                "CPU task cancelled: its future was dropped",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Immediately dispatch a CPU-intensive task.
 ///
 /// A dedicated thread pool keeps Tokio's worker threads available for I/O
 /// and control requests. Dropping the returned future cancels work that is
-/// still queued. A closure that has started runs to completion.
+/// still queued. A closure that has started runs to completion, unless it checks
+/// [`CpuCancellation`]. Long-running closures should, at natural boundaries such
+/// as one block of input.
 ///
 /// This can also be used to convert a big chunk of synchronous work into a future
 /// so that it can be run in parallel with something like StreamExt::buffered()
@@ -630,11 +691,19 @@ impl<F: FnOnce() -> T + Send, T: Send> RunOnce for CpuTask<F, T> {
     }
 }
 
-struct CpuJoinHandle(tokio::task::JoinHandle<()>);
+struct CpuJoinHandle {
+    handle: tokio::task::JoinHandle<()>,
+    is_cancelled: Arc<AtomicBool>,
+}
 
 impl Drop for CpuJoinHandle {
     fn drop(&mut self) {
-        self.0.abort();
+        // A finished closure may have returned state that still holds its signal.
+        if !self.handle.is_finished() {
+            // `abort` only stops a closure that has not started.
+            self.is_cancelled.store(true, Ordering::Relaxed);
+            self.handle.abort();
+        }
     }
 }
 
@@ -642,7 +711,7 @@ impl Future for CpuJoinHandle {
     type Output = std::result::Result<(), tokio::task::JoinError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
+        Pin::new(&mut self.handle).poll(cx)
     }
 }
 
@@ -650,12 +719,20 @@ fn spawn_erased(task: Arc<dyn RunOnce>) -> CpuJoinHandle {
     // Propagate the current span into the task
     let span = Span::current();
     let compute_concurrency = COMPUTE_CONCURRENCY.try_with(|limit| *limit).ok().flatten();
-    CpuJoinHandle(global_cpu_runtime().spawn_blocking(move || {
+    let is_cancelled = Arc::new(AtomicBool::new(false));
+    let cancellation = CpuCancellation(Some(is_cancelled.clone()));
+    let handle = global_cpu_runtime().spawn_blocking(move || {
         let _span_guard = span.enter();
-        // SAFETY: Tokio runs a blocking task at most once, and the caller in
-        // `spawn_cpu` reads `output` only after this task's join handle resolves.
-        COMPUTE_CONCURRENCY.sync_scope(compute_concurrency, || unsafe { task.run() });
-    }))
+        COMPUTE_CONCURRENCY.sync_scope(compute_concurrency, || {
+            // SAFETY: Tokio runs a blocking task at most once, and the caller in
+            // `spawn_cpu` reads `output` only after this task's join handle resolves.
+            CPU_CANCELLATION.sync_scope(cancellation, || unsafe { task.run() })
+        });
+    });
+    CpuJoinHandle {
+        handle,
+        is_cancelled,
+    }
 }
 
 #[cfg(test)]
@@ -897,6 +974,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(weak_owner.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_cancels_only_its_own_running_closure() {
+        // Outside `spawn_cpu` nothing is ever cancelled.
+        CpuCancellation::current().check().unwrap();
+
+        let (starting, started) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (observing, observed) = tokio::sync::oneshot::channel();
+        let running = spawn_cpu(move || {
+            let cancellation = CpuCancellation::current();
+            let before = cancellation.is_cancelled();
+            starting.send(()).unwrap();
+            // Hold the worker until the caller drops the future.
+            released.recv().unwrap();
+            observing.send((before, cancellation.check())).unwrap();
+            Ok::<_, Error>(())
+        });
+        started.await.unwrap();
+        drop(running);
+        release.send(()).unwrap();
+        let (before, after) = observed.await.unwrap();
+        assert!(!before);
+        let error = after.unwrap_err();
+        assert!(matches!(error, Error::Execution { .. }), "{error}");
+        assert!(error.to_string().contains("future was dropped"), "{error}");
+
+        // The worker thread that ran the cancelled closure starts clean.
+        spawn_cpu(|| CpuCancellation::current().check())
+            .await
+            .unwrap();
+
+        // State built in one closure stays usable after that closure returned.
+        let returned = spawn_cpu(|| Ok::<_, Error>(CpuCancellation::current()))
+            .await
+            .unwrap();
+        returned.check().unwrap();
     }
 
     #[tokio::test]

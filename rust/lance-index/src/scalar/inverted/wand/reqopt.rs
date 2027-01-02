@@ -6,6 +6,7 @@
 use std::ops::ControlFlow;
 
 use lance_core::Result;
+use lance_core::utils::tokio::CpuCancellation;
 use smallvec::SmallVec;
 
 use crate::metrics::MetricsCollector;
@@ -209,7 +210,9 @@ pub(in crate::scalar::inverted) fn score<'a, const SHARED: bool, D: WandDocument
     let mut frequencies = [[0; MAX_POSTING_BLOCK_SIZE]; MAX_OPTIONAL_TERMS];
     let mut comparisons = 0;
 
+    let cancellation = CpuCancellation::current();
     while let Some(start) = required.current_doc_id() {
+        cancellation.check()?;
         let block_end = required.block_end_doc();
         let mut end = block_end;
         let required_bound = required.block_max_score(required_scorer);
