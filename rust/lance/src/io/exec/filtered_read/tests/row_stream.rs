@@ -12,11 +12,15 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::SessionConfig;
 use lance_datafusion::exec::OneShotExec;
+use lance_datagen::ByteCount;
+use lance_file::version::LanceFileVersion;
 use rstest::rstest;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::fragment::tests::demand_row_ids::{fixture as row_id_fixture, lineage_reads};
 use crate::dataset::{Dataset, WriteParams};
+use crate::session::Session;
 use crate::utils::test::NoContextTestFixture;
 use lance_core::datatypes::BlobHandling;
 
@@ -654,6 +658,73 @@ async fn take_reads_ahead_by_decode_parallelism(
     let mut output = plan.execute(0, context).unwrap();
     output.try_next().await.unwrap().unwrap();
     assert_eq!(pulled.load(Ordering::Relaxed), expected);
+}
+
+/// The pages of a batch's first fragments can fill the I/O buffer, so a take
+/// has to decode them before its later fragments can read their page layouts
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn budgeted_take_finishes_with_a_small_io_buffer(#[values(false, true)] unordered: bool) {
+    const FRAGMENTS: u32 = 8;
+    const FRAGMENT_ROWS: u32 = 1000;
+    // Less than the pages of one fragment
+    const IO_BUFFER_BYTES: u64 = 20_000;
+    let dir = TempStrDir::default();
+    gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col("s", array::rand_utf8(ByteCount::from(500), false))
+        .into_dataset_with_params(
+            &dir,
+            FragmentCount::from(FRAGMENTS),
+            FragmentRowCount::from(FRAGMENT_ROWS),
+            Some(WriteParams {
+                max_rows_per_file: FRAGMENT_ROWS as usize,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let dataset = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+        .with_session(Arc::new(
+            Session::default().with_read_memory_limit(1024 * 1024 * 1024),
+        ))
+        .load()
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        ROW_ADDR,
+        DataType::UInt64,
+        true,
+    )]));
+    let addresses = (0..FRAGMENTS).flat_map(|fragment| {
+        (0..FRAGMENT_ROWS)
+            .step_by(3)
+            .map(move |offset| u64::from(RowAddress::new_from_parts(fragment, offset)))
+    });
+    let keys = Arc::new(UInt64Array::from_iter_values(addresses));
+    let input = RecordBatch::try_new(schema, vec![keys]).unwrap();
+    let mut options =
+        FilteredReadOptions::basic_full_read(&dataset).with_io_buffer_size(IO_BUFFER_BYTES);
+    options.unordered_row_stream = unordered;
+    let plan = FilteredReadExec::try_new(dataset, options, Some(rows_input(vec![input]))).unwrap();
+
+    let batches = tokio::time::timeout(std::time::Duration::from_secs(30), run(&plan))
+        .await
+        .expect("the take never finished");
+    let mut values: Vec<i32> = batches
+        .iter()
+        .flat_map(|batch| batch["i"].as_primitive::<Int32Type>().values().to_vec())
+        .collect();
+    if unordered {
+        values.sort_unstable();
+    }
+    let expected: Vec<i32> = (0..FRAGMENTS as i32)
+        .flat_map(|fragment| (0..1000).step_by(3).map(move |row| fragment * 1000 + row))
+        .collect();
+    assert_eq!(values, expected);
 }
 
 /// Tiny input batches merge up to the target and oversized ones pass

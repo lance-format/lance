@@ -1160,7 +1160,7 @@ impl FilteredReadStream {
                 .try_collect()
                 .await?;
             if fragments.is_empty() {
-                return Ok::<_, Error>(futures::stream::iter(Vec::new()).flatten());
+                return Ok::<_, Error>(futures::stream::empty().boxed());
             }
             let (mut rows, mut estimate) = (0, ReadEstimates::default());
             for fragment in &fragments {
@@ -1170,17 +1170,44 @@ impl FilteredReadStream {
                 estimate = estimate.try_add(fragment_estimate)?;
             }
             let unit_reservation = admission.reserve(rows, estimate).await;
-            let reads = futures::future::try_join_all(
-                fragments
-                    .iter()
-                    .map(|fragment| fragment.read_all(Some(unit_reservation.clone()))),
-            )
-            .await?;
-            Ok::<_, Error>(futures::stream::iter(reads).flatten())
+            Ok::<_, Error>(Self::read_admitted_fragments(fragments, unit_reservation))
         })
         .try_flatten()
         .boxed()
     }
+
+    /// Reads the fragments of one admitted unit, yielding each one's tasks in
+    /// order as soon as that fragment is scheduled.
+    ///
+    /// Waiting for every fragment before yielding any can hang. Pages hold the
+    /// I/O buffer until they are decoded, so once the first fragments fill it
+    /// the later ones cannot read their page layouts. Each fragment is
+    /// scheduled in its own task, so that decoding does not hold up the rest.
+    /// Dropping the stream aborts those tasks.
+    fn read_admitted_fragments(
+        fragments: Vec<Arc<OpenedFragmentRead>>,
+        unit_reservation: Arc<UnitReservation>,
+    ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
+        let reads: Vec<_> = fragments
+            .into_iter()
+            .map(|fragment| {
+                let reservation = unit_reservation.clone();
+                let read = async move { fragment.read_all(Some(reservation)).await };
+                SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
+            })
+            .collect();
+        futures::stream::iter(reads)
+            .then(|read| {
+                read.map(|thread_result| {
+                    thread_result.unwrap_or_else(|e| {
+                        Err(Error::internal(format!("reading fragment panicked: {e}")))
+                    })
+                })
+            })
+            .try_flatten()
+            .boxed()
+    }
+
     /// Reads already-opened fragments under one reservation taken from
     /// `admission` (carrying an optional parent `probe`), before any of their
     /// pages are requested.
@@ -1194,16 +1221,10 @@ impl FilteredReadStream {
         futures::stream::once(async move {
             if fragments.is_empty() {
                 drop(probe);
-                return Ok::<_, Error>(futures::stream::iter(Vec::new()).flatten());
+                return Ok::<_, Error>(futures::stream::empty().boxed());
             }
             let unit_reservation = admission.reserve_with_probe(rows, estimate, probe).await;
-            let reads = futures::future::try_join_all(
-                fragments
-                    .iter()
-                    .map(|fragment| fragment.read_all(Some(unit_reservation.clone()))),
-            )
-            .await?;
-            Ok::<_, Error>(futures::stream::iter(reads).flatten())
+            Ok::<_, Error>(Self::read_admitted_fragments(fragments, unit_reservation))
         })
         .try_flatten()
         .boxed()
