@@ -19,6 +19,7 @@ pub mod dist_table;
 pub mod f32;
 pub mod f64;
 pub mod i32;
+pub mod pq8_gemm;
 pub mod u8;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86;
