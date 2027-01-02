@@ -24,11 +24,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class AppendTest extends OperationTestBase {
@@ -72,6 +74,39 @@ public class AppendTest extends OperationTestBase {
           assertEquals(2, dataset.version());
           assertEquals(rowCount * 3, dataset.countRows());
           assertEquals(3, dataset.getFragments().size());
+        }
+      }
+    }
+  }
+
+  @Test
+  void testAppendPropagatesListAccessFailure(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("append").toString());
+      try (Dataset ds = fixture.createEmptyDataset()) {
+        FragmentMetadata first = fixture.createNewFragment(10);
+        IllegalStateException failure = new IllegalStateException("second fragment unavailable");
+        List<FragmentMetadata> fragments =
+            new AbstractList<>() {
+              @Override
+              public FragmentMetadata get(int index) {
+                if (index == 0) {
+                  return first;
+                }
+                throw failure;
+              }
+
+              @Override
+              public int size() {
+                return 2;
+              }
+            };
+        try (Transaction txn =
+            new Transaction(ds.version(), Append.builder().fragments(fragments).build())) {
+          assertSame(
+              failure,
+              assertThrows(IllegalStateException.class, () -> new CommitBuilder(ds).execute(txn)));
         }
       }
     }

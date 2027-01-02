@@ -5,7 +5,7 @@ use super::{BlockingDataset, NATIVE_DATASET};
 use crate::block_on;
 use crate::error::Result;
 use crate::ffi::JNIEnvExt;
-use crate::traits::{FromJObjectWithEnv, FromJString, IntoJava, import_vec};
+use crate::traits::{FromJObjectWithEnv, FromJString, IntoJava, import_vec_to_rust};
 use crate::transaction::CommitMetadata;
 use crate::utils::{extract_storage_options, to_rust_map};
 use arrow::datatypes::Schema;
@@ -110,11 +110,7 @@ pub fn inner_commit_append<'local>(
     fragment_objs: JObject,       // List<FragmentMetadata>
     storage_options_obj: JObject, // Map<String, String>
 ) -> Result<JObject<'local>> {
-    let fragment_objs = import_vec(env, &fragment_objs)?;
-    let mut fragments = Vec::with_capacity(fragment_objs.len());
-    for f in fragment_objs {
-        fragments.push(f.extract_object(env)?);
-    }
+    let fragments = import_vec_to_rust(env, &fragment_objs, |env, f| f.extract_object(env))?;
     let op = Operation::Append { fragments };
     let path_str = path.extract(env)?;
     let read_version = env.get_u64_bits_opt(&read_version_obj)?;
@@ -154,11 +150,7 @@ pub fn inner_commit_overwrite<'local>(
     fragments_obj: JObject,       // List<FragmentMetadata>
     storage_options_obj: JObject, // Map<String, String>
 ) -> Result<JObject<'local>> {
-    let fragment_objs = import_vec(env, &fragments_obj)?;
-    let mut fragments = Vec::with_capacity(fragment_objs.len());
-    for f in fragment_objs {
-        fragments.push(f.extract_object(env)?);
-    }
+    let fragments = import_vec_to_rust(env, &fragments_obj, |env, f| f.extract_object(env))?;
     let c_schema_ptr = arrow_schema_addr as *mut FFI_ArrowSchema;
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
     let arrow_schema = Schema::try_from(&c_schema)?;
