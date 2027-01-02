@@ -20,7 +20,7 @@ The FTS index consists of multiple files storing the token dictionary, document 
 
 An FTS index may contain multiple partitions. Each partition has its own set of token, document, and posting list files, prefixed with the partition ID (e.g. `part_0_tokens.lance`, `part_0_docs.lance`, `part_0_invert.lance`). The `metadata.lance` file lists all partition IDs in the index. At query time, every partition must be searched and the results combined to produce the final ranked output. Fewer partitions generally means better query performance, since each partition requires its own token dictionary lookup and posting list scan. The number of partitions is controlled by the training configuration -- specifically `LANCE_FTS_TARGET_SIZE` determines how large each merged partition can grow (see [Training Process](#training-process) for details).
 
-From format version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowid` instead of the dataset's logical row id. A segment persisted before version 4 stores a row id there instead. The current implementation supports format versions 1 through 3; format version 4 is specified here but is not yet implemented.
+From index version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowaddr` instead of a logical row id in `docs.lance._rowid`. A segment persisted before version 4 stores a row id there instead. Index version 4 is implemented and is the training default on datasets with stable row ids; datasets without stable row ids use a legacy index version. Index version is distinct from the posting format version described below, whose maximum is 3.
 
 ### Token Dictionary File Schema
 
@@ -147,7 +147,58 @@ apply. A withdrawn field may remain in `covering_fields`.
 | `_length`              | UInt32                  | false    | Number of documents containing the token                         |
 | `_compressed_position` | List<List<LargeBinary>> | true     | Optional compressed position lists for phrase queries            |
 
-The posting-list file schema metadata includes `posting_block_size`, the number of documents encoded per compressed posting block. Older indexes that do not have this metadata use the legacy block size `128`.
+The table above is the format-version-1 list-file schema; format versions 2 and 3 store one shared position stream per token instead of nested position lists. The posting-list file schema metadata includes `posting_block_size`, the number of documents encoded per compressed posting block; older indexes that do not have this metadata use the legacy block size `128`. It also includes `posting_tail_codec` (`fixed32_v1` or `varint_delta_v1`) and `format_version`, the posting format number (`1`, `2` or `3`). When the positions use a shared stream, it additionally includes `positions_layout` (`shared_stream_v2`) and `positions_codec`; readable values are `varint_doc_delta_v2` and `packed_delta_v1`, and versions 2 and 3 write `packed_delta_v1`. `packed_delta_lengths_v1` is used by length-aware indexes. See [Position Lengths](#position-lengths).
+
+### Position Lengths
+
+An occurrence of a preserved original covers several consecutive positions; every other occurrence covers exactly one. `InvertedIndexDetails.position_lengths` declares whether an index stores those lengths. A false or absent value describes every index written before this field existed: all occurrences have length 1, and phrase matching uses start positions only. A true value is valid only with `base_tokenizer = "code"`, `with_position = true`, `split_identifiers = true`, `preserve_original = true` and posting format 3. The flag, the `positions_codec` metadata value `packed_delta_lengths_v1` and the `_position_lengths` column must agree in every partition, including partitions with no length records. The capability is independent of index version 3 or 4 and of the packed position stream; length records are never stored inside `_compressed_position`.
+
+When the flag is true, each partition's `invert.lance` file has the following schema:
+
+```python
+pa.schema(
+    [
+        pa.field("_posting", pa.list_(pa.large_binary()), nullable=False),
+        pa.field("_max_score", pa.float32(), nullable=False),
+        pa.field("_length", pa.uint32(), nullable=False),
+        pa.field("_impacts", pa.list_(pa.large_binary()), nullable=False),
+        pa.field("_compressed_position", pa.large_binary(), nullable=False),
+        pa.field("_position_block_offset", pa.list_(pa.uint32()), nullable=False),
+        pa.field("_position_lengths", pa.large_binary(), nullable=True),
+    ],
+    metadata={
+        "posting_tail_codec": "varint_delta_v1",
+        "format_version": "3",
+        "posting_block_size": "128",
+        "positions_layout": "shared_stream_v2",
+        "positions_codec": "packed_delta_lengths_v1",
+    },
+)
+```
+
+Under `packed_delta_lengths_v1`, `_compressed_position` and `_position_block_offset` encode the shared position stream exactly as under `packed_delta_v1`; only `_position_lengths` is added. `posting_block_size` is 128 or 256. A reader obtains partition IDs from `metadata.lance`, opens `part_<id>_invert.lance` for each partition, and reads `format_version`, `posting_tail_codec`, `positions_layout` and `positions_codec` from that file's schema metadata before decoding `_compressed_position` with `_position_block_offset`. It addresses `_position_lengths` by the same token row ordinal used for `_posting` and `_compressed_position`. Readers should load the column's validity bitmap with the partition's per-token metadata so a phrase query whose tokens have no length records issues no additional column read. A null value, or a missing column in an index whose flag is false, means the token has no occurrence longer than 1 in that partition.
+
+The value for a token is a sequence of triples `(doc_delta, start, len_minus_2)`, each component an unsigned LEB128 varint with no padding and no trailing bytes:
+
+- `doc_delta` is the difference between the triple's partition-local document ID and the previous triple's document ID, or the document ID itself for the first triple.
+- `start` is the absolute token position of the occurrence within that document, as stored in `_compressed_position`.
+- `len_minus_2` is the occurrence's position length minus 2, so a stored length of 2 encodes as 0. Lengths are at least 2; an occurrence of length 1 has no record.
+
+Entries are strictly ordered by the pair `(document ID, start)`; neither component is reset between documents. An index or record is malformed and must be rejected with an explicit error, never clamped, dropped or defaulted, when any of the following holds: the entries are not strictly ordered by `(document ID, start)`; a `(document ID, start)` pair is absent from the token's decoded positions; a document ID, start or length exceeds `u32` or a decoded length overflows; the codec is `packed_delta_lengths_v1` but the column is missing, or the column is present with a different codec; `packed_delta_lengths_v1` appears without `format_version` 3 or without `positions_layout` `shared_stream_v2`; the details flag disagrees with the codec; or two segments of one index disagree on the flag.
+
+For a phrase query, occurrences are grouped into clauses of same-position alternatives as today, but a candidate is the pair `(start, last)` with `last = start + length - 1`. For consecutive clause groups, let `query_delta` be the difference between their query positions. An occurrence of the next group at `position` extends the candidate chain when `last + query_delta <= position <= last + query_delta + slop`. Query-side tokens always have length 1. Occurrences that share a start but have different lengths remain distinct candidates. When every stored length is 1, `last = start` and the result is identical to start-only phrase matching. Slop therefore counts only the positions between the end of the previous clause and the start of the next. Scores and BM25 statistics are unchanged.
+
+A length-aware index is produced only by creating or replacing an index. Appending to, optimizing or merging an existing index preserves that index's flag and codec; an old index is upgraded only by an explicit rebuild. Readers that do not know `packed_delta_lengths_v1` reject the partition when they parse `positions_codec` while opening `part_<id>_invert.lance`, before serving any query on that index. On a dataset with stable row ids, a reader that skips an unrecognized index-version 4 segment instead falls back to a flat scan with start-only semantics and must not reinterpret the new segment; its own optimize and append operations likewise leave the length-aware segment untouched. On a dataset without stable row ids, the same reader fails on every FTS query against the index, and its compaction withdraws the index from the rewritten fragments instead of remapping it. Writers must therefore upgrade readers before rebuilding an index with this capability.
+
+#### Storage and Query Cost
+
+| Item | Cost |
+| --- | --- |
+| `invert.lance` | One added nullable `_position_lengths` column per partition: one more column metadata block, one more offset-table entry and one more field in the stored schema. Data bytes are only the triples of tokens that have occurrences of length at least 2; null tokens cost only their encoded validity and offsets. |
+| Per record | One triple of three unsigned LEB128 varints, 3 to 15 bytes; 3 bytes when `doc_delta`, `start` and `len_minus_2` are all below 128. |
+| Other files | `tokens.lance`, `docs.lance`, `metadata.lance`, `_compressed_position`, posting lists, scores and BM25 statistics are unchanged. |
+| Build | Only create and replace write records, as described above. |
+| Query | Phrase queries on tokens without records cost nothing beyond the validity bitmap. Tokens with records need one extra value read, and matching compares `(start, last)` instead of `start`. |
 
 ### Metadata File Schema
 
@@ -225,7 +276,7 @@ The `code` tokenizer lexes source code instead of natural language: whitespace a
   - `split_on_numerics` (default `true` for the code tokenizer): split subwords at letter/number boundaries, e.g. `HTML2JSON` becomes `html`, `2`, and `json`.
   - `preserve_original` (default `true` for the code tokenizer): also index the complete identifier, e.g. `getUserName` in addition to its subwords.
   - `index_operators` (default `false`): also index operator tokens such as `::`, `->`, and `!=`.
-- **Word delimiter stage**: when `split_identifiers` is enabled, a word-delimiter filter splits identifiers at case, digit, and delimiter boundaries. A preserved original shares the position of its first subword, and the remaining subwords follow at consecutive positions.
+- **Word delimiter stage**: when `split_identifiers` is enabled, a word-delimiter filter splits identifiers at case, digit, and delimiter boundaries. A preserved original shares the position of its first subword, and the remaining subwords follow at consecutive positions. The original's position length is the number of those positions (the number of subwords), while each subword has length 1; see [Position Lengths](#position-lengths) for how an index may persist the lengths of these occurrences.
 - **Format version**: the `code` tokenizer requires on-disk FTS format version 3. Creating a code index with an explicit lower `format_version`, or while `LANCE_FTS_FORMAT_VERSION` is set to `1` or `2`, fails; without an override, code indexes default to version 3.
 
 #### Jieba Tokenizer (Chinese)

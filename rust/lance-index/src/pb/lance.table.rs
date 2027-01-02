@@ -275,6 +275,15 @@ pub struct InvertedIndexDetails {
     /// which identifies the overall inverted-index layout.
     #[prost(uint32, optional, tag = "15")]
     pub posting_format_version: ::core::option::Option<u32>,
+    /// Whether occurrences of preserved originals record their position length.
+    /// A false or absent value means every occurrence covers exactly one
+    /// position, as in all indexes written before this field existed. A true
+    /// value means the partition's invert.lance carries the _position_lengths
+    /// column and its positions_codec metadata key is packed_delta_lengths_v1.
+    /// It is valid only with base_tokenizer = "code", with_position = true,
+    /// split_identifiers = true, preserve_original = true and posting format 3.
+    #[prost(bool, tag = "16")]
+    pub position_lengths: bool,
 }
 /// Nested message and enum types in `InvertedIndexDetails`.
 pub mod inverted_index_details {

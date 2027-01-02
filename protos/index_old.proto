@@ -166,4 +166,13 @@ message InvertedIndexDetails {
    * which identifies the overall inverted-index layout.
    */
   optional uint32 posting_format_version = 15;
+  /* Whether occurrences of preserved originals record their position length.
+   * A false or absent value means every occurrence covers exactly one
+   * position, as in all indexes written before this field existed. A true
+   * value means the partition's invert.lance carries the _position_lengths
+   * column and its positions_codec metadata key is packed_delta_lengths_v1.
+   * It is valid only with base_tokenizer = "code", with_position = true,
+   * split_identifiers = true, preserve_original = true and posting format 3.
+   */
+  bool position_lengths = 16;
 }
