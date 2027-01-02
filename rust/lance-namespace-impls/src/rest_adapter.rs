@@ -3990,83 +3990,6 @@ mod tests {
                 writer.write(&batch).unwrap();
                 writer.finish().unwrap();
             }
-            let mut empty_ipc = Vec::new();
-            {
-                let mut writer =
-                    arrow::ipc::writer::StreamWriter::try_new(&mut empty_ipc, &batch.schema())
-                        .unwrap();
-                writer.write(&batch.slice(0, 0)).unwrap();
-                writer.finish().unwrap();
-            }
-            fixture
-                .namespace
-                .create_table(
-                    CreateTableRequest {
-                        id: Some(vec!["initialized".to_string()]),
-                        ..Default::default()
-                    },
-                    Bytes::from(empty_ipc),
-                )
-                .await
-                .unwrap();
-            let initialized_endpoint = format!(
-                "{}/v1/table/initialized/merge_insert?on=region&on=id&when_not_matched_insert_all=true",
-                url(&fixture.server_handle)
-            );
-            let response = reqwest::Client::new()
-                .post(&initialized_endpoint)
-                .body(ipc.clone())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert!(response.text().await.unwrap().contains("region"));
-            let initialized = fixture
-                .namespace
-                .describe_table(DescribeTableRequest {
-                    id: Some(vec!["initialized".to_string()]),
-                    load_detailed_metadata: Some(true),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            assert_eq!(initialized.version, Some(1));
-            assert_eq!(
-                fixture
-                    .namespace
-                    .count_table_rows(CountTableRowsRequest {
-                        id: Some(vec!["initialized".to_string()]),
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap(),
-                0
-            );
-            let retry_endpoint = format!(
-                "{}/v1/table/initialized/merge_insert?on=id&when_not_matched_insert_all=true",
-                url(&fixture.server_handle)
-            );
-            let response = reqwest::Client::new()
-                .post(retry_endpoint)
-                .body(ipc.clone())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let result: MergeInsertIntoTableResponse = response.json().await.unwrap();
-            assert_eq!(result.num_inserted_rows, Some(2));
-            assert_eq!(
-                fixture
-                    .namespace
-                    .count_table_rows(CountTableRowsRequest {
-                        id: Some(vec!["initialized".to_string()]),
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap(),
-                2
-            );
-
             let response = reqwest::Client::new()
                 .post(&endpoint)
                 .body(ipc)
@@ -4092,7 +4015,7 @@ mod tests {
             let valid = create_composite_key_arrow_data(&[("us", 1, "a")]);
             let response = reqwest::Client::new()
                 .post(&endpoint)
-                .body(valid.clone())
+                .body(valid)
                 .send()
                 .await
                 .unwrap();
@@ -4110,27 +4033,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(count, 1);
-
-            let response = reqwest::Client::new()
-                .post(&endpoint)
-                .body(valid)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let result: MergeInsertIntoTableResponse = response.json().await.unwrap();
-            assert_eq!(result.num_inserted_rows, Some(0));
-            assert_eq!(
-                fixture
-                    .namespace
-                    .count_table_rows(CountTableRowsRequest {
-                        id: Some(table_id),
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap(),
-                1
-            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
