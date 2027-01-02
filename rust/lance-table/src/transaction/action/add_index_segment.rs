@@ -470,6 +470,7 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                     path: file.path.clone(),
                     size_bytes: file.size_bytes,
                     file_metadata_size_bytes: file.file_metadata_size_bytes.map_or(0, NonZero::get),
+                    digest: None,
                 })
                 .collect(),
             data_unchanged: !value.parts.data_change,
@@ -482,6 +483,7 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
             minor_version: (value.parts.minor_version != 0).then_some(value.parts.minor_version),
             clustering_id: value.parts.clustering_id.map(Into::into),
             metadata: value.parts.metadata.as_ref().clone(),
+            column_group: None,
         }
     }
 }
@@ -490,6 +492,17 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddIndexSegment) -> Result<Self> {
+        if message.column_group.is_some() {
+            return Err(Error::not_supported(
+                "column-group-owned index segments are not supported by this version of Lance",
+            ));
+        }
+        if message.files.iter().any(|file| file.digest.is_some()) {
+            return Err(Error::not_supported(
+                "column-group index file digests are not supported by this version of Lance",
+            ));
+        }
+
         let created_at = message
             .created_at
             .map(|millis| {
@@ -1337,6 +1350,26 @@ mod tests {
             error.to_string().contains("AddIndexSegment.created_at"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn test_column_group_add_index_segment_fields_are_rejected() {
+        let base = segment("by_a", vec![FieldRef::Committed(0)]);
+
+        let mut message = pb_actions::AddIndexSegment::from(&base);
+        message.column_group = Some(pb_actions::Ref::default());
+        let error = AddIndexSegment::try_from(message).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("column-group"), "{error}");
+
+        let mut message = pb_actions::AddIndexSegment::from(&base);
+        message.files = vec![pb::IndexFile {
+            digest: Some(vec![0; 32]),
+            ..Default::default()
+        }];
+        let error = AddIndexSegment::try_from(message).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("index file digests"), "{error}");
     }
 
     /// `Local(0)` is a different field in each operation that mints one, so the

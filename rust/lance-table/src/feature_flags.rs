@@ -208,8 +208,19 @@ pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
 pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The manifest has a persistent table UUID. Older writers would discard it.
 pub const FLAG_TABLE_UUID: u64 = 1 << 26;
+/// The table uses the column-group layout: explicit group definitions, a
+/// group-ID high-water mark, per-group manifests, and group-owned index
+/// segments.
+///
+/// Reserved ahead of its implementation. This build masks the bit out in
+/// `supported_flags_when`, so it refuses to read or write a table that sets it.
+pub const FLAG_COLUMN_GROUP_LAYOUT: u64 = 1 << 29;
+/// Feature-flag bits between [`FLAG_TABLE_UUID`] and
+/// [`FLAG_COLUMN_GROUP_LAYOUT`] are unallocated. This build masks them out in
+/// `supported_flags_when`, so it refuses a manifest that sets either of them.
+const UNALLOCATED_FLAGS: u64 = (1 << 27) | (1 << 28);
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 27;
+pub const FLAG_UNKNOWN: u64 = 1 << 30;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -247,12 +258,16 @@ const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
 // Same fence for this bit: v16.0.0-beta.10 refuses bit 24 and up.
 const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
 const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_TABLE_UUID < FLAG_UNKNOWN);
+const _: () = assert!(UNALLOCATED_FLAGS < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_COLUMN_GROUP_LAYOUT < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
     | FLAG_MANAGED_BLOBS
     | FLAG_ZONE_WRITE_SEEDS
-    | FLAG_DECIMAL32_AND_DECIMAL64;
+    | FLAG_DECIMAL32_AND_DECIMAL64
+    | FLAG_COLUMN_GROUP_LAYOUT;
 pub(crate) const STICKY_READER_FLAGS: u64 = STICKY_PAIRED_FLAGS;
 pub(crate) const STICKY_WRITER_FLAGS: u64 = STICKY_PAIRED_FLAGS
     | FLAG_NON_REUSABLE_FIELD_IDS
@@ -1003,7 +1018,7 @@ fn mark_supported(flags: &mut u64, flag: u64, feature_enabled: bool) {
 /// are enabled. Split out from [`unsupported_flags`] so the policy is testable
 /// without toggling the build profile or environment.
 fn supported_flags_when(overlay_enabled: bool) -> u64 {
-    let mut supported = FLAG_UNKNOWN - 1;
+    let mut supported = (FLAG_UNKNOWN - 1) & !UNALLOCATED_FLAGS;
     mark_supported(
         &mut supported,
         FLAG_UNSTABLE_DATA_OVERLAY_FILES,
@@ -1017,6 +1032,8 @@ fn supported_flags_when(overlay_enabled: bool) -> u64 {
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
     mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, true);
+    // Reserved, not implemented: see the flag's doc comment.
+    mark_supported(&mut supported, FLAG_COLUMN_GROUP_LAYOUT, false);
     supported
 }
 
@@ -1050,6 +1067,7 @@ fn ensure_supported_flags(flags: u64, message: &str) -> Result<()> {
             FLAG_FRAGMENT_TREE => " (FLAG_FRAGMENT_TREE)",
             FLAG_BTREE_KEY_LAYOUT => " (FLAG_BTREE_KEY_LAYOUT)",
             FLAG_INDEX_FEATURE_FLAGS => " (FLAG_INDEX_FEATURE_FLAGS)",
+            FLAG_COLUMN_GROUP_LAYOUT => " (FLAG_COLUMN_GROUP_LAYOUT)",
             _ => "",
         };
         details.push(format!("2^{bit}{name}"));
@@ -1201,6 +1219,7 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
         (FLAG_LOCAL_FRAGMENT_ALIASES, "local fragment aliases"),
         (FLAG_DECIMAL32_AND_DECIMAL64, "Decimal32/Decimal64"),
         (FLAG_INDEX_FEATURE_FLAGS, "index segment feature flag"),
+        (FLAG_COLUMN_GROUP_LAYOUT, "column-group layout"),
     ] {
         let reader = manifest.reader_feature_flags & flag != 0;
         let writer = manifest.writer_feature_flags & flag != 0;
@@ -1598,6 +1617,56 @@ mod tests {
     }
 
     #[test]
+    fn test_column_group_layout_flag_is_reserved() {
+        assert_eq!(FLAG_COLUMN_GROUP_LAYOUT, 1 << 29);
+        assert_eq!(FLAG_UNKNOWN, 1 << 30);
+        for bit in [UNALLOCATED_FLAGS, FLAG_COLUMN_GROUP_LAYOUT] {
+            assert!(!can_read_dataset(bit));
+            assert!(!can_write_dataset(bit));
+        }
+
+        let mut manifest = empty_manifest();
+        manifest.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        for result in [
+            ensure_can_read_manifest(&manifest),
+            ensure_can_write_manifest(&manifest),
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+            assert!(error.to_string().contains("FLAG_COLUMN_GROUP_LAYOUT"));
+        }
+
+        for (reader, writer) in [(FLAG_COLUMN_GROUP_LAYOUT, 0), (0, FLAG_COLUMN_GROUP_LAYOUT)] {
+            let mut manifest = empty_manifest();
+            manifest.reader_feature_flags = reader;
+            manifest.writer_feature_flags = writer;
+            for result in [
+                ensure_can_read_manifest(&manifest),
+                ensure_can_write_manifest(&manifest),
+            ] {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+                assert!(error.to_string().contains("column-group layout"), "{error}");
+            }
+        }
+
+        let mut source = empty_manifest();
+        source.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        source.writer_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        let mut destination = empty_manifest();
+        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
+        assert_ne!(
+            destination.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+            0
+        );
+        assert_ne!(
+            destination.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+            0
+        );
+    }
+
+    #[test]
     fn test_object_metadata_flag_is_supported_and_derived() {
         assert_eq!(FLAG_OBJECT_METADATA, 1 << 17);
         assert!(can_read_dataset(FLAG_OBJECT_METADATA));
@@ -1605,7 +1674,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 27);
+        assert_eq!(FLAG_UNKNOWN, 1 << 30);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1839,7 +1908,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 27);
+        assert_eq!(FLAG_UNKNOWN, 1 << 30);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -2746,7 +2815,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 27);
+        assert_eq!(FLAG_UNKNOWN, 1 << 30);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

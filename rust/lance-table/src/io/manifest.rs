@@ -389,6 +389,7 @@ pub async fn read_manifest_indexes_selective(
     let contract = CoveringContract::of(manifest);
     let mut entries = Vec::with_capacity(section.indices.len());
     for proto in section.indices {
+        IndexMetadata::ensure_no_unsupported_column_group_fields(&proto)?;
         let uuid = proto
             .uuid
             .as_ref()

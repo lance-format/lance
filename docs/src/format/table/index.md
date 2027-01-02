@@ -28,6 +28,10 @@ A manifest describes a single version of the dataset.
 It contains the complete schema definition including nested fields, the list of data fragments comprising this version, 
 a monotonically increasing version number, and an optional reference to the index section that describes a list of index metadata.
 
+On a table using the [column-group layout](column_group_manifest.md), the root
+manifest may omit `fields` and carry only a top-level field directory; the
+field definitions then live in the referenced group manifests.
+
 `max_allocated_field_id` is optional. If a manifest sets it, the dataset uses non-reusable field IDs from
 that version onward. See [Field IDs](schema.md#field-ids).
 
@@ -81,6 +85,14 @@ if the target has a UUID and the current table has a different UUID or none. Oth
 
 Two absent UUIDs do not establish table identity.
 This specification does not yet define how to add a UUID to an existing table.
+
+## Column-Group Manifests
+
+A manifest may persist a root manifest plus immutable per-group manifests, with
+explicit group definitions, a group-ID high-water mark, and group-owned index
+segments. The logical manifest stays complete; only the persisted snapshot is
+split. See the [Column-Group Manifest specification](column_group_manifest.md)
+for the wire format, ownership, split and read rules, and compatibility.
 
 ## Schema & Fields
 

@@ -1010,7 +1010,29 @@ impl TryFrom<pb::IndexMetadata> for IndexMetadata {
 }
 
 impl IndexMetadata {
+    /// Refuse persisted column-group index fields that this build knows but
+    /// does not implement, so a partial read cannot silently lose ownership or
+    /// content-digest information.
+    pub(crate) fn ensure_no_unsupported_column_group_fields(
+        proto: &pb::IndexMetadata,
+    ) -> Result<()> {
+        if proto.column_group_id.is_some() || proto.content_digest.is_some() {
+            return Err(Error::not_supported(
+                "column-group index ownership and content digests are not supported by this \
+                 version of Lance",
+            ));
+        }
+        if proto.files.iter().any(|file| file.digest.is_some()) {
+            return Err(Error::not_supported(
+                "column-group index file digests are not supported by this version of Lance",
+            ));
+        }
+        Ok(())
+    }
+
     fn decode(proto: pb::IndexMetadata) -> Result<Self> {
+        Self::ensure_no_unsupported_column_group_fields(&proto)?;
+
         let fragment_bitmap = if proto.fragment_bitmap.is_empty() {
             None
         } else {
@@ -1190,6 +1212,7 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
                         file_metadata_size_bytes: f
                             .file_metadata_size_bytes
                             .map_or(0, NonZero::get),
+                        digest: None,
                     })
                     .collect()
             })
@@ -1217,6 +1240,8 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             // `from_manifest_proto` refuses one that does.
             index_feature_flags: 0,
             minor_version: (idx.minor_version != 0).then_some(idx.minor_version),
+            column_group_id: None,
+            content_digest: None,
         }
     }
 }
@@ -1469,6 +1494,32 @@ mod tests {
             err.to_string().contains("index feature flags"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn test_index_metadata_rejects_column_group_fields() {
+        let base = index_metadata_with(vec![0], vec![]);
+
+        let mut proto = pb::IndexMetadata::from(&base);
+        proto.column_group_id = Some(0);
+        let err = IndexMetadata::try_from(proto).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
+        assert!(err.to_string().contains("column-group"), "got: {err}");
+
+        let mut proto = pb::IndexMetadata::from(&base);
+        proto.content_digest = Some(vec![0; 32]);
+        let err = IndexMetadata::try_from(proto).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
+        assert!(err.to_string().contains("column-group"), "got: {err}");
+
+        let mut proto = pb::IndexMetadata::from(&base);
+        proto.files = vec![pb::IndexFile {
+            digest: Some(vec![0; 32]),
+            ..Default::default()
+        }];
+        let err = IndexMetadata::try_from(proto).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
+        assert!(err.to_string().contains("index file digests"), "got: {err}");
     }
 
     #[test]

@@ -281,6 +281,11 @@ When loading an index:
 3. Read the index files from the `_indices/{UUID}` directory under the dataset directory,
    where `{UUID}` is the UUID of the index segment.
 
+On a table using the column-group layout, the root index section lists only
+root/global segments. Group-owned segments are listed by the group manifests and
+their files live on the segment's `base_id` (the dataset root or a registered
+non-root base). See the [column-group manifest specification](../table/column_group_manifest.md#index-metadata-ownership-and-digests).
+
 !!! tip "Optimizing manifest loading"
 
     When the manifest file is small, you can read and cache the index section eagerly. This avoids
@@ -307,6 +312,12 @@ The `IndexMetadata` message contains important information about the index segme
   its `index_version`. Zero means the segment requires nothing beyond its details type and
   version. A client that does not recognize every set bit must skip the segment
   (see [Index feature flags](#index-feature-flags)).
+- `column_group_id`: the group that owns this segment on a table using the
+  column-group layout; absent for a root/global segment.
+- `content_digest`: the digest of this segment's files on a table using the
+  column-group layout; every newly written segment must set it. Each `IndexFile`
+  also records a raw-content `digest`. See
+  [Index metadata, ownership, and digests](../table/column_group_manifest.md#index-metadata-ownership-and-digests).
 
 <details>
   <summary>Full protobuf definitions</summary>

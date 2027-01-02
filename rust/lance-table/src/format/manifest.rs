@@ -23,7 +23,8 @@ use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
 use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
 use crate::feature_flags::{
-    FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
+    FLAG_COLUMN_GROUP_LAYOUT, FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS,
+    has_deprecated_v2_feature_flag,
 };
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
@@ -1410,6 +1411,22 @@ impl TryFrom<pb::Manifest> for Manifest {
     type Error = Error;
 
     fn try_from(p: pb::Manifest) -> Result<Self> {
+        if (p.reader_feature_flags | p.writer_feature_flags) & FLAG_COLUMN_GROUP_LAYOUT != 0 {
+            return Err(Error::not_supported(
+                "the column-group layout is not supported by this version of Lance",
+            ));
+        }
+        if !p.column_groups.is_empty()
+            || p.max_column_group_id.is_some()
+            || !p.column_manifests.is_empty()
+            || !p.schema_directory.is_empty()
+        {
+            return Err(Error::not_supported(
+                "a manifest with column-group state requires the column-group layout, which this \
+                 version of Lance does not support",
+            ));
+        }
+
         let timestamp_nanos = p.timestamp.map(|ts| {
             let sec = ts.seconds as u128 * 1e9 as u128;
             let nanos = ts.nanos as u128;
@@ -1599,6 +1616,12 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             .collect(),
         transaction_section: m.transaction_section.map(|i| i as u64),
         transaction_section_deprecated: None,
+        // The column-group layout is specified but not implemented by this
+        // build, so these fields are always absent here.
+        column_groups: Vec::new(),
+        max_column_group_id: None,
+        column_manifests: Vec::new(),
+        schema_directory: Vec::new(),
     }
 }
 
@@ -1663,8 +1686,8 @@ impl SelfDescribingFileReader for V1FileReader {
 #[cfg(test)]
 mod tests {
     use crate::feature_flags::{
-        CoveringContract, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_TREE,
-        FLAG_NON_REUSABLE_FIELD_IDS, FLAG_USE_V2_FORMAT_DEPRECATED,
+        CoveringContract, FLAG_COLUMN_GROUP_LAYOUT, FLAG_COVERED_INDEX_METADATA,
+        FLAG_FRAGMENT_TREE, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_USE_V2_FORMAT_DEPRECATED,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage, TOMBSTONE_FIELD_ID};
     use crate::format::{DataFile, DeletionFile, DeletionFileType, IndexMetadata};
@@ -1676,6 +1699,37 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::datatypes::Field;
     use roaring::RoaringBitmap;
+
+    #[test]
+    fn column_group_manifest_state_is_refused() {
+        let manifests = [
+            pb::Manifest {
+                reader_feature_flags: FLAG_COLUMN_GROUP_LAYOUT,
+                writer_feature_flags: FLAG_COLUMN_GROUP_LAYOUT,
+                ..Default::default()
+            },
+            pb::Manifest {
+                column_groups: vec![Default::default()],
+                ..Default::default()
+            },
+            pb::Manifest {
+                max_column_group_id: Some(0),
+                ..Default::default()
+            },
+            pb::Manifest {
+                column_manifests: vec![Default::default()],
+                ..Default::default()
+            },
+            pb::Manifest {
+                schema_directory: vec![Default::default()],
+                ..Default::default()
+            },
+        ];
+        for manifest in manifests {
+            let error = Manifest::try_from(manifest).unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        }
+    }
 
     #[test]
     fn clustering_proto_retains_definitions_references_and_generic_metadata() {
