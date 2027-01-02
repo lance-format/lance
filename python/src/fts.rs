@@ -6,9 +6,12 @@ pub(crate) use checked::PyCheckedIndexedBm25;
 
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::query::collect_query_tokens;
+use lance_index::scalar::inverted::{DocumentGranularity, InvertedListFormatVersion};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyString};
+use serde::Serialize;
+use serde_json::{Map, Value};
 
 fn extract_kwarg<'py, T>(kwargs: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<T>>
 where
@@ -20,24 +23,41 @@ where
         .transpose()
 }
 
+#[derive(Serialize)]
 pub(crate) struct FtsTokenizerOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     analyzer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     base_tokenizer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     language: Option<String>,
     // The outer option tracks omission; the inner None explicitly disables the limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_token_length: Option<Option<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     lower_case: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stem: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     remove_stop_words: Option<bool>,
     // Preserve omitted versus explicit None to match create-index keyword semantics.
+    #[serde(skip_serializing_if = "Option::is_none")]
     custom_stop_words: Option<Option<Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ascii_folding: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     min_ngram_length: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_ngram_length: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     prefix_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     split_identifiers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     split_on_numerics: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     preserve_original: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     index_operators: Option<bool>,
 }
 
@@ -65,7 +85,8 @@ impl FtsTokenizerOptions {
         })
     }
 
-    pub(crate) fn apply(self, mut params: InvertedIndexParams) -> PyResult<InvertedIndexParams> {
+    /// Reject explicit options that contradict each other.
+    fn validate(&self) -> PyResult<()> {
         match (self.analyzer.as_deref(), self.base_tokenizer.as_deref()) {
             (Some("text"), Some("code")) => {
                 return Err(PyValueError::new_err(
@@ -100,6 +121,11 @@ impl FtsTokenizerOptions {
                 "code analyzer flags require analyzer='code'",
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn apply(self, mut params: InvertedIndexParams) -> PyResult<InvertedIndexParams> {
+        self.validate()?;
 
         if let Some(analyzer) = self.analyzer {
             params = params
@@ -155,6 +181,109 @@ impl FtsTokenizerOptions {
         }
         Ok(params)
     }
+}
+
+/// The explicit options of an FTS index build.
+///
+/// Field names are both the Python keywords and the keys of the index
+/// parameters, and omitted options are not serialized.
+#[derive(Serialize)]
+struct FtsIndexOptions {
+    #[serde(flatten)]
+    tokenizer: FtsTokenizerOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document_granularity: Option<DocumentGranularity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    covering_columns: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    with_position: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_workers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format_version: Option<u32>,
+}
+
+impl FtsIndexOptions {
+    fn from_kwargs(kwargs: &Bound<'_, PyDict>) -> PyResult<Self> {
+        let document_granularity = extract_kwarg::<Option<String>>(kwargs, "document_granularity")?
+            .flatten()
+            .map(|value| DocumentGranularity::try_from(value.as_str()))
+            .transpose()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self {
+            tokenizer: FtsTokenizerOptions::from_kwargs(kwargs)?,
+            document_granularity,
+            covering_columns: extract_kwarg(kwargs, "covering_columns")?.flatten(),
+            with_position: extract_kwarg(kwargs, "with_position")?.flatten(),
+            block_size: extract_kwarg(kwargs, "block_size")?.flatten(),
+            memory_limit: extract_kwarg(kwargs, "memory_limit")?.flatten(),
+            num_workers: extract_kwarg(kwargs, "num_workers")?.flatten(),
+            format_version: extract_format_version(kwargs)?,
+        })
+    }
+
+    /// Write the explicit options over `config`, keeping its other entries.
+    fn write_into(&self, config: &mut Map<String, Value>) -> PyResult<()> {
+        let Value::Object(options) =
+            serde_json::to_value(self).map_err(|err| PyValueError::new_err(err.to_string()))?
+        else {
+            unreachable!("a struct serializes to a JSON object");
+        };
+        if options.contains_key("memory_limit") {
+            // The older name of the same parameter; both at once are rejected.
+            config.remove("worker_memory_limit_mb");
+        }
+        config.extend(options);
+        Ok(())
+    }
+}
+
+fn extract_format_version(kwargs: &Bound<'_, PyDict>) -> PyResult<Option<u32>> {
+    let Some(value) = kwargs
+        .get_item("format_version")?
+        .filter(|value| !value.is_none())
+    else {
+        return Ok(None);
+    };
+    let value = if let Ok(value) = value.cast::<PyString>() {
+        value.to_string_lossy().to_string()
+    } else if let Ok(value) = value.extract::<u32>() {
+        value.to_string()
+    } else {
+        return Err(PyValueError::new_err(
+            "format_version must be 1, 2, 3, 'v1', 'v2', or 'v3'",
+        ));
+    };
+    value
+        .parse::<InvertedListFormatVersion>()
+        .map(|version| Some(version.index_version()))
+        .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
+/// Resolve the parameters of an FTS index built from keyword options alone.
+pub(crate) fn resolve_fts_params(kwargs: &Bound<'_, PyDict>) -> PyResult<InvertedIndexParams> {
+    let options = FtsIndexOptions::from_kwargs(kwargs)?;
+    options.tokenizer.validate()?;
+    let mut config = Map::new();
+    options.write_into(&mut config)?;
+    serde_json::from_value(Value::Object(config))
+        .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
+/// Resolve the parameters of an FTS index built from an `IndexConfig`.
+///
+/// Explicit keyword options override the entries of `config`. The result stays
+/// JSON, so an analyzer profile fills in only what neither of them sets, and
+/// entries unknown to this version are passed on.
+pub(crate) fn resolve_fts_config(config: &str, kwargs: &Bound<'_, PyDict>) -> PyResult<String> {
+    let mut config: Map<String, Value> = serde_json::from_str(config)
+        .map_err(|err| PyValueError::new_err(format!("invalid FTS index config: {err}")))?;
+    FtsIndexOptions::from_kwargs(kwargs)?.write_into(&mut config)?;
+    Ok(Value::Object(config).to_string())
 }
 
 /// A token produced by the full-text search query tokenizer.
@@ -261,4 +390,117 @@ pub fn tokenize(
             position: tokens.position(index),
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::ffi::CStr;
+
+    fn with_kwargs<T>(kwargs: &CStr, f: impl FnOnce(&Bound<'_, PyDict>) -> T) -> T {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = py.eval(kwargs, None, None).unwrap();
+            f(kwargs.cast::<PyDict>().unwrap())
+        })
+    }
+
+    #[test]
+    fn test_explicit_options_override_config() {
+        let config = json!({
+            "stem": true,
+            "with_position": true,
+            "max_token_length": 7,
+            "custom_stop_words": ["foo"],
+            "covering_columns": ["id"],
+            "block_size": 128,
+            "format_version": 2,
+            "unknown_option": 1,
+        });
+        let cases = [
+            // Omitted
+            (c"{}", json!({})),
+            // None leaves the config as is
+            (
+                c"{'stem': None, 'with_position': None, 'block_size': None, 'format_version': None}",
+                json!({}),
+            ),
+            // except for the two options where it is a value
+            (
+                c"{'max_token_length': None, 'custom_stop_words': None}",
+                json!({"max_token_length": null, "custom_stop_words": null}),
+            ),
+            (
+                c"{'stem': False, 'with_position': False}",
+                json!({"stem": false, "with_position": false}),
+            ),
+            (
+                c"{'custom_stop_words': [], 'covering_columns': []}",
+                json!({"custom_stop_words": [], "covering_columns": []}),
+            ),
+            (
+                c"{'format_version': 'v3', 'block_size': 256, 'document_granularity': 'ROW'}",
+                json!({"format_version": 3, "block_size": 256, "document_granularity": "row"}),
+            ),
+        ];
+        for (kwargs, overrides) in cases {
+            let mut expected = config.clone();
+            for (key, value) in overrides.as_object().unwrap() {
+                expected[key] = value.clone();
+            }
+            let resolved = with_kwargs(kwargs, |kwargs| {
+                resolve_fts_config(&config.to_string(), kwargs)
+            })
+            .unwrap();
+            let resolved: Value = serde_json::from_str(&resolved).unwrap();
+            assert_eq!(resolved, expected, "{kwargs:?}");
+        }
+    }
+
+    #[test]
+    fn test_explicit_memory_limit_replaces_its_older_name() {
+        let config = r#"{"worker_memory_limit_mb": 64}"#;
+        let resolved = with_kwargs(c"{'memory_limit': 128}", |kwargs| {
+            resolve_fts_config(config, kwargs)
+        })
+        .unwrap();
+        let params: InvertedIndexParams = serde_json::from_str(&resolved).unwrap();
+        assert_eq!(params.explicit_memory_limit_mb(), Some(128));
+    }
+
+    #[test]
+    fn test_analyzer_profile_keeps_config_values() {
+        let config = r#"{"stem": true}"#;
+        let resolved = with_kwargs(c"{'analyzer': 'code'}", |kwargs| {
+            resolve_fts_config(config, kwargs)
+        })
+        .unwrap();
+        let params: InvertedIndexParams = serde_json::from_str(&resolved).unwrap();
+        assert_eq!(params, InvertedIndexParams::code().stem(true));
+    }
+
+    // The tokenizer builder used by `tokenize` is the reference.
+    #[test]
+    fn test_params_match_tokenizer_builder() {
+        let cases = [
+            c"{}",
+            c"{'analyzer': 'code', 'split_identifiers': True, 'stem': True}",
+            c"{'base_tokenizer': 'code', 'index_operators': True}",
+            c"{'base_tokenizer': 'ngram', 'min_ngram_length': 2, 'prefix_only': True}",
+            c"{'analyzer': 'text', 'base_tokenizer': 'whitespace', 'lower_case': False}",
+            c"{'language': 'French', 'ascii_folding': False}",
+            c"{'max_token_length': None, 'custom_stop_words': None, 'stem': None}",
+            c"{'custom_stop_words': [], 'remove_stop_words': False}",
+        ];
+        for kwargs in cases {
+            with_kwargs(kwargs, |options| {
+                let expected = FtsTokenizerOptions::from_kwargs(options)
+                    .unwrap()
+                    .apply(InvertedIndexParams::default())
+                    .unwrap();
+                assert_eq!(resolve_fts_params(options).unwrap(), expected, "{kwargs:?}");
+            });
+        }
+    }
 }
