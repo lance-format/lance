@@ -29,6 +29,7 @@ import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -50,13 +51,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -438,6 +442,74 @@ class LanceScannerFullTextSearchTest {
         FullTextQuery.multiMatch(
             "hello bye", Arrays.asList("doc", "title"), null, FullTextQuery.Operator.AND);
     runFtsQuery("memory://fts_java_multimatch_and", multiMatch, 0L);
+  }
+
+  @Test
+  void testCombinedFieldsQueryBoostScalesOnlyItsClause() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full")) {
+      FullTextQuery.CombinedFieldsQuery.Builder builder =
+          FullTextQuery.CombinedFieldsQuery.builder("hello", List.of("doc", "title"))
+              .boosts(List.of(2.0f, 1.0f));
+      FullTextQuery other = FullTextQuery.match("hello", "doc");
+      Map<Integer, Float> original = scoresById(dataset, builder.build());
+      Map<Integer, Float> otherScores = scoresById(dataset, other);
+      assertEquals(4, original.size());
+      assertTrue(original.values().stream().allMatch(score -> score > 0));
+      assertTrue(otherScores.getOrDefault(2, 0.0f) > 0);
+
+      for (float factor : new float[] {3.0f, 0.5f, 0.0f}) {
+        FullTextQuery boosted = builder.queryBoost(factor).build();
+        FullTextQuery combined =
+            FullTextQuery.booleanQuery(
+                List.of(
+                    new FullTextQuery.BooleanClause(FullTextQuery.Occur.SHOULD, boosted),
+                    new FullTextQuery.BooleanClause(FullTextQuery.Occur.SHOULD, other)));
+        Map<Integer, Float> scaled = scoresById(dataset, boosted);
+        Map<Integer, Float> total = scoresById(dataset, combined);
+        assertEquals(original.keySet(), scaled.keySet());
+        assertEquals(original.keySet(), total.keySet());
+        original.forEach(
+            (id, score) -> {
+              assertEquals(score * factor, scaled.get(id), 1.0e-5f);
+              assertEquals(
+                  score * factor + otherScores.getOrDefault(id, 0.0f), total.get(id), 1.0e-5f);
+            });
+      }
+    }
+  }
+
+  private static Map<Integer, Float> scoresById(Dataset dataset, FullTextQuery query)
+      throws Exception {
+    ScanOptions scan =
+        new ScanOptions.Builder().fullTextQuery(query).columns(List.of("id", "_score")).build();
+    Map<Integer, Float> scores = new HashMap<>();
+    try (LanceScanner scanner = dataset.newScan(scan);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        IntVector ids = (IntVector) root.getVector("id");
+        Float4Vector values = (Float4Vector) root.getVector("_score");
+        for (int i = 0; i < root.getRowCount(); i++) {
+          assertNull(scores.put(ids.get(i), values.get(i)), "Duplicate hit for id " + ids.get(i));
+        }
+      }
+    }
+    return scores;
+  }
+
+  @ParameterizedTest
+  @ValueSource(floats = {-1.0f, Float.NaN, Float.POSITIVE_INFINITY})
+  void testCombinedFieldsInvalidQueryBoost(float factor) {
+    FullTextQuery query =
+        FullTextQuery.CombinedFieldsQuery.builder("hello", List.of("doc", "title"))
+            .queryBoost(factor)
+            .build();
+    IllegalArgumentException ex =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> runFtsQuery("memory://fts_java_combined_bad_query_boost", query, 0L));
+    assertTrue(ex.getMessage().contains("CombinedFieldsQuery boost"), ex.getMessage());
   }
 
   @Test

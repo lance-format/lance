@@ -234,6 +234,7 @@ pub(crate) fn build_full_text_search_query<'a>(
             }
             query = query.with_operator(operator);
 
+            query = query.try_with_boost(env.get_f32_from_method(&java_obj, "getQueryBoost")?)?;
             Ok(FtsQuery::CombinedFields(query))
         }
         "BOOST" => {

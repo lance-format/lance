@@ -18,6 +18,7 @@ import org.lance.DocumentGranularity;
 import com.google.common.base.MoreObjects;
 import org.apache.arrow.util.Preconditions;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -188,12 +189,15 @@ public abstract class FullTextQuery {
   }
 
   public static FullTextQuery combinedFields(String queryText, List<String> columns) {
-    return combinedFields(queryText, columns, null, Operator.OR);
+    return CombinedFieldsQuery.builder(queryText, columns).build();
   }
 
   public static FullTextQuery combinedFields(
       String queryText, List<String> columns, List<Float> boosts, Operator operator) {
-    return new CombinedFieldsQuery(queryText, columns, boosts, operator);
+    return CombinedFieldsQuery.builder(queryText, columns)
+        .boosts(boosts)
+        .operator(operator)
+        .build();
   }
 
   public static FullTextQuery boost(FullTextQuery positive, FullTextQuery negative) {
@@ -506,6 +510,16 @@ public abstract class FullTextQuery {
    * constraints are validated in the Rust core and surface as an {@link IllegalArgumentException}
    * from {@code Dataset.newScan}, which builds the query when the scanner is created.
    *
+   * <p>Use {@link Builder#queryBoost(float)} to scale this query's contribution to a Boolean query
+   * after BM25F scoring. The per-column weights still apply during scoring.
+   *
+   * <pre>{@code
+   * CombinedFieldsQuery query = CombinedFieldsQuery.builder("apple", List.of("title", "body"))
+   *     .boosts(List.of(2.0f, 1.0f))
+   *     .queryBoost(3.0f)
+   *     .build();
+   * }</pre>
+   *
    * <p>At least one target column needs an FTS index. Columns without an index, and rows added
    * since the last index build, are read from the data and scored together with the indexed rows.
    *
@@ -519,22 +533,64 @@ public abstract class FullTextQuery {
     private final List<String> columns;
     private final Optional<List<Float>> boosts;
     private final Operator operator;
+    private final float queryBoost;
 
-    CombinedFieldsQuery(
-        String queryText, List<String> columns, List<Float> boosts, Operator operator) {
-      Preconditions.checkArgument(
-          queryText != null && !queryText.isEmpty(), "queryText must not be null or empty");
-      Preconditions.checkArgument(
-          columns != null && !columns.isEmpty(), "columns must not be null or empty");
+    private CombinedFieldsQuery(Builder builder) {
+      this.queryText = builder.queryText;
+      this.columns = builder.columns;
+      this.boosts = Optional.ofNullable(builder.boosts);
+      this.operator = builder.operator;
+      this.queryBoost = builder.queryBoost;
+    }
 
-      this.queryText = queryText;
-      this.columns =
-          Collections.unmodifiableList(new java.util.ArrayList<>(Objects.requireNonNull(columns)));
-      this.boosts =
-          boosts == null
-              ? Optional.empty()
-              : Optional.of(Collections.unmodifiableList(new java.util.ArrayList<>(boosts)));
-      this.operator = operator == null ? Operator.OR : operator;
+    /** Starts a BM25F query with non-empty query text and target columns. */
+    public static Builder builder(String queryText, List<String> columns) {
+      return new Builder(queryText, columns);
+    }
+
+    /** Builder for a combined-fields query. */
+    public static final class Builder {
+      private final String queryText;
+      private final List<String> columns;
+      private List<Float> boosts;
+      private Operator operator = Operator.OR;
+      private float queryBoost = 1.0f;
+
+      private Builder(String queryText, List<String> columns) {
+        Preconditions.checkArgument(
+            queryText != null && !queryText.isEmpty(), "queryText must not be null or empty");
+        Preconditions.checkArgument(
+            columns != null && !columns.isEmpty(), "columns must not be null or empty");
+        this.queryText = queryText;
+        this.columns = Collections.unmodifiableList(new ArrayList<>(columns));
+      }
+
+      /** Sets one weight per column in column order. Null restores unit weights. */
+      public Builder boosts(List<Float> boosts) {
+        this.boosts = boosts == null ? null : Collections.unmodifiableList(new ArrayList<>(boosts));
+        return this;
+      }
+
+      /** Sets the operator combining query terms. Null restores the default OR. */
+      public Builder operator(Operator operator) {
+        this.operator = operator == null ? Operator.OR : operator;
+        return this;
+      }
+
+      /**
+       * Multiplies the final BM25F score by a finite, non-negative factor (default 1). Zero retains
+       * matches with zero score. Rust validates the factor at scan creation.
+       */
+      public Builder queryBoost(float queryBoost) {
+        // Match the native representation so signed zeros compare and hash equally.
+        this.queryBoost = queryBoost == 0.0f ? 0.0f : queryBoost;
+        return this;
+      }
+
+      /** Builds an immutable query. */
+      public CombinedFieldsQuery build() {
+        return new CombinedFieldsQuery(this);
+      }
     }
 
     @Override
@@ -558,12 +614,18 @@ public abstract class FullTextQuery {
       return operator;
     }
 
+    /** Returns the multiplier applied to the final BM25F score. */
+    public float getQueryBoost() {
+      return queryBoost;
+    }
+
     @Override
     public boolean equals(Object o) {
       if (this == o) return true;
       if (!(o instanceof CombinedFieldsQuery)) return false;
       CombinedFieldsQuery other = (CombinedFieldsQuery) o;
       return operator == other.operator
+          && Float.compare(queryBoost, other.queryBoost) == 0
           && Objects.equals(queryText, other.queryText)
           && Objects.equals(columns, other.columns)
           && Objects.equals(boosts, other.boosts);
@@ -571,7 +633,7 @@ public abstract class FullTextQuery {
 
     @Override
     public int hashCode() {
-      return Objects.hash(queryText, columns, operator, boosts);
+      return Objects.hash(queryText, columns, operator, boosts, queryBoost);
     }
 
     @Override
@@ -581,6 +643,7 @@ public abstract class FullTextQuery {
           .add("queryText", queryText)
           .add("columns", columns)
           .add("boosts", boosts)
+          .add("queryBoost", queryBoost)
           .add("operator", operator)
           .toString();
     }
