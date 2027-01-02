@@ -9,6 +9,7 @@ import copy
 import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, Union
+from uuid import UUID
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 
     from ..bitmap import Bitmap
     from ..dataset import LanceDataset
+    from ..lance.indices import IvfModel
 
 
 @dataclass
@@ -74,7 +76,7 @@ class IndexInformation(TypedDict):
 class VectorIndexReader:
     """
     This class allows you to initialize a reader for a specific vector index,
-    retrieve the number of partitions,
+    retrieve a segment's IVF model and the number of partitions,
     and read specific partitions of the index. The reader keeps the dataset
     version it was opened on. Open a new reader to inspect a later version.
 
@@ -124,6 +126,50 @@ class VectorIndexReader:
             self.num_partitions()
         except KeyError:
             raise ValueError(f"Index {index_name} is not vector index")
+
+    def get_ivf_model(self, segment_uuid: str | UUID) -> IvfModel:
+        """Return the IVF model of one physical segment of this index.
+
+        Segments trained independently can have different centroids even
+        when they have the same number of partitions. The segment must belong
+        to this index at the dataset version the reader was opened on.
+
+        Parameters
+        ----------
+        segment_uuid : str or uuid.UUID
+            Segment UUID from :meth:`LanceDataset.describe_indices`.
+
+        Returns
+        -------
+        lance.lance.indices.IvfModel
+            The stored model. Its ``centroids`` property contains a PyArrow
+            fixed-size list array in partition order, or ``None`` if absent.
+
+        Raises
+        ------
+        ValueError
+            If the UUID is invalid or does not identify a vector segment of
+            this index.
+        TypeError
+            If the segment UUID is neither a string nor a UUID object.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            reader = VectorIndexReader(dataset, "vector_idx")
+            index = next(
+                i for i in reader.dataset.describe_indices()
+                if i.name == reader.index_name
+            )
+            for segment in index.segments:
+                centroids = reader.get_ivf_model(segment.uuid).centroids
+        """
+        if not isinstance(segment_uuid, (str, UUID)):
+            raise TypeError("segment_uuid must be a str or uuid.UUID")
+        return self.dataset._ds.get_ivf_model(
+            self.index_name, segment_uuid=str(segment_uuid)
+        )
 
     def num_partitions(self) -> int:
         """

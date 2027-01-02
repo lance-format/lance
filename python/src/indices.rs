@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use lance::dataset::Dataset as LanceDataset;
 use lance::dataset::rowids::load_row_id_sequence;
+use lance::index::scalar::IndexDetails;
 use lance::index::vector::ivf::builder::write_vector_storage;
 use lance::index::vector::pq::build_pq_model_in_fragments;
 use lance::index::{
@@ -29,6 +30,7 @@ use lance::io::Storage;
 use lance_arrow::list::ListArrayExt;
 use lance_core::ROW_ID;
 use lance_core::datatypes::Schema;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::resources::admission::check_unscoped_index_build;
 use lance_index::scalar::inverted::DocumentGranularity;
@@ -146,20 +148,20 @@ pub(crate) fn extract_index_segments(segments: &Bound<'_, PyAny>) -> PyResult<Ve
     Ok(extracted)
 }
 
+fn parse_index_segment_id(segment: &str) -> PyResult<Uuid> {
+    Uuid::parse_str(segment).map_err(|err| {
+        PyValueError::new_err(format!("invalid index segment uuid '{segment}': {err}"))
+    })
+}
+
 pub(crate) fn parse_index_segment_ids(
     index_segments: Option<Vec<String>>,
 ) -> PyResult<Option<Vec<Uuid>>> {
     index_segments
         .map(|segments| {
             segments
-                .into_iter()
-                .map(|segment| {
-                    Uuid::parse_str(&segment).map_err(|err| {
-                        PyValueError::new_err(format!(
-                            "invalid index segment uuid '{segment}': {err}"
-                        ))
-                    })
-                })
+                .iter()
+                .map(|segment| parse_index_segment_id(segment))
                 .collect::<PyResult<Vec<_>>>()
         })
         .transpose()
@@ -184,19 +186,32 @@ impl PyIvfModel {
     }
 }
 
-/// Internal helper to fetch an IVF model for the given index name.
-async fn do_get_ivf_model(dataset: &Dataset, index_name: &str) -> PyResult<IvfModel> {
-    use lance_index::metrics::NoOpMetricsCollector;
-
-    // Load index metadata list
-    let idx_metas = dataset.ds.load_indices().await.infer_error()?; // Convert Lance error to PyErr
-
-    // Find the index by name
+async fn do_get_ivf_model(
+    dataset: &Dataset,
+    index_name: &str,
+    segment_uuid: Option<Uuid>,
+) -> PyResult<IvfModel> {
+    let idx_metas = dataset.ds.load_indices().await.infer_error()?;
+    // Name-only callers have always read the first matching segment.
     let idx_meta = idx_metas
         .iter()
-        .find(|idx| idx.name == index_name)
-        .ok_or_else(|| PyValueError::new_err(format!("Index \"{}\" not found", index_name)))?;
+        .find(|idx| idx.name == index_name && segment_uuid.is_none_or(|uuid| idx.uuid == uuid))
+        .ok_or_else(|| match segment_uuid {
+            Some(uuid) => PyValueError::new_err(format!(
+                "Segment {uuid} not found in index \"{index_name}\""
+            )),
+            None => PyValueError::new_err(format!("Index \"{index_name}\" not found")),
+        })?;
 
+    // Scalar indices such as FM can also report a partition count.
+    if let Some(uuid) = segment_uuid
+        && let Some(details) = &idx_meta.index_details
+        && !IndexDetails(details.clone()).is_vector()
+    {
+        return Err(PyValueError::new_err(format!(
+            "Segment {uuid} of index \"{index_name}\" is not a vector index segment"
+        )));
+    }
     if idx_meta.fields.is_empty() {
         return Err(PyValueError::new_err("Index has no fields"));
     }
@@ -208,20 +223,27 @@ async fn do_get_ivf_model(dataset: &Dataset, index_name: &str) -> PyResult<IvfMo
         .field_path(idx_meta.fields[0])
         .map_err(|_| PyValueError::new_err("Failed to resolve index field"))?;
 
-    // Open the vector index
     let vindex = dataset
         .ds
         .open_vector_index(&column, &idx_meta.uuid, &NoOpMetricsCollector)
         .await
         .infer_error()?;
 
-    // Clone the IVF model
     Ok(vindex.ivf_model().clone())
 }
 
-#[pyfunction]
-fn get_ivf_model(py: Python<'_>, dataset: &Dataset, index_name: &str) -> PyResult<Py<PyIvfModel>> {
-    let ivf_model = rt().block_on(Some(py), do_get_ivf_model(dataset, index_name))??;
+#[pyfunction(signature = (dataset, index_name, *, segment_uuid=None))]
+pub(crate) fn get_ivf_model(
+    py: Python<'_>,
+    dataset: &Dataset,
+    index_name: &str,
+    segment_uuid: Option<&str>,
+) -> PyResult<Py<PyIvfModel>> {
+    let segment_uuid = segment_uuid.map(parse_index_segment_id).transpose()?;
+    let ivf_model = rt().block_on(
+        Some(py),
+        do_get_ivf_model(dataset, index_name, segment_uuid),
+    )??;
     Py::new(py, PyIvfModel { inner: ivf_model })
 }
 
