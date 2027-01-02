@@ -37,6 +37,7 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.UInt8Vector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -59,6 +60,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -2049,6 +2051,86 @@ public class ScalarIndexTest {
         List<Index> committed = dataset.commitExistingIndexSegments("fts_idx", "name", segments);
         assertEquals(merge ? 1 : 2, committed.size());
       }
+    }
+  }
+
+  @Test
+  void testIndexTermStatisticsAcrossSegments() throws Exception {
+    // The global winner ranks second in both segments. Repeats in one document count once.
+    List<String> docs =
+        Arrays.asList(
+            "zebra common common",
+            "zebra common",
+            "zebra",
+            null,
+            "apple common",
+            "apple common",
+            "apple",
+            null);
+    try (RootAllocator allocator = new RootAllocator()) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      VarCharVector names = new VarCharVector("name", allocator);
+      try (VectorSchemaRoot root = VectorSchemaRoot.of(names);
+          ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        names.allocateNew();
+        for (int i = 0; i < docs.size(); i++) {
+          if (docs.get(i) == null) {
+            names.setNull(i);
+          } else {
+            names.setSafe(i, docs.get(i).getBytes(StandardCharsets.UTF_8));
+          }
+        }
+        root.setRowCount(docs.size());
+        writer.start();
+        writer.writeBatch();
+        writer.end();
+      }
+      try (ArrowStreamReader reader =
+              new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+          Dataset dataset =
+              Dataset.write()
+                  .allocator(allocator)
+                  .reader(reader)
+                  .uri("memory://")
+                  .maxRowsPerFile(4)
+                  .execute()) {
+        List<Index> segments = new ArrayList<>();
+        for (Fragment fragment : dataset.getFragments()) {
+          segments.add(dataset.createIndex(createInvertedSegmentOptions(fragment.getId())));
+        }
+        assertEquals(2, dataset.commitExistingIndexSegments("fts_idx", "name", segments).size());
+
+        List<String> terms = List.of("common", "zebra", "COMMON", "common", "missing");
+        assertTermStatistics(
+            dataset.getIndexTermStatistics("fts_idx", terms), terms, List.of(4L, 3L, 0L, 4L, 0L));
+        assertTermStatistics(
+            dataset.getIndexTopTerms("fts_idx", 1), List.of("common"), List.of(4L));
+        assertTermStatistics(
+            dataset.getIndexTopTerms("fts_idx", 10),
+            List.of("common", "apple", "zebra"),
+            List.of(4L, 3L, 3L));
+        assertTrue(dataset.getIndexTermStatistics("fts_idx", List.of()).isEmpty());
+        assertTrue(dataset.getIndexTopTerms("fts_idx", 0).isEmpty());
+        Assertions.assertThrows(
+            NullPointerException.class,
+            () -> dataset.getIndexTermStatistics("fts_idx", Arrays.asList("apple", null)));
+        Assertions.assertThrows(
+            IllegalArgumentException.class, () -> dataset.getIndexTopTerms("fts_idx", -1));
+        RuntimeException missing =
+            Assertions.assertThrows(
+                RuntimeException.class, () -> dataset.getIndexTopTerms("missing_idx", 0));
+        assertTrue(missing.getMessage().contains("missing_idx"));
+      }
+    }
+  }
+
+  private static void assertTermStatistics(
+      List<IndexTermStatistics> stats, List<String> terms, List<Long> counts) {
+    assertEquals(terms.size(), stats.size());
+    for (int i = 0; i < terms.size(); i++) {
+      assertEquals(terms.get(i), stats.get(i).getTerm());
+      assertEquals(Optional.of(counts.get(i)), stats.get(i).getDocumentFrequency());
+      assertTrue(stats.get(i).getPostingBytes().isEmpty());
     }
   }
 
