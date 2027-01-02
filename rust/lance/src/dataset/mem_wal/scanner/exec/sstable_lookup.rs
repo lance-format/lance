@@ -138,11 +138,15 @@ impl SsTablePointLookupExec {
     /// bytes, any other as a reference to its stored payload.
     pub(in crate::dataset::mem_wal::scanner) fn with_prepared_blobs(mut self) -> Result<Self> {
         let output_schema = self.schema();
-        let mut scanned = SchemaBuilder::from(output_schema.as_ref());
-        scanned.push(ROW_ADDR_FIELD.clone());
         // Narrow non-blob struct children to what this lookup projects while
         // keeping every dataset field's id and Blob v2 metadata intact.
         let projected_schema = narrow_lance_schema(self.dataset.schema(), output_schema.as_ref());
+        // Skip the `_rowaddr` read and rewrite pass when no Blob v2 column is projected.
+        if !projected_schema.fields_pre_order().any(|f| f.is_blob_v2()) {
+            return Ok(self);
+        }
+        let mut scanned = SchemaBuilder::from(output_schema.as_ref());
+        scanned.push(ROW_ADDR_FIELD.clone());
         let plan =
             BlobV2BatchRewritePlan::try_new(&projected_schema, &scanned.finish(), false, true)?;
         self.properties = Arc::new(lookup_properties(plan.output_schema().clone()));
@@ -348,8 +352,12 @@ fn narrow_lance_schema(dataset_schema: &Schema, projected: &ArrowSchema) -> Sche
         .fields()
         .iter()
         .filter_map(|proj_field| {
+            // Match top-level field names literally rather than via
+            // `Schema::field`, which parses `.` as a nested path.
             dataset_schema
-                .field(proj_field.name())
+                .fields
+                .iter()
+                .find(|field| field.name == *proj_field.name())
                 .map(|field| narrow_field(field, proj_field))
         })
         .collect();

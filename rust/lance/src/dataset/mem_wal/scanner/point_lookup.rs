@@ -48,7 +48,7 @@ use super::projection::{
     project_to_canonical, validate_projection_names, wants_row_address, wants_row_id,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
-use super::{load_prepared_blob_v2_schema, unload_blob_v2_schema};
+use super::unload_blob_v2_schema;
 use crate::dataset::mem_wal::reconcile::relabel_to;
 use crate::session::Session;
 use lance_io::storage::StorageParams;
@@ -135,6 +135,9 @@ pub struct LsmPointLookupPlanner {
     declared_schema: SchemaRef,
     /// See [`Self::with_prepared_blobs`].
     prepared_blobs: bool,
+    /// Deferred schema error if [`Self::with_identity_schema`] was called after
+    /// [`Self::with_prepared_blobs`] with a schema that cannot be prepared.
+    prepared_blobs_error: Option<String>,
     /// Source scans built so far, so tests can tell which sources a call read.
     #[cfg(test)]
     source_scans: std::sync::atomic::AtomicUsize,
@@ -190,6 +193,7 @@ impl LsmPointLookupPlanner {
             in_memory_matches_table,
             declared_schema,
             prepared_blobs: false,
+            prepared_blobs_error: None,
             #[cfg(test)]
             source_scans: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -210,6 +214,7 @@ impl LsmPointLookupPlanner {
         self.base_schema = Arc::clone(&prepared);
         self.identity_schema = prepared;
         self.prepared_blobs = true;
+        self.prepared_blobs_error = None;
         Ok(self)
     }
 
@@ -219,21 +224,33 @@ impl LsmPointLookupPlanner {
         let unloaded = Arc::new(unload_blob_v2_schema(&identity_schema));
         self.in_memory_matches_table = in_memory_matches_table(&self.collector, &unloaded);
         if self.prepared_blobs {
-            let prepared = Arc::new(
-                logical_to_prepared_blob_schema(&identity_schema)
-                    .unwrap_or_else(|_| load_prepared_blob_v2_schema(&identity_schema)),
-            );
-            if let Ok(none_target) =
-                canonical_output_schema(None, &prepared, &self.pk_columns, false)
-            {
-                self.none_target = none_target;
+            match logical_to_prepared_blob_schema(&identity_schema).and_then(|prepared| {
+                let prepared = Arc::new(prepared);
+                let none_target =
+                    canonical_output_schema(None, &prepared, &self.pk_columns, false)?;
+                Ok((prepared, none_target))
+            }) {
+                Ok((prepared, none_target)) => {
+                    self.none_target = none_target;
+                    self.base_schema = Arc::clone(&prepared);
+                    self.identity_schema = prepared;
+                    self.prepared_blobs_error = None;
+                }
+                Err(error) => {
+                    self.prepared_blobs_error = Some(error.to_string());
+                }
             }
-            self.base_schema = Arc::clone(&prepared);
-            self.identity_schema = prepared;
         } else {
             self.identity_schema = unloaded;
         }
         self
+    }
+
+    fn check_prepared_blobs_error(&self) -> Result<()> {
+        if let Some(error) = &self.prepared_blobs_error {
+            return Err(lance_core::Error::invalid_input(error.clone()));
+        }
+        Ok(())
     }
 
     /// Read the in-memory memtables at `visibility`. See
@@ -337,6 +354,7 @@ impl LsmPointLookupPlanner {
         pk_values: &[ScalarValue],
         projection: Option<&[String]>,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        self.check_prepared_blobs_error()?;
         validate_projection_names(projection, &self.base_schema, &[])?;
         if pk_values.len() != self.pk_columns.len() {
             return Err(lance_core::Error::invalid_input(format!(
@@ -468,6 +486,7 @@ impl LsmPointLookupPlanner {
         keys: &[Vec<ScalarValue>],
         projection: Option<&[String]>,
     ) -> Result<RecordBatch> {
+        self.check_prepared_blobs_error()?;
         validate_projection_names(projection, &self.base_schema, &[])?;
         let canonical =
             canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?;
@@ -538,6 +557,7 @@ impl LsmPointLookupPlanner {
         pk_values: &[ScalarValue],
         projection: Option<&[String]>,
     ) -> Result<Option<RecordBatch>> {
+        self.check_prepared_blobs_error()?;
         // Fast path: exactly one key value (which must match the single PK
         // column), the key's scalar type exactly matches the PK column's Arrow
         // type, and no system columns in the output. The length check is first
@@ -646,6 +666,7 @@ impl LsmPointLookupPlanner {
         keys: &[ScalarValue],
         projection: Option<&[String]>,
     ) -> Result<RecordBatch> {
+        self.check_prepared_blobs_error()?;
         let target = match projection {
             None => self.none_target.clone(),
             Some(_) => {
@@ -1067,7 +1088,18 @@ impl LsmPointLookupPlanner {
         let mut budgeted = false;
         let scan: Arc<dyn ExecutionPlan> = match source {
             LsmDataSource::BaseTable { .. } if self.prepared_blobs => {
-                return Err(prepared_blobs_need_pk_index("the base table"));
+                // Defer the base-table refusal to execution so a single-key
+                // coalesced lookup that hits an active memtable or SSTable
+                // succeeds without polling the base arm.
+                let err_stream = Box::pin(RecordBatchStreamAdapter::new(
+                    target.clone(),
+                    futures::stream::once(async {
+                        Err(datafusion::error::DataFusionError::from(
+                            prepared_blobs_need_pk_index("the base table"),
+                        ))
+                    }),
+                ));
+                Arc::new(OneShotExec::new(err_stream))
             }
             LsmDataSource::ActiveMemTable {
                 batch_store,
@@ -1115,20 +1147,24 @@ impl LsmPointLookupPlanner {
                     ));
                 }
                 let stored = generation.stored_columns()?;
-                let row = match probe_position(batch_store, index_store, pk_values, readable_count)?
-                {
-                    ProbePos::Found { batch_idx, row } => {
-                        let held = batch_store.get(batch_idx).ok_or_else(|| {
-                            lance_core::Error::internal("point-lookup: gather batch missing")
-                        })?;
-                        let columns = stored
-                            .fields()
-                            .iter()
-                            .map(|field| held.data.schema_ref().index_of(field.name()))
-                            .collect::<std::result::Result<Vec<_>, _>>()?;
-                        held.data.project(&columns)?.slice(row, 1)
+                // SQL `=` never matches NULL, so skip probing the memtable index.
+                let row = if pk_values.iter().any(|value| value.is_null()) {
+                    RecordBatch::new_empty(stored)
+                } else {
+                    match probe_position(batch_store, index_store, pk_values, readable_count)? {
+                        ProbePos::Found { batch_idx, row } => {
+                            let held = batch_store.get(batch_idx).ok_or_else(|| {
+                                lance_core::Error::internal("point-lookup: gather batch missing")
+                            })?;
+                            let columns = stored
+                                .fields()
+                                .iter()
+                                .map(|field| held.data.schema_ref().index_of(field.name()))
+                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            held.data.project(&columns)?.slice(row, 1)
+                        }
+                        _ => RecordBatch::new_empty(stored),
                     }
-                    _ => RecordBatch::new_empty(stored),
                 };
                 generation.reconcile(Arc::new(OneShotExec::from_batch(row)))?
             }

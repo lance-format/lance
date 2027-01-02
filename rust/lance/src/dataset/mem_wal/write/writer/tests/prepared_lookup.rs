@@ -206,6 +206,31 @@ async fn test_prepared_lookup_refuses_base_table_source() {
         refused.to_string().contains("base table"),
         "unexpected error message: {refused}"
     );
+
+    // Single-key lookups (`lookup_keep_tombstone`) must still succeed for a
+    // key held by a memtable even when the collector includes the base table,
+    // and refuse only when execution falls through to the base table.
+    let hit = planner
+        .lookup_keep_tombstone(&[k(6)], None)
+        .await
+        .unwrap()
+        .expect("memtable hit must not fail on lazy base arm");
+    assert_eq!(
+        payload(&ds, hit.column_by_name("blob").unwrap().as_struct(), 0),
+        Some(b"mem".to_vec())
+    );
+    let miss_err = planner
+        .lookup_keep_tombstone(&[k(1)], None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(miss_err, lance_core::Error::NotSupported { .. }),
+        "expected NotSupported when falling through to base table, got: {miss_err}"
+    );
+    assert!(
+        miss_err.to_string().contains("base table"),
+        "unexpected error message: {miss_err}"
+    );
 }
 
 /// A memtable and a generation older than a rename and an added column are
@@ -259,15 +284,30 @@ async fn test_prepared_lookup_reads_a_memtable_older_than_a_schema_change() {
     let found_reversed =
         lance_arrow::RecordBatchExt::sort_by_column(&found_reversed, 0, None).unwrap();
     assert_eq!(found_reversed, found);
+
+    // A NULL key on the prepared memtable plan arm must match nothing without
+    // probing the index.
+    assert!(
+        reversed
+            .lookup_keep_tombstone(&[datafusion::common::ScalarValue::Int32(None)], Some(&cols))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Projecting a single Blob v2 child out of a multi-child struct succeeds
-/// identically against an active memtable and a flushed SSTable.
+/// identically against an active memtable (both fast path and post-evolution
+/// plan arm) and a flushed SSTable.
 #[rstest::rstest]
-#[case::active_memtable(false)]
-#[case::flushed_sstable(true)]
+#[case::active_memtable(false, false)]
+#[case::active_memtable_plan_arm(false, true)]
+#[case::flushed_sstable(true, false)]
 #[tokio::test]
-async fn test_prepared_lookup_partial_struct_projection(#[case] flushed: bool) {
+async fn test_prepared_lookup_partial_struct_projection(
+    #[case] flushed: bool,
+    #[case] evolve_schema: bool,
+) {
     use crate::dataset::WriteParams;
     use crate::dataset::mem_wal::write::test_support::{BlobTestValue, create_blob_v2_batch};
     use arrow_array::{Int32Array, RecordBatchIterator};
@@ -311,6 +351,18 @@ async fn test_prepared_lookup_partial_struct_projection(#[case] flushed: bool) {
         writer.close().await.unwrap();
         writer = ds.mem_wal_writer_builder(SHARD).open().await.unwrap();
     }
+    if evolve_schema {
+        ds.add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "extra".to_string(),
+                "CAST(NULL AS INT)".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
 
     let p = planner(&ds, &dir, &writer).await;
     let cols = vec!["id".to_string(), "meta.inner".to_string()];
@@ -323,4 +375,65 @@ async fn test_prepared_lookup_partial_struct_projection(#[case] flushed: bool) {
     );
     drop(p);
     writer.close().await.unwrap();
+}
+
+/// Projecting only non-blob columns in prepared mode succeeds without
+/// rewriting blobs on a flushed SSTable or an active memtable.
+#[tokio::test]
+async fn test_prepared_lookup_non_blob_projection_on_flushed_sstable() {
+    let (_tmp, ds, dir, writer) = generation_and_memtable().await;
+    let p = planner(&ds, &dir, &writer).await;
+    let cols = vec!["id".to_string()];
+    // Key 5 lives in the flushed SSTable; key 6 lives in the active memtable.
+    for id in [5, 6] {
+        let row = p.lookup(&[k(id)], Some(&cols)).await.unwrap().unwrap();
+        assert_eq!(row.num_columns(), 1);
+        assert_eq!(
+            row.column_by_name("id")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .value(0),
+            id
+        );
+    }
+}
+
+/// Calling `with_identity_schema` after `with_prepared_blobs` with an invalid
+/// schema must not silently swallow the schema error on subsequent lookups.
+#[tokio::test]
+async fn test_prepared_lookup_surfaces_bad_identity_schema_error() {
+    use arrow_schema::{DataType, Field};
+    use lance_arrow::ARROW_EXT_NAME_KEY;
+
+    let (_tmp, ds, dir, writer) = generation_and_memtable().await;
+    let bad_identity_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("blob", DataType::Int32, true).with_metadata(std::collections::HashMap::from([
+            (ARROW_EXT_NAME_KEY.to_string(), "lance.blob.v2".to_string()),
+        ])),
+    ]));
+
+    let snapshots = ds.mem_wal_shard_snapshots().await.unwrap();
+    let memtables = writer.in_memory_memtable_refs().await.unwrap();
+    let collector = LsmDataSourceCollector::without_base_table(ds.uri().to_string(), snapshots)
+        .with_mem_wal_dir_id(&dir)
+        .with_in_memory_memtables(SHARD, memtables);
+    let planner = LsmPointLookupPlanner::new(
+        collector,
+        vec!["id".into()],
+        Arc::new(ArrowSchema::from(ds.schema())),
+    )
+    .unwrap()
+    .with_prepared_blobs()
+    .unwrap()
+    .with_identity_schema(bad_identity_schema);
+
+    let err = planner.lookup(&[k(1)], None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::Error::InvalidInput { .. } | crate::Error::Schema { .. }
+        ),
+        "expected schema/invalid-input error from bad identity schema, got {err:?}"
+    );
 }
