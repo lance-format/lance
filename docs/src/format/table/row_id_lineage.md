@@ -26,11 +26,8 @@ row_address = (fragment_id << 32) | local_row_offset
 This addressing scheme enables efficient random access: given a row address, the fragment and offset are extracted with bit operations.
 Row addresses change when data is reorganized through compaction or updates.
 
-Row address is currently the primary form of identifier used for indexing purposes.
-Secondary indices (vector indices, scalar indices, full-text search indices) reference rows by their row addresses.
-
-!!! note
-      Work to support stable row IDs in indices is in progress.
+Secondary indices (vector indices, scalar indices, full-text search indices) reference rows by their row addresses, including on tables with stable row IDs.
+See [Row Identifiers in Indices](../index/index.md#row-identifiers-in-indices).
 
 ### Row ID
 
