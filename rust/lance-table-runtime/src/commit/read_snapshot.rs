@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::transaction::ensure_same_table_uuid;
 use super::transactions::read_rebase_parent_manifest;
+use crate::manifest::{read_record_at, same_transaction_snapshot};
 use crate::refs::normalize_branch;
 use crate::{Table, TableView};
 
@@ -20,8 +21,8 @@ use crate::{Table, TableView};
 /// A version number alone does not. If a table or branch is deleted and
 /// recreated under the same name, its new history reuses the old numbers.
 ///
-/// A snapshot does not reliably detect a number that is reused within one
-/// history. That can happen if a namespace deletes the latest version.
+/// The transaction identity also distinguishes a version number reused after
+/// a namespace deletes the latest version within the same history.
 ///
 /// Take a snapshot with [`Table::read_snapshot`] and pass it to
 /// [`CommitBuilder::with_read_snapshot`](crate::CommitBuilder::with_read_snapshot).
@@ -42,6 +43,23 @@ use crate::{Table, TableView};
 pub struct ReadSnapshot {
     version: u64,
     history: History,
+    // Keep snapshot-bearing commit futures small.
+    identity: Box<VersionIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionIdentity {
+    timestamp_nanos: u128,
+    transaction: TransactionIdentity,
+}
+
+/// The sidecar name contains the transaction UUID. When sidecars are disabled,
+/// the inline record supplies it instead; a timestamp alone can be reused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum TransactionIdentity {
+    File(String),
+    Inline(String),
 }
 
 /// The version history a snapshot belongs to.
@@ -148,18 +166,28 @@ impl ReadSnapshot {
             return Err(table.view().recreated());
         }
         opened.set_manifest(Arc::new(manifest), location);
+        if self.identity.timestamp_nanos != opened.manifest().timestamp_nanos
+            || opened.view().transaction_identity().await?.as_ref()
+                != Some(&self.identity.transaction)
+        {
+            // Prefer the branch-recreation error if its UUID changed too.
+            opened.view().ensure_branch_exists().await?;
+            return Err(Error::RefConflict {
+                message: format!(
+                    "version {} of {} was replaced since the read snapshot was taken",
+                    self.version,
+                    table.uri()
+                ),
+            });
+        }
         Ok(opened)
     }
 
-    /// Check a `table` from [`Self::checkout`] again, in case it was recreated since.
-    ///
-    /// The commit itself checks a branch again, by its metadata. The main branch
-    /// has none.
-    pub(super) async fn recheck_main(&self, table: &Table) -> Result<()> {
-        if self.branch().is_none() {
-            let store = table.state.storage.clone();
-            self.checkout(table, store).await?;
-        }
+    /// Revalidate the read version after catching up or retrying. Branch metadata
+    /// alone cannot detect version reuse within the same branch history.
+    pub(super) async fn recheck(&self, table: &Table) -> Result<()> {
+        let store = table.state.storage.clone();
+        self.checkout(table, store).await?;
         Ok(())
     }
 
@@ -191,6 +219,32 @@ impl ReadSnapshot {
 }
 
 impl TableView<'_> {
+    async fn transaction_identity(&self) -> Result<Option<TransactionIdentity>> {
+        if let Some(file) = &self.manifest.transaction_file {
+            return Ok(Some(TransactionIdentity::File(file.clone())));
+        }
+        if self.manifest.transaction_section.is_none() {
+            return Ok(None);
+        }
+        // Read the inline UUID and its manifest from one response, without a
+        // version-keyed cache that could still contain the old publication.
+        let record = read_record_at(self.state, &self.state.manifest_location, |manifest, _| {
+            if !same_transaction_snapshot(self.manifest, manifest) {
+                return Err(Error::RefConflict {
+                    message: format!(
+                        "version {} of {} was replaced while reading its transaction identity",
+                        self.manifest.version, self.state.uri
+                    ),
+                });
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(record
+            .transaction
+            .map(|transaction| TransactionIdentity::Inline(transaction.uuid)))
+    }
+
     /// The UUID minted when the open branch was created.
     fn branch_uuid(&self) -> Result<Uuid> {
         // Earlier entries name the ancestors of a nested branch.
@@ -255,6 +309,15 @@ impl TableView<'_> {
         let snapshot = ReadSnapshot {
             version,
             history: self.history()?,
+            identity: Box::new(VersionIdentity {
+                timestamp_nanos: self.manifest.timestamp_nanos,
+                transaction: self.transaction_identity().await?.ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "a read snapshot of version {version} needs a transaction record to detect \
+                         a reused version number"
+                    ))
+                })?,
+            }),
         };
         if self.manifest.branch.is_some() {
             // Opening a branch reads its manifest first and its UUID second. If
@@ -273,13 +336,17 @@ impl Table {
     ///
     /// On a branch other than main, this reads the manifest and the branch
     /// metadata again, in case the branch was recreated while it was opened.
+    /// If transaction files are disabled, it also reads the inline transaction
+    /// to identify the publication independently of its version and timestamp.
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidInput`] for a detached version, and for the main branch
-    ///   of a table that has neither a table UUID nor a transaction file.
+    /// - [`Error::InvalidInput`] for a detached version, a missing transaction
+    ///   record, and for the main branch of a table that has neither a table UUID
+    ///   nor a transaction file.
     /// - [`Error::RefNotFound`] if the open branch was deleted or recreated.
     /// - [`Error::VersionNotFound`] if the open version of a branch was removed.
+    /// - [`Error::RefConflict`] if the open version was replaced.
     ///
     /// ```
     /// use std::sync::Arc;

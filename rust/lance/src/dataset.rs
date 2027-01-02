@@ -1256,14 +1256,17 @@ impl Dataset {
     ///
     /// On a branch other than main, this reads the manifest and the branch
     /// metadata again, in case the branch was recreated while it was opened.
+    /// With transaction files disabled, it also reads the inline transaction
+    /// to detect a reused version number even if its timestamp is unchanged.
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidInput`] for a detached version, and for the main branch
-    ///   of a table that has neither a table UUID (see [`Self::uuid`]) nor a
-    ///   transaction file.
+    /// - [`Error::InvalidInput`] for a detached version, a missing transaction
+    ///   record, and for the main branch of a table that has neither a table UUID
+    ///   (see [`Self::uuid`]) nor a transaction file.
     /// - [`Error::RefNotFound`] if the opened branch was deleted or recreated.
     /// - [`Error::VersionNotFound`] if the opened version of a branch was removed.
+    /// - [`Error::RefConflict`] if the opened version was replaced.
     ///
     /// ```
     /// # use std::sync::Arc;

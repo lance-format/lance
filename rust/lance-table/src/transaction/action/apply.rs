@@ -1075,7 +1075,9 @@ impl WorkingManifest {
             *current = (*current).max(field_high_water);
         }
 
-        manifest.transaction_file = transaction_file_path.map(str::to_owned);
+        manifest.transaction_file = transaction_file_path
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
         if let Some(next_row_id) = next_row_id {
             manifest.next_row_id = next_row_id;
         }

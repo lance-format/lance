@@ -28,8 +28,8 @@ import java.util.Optional;
  * CommitBuilder#readSnapshot(ReadSnapshot)}. It can be serialized and sent to the process that
  * commits.
  *
- * <p>A snapshot does not reliably detect a number that is reused within one history. That can
- * happen if a namespace deletes the latest version.
+ * <p>The transaction identity also detects a version number reused within the same history after a
+ * namespace deletes the latest version.
  */
 public final class ReadSnapshot implements Serializable {
   private static final long serialVersionUID = 1L;
