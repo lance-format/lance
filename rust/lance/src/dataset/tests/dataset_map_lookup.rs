@@ -101,6 +101,45 @@ async fn test_map_key_lookup_in_filter() {
     );
 }
 
+/// An integer literal is an Int64, which the lookup converts to the Int32 keys.
+#[tokio::test]
+async fn test_int32_map_key_lookup() {
+    let mut builder = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+    for value in [10, 20] {
+        builder.keys().append_value(1);
+        builder.values().append_value(value);
+        builder.append(true).unwrap();
+    }
+    let map = builder.finish();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "m",
+        map.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(map) as ArrayRef]).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let batch = dataset
+        .scan()
+        .project_with_transform(&[("y", "m[1]")])
+        .unwrap()
+        .filter("m[1] = 20")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(int32_column(&batch, "y"), vec![Some(20)]);
+}
+
 #[tokio::test]
 async fn test_map_key_lookup_in_delete() {
     let mut dataset = map_dataset().await;
