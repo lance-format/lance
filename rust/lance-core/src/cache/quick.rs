@@ -124,6 +124,12 @@ pub struct QuickCacheBackend {
     handoff_pause: Option<(InternalCacheKey, std::sync::Barrier, std::sync::Barrier)>,
     #[cfg(test)]
     announce_guard: Option<(AtomicBool, std::sync::Barrier)>,
+    #[cfg(test)]
+    publish_before_admission_read: Option<(InternalCacheKey, std::sync::Barrier)>,
+    #[cfg(test)]
+    priority_branch_before_admit: Option<(InternalCacheKey, std::sync::Barrier)>,
+    #[cfg(test)]
+    structural_before_exclusive_admission: Option<(InternalCacheKey, std::sync::Barrier)>,
     // A Quick placeholder and its priority handoff serialize on the same key.
     publications: [Mutex<()>; 64],
     cache: shared::Stores,
@@ -132,6 +138,11 @@ pub struct QuickCacheBackend {
     generation: AtomicU64,
     invalidation_epoch: AtomicU64,
     priority_active: AtomicBool,
+    /// Set only after `migrate_cache_to_priority_locked` has finished
+    /// `self.cache.set_capacity(0)`, so structural publishers serialize behind
+    /// `self.admission.write()` until Quick storage is completely drained while
+    /// untagged writers still observe `priority_active == true` throughout migration.
+    priority_drained: AtomicBool,
     priority: Mutex<PriorityEntries<QuickEntry>>,
     // Scoped admission must reserve and insert without ordinary writes intervening.
     admission: RwLock<()>,
@@ -306,6 +317,12 @@ impl QuickCacheBackend {
             handoff_pause: None,
             #[cfg(test)]
             announce_guard: None,
+            #[cfg(test)]
+            publish_before_admission_read: None,
+            #[cfg(test)]
+            priority_branch_before_admit: None,
+            #[cfg(test)]
+            structural_before_exclusive_admission: None,
             publications: std::array::from_fn(|_| Mutex::new(())),
             cache,
             capacity: AtomicUsize::new(capacity),
@@ -313,6 +330,7 @@ impl QuickCacheBackend {
             generation: AtomicU64::new(0),
             invalidation_epoch: AtomicU64::new(0),
             priority_active: AtomicBool::new(false),
+            priority_drained: AtomicBool::new(false),
             priority: Mutex::new(PriorityEntries::default()),
             admission: RwLock::new(()),
             index_files: Mutex::default(),
@@ -362,6 +380,91 @@ impl QuickCacheBackend {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    fn is_structural_type(type_name: Option<&str>) -> bool {
+        matches!(type_name, Some("IvfIndexState" | "IvfRqResidentColumns"))
+    }
+
+    fn effective_priority(priority: u8, type_name: Option<&str>) -> u8 {
+        if priority != 0 {
+            return priority;
+        }
+        if Self::is_structural_type(type_name) {
+            // Per-segment structural index state and resident columns are
+            // shared across every query on a segment; evicting one drops the
+            // pinned live handle and triggers a full-segment reload (~14k GETs
+            // on auxiliary.idx). Keep them strictly ahead of disposable
+            // per-partition planes (3..=1) while preserving strict byte caps.
+            4
+        } else {
+            3
+        }
+    }
+
+    fn migrate_cache_to_priority_locked(
+        &self,
+        entries: &mut PriorityEntries<QuickEntry>,
+        capacity: usize,
+        dropped: &mut Vec<QuickEntry>,
+        resized: &mut Vec<QuickEntry>,
+    ) {
+        // Flip `priority_active` immediately so concurrent untagged writers
+        // hand off to `self.priority` instead of publishing into `self.cache`
+        // right before it is shrunk. Keep `priority_drained` false until
+        // `self.cache.set_capacity(0)` finishes so concurrent structural
+        // publishers still serialize behind `self.admission.write()`.
+        if !self.priority_active.swap(true, Ordering::AcqRel) {
+            // Metadata and existing entries compete with signs, ahead of ex planes.
+            // Reserving the whole budget for planes would otherwise evict the IVF model.
+            let existing: Vec<_> = self.cache.iter().collect();
+            #[cfg(test)]
+            if let Some((snapshotted, resume)) = &self.priority_snapshot_pause {
+                snapshotted.wait();
+                resume.wait();
+            }
+            for (key, value) in existing {
+                // A concurrent eviction and reload may have replaced this
+                // snapshot with a new value or single-flight placeholder.
+                if self
+                    .cache
+                    .remove_if(&key, |current| current.submission_id == value.submission_id)
+                    .is_none()
+                {
+                    resized.push(value);
+                    continue;
+                }
+                let size = key_footprint(&key).saturating_add(value.size_bytes);
+                let effective = Self::effective_priority(0, value.type_name);
+                dropped.extend(entries.insert(key, value, size, effective, capacity));
+            }
+            // Evict resident values without invalidating single-flight
+            // placeholders: their loaders still belong to this generation.
+            self.cache.set_capacity(0, resized);
+            self.priority_drained.store(true, Ordering::Release);
+        }
+    }
+
+    fn activate_priority_exclusive(
+        &self,
+        generation: u64,
+        displaced: &mut Vec<QuickEntry>,
+        resized: &mut Vec<QuickEntry>,
+    ) {
+        let dropped = {
+            let mut entries = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let capacity = self.capacity.load(Ordering::Acquire);
+            let mut dropped = Vec::new();
+            self.migrate_cache_to_priority_locked(&mut entries, capacity, &mut dropped, resized);
+            dropped
+        };
+        if !dropped.is_empty() {
+            self.record_explicit_removals(&dropped);
+            displaced.extend(dropped);
+        }
+    }
+
     fn admit_priority(
         &self,
         key: InternalCacheKey,
@@ -388,43 +491,19 @@ impl QuickCacheBackend {
             };
             let capacity = self.capacity.load(Ordering::Acquire);
             let mut dropped = Vec::new();
-            if !self.priority_active.swap(true, Ordering::AcqRel) {
-                // Metadata and existing entries compete with signs, ahead of ex planes.
-                // Reserving the whole budget for planes would otherwise evict the IVF model.
-                let existing: Vec<_> = self.cache.iter().collect();
-                #[cfg(test)]
-                if let Some((snapshotted, resume)) = &self.priority_snapshot_pause {
-                    snapshotted.wait();
-                    resume.wait();
-                }
-                for (key, value) in existing {
-                    // A concurrent eviction and reload may have replaced this
-                    // snapshot with a new value or single-flight placeholder.
-                    if self
-                        .cache
-                        .remove_if(&key, |current| current.submission_id == value.submission_id)
-                        .is_none()
-                    {
-                        resized.push(value);
-                        continue;
-                    }
-                    let size = key_footprint(&key).saturating_add(value.size_bytes);
-                    dropped.extend(entries.insert(key, value, size, 3, capacity));
-                }
-                // Evict resident values without invalidating single-flight
-                // placeholders: their loaders still belong to this generation.
-                self.cache.set_capacity(0, &mut resized);
-            }
-            // Replacements are explicit writes, not size removals.
-            let replaced = entries.remove(&key);
-            let size = key_footprint(&key).saturating_add(item.size_bytes);
-            dropped.extend(entries.insert(
-                key,
-                item,
-                size,
-                if priority == 0 { 3 } else { priority },
+            self.migrate_cache_to_priority_locked(
+                &mut entries,
                 capacity,
-            ));
+                &mut dropped,
+                &mut resized,
+            );
+            // Replacements are explicit writes, not size removals; `replace_insert`
+            // keeps replacement accounting separate while preserving protection and
+            // ghost-promotion state across reloads.
+            let size = key_footprint(&key).saturating_add(item.size_bytes);
+            let effective = Self::effective_priority(priority, item.type_name);
+            let (replaced, evicted) = entries.replace_insert(key, item, size, effective, capacity);
+            dropped.extend(evicted);
             (dropped, replaced, previous, capacity > 0 && size > capacity)
         };
         if !dropped.is_empty() {
@@ -523,19 +602,62 @@ impl QuickCacheBackend {
         invalidation_epoch: u64,
         guard: Option<shared::LoadGuard<'_>>,
     ) {
+        let is_structural = Self::is_structural_type(item.type_name);
+        let effective_priority = if is_structural {
+            priority.max(4)
+        } else {
+            priority
+        };
         let guarded = guard.is_some();
         let submission_id = item.submission_id;
+        let mut displaced = Vec::new();
+        let mut resized = Vec::new();
+        // Structural entries (`IvfIndexState`, `IvfRqResidentColumns`) activate
+        // priority mode under exclusive `admission` locking on publish so they
+        // never sit evictable in `self.cache`, while untagged priority handoffs
+        // keep their original admission path. Gate only on `generation` (never
+        // `invalidation_epoch`) so unrelated key invalidations cannot bypass
+        // activation.
+        if is_structural
+            && !self.priority_drained.load(Ordering::Acquire)
+            && self.generation.load(Ordering::Acquire) == generation
+        {
+            #[cfg(test)]
+            if let Some((target, ready)) = &self.structural_before_exclusive_admission
+                && key == target
+            {
+                ready.wait();
+            }
+            let _exclusive = self.admission.write().unwrap_or_else(|e| e.into_inner());
+            if !self.priority_drained.load(Ordering::Acquire)
+                && self.generation.load(Ordering::Acquire) == generation
+            {
+                self.activate_priority_exclusive(generation, &mut displaced, &mut resized);
+            }
+        }
+        #[cfg(test)]
+        if let Some((target, ready)) = &self.publish_before_admission_read
+            && key == target
+        {
+            ready.wait();
+        }
         let wakes = publication::WakeBatch::begin();
         let admission = self.admission.read().unwrap_or_else(|e| e.into_inner());
         let lock = self.publication(key);
-        let mut displaced = Vec::new();
-        let mut resized = Vec::new();
         let mut removals = None;
         let mut priority_handoff = false;
         let mut rejected_as_oversized = false;
-        if !guarded && (priority > 0 || self.priority_active.load(Ordering::Acquire)) {
-            (displaced, rejected_as_oversized) =
-                self.admit_priority(*key, item.clone(), priority, generation, false);
+        if !guarded && (effective_priority > 0 || self.priority_active.load(Ordering::Acquire)) {
+            #[cfg(test)]
+            if let Some((target, ready)) = &self.priority_branch_before_admit
+                && key == target
+            {
+                ready.wait();
+            }
+            let (admitted_displaced, oversized) =
+                self.admit_priority(*key, item.clone(), effective_priority, generation, false);
+            displaced.extend(admitted_displaced);
+            rejected_as_oversized = oversized;
         } else {
             let stale_guard = guarded
                 && (self.generation.load(Ordering::Acquire) != generation
@@ -553,10 +675,17 @@ impl QuickCacheBackend {
                         ready.wait();
                         resume.wait();
                     }
-                    if priority > 0 || self.priority_active.load(Ordering::Acquire) {
+                    if effective_priority > 0 || self.priority_active.load(Ordering::Acquire) {
                         priority_handoff = true;
-                        (displaced, rejected_as_oversized) =
-                            self.admit_priority(*key, item.clone(), priority, generation, guarded);
+                        let (admitted_displaced, oversized) = self.admit_priority(
+                            *key,
+                            item.clone(),
+                            effective_priority,
+                            generation,
+                            guarded,
+                        );
+                        displaced.extend(admitted_displaced);
+                        rejected_as_oversized = oversized;
                     }
                     // A synthetic rejection from shared admission has no displaced values.
                     if !priority_handoff || !summary.retained.is_empty() {
@@ -891,7 +1020,11 @@ impl CacheBackend for QuickCacheBackend {
             return Ok(resident.entry);
         }
 
-        let memory_priority = codec.map(|codec| codec.memory_priority()).unwrap_or(0);
+        let is_structural = Self::is_structural_type(context.type_name());
+        let memory_priority = {
+            let base = codec.map(|codec| codec.memory_priority()).unwrap_or(0);
+            if is_structural { base.max(4) } else { base }
+        };
         let priority_active = self.priority_active.load(Ordering::Acquire);
         let use_priority = priority_active || memory_priority > 0;
         let capacity = self.capacity.load(Ordering::Acquire) as u64;
@@ -1075,6 +1208,7 @@ impl CacheBackend for QuickCacheBackend {
             self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
             self.cache
                 .set_capacity(self.capacity.load(Ordering::Acquire) as u64, &mut resized);
+            self.priority_drained.store(false, Ordering::Release);
             self.priority_active.store(false, Ordering::Release);
             dropped
         };
@@ -1800,6 +1934,373 @@ mod tests {
         assert_eq!(cache.capacity_bytes(), Some(160));
         cache.insert(&key(0), Arc::new(0u64), 32, None).await;
         assert!(cache.get_resident(&key(0)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn structural_ivf_entries_survive_sign_plane_pressure() {
+        // Capacity holds 3 entries of weight 48 (16-byte key + 32-byte payload).
+        let cache = QuickCacheBackend::with_shard_policy(144, QuickCacheShardPolicy::Single);
+        let key = |id| InternalCacheKey::from_bytes([id; 16]);
+        let plane_codec = CacheCodec::new("test.plane", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(3);
+        let state_ctx = CacheOperationContext::new("IvfIndexState", CacheLoadOrigin::Demand);
+        let resident_ctx =
+            CacheOperationContext::new("IvfRqResidentColumns", CacheLoadOrigin::Demand);
+
+        // Insert structural entries before priority activation so both the
+        // migration path and direct priority admission are covered.
+        cache
+            .insert_with_context(&key(1), Arc::new(1u64), 32, None, state_ctx)
+            .await;
+        cache
+            .insert_with_context(&key(2), Arc::new(2u64), 32, None, resident_ctx)
+            .await;
+
+        // Stream multiple priority-3 sign planes exceeding capacity. Structural
+        // entries must survive while older sign planes are evicted instead.
+        for id in 10..=14 {
+            cache
+                .insert(&key(id), Arc::new(u64::from(id)), 32, Some(plane_codec))
+                .await;
+        }
+        assert!(cache.get_resident(&key(1)).await.is_some());
+        assert!(cache.get_resident(&key(2)).await.is_some());
+        assert!(cache.get_resident(&key(14)).await.is_some());
+        assert!(cache.get_resident(&key(10)).await.is_none());
+        assert!(cache.size_bytes().await <= 144);
+
+        // Structural entries still respect strict capacity when they compete
+        // with newer structural entries.
+        cache
+            .insert_with_context(&key(3), Arc::new(3u64), 32, None, resident_ctx)
+            .await;
+        cache
+            .insert_with_context(&key(4), Arc::new(4u64), 32, None, resident_ctx)
+            .await;
+        assert!(cache.size_bytes().await <= 144);
+        assert!(cache.get_resident(&key(14)).await.is_none());
+        assert!(cache.get_resident(&key(4)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn first_guarded_sign_plane_load_preserves_structural_donor_under_pressure() {
+        // 1,024-byte shared cache with a 496-byte (16 + 480) structural donor and
+        // an incoming 916-byte (16 + 900) guarded priority-3 sign plane: together
+        // they exceed capacity, so the first guarded transition must migrate the
+        // structural donor at priority 4 before admitting the plane rather than
+        // letting Quick evict the donor and drop its live handle.
+        let cache = QuickCacheBackend::build(1024, 4, true);
+        let donor_key = InternalCacheKey::from_bytes([1; 16]);
+        let plane_key = InternalCacheKey::from_bytes([2; 16]);
+        let fitting_plane_key = InternalCacheKey::from_bytes([3; 16]);
+        let plane_codec = CacheCodec::new("test.plane", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(3);
+        let state_ctx = CacheOperationContext::new("IvfIndexState", CacheLoadOrigin::Demand);
+
+        let donor = Arc::new(42u64);
+        let donor_weak = Arc::downgrade(&donor);
+        cache
+            .insert_with_context(&donor_key, donor, 480, None, state_ctx)
+            .await;
+
+        let (_loaded, hit) = cache
+            .get_or_insert(
+                &plane_key,
+                Box::pin(async { Ok((Arc::new(7u64) as CacheEntry, 900)) }),
+                Some(plane_codec),
+            )
+            .await
+            .unwrap();
+        assert!(!hit);
+        assert!(
+            donor_weak.upgrade().is_some(),
+            "first guarded sign-plane load must not drop the structural donor's live handle"
+        );
+        assert!(cache.get_resident(&donor_key).await.is_some());
+        assert!(cache.size_bytes().await <= 1024);
+
+        // A fitting priority-3 sign plane still caches alongside the structural donor.
+        let (_loaded, hit) = cache
+            .get_or_insert(
+                &fitting_plane_key,
+                Box::pin(async { Ok((Arc::new(8u64) as CacheEntry, 400)) }),
+                Some(plane_codec),
+            )
+            .await
+            .unwrap();
+        assert!(!hit);
+        assert!(cache.get_resident(&donor_key).await.is_some());
+        assert!(cache.get_resident(&fitting_plane_key).await.is_some());
+        assert!(cache.size_bytes().await <= 1024);
+    }
+
+    #[test]
+    fn concurrent_guarded_sign_plane_loaders_preserve_structural_donor_under_pressure() {
+        // A guarded priority-3 sign-plane loader finishing concurrently with
+        // first guarded structural (`IvfIndexState`) publication in a
+        // 1,024-byte shared cache, while an unrelated key invalidation bumps
+        // `invalidation_epoch` DURING the guarded structural load before its
+        // first publication: the structural entry must still activate priority
+        // mode exclusively on publish and never sit evictable in `self.cache`.
+        let mut cache = QuickCacheBackend::build(1024, 4, true);
+        let donor_key = InternalCacheKey::from_bytes([1; 16]);
+        let plane_b = InternalCacheKey::from_bytes([3; 16]);
+        let unrelated_key = InternalCacheKey::from_bytes([4; 16]);
+        cache.priority_snapshot_pause =
+            Some((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
+        cache.publish_before_admission_read = Some((plane_b, std::sync::Barrier::new(2)));
+        let plane_codec = CacheCodec::new("test.plane", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(3);
+        let state_ctx = CacheOperationContext::new("IvfIndexState", CacheLoadOrigin::Demand);
+
+        let donor = Arc::new(42u64);
+        let donor_weak = Arc::downgrade(&donor);
+
+        let b_in_loader = std::sync::Barrier::new(2);
+        let b_release = std::sync::Barrier::new(2);
+        let donor_in_loader = std::sync::Barrier::new(2);
+        let donor_release = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            // Start Loader B first while `priority_active == false` so it holds
+            // its singleflight guard before structural publication activates
+            // priority mode.
+            let loader_b = scope.spawn(|| {
+                futures::executor::block_on(cache.get_or_insert(
+                    &plane_b,
+                    Box::pin(async {
+                        b_in_loader.wait();
+                        b_release.wait();
+                        Ok((Arc::new(8u64) as CacheEntry, 900))
+                    }),
+                    Some(plane_codec),
+                ))
+                .unwrap()
+            });
+            b_in_loader.wait();
+
+            // Start a guarded structural load and bump `invalidation_epoch` via
+            // an unrelated key invalidation BEFORE its first publication.
+            let publish_donor = scope.spawn(|| {
+                futures::executor::block_on(cache.get_or_insert_with_context(
+                    &donor_key,
+                    Box::pin(async {
+                        donor_in_loader.wait();
+                        donor_release.wait();
+                        Ok((donor as CacheEntry, 480))
+                    }),
+                    None,
+                    state_ctx,
+                ))
+                .unwrap()
+            });
+            donor_in_loader.wait();
+            futures::executor::block_on(cache.invalidate(&unrelated_key));
+            donor_release.wait();
+
+            let (snapshotted, resume) = cache.priority_snapshot_pause.as_ref().unwrap();
+            // Structural publication must STILL enter exclusive activation
+            // despite the mid-load `invalidation_epoch` bump.
+            snapshotted.wait();
+
+            // Release Loader B into `publish`: it reaches `admission.read()`
+            // and must wait behind structural activation rather than admitting
+            // into a non-zero Quick store.
+            b_release.wait();
+            let (_, b_at_admission) = cache.publish_before_admission_read.as_ref().unwrap();
+            b_at_admission.wait();
+
+            resume.wait();
+            let _ = publish_donor.join().unwrap();
+            let _ = loader_b.join().unwrap();
+        });
+
+        assert!(
+            donor_weak.upgrade().is_some(),
+            "structural donor handle must remain pinned after concurrent guarded loads"
+        );
+        assert!(futures::executor::block_on(cache.get_resident(&donor_key)).is_some());
+        assert!(futures::executor::block_on(cache.size_bytes()) <= 1024);
+    }
+
+    #[test]
+    fn structural_publish_waits_for_inflight_sign_plane_migration() {
+        // Opposite ordering: a guarded priority-3 sign-plane publisher enters
+        // `migrate_cache_to_priority_locked` first and pauses before shrinking
+        // `self.cache` to 0. Because `priority_drained` stays `false` until
+        // `set_capacity(0)` finishes, a concurrent guarded structural publisher
+        // that already passed `get_entry` must take the exclusive-activation
+        // wait path (`admission.write()`) instead of admitting into the
+        // still-evictable Quick store.
+        let mut cache = QuickCacheBackend::build(1024, 4, true);
+        let donor_key = InternalCacheKey::from_bytes([11; 16]);
+        let plane_key = InternalCacheKey::from_bytes([12; 16]);
+        cache.priority_snapshot_pause =
+            Some((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
+        cache.structural_before_exclusive_admission = Some((donor_key, std::sync::Barrier::new(2)));
+        let plane_codec = CacheCodec::new("test.plane", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(3);
+        let state_ctx = CacheOperationContext::new("IvfIndexState", CacheLoadOrigin::Demand);
+
+        let donor = Arc::new(99u64);
+        let donor_weak = Arc::downgrade(&donor);
+        let donor_in_loader = std::sync::Barrier::new(2);
+        let donor_release = std::sync::Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            // Start the structural donor loader before migration begins so it
+            // clears `get_entry` while `priority_active == false` and pauses
+            // inside its loader without holding any cache locks.
+            let donor_loader = scope.spawn(|| {
+                futures::executor::block_on(cache.get_or_insert_with_context(
+                    &donor_key,
+                    Box::pin(async {
+                        donor_in_loader.wait();
+                        donor_release.wait();
+                        Ok((donor as CacheEntry, 480))
+                    }),
+                    None,
+                    state_ctx,
+                ))
+                .unwrap()
+            });
+            donor_in_loader.wait();
+
+            let plane_loader = scope.spawn(|| {
+                futures::executor::block_on(cache.get_or_insert(
+                    &plane_key,
+                    Box::pin(async { Ok((Arc::new(7u64) as CacheEntry, 900)) }),
+                    Some(plane_codec),
+                ))
+                .unwrap()
+            });
+            let (snapshotted, resume) = cache.priority_snapshot_pause.as_ref().unwrap();
+            // Sign-plane publisher is inside `migrate_cache_to_priority_locked`
+            // holding `admission.read()` and `priority`, before `set_capacity(0)`.
+            snapshotted.wait();
+
+            // Release the structural donor into `publish_entry` while migration
+            // is paused with `priority_drained == false`.
+            donor_release.wait();
+            // Deterministic proof that structural publish saw `priority_drained == false`
+            // and entered the `admission.write()` serialization path while the
+            // sign-plane migration was still in progress.
+            let (_, donor_at_exclusive) = cache
+                .structural_before_exclusive_admission
+                .as_ref()
+                .unwrap();
+            donor_at_exclusive.wait();
+
+            resume.wait();
+            let _ = plane_loader.join().unwrap();
+            let _ = donor_loader.join().unwrap();
+        });
+
+        assert!(
+            donor_weak.upgrade().is_some(),
+            "structural donor must survive sign-plane-first migration without entering evictable Quick storage"
+        );
+        assert!(futures::executor::block_on(cache.get_resident(&donor_key)).is_some());
+        assert!(futures::executor::block_on(cache.size_bytes()) <= 1024);
+    }
+
+    #[tokio::test]
+    async fn structural_prewarm_pins_in_priority_storage_against_sign_plane_load() {
+        let cache = QuickCacheBackend::build(1024, 4, true);
+        let donor_key = InternalCacheKey::from_bytes([21; 16]);
+        let plane_key = InternalCacheKey::from_bytes([22; 16]);
+        let plane_codec = CacheCodec::new("test.plane", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(3);
+        let state_ctx = CacheOperationContext::new("IvfIndexState", CacheLoadOrigin::Warm);
+        let policy = CachePrewarmPolicy {
+            collection: InternalCacheKey::from_bytes([23; 16]),
+            reclaim_before: None,
+            protected_segments: Default::default(),
+        };
+
+        let donor = Arc::new(123u64);
+        let donor_weak = Arc::downgrade(&donor);
+        cache
+            .admit_prewarm(
+                &donor_key,
+                donor as CacheEntry,
+                480,
+                None,
+                state_ctx,
+                &policy,
+            )
+            .await
+            .expect("structural prewarm must admit into priority storage");
+
+        let _ = cache
+            .get_or_insert(
+                &plane_key,
+                Box::pin(async { Ok((Arc::new(9u64) as CacheEntry, 900)) }),
+                Some(plane_codec),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            donor_weak.upgrade().is_some(),
+            "prewarmed structural donor must stay pinned in priority storage"
+        );
+        assert!(cache.get_resident(&donor_key).await.is_some());
+        assert!(cache.size_bytes().await <= 1024);
+    }
+
+    #[test]
+    fn untagged_insert_during_migration_does_not_leave_stale_value() {
+        let mut cache = QuickCacheBackend::build(2048, 4, true);
+        let k = InternalCacheKey::from_bytes([31; 16]);
+        let plane_key = InternalCacheKey::from_bytes([32; 16]);
+        futures::executor::block_on(cache.insert(&k, Arc::new(100u64) as CacheEntry, 64, None));
+
+        cache.priority_snapshot_pause =
+            Some((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
+        cache.priority_branch_before_admit = Some((k, std::sync::Barrier::new(2)));
+        let plane_codec = CacheCodec::new("test.plane", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(3);
+
+        std::thread::scope(|scope| {
+            let plane_loader = scope.spawn(|| {
+                futures::executor::block_on(cache.get_or_insert(
+                    &plane_key,
+                    Box::pin(async { Ok((Arc::new(7u64) as CacheEntry, 128)) }),
+                    Some(plane_codec),
+                ))
+                .unwrap()
+            });
+            let (snapshotted, resume) = cache.priority_snapshot_pause.as_ref().unwrap();
+            // Migration has snapshotted `(k, 100u64)` and flipped `priority_active`
+            // to `true`, while `priority_drained` is still `false` before `set_capacity(0)`.
+            snapshotted.wait();
+
+            let updater = scope.spawn(|| {
+                futures::executor::block_on(cache.insert(
+                    &k,
+                    Arc::new(200u64) as CacheEntry,
+                    64,
+                    None,
+                ));
+            });
+            // Synchronize after the untagged routing decision and before
+            // `admit_priority` acquires `self.priority`, proving `updater`
+            // observed `priority_active == true` while migration was still paused.
+            let (_, k_at_priority_branch) = cache.priority_branch_before_admit.as_ref().unwrap();
+            k_at_priority_branch.wait();
+
+            resume.wait();
+            let _ = plane_loader.join().unwrap();
+            updater.join().unwrap();
+        });
+
+        let resident = futures::executor::block_on(cache.get_resident(&k))
+            .expect("updated entry must remain resident after migration");
+        assert_eq!(
+            resident.downcast_ref::<u64>().copied(),
+            Some(200u64),
+            "concurrent untagged insert during migration must overwrite old migrated value"
+        );
     }
 
     /// Fill a single-shard cache so that `victim` is its only cold entry,
@@ -2943,5 +3444,146 @@ mod tests {
             transition.join().unwrap();
         });
         assert!(futures::executor::block_on(backend.size_bytes()) <= 4096);
+    }
+
+    fn scan_test_key(id: u64) -> InternalCacheKey {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&id.to_le_bytes());
+        InternalCacheKey::from_bytes(bytes)
+    }
+
+    #[tokio::test]
+    async fn structural_pinning_preserves_scan_resistance_for_hot_non_structural_entries() {
+        let entry_payload = 64;
+        let entry_weight = key_footprint(&scan_test_key(0)) + entry_payload; // 80 B
+        let capacity = 10 * entry_weight; // 800 B
+        let cache = QuickCacheBackend::with_capacity(capacity);
+        let state_ctx = CacheOperationContext::new("IvfIndexState", CacheLoadOrigin::Demand);
+        let resident_ctx =
+            CacheOperationContext::new("IvfRqResidentColumns", CacheLoadOrigin::Demand);
+        let pq_ctx = CacheOperationContext::new("IVFPQPartitionData", CacheLoadOrigin::Demand);
+        let codes_ctx = CacheOperationContext::new("IVFPartitionCodes", CacheLoadOrigin::Demand);
+
+        // Pin structural entries at priority 4 (2 * 80 = 160 B), leaving 640 B
+        // for priority 3 (protected cap = 512 B, probation = 128 B).
+        let ivf_state = scan_test_key(1);
+        let rq_cols = scan_test_key(2);
+        cache
+            .insert_with_context(&ivf_state, Arc::new(1u64), entry_payload, None, state_ctx)
+            .await;
+        cache
+            .insert_with_context(&rq_cols, Arc::new(2u64), entry_payload, None, resident_ctx)
+            .await;
+
+        // Warm 3 hot metadata/PQ entries at priority 3 (240 B <= 512 B protected cap).
+        let hot_keys = [scan_test_key(10), scan_test_key(11), scan_test_key(12)];
+        for (idx, hk) in hot_keys.iter().enumerate() {
+            cache
+                .insert_with_context(
+                    hk,
+                    Arc::new(100u64 + idx as u64),
+                    entry_payload,
+                    None,
+                    pq_ctx,
+                )
+                .await;
+            assert!(cache.get_resident(hk).await.is_some());
+        }
+
+        // Stream 4x cache capacity of one-shot IVFPartitionCodes scan entries.
+        for scan_id in 1000..1040 {
+            cache
+                .insert_with_context(
+                    &scan_test_key(scan_id),
+                    Arc::new(scan_id),
+                    entry_payload,
+                    None,
+                    codes_ctx,
+                )
+                .await;
+            assert!(cache.size_bytes().await <= capacity);
+        }
+
+        assert!(cache.peek_resident(&ivf_state).await);
+        assert!(cache.peek_resident(&rq_cols).await);
+        for hk in &hot_keys {
+            assert!(
+                cache.peek_resident(hk).await,
+                "hot non-structural entry must survive one-shot scan under structural pinning"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn priority_admission_promotes_ghost_without_intervening_hit() {
+        let entry_payload = 64;
+        let entry_weight = key_footprint(&scan_test_key(0)) + entry_payload; // 80 B
+        let capacity = 6 * entry_weight; // 480 B
+        let cache = QuickCacheBackend::with_capacity(capacity);
+        let state_ctx = CacheOperationContext::new("IvfIndexState", CacheLoadOrigin::Demand);
+        let pq_ctx = CacheOperationContext::new("IVFPQPartitionData", CacheLoadOrigin::Demand);
+        let codes_ctx = CacheOperationContext::new("IVFPartitionCodes", CacheLoadOrigin::Demand);
+
+        // Activate priority mode via structural entry (80 B), leaving 400 B for
+        // priority 3 (protected cap = 320 B, probation = 80 B).
+        let ivf_state = scan_test_key(1);
+        cache
+            .insert_with_context(&ivf_state, Arc::new(1u64), entry_payload, None, state_ctx)
+            .await;
+
+        // Insert a PQ entry without touching it via `get`, then evict it with a scan burst.
+        let pq = scan_test_key(10);
+        cache
+            .insert_with_context(&pq, Arc::new(10u64), entry_payload, None, pq_ctx)
+            .await;
+        for scan_id in 100..112 {
+            cache
+                .insert_with_context(
+                    &scan_test_key(scan_id),
+                    Arc::new(scan_id),
+                    entry_payload,
+                    None,
+                    codes_ctx,
+                )
+                .await;
+        }
+        assert!(!cache.peek_resident(&pq).await);
+
+        // Reload `pq` via normal QuickCache admission WITHOUT any intervening `get()`:
+        // `admit_priority` uses `replace_insert`, so the ghost hit promotes `pq`
+        // directly to Protected.
+        cache
+            .insert_with_context(&pq, Arc::new(11u64), entry_payload, None, pq_ctx)
+            .await;
+        assert!(cache.peek_resident(&pq).await);
+
+        // Stream another 4x scan burst with zero `get()` calls on `pq`: `pq` must survive.
+        for scan_id in 200..224 {
+            cache
+                .insert_with_context(
+                    &scan_test_key(scan_id),
+                    Arc::new(scan_id),
+                    entry_payload,
+                    None,
+                    codes_ctx,
+                )
+                .await;
+        }
+        assert!(cache.peek_resident(&ivf_state).await);
+        assert!(
+            cache.peek_resident(&pq).await,
+            "reloaded PQ entry must be ghost-promoted through QuickCacheBackend::admit_priority"
+        );
+
+        // Explicit replacement of a resident entry must not be counted as a size removal.
+        let before_removals = cache.diagnostics().size_removals.unwrap();
+        cache
+            .insert_with_context(&pq, Arc::new(12u64), entry_payload, None, pq_ctx)
+            .await;
+        assert_eq!(
+            cache.diagnostics().size_removals.unwrap(),
+            before_removals,
+            "explicit replacement must not increment size_removals"
+        );
     }
 }
