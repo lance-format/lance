@@ -826,12 +826,79 @@ def test_compact_files_reclaims_dead_columns(tmp_path: Path):
     assert lance.dataset(uri).to_table() == expected
 
 
+def test_compact_files_reclaim_honors_min_dead_bytes_ratio(tmp_path: Path):
+    dataset = _backfilled(tmp_path)
+    dataset.drop_columns(["b"])
+    stats = dataset.stats.column_layout_stats()
+    # `b` is tombstoned in the file that also holds `a`; `c` and `d` stay live.
+    # The slot ratio is one of four; the threshold below measures the file's
+    # bytes, where `b` is about half of its file.
+    assert [s["dead_slot_ratio"] for s in stats] == [0.25, 0.25]
+
+    above: CompactionOptions = {
+        "reclaim_dead_columns": True,
+        "min_dead_bytes_ratio": 0.75,
+        "scope": "repack_columns",
+    }
+    assert not Compaction.plan(dataset, above).tasks
+
+    below: CompactionOptions = {
+        "reclaim_dead_columns": True,
+        "min_dead_bytes_ratio": 0.35,
+        "scope": "repack_columns",
+    }
+    plan = Compaction.plan(dataset, below)
+    assert [task.kind for task in plan.tasks] == ["repack_columns"] * 2
+
+    metrics = dataset.optimize.compact_files(
+        reclaim_dead_columns=True,
+        min_dead_bytes_ratio=0.35,
+        scope="repack_columns",
+    )
+    assert (metrics.files_added, metrics.files_removed) == (2, 2)
+
+
+def test_min_dead_bytes_ratio_is_ignored_without_reclaim(tmp_path: Path):
+    dataset = _backfilled(tmp_path)
+    dataset.drop_columns(["b"])
+    # Ordinary compaction ignores the ratio instead of failing. The small
+    # fixture may still plan a fragment rewrite; only reclamation is gated.
+    plan = Compaction.plan(dataset, {"min_dead_bytes_ratio": 0.5})
+    assert all(task.kind != "repack_columns" for task in plan.tasks)
+    dataset.optimize.compact_files(min_dead_bytes_ratio=0.5)
+
+
+def test_min_dead_bytes_ratio_config_key_applies_when_reclaiming(tmp_path: Path):
+    dataset = _backfilled(tmp_path)
+    dataset.drop_columns(["b"])
+    reclaim: CompactionOptions = {
+        "reclaim_dead_columns": True,
+        "scope": "repack_columns",
+    }
+
+    dataset.update_config({"lance.compaction.min_dead_bytes_ratio": "0.9"})
+    # The key is read for every compaction, including ones that do not reclaim,
+    # and only gated reclamation responds to it.
+    assert all(
+        task.kind != "repack_columns" for task in Compaction.plan(dataset, {}).tasks
+    )
+    assert not Compaction.plan(dataset, reclaim).tasks
+    # A None placeholder preserves the value loaded from the table config.
+    assert not Compaction.plan(dataset, {**reclaim, "min_dead_bytes_ratio": None}).tasks
+
+    dataset.update_config({"lance.compaction.min_dead_bytes_ratio": "0.2"})
+    assert [task.kind for task in Compaction.plan(dataset, reclaim).tasks] == [
+        "repack_columns"
+    ] * 2
+
+
 @pytest.mark.parametrize("api", ["optimizer", "plan", "plan_with_budget"])
 @pytest.mark.parametrize(
     "options, message",
     [
         ({"scope": "rewrite_fragments"}, "scope=rewrite_fragments"),
         ({"compaction_mode": "force_binary_copy"}, "compaction_mode=force_binary_copy"),
+        ({"min_dead_bytes_ratio": 1.5}, "min_dead_bytes_ratio"),
     ],
 )
 def test_reclaim_dead_columns_rejects_incompatible_options(

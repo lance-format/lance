@@ -548,3 +548,127 @@ async fn direct_remap_preserves_binary_copy_fragment_order() {
         );
     }
 }
+
+#[rstest]
+#[case::dead_wide("s", 2)]
+#[case::live_wide("wide", 0)]
+#[tokio::test]
+async fn gate_mapped_dead_bytes(#[case] keep: &str, #[case] expected: usize) {
+    use arrow_array::{Array, Int32Array, StringArray, StructArray};
+    use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
+    use lance_table_runtime::optimize::{CompactionPlanner, DefaultCompactionPlanner};
+
+    let fields = Fields::from(vec![Field::new("x", DataType::Int32, false)]);
+    let nested = StructArray::new(
+        fields,
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5, 6, 7]))],
+        None,
+    );
+    let wide = StringArray::from_iter_values((0..8).map(|i| format!("{i:0>4096}")));
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("s", nested.data_type().clone(), false),
+            Field::new("wide", DataType::Utf8, false),
+        ])),
+        vec![Arc::new(nested), Arc::new(wide)],
+    )
+    .unwrap();
+    let table = write(
+        "memory://",
+        batch,
+        &WriteParams {
+            max_rows_per_file: 4,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        },
+    )
+    .await;
+    let parent = table.schema().field_id("s").unwrap();
+    let mut table = commit(
+        &table,
+        Operation::Project {
+            schema: table.schema().project(&[keep]).unwrap(),
+            preserves_nullability: true,
+        },
+    )
+    .await;
+    // A valid manifest may keep a structural parent slot with no physical column.
+    for fragment in Arc::make_mut(&mut Arc::make_mut(&mut table.manifest).fragments) {
+        let file = &mut fragment.files[0];
+        file.fields = std::iter::once(parent)
+            .chain(file.fields.iter().copied())
+            .collect();
+        file.column_indices = std::iter::once(-1)
+            .chain(file.column_indices.iter().copied())
+            .collect();
+    }
+    assert_eq!(
+        table
+            .take(&(0..8).collect::<Vec<_>>(), table.schema())
+            .await
+            .unwrap()
+            .num_rows(),
+        8
+    );
+    let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(CompactionOptions {
+        scope: CompactionScope::RepackColumns,
+        min_dead_bytes_ratio: Some(0.5),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(planner.plan(&table).await.unwrap().num_tasks(), expected);
+}
+
+#[tokio::test]
+async fn gate_skips_legacy_footers() {
+    use lance_table_runtime::optimize::{CompactionPlanner, DefaultCompactionPlanner};
+
+    let table = write(
+        "memory://",
+        record_batch!(
+            ("keep", Int32, (0..8).collect::<Vec<i32>>()),
+            ("drop", Int32, (0..8).collect::<Vec<i32>>())
+        )
+        .unwrap(),
+        &WriteParams {
+            max_rows_per_file: 4,
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            ..Default::default()
+        },
+    )
+    .await;
+    let table = commit(
+        &table,
+        Operation::Project {
+            schema: table.schema().project(&["keep"]).unwrap(),
+            preserves_nullability: true,
+        },
+    )
+    .await;
+    // Leave one Legacy fragment unexcluded so the planner reaches the V1 check
+    // instead of stopping at the exclusion filter.
+    let options = CompactionOptions {
+        scope: CompactionScope::RepackColumns,
+        excluded_fragment_ids: vec![0],
+        ..Default::default()
+    };
+    assert_eq!(
+        DefaultCompactionPlanner::new_with_reclaim_dead_columns(options.clone())
+            .unwrap()
+            .plan(&table)
+            .await
+            .unwrap()
+            .num_tasks(),
+        0
+    );
+    let options = CompactionOptions {
+        min_dead_bytes_ratio: Some(0.5),
+        ..options
+    };
+    let plan = DefaultCompactionPlanner::new_with_reclaim_dead_columns(options)
+        .unwrap()
+        .plan(&table)
+        .await
+        .expect("a legacy fragment must be skipped, not opened");
+    assert_eq!(plan.num_tasks(), 0);
+}

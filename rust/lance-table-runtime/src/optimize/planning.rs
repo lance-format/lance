@@ -8,17 +8,18 @@
 //! Tests live in `optimize/tests/planning.rs`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
+use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use lance_table::format::{
-    BasePath, Fragment, IndexMetadata, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
+    BasePath, DataFile, Fragment, IndexMetadata, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
 };
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -28,10 +29,16 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::budget::ConstrainedCompactionPolicy;
+use super::column_layout::is_dead_user_slot;
+use super::io_pool::CompactionIoPool;
 use super::{CompactionHooks, CompactionIndexSegment, RewriteResult, repack};
 use crate::commit::index::{index_usability, open_v0_frag_reuse_index};
 use crate::commit::load_all_indices;
 use crate::frag_reuse::validate_stable_row_id_recording_format;
+use crate::fragment::byte_attribution::{
+    attribute_column_bytes, column_byte_owners, recover_v2_0_structural_headers,
+};
 use crate::fragment::validate_write_version;
 use crate::write::PRIMARY_BASE_ID;
 use crate::write::dictionary_budget::DictionaryValueBudget;
@@ -45,6 +52,10 @@ const MAX_PREVIEW_ITEMS: usize = 100;
 
 /// Default small-file threshold as a percentage of the maximum file size.
 const DEFAULT_MIN_FILE_SIZE_PERCENT: u128 = 95;
+
+/// On-disk page buffers are 64-byte aligned, so a live column occupies its
+/// buffers rounded up to this alignment.
+const PAGE_BUFFER_ALIGNMENT: u64 = lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT;
 
 /// Controls how data is rewritten during compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -310,6 +321,21 @@ pub struct CompactionOptions {
     /// [`FragmentColumnLayoutStats::live_file_count`]: crate::optimize::FragmentColumnLayoutStats::live_file_count
     #[serde(default)]
     pub max_data_files_per_fragment: Option<usize>,
+    /// Reclaim a data file's dead column slots only when the share of the
+    /// file's bytes that no live column occupies is at least this ratio.
+    ///
+    /// The share is measured per data file from its footer, so a dead wide
+    /// column can qualify while a dead narrow one does not. Footers are only
+    /// read when this option is set and the manifest shows the fragment has
+    /// dead slots. A slot is dead when its column was dropped, tombstoned by
+    /// `UpdateMode::RewriteColumns`, or left behind by a repack; tombstones
+    /// written by `merge_insert` count too.
+    ///
+    /// Only used together with `reclaim_dead_columns`; setting it without that
+    /// option has no effect, so a table that carries the config key can still
+    /// run ordinary compactions. `None` (the default) and `0.0` reclaim a file
+    /// that has any dead slot, without reading footers.
+    pub min_dead_bytes_ratio: Option<f64>,
     /// Which kinds of task this run plans. Defaults to [`CompactionScope::All`].
     #[serde(default)]
     pub scope: CompactionScope,
@@ -411,6 +437,7 @@ impl Default for CompactionOptions {
             excluded_fragment_ids: Vec::new(),
             max_overlays_per_fragment: Some(10),
             max_data_files_per_fragment: None,
+            min_dead_bytes_ratio: None,
             scope: CompactionScope::All,
             data_storage_version: None,
             transaction_properties: None,
@@ -449,6 +476,7 @@ impl CompactionOptions {
     /// - `lance.compaction.source_budget_mode`
     /// - `lance.compaction.max_overlays_per_fragment`
     /// - `lance.compaction.max_data_files_per_fragment`
+    /// - `lance.compaction.min_dead_bytes_ratio`
     /// - `lance.compaction.data_storage_version`
     pub fn from_dataset_config(config: &HashMap<String, String>) -> Result<Self> {
         let mut opts = Self::default();
@@ -616,6 +644,14 @@ impl CompactionOptions {
                         ))
                     })?);
                 }
+                "min_dead_bytes_ratio" => {
+                    self.min_dead_bytes_ratio = Some(value.parse().map_err(|_| {
+                        Error::invalid_input(format!(
+                            "Invalid value for {}: '{}' (expected a float between 0.0 and 1.0)",
+                            key, value
+                        ))
+                    })?);
+                }
                 "min_fragments_to_compact" => {
                     self.min_fragments_to_compact = Some(value.parse().map_err(|_| {
                         Error::invalid_input(format!(
@@ -681,6 +717,18 @@ impl CompactionOptions {
         {
             return Err(Error::invalid_input(format!(
                 "CompactionOptions::compaction_size_ratio must be finite and > 0.0, got {ratio}"
+            )));
+        }
+        // The table config key is read for every compaction, including ones
+        // that do not reclaim. When reclamation is off the ratio is ignored, so
+        // a bad value must not make those runs fail.
+        if reclaim_dead_columns
+            && let Some(ratio) = self.min_dead_bytes_ratio
+            && (!ratio.is_finite() || !(0.0..=1.0).contains(&ratio))
+        {
+            return Err(Error::invalid_input(format!(
+                "CompactionOptions::min_dead_bytes_ratio must be a finite ratio between \
+                 0.0 and 1.0, got {ratio}"
             )));
         }
         if reclaim_dead_columns {
@@ -1076,6 +1124,12 @@ impl DefaultCompactionPlanner {
         reclaim_dead_columns: bool,
     ) -> Result<Self> {
         options.validate_for_planning(reclaim_dead_columns)?;
+        if !reclaim_dead_columns {
+            // The table config key is read for every compaction. When
+            // reclamation is off the ratio is ignored; drop it here so it
+            // cannot leak into a serialized plan.
+            options.min_dead_bytes_ratio = None;
+        }
         let excluded_fragment_ids = options.excluded_fragment_ids.iter().copied().collect();
         Ok(Self {
             options,
@@ -2068,6 +2122,134 @@ impl DefaultCompactionPlanner {
         Ok(all_tasks)
     }
 
+    /// The share of each candidate file's bytes that dead slots occupy, keyed
+    /// by file path. Only files reclaim could select are opened, and only when
+    /// the threshold is set, so excluded fragments, legacy files, shared files
+    /// and files reclaim would skip never reach the footer reader.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal planner helper; each argument is a distinct piece of planning state"
+    )]
+    async fn dead_byte_ratios(
+        &self,
+        dataset: &Table,
+        schema: &Schema,
+        schema_ids: &HashSet<i32>,
+        shared_paths: &HashSet<&str>,
+        fragments: &[Fragment],
+        stats: &[super::column_layout::FragmentColumnLayoutStats],
+        rewritten: &HashSet<u64>,
+    ) -> Result<HashMap<String, f64>> {
+        let mut candidates = Vec::new();
+        for (fragment, stats) in fragments.iter().zip(stats) {
+            if stats.dead_slot_ratio <= 0.0 || rewritten.contains(&fragment.id) {
+                continue;
+            }
+            if u32::try_from(fragment.id).is_ok_and(|id| self.excluded_fragment_ids.contains(id)) {
+                continue;
+            }
+            for (index, _) in repack::reclaim_candidates(schema, schema_ids, shared_paths, fragment)
+            {
+                candidates.push(fragment.files[index].clone());
+            }
+        }
+
+        let constrained = ConstrainedCompactionPolicy::current();
+        // In a constrained cgroup, read footers one at a time with the
+        // constrained buffer size, like the other compaction I/O paths.
+        let parallelism = if constrained.is_some() {
+            1
+        } else {
+            dataset.state.storage.as_ref().io_parallelism().max(1)
+        };
+        let pool = CompactionIoPool::new(constrained);
+        let shares = futures::stream::iter(candidates)
+            .map(|file| Self::file_dead_byte_ratio(&pool, dataset, file, schema_ids))
+            .buffered(parallelism)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(shares.into_iter().flatten().collect())
+    }
+
+    /// The share of `file`'s data section that no live column occupies, from
+    /// its footer. `None` when the footer records no data bytes.
+    ///
+    /// Dead bytes are the data section minus the buffers of the live columns,
+    /// so payloads that `page.buffer_sizes` does not record, such as blob
+    /// payloads stored inside the file, count as dead when their column is.
+    /// Live buffers are counted at their aligned on-disk length so padding is
+    /// not mistaken for dead space. Payloads written to a separate `.blob` file
+    /// are outside the data section and are never counted.
+    async fn file_dead_byte_ratio(
+        pool: &CompactionIoPool,
+        dataset: &Table,
+        file: DataFile,
+        schema_ids: &HashSet<i32>,
+    ) -> Result<Option<(String, f64)>> {
+        let (_, metadata) = pool.open_data_file(dataset, &file, 0).await?;
+        let total = metadata.num_data_bytes;
+        if total == 0 {
+            return Ok(None);
+        }
+        let sizes = metadata
+            .column_metadatas
+            .iter()
+            .map(|column| {
+                let page_bytes = column
+                    .pages
+                    .iter()
+                    .map(|page| {
+                        page.buffer_sizes
+                            .iter()
+                            .map(|size| size.next_multiple_of(PAGE_BUFFER_ALIGNMENT))
+                            .sum::<u64>()
+                    })
+                    .sum::<u64>();
+                // No Lance encoder writes column-level buffers today, but they
+                // are part of the data section and belong to this column when
+                // one starts to.
+                let column_bytes = column
+                    .buffer_sizes
+                    .iter()
+                    .map(|size| size.next_multiple_of(PAGE_BUFFER_ALIGNMENT))
+                    .sum::<u64>();
+                page_bytes + column_bytes
+            })
+            .collect::<Vec<_>>();
+        // A structural parent may have no physical column (`column_indices` is
+        // `-1`), and a column with no boundary continues the field before it.
+        // Attribute bytes exactly as the reader does, so a parent slot cannot
+        // take the bytes of the column that follows it.
+        let slots = file
+            .fields
+            .iter()
+            .copied()
+            .zip(file.column_indices.iter().copied())
+            .collect::<Vec<_>>();
+        let mut field_id_to_column_idx = BTreeMap::from_iter(slots.iter().copied().filter_map(
+            |(field_id, column_index)| {
+                (column_index >= 0).then_some((field_id as u32, column_index as u32))
+            },
+        ));
+        recover_v2_0_structural_headers(
+            metadata.version(),
+            &metadata.file_schema,
+            &file.schema(dataset.schema()),
+            &mut field_id_to_column_idx,
+        );
+        let owners = column_byte_owners(&slots, &field_id_to_column_idx);
+        let attributed = attribute_column_bytes(&owners, &sizes);
+        let live: u64 = attributed
+            .iter()
+            .filter(|(field_id, _)| !is_dead_user_slot(*field_id as i32, schema_ids))
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        // A footer that understates the live buffers would give a negative
+        // share; treat it as no dead bytes rather than exceeding 1.0.
+        let dead = total.saturating_sub(live);
+        Ok(Some((file.path.to_string(), dead as f64 / total as f64)))
+    }
+
     /// The tasks that repack the columns of a fragment not in `rewritten`,
     /// each with its live row count. A fragment is considered when it holds
     /// columns in more than `max_data_files_per_fragment` files, as
@@ -2096,20 +2278,44 @@ impl DefaultCompactionPlanner {
         let schema = dataset.schema();
         let resolved_fragments = dataset.view().load_all_fragments().await?;
         let stats = crate::optimize::column_layout_stats(schema, resolved_fragments.as_slice());
-        let reclaim = (self.reclaim_dead_columns && stats.iter().any(|s| s.dead_slot_ratio > 0.0))
-            .then(|| {
-                let schema_ids = schema.fields_pre_order().map(|field| field.id).collect();
-                // Dropping one reference to a shared file cannot reclaim it.
-                let mut seen = HashSet::new();
-                let shared_paths = resolved_fragments
-                    .iter()
-                    .flat_map(Fragment::referenced_lance_files)
-                    .filter(|file| file.base_id.is_none())
-                    .map(|file| file.path.as_str())
-                    .filter(|path| !seen.insert(*path))
-                    .collect();
-                (schema_ids, shared_paths)
-            });
+        // A fragment is a candidate when the manifest shows any dead slot.
+        // When a threshold is set, each of its files is then measured in bytes.
+        // `0.0` means "any dead slot", the same as `None`, so it skips footer
+        // reads and reclaims every eligible candidate.
+        let min_dead_bytes_ratio = self
+            .options
+            .min_dead_bytes_ratio
+            .filter(|ratio| *ratio > 0.0);
+        let reclaim = (self.reclaim_dead_columns
+            && stats.iter().any(|stats| stats.dead_slot_ratio > 0.0))
+        .then(|| {
+            let schema_ids = schema.fields_pre_order().map(|field| field.id).collect();
+            // Dropping one reference to a shared file cannot reclaim it.
+            let mut seen = HashSet::new();
+            let shared_paths = resolved_fragments
+                .iter()
+                .flat_map(Fragment::referenced_lance_files)
+                .filter(|file| file.base_id.is_none())
+                .map(|file| file.path.as_str())
+                .filter(|path| !seen.insert(*path))
+                .collect();
+            (schema_ids, shared_paths)
+        });
+        let dead_byte_ratios = match (&reclaim, min_dead_bytes_ratio) {
+            (Some((schema_ids, shared_paths)), Some(_)) => Some(
+                self.dead_byte_ratios(
+                    dataset,
+                    schema,
+                    schema_ids,
+                    shared_paths,
+                    &resolved_fragments,
+                    &stats,
+                    rewritten,
+                )
+                .await?,
+            ),
+            _ => None,
+        };
         let tasks = resolved_fragments
             .iter()
             .zip(stats)
@@ -2123,7 +2329,14 @@ impl DefaultCompactionPlanner {
                     .as_ref()
                     .filter(|_| stats.dead_slot_ratio > 0.0)
                     .and_then(|(ids, shared_paths)| {
-                        repack::plan_fragment_reclaim(schema, ids, shared_paths, fragment)
+                        repack::plan_fragment_reclaim(
+                            schema,
+                            ids,
+                            shared_paths,
+                            fragment,
+                            min_dead_bytes_ratio,
+                            dead_byte_ratios.as_ref(),
+                        )
                     })
                     .or_else(|| {
                         repack::plan_fragment_repack(
