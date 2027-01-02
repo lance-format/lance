@@ -1300,6 +1300,120 @@ def test_polars_filter_on_date64(tmp_path: Path):
     assert frame.collect()["id"].to_list() == [2]
 
 
+@pytest.mark.parametrize("unit", ["s", "ms"])
+@pytest.mark.parametrize("tz", [None, "UTC", "America/New_York"])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(lambda ts, t: ts != t, id="ne"),
+        pytest.param(lambda ts, t: ts < t, id="lt"),
+        pytest.param(lambda ts, t: ts <= t, id="le"),
+        pytest.param(lambda ts, t: ts > t, id="gt"),
+        pytest.param(lambda ts, t: ~(ts >= t), id="not"),
+        pytest.param(lambda ts, t: (ts > t) & (pc.field("u8") < 5), id="wider_literal"),
+        pytest.param(lambda ts, t: pc.field("s", "ts") <= t, id="struct_field"),
+        pytest.param(lambda ts, t: ts == pc.field("us"), id="finer_column"),
+    ],
+)
+def test_pyarrow_filter_on_coarse_timestamp(
+    tmp_path: Path, make_expr, indexed, tz, unit
+):
+    """PyArrow casts a column in seconds or milliseconds to compare it with a
+    datetime that has microseconds, and its Substrait serializer rejects that
+    cast. The PyArrow table filter is the expected result."""
+    time = pa.scalar(_NS_FILTER_TIME).cast(pa.timestamp("us", tz))
+    base = time.cast(pa.timestamp(unit, tz), safe=False).value
+    # The literal lies between `base` and the next value of the column.
+    values = [None, base - 1, base, base + 1, base + 2, -1]
+    ts = pa.array(values, pa.timestamp(unit, tz))
+    # Rows 1 and 3 are one microsecond away from the coarse column.
+    offsets = pa.array([0, 1, 0, 1, 0, 0], pa.int64())
+    us = pc.add(ts.cast(pa.timestamp("us", tz)).cast(pa.int64()), offsets)
+    table = pa.table(
+        {
+            "id": range(len(values)),
+            "ts": ts,
+            "us": us.cast(pa.timestamp("us", tz)),
+            "u8": pa.array(range(len(values)), pa.uint8()),
+            "s": pa.StructArray.from_arrays([ts], ["ts"]),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=4)
+    if indexed:
+        ds.create_scalar_index("ts", "BTREE")
+
+    expr = make_expr(pc.field("ts"), time)
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < len(values)
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(values)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+def test_pyarrow_filter_on_millisecond_timestamp_with_datetime(tmp_path: Path):
+    """The datetime passed directly, as in a filter on ``datetime.now()``."""
+    seconds = _NS_FILTER_TIME.replace(microsecond=0)
+    times = [seconds, seconds + timedelta(seconds=1), None]
+    table = pa.table({"ts": pa.array(times, pa.timestamp("ms"))})
+    ds = lance.write_dataset(table, tmp_path)
+    recent = ds.to_table(filter=pc.field("ts") > _NS_FILTER_TIME)
+    assert recent["ts"].to_pylist() == [times[1]]
+    assert ds.to_table(filter=pc.field("ts") == _NS_FILTER_TIME).num_rows == 0
+
+
+@pytest.mark.parametrize("unit", ["s", "ms"])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(lambda later: pc.if_else(later, False, True), id="if_else"),
+        pytest.param(
+            lambda later: ~later & (pc.field("f32") > pc.field("f32_min")),
+            id="float32_columns",
+        ),
+        pytest.param(
+            lambda later: ~later & (pc.field("f64") > pc.field("f64_min")),
+            id="float64_columns",
+        ),
+        pytest.param(lambda later: ~later & (pc.field("f64") > 1.0), id="float64"),
+    ],
+)
+def test_pyarrow_filter_on_coarse_timestamp_keeps_pyarrow_rows(
+    tmp_path: Path, make_expr, indexed, unit
+):
+    """Lance takes the else branch of ``if_else`` for a null condition and orders
+    NaN above every number, and PyArrow does neither. Such a filter must fail, or
+    ``delete`` would remove rows that PyArrow does not select."""
+    f64 = pa.array([2.0, float("nan"), 2.0])
+    f64_min = pa.array([1.0, 1.0, 1.0])
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "ts": pa.array([None, 0, 1], pa.timestamp(unit)),
+            "f32": f64.cast(pa.float32()),
+            "f32_min": f64_min.cast(pa.float32()),
+            "f64": f64,
+            "f64_min": f64_min,
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    if indexed:
+        ds.create_scalar_index("ts", "BTREE")
+
+    # Between the two values of the column.
+    literal = pa.scalar(500, pa.timestamp("us"))
+    expr = make_expr(pc.field("ts") > literal)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe cast"):
+        ds.to_table(filter=expr)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe cast"):
+        ds.delete(expr)
+    assert ds.count_rows() == 3
+
+
 def test_pyarrow_filter_rejects_sub_microsecond_literal(tmp_path: Path):
     """A literal that microseconds cannot hold must fail, not be rounded."""
     table = pa.table({"ts": pa.array([0, 1, 2], pa.timestamp("ns"))})
