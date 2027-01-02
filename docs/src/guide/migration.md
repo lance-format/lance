@@ -28,6 +28,16 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* BM25 now gives a term present in every document a positive weight even at
+  8,388,608 documents. On smaller datasets, rounding can also change `_score`
+  and the order of nearly tied hits. Recheck saved score thresholds after
+  upgrading. Existing full-text indices need no rebuild for this fix.
+
+  Finish paginated full-text searches with the same reader version or restart
+  from the first page and discard earlier results. Rust `Scanner::paginate`
+  uses the last score to resume. A page token from a different scoring rule
+  now yields `PaginationError::QueryMismatch` when the scan runs.
+
 * Merge analysis can now report `MergeInsertJoinStrategy::Index` for an indexed
   merge. Rust callers that match `MergeInsertJoinStrategy` exhaustively must add
   an `Index` arm. Python callers that validate the `strategy` field in

@@ -2150,7 +2150,8 @@ fn seek_in_a_split_window(
 #[case::group_behind_the_target(false)]
 #[case::group_past_the_target(true)]
 fn test_member_split_ends_at_seek(#[case] is_group_past_the_target: bool) {
-    let corpus = split_corpus(0);
+    // This corpus splits a group before the last candidate at the sibling floor.
+    let corpus = split_corpus(1);
     let floor = published_floor(&corpus, &[&[0, 1], &[3]], None);
     let seek = |n, at| seek_in_a_split_window(&corpus, floor, is_group_past_the_target, n, at);
     let split = (0..64)

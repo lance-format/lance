@@ -1755,7 +1755,7 @@ impl InvertedIndex {
         operator: Operator,
         memory: Option<&FtsSearchMemory>,
     ) -> Option<f32> {
-        use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, K1, Scorer, idf};
+        use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, K1, Scorer};
         use crate::scalar::inverted::wand::{
             outward_f32_upper_bound, score_sum_upper_bound_factor,
         };
@@ -1878,9 +1878,9 @@ impl InvertedIndex {
                 // the v4.0.0+ format/codec metadata markers. Only divide out
                 // `K1 + 1` when the posting file schema proves it is included.
                 let idf_loc_scale = if part.inverted_list.max_score_includes_k1_plus_1() {
-                    f64::from(idf(df_loc as usize, stats.num_docs)) * k1_plus_1
+                    f64::from(posting_idf(df_loc as usize, stats.num_docs)) * k1_plus_1
                 } else {
-                    f64::from(idf(df_loc as usize, stats.num_docs))
+                    f64::from(posting_idf(df_loc as usize, stats.num_docs))
                 };
                 let doc_weight_ub = if idf_loc_scale.is_finite()
                     && idf_loc_scale > 0.0
@@ -5045,6 +5045,7 @@ fn group_candidate_reads(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scalar::inverted::document_tokenizer::DocType;
 
     #[test]
     fn ranked_segment_merge_moves_coordinate_reservations() -> Result<()> {
@@ -5233,12 +5234,60 @@ mod tests {
         (tmpdir, store, index)
     }
 
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn bm25_ranks_common_term_matches(
+        #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+    ) {
+        let docs: &[TestDoc<'_>] = &[
+            (10, 2, &[("common", 1), ("other", 1)]),
+            (11, 2, &[("common", 2)]),
+        ];
+        let cache = Arc::new(LanceCache::with_capacity(64 * 1024));
+        let (_tmpdir, _store, index) = build_single_partition_index(block_size, docs, &cache).await;
+        // These two rows are one segment of a corpus with the same term in every document.
+        let n = 1 << 23;
+        let scorer = Arc::new(MemBM25Scorer::new(
+            2 * n as u64,
+            n,
+            HashMap::from([("common".into(), n)]),
+        ));
+        let tokens = Arc::new(Tokens::new(vec!["common".to_owned()], DocType::Text));
+        let prepared = Arc::new(PreparedBm25Query::from_parts(tokens, scorer, true));
+        let (rows, scores) = index
+            .bm25_search_prepared(
+                prepared.clone(),
+                Arc::new(FtsSearchParams::new()),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![11, 10]);
+        assert!(scores[0] > scores[1] && scores[1] > 0.0, "{scores:?}");
+        for (limit, floor) in [(1, 0.0), (2, (scores[0] + scores[1]) / 2.0)] {
+            let hits = index
+                .bm25_search_prepared_documents_with_score_floor(
+                    prepared.clone(),
+                    Arc::new(FtsSearchParams::new().with_limit(Some(limit))),
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    floor,
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!((hits[0].row_id, hits[0].score.0), (11, scores[0]));
+        }
+    }
+
     #[tokio::test]
     async fn test_cached_bm25_upper_bound_quantized_256_block_is_sound() {
-        use crate::scalar::inverted::document_tokenizer::DocType;
         use crate::scalar::inverted::index::doc_set::{dequantize_doc_length, quantize_doc_length};
         use crate::scalar::inverted::prepare_bm25_query_with_operator;
-        use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, K1, Scorer, idf};
+        use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, K1, Scorer};
         use crate::scalar::inverted::wand::{
             outward_f32_upper_bound, score_sum_upper_bound_factor,
         };
@@ -5319,7 +5368,7 @@ mod tests {
             .unwrap();
         let eps = f64::from(f32::EPSILON);
         let k1_plus_1 = f64::from(K1 + 1.0);
-        let idf_loc_scale = f64::from(idf(df_loc as usize, docs.len())) * k1_plus_1;
+        let idf_loc_scale = f64::from(posting_idf(df_loc as usize, docs.len())) * k1_plus_1;
         let s_loc =
             ((f64::from(max_score_stored) / idf_loc_scale) * (1.0 + 16.0 * eps)).clamp(0.0, 1.0);
         let naive_doc_weight =
@@ -5338,7 +5387,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_cached_bm25_upper_bound_edge_cases() {
-        use crate::scalar::inverted::document_tokenizer::DocType;
         use crate::scalar::inverted::prepare_bm25_query_with_operator;
         use crate::scalar::inverted::scorer::Scorer;
         use crate::scalar::lance_format::LanceIndexStore;
@@ -5346,7 +5394,7 @@ mod tests {
         use lance_core::cache::QuickCacheBackend;
         use lance_io::storage::Storage;
 
-        let docs: Vec<TestDoc<'_>> = (0..10u64)
+        let docs: Vec<TestDoc<'_>> = (0..128u64)
             .map(|row| {
                 let terms: &[(&str, u32)] = match row {
                     0 => &[("alpha", 2), ("common", 1)],
@@ -5430,9 +5478,25 @@ mod tests {
             .unwrap();
         assert!(rep_ub > single_ub && rep_ub >= rep_hits[0].score.0);
 
+        // At df = N = 128 the unversioned posting scale rounds down. Each
+        // document has average length and one occurrence, so its score is IDF.
+        let common = prep(index.clone(), &["common"], Operator::Or).await;
+        let part = &index.partitions[0];
+        let (stored, _) = part
+            .inverted_list
+            .cached_posting_metadata(part.tokens.get("common").unwrap())
+            .await
+            .unwrap();
+        let score = common.scorer().query_weight("common");
+        let bound = index
+            .cached_bm25_upper_bound(&common, &default_params, Operator::Or, None)
+            .await
+            .unwrap();
+        assert!(stored < score, "stored {stored}, score {score}");
+        assert!(bound >= score, "bound {bound}, score {score}");
+
         // Negative-IDF term: UB clamps safely at 0.0 >= actual negative score.
         // Non-finite (-inf) query weight returns None rather than skipping.
-        let _ = prep(index.clone(), &["common"], Operator::Or).await;
         let common_tokens = Arc::new(Tokens::new(vec!["common".to_owned()], DocType::Text));
         let neg_scorer = Arc::new(MemBM25Scorer::new(
             100,
@@ -5635,7 +5699,7 @@ mod tests {
     ) -> (lance_core::utils::tempfile::TempObjDir, Arc<InvertedIndex>) {
         use crate::scalar::inverted::builder::{InnerBuilder, PositionRecorder};
         use crate::scalar::inverted::index::{InvertedIndexParams, TokenSetFormat};
-        use crate::scalar::inverted::scorer::{bm25_length_norm, idf};
+        use crate::scalar::inverted::scorer::bm25_length_norm;
         use crate::scalar::lance_format::LanceIndexStore;
         use lance_core::utils::tempfile::TempObjDir;
         use lance_io::storage::Storage;
@@ -5717,7 +5781,7 @@ mod tests {
                         }
                     }
                 }
-                max_scores.push(best * idf(df, num_docs));
+                max_scores.push(best * posting_idf(df, num_docs));
             }
             max_scores
         };
@@ -5770,7 +5834,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_cached_bm25_upper_bound_v038_unscaled_max_score_is_sound() {
-        use crate::scalar::inverted::document_tokenizer::DocType;
         use crate::scalar::inverted::prepare_bm25_query_with_operator;
         use lance_core::cache::QuickCacheBackend;
 

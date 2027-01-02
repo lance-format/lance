@@ -5565,10 +5565,11 @@ mod tests {
 
     fn zero_weight_wand<'a>(
         documents: &'a DocSet,
-        scorer: Arc<MemBM25Scorer>,
         params: &'a FtsSearchParams,
         metrics: &'a dyn MetricsCollector,
     ) -> BoxScorer<'a> {
+        // A term absent from the statistics has zero weight.
+        let scorer = Arc::new(MemBM25Scorer::new(1, 1, HashMap::new()));
         let query_weight = scorer.query_weight("common");
         assert_eq!(query_weight, 0.0);
         let posting = PostingIterator::with_query_weight(
@@ -6814,11 +6815,6 @@ mod tests {
 
     #[test]
     fn boolean_preserves_zero_weight_required_and_prohibited_membership() {
-        let mut token_docs = HashMap::new();
-        token_docs.insert("common".to_owned(), 10_000_000);
-        let scorer = Arc::new(MemBM25Scorer::new(10_000_000, 10_000_000, token_docs));
-        assert_eq!(scorer.query_weight("common"), 0.0);
-
         let mut documents = DocSet::default();
         documents.append(0, 1);
         let params = FtsSearchParams::default();
@@ -6826,12 +6822,7 @@ mod tests {
 
         let mut required = BooleanScorer::try_new(
             Vec::new(),
-            vec![zero_weight_wand(
-                &documents,
-                scorer.clone(),
-                &params,
-                &metrics,
-            )],
+            vec![zero_weight_wand(&documents, &params, &metrics)],
             Vec::new(),
         )
         .unwrap();
@@ -6843,7 +6834,7 @@ mod tests {
         let mut excluded = BooleanScorer::try_new(
             Vec::new(),
             vec![materialized(&[(0, 1.0)])],
-            vec![zero_weight_wand(&documents, scorer, &params, &metrics)],
+            vec![zero_weight_wand(&documents, &params, &metrics)],
         )
         .unwrap();
         assert_eq!(excluded.next().unwrap(), None);
@@ -6851,16 +6842,13 @@ mod tests {
 
     #[test]
     fn phrase_doc_bound_records_exact_and_sloppy_confirmation_avoidance() {
-        let mut token_docs = HashMap::new();
-        token_docs.insert("common".to_owned(), 10_000_000);
-        let scorer = Arc::new(MemBM25Scorer::new(10_000_000, 10_000_000, token_docs));
         let mut documents = DocSet::default();
         documents.append(0, 1);
 
         for slop in [0, 2] {
             let params = FtsSearchParams::default().with_phrase_slop(Some(slop));
             let metrics = NoOpMetricsCollector;
-            let phrase = zero_weight_wand(&documents, scorer.clone(), &params, &metrics);
+            let phrase = zero_weight_wand(&documents, &params, &metrics);
             // The high-scoring sibling keeps the shared block competitive, while
             // doc 0 still has a combined doc-local upper below the score floor.
             let mut phrase = DisjunctionScorer::try_new(

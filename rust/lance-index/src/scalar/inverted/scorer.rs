@@ -329,8 +329,14 @@ impl Scorer for IndexBM25Scorer<'_> {
 
 #[inline]
 pub fn idf(token_docs: usize, num_docs: usize) -> f32 {
-    let num_docs = num_docs as f32;
-    ((num_docs - token_docs as f32 + 0.5) / (token_docs as f32 + 0.5) + 1.0).ln()
+    // Adjacent counts can round to the same float. Subtract first and
+    // preserve the sign if inconsistent statistics give df > N.
+    let missing = if token_docs <= num_docs {
+        (num_docs - token_docs) as f64
+    } else {
+        -((token_docs - num_docs) as f64)
+    };
+    ((missing + 0.5) / (token_docs as f64 + 0.5)).ln_1p() as f32
 }
 
 /// BM25F scorer over a virtual field formed by combining several columns
@@ -446,6 +452,29 @@ impl CombinedFieldsBM25Scorer {
 mod tests {
     use super::*;
     use rand::{Rng, SeedableRng, rngs::SmallRng};
+
+    #[test]
+    fn idf_for_frequent_terms() {
+        // At 2^23 the increment rounds away in 1.0_f32 + x. At larger
+        // counts even the documents missing the term can round away.
+        for (docs, missing) in [
+            ((1 << 23) - 1, 0),
+            (1 << 23, 0),
+            ((1 << 23) + 1, 0),
+            ((1 << 25) + 3, 2),
+            (usize::MAX, 1),
+        ] {
+            let df = docs - missing;
+            let weight = f64::from(idf(df, docs));
+            // Here ln(1 + x) differs from x by less than half an f32 epsilon
+            // relative to x.
+            let x = (missing as f64 + 0.5) / (df as f64 + 0.5);
+            assert!(
+                (weight - x).abs() <= x * f64::from(f32::EPSILON),
+                "df={df}, N={docs}, IDF={weight}"
+            );
+        }
+    }
 
     #[test]
     fn bm25_doc_weight_upper_bound_covers_f32_rounding() {

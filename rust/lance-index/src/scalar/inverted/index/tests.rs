@@ -24,6 +24,7 @@ use crate::scalar::inverted::encoding::{
     encode_position_stream_block_into,
 };
 use crate::scalar::inverted::query::{FtsSearchParams, Operator};
+use crate::scalar::inverted::scorer::idf;
 use crate::scalar::lance_format::LanceIndexStore;
 use arrow::array::{
     AsArray, GenericListBuilder, GenericStringBuilder, Int32Builder, LargeBinaryBuilder,

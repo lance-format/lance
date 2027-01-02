@@ -419,14 +419,6 @@ fn test_search_after_maxscore_two_term_f64_vs_f32_rounding_counterexample() -> R
 
 #[test]
 fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after() -> Result<()> {
-    // Gate 2 R1 Finding 8: a term present in all 10M docs has `idf == 0.0_f32`.
-    // Both ordinary MaxScore and search-after MaxScore must agree on admitting
-    // valid zero-score matches when the heap is not yet full.
-    use crate::scalar::inverted::scorer::idf;
-
-    let zero_idf = idf(10_000_000, 10_000_000);
-    assert_eq!(zero_idf, 0.0_f32);
-
     const NUM_DOCS: usize = 256;
     const PAGE_SIZE: usize = 16;
 
@@ -453,6 +445,11 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
             Some(1.0)
         }
     }
+
+    // Both ordinary and paginated MaxScore must admit valid zero-score
+    // matches while the heap has room.
+    let zero_idf = ZeroIdfScorer.query_weight("common");
+    assert_eq!(zero_idf, 0.0);
 
     let mut expected = row_addrs.clone();
     expected.sort_unstable();
