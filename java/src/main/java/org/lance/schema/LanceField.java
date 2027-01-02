@@ -26,10 +26,13 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 public class LanceField {
@@ -145,12 +148,41 @@ public class LanceField {
     return OptionalInt.empty();
   }
 
+  static LongSupplier unusedDictionaryIdSupplier(List<LanceField> rootFields) {
+    Set<Long> usedIds = new HashSet<>();
+    collectDictionaryIds(rootFields, usedIds);
+    long[] candidate = {0L};
+    return () -> {
+      while (usedIds.contains(candidate[0])) {
+        candidate[0]++;
+      }
+      long assigned = candidate[0]++;
+      usedIds.add(assigned);
+      return assigned;
+    };
+  }
+
+  private static void collectDictionaryIds(List<LanceField> fields, Set<Long> usedIds) {
+    for (LanceField field : fields) {
+      if (field.dictionaryEncoding != null) {
+        usedIds.add(field.dictionaryEncoding.getId());
+      }
+      collectDictionaryIds(field.children, usedIds);
+    }
+  }
+
   public Field asArrowField() {
+    return asArrowField(unusedDictionaryIdSupplier(Collections.singletonList(this)));
+  }
+
+  Field asArrowField(LongSupplier nextDictionaryId) {
     List<Field> arrowChildren =
-        children.stream().map(LanceField::asArrowField).collect(Collectors.toList());
+        children.stream()
+            .map(child -> child.asArrowField(nextDictionaryId))
+            .collect(Collectors.toList());
 
     if (type instanceof ArrowType.FixedSizeList && children.isEmpty()) {
-      arrowChildren.addAll(childrenForFixedSizeList());
+      arrowChildren.addAll(childrenForFixedSizeList(nextDictionaryId));
     }
 
     return new Field(
@@ -158,11 +190,17 @@ public class LanceField {
   }
 
   Field asArrowFieldWithFieldIds() {
+    return asArrowFieldWithFieldIds(unusedDictionaryIdSupplier(Collections.singletonList(this)));
+  }
+
+  Field asArrowFieldWithFieldIds(LongSupplier nextDictionaryId) {
     List<Field> arrowChildren =
-        children.stream().map(LanceField::asArrowFieldWithFieldIds).collect(Collectors.toList());
+        children.stream()
+            .map(child -> child.asArrowFieldWithFieldIds(nextDictionaryId))
+            .collect(Collectors.toList());
 
     if (type instanceof ArrowType.FixedSizeList && children.isEmpty()) {
-      arrowChildren.addAll(childrenForFixedSizeList());
+      arrowChildren.addAll(childrenForFixedSizeList(nextDictionaryId));
     }
 
     if (id < 0) {
@@ -176,7 +214,7 @@ public class LanceField {
         arrowChildren);
   }
 
-  private List<Field> childrenForFixedSizeList() {
+  private List<Field> childrenForFixedSizeList(LongSupplier nextDictionaryId) {
     if (logicalType == null || logicalType.isEmpty()) {
       return Collections.emptyList();
     }
@@ -189,27 +227,35 @@ public class LanceField {
       return Collections.emptyList();
     }
 
-    return Collections.singletonList(fixedSizeListItemField(logicalType));
+    return Collections.singletonList(fixedSizeListItemField(logicalType, nextDictionaryId));
   }
 
   /**
    * The Arrow item field for a {@code fixed_size_list:<inner>:<size>} logical type, recursing when
    * the inner type is another fixed-size list.
    */
-  private Field fixedSizeListItemField(String fixedSizeListLogicalType) {
-    String[] parts = fixedSizeListLogicalType.split(":");
+  private Field fixedSizeListItemField(
+      String fixedSizeListLogicalType, LongSupplier nextDictionaryId) {
+    String[] parts = fixedSizeListLogicalType.split(":", -1);
     if (parts.length < 3) {
       throw new IllegalArgumentException("Unsupported logical type: " + fixedSizeListLogicalType);
+    }
+    try {
+      Integer.parseInt(parts[parts.length - 1]);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(
+          "Unsupported logical type: " + fixedSizeListLogicalType, e);
     }
 
     String innerLogicalType =
         Arrays.stream(parts, 1, parts.length - 1).collect(Collectors.joining(":"));
 
     ArrowType elementType;
+    DictionaryEncoding elementDictionary = null;
     List<Field> elementChildren;
     Map<String, String> elementMetadata;
     if (innerLogicalType.startsWith("fixed_size_list:")) {
-      String[] innerParts = innerLogicalType.split(":");
+      String[] innerParts = innerLogicalType.split(":", -1);
       int size;
       try {
         size = Integer.parseInt(innerParts[innerParts.length - 1]);
@@ -218,20 +264,45 @@ public class LanceField {
             "Unsupported logical type: " + fixedSizeListLogicalType, e);
       }
       elementType = new ArrowType.FixedSizeList(size);
-      elementChildren = Collections.singletonList(fixedSizeListItemField(innerLogicalType));
+      elementChildren =
+          Collections.singletonList(fixedSizeListItemField(innerLogicalType, nextDictionaryId));
       elementMetadata = Collections.emptyMap();
     } else if ("lance.bfloat16".equals(innerLogicalType)) {
       elementType = new ArrowType.FixedSizeBinary(2);
       elementChildren = Collections.emptyList();
       elementMetadata =
           ImmutableMap.of("ARROW:extension:name", "lance.bfloat16", "ARROW:extension:metadata", "");
+    } else if (innerLogicalType.startsWith("dict:")) {
+      String[] dictParts = innerLogicalType.split(":", -1);
+      if (dictParts.length != 4) {
+        throw new IllegalArgumentException("Unsupported logical type: " + fixedSizeListLogicalType);
+      }
+      elementType = arrowTypeFromLogicalType(dictParts[1]);
+      ArrowType indexType = arrowTypeFromLogicalType(dictParts[2]);
+      if (!(indexType instanceof ArrowType.Int)) {
+        throw new IllegalArgumentException("Unsupported logical type: " + fixedSizeListLogicalType);
+      }
+      boolean ordered;
+      if ("false".equals(dictParts[3])) {
+        ordered = false;
+      } else if ("true".equals(dictParts[3])) {
+        ordered = true;
+      } else {
+        throw new IllegalArgumentException("Unsupported logical type: " + fixedSizeListLogicalType);
+      }
+      elementDictionary =
+          new DictionaryEncoding(nextDictionaryId.getAsLong(), ordered, (ArrowType.Int) indexType);
+      elementChildren = Collections.emptyList();
+      elementMetadata = Collections.emptyMap();
     } else {
       elementType = arrowTypeFromLogicalType(innerLogicalType);
       elementChildren = Collections.emptyList();
       elementMetadata = Collections.emptyMap();
     }
     return new Field(
-        "item", new FieldType(true, elementType, null, elementMetadata), elementChildren);
+        "item",
+        new FieldType(true, elementType, elementDictionary, elementMetadata),
+        elementChildren);
   }
 
   private ArrowType arrowTypeFromLogicalType(String logicalType) {
