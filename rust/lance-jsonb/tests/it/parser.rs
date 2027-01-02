@@ -611,3 +611,35 @@ fn test_parse_braced_unicode_escape_without_a_code_point(#[case] json: &str) {
 fn test_parse_malformed_braced_unicode_escape(#[case] json: &str) {
     assert!(parse_value(json.as_bytes()).is_err(), "{json}");
 }
+
+#[rstest::rstest]
+#[case::followed_by_bmp(r#""\uD800\u0041""#, "\\uD800A")]
+#[case::followed_by_surrogate_pair(r#""\uD800\uD834\uDD1E""#, "\\uD800𝄞")]
+#[case::chained_high_then_pair(r#""\uD800\uD801\uD834\uDD1E""#, "\\uD800\\uD801𝄞")]
+#[case::followed_by_braced_non_bmp(r#""\uD800\u{1F600}""#, "\\uD800😀")]
+#[case::braced_high_then_braced_bmp(r#""\u{D800}\u{41}""#, "\\u{D800}A")]
+#[case::followed_by_invalid_code_point(r#""\uD800\u{110000}""#, "\\uD800\\u{110000}")]
+fn test_unpaired_high_surrogate_preserves_following_escape(
+    #[case] json: &str,
+    #[case] expected: &str,
+) {
+    assert_eq!(
+        parse_value(json.as_bytes()).unwrap(),
+        Value::String(Cow::Borrowed(expected)),
+        "{json}"
+    );
+}
+
+#[test]
+fn test_unpaired_high_surrogate_in_jsonpath_and_malformed_followup() {
+    let path = lance_jsonb::jsonpath::parse_json_path(br#"$."\uD800\u0041""#).unwrap();
+    assert_eq!(
+        path.paths,
+        vec![
+            lance_jsonb::jsonpath::Path::Root,
+            lance_jsonb::jsonpath::Path::DotField(Cow::Borrowed("\\uD800A")),
+        ]
+    );
+    assert!(parse_value(br#""\uD800\u12""#).is_err());
+    assert!(parse_value(br#""\uD800\u{}""#).is_err());
+}
