@@ -27,7 +27,7 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::inverted::document_tokenizer::DocType;
 use lance_index::scalar::inverted::query::{
     BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery,
-    MultiMatchQuery, Occur, Operator, PhraseQuery, Tokens,
+    MultiMatchQuery, Occur, Operator, PhraseQuery, Tokens, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, DocumentGranularity, InvertedIndex, InvertedIndexParams, MemBM25Scorer,
@@ -55,6 +55,7 @@ use crate::dataset::{UpdateBuilder, WriteMode, WriteParams};
 use crate::index::frag_reuse_reader::tests::persist_fixture;
 use crate::index::loading::load_all_indices;
 use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
+use crate::index::scalar::load_named_fts_tokenizer_params;
 use crate::index::vector::VectorIndexParams;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions};
 use crate::io::exec::PreFilterSource;
@@ -347,6 +348,63 @@ async fn named_fts_dataset(indexed_rows: usize) -> Dataset {
             .unwrap();
     }
     dataset
+}
+
+#[rstest]
+#[case::empty_coverage(0)]
+#[case::multiple_segments(2)]
+#[tokio::test]
+async fn named_fts_tokenizer_uses_selected_index(#[case] indexed_rows: usize) {
+    let mut dataset = named_fts_dataset(indexed_rows).await;
+    if indexed_rows > 0 {
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset.load_indices_by_name("raw_idx").await.unwrap().len(),
+            2
+        );
+    }
+
+    let raw = load_named_fts_tokenizer_params(&dataset, "raw_idx")
+        .await
+        .unwrap();
+    let simple = load_named_fts_tokenizer_params(&dataset, "simple_idx")
+        .await
+        .unwrap();
+    let text = "the Cats";
+    let raw = try_collect_query_tokens(text, &mut raw.build().unwrap()).unwrap();
+    let simple = try_collect_query_tokens(text, &mut simple.build().unwrap()).unwrap();
+    assert_eq!(raw.into_iter().collect::<Vec<_>>(), ["the cats"]);
+    assert_eq!(simple.into_iter().collect::<Vec<_>>(), ["the", "cats"]);
+}
+
+#[rstest]
+#[case::missing("missing_idx", "does not exist")]
+#[case::non_fts("ngram_idx", "not an FTS index")]
+#[tokio::test]
+async fn named_fts_tokenizer_rejects_invalid_index(#[case] name: &str, #[case] message: &str) {
+    let mut dataset = named_fts_dataset(6).await;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::NGram,
+            Some("ngram_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let error = load_named_fts_tokenizer_params(&dataset, name)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains(name), "{error}");
+    assert!(error.to_string().contains(message), "{error}");
 }
 
 #[rstest]
