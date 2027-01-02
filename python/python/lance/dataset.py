@@ -1138,6 +1138,9 @@ class LanceDataset(pa.dataset.Dataset):
             similar to its text under the column's MinHash LSH index (adds a
             ``_distance`` column equal to ``1 - estimated Jaccard similarity``;
             unindexed rows are scored on the fly unless ``fast_search`` is set).
+            For vector search, omitting ``k`` requests ``limit + offset`` neighbors
+            when a limit is set, or 10 otherwise. An explicit ``k`` caps the
+            neighbors before the scan skips ``offset`` rows.
             Vector search example:
 
             .. code-block:: python
@@ -1970,6 +1973,9 @@ class LanceDataset(pa.dataset.Dataset):
             similar to its text under the column's MinHash LSH index (adds a
             ``_distance`` column equal to ``1 - estimated Jaccard similarity``;
             unindexed rows are scored on the fly unless ``fast_search`` is set).
+            For vector search, omitting ``k`` requests ``limit + offset`` neighbors
+            when a limit is set, or 10 otherwise. An explicit ``k`` caps the
+            neighbors before the scan skips ``offset`` rows.
             Vector search example:
 
             .. code-block:: python
