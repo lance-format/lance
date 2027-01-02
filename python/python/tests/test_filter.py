@@ -306,6 +306,29 @@ def test_sql_current_date(tmp_path: Path):
     assert filtered.equals(dataset.to_table())
 
 
+def test_timestamps_after_2262_in_functions(tmp_path: Path):
+    """TIMESTAMP is in microseconds, inside a function call too. Nanoseconds cannot
+    hold 9999-12-31, a common value for "no end"."""
+    now = datetime.now()
+    past, late = datetime(2024, 1, 1), datetime(9999, 12, 31)
+    valid_to = [past, late, None]
+    table = pa.table(
+        {"id": range(3), "valid_to": pa.array(valid_to, pa.timestamp("us"))}
+    )
+    ds = lance.write_dataset(table, tmp_path)
+
+    for default in (past, late):
+        filled = f"coalesce(valid_to, TIMESTAMP '{default}')"
+        expected = [i for i, value in enumerate(valid_to) if (value or default) > now]
+        assert ds.to_table(filter=f"{filled} > now()")["id"].to_pylist() == expected
+        projected = ds.to_table(columns={"filled": filled})["filled"]
+        assert projected.to_pylist() == [value or default for value in valid_to]
+        assert projected.type == pa.timestamp("us")
+
+    ds.update({"valid_to": f"coalesce(valid_to, TIMESTAMP '{late}')"})
+    assert ds.to_table()["valid_to"].to_pylist() == [past, late, late]
+
+
 def _float_dictionary_table() -> pa.Table:
     # Both signs of zero and of NaN, as plain floats and dictionary encoded.
     negative_nan = float(np.copysign(np.nan, -1.0))
