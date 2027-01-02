@@ -8,14 +8,14 @@ use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::{
-    FLAG_BASE_PATHS, FLAG_BTREE_KEY_LAYOUT, FLAG_COVERED_INDEX_METADATA,
+    FLAG_BASE_PATHS, FLAG_BTREE_KEY_LAYOUT, FLAG_COLUMN_GROUP_LAYOUT, FLAG_COVERED_INDEX_METADATA,
     FLAG_DECIMAL32_AND_DECIMAL64, FLAG_DELETION_FILE_PATHS, FLAG_DELETION_FILES,
     FLAG_DISABLE_TRANSACTION_FILE, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX,
     FLAG_FRAGMENT_TREE, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_INDEX_MINOR_VERSIONS,
     FLAG_INLINE_DELETIONS, FLAG_LOCAL_FRAGMENT_ALIASES, FLAG_MANAGED_BLOBS,
     FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA,
     FLAG_ROW_ADDR_INDICES, FLAG_SPILLED_ROW_LINEAGE, FLAG_STABLE_ROW_IDS, FLAG_TABLE_CONFIG,
-    FLAG_TABLE_UUID, FLAG_UNKNOWN, FLAG_UNSTABLE_DATA_OVERLAY_FILES, FLAG_USE_V2_FORMAT_DEPRECATED,
+    FLAG_TABLE_UUID, FLAG_UNSTABLE_DATA_OVERLAY_FILES, FLAG_USE_V2_FORMAT_DEPRECATED,
     FLAG_ZONE_WRITE_SEEDS,
 };
 use lance_table::format::overlay::OverlayCoverage;
@@ -1349,15 +1349,18 @@ fn format_feature_flags(flags: u64) -> String {
         (FLAG_BTREE_KEY_LAYOUT, "btree_key_layout"),
         (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
         (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
+        (FLAG_COLUMN_GROUP_LAYOUT, "column_group_layout"),
         (FLAG_TABLE_UUID, "table_uuid"),
     ];
+    let known_mask = known_flags
+        .iter()
+        .fold(0u64, |mask, (flag, _)| mask | *flag);
     let mut names = known_flags
         .iter()
         .filter_map(|(flag, name)| if flags & flag != 0 { Some(*name) } else { None })
         .collect::<Vec<_>>();
-    // FLAG_UNKNOWN is the first bit after all known feature flags, so all lower
-    // bits are the known-mask. Keep future feature flags below FLAG_UNKNOWN.
-    let known_mask = FLAG_UNKNOWN - 1;
+    // Only bits this tool can name are known. Unallocated bits (currently
+    // 27 and 28) render as unknown rather than as unnamed known flags.
     let unknown = flags & !known_mask;
     if unknown != 0 {
         names.push("unknown");
@@ -1465,6 +1468,7 @@ mod tests {
     use crate::cli::LanceToolsArgs;
     use clap::Parser;
     use lance_core::datatypes::Schema;
+    use lance_table::feature_flags::FLAG_UNKNOWN;
     use std::num::NonZero;
     use std::path::{Path as FsPath, PathBuf};
 
@@ -1631,9 +1635,13 @@ mod tests {
             (FLAG_BTREE_KEY_LAYOUT, "btree_key_layout"),
             (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
             (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
+            (FLAG_COLUMN_GROUP_LAYOUT, "column_group_layout"),
             (FLAG_TABLE_UUID, "table_uuid"),
         ];
-        let rendered = format_feature_flags(FLAG_UNKNOWN - 1);
+        let known_mask = known_flags
+            .iter()
+            .fold(0u64, |mask, (flag, _)| mask | *flag);
+        let rendered = format_feature_flags(known_mask);
         for (_, name) in known_flags {
             assert!(
                 rendered.contains(name),
@@ -1641,6 +1649,9 @@ mod tests {
             );
         }
         assert!(!rendered.contains("unknown"), "{rendered}");
+
+        let unallocated = (FLAG_UNKNOWN - 1) & !known_mask;
+        assert!(format_feature_flags(unallocated).contains("unknown"));
 
         let future = format_feature_flags(FLAG_UNKNOWN);
         assert!(future.contains("unknown"), "{future}");

@@ -448,6 +448,16 @@ impl TryFrom<&pb::transaction::rewrite::RewrittenIndex> for RewrittenIndex {
     type Error = Error;
 
     fn try_from(message: &pb::transaction::rewrite::RewrittenIndex) -> Result<Self> {
+        if message
+            .new_index_files
+            .iter()
+            .any(|file| file.digest.is_some())
+        {
+            return Err(Error::not_supported(
+                "column-group index file digests are not supported by this version of Lance",
+            ));
+        }
+
         Ok(Self {
             old_id: message
                 .old_id
@@ -808,6 +818,7 @@ impl From<&RewrittenIndex> for pb::transaction::rewrite::RewrittenIndex {
                             file_metadata_size_bytes: f
                                 .file_metadata_size_bytes
                                 .map_or(0, NonZero::get),
+                            digest: None,
                         })
                         .collect()
                 })
@@ -1203,6 +1214,12 @@ mod tests {
 
         let message = pb::transaction::rewrite::RewrittenIndex::from(&rewritten_index);
         assert_eq!(RewrittenIndex::try_from(&message).unwrap(), rewritten_index);
+
+        let mut message = message;
+        message.new_index_files[0].digest = Some(vec![0; 32]);
+        let error = RewrittenIndex::try_from(&message).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("index file digests"), "{error}");
     }
 
     #[test]

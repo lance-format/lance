@@ -183,6 +183,16 @@ macro_rules! define_action_proto {
                     $(Some(pb_actions::action::Action::$variant(action)) => {
                         Ok(Self::$variant(action.try_into()?))
                     })*
+                    // Column-group actions are part of the format specification
+                    // but are not implemented by this build. Reject them rather
+                    // than interpret them as a partial operation.
+                    Some(pb_actions::action::Action::AddColumnGroup(_))
+                    | Some(pb_actions::action::Action::UpdateColumnGroup(_))
+                    | Some(pb_actions::action::Action::DropColumnGroup(_)) => {
+                        Err(Error::not_supported(
+                            "column-group actions are not supported by this version of Lance",
+                        ))
+                    }
                     // An action written by a newer Lance decodes to no known
                     // variant, because protobuf drops the field it does not
                     // know. Reject rather than skip: silently dropping an
@@ -578,6 +588,26 @@ mod tests {
             error.to_string().contains("written by a newer version"),
             "unexpected message: {error}"
         );
+    }
+
+    #[test]
+    fn test_column_group_actions_are_rejected() {
+        let actions = [
+            pb_actions::action::Action::AddColumnGroup(pb_actions::AddColumnGroup::default()),
+            pb_actions::action::Action::UpdateColumnGroup(pb_actions::UpdateColumnGroup::default()),
+            pb_actions::action::Action::DropColumnGroup(pb_actions::DropColumnGroup::default()),
+        ];
+        for action in actions {
+            let error = Action::try_from(pb_actions::Action {
+                action: Some(action),
+            })
+            .unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("column-group actions"),
+                "{error}"
+            );
+        }
     }
 
     #[rstest]

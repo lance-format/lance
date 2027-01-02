@@ -678,6 +678,16 @@ single named operation covers, such as appending a fragment and updating table
 config together, and makes the transaction a true diff of the manifest rather
 than a description of intent.
 
+!!! note "Column-group layouts"
+
+    On a table that uses the [column-group layout](column_group_manifest.md),
+    group definitions, references, and the high-water mark change only through
+    the `AddColumnGroup`, `UpdateColumnGroup`, and `DropColumnGroup` actions
+    (tags 30–32) inside a `CompositeOperation`. Group-owned index segments are
+    declared through `AddIndexSegment.column_group`. Other operations do not
+    create, remove, or modify definitions, references, or the high-water mark.
+    See [Transactions](column_group_manifest.md#transactions).
+
 <details>
 <summary>CompositeOperation protobuf message</summary>
 

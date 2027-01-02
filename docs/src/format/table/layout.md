@@ -16,6 +16,7 @@ are defined in the
 The dataset root is the location where the dataset was initially created.
 Every Lance dataset has exactly one dataset root, which serves as the primary storage location for the dataset's files.
 The dataset root contains the standard subdirectory structure (`data/`, `_blobs/`, `_versions/`, `_deletions/`, `_indices/`, `_refs/`, `tree/`) that organizes the dataset's files.
+A table using the [column-group layout](column_group_manifest.md) also stores group objects under `_column_manifests/`.
 
 ## Basic Layout
 
@@ -40,6 +41,9 @@ A Lance dataset in its basic form stores all files within the dataset root direc
     _indices/
         {UUID}/
             ...           -- Index content (different for each index type)
+    _column_manifests/
+        {prefix}/
+            {hash}.manifest -- Immutable per-group manifests (column-group layout)
     _refs/
         tags/
             *.json        -- Tag metadata
@@ -91,6 +95,12 @@ First, the reader determines the base path: if `base_id` is absent, the base pat
 Second, the reader constructs the full file path based on whether the base path represents a dataset root.
 For dataset roots (when `is_dataset_root` is true), the full path includes standard subdirectories: data files are located under `data/`, deletion files under `_deletions/`, and indices under `_indices/`.
 For non-root base paths (when `is_dataset_root` is false), the base path points directly to the file directory, and the file path is appended directly without subdirectory prefixes.
+
+On a table using the column-group layout, group manifests are stored under
+`_column_manifests/` at the group's data base root, and group-owned indices may
+live on an explicit base. See the
+[Column-Group Manifest specification](column_group_manifest.md) for the object
+paths and placement rules.
 
 Managed blob descriptors use the data file's implicit base (kind 4) or an
 explicit descriptor base ID (kind 5). The default dataset root needs no binding.
@@ -226,6 +236,15 @@ Example: `_transactions/5-550e8400-e29b-41d4-a716-446655440000.txn`
 Manifest files are stored in the `_versions/` directory with naming schemes that support atomic commits.
 
 See [Manifest Naming Schemes](transaction.md#manifest-naming-schemes) for details on the V1 and V2 patterns and their implications for version discovery.
+
+### Column-Group Manifests
+
+Pattern: `_column_manifests/{first two hex digits of hash}/{hash}.manifest`
+
+The path is relative to the group's data base root. The file name is the
+BLAKE3-256 content address of the canonical `ColumnManifest` payload, as
+defined in the
+[Column-Group Manifest specification](column_group_manifest.md#group-object-encoding).
 
 ### Version Hint
 

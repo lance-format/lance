@@ -6,6 +6,7 @@ nav:
   - Versioning: versioning.md
   - Transactions: transaction.md
   - Layout: layout.md
+  - Column Groups: column_group_manifest.md
   - Branch & Tag: branch_tag.md
   - Row ID & Lineage: row_id_lineage.md
   - Data Overlay Files: data_overlay_file.md
