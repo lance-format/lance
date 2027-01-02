@@ -601,6 +601,20 @@ def test_list():
         vec_to_table(vectors)
 
 
+@pytest.mark.parametrize("check_ndim", [True, False])
+@pytest.mark.parametrize("container", ["array", "list", "dict"])
+def test_vec_to_table_rejects_nested_vectors(container, check_ndim):
+    vectors = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    if container == "list":
+        vectors = vectors.tolist()
+    elif container == "dict":
+        vectors = dict(enumerate(vectors))
+
+    # Flattening first would turn two inputs into eight three-element vectors.
+    with pytest.raises(ValueError, match="one-dimensional vectors"):
+        vec_to_table(vectors, check_ndim=check_ndim)
+
+
 def test_vec_to_table_empty_without_ndim():
     for data in ([], {}):
         with pytest.raises(ValueError, match="pass ndim explicitly"):

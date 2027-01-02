@@ -47,8 +47,12 @@ def _normalize_vectors(vectors, ndim):
                     "pass ndim explicitly"
                 ) from None
             ndim = len(first)
-    values = np.array(vectors, dtype="float32", order="C").ravel()
-    return pa.FixedSizeListArray.from_arrays(values, list_size=ndim)
+    values = np.array(vectors, dtype="float32", order="C")
+    if values.ndim > 2:
+        raise ValueError(
+            f"Expected one-dimensional vectors, got input shape {values.shape}"
+        )
+    return pa.FixedSizeListArray.from_arrays(values.ravel(), list_size=ndim)
 
 
 def _validate_ndim(values, ndim):
@@ -110,7 +114,8 @@ def vec_to_table(
     ndim: int, optional
         Number of dimensions of the vectors. Inferred if omitted.
     check_ndim: bool, default True
-        Whether to verify that all vectors have the same length
+        Whether to verify that all vectors have the same length.
+        Each row must be a one-dimensional vector even when this is False.
 
     Returns
     -------
