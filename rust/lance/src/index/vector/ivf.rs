@@ -2944,7 +2944,11 @@ async fn merge_segments_inner(
         progress,
         spill_store,
     )
-    .await?;
+    .await;
+    if files.is_err() {
+        remove_incomplete_segment(storage, final_dir).await;
+    }
+    let files = files?;
     merged_segment = TableIndexMetadata {
         uuid: segment_uuid,
         fragment_bitmap: Some(fragment_bitmap),
@@ -3031,9 +3035,13 @@ async fn pack_row_major_rq_shard(
         keep_fragments,
         None,
     )
-    .await?;
+    .await;
+    if files.is_err() {
+        let dir = dataset.indices_dir().join(uuid.to_string());
+        remove_incomplete_segment(&dataset.table_state.storage, dir).await;
+    }
+    segment.files = Some(files?);
     segment.uuid = uuid;
-    segment.files = Some(files);
     segment.created_at = Some(chrono::Utc::now());
     Ok(segment)
 }
@@ -3055,8 +3063,6 @@ async fn merge_segments_to_dir(
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     spill_store: Option<Arc<dyn lance_io::spill::SpillStore>>,
 ) -> Result<Vec<IndexFile>> {
-    reset_final_segment_dir(storage, final_dir).await?;
-
     debug_assert!(!segments.is_empty(), "merge helper needs a source segment");
 
     // `source_dirs` already point at each segment directory; the fallback
@@ -3110,14 +3116,12 @@ fn infer_source_index_version(group: &[TableIndexMetadata]) -> Result<i32> {
     Ok(first)
 }
 
-/// Best-effort reset of one target directory before rewriting it.
-async fn reset_final_segment_dir(storage: &Storage, final_dir: &Path) -> Result<()> {
-    match storage.remove_dir_all(final_dir.clone()).await {
-        Ok(()) => {}
-        Err(lance_io::storage::Error::NotFound { .. }) => {}
-        Err(err) => return Err(err.into()),
+// Keep the source segments available for retries.
+async fn remove_incomplete_segment(storage: &Storage, dir: Path) {
+    match storage.remove_dir_all(dir.clone()).await {
+        Ok(()) | Err(lance_io::storage::Error::NotFound { .. }) => {}
+        Err(error) => warn!("Failed to remove incomplete IVF segment '{dir}': {error}"),
     }
-    Ok(())
 }
 
 async fn write_root_vector_index_from_auxiliary(

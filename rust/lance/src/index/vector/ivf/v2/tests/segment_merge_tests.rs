@@ -4,6 +4,9 @@
 //! Segment merge layout and recall regressions.
 
 use super::*;
+use crate::utils::test::FailingProxyStore;
+use lance_index::INDEX_FILE_NAME;
+use lance_io::storage::BackendWrapper;
 
 /// Ship a merge artifact the way a Spark or Ray driver does.
 ///
@@ -377,6 +380,49 @@ fn ivf_rq_params(ivf_params: IvfBuildParams, num_bits: u8) -> VectorIndexParams 
     let mut rq_params = RQBuildParams::with_rotation_type(num_bits, RQRotationType::Fast);
     rq_params.rotation = Some(quantizer.metadata_ref().clone());
     VectorIndexParams::with_ivf_rq_params(DistanceType::L2, ivf_params, rq_params)
+}
+
+#[rstest]
+#[case::cleanup_succeeds(false)]
+#[case::cleanup_fails(true)]
+#[tokio::test]
+async fn test_failed_lone_rq_shard_pack(#[case] fail_cleanup: bool) {
+    let (schema, batches) = make_two_fragment_batches();
+    let mut dataset = write_dataset_from_batches("memory://", schema, batches).await;
+    let params = shared_model_params(&dataset, IndexType::IvfRq).await;
+    let shard = build_vector_segment(&mut dataset, &params, vec![0, 1]).await;
+    assert!(!read_rq_segment_packed(&dataset, &shard.uuid).await);
+    let source_files = index_files(&dataset).await;
+
+    // The remapper finishes auxiliary.idx before it writes the root index.
+    let failures = Arc::new(FailingProxyStore::new());
+    failures.fail_when("put", INDEX_FILE_NAME, "injected root write failure");
+    if fail_cleanup {
+        failures.fail_when(
+            "delete",
+            INDEX_AUXILIARY_FILE_NAME,
+            "injected delete failure",
+        );
+    }
+    let failing = dataset.with_backend_wrappers([failures as Arc<dyn BackendWrapper>]);
+    let error = failing
+        .merge_existing_index_segments(vec![shard])
+        .await
+        .unwrap_err();
+    assert!(matches!(error.find_root(), Error::IO { .. }), "{error}");
+    assert!(
+        error.to_string().contains("injected root write failure"),
+        "{error}"
+    );
+
+    let remaining = index_files(&dataset).await;
+    if fail_cleanup {
+        assert!(source_files.is_subset(&remaining));
+        let (path, _) = remaining.difference(&source_files).exactly_one().unwrap();
+        assert_eq!(path.filename(), Some(INDEX_AUXILIARY_FILE_NAME));
+    } else {
+        assert_eq!(remaining, source_files);
+    }
 }
 
 /// A tree merge feeds the packed output of one merge level into the next,
