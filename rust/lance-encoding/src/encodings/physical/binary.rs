@@ -55,11 +55,20 @@ impl Default for BinaryMiniBlockEncoder {
 }
 
 const DEFAULT_AIM_MINICHUNK_SIZE: i64 = 4 * 1024;
+const ENV_LANCE_BINARY_MINIBLOCK_CHUNK_SIZE: &str = "LANCE_BINARY_MINIBLOCK_CHUNK_SIZE";
+
+fn parse_aim_minichunk_size(raw: &str) -> i64 {
+    lance_core::utils::parse::parse_env_int(ENV_LANCE_BINARY_MINIBLOCK_CHUNK_SIZE, raw, 1)
+        .unwrap_or_else(|err| {
+            log::warn!("{err}; falling back to default {DEFAULT_AIM_MINICHUNK_SIZE}");
+            DEFAULT_AIM_MINICHUNK_SIZE
+        })
+}
 
 pub static AIM_MINICHUNK_SIZE: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_BINARY_MINIBLOCK_CHUNK_SIZE")
-        .unwrap_or_else(|_| DEFAULT_AIM_MINICHUNK_SIZE.to_string())
-        .parse::<i64>()
+    std::env::var(ENV_LANCE_BINARY_MINIBLOCK_CHUNK_SIZE)
+        .ok()
+        .map(|raw| parse_aim_minichunk_size(&raw))
         .unwrap_or(DEFAULT_AIM_MINICHUNK_SIZE)
 });
 
@@ -4365,5 +4374,23 @@ mod tests {
                 assert_eq!(offs, vec![0, 3, 8, 13]);
             }
         }
+    }
+
+    #[test]
+    fn test_parse_aim_minichunk_size() {
+        assert_eq!(super::parse_aim_minichunk_size("8192"), 8192);
+        assert_eq!(super::parse_aim_minichunk_size(" 2048 \n"), 2048);
+        assert_eq!(
+            super::parse_aim_minichunk_size("0"),
+            super::DEFAULT_AIM_MINICHUNK_SIZE
+        );
+        assert_eq!(
+            super::parse_aim_minichunk_size("-1024"),
+            super::DEFAULT_AIM_MINICHUNK_SIZE
+        );
+        assert_eq!(
+            super::parse_aim_minichunk_size("invalid"),
+            super::DEFAULT_AIM_MINICHUNK_SIZE
+        );
     }
 }
