@@ -452,18 +452,22 @@ impl Scanner {
         Ok(PyArrowType(Box::new(reader)))
     }
 
-    #[pyo3(signature = (page_size, page_token=None))]
+    #[pyo3(signature = (page_size, page_token=None, max_results=None))]
     fn _read_page(
         &self,
         py: Python<'_>,
         page_size: usize,
         page_token: Option<String>,
+        max_results: Option<usize>,
     ) -> PyResult<(PyBatchReader, Option<String>)> {
         let page_size = NonZeroUsize::new(page_size)
             .ok_or_else(|| PyValueError::new_err("page_size must be positive"))?;
         let mut request = PageRequest::new(page_size);
         if let Some(token) = page_token {
             request = request.with_page_token(token);
+        }
+        if let Some(max_results) = max_results {
+            request = request.with_max_results(max_results);
         }
         let mut scanner = self.scanner.as_ref().clone();
         scanner.paginate(request);

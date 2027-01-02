@@ -1292,7 +1292,36 @@ if token is not None:
 Keep the same scanner, or reopen the original dataset version and recreate
 the scan with the same options. A token from a different snapshot or query
 is rejected. A `None` token marks the final page. Do not combine pagination
-with `limit`, `offset`, or search.
+with `limit` or `offset`.
+
+`to_page()` also reads the results of a full-text or vector search:
+
+```python
+scan = ds.scanner(
+    columns=["event_id"],
+    nearest={"column": "embedding", "q": query},
+    filter="status = 'ready'",
+    prefilter=True,
+)
+page, token = scan.to_page(100)
+if token is not None:
+    next_page, token = scan.to_page(100, page_token=token)
+```
+
+A filter on a search needs `prefilter=True`. If you set `k`, the pages of a
+vector search end after `k` rows in total. Without `k` they continue until the
+search has no more rows.
+
+Full-text pages follow the order of `_score`, and so do vector pages with
+`_distance` when no index is used. A vector index is read in steps. The first
+page reads the closest partitions and later pages add more, up to `nprobes` or
+`maximum_nprobes` if you set one of them. With `refine_factor`, rows are
+rescored in groups. A row from an index can therefore be closer than a row
+returned before it. No row is returned twice. Sort the rows by `_distance` if
+you need them in exact order.
+
+Hybrid searches, batch searches, HNSW indices and searches with `order_by`
+cannot be read in pages and raise `NotImplementedError`.
 
 ### Count matches while reading a page in Python
 

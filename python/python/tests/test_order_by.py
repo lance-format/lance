@@ -230,9 +230,116 @@ def test_cursor_page_rejects_limit_and_offset(tmp_path: Path, options):
         dataset.scanner(**options).to_page(1)
 
 
-def test_cursor_page_rejects_vector_search(tmp_path: Path):
-    data = pa.table({"vector": pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2))})
-    dataset = lance.write_dataset(data, tmp_path)
-    scan = dataset.scanner(nearest={"column": "vector", "q": [1.0, 2.0]})
-    with pytest.raises(NotImplementedError, match="vector or full-text search"):
-        scan.to_page(1)
+def _read_pages(scan, page_size: int) -> list[pa.Table]:
+    pages, token = [], None
+    while True:
+        page, token = scan.to_page(page_size, page_token=token)
+        pages.append(page)
+        if token is None:
+            return pages
+        assert page.num_rows == page_size
+
+
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_cursor_page_full_text_search(tmp_path: Path, stable_row_ids: bool):
+    # Few distinct texts, so most pages end between rows with equal scores.
+    texts = ["red", "red blue", "red red teal", "blue", None]
+    data = pa.table({"id": range(60), "text": [texts[i % 5] for i in range(60)]})
+    dataset = lance.write_dataset(
+        data.slice(0, 40),
+        tmp_path,
+        max_rows_per_file=15,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    dataset.create_scalar_index("text", "INVERTED")
+    # The last rows are not indexed.
+    dataset = lance.write_dataset(data.slice(40), tmp_path, mode="append")
+    dataset.delete("id % 11 = 0")
+
+    options = {
+        "columns": ["id"],
+        "full_text_query": "red teal",
+        "filter": "id != 6",
+        "prefilter": True,
+        "with_row_address": True,
+    }
+    expected = dataset.to_table(**options, limit=1000).to_pylist()
+    expected.sort(key=lambda row: (-row["_score"], row["_rowaddr"]))
+    assert len({row["_score"] for row in expected}) < len(expected) == 31
+
+    pages = _read_pages(dataset.scanner(**options), 5)
+    assert [page.num_rows for page in pages] == [5] * 6 + [1]
+    rows = pa.concat_tables(pages).to_pylist()
+    assert [row["id"] for row in rows] == [row["id"] for row in expected]
+    assert [row["_score"] for row in rows] == pytest.approx(
+        [row["_score"] for row in expected]
+    )
+
+
+@pytest.fixture(params=[None, "IVF_FLAT", "IVF_PQ"])
+def paged_vectors(tmp_path: Path, request):
+    # The distances to the origin are all different. Some vectors are null.
+    vectors = pa.array(
+        [None if i % 50 == 7 else [float(i * 37 % 300), 0.0] for i in range(300)],
+        pa.list_(pa.float32(), 2),
+    )
+    data = pa.table({"id": range(300), "vector": vectors})
+    dataset = lance.write_dataset(data.slice(0, 280), tmp_path, max_rows_per_file=100)
+    if request.param is not None:
+        options = {"num_sub_vectors": 1} if request.param == "IVF_PQ" else {}
+        dataset.create_index("vector", request.param, num_partitions=4, **options)
+    # The last rows are not indexed.
+    dataset = lance.write_dataset(data.slice(280), tmp_path, mode="append")
+    dataset.delete("id % 10 = 3")
+    return dataset, request.param
+
+
+def test_cursor_page_vector_search(paged_vectors):
+    dataset, index_type = paged_vectors
+    nearest = {"column": "vector", "q": [0.0, 0.0]}
+    scan = dataset.scanner(
+        columns=["id"], nearest=nearest, filter="id < 290", prefilter=True
+    )
+    pages = _read_pages(scan, 50)
+    rows = pa.concat_tables(pages)
+    matching = [i for i in range(290) if i % 10 != 3 and i % 50 != 7]
+    assert [page.num_rows for page in pages] == [50] * 5 + [5]
+    assert sorted(rows["id"].to_pylist()) == matching
+    if index_type != "IVF_PQ":
+        assert rows["id"].to_pylist() == sorted(matching, key=lambda i: i * 37 % 300)
+
+
+def test_cursor_page_k_caps_vector_search(paged_vectors):
+    dataset, _ = paged_vectors
+    nearest = {"column": "vector", "q": [0.0, 0.0], "k": 5}
+    scan = dataset.scanner(columns=["id"], nearest=nearest)
+    pages = _read_pages(scan, 2)
+    assert [page.num_rows for page in pages] == [2, 2, 1]
+
+    _, token = scan.to_page(2)
+    other_k = dataset.scanner(columns=["id"], nearest={**nearest, "k": 6})
+    with pytest.raises(ValueError, match="Pagination query mismatch"):
+        other_k.to_page(2, page_token=token)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"nearest": {"q": [[1.0, 2.0], [3.0, 4.0]]}}, "batch vector search"),
+        ({"nearest": {}, "order_by": ["text"]}, "nearest with order_by"),
+        ({"nearest": {}, "filter": "text = 'red'"}, "requires prefilter"),
+        ({"full_text_query": "red", "order_by": ["text"]}, "with order_by"),
+        ({"full_text_query": "red", "filter": "text = 'red'"}, "requires prefilter"),
+    ],
+)
+def test_cursor_page_rejects_unsupported_search(tmp_path: Path, options, message: str):
+    vectors = pa.array([[1.0, 2.0], [3.0, 4.0]], pa.list_(pa.float32(), 2))
+    dataset = lance.write_dataset(
+        pa.table({"vector": vectors, "text": ["red", "blue"]}), tmp_path
+    )
+    dataset.create_scalar_index("text", "INVERTED")
+    if "nearest" in options:
+        nearest = {"column": "vector", "q": [1.0, 2.0], **options["nearest"]}
+        options = {**options, "nearest": nearest}
+    with pytest.raises(NotImplementedError, match=message):
+        dataset.scanner(**options).to_page(1)
