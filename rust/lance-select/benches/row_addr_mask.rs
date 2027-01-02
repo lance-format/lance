@@ -21,6 +21,7 @@
 use std::ops::Range;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use lance_core::utils::address::RowAddress;
 use lance_select::{NullableRowAddrMask, NullableRowAddrSet, RowAddrMask, RowAddrTreeMap};
 
 /// Row counts we sweep across. Chosen to cover the realistic range of
@@ -128,6 +129,32 @@ fn bench_iter_runs_partial(c: &mut Criterion) {
                 }
                 std::hint::black_box(runs);
             });
+        });
+    }
+    group.finish();
+}
+
+/// A restricted mask inserts each compacted fragment as a range. A partition
+/// collects individual addresses and may cover only a fraction of the fragment.
+fn bench_selects_all_compacted_fragment(c: &mut Criterion) {
+    let mut group = c.benchmark_group("selects_all_compacted_fragment");
+    let start = u64::from(RowAddress::first_row(40));
+    let end = start + 1_000_000;
+    let dense: RowAddrTreeMap = (start..end).collect();
+    let sparse: RowAddrTreeMap = (start..end).step_by(256).collect();
+    let live = RowAddrTreeMap::from(start..end);
+    let mut gap = RowAddrTreeMap::from(start..start + 500_000);
+    gap.insert_range(start + 500_001..end);
+    for (name, rows, allowed) in [
+        ("covered", &dense, live.clone()),
+        ("sparse_covered", &sparse, live),
+        ("sparse_gap", &sparse, gap),
+        ("shorter", &dense, RowAddrTreeMap::from(start..end - 1)),
+        ("shifted_bitmap", &dense, (start + 1..=end).collect()),
+    ] {
+        let mask = RowAddrMask::from_allowed(allowed);
+        group.bench_function(name, |b| {
+            b.iter(|| mask.selects_all(std::hint::black_box(rows)))
         });
     }
     group.finish();
@@ -427,6 +454,7 @@ criterion_group!(
     bench_iter_addrs,
     bench_iter_runs,
     bench_iter_runs_partial,
+    bench_selects_all_compacted_fragment,
     bench_intersect_ranges,
     bench_range_to_ranges_round_trip,
     bench_range_to_ranges_round_trip_runs,
