@@ -228,25 +228,36 @@ fn clamp_initial_upload_size(raw: usize) -> (usize, bool) {
     (clamped, clamped != raw)
 }
 
+const ENV_LANCE_INITIAL_UPLOAD_SIZE: &str = "LANCE_INITIAL_UPLOAD_SIZE";
+
+fn parse_initial_upload_size(raw: &str) -> usize {
+    let parsed =
+        match lance_core::utils::parse::parse_env_int(ENV_LANCE_INITIAL_UPLOAD_SIZE, raw, 0) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!("{err}; falling back to default {INITIAL_UPLOAD_STEP}");
+                return INITIAL_UPLOAD_STEP;
+            }
+        };
+    let (clamped, was_clamped) = clamp_initial_upload_size(parsed);
+    if was_clamped {
+        // OnceLock caches the result, so this warning fires at most once per process.
+        tracing::warn!(
+            requested = parsed,
+            clamped,
+            "LANCE_INITIAL_UPLOAD_SIZE must be between 5MB and 5GB; clamping to valid range"
+        );
+    }
+    clamped
+}
+
 pub fn initial_upload_size() -> usize {
     static LANCE_INITIAL_UPLOAD_SIZE: OnceLock<usize> = OnceLock::new();
     *LANCE_INITIAL_UPLOAD_SIZE.get_or_init(|| {
-        let Some(raw) = std::env::var("LANCE_INITIAL_UPLOAD_SIZE")
+        std::env::var(ENV_LANCE_INITIAL_UPLOAD_SIZE)
             .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-        else {
-            return INITIAL_UPLOAD_STEP;
-        };
-        let (clamped, was_clamped) = clamp_initial_upload_size(raw);
-        if was_clamped {
-            // OnceLock caches the result, so this warning fires at most once per process.
-            tracing::warn!(
-                requested = raw,
-                clamped,
-                "LANCE_INITIAL_UPLOAD_SIZE must be between 5MB and 5GB; clamping to valid range"
-            );
-        }
-        clamped
+            .map(|raw| parse_initial_upload_size(&raw))
+            .unwrap_or(INITIAL_UPLOAD_STEP)
     })
 }
 
@@ -2754,6 +2765,16 @@ mod tests {
             clamp_initial_upload_size(usize::MAX),
             (MAX_UPLOAD_PART_SIZE, true)
         );
+    }
+
+    #[test]
+    fn parse_initial_upload_size_handles_whitespace_bounds_and_invalid() {
+        let valid = INITIAL_UPLOAD_STEP * 8;
+        assert_eq!(parse_initial_upload_size(&valid.to_string()), valid);
+        assert_eq!(parse_initial_upload_size(&format!(" {valid} \n")), valid);
+        assert_eq!(parse_initial_upload_size("0"), INITIAL_UPLOAD_STEP);
+        assert_eq!(parse_initial_upload_size("-1"), INITIAL_UPLOAD_STEP);
+        assert_eq!(parse_initial_upload_size("5MB"), INITIAL_UPLOAD_STEP);
     }
 
     /// Regression for the foot-gun where `LANCE_INITIAL_UPLOAD_SIZE=5368709120`
