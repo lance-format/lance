@@ -1214,7 +1214,8 @@ mod tests {
     use arrow_array::types::{Int32Type, Int64Type, UInt64Type};
     use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
     use arrow_schema::Schema as ArrowSchema;
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::{DataType, Field, Fields};
+    use arrow_select::concat::concat_batches;
     use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
     use datafusion::datasource::{MemTable, TableProvider};
     use lance_arrow::json::ARROW_JSON_EXT_NAME;
@@ -2883,6 +2884,89 @@ mod tests {
             .unwrap();
         pretty_assertions::assert_eq!(results.len(), 1);
         pretty_assertions::assert_eq!(results[0].column(0).as_primitive::<Int64Type>().value(0), 3);
+    }
+
+    /// A query on one field of a struct reads that field, not the whole struct.
+    #[rstest]
+    #[case::field("image['path']", "", &["path"])]
+    #[case::nested_field("image['meta']['tag']", "", &["meta", "tag"])]
+    // Without an index the filter runs first, and `image` is read for its matches.
+    #[case::filtered("image['path']", "WHERE id >= 0", &["path"])]
+    #[case::read_with_filter("image['width']", "WHERE id >= 0", &["width"])]
+    #[case::filter_on_sibling("image['path']", "WHERE image['width'] IS NOT NULL", &["path"])]
+    #[tokio::test]
+    async fn test_sql_struct_field_reads_only_that_field(
+        #[case] field: &str,
+        #[case] filter: &str,
+        #[case] path: &[&str],
+    ) {
+        let ds = image_dataset().await;
+        // The full read also caches the file metadata.
+        let all = ds.scan().try_into_batch().await.unwrap();
+        let storage = &ds.table_state.storage;
+        assert!(storage.io_stats_incremental().read_bytes >= IMAGE_PAYLOAD_BYTES);
+
+        let query = format!("SELECT {field} AS v FROM dataset {filter} ORDER BY id");
+        let batches = ds
+            .sql(&query)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let read_bytes = storage.io_stats_incremental().read_bytes;
+
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let mut expected = &all["image"];
+        for name in path {
+            expected = &expected.as_struct()[*name];
+        }
+        assert_eq!(&actual["v"], expected);
+        assert!(
+            read_bytes < IMAGE_PAYLOAD_BYTES / 10,
+            "`{query}` read {read_bytes} bytes"
+        );
+    }
+
+    /// The whole struct is still read when something in the query needs it.
+    #[tokio::test]
+    async fn test_sql_struct_field_with_whole_struct() {
+        let ds = image_dataset().await;
+        let all = ds.scan().try_into_batch().await.unwrap();
+        let batches = ds
+            .sql("SELECT image['path'] AS v, image, id FROM dataset ORDER BY id")
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(&actual["image"], &all["image"]);
+        assert_eq!(&actual["v"], &all["image"].as_struct()["path"]);
+    }
+
+    const IMAGE_PAYLOAD_BYTES: u64 = 2 * 256 * 4096;
+
+    /// 256 rows in 4 fragments, with two 4 KiB values in the `image` of each row.
+    async fn image_dataset() -> Dataset {
+        let meta = Fields::from(vec![
+            Field::new("tag", DataType::Utf8, true),
+            Field::new("raw", DataType::FixedSizeBinary(4096), true),
+        ]);
+        let image = Fields::from(vec![
+            Field::new("width", DataType::Int32, true),
+            Field::new("path", DataType::Utf8, true),
+            Field::new("bytes", DataType::FixedSizeBinary(4096), true),
+            Field::new("meta", DataType::Struct(meta), true),
+        ]);
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("image", array::rand_struct(image))
+            .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(64))
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
