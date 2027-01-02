@@ -655,6 +655,20 @@ fn inner_get_version<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetSnapshotIdentity<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+) -> JObject<'local> {
+    let dataset = ok_or_throw!(env, clone_dataset(&mut env, &java_dataset));
+    match dataset.inner.snapshot_identity() {
+        Some(identity) => {
+            ok_or_throw!(env, env.new_string(identity.as_str()).map_err(Error::from)).into()
+        }
+        None => JObject::null(),
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetLatestVersionId(
     mut env: JNIEnv,
     java_dataset: JObject,

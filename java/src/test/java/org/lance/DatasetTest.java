@@ -470,6 +470,15 @@ public class DatasetTest {
   }
 
   @Test
+  void testHistoricalSnapshotWithoutIdentity() {
+    Path path = Path.of("..", "test_data", "v0.5.9", "no_fragments").toAbsolutePath();
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset historical = Dataset.open(path.toString(), allocator)) {
+      assertTrue(historical.getSnapshotIdentity().isEmpty());
+    }
+  }
+
+  @Test
   void testDatasetVersion(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("dataset_version").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
@@ -478,6 +487,7 @@ public class DatasetTest {
       ZonedDateTime before = ZonedDateTime.now();
       try (Dataset dataset = testDataset.createEmptyDataset()) {
         ZonedDateTime time1 = dataset.getVersion().getDataTime();
+        String identity = dataset.getSnapshotIdentity().orElseThrow();
         assertEquals(1, dataset.version());
         assertEquals(dataset.getVersion().getId(), dataset.version());
         assertTrue(time1.isEqual(before) || time1.isAfter(before));
@@ -488,6 +498,8 @@ public class DatasetTest {
         // Write first batch of data
         try (Dataset dataset2 = testDataset.write(1, 5)) {
           ZonedDateTime time2 = dataset2.getVersion().getDataTime();
+          assertEquals(identity, dataset.getSnapshotIdentity().orElseThrow());
+          assertNotEquals(identity, dataset2.getSnapshotIdentity().orElseThrow());
           assertEquals(1, dataset.version());
           assertEquals(dataset.getVersion().getId(), dataset.version());
           assertEquals(2, dataset.latestVersion());
@@ -501,6 +513,7 @@ public class DatasetTest {
           // Open dataset with version 1
           ReadOptions options1 = new ReadOptions.Builder().setVersion(1).build();
           try (Dataset datasetV1 = Dataset.open(allocator, datasetPath, options1)) {
+            assertEquals(identity, datasetV1.getSnapshotIdentity().orElseThrow());
             assertEquals(1, datasetV1.version());
             assertEquals(datasetV1.getVersion().getId(), datasetV1.version());
             assertTrue(time1.isEqual(dataset.getVersion().getDataTime()));

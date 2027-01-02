@@ -1633,6 +1633,28 @@ public class Dataset implements Closeable {
   private native Version nativeGetVersion();
 
   /**
+   * Returns the opaque identity of the currently opened snapshot, without a storage read. A table
+   * recreated at the same URI can reuse a version number. Compare identities when passing work
+   * between readers that must use the same revision.
+   *
+   * <pre>{@code
+   * String expected = dataset.getSnapshotIdentity().orElseThrow();
+   * boolean matches = worker.getSnapshotIdentity().filter(expected::equals).isPresent();
+   * }</pre>
+   *
+   * @return the snapshot identity, or empty for historical manifests without the required
+   *     transaction identity or commit timestamp
+   */
+  public Optional<String> getSnapshotIdentity() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return Optional.ofNullable(nativeGetSnapshotIdentity());
+    }
+  }
+
+  private native String nativeGetSnapshotIdentity();
+
+  /**
    * Gets the table UUID from the opened snapshot without accessing storage. Versions and branches
    * share a UUID. Independent clones have their own UUID.
    *
