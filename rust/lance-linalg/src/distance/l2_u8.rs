@@ -12,7 +12,8 @@
 //!   1. scalar     — portable reference, also used for tails
 //!   2. avx2       — VPSADBW-style abs diff + VPMADDWD squaring, 32 elements/iter
 //!   3. avx512vnni — same approach with VPDPWSSD accumulation, 64 elements/iter
-//!   4. dotprod    — NEON UABD abs diff + UDOT over four accumulators, 64 elements/iter
+//!   4. neon       — absolute differences and widening squares, 32 elements/iter
+//!   5. dotprod    — NEON UABD abs diff + UDOT over four accumulators, 64 elements/iter
 //!
 //! ## Algorithm
 //!
@@ -36,7 +37,7 @@ lance_core::dispatch! {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            &[arm::L2_U8_DOTPROD, L2_U8_SCALAR]
+            &[arm::L2_U8_DOTPROD, arm::L2_U8_NEON, L2_U8_SCALAR]
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
@@ -186,6 +187,38 @@ mod arm {
     use std::arch::aarch64::*;
 
     use super::{L2U8Kernel, l2_u8_scalar};
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) L2_U8_NEON: L2U8Kernel)]
+        /// Square each absolute difference in u16, then add pairs directly into u32 lanes.
+        /// Even two maximal products would overflow a u16 sum.
+        pub(super) fn l2_u8_neon(a: &[u8], b: &[u8]) -> u32 {
+            let len = a.len().min(b.len());
+            let (left, left_rest) = a[..len].as_chunks::<32>();
+            let (right, right_rest) = b[..len].as_chunks::<32>();
+            let mut sums = [vdupq_n_u32(0); 4];
+            for (left, right) in left.iter().zip(right) {
+                // SAFETY: Each chunk holds 32 bytes and NEON permits unaligned loads.
+                let (x, y) = unsafe { (vld1q_u8_x2(left.as_ptr()), vld1q_u8_x2(right.as_ptr())) };
+                let (d0, d1) = (vabdq_u8(x.0, y.0), vabdq_u8(x.1, y.1));
+                sums[0] = vpadalq_u16(sums[0], vmull_u8(vget_low_u8(d0), vget_low_u8(d0)));
+                sums[1] = vpadalq_u16(sums[1], vmull_high_u8(d0, d0));
+                sums[2] = vpadalq_u16(sums[2], vmull_u8(vget_low_u8(d1), vget_low_u8(d1)));
+                sums[3] = vpadalq_u16(sums[3], vmull_high_u8(d1, d1));
+            }
+            let mut sum = vaddq_u32(vaddq_u32(sums[0], sums[1]), vaddq_u32(sums[2], sums[3]));
+            let (left, left_tail) = left_rest.as_chunks::<8>();
+            let (right, right_tail) = right_rest.as_chunks::<8>();
+            for (left, right) in left.iter().zip(right) {
+                // SAFETY: Each remaining chunk holds eight bytes.
+                let (x, y) = unsafe { (vld1_u8(left.as_ptr()), vld1_u8(right.as_ptr())) };
+                let d = vabd_u8(x, y);
+                sum = vpadalq_u16(sum, vmull_u8(d, d));
+            }
+            vaddvq_u32(sum).wrapping_add(l2_u8_scalar(left_tail, right_tail))
+        }
+    }
 
     lance_core::target_kernel! {
         #[target_features("dotprod")]
@@ -350,11 +383,16 @@ mod tests {
     /// Guards against the tests above silently skipping the NEON kernel.
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn selects_dotprod_kernel_when_supported() {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            assert!(arm::L2_U8_DOTPROD.kernel().is_some());
-            assert_eq!(L2_U8.selected().name(), arm::L2_U8_DOTPROD.name());
-        }
+    fn selects_best_available_arm_kernel() {
+        let expected = if std::arch::is_aarch64_feature_detected!("dotprod") {
+            arm::L2_U8_DOTPROD
+        } else if std::arch::is_aarch64_feature_detected!("neon") {
+            arm::L2_U8_NEON
+        } else {
+            L2_U8_SCALAR
+        };
+        assert!(expected.kernel().is_some());
+        assert_eq!(L2_U8.selected().name(), expected.name());
     }
 
     /// The SIMD kernels are safe functions, so unequal lengths must stay in
