@@ -28,7 +28,6 @@ use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::scalar::inverted::{
     load_segment_details, load_segment_params, load_segments_with_index_name,
 };
-use crate::index::segment_coverage::SegmentCoverage;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{
     PreFilterMasks, build_prefilter, build_prefilter_restricted_to_fragments,
@@ -51,9 +50,9 @@ use super::corpus::SharedFtsScorer;
 use super::matches::native_search_error;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
-    combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_addrs_and_scores,
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
-    open_fts_segment, resolve_fts_segment_coverage, translate_legacy_row_ids_and_scores,
+    SearchSegment, SearchSegments, combined_columns_the_prefilter_may_match, cutoff_tie_unresolved,
+    finalize_row_addrs_and_scores, fts_completes_cutoff_ties, fts_segments_are_address_domain,
+    indexed_stable_row_id_resolver, translate_legacy_row_ids_and_scores,
     widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
@@ -402,9 +401,7 @@ struct ColumnPlan<'a> {
 enum OpenWork<'a> {
     Segment {
         slot: usize,
-        column: &'a str,
-        segment: &'a IndexMetadata,
-        coverage: Option<(Arc<SegmentCoverage>, usize)>,
+        segment: SearchSegment<'a>,
     },
     OmittedParams {
         slot: usize,
@@ -492,16 +489,14 @@ async fn resolve_column_plan<'a>(
     })
 }
 
-async fn resolve_column_coverage(
-    dataset: &Dataset,
-    plan: &ColumnPlan<'_>,
-) -> DataFusionResult<Option<Arc<SegmentCoverage>>> {
-    if plan.selected.is_empty() {
-        return Ok(None);
+async fn prepare_column_segments<'a>(
+    dataset: &'a Dataset,
+    plan: &'a ColumnPlan<'_>,
+) -> DataFusionResult<SearchSegments<'a>> {
+    if !plan.selected.is_empty() {
+        load_segment_details(dataset, plan.column, &plan.selected).await?;
     }
-    let _details = load_segment_details(dataset, plan.column, &plan.selected).await?;
-    let coverage = resolve_fts_segment_coverage(dataset, &plan.selected).await?;
-    Ok(coverage.map(Arc::new))
+    Ok(SearchSegments::resolve(dataset, plan.column, &plan.selected).await?)
 }
 
 async fn run_open_work(
@@ -510,23 +505,8 @@ async fn run_open_work(
     metrics: &FtsIndexMetrics,
 ) -> DataFusionResult<OpenOutput> {
     match item {
-        OpenWork::Segment {
-            slot,
-            column,
-            segment,
-            coverage,
-        } => {
-            let coverage_ref = coverage
-                .as_ref()
-                .map(|(cov, seg_idx)| (cov.as_ref(), *seg_idx));
-            let index = open_fts_segment(
-                dataset,
-                column,
-                segment,
-                coverage_ref,
-                &metrics.index_metrics,
-            )
-            .await?;
+        OpenWork::Segment { slot, segment } => {
+            let index = segment.open(None, &metrics.index_metrics).await?;
             Ok(OpenOutput::Segment { slot, index })
         }
         OpenWork::OmittedParams { slot, segment } => {
@@ -611,26 +591,23 @@ pub(super) async fn open_combined_fields_scan(
 
     // Phase 2: validate details and resolve coverage in slot order, then run all
     // segment opens and omitted param loads through one bounded flat stream.
-    let mut coverage_futs = Vec::with_capacity(column_plans.len());
+    let mut prepare_futs = Vec::with_capacity(column_plans.len());
     for plan in &column_plans {
-        coverage_futs.push(resolve_column_coverage(dataset, plan));
+        prepare_futs.push(prepare_column_segments(dataset, plan));
     }
-    let coverages: Vec<Option<Arc<SegmentCoverage>>> = stream::iter(coverage_futs)
+    let searches: Vec<_> = stream::iter(prepare_futs)
         .buffered(cap)
         .try_collect()
         .await?;
 
     let mut open_futs = Vec::new();
-    for (plan, coverage) in column_plans.iter().zip(coverages.iter()) {
-        for (seg_idx, segment) in plan.selected.iter().enumerate() {
-            let seg_coverage = coverage.as_ref().map(|cov| (Arc::clone(cov), seg_idx));
+    for (plan, search) in column_plans.iter().zip(&searches) {
+        for segment in search.iter() {
             open_futs.push(run_open_work(
                 dataset,
                 OpenWork::Segment {
                     slot: plan.slot,
-                    column: plan.column,
                     segment,
-                    coverage: seg_coverage,
                 },
                 metrics,
             ));
