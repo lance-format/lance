@@ -178,7 +178,7 @@ where
 /// the document from search results. NaN only when no token has a defined
 /// distance.
 #[inline]
-fn nearest_token_distance(distances: impl Iterator<Item = f32>) -> f32 {
+pub(super) fn nearest_token_distance(distances: impl Iterator<Item = f32>) -> f32 {
     distances
         .filter(|distance| !distance.is_nan())
         .min_by(f32::total_cmp)
