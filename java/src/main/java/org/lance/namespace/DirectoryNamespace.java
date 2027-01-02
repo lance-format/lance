@@ -433,6 +433,13 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
     return fromJson(responseJson, RenameTableResponse.class);
   }
 
+  /**
+   * Insert Arrow IPC data into a table. When appending to an existing table, Decimal128 values for
+   * Decimal32 or Decimal64 fields of the same scale (top-level or nested) are narrowed to the
+   * target type; a value outside the target precision throws {@link
+   * org.lance.namespace.errors.InvalidInputException}. Input declaring Decimal32 or Decimal64
+   * throws {@link UnsupportedOperationException}.
+   */
   @Override
   public InsertIntoTableResponse insertIntoTable(
       InsertIntoTableRequest request, byte[] requestData) {
@@ -442,6 +449,13 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
     return fromJson(responseJson, InsertIntoTableResponse.class);
   }
 
+  /**
+   * Merge-insert Arrow IPC data into a table. For an existing table, Decimal128 values for
+   * Decimal32 or Decimal64 fields of the same scale (top-level or nested, including match keys) are
+   * narrowed to the target type; a value outside the target precision throws {@link
+   * org.lance.namespace.errors.InvalidInputException}. Input declaring Decimal32 or Decimal64
+   * throws {@link UnsupportedOperationException}.
+   */
   @Override
   public MergeInsertIntoTableResponse mergeInsertIntoTable(
       MergeInsertIntoTableRequest request, byte[] requestData) {

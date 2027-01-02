@@ -17,130 +17,43 @@
 //! the narrowing once Arrow Java supports these widths
 //! (<https://github.com/apache/arrow-java/issues/1228>).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, ArrayRef, BooleanBufferBuilder, FixedSizeListArray, GenericListArray, LargeListArray,
-    ListArray, MapArray, OffsetSizeTrait, PrimitiveArray, StructArray, make_array,
-};
-use arrow::buffer::{NullBuffer, OffsetBuffer};
-use arrow::compute::{CastOptions, cast, cast_with_options};
+use arrow::array::{ArrayRef, make_array};
+use arrow::compute::cast;
 use arrow::ipc::convert::{fb_to_schema, try_schema_from_ipc_buffer};
 use arrow::ipc::reader::{FileReader, StreamReader};
 use arrow::ipc::writer::{FileWriter, StreamWriter};
 use arrow::ipc::{Block, Footer, Message, MessageHeader, root_as_footer, root_as_message};
 use arrow::record_batch::{RecordBatchIterator, RecordBatchReader};
 use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
-use arrow_array::types::Decimal128Type;
-use arrow_schema::{
-    ArrowError, DECIMAL128_MAX_PRECISION, DataType, Field, FieldRef, Fields, Schema, SchemaRef,
-};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use jni::JNIEnv;
 use jni::objects::JObject;
 use lance::Error as LanceError;
 use lance::datatypes::LogicalType;
+pub(crate) use lance_arrow::decimal::has_narrowable_decimal;
+use lance_arrow::decimal::{
+    NarrowDecimalError, find_narrow_decimal, narrow_array_with_fallback, narrow_batch,
+    narrowed_schema, narrowed_type,
+};
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::import_vec_from_method;
 
-/// The type `source` is cast to so its Decimal128 values match the Decimal32 or
-/// Decimal64 values of `target`, or `None` when nothing changes.
-///
-/// Decimals may sit inside structs, lists, large lists, fixed-size lists and maps of
-/// the same kind in both types. Struct children are matched by name, and the result
-/// keeps the source's child order, names, nullability and metadata. The scales must
-/// be equal. A cast would round silently when the scale shrinks, so a scale mismatch
-/// is left to the write to reject as a schema mismatch.
-fn narrowed_type_for_lance(source: &DataType, target: &DataType) -> Option<DataType> {
-    let narrowed_field = |source: &FieldRef, target: &FieldRef| {
-        narrowed_type_for_lance(source.data_type(), target.data_type())
-            .map(|data_type| Arc::new(source.as_ref().clone().with_data_type(data_type)))
-    };
-    match (source, target) {
-        (DataType::Decimal128(_, source_scale), DataType::Decimal32(_, target_scale))
-        | (DataType::Decimal128(_, source_scale), DataType::Decimal64(_, target_scale))
-            if source_scale == target_scale =>
-        {
-            Some(target.clone())
+fn map_narrow_error(err: NarrowDecimalError) -> ArrowError {
+    match err {
+        NarrowDecimalError::Overflow { .. } => {
+            ArrowError::from(LanceError::invalid_input(err.to_string()))
         }
-        (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
-            let mut changed = false;
-            let fields: Vec<FieldRef> = source_fields
-                .iter()
-                .map(|source| {
-                    let target = target_fields.iter().find(|t| t.name() == source.name());
-                    match target.and_then(|target| narrowed_field(source, target)) {
-                        Some(field) => {
-                            changed = true;
-                            field
-                        }
-                        None => source.clone(),
-                    }
-                })
-                .collect();
-            changed.then(|| DataType::Struct(fields.into()))
-        }
-        (DataType::List(source), DataType::List(target)) => {
-            narrowed_field(source, target).map(DataType::List)
-        }
-        (DataType::LargeList(source), DataType::LargeList(target)) => {
-            narrowed_field(source, target).map(DataType::LargeList)
-        }
-        (DataType::FixedSizeList(source, size), DataType::FixedSizeList(target, target_size))
-            if size == target_size =>
-        {
-            narrowed_field(source, target).map(|item| DataType::FixedSizeList(item, *size))
-        }
-        (DataType::Map(source, sorted), DataType::Map(target, _)) => {
-            narrowed_field(source, target).map(|entries| DataType::Map(entries, *sorted))
-        }
-        _ => None,
+        NarrowDecimalError::Arrow(err) => err,
     }
-}
-
-/// `source` with its Decimal128 values retyped to the Decimal32/Decimal64 values of
-/// the field of the same name in `target` (see [`narrowed_type_for_lance`]), or `None`
-/// when no field changes. Field order, nullability and metadata stay those of
-/// `source`, which may cover only some of `target`'s columns in any order.
-fn narrowed_schema_for_lance(source: &Schema, target: &Schema) -> Option<SchemaRef> {
-    if !target
-        .fields()
-        .iter()
-        .any(|field| find_narrow_decimal(field.data_type()).is_some())
-    {
-        return None;
-    }
-    let mut target_fields = HashMap::with_capacity(target.fields().len());
-    for field in target.fields() {
-        target_fields
-            .entry(field.name())
-            .or_insert(field.data_type());
-    }
-    let mut changed = false;
-    let fields: Vec<FieldRef> = source
-        .fields()
-        .iter()
-        .map(|field| {
-            let target_type = target_fields
-                .get(field.name())
-                .and_then(|target_type| narrowed_type_for_lance(field.data_type(), target_type));
-            match target_type {
-                Some(data_type) => {
-                    changed = true;
-                    Arc::new(field.as_ref().clone().with_data_type(data_type))
-                }
-                None => field.clone(),
-            }
-        })
-        .collect();
-    changed.then(|| Arc::new(Schema::new_with_metadata(fields, source.metadata().clone())))
 }
 
 /// The type Java receives for `data_type`, or `None` when it needs no change.
@@ -259,9 +172,18 @@ fn widen_batch(
     RecordBatch::try_new(target.clone(), columns)
 }
 
-/// Restore decimal widths for writes and aggregate states. Reject values outside the
-/// target precision instead of turning them into nulls.
+/// Restore decimal widths for writes. Reject values outside the target precision
+/// instead of turning them into nulls.
 fn narrow_batch_for_lance(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+) -> std::result::Result<RecordBatch, ArrowError> {
+    narrow_batch(batch, schema).map_err(map_narrow_error)
+}
+
+/// Restore decimal widths for aggregate states, including SQL-only container types
+/// widened on export (dictionaries, list views, and run-end encoded arrays).
+fn restore_aggregate_batch(
     batch: RecordBatch,
     schema: &SchemaRef,
 ) -> std::result::Result<RecordBatch, ArrowError> {
@@ -276,136 +198,31 @@ fn narrow_batch_for_lance(
         .columns()
         .iter()
         .zip(schema.fields())
-        .map(|(column, field)| narrow_column(column, field.data_type(), field.name()))
+        .map(|(column, field)| restore_aggregate_column(column, field.data_type(), field.name()))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     RecordBatch::try_new(schema.clone(), columns)
 }
 
-fn narrow_column(
+fn restore_aggregate_column(
     column: &ArrayRef,
     target: &DataType,
     path: &str,
 ) -> std::result::Result<ArrayRef, ArrowError> {
-    narrow_visible_column(column, target, path, None)
+    narrow_array_with_fallback(column, target, path, &restore_sql_only_column)
+        .map_err(map_narrow_error)
 }
 
-/// [`narrow_column`] for a column whose slots outside `visible` are hidden by an
-/// ancestor: a null struct or list entry, or a list value no entry refers to. Hidden
-/// values are not checked against the target precision and are written as zero, which
-/// fits every precision; Lance drops or masks them on write. `None` means every slot
-/// is visible.
-fn narrow_visible_column(
+fn restore_sql_only_column(
     column: &ArrayRef,
     target: &DataType,
     path: &str,
-    visible: Option<&NullBuffer>,
-) -> std::result::Result<ArrayRef, ArrowError> {
-    if column.data_type() == target {
-        return Ok(column.clone());
-    }
-    if matches!(column.data_type(), DataType::Decimal128(..))
-        && narrowed_type_for_lance(column.data_type(), target).is_some()
-    {
-        return narrow_decimal(
-            column.as_primitive::<Decimal128Type>(),
-            target,
-            path,
-            visible,
-        );
-    }
-    let visible = NullBuffer::union(column.nulls(), visible);
-    let child_path = |name: &str| format!("{path}.{name}");
-    match (column.data_type(), target) {
-        (DataType::Struct(_), DataType::Struct(fields)) if same_struct_shape(column, fields) => {
-            let array = column.as_struct();
-            let children = array
-                .columns()
-                .iter()
-                .zip(fields)
-                .map(|(child, field)| {
-                    narrow_visible_column(
-                        child,
-                        field.data_type(),
-                        &child_path(field.name()),
-                        visible.as_ref(),
-                    )
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            return Ok(Arc::new(StructArray::try_new(
-                fields.clone(),
-                children,
-                array.nulls().cloned(),
-            )?));
-        }
-        (DataType::List(_), DataType::List(item)) => {
-            let array = column.as_list::<i32>();
-            let values = narrow_list_values(array, item, path, visible.as_ref())?;
-            return Ok(Arc::new(ListArray::try_new(
-                item.clone(),
-                array.offsets().clone(),
-                values,
-                array.nulls().cloned(),
-            )?));
-        }
-        (DataType::LargeList(_), DataType::LargeList(item)) => {
-            let array = column.as_list::<i64>();
-            let values = narrow_list_values(array, item, path, visible.as_ref())?;
-            return Ok(Arc::new(LargeListArray::try_new(
-                item.clone(),
-                array.offsets().clone(),
-                values,
-                array.nulls().cloned(),
-            )?));
-        }
-        (DataType::FixedSizeList(_, size), DataType::FixedSizeList(item, target_size))
-            if size == target_size =>
-        {
-            let array = column.as_fixed_size_list();
-            let value_visible = visible.map(|visible| {
-                let size = *size as usize;
-                NullBuffer::from_iter((0..array.values().len()).map(|i| visible.is_valid(i / size)))
-            });
-            let values = narrow_visible_column(
-                array.values(),
-                item.data_type(),
-                &child_path(item.name()),
-                value_visible.as_ref(),
-            )?;
-            // A size-0 list has no values to infer its length from.
-            return Ok(Arc::new(FixedSizeListArray::try_new_with_length(
-                item.clone(),
-                *size,
-                values,
-                array.nulls().cloned(),
-                array.len(),
-            )?));
-        }
-        (DataType::Map(_, _), DataType::Map(entries, sorted)) => {
-            let array = column.as_map();
-            let entry_visible =
-                visible_list_values(array.offsets(), array.entries().len(), visible.as_ref());
-            let narrowed = narrow_visible_column(
-                &(Arc::new(array.entries().clone()) as ArrayRef),
-                entries.data_type(),
-                &child_path(entries.name()),
-                entry_visible.as_ref(),
-            )?;
-            return Ok(Arc::new(MapArray::try_new(
-                entries.clone(),
-                array.offsets().clone(),
-                narrowed.as_struct().clone(),
-                array.nulls().cloned(),
-                *sorted,
-            )?));
-        }
-        _ => {}
-    }
-
+) -> std::result::Result<ArrayRef, NarrowDecimalError> {
     if widened_type(target).as_ref() != Some(column.data_type()) {
         return Err(ArrowError::SchemaError(format!(
             "Column '{path}' cannot be restored from {} to {target}",
             column.data_type()
-        )));
+        ))
+        .into());
     }
     // For aggregate states the declared fields already match the widened plan.
     // Preserve offsets, validity and dictionary keys, converting only the leaves.
@@ -432,13 +249,15 @@ fn narrow_visible_column(
                     return Err(ArrowError::SchemaError(format!(
                         "Column '{path}' cannot be restored from {} to {target}",
                         column.data_type()
-                    )));
+                    ))
+                    .into());
                 }
             };
-            narrow_column(
+            narrow_array_with_fallback(
                 &make_array(child.clone()),
                 child_type,
                 &format!("{path}.{name}"),
+                &restore_sql_only_column,
             )
             .map(|array| array.to_data())
         })
@@ -449,96 +268,6 @@ fn narrow_visible_column(
             .child_data(children)
             .build()?,
     ))
-}
-
-/// Casts Decimal128 values to `target`, rejecting a visible value outside its
-/// precision. The result keeps the source's validity.
-fn narrow_decimal(
-    decimal: &PrimitiveArray<Decimal128Type>,
-    target: &DataType,
-    path: &str,
-    visible: Option<&NullBuffer>,
-) -> std::result::Result<ArrayRef, ArrowError> {
-    // Arrow trusts the declared precision when it fits the target and even casts
-    // values behind nulls in that fast path. Retag the shared buffers, with hidden
-    // slots marked null, so the checked cast visits only values a reader can see.
-    let checked_nulls = NullBuffer::union(decimal.nulls(), visible);
-    let checked = PrimitiveArray::<Decimal128Type>::new(decimal.values().clone(), checked_nulls)
-        .with_precision_and_scale(DECIMAL128_MAX_PRECISION, decimal.scale())?;
-    let narrowed = cast_with_options(
-        &checked,
-        target,
-        &CastOptions {
-            safe: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|err| {
-        ArrowError::from(LanceError::invalid_input(format!(
-            "Column '{path}' cannot be narrowed from {} to {target} for Lance: {err}",
-            decimal.data_type()
-        )))
-    })?;
-    if visible.is_none() {
-        return Ok(narrowed);
-    }
-    // The cast left hidden slots as zeros. Put back the source's own validity.
-    Ok(make_array(
-        narrowed
-            .into_data()
-            .into_builder()
-            .nulls(decimal.nulls().cloned())
-            .build()?,
-    ))
-}
-
-/// Whether `column` is a struct whose children have `fields`' names in order.
-fn same_struct_shape(column: &ArrayRef, fields: &Fields) -> bool {
-    let DataType::Struct(source) = column.data_type() else {
-        return false;
-    };
-    source.len() == fields.len()
-        && source
-            .iter()
-            .zip(fields)
-            .all(|(source, target)| source.name() == target.name())
-}
-
-fn narrow_list_values<O: OffsetSizeTrait>(
-    array: &GenericListArray<O>,
-    item: &FieldRef,
-    path: &str,
-    visible: Option<&NullBuffer>,
-) -> std::result::Result<ArrayRef, ArrowError> {
-    let values_visible = visible_list_values(array.offsets(), array.values().len(), visible);
-    narrow_visible_column(
-        array.values(),
-        item.data_type(),
-        &format!("{path}.{}", item.name()),
-        values_visible.as_ref(),
-    )
-}
-
-/// Which of a list's `values_len` values belong to a visible entry, or `None` when
-/// all of them do.
-fn visible_list_values<O: OffsetSizeTrait>(
-    offsets: &OffsetBuffer<O>,
-    values_len: usize,
-    visible: Option<&NullBuffer>,
-) -> Option<NullBuffer> {
-    let first = offsets.first().map_or(0, |offset| offset.as_usize());
-    let last = offsets.last().map_or(0, |offset| offset.as_usize());
-    if visible.is_none() && first == 0 && last == values_len {
-        return None;
-    }
-    let mut builder = BooleanBufferBuilder::new(values_len);
-    builder.append_n(first, false);
-    for (entry, window) in offsets.windows(2).enumerate() {
-        let (start, end) = (window[0].as_usize(), window[1].as_usize());
-        builder.append_n(end - start, visible.is_none_or(|v| v.is_valid(entry)));
-    }
-    builder.append_n(values_len - last, false);
-    Some(NullBuffer::new(builder.finish()))
 }
 
 /// Only the coordinator's exact Java representation may be restored to native states.
@@ -566,7 +295,7 @@ pub(crate) fn aggregate_input(
             )));
         }
         if java_schema.is_some() {
-            narrow_batch_for_lance(batch, &target)
+            restore_aggregate_batch(batch, &target)
         } else {
             Ok(batch)
         }
@@ -647,7 +376,7 @@ pub(crate) fn narrow_reader_for_lance(
 ) -> Result<Box<dyn RecordBatchReader + Send>> {
     let source = reader.schema();
     reject_java_narrow_decimals(&source)?;
-    Ok(match narrowed_schema_for_lance(&source, target) {
+    Ok(match narrowed_schema(&source, target) {
         Some(schema) => Box::new(NarrowedReader {
             inner: reader,
             schema,
@@ -660,7 +389,7 @@ pub(crate) fn narrow_reader_for_lance(
 /// at a time.
 pub(crate) fn narrow_batch_to_target(batch: RecordBatch, target: &Schema) -> Result<RecordBatch> {
     reject_java_narrow_decimals(batch.schema_ref())?;
-    match narrowed_schema_for_lance(batch.schema_ref(), target) {
+    match narrowed_schema(batch.schema_ref(), target) {
         Some(schema) => narrow_batch_for_lance(batch, &schema).map_err(narrowed_batch_error),
         None => Ok(batch),
     }
@@ -744,7 +473,7 @@ pub(crate) fn prepare_new_columns_reader(
             )));
         }
         let source_type = source_field.data_type();
-        if narrowed_type_for_lance(source_type, &target_type).is_none() {
+        if narrowed_type(source_type, &target_type).is_none() {
             return Err(Error::input_error(format!(
                 "Column '{name}' cannot be narrowed from {source_type} to {target_type}: expected Decimal128 with the same scale"
             )));
@@ -773,49 +502,6 @@ pub(crate) fn widen_batch_for_java(batch: RecordBatch) -> Result<RecordBatch> {
     match widened_schema(&batch.schema()) {
         Some(schema) => Ok(widen_batch(batch, &schema)?),
         None => Ok(batch),
-    }
-}
-
-/// Whether `schema` has a Decimal128 value at any depth that [`narrow_reader_for_lance`]
-/// could narrow, so a write needs the target schema.
-pub(crate) fn has_narrowable_decimal(schema: &Schema) -> bool {
-    fn in_type(data_type: &DataType) -> bool {
-        match data_type {
-            DataType::Decimal128(..) => true,
-            DataType::Struct(fields) => fields.iter().any(|f| in_type(f.data_type())),
-            DataType::List(item)
-            | DataType::LargeList(item)
-            | DataType::FixedSizeList(item, _)
-            | DataType::Map(item, _) => in_type(item.data_type()),
-            _ => false,
-        }
-    }
-    schema.fields().iter().any(|f| in_type(f.data_type()))
-}
-
-/// The path below `data_type` and the type of its first Decimal32 or Decimal64.
-fn find_narrow_decimal(data_type: &DataType) -> Option<(Vec<String>, DataType)> {
-    let in_field = |field: &Field| {
-        find_narrow_decimal(field.data_type()).map(|(mut path, found)| {
-            path.insert(0, field.name().clone());
-            (path, found)
-        })
-    };
-    match data_type {
-        DataType::Decimal32(_, _) | DataType::Decimal64(_, _) => {
-            Some((Vec::new(), data_type.clone()))
-        }
-        DataType::List(item)
-        | DataType::LargeList(item)
-        | DataType::ListView(item)
-        | DataType::LargeListView(item)
-        | DataType::FixedSizeList(item, _)
-        | DataType::Map(item, _) => in_field(item),
-        DataType::Struct(fields) => fields.iter().find_map(|f| in_field(f)),
-        DataType::Union(fields, _) => fields.iter().find_map(|(_, f)| in_field(f)),
-        DataType::RunEndEncoded(_, values) => in_field(values),
-        DataType::Dictionary(_, value) => find_narrow_decimal(value),
-        _ => None,
     }
 }
 
@@ -1114,7 +800,7 @@ mod tests {
     use arrow::ipc::reader::StreamReader;
     use arrow::ipc::writer::IpcWriteOptions;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Decimal32Type, Int32Type};
+    use arrow_array::types::{Decimal32Type, Decimal128Type, Int32Type};
     use arrow_array::{
         Array, ArrayRef, Decimal32Array, Decimal64Array, Decimal128Array, DictionaryArray,
         FixedSizeListArray, Int32Array, LargeListArray, ListArray, MapArray, RecordBatchIterator,
@@ -2093,6 +1779,44 @@ mod tests {
         assert!(err.to_string().contains("state.item"), "{err}");
         let err = restored.next().unwrap().unwrap_err();
         assert!(err.to_string().contains("batch schema mismatch"), "{err}");
+    }
+
+    #[test]
+    fn aggregate_input_masks_hidden_values_in_duplicate_name_structs() {
+        let state = |ty| {
+            Arc::new(Schema::new(vec![Field::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        Field::new("a", DataType::Int32, true),
+                        Field::new("a", ty, true),
+                    ]
+                    .into(),
+                ),
+                true,
+            )]))
+        };
+        let native = state(DataType::Decimal32(9, 2));
+        let java = state(DataType::Decimal128(9, 2));
+        let nulls = Some(NullBuffer::from(vec![true, false]));
+        let struct_array = StructArray::new(
+            vec![
+                Arc::new(Field::new("a", DataType::Int32, true)),
+                Arc::new(Field::new("a", DataType::Decimal128(9, 2), true)),
+            ]
+            .into(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+                decimal128_column(9, 2, vec![Some(125), Some(OVERFLOW)]),
+            ],
+            nulls,
+        );
+        let batch = RecordBatch::try_new(java.clone(), vec![Arc::new(struct_array)]).unwrap();
+        let input = RecordBatchIterator::new(vec![Ok(batch)], java);
+        let mut restored = aggregate_input(input, native.clone()).unwrap();
+        let result = restored.next().unwrap().unwrap();
+        assert_eq!(result.schema(), native);
+        assert!(result.column(0).is_null(1));
     }
 
     #[test]

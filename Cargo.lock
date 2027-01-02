@@ -5418,6 +5418,7 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "lance",
+ "lance-arrow",
  "lance-core",
  "lance-derive",
  "lance-index",

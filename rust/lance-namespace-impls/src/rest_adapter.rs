@@ -4020,6 +4020,204 @@ mod tests {
             assert_eq!(stats.num_rows, 6);
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_rest_decimal128_narrowing_and_overflow_status() {
+            use arrow::array::{
+                Decimal32Array, Decimal128Array, Int32Array,
+                cast::AsArray,
+                types::{Decimal32Type, Int32Type},
+            };
+            use arrow::datatypes::{DataType, Field, Schema};
+            use arrow::ipc::writer::StreamWriter;
+            use arrow::record_batch::{RecordBatch, RecordBatchIterator};
+            use futures::TryStreamExt;
+            use lance::dataset::{Dataset, WriteParams};
+            use lance_namespace::LanceNamespace;
+            use lance_namespace::error::{ErrorCode, NamespaceError};
+
+            let fixture = RestServerFixture::new().await;
+            let table_id = vec!["decimal_rest_table".to_string()];
+
+            let declared = fixture
+                .namespace
+                .declare_table(DeclareTableRequest {
+                    id: Some(table_id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let location = declared.location.unwrap();
+
+            let target_schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("d", DataType::Decimal32(9, 2), true),
+            ]));
+            let seed = RecordBatch::try_new(
+                target_schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![1])),
+                    Arc::new(
+                        Decimal32Array::from(vec![Some(100)])
+                            .with_precision_and_scale(9, 2)
+                            .unwrap(),
+                    ),
+                ],
+            )
+            .unwrap();
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(seed)], target_schema),
+                &location,
+                Some(WriteParams {
+                    data_storage_version: Some("2.3".parse().unwrap()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            let make_ipc = |id: i32, val: i128| {
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("d", DataType::Decimal128(38, 2), true),
+                ]));
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(vec![id])),
+                        Arc::new(
+                            Decimal128Array::from(vec![Some(val)])
+                                .with_precision_and_scale(38, 2)
+                                .unwrap(),
+                        ),
+                    ],
+                )
+                .unwrap();
+                let mut buf = Vec::new();
+                {
+                    let mut writer = StreamWriter::try_new(&mut buf, &schema).unwrap();
+                    writer.write(&batch).unwrap();
+                    writer.finish().unwrap();
+                }
+                bytes::Bytes::from(buf)
+            };
+
+            // Insert via REST narrows Decimal128 into Decimal32.
+            let resp = fixture
+                .namespace
+                .insert_into_table(
+                    InsertIntoTableRequest {
+                        id: Some(table_id.clone()),
+                        mode: Some("append".to_string()),
+                        ..Default::default()
+                    },
+                    make_ipc(2, 250),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.num_inserted_rows, Some(1));
+            assert_eq!(resp.version, Some(2));
+
+            // Merge insert via REST narrows Decimal128 into Decimal32.
+            let merge_resp = fixture
+                .namespace
+                .merge_insert_into_table(
+                    MergeInsertIntoTableRequest {
+                        id: Some(table_id.clone()),
+                        on: Some(vec!["id".to_string()]),
+                        when_matched_update_all: Some(true),
+                        when_not_matched_insert_all: Some(true),
+                        ..Default::default()
+                    },
+                    make_ipc(1, -350),
+                )
+                .await
+                .unwrap();
+            assert_eq!(merge_resp.num_updated_rows, Some(1));
+            assert_eq!(merge_resp.version, Some(3));
+
+            // Verify persisted on-disk type and values after REST insert + merge_insert.
+            let ds = Dataset::open(&location).await.unwrap();
+            let stored = Schema::from(ds.schema());
+            assert_eq!(
+                stored.field_with_name("d").unwrap().data_type(),
+                &DataType::Decimal32(9, 2)
+            );
+            let batches: Vec<RecordBatch> = ds
+                .scan()
+                .try_into_stream()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let mut rows = Vec::new();
+            for batch in &batches {
+                let ids = batch["id"].as_primitive::<Int32Type>();
+                let ds_col = batch["d"].as_primitive::<Decimal32Type>();
+                for i in 0..batch.num_rows() {
+                    rows.push((ids.value(i), ds_col.value(i)));
+                }
+            }
+            rows.sort_unstable();
+            assert_eq!(rows, vec![(1, -350), (2, 250)]);
+
+            // Overflow over plain HTTP returns 400 Bad Request with ErrorCode::InvalidInput (13)
+            // for both insert and merge_insert.
+            let insert_url = format!(
+                "http://127.0.0.1:{}/v1/table/decimal_rest_table/insert?mode=append",
+                fixture.server_handle.port()
+            );
+            let http_resp = reqwest::Client::new()
+                .post(&insert_url)
+                .header("Content-Type", "application/vnd.apache.arrow.stream")
+                .body(make_ipc(3, 1_000_000_000))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(http_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            let err_body: serde_json::Value = http_resp.json().await.unwrap();
+            assert_eq!(err_body["code"], ErrorCode::InvalidInput.as_u32());
+
+            let merge_url = format!(
+                "http://127.0.0.1:{}/v1/table/decimal_rest_table/merge_insert?on=id&when_matched_update_all=true&when_not_matched_insert_all=true",
+                fixture.server_handle.port()
+            );
+            let merge_http_resp = reqwest::Client::new()
+                .post(&merge_url)
+                .header("Content-Type", "application/vnd.apache.arrow.stream")
+                .body(make_ipc(1, 1_000_000_000))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(merge_http_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            let merge_err_body: serde_json::Value = merge_http_resp.json().await.unwrap();
+            assert_eq!(merge_err_body["code"], ErrorCode::InvalidInput.as_u32());
+
+            // Overflow through RestNamespace client maps to NamespaceError::InvalidInput
+            // and leaves the table at version 3.
+            let err = fixture
+                .namespace
+                .insert_into_table(
+                    InsertIntoTableRequest {
+                        id: Some(table_id),
+                        mode: Some("append".to_string()),
+                        ..Default::default()
+                    },
+                    make_ipc(3, 1_000_000_000),
+                )
+                .await
+                .unwrap_err();
+            match &err {
+                lance_core::Error::Namespace { source, .. } => {
+                    let ns_err = source.downcast_ref::<NamespaceError>().unwrap();
+                    assert_eq!(ns_err.code(), ErrorCode::InvalidInput, "{ns_err}");
+                }
+                other => panic!("expected NamespaceError::InvalidInput, got {other:?}"),
+            }
+            let ds = Dataset::open(&location).await.unwrap();
+            assert_eq!(ds.version().version, 3);
+        }
+
         // ============================================================================
         // DynamicContextProvider Integration Test
         // ============================================================================

@@ -25,6 +25,7 @@ import org.lance.Transaction;
 import org.lance.WriteParams;
 import org.lance.expire.ExpireVersionsPolicy;
 import org.lance.namespace.errors.ErrorCode;
+import org.lance.namespace.errors.InvalidInputException;
 import org.lance.namespace.errors.LanceNamespaceException;
 import org.lance.namespace.model.CountTableRowsRequest;
 import org.lance.namespace.model.CreateNamespaceRequest;
@@ -61,6 +62,8 @@ import org.lance.namespace.model.ListTableVersionsRequest;
 import org.lance.namespace.model.ListTableVersionsResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
+import org.lance.namespace.model.MergeInsertIntoTableRequest;
+import org.lance.namespace.model.MergeInsertIntoTableResponse;
 import org.lance.namespace.model.NamespaceExistsRequest;
 import org.lance.namespace.model.QueryTableRequest;
 import org.lance.namespace.model.QueryTableRequestVector;
@@ -76,6 +79,7 @@ import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowFileReader;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
@@ -1518,6 +1522,138 @@ public class DirectoryNamespaceTest {
                     new InsertIntoTableRequest().id(Arrays.asList("decimals")), decimal32Data));
     assertTrue(error.getMessage().contains("Column 'd'"), error.getMessage());
     assertTrue(error.getMessage().contains("Decimal128"), error.getMessage());
+  }
+
+  @Test
+  void testDecimal128NarrowedOnInsertAndMergeInsert() throws Exception {
+    List<String> tableId = Arrays.asList("decimals_narrow");
+    DeclareTableResponse declared =
+        namespaceClient.declareTable(new DeclareTableRequest().id(tableId));
+    String location = declared.getLocation();
+
+    Field nestedTargetField =
+        new Field(
+            "s",
+            FieldType.nullable(ArrowType.Struct.INSTANCE),
+            Collections.singletonList(
+                new Field("amount", FieldType.nullable(new ArrowType.Decimal(9, 2, 32)), null)));
+    Schema targetSchema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.notNullable(new ArrowType.Int(32, true)), null),
+                new Field("d", FieldType.nullable(new ArrowType.Decimal(9, 2, 32)), null),
+                nestedTargetField));
+    Dataset.create(
+            allocator,
+            location,
+            targetSchema,
+            new WriteParams.Builder().withDataStorageVersion("next").build())
+        .close();
+
+    byte[] firstIpc = createNestedDecimal128Ipc(1, new BigDecimal("12.34"), new BigDecimal("5.60"));
+    InsertIntoTableResponse insertResp =
+        namespaceClient.insertIntoTable(
+            new InsertIntoTableRequest().id(tableId).mode("append"), firstIpc);
+    assertEquals(1L, insertResp.getNumInsertedRows());
+    assertEquals(2L, insertResp.getVersion());
+
+    byte[] mergeIpc = createNestedDecimal128Ipc(1, new BigDecimal("-9.50"), new BigDecimal("8.25"));
+    MergeInsertIntoTableResponse mergeResp =
+        namespaceClient.mergeInsertIntoTable(
+            new MergeInsertIntoTableRequest()
+                .id(tableId)
+                .addOnItem("id")
+                .whenMatchedUpdateAll(true)
+                .whenNotMatchedInsertAll(true),
+            mergeIpc);
+    assertEquals(1L, mergeResp.getNumUpdatedRows());
+    assertEquals(3L, mergeResp.getVersion());
+
+    // Confirm on-disk types remained Decimal32(9, 2) for both top-level and nested columns.
+    try (Dataset dataset = Dataset.open(location, allocator)) {
+      ArrowType expectedDecimal32 = new ArrowType.Decimal(9, 2, 32);
+      assertEquals(
+          expectedDecimal32,
+          dataset.getLanceSchema().fields().stream()
+              .filter(f -> f.getName().equals("d"))
+              .findFirst()
+              .orElseThrow()
+              .getType());
+      assertEquals(
+          expectedDecimal32,
+          dataset.getLanceSchema().fields().stream()
+              .filter(f -> f.getName().equals("s"))
+              .findFirst()
+              .orElseThrow()
+              .getChildren()
+              .stream()
+              .filter(f -> f.getName().equals("amount"))
+              .findFirst()
+              .orElseThrow()
+              .getType());
+    }
+
+    byte[] queryResult =
+        namespaceClient
+            .queryTable(
+                new QueryTableRequest().id(tableId).k(10).vector(new QueryTableRequestVector()))
+            .getData();
+    try (ArrowFileReader reader =
+        new ArrowFileReader(new ByteArrayReadableSeekableByteChannel(queryResult), allocator)) {
+      assertTrue(reader.loadNextBatch());
+      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+      assertEquals(1, root.getRowCount());
+      assertEquals(new BigDecimal("-9.50"), ((DecimalVector) root.getVector("d")).getObject(0));
+      StructVector s = (StructVector) root.getVector("s");
+      assertEquals(new BigDecimal("8.25"), s.getChild("amount", DecimalVector.class).getObject(0));
+    }
+
+    // Overflowing Decimal128 throws InvalidInputException and leaves the table at v3.
+    byte[] overflowIpc =
+        createNestedDecimal128Ipc(2, new BigDecimal("10000000.00"), new BigDecimal("1.00"));
+    InvalidInputException overflow =
+        assertThrows(
+            InvalidInputException.class,
+            () ->
+                namespaceClient.insertIntoTable(
+                    new InsertIntoTableRequest().id(tableId).mode("append"), overflowIpc));
+    assertTrue(overflow.getMessage().contains("d"), overflow.getMessage());
+
+    try (Dataset dataset = Dataset.open(location, allocator)) {
+      assertEquals(3L, dataset.version());
+    }
+  }
+
+  private byte[] createNestedDecimal128Ipc(int id, BigDecimal dVal, BigDecimal nestedVal)
+      throws IOException {
+    Field nestedField =
+        new Field(
+            "s",
+            FieldType.nullable(ArrowType.Struct.INSTANCE),
+            Collections.singletonList(
+                new Field("amount", FieldType.nullable(new ArrowType.Decimal(18, 2, 128)), null)));
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.notNullable(new ArrowType.Int(32, true)), null),
+                new Field("d", FieldType.nullable(new ArrowType.Decimal(18, 2, 128)), null),
+                nestedField));
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      ((IntVector) root.getVector("id")).setSafe(0, id);
+      ((DecimalVector) root.getVector("d")).setSafe(0, dVal);
+      StructVector s = (StructVector) root.getVector("s");
+      s.setIndexDefined(0);
+      s.getChild("amount", DecimalVector.class).setSafe(0, nestedVal);
+      root.setRowCount(1);
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        writer.start();
+        writer.writeBatch();
+        writer.end();
+      }
+      return out.toByteArray();
+    }
   }
 
   @Test

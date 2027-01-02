@@ -562,6 +562,7 @@ impl LanceNamespace for DirectoryNamespace {
                 reader,
                 write_mode,
                 request.storage_options.clone(),
+                "create_table",
             )
             .await;
         let dataset = match write_result {
@@ -2116,14 +2117,39 @@ impl LanceNamespace for DirectoryNamespace {
 
         let branch = Self::normalized_branch(request.branch.as_deref())?;
         // A branch forks from an existing version, so only an insert on main creates the table.
-        let dataset =
-            if branch.is_none() && !self.table_uri_has_actual_manifests(&table_uri).await? {
-                self.write_reader_to_table(&table_uri, None, reader, WriteMode::Create, None)
-                    .await?
-            } else {
-                self.write_reader_to_table(&table_uri, branch, reader, mode, None)
-                    .await?
-            };
+        let dataset = if branch.is_none()
+            && !self.table_uri_has_actual_manifests(&table_uri).await?
+        {
+            self.write_reader_to_table(
+                &table_uri,
+                None,
+                reader,
+                WriteMode::Create,
+                None,
+                "insert_into_table",
+            )
+            .await?
+        } else if matches!(mode, WriteMode::Append)
+            && lance_arrow::decimal::has_narrowable_decimal(&reader.schema())
+        {
+            let existing = self
+                .load_branch_dataset(&table_uri, branch, None, "insert_into_table")
+                .await?;
+            let target = arrow_schema::Schema::from(existing.schema());
+            let reader = super::resolve::narrow_reader_for_target(reader, &target);
+            self.write_reader_to_dataset(
+                Arc::new(existing),
+                &table_uri,
+                reader,
+                WriteMode::Append,
+                None,
+                "insert_into_table",
+            )
+            .await?
+        } else {
+            self.write_reader_to_table(&table_uri, branch, reader, mode, None, "insert_into_table")
+                .await?
+        };
 
         Ok(InsertIntoTableResponse {
             transaction_id: None,
@@ -2150,7 +2176,14 @@ impl LanceNamespace for DirectoryNamespace {
         // A branch forks from an existing version, so only a merge on main creates the table.
         if branch.is_none() && !table_has_manifests {
             let dataset = self
-                .write_reader_to_table(&table_uri, None, reader, WriteMode::Create, None)
+                .write_reader_to_table(
+                    &table_uri,
+                    None,
+                    reader,
+                    WriteMode::Create,
+                    None,
+                    "merge_insert_into_table",
+                )
                 .await?;
             let version = dataset.version().version as i64;
             return Ok(MergeInsertIntoTableResponse {
@@ -2212,6 +2245,9 @@ impl LanceNamespace for DirectoryNamespace {
         if let Some(use_index) = request.use_index {
             merge_builder.use_index(use_index);
         }
+
+        let target = arrow_schema::Schema::from(dataset.schema());
+        let reader = super::resolve::narrow_reader_for_target(reader, &target);
 
         let (dataset, stats) = merge_builder
             .try_build()

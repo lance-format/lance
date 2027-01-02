@@ -115,16 +115,20 @@ import java.util.stream.Collectors;
  * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
  * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
  * and scale. Appending to an existing dataset, merge insert, fragment column updates, {@link
- * ShardWriter#put(ArrowReader, long)}, and data overlays ({@link
- * org.lance.fragment.OverlayWriter#writeBatch(org.apache.arrow.vector.VectorSchemaRoot)}) accept
- * Decimal128 values for Decimal32 and Decimal64 values of the same scale, at the top level or
- * inside structs, lists, large lists, fixed-size lists and maps. Struct children are matched by
+ * ShardWriter#put(ArrowReader, long)}, data overlays ({@link
+ * org.lance.fragment.OverlayWriter#writeBatch(org.apache.arrow.vector.VectorSchemaRoot)}), and
+ * existing-table namespace appends and merge inserts ({@link
+ * org.lance.namespace.DirectoryNamespace#insertIntoTable}, {@link
+ * org.lance.namespace.DirectoryNamespace#mergeInsertIntoTable}, and REST servers backed by it)
+ * accept Decimal128 values for Decimal32 and Decimal64 values of the same scale, at the top level
+ * or inside structs, lists, large lists, fixed-size lists and maps. Struct children are matched by
  * name. Fragment writes also accept these values when the target schema is supplied through {@link
  * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts Decimal128
  * values for new top-level Decimal32 and Decimal64 columns declared through {@link
  * #addColumns(ArrowArrayStream, Schema, Optional)}. A value outside the target precision throws
- * {@link IllegalArgumentException}. Input data that declares a Decimal32 or Decimal64 field throws
- * {@link UnsupportedOperationException}.
+ * {@link IllegalArgumentException} (or {@link org.lance.namespace.errors.InvalidInputException} on
+ * namespace writes). Input data that declares a Decimal32 or Decimal64 field throws {@link
+ * UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
   static {

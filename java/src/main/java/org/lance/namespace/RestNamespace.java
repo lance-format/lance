@@ -351,6 +351,11 @@ public class RestNamespace implements LanceNamespace, Closeable {
     return fromJson(responseJson, RenameTableResponse.class);
   }
 
+  /**
+   * Insert Arrow IPC data into a table. Input declaring Decimal32 or Decimal64 throws {@link
+   * UnsupportedOperationException}; send Decimal128 values instead when appending to an existing
+   * Decimal32 or Decimal64 table on a compatible server (such as {@link RestAdapter}).
+   */
   @Override
   public InsertIntoTableResponse insertIntoTable(
       InsertIntoTableRequest request, byte[] requestData) {
@@ -360,6 +365,11 @@ public class RestNamespace implements LanceNamespace, Closeable {
     return fromJson(responseJson, InsertIntoTableResponse.class);
   }
 
+  /**
+   * Merge-insert Arrow IPC data into a table. Input declaring Decimal32 or Decimal64 throws {@link
+   * UnsupportedOperationException}; send Decimal128 values instead for an existing Decimal32 or
+   * Decimal64 table on a compatible server (such as {@link RestAdapter}).
+   */
   @Override
   public MergeInsertIntoTableResponse mergeInsertIntoTable(
       MergeInsertIntoTableRequest request, byte[] requestData) {

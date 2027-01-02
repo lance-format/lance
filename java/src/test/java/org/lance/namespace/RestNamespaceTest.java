@@ -51,6 +51,8 @@ import org.lance.namespace.model.DropTableIndexRequest;
 import org.lance.namespace.model.DropTableIndexResponse;
 import org.lance.namespace.model.DropTableRequest;
 import org.lance.namespace.model.DropTableResponse;
+import org.lance.namespace.model.InsertIntoTableRequest;
+import org.lance.namespace.model.InsertIntoTableResponse;
 import org.lance.namespace.model.JsonArrowField;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
@@ -63,7 +65,11 @@ import org.lance.namespace.model.ListTableVersionsResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 import org.lance.namespace.model.MaterializedViewUdtfEntry;
+import org.lance.namespace.model.MergeInsertIntoTableRequest;
+import org.lance.namespace.model.MergeInsertIntoTableResponse;
 import org.lance.namespace.model.NamespaceExistsRequest;
+import org.lance.namespace.model.QueryTableRequest;
+import org.lance.namespace.model.QueryTableRequestVector;
 import org.lance.namespace.model.RenameTableRequest;
 import org.lance.namespace.model.RenameTableResponse;
 import org.lance.namespace.model.TableExistsRequest;
@@ -73,15 +79,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowFileReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.ByteArrayReadableSeekableByteChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -92,11 +101,13 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
+import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -1005,6 +1016,109 @@ public class RestNamespaceTest {
           assertEquals(schema, reopened.getSchema());
         }
       }
+    }
+  }
+
+  @Test
+  void testDecimal128NarrowedThroughRestNamespace() throws Exception {
+    List<String> tableId = Arrays.asList("rest_decimal32");
+    String location = namespace.declareTable(new DeclareTableRequest().id(tableId)).getLocation();
+
+    Schema targetSchema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.notNullable(new ArrowType.Int(32, true)), null),
+                new Field("d", FieldType.nullable(new ArrowType.Decimal(9, 2, 32)), null)));
+    Dataset.create(
+            allocator,
+            location,
+            targetSchema,
+            new WriteParams.Builder().withDataStorageVersion("next").build())
+        .close();
+
+    byte[] insertData = createDecimal128Ipc(1, new BigDecimal("42.50"));
+    InsertIntoTableResponse insertResp =
+        namespace.insertIntoTable(
+            new InsertIntoTableRequest().id(tableId).mode("append"), insertData);
+    assertEquals(1L, insertResp.getNumInsertedRows());
+    assertEquals(2L, insertResp.getVersion());
+
+    byte[] mergeData = createDecimal128Ipc(1, new BigDecimal("-7.25"));
+    MergeInsertIntoTableResponse mergeResp =
+        namespace.mergeInsertIntoTable(
+            new MergeInsertIntoTableRequest()
+                .id(tableId)
+                .addOnItem("id")
+                .whenMatchedUpdateAll(true)
+                .whenNotMatchedInsertAll(true),
+            mergeData);
+    assertEquals(1L, mergeResp.getNumUpdatedRows());
+    assertEquals(3L, mergeResp.getVersion());
+
+    byte[] queryData =
+        namespace
+            .queryTable(
+                new QueryTableRequest().id(tableId).k(10).vector(new QueryTableRequestVector()))
+            .getData();
+    try (ArrowFileReader reader =
+        new ArrowFileReader(new ByteArrayReadableSeekableByteChannel(queryData), allocator)) {
+      assertTrue(reader.loadNextBatch());
+      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+      assertEquals(1, root.getRowCount());
+      assertEquals(new BigDecimal("-7.25"), ((DecimalVector) root.getVector("d")).getObject(0));
+    }
+
+    byte[] overflowData = createDecimal128Ipc(2, new BigDecimal("10000000.00"));
+    InvalidInputException overflow =
+        assertThrows(
+            InvalidInputException.class,
+            () ->
+                namespace.insertIntoTable(
+                    new InsertIntoTableRequest().id(tableId).mode("append"), overflowData));
+    assertTrue(overflow.getMessage().contains("d"), overflow.getMessage());
+
+    // Declaring Decimal32 directly from Java is still rejected at the JNI boundary.
+    Schema decimal32Schema =
+        new Schema(
+            Collections.singletonList(
+                new Field("d", FieldType.nullable(new ArrowType.Decimal(9, 2, 32)), null)));
+    byte[] decimal32Data;
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(decimal32Schema, allocator)) {
+      root.allocateNew();
+      root.setRowCount(0);
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        writer.start();
+        writer.writeBatch();
+        writer.end();
+      }
+      decimal32Data = out.toByteArray();
+    }
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            namespace.insertIntoTable(
+                new InsertIntoTableRequest().id(tableId).mode("append"), decimal32Data));
+  }
+
+  private byte[] createDecimal128Ipc(int id, BigDecimal dVal) throws Exception {
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.notNullable(new ArrowType.Int(32, true)), null),
+                new Field("d", FieldType.nullable(new ArrowType.Decimal(18, 2, 128)), null)));
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      ((IntVector) root.getVector("id")).setSafe(0, id);
+      ((DecimalVector) root.getVector("d")).setSafe(0, dVal);
+      root.setRowCount(1);
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        writer.start();
+        writer.writeBatch();
+        writer.end();
+      }
+      return out.toByteArray();
     }
   }
 }
