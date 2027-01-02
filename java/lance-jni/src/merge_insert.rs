@@ -185,6 +185,12 @@ fn create_merge_insert_job(
     let source_dedupe_behavior = extract_source_dedupe_behavior(env, jparam)?;
 
     let dataset = unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
+    let delete_if_sql = match &when_not_matched_by_source_delete_expr {
+        Some(ExprFilter::Sql(sql)) if when_not_matched_by_source_str == "DeleteIf" => {
+            Some(sql.clone())
+        }
+        _ => None,
+    };
     let when_not_matched_by_source = extract_when_not_matched_by_source(
         dataset.inner.schema(),
         when_not_matched_by_source_str.as_str(),
@@ -207,6 +213,10 @@ fn create_merge_insert_job(
         .use_index(use_index)
         .write_mode(write_mode)
         .source_dedupe_behavior(source_dedupe_behavior);
+    if let Some(sql) = &delete_if_sql {
+        // Kept as SQL so that a commit retry plans it against the new version.
+        builder.when_not_matched_by_source_delete_if(sql)?;
+    }
     if let Some(dir_id) = mem_wal_dir_id {
         builder.mark_sstables_as_compacted(dir_id, compacted_sstables);
     }

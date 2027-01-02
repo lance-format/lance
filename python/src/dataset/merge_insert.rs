@@ -116,14 +116,14 @@ impl MergeInsertBuilder {
         mut slf: PyRefMut<'a, Self>,
         expr: Option<&str>,
     ) -> PyResult<PyRefMut<'a, Self>> {
-        let new_val = if let Some(expr) = expr {
-            let dataset = slf.dataset.borrow(slf.py());
-            WhenNotMatchedBySource::delete_if(&dataset.ds, expr)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?
+        if let Some(expr) = expr {
+            slf.builder
+                .when_not_matched_by_source_delete_if(expr)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
         } else {
-            WhenNotMatchedBySource::Delete
-        };
-        slf.builder.when_not_matched_by_source(new_val);
+            slf.builder
+                .when_not_matched_by_source(WhenNotMatchedBySource::Delete);
+        }
         Ok(slf)
     }
 
