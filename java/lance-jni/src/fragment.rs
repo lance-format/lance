@@ -1044,7 +1044,7 @@ impl FromJObjectWithEnv<Fragment> for JObject<'_> {
         let file_objs = getter!("getFiles", "()Ljava/util/List;")
             .call(env, self)?
             .l()?;
-        let physical_rows = getter!("getPhysicalRows", "()J").call(env, self)?.j()? as usize;
+        let physical_rows = env.call_method(self, "getPhysicalRows", "()J", &[])?.j()? as usize;
         let file_objs = import_vec(env, &file_objs)?;
         let mut files = Vec::with_capacity(file_objs.len());
         for f in file_objs {
