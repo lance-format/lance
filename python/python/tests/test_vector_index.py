@@ -1794,6 +1794,50 @@ def test_torch_dot_ivf_pq_recall(tmp_path):
     )
 
 
+def test_torch_dot_ivf_pq_recall_with_zero_initial_distance(tmp_path):
+    torch = pytest.importorskip("torch")
+
+    # Sparse features come from two groups. The first two rows contain only
+    # the base features, so the initial inner products are all 1. The dot
+    # distances sum to zero even though the first centroid should learn the
+    # extra feature. A query dominated by that feature needs the first group.
+    vectors = np.zeros((512, 16), dtype=np.float32)
+    vectors[0, 0] = vectors[1, 1] = 1
+    vectors[2:257, 0] = vectors[257:, 1] = 1
+    values = np.arange(1, 256, dtype=np.float32)
+    vectors[2:257, 2] = values / 256 + 0.5
+    vectors[257:, 3] = values / 512 + 0.125
+    table = vec_to_table(vectors).append_column("id", pa.array(np.arange(len(vectors))))
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=128)
+    with torch._dynamo.config.patch(disable=True):
+        ds = ds.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            metric="dot",
+            num_partitions=2,
+            num_sub_vectors=1,
+            accelerator=torch.device("cpu"),
+        )
+
+    q = np.zeros(16, dtype=np.float32)
+    q[1:3] = [1, 2]
+    expected = set(np.argsort(-(vectors @ q))[:5].tolist())
+    scanner = ds.scanner(
+        columns=["id"],
+        nearest={
+            "column": "vector",
+            "q": q,
+            "k": 5,
+            "metric": "dot",
+            "nprobes": 1,
+            "refine_factor": 8,
+        },
+    )
+    assert "ANNSubIndex" in scanner.explain_plan()
+    actual = set(scanner.to_table()["id"].to_pylist())
+    assert len(expected & actual) >= 4
+
+
 def test_index_with_pq_codebook(tmp_path):
     dim = 16
     rng = np.random.default_rng(42)

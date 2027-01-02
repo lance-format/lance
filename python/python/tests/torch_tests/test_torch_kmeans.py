@@ -127,17 +127,20 @@ def test_kmeans_fit_skips_null_arrow_vectors(kind, pa_type, torch_dtype):
     assert model.centroids.tolist() == [[0, 1], [9, 0]]
 
 
-def test_kmeans_fit_all_null_arrow_vectors():
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_fit_all_null_arrow_vectors(metric):
     vectors = pa.FixedSizeListArray.from_arrays(
         pa.array([1, 0, 0, 1], type=pa.float32()), 2, mask=pa.array([True, True])
     )
     preset = torch.eye(2)
-    model = KMeans(2, centroids=preset.clone(), device="cpu", max_iters=2)
+    model = KMeans(
+        2, metric=metric, centroids=preset.clone(), device="cpu", max_iters=2
+    )
     model.fit(vectors)
     assert torch.equal(model.centroids, preset)
 
     with pytest.raises(ValueError, match="no finite vectors"):
-        KMeans(2, seed=0, device="cpu", max_iters=2).fit(vectors)
+        KMeans(2, metric=metric, seed=0, device="cpu", max_iters=2).fit(vectors)
 
 
 def test_kmeans_float16_total_distance():
@@ -186,6 +189,45 @@ def test_kmeans_dot_updates_centroids_for_large_norm_vectors():
 
     blob_means = torch.from_numpy(data.reshape(3, 100, 2).mean(axis=1))
     assert torch.allclose(kmeans.centroids, blob_means, atol=1e-4)
+
+
+@pytest.mark.parametrize("weights", [(1.0, 1.0), (0.5, 1.5)])
+def test_kmeans_dot_updates_centroids_for_zero_total_distance(weights):
+    low, high = weights
+    data = torch.tensor([[low, 0, 0], [0, high, 0], [high, 0, 1], [0, low, 0]])
+    initial = torch.eye(2, 3)
+    model = KMeans(2, metric="dot", centroids=initial, max_iters=1, device="cpu")
+
+    # With the given seeds, every distance is zero or the signed distances
+    # cancel. In either case the first cluster still needs a centroid update.
+    with torch._dynamo.config.patch(disable=True):
+        model.fit(data)
+
+    torch.testing.assert_close(
+        model.centroids, torch.tensor([[1.0, 0, 0.5], [0, 1.0, 0]])
+    )
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_preserves_centroids_when_already_stationary(metric):
+    class Rows(torch.utils.data.IterableDataset):
+        def __init__(self):
+            super().__init__()
+            self.scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            yield torch.eye(2).repeat(4, 1)
+
+    rows = Rows()
+    initial = torch.eye(2)
+    model = KMeans(2, metric=metric, centroids=initial, device="cpu")
+
+    with torch._dynamo.config.patch(disable=True):
+        model.fit(rows)
+
+    torch.testing.assert_close(model.centroids, initial)
+    assert rows.scans == 1
 
 
 @pytest.mark.parametrize(
