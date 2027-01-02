@@ -1102,7 +1102,7 @@ impl ExecutionPlan for MatchQueryExec {
                         }
                     }
                 } else {
-                    let mut documents = search_with_tie_completion(
+                    let documents = search_with_tie_completion(
                         prepared,
                         completing_ties,
                         query.boost,
@@ -1122,11 +1122,25 @@ impl ExecutionPlan for MatchQueryExec {
                     )
                     .await
                     .map_err(native_search_error)?;
-                    for document in &mut documents.rows {
-                        document.score.0 *= query.boost;
-                    }
                     (documents, false)
                 };
+                if query.boost != 1.0 {
+                    for document in &mut documents.rows {
+                        // Ranked collectors have already applied the boost.
+                        let score = if ranked_exact {
+                            document.score.0
+                        } else {
+                            document.score.0 * query.boost
+                        };
+                        if !score.is_finite() {
+                            return Err(Error::invalid_input(format!(
+                                "MatchQuery boost produced a non-finite FTS score: {score}"
+                            ))
+                            .into());
+                        }
+                        document.score.0 = score;
+                    }
+                }
                 if !address_domain {
                     translate_legacy_row_ids(&ds_for_scope, &mut documents.rows).await?;
                 }

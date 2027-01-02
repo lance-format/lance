@@ -247,8 +247,16 @@ pub(super) async fn located_documents_batch(
     memory: Option<&FtsSearchMemory>,
     stable_row_id_dataset: Option<&Dataset>,
 ) -> Result<RecordBatch> {
-    for hit in &mut hits.rows {
-        hit.document.score.0 *= boost;
+    if boost != 1.0 {
+        for hit in &mut hits.rows {
+            let score = hit.document.score.0 * boost;
+            if !score.is_finite() {
+                return Err(Error::invalid_input(format!(
+                    "MatchQuery boost produced a non-finite FTS score: {score}"
+                )));
+            }
+            hit.document.score.0 = score;
+        }
     }
     if let Some(dataset) = stable_row_id_dataset {
         let order = stable_row_id_rank_order(dataset, &hits.rows, limit, memory, |hit| {

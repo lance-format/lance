@@ -2688,6 +2688,88 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::rows(false, false, Some(0))]
+    #[case::document_locations(true, false, Some(0))]
+    #[case::stable_rows(false, true, Some(0))]
+    #[case::stable_fuzzy_rows(false, true, None)]
+    #[tokio::test]
+    async fn test_match_query_exec_boost_overflow(
+        #[case] has_doc_locations: bool,
+        #[case] has_stable_row_id_tiebreak: bool,
+        #[case] fuzziness: Option<u32>,
+    ) {
+        let mut dataset = lance_datagen::gen_batch()
+            .col(
+                "text",
+                lance_datagen::array::cycle_utf8_literals(&["red", "blue", "green", "gold"]),
+            )
+            .into_ram_dataset_with_params(
+                FragmentCount::from(2),
+                FragmentRowCount::from(2),
+                Some(WriteParams {
+                    max_rows_per_file: 2,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+        let exec = |boost| {
+            let query = MatchQuery::new("red".to_string())
+                .with_column(Some("text".to_string()))
+                .with_document_granularity(DocumentGranularity::Row)
+                .with_fuzziness(fuzziness)
+                .with_boost(boost);
+            let mut exec = MatchQueryExec::new(
+                dataset.clone(),
+                query,
+                FtsSearchParams::default().with_limit(Some(1)),
+                PreFilterSource::None,
+            )
+            .unwrap();
+            if has_stable_row_id_tiebreak {
+                exec = exec.with_stable_row_id_tiebreak();
+            }
+            if has_doc_locations {
+                exec.with_doc_locations().unwrap()
+            } else {
+                exec
+            }
+        };
+
+        let baseline = execute_results(&exec(1.0)).await.unwrap();
+        assert_eq!(baseline.len(), 1);
+        assert_eq!(baseline[0].0, 0);
+        assert!(baseline[0].1.is_finite() && baseline[0].1 > 1.0);
+        for boost in [0.0, 2.0] {
+            assert_eq!(
+                execute_results(&exec(boost)).await.unwrap(),
+                vec![(baseline[0].0, baseline[0].1 * boost)]
+            );
+        }
+
+        let error = crate::Error::from(execute_results(&exec(f32::MAX)).await.unwrap_err());
+        assert!(matches!(error, crate::Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("MatchQuery boost produced a non-finite FTS score: inf"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_match_query_exec_with_base_scorer_matches_baseline() {
         let test_dir = tempfile::tempdir().unwrap();
