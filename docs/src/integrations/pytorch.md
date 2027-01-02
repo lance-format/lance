@@ -72,11 +72,9 @@ for batch in loader:
     total_samples += batch["id"].shape[0]
 ```
 
-`lance.torch.data.LanceDataset` can composite with the `lance.sampler.Sampler` classes
-to control the sampling strategy. For example, you can use `lance.sampler.ShardedFragmentSampler`
-to use it in a distributed training environment. If not specified, it is a full scan, unless
-`torch.distributed` is initialized: then each rank reads a subset of the fragments with
-`ShardedFragmentSampler`.
+By default, `LanceDataset` divides fragments among distributed ranks and
+DataLoader workers. To control sampling explicitly, pass a sampler from
+`lance.sampler`. This example selects the second of eight shards.
 
 ```python
 from lance.sampler import ShardedFragmentSampler
@@ -121,6 +119,58 @@ default scan options; pass the desired columns and filter to `LanceDataset`.
     closer, but one rank can still get an extra batch. Pass `even_batches=False` to
     `ShardedBatchSampler` to drop at most `world_size - 1` trailing batches per epoch so every
     rank yields the same count. This option does not support filtered reads.
+
+## Using multiple workers with a sharded sampler
+
+If you pass a `ShardedFragmentSampler`, `ShardedBatchSampler` or
+`ShardedFixedBatchSampler` explicitly, each worker reads the same rank's
+shard. With two workers each row appears twice unless you partition the
+work yourself. When you pass a `LanceDataset` directly to the DataLoader,
+worker 0 warns once each time the workers start. With
+`persistent_workers=False`, this can happen every epoch. The check skips
+wrappers and subclasses. You can ignore the warning if you already split
+rows by worker.
+
+To keep loading in parallel, assign a distinct sampler to each worker in
+`worker_init_fn`. Define the function at module scope so spawned workers can
+import it. Alternatively, set `num_workers=0` to use the original sampler
+in the training process.
+
+```python
+from functools import partial
+
+from torch.utils.data import DataLoader, get_worker_info
+
+from lance.sampler import ShardedFragmentSampler
+from lance.torch.data import LanceDataset
+
+
+def init_worker(worker_id, *, rank, world_size):
+    worker = get_worker_info()
+    worker.dataset.sampler = ShardedFragmentSampler(
+        rank=worker_id * world_size + rank,
+        world_size=worker.num_workers * world_size,
+    )
+
+
+if __name__ == "__main__":
+    rank, world_size = 0, 2  # Use the training process's rank and world size.
+    dataset = LanceDataset("train.lance", batch_size=4)
+    loader = DataLoader(
+        dataset,
+        batch_size=None,
+        num_workers=2,
+        multiprocessing_context="spawn",
+        worker_init_fn=partial(init_worker, rank=rank, world_size=world_size),
+    )
+    for batch in loader:
+        print(batch)
+```
+
+Use the same worker count on every rank. For batch sharding, replace
+`ShardedFragmentSampler` with `ShardedBatchSampler` in both the import and
+the initializer. This example creates a new sampler in each worker, so
+calling `set_epoch()` on a sampler in the parent will not update it.
 
 !!! warning
 
