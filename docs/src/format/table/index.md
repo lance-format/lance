@@ -109,7 +109,7 @@ see the [Schema Format Specification](schema.md).
 Lance supports defining an unenforced primary key through field metadata.
 This is useful for deduplication during merge-insert operations and other use cases that benefit from logical row identity.
 The primary key is "unenforced" meaning Lance does not always validate uniqueness constraints.
-Users can use specific workloads like merge-insert to enforce it if necessary.
+Users can use specific workloads like merge-insert to enforce it if necessary; see [Primary Key Conflict Detection](transaction.md#primary-key-conflict-detection) for how concurrent transactions handle primary keys.
 The primary key is fixed after initial setting and must not be updated or removed.
 
 A primary key field must satisfy:
