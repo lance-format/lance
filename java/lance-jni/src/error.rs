@@ -250,6 +250,10 @@ impl From<LanceError> for Error {
             // before, so existing handlers still catch them.
             LanceError::DatasetNotFound { .. } => Self::dataset_not_found_error(message),
             LanceError::DatasetAlreadyExists { .. } => Self::dataset_already_exists_error(message),
+            // A version that does not exist in an existing dataset used to surface as
+            // `DatasetNotFound`, i.e. `DatasetNotFoundException` (an IllegalArgumentException).
+            // Keep accepting it as an IllegalArgumentException, like other bad arguments.
+            LanceError::VersionNotFound { .. } => Self::input_error(message),
             LanceError::CommitConflict { .. } | LanceError::InvalidInput { .. } => {
                 Self::input_error(message)
             }
@@ -396,6 +400,19 @@ mod tests {
             JavaExceptionClass::DatasetNotFoundException
         );
         assert!(jni_err.message.contains("my_dataset"));
+    }
+
+    #[test]
+    fn test_version_not_found_maps_to_illegal_argument() {
+        let lance_err = LanceError::VersionNotFound {
+            message: "version main:99 does not exist".to_string(),
+        };
+        let jni_err: Error = lance_err.into();
+        assert_eq!(
+            *java_class(&jni_err),
+            JavaExceptionClass::IllegalArgumentException
+        );
+        assert!(jni_err.message.contains("version main:99 does not exist"));
     }
 
     #[test]

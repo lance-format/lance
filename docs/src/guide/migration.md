@@ -28,6 +28,14 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* Opening or checking out a version that does not exist in an existing dataset now reports a version
+  error instead of a missing-dataset error. Rust callers that matched `Error::DatasetNotFound` for a
+  version lookup should match `Error::VersionNotFound` and use its `version <branch>:<version> does not
+  exist` message. `DatasetNotFound` still means that the dataset itself is absent. Java callers should
+  catch `IllegalArgumentException` for a missing version; it previously surfaced as the more specific
+  `DatasetNotFoundException`. No on-disk data migration is required. Python's existing exception
+  mapping remains unchanged for this release.
+
 * Merge analysis can now report `MergeInsertJoinStrategy::Index` for an indexed
   merge. Rust callers that match `MergeInsertJoinStrategy` exhaustively must add
   an `Index` arm. Python callers that validate the `strategy` field in
