@@ -787,7 +787,14 @@ class LanceFragment(pa.dataset.Fragment):
         indices,
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
     ) -> pa.Table:
-        _check_take_indices(indices)
+        # Projection callbacks may still change the indices before take.
+        prepared = _check_take_indices(
+            indices,
+            prepare=type(self) is LanceFragment
+            and (columns is None or type(columns) is list),
+        )
+        if prepared is not None:
+            indices = prepared
         return pa.Table.from_batches([self._fragment.take(indices, columns=columns)])
 
     def to_batches(

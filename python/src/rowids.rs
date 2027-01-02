@@ -169,6 +169,55 @@ fn contiguous_range(ob: &Bound<'_, PyAny>) -> PyResult<Option<Range<u64>>> {
     Ok(Some(start as u64..stop as u64))
 }
 
+// For shorter lists, transferring the allocation costs more than it saves.
+const MIN_PREPARED_POSITIONS: usize = 1024;
+
+/// Transfer the validated buffer to take without copying it across Python.
+#[pyclass(name = "_TakePositions", module = "lance.lance")]
+struct TakePositions(Option<Vec<u64>>);
+
+/// Return a prepared buffer, None for a validated list, or the first index
+/// that needs Python validation. Never invoke a custom __index__ here.
+#[pyfunction(name = "_validate_take_list")]
+pub(crate) fn validate_take_list(values: &Bound<'_, PyList>, prepare: bool) -> PyResult<Py<PyAny>> {
+    let py = values.py();
+    let mut checked = values.iter().map(|value| {
+        if value.is_exact_instance_of::<PyInt>() {
+            // Defer overflow until Python has checked for nulls and negatives.
+            value.extract::<u64>().ok()
+        } else {
+            None
+        }
+    });
+    if !prepare || values.len() < MIN_PREPARED_POSITIONS {
+        return checked.position(|v| v.is_none()).into_py_any(py);
+    }
+
+    let mut positions = Vec::new();
+    for value in checked {
+        let Some(value) = value else {
+            return positions.len().into_py_any(py);
+        };
+        // Avoid allocating for lists that start with a non-integer.
+        if positions.is_empty() && positions.try_reserve_exact(values.len()).is_err() {
+            return validate_take_list(values, false);
+        }
+        positions.push(value);
+    }
+    TakePositions(Some(positions)).into_py_any(py)
+}
+
+pub(crate) fn extract_sequence_positions(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    if let Ok(prepared) = ob.cast::<TakePositions>() {
+        return prepared
+            .try_borrow_mut()?
+            .0
+            .take()
+            .ok_or_else(|| PyValueError::new_err("take positions already consumed"));
+    }
+    ob.extract()
+}
+
 fn extract_row_ids(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
     let py = ob.py();
     if ob.hasattr(intern!(py, "__arrow_c_array__"))? {
@@ -225,8 +274,11 @@ fn row_ids_from_arrow(array: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
 /// Read absolute positions from Arrow integer buffers; keep PyO3's sequence
 /// conversion for other inputs, including extension scalars with `__index__`.
 pub(crate) fn extract_take_positions(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
-    if ob.is_instance_of::<PyList>() || ob.is_instance_of::<PyTuple>() {
-        return ob.extract();
+    if ob.is_instance_of::<PyList>()
+        || ob.is_instance_of::<PyTuple>()
+        || ob.is_instance_of::<TakePositions>()
+    {
+        return extract_sequence_positions(ob);
     }
     let py = ob.py();
     let pyarrow = PyModule::import(py, "pyarrow")?;

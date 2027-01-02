@@ -7,6 +7,7 @@ import copy
 import operator
 import uuid
 from datetime import datetime, timedelta
+from itertools import islice
 from typing import (
     TYPE_CHECKING,
     Iterable,
@@ -23,7 +24,7 @@ import pyarrow as pa
 from .dependencies import _PANDAS_AVAILABLE, _check_for_numpy, _check_for_pandas
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
-from .lance import _Hnsw, _KMeans, _parse_field_path
+from .lance import _Hnsw, _KMeans, _parse_field_path, _validate_take_list
 
 if TYPE_CHECKING:
     from pandas.api.typing import NaTType
@@ -50,8 +51,8 @@ def _whole_dataset(dataset: LanceDataset) -> LanceDataset:
     return dataset
 
 
-def _check_take_indices(indices, name: str = "indices") -> None:
-    """Reject negative or null take indices before they reach the bindings."""
+def _check_take_indices(indices, name: str = "indices", *, prepare: bool = False):
+    """Reject negative or null indices and optionally return a native buffer."""
     if isinstance(indices, (pa.Array, pa.ChunkedArray)):
         if indices.null_count:
             raise ValueError(f"{name} must not contain nulls")
@@ -81,6 +82,16 @@ def _check_take_indices(indices, name: str = "indices") -> None:
             raise ValueError(f"{name} must be non-negative integers, got {smallest}")
         return
     if isinstance(indices, (list, tuple)):
+        if type(indices) is list:
+            result = _validate_take_list(indices, prepare)
+            if not isinstance(result, int):
+                return result
+            start = result
+            if start:
+                # Advance past the checked prefix without copying the list or
+                # wrapping the remaining iteration in islice.
+                indices = iter(indices)
+                next(islice(indices, start, start), None)
         for i in indices:
             if i is None:
                 raise ValueError(f"{name} must not contain nulls")
