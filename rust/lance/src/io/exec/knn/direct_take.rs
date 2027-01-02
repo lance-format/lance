@@ -9,18 +9,22 @@
 //! exact distances avoids an IVF partition GET storm while delivering 100% exact
 //! recall.
 
-use std::collections::BinaryHeap;
+use std::cell::OnceCell;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{ArrowPrimitiveType, Float16Type, Float32Type, Float64Type, UInt64Type};
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, Float32Array, RecordBatch, UInt32Array, UInt64Array};
+use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use lance_arrow::RecordBatchExt;
+use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::IndexType;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
 use lance_index::vector::flat::compute_distance;
@@ -32,9 +36,10 @@ use lance_table::format::IndexMetadata;
 use num_traits::Float;
 use uuid::Uuid;
 
-use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, check_segment_contract};
+use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, LateSearchBudget, check_segment_contract};
 use crate::Dataset;
 use crate::dataset::{ProjectionRequest, TakeBuilder};
+use crate::index::DatasetIndexExt;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::ivf::VectorQueryContract;
@@ -169,7 +174,51 @@ pub(super) struct TakeIoEstimate {
     pub take_bytes: usize,
 }
 
-/// Guaranteed Wave-1 IVF work across all active segments (computed after `AutoProbePolicy`).
+/// The partitions of one segment as a source of probes for one or more queries.
+///
+/// The queries of a batch probe many of the same partitions, so each partition is looked
+/// up in the caches once.
+pub(super) struct SegmentProbes<'a> {
+    index: &'a dyn VectorIndex,
+    payload_bytes: OnceCell<Option<Vec<u64>>>,
+    is_cold: HashMap<u32, bool>,
+}
+
+impl<'a> SegmentProbes<'a> {
+    pub(super) fn new(index: &'a dyn VectorIndex) -> Self {
+        Self {
+            index,
+            payload_bytes: OnceCell::new(),
+            is_cold: HashMap::new(),
+        }
+    }
+
+    /// The bytes that each partition stores, read when the first cold one is found.
+    fn payload_bytes(&self) -> Option<&[u64]> {
+        self.payload_bytes
+            .get_or_init(|| self.index.ivf_partition_payload_bytes().ok().flatten())
+            .as_deref()
+    }
+
+    async fn count_cold(&mut self, partitions: &[u32]) -> usize {
+        let mut cold = 0;
+        for &partition in partitions {
+            let is_cold = match self.is_cold.get(&partition) {
+                Some(is_cold) => *is_cold,
+                None => {
+                    let is_cold = self.index.count_cold_partitions(&[partition], 1).await > 0;
+                    self.is_cold.insert(partition, is_cold);
+                    is_cold
+                }
+            };
+            cold += usize::from(is_cold);
+        }
+        cold
+    }
+}
+
+/// IVF work across all active segments: the guaranteed Wave-1 probes (computed after
+/// `AutoProbePolicy`), or the probes a late search is expected to add.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct IvfGuaranteedWork {
     pub total_min_probes: usize,
@@ -177,6 +226,136 @@ pub(super) struct IvfGuaranteedWork {
     pub warm_min_probes: usize,
     pub cold_ivf_bytes: u64,
     pub warm_ivf_rows: usize,
+}
+
+impl IvfGuaranteedWork {
+    /// Add the probes of `partitions` of one segment.
+    pub(super) async fn add_probes(&mut self, segment: &mut SegmentProbes<'_>, partitions: &[u32]) {
+        let num_probes = partitions.len();
+        if num_probes == 0 {
+            return;
+        }
+        let cold = segment.count_cold(partitions).await;
+        let warm = num_probes.saturating_sub(cold);
+        self.total_min_probes += num_probes;
+        self.cold_min_probes += cold;
+        self.warm_min_probes += warm;
+        if cold > 0
+            && let Some(payload_bytes) = segment.payload_bytes()
+        {
+            let total_bytes: u64 = partitions
+                .iter()
+                .filter_map(|&partition| payload_bytes.get(partition as usize))
+                .sum();
+            self.cold_ivf_bytes = self
+                .cold_ivf_bytes
+                .saturating_add(total_bytes.saturating_mul(cold as u64) / num_probes as u64);
+        }
+        if warm > 0 {
+            let total_rows: usize = partitions
+                .iter()
+                .map(|&partition| segment.index.partition_size(partition as usize))
+                .sum();
+            self.warm_ivf_rows = self
+                .warm_ivf_rows
+                .saturating_add(total_rows.saturating_mul(warm) / num_probes);
+        }
+    }
+}
+
+/// The rows a filter leaves, when they are few and close enough together to be read
+/// and scored without the index.
+pub(super) struct DirectTakeCandidate {
+    pub(super) mask: Arc<RowAddrMask>,
+    pub(super) rows: usize,
+    pub(super) io: TakeIoEstimate,
+}
+
+impl DirectTakeCandidate {
+    /// Check the filter of `query`, whose vectors have `vector_byte_width` bytes, once
+    /// `pre_filter` is ready.
+    pub(super) async fn try_new(
+        dataset: &Dataset,
+        pre_filter: &DatasetPreFilter,
+        query: &Query,
+        vector_byte_width: usize,
+    ) -> Option<Self> {
+        if !pre_filter.is_exact_mask() {
+            return None;
+        }
+        let mask = pre_filter.mask();
+        // Check bounded fragment count (at most 5 `BTreeMap` entries) BEFORE
+        // any full-mask cardinality scan (`max_len()` / `allow.len()`) so
+        // scattered masks reject immediately with zero cardinality scans,
+        // zero `load_indices()` calls, and zero cache residency probes.
+        if !mask_has_bounded_fragments(mask.as_ref()) {
+            return None;
+        }
+        let rows = mask.max_len()? as usize;
+        if rows == 0
+            || rows > MAX_DIRECT_TAKE_ROWS
+            || rows.saturating_mul(vector_byte_width) > MAX_DIRECT_TAKE_BYTES
+        {
+            return None;
+        }
+        // Late search returns so few rows without probing for them.
+        let budget = LateSearchBudget::new(&mask, query.k).with_distance_range_of(query);
+        if budget.has_small_unbounded_remainder(0) {
+            return None;
+        }
+        let io = estimate_take_io(dataset, mask.as_ref(), rows, vector_byte_width)?;
+        // Tagged FRI is already rejected synchronously in
+        // `plan_eligible_vector_byte_width` via `FLAG_FRAGMENT_REUSE_INDEX`.
+        // Defer the legacy v0 FRI `load_indices()` check until AFTER all
+        // eligibility and geometry checks pass, and fall back conservatively
+        // to standard IVF on any error so it never adds a failure point.
+        let indices = dataset.load_indices().await.ok()?;
+        if indices
+            .iter()
+            .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        {
+            return None;
+        }
+        Some(Self { mask, rows, io })
+    }
+
+    /// Whether reading the rows costs clearly less than the initial search.
+    pub(super) fn beats_initial_search(&self, work: &IvfGuaranteedWork) -> bool {
+        DirectTakeCostConfig::DEFAULT.should_direct_take(self.rows, &self.io, work)
+    }
+
+    /// Whether reading the rows costs clearly less than the partitions that late search
+    /// is expected to load.
+    pub(super) fn beats_late_search(&self, expected_work: &IvfGuaranteedWork) -> bool {
+        DirectTakeCostConfig::DEFAULT.should_direct_take_after_wave1(
+            self.rows,
+            &self.io,
+            expected_work.cold_min_probes,
+            expected_work.cold_ivf_bytes,
+        )
+    }
+
+    /// Partitions that late search is expected to probe in a segment of `num_partitions`
+    /// to find `needed` more rows, after `found` of the allowed rows.
+    pub(super) fn late_search_horizon(
+        &self,
+        needed: usize,
+        found: usize,
+        num_partitions: usize,
+    ) -> usize {
+        let remaining_rows = self.rows.saturating_sub(found).max(1);
+        ((needed as u64).saturating_mul(num_partitions as u64) / remaining_rows as u64).max(1)
+            as usize
+    }
+}
+
+/// The single-query node and the batch node decide alike, so that a query returns the
+/// same rows alone and in a batch. Indexes with a graph are searched by the former only.
+pub(super) fn is_supported_index_type(index_type: IndexType) -> bool {
+    matches!(
+        index_type,
+        IndexType::IvfFlat | IndexType::IvfPq | IndexType::IvfSq | IndexType::IvfRq
+    )
 }
 
 /// Check O(1) plan-level preconditions BEFORE `AutoProbePolicy::apply` mutates `query`.
@@ -226,14 +405,10 @@ pub(super) fn plan_eligible_vector_byte_width(
     {
         return None;
     }
-    // Restrict O6A to adaptive IVF_RQ segments. Adaptive `IVF_FLAT`/`IVF_PQ`/`IVF_SQ`
-    // share the `ANNIvfBatch` planner for batch queries, which requires bit-for-bit
-    // single-query == batch parity; adaptive `IVF_RQ` always uses the per-query
-    // `ANNIvfSubIndexExec` path (see `Scanner::can_use_batch_ivf`).
     if !indices.iter().all(|segment| {
         segment.index_details.as_ref().is_some_and(|details| {
             let name = crate::index::vector::details::derive_vector_index_type(details);
-            matches!(IndexType::try_from(name.as_str()), Ok(IndexType::IvfRq))
+            IndexType::try_from(name.as_str()).is_ok_and(is_supported_index_type)
         })
     }) {
         return None;
@@ -430,18 +605,20 @@ pub(super) fn try_reserve_direct_take_memory(
 }
 
 /// Execute exact direct take + distance scoring for all rows in `mask`, returning
-/// one `KNN_INDEX_SCHEMA` batch with distances on the index's native scale.
+/// one `KNN_INDEX_SCHEMA` batch per query vector of `keys`, with distances on the
+/// index's native scale.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_direct_take(
     dataset: Arc<Dataset>,
     indices: &[IndexMetadata],
     opened_segments: &[(Uuid, Arc<dyn VectorIndex>)],
     query: &Query,
+    keys: Vec<ArrayRef>,
     mask: &RowAddrMask,
     metrics: &AnnIndexMetrics,
     reservation: MemoryReservation,
     address_domain: bool,
-) -> DataFusionResult<RecordBatch> {
+) -> DataFusionResult<Vec<RecordBatch>> {
     // Verify all opened segments share one VectorQueryContract and resolve metric + scale.
     let mut contract: Option<(Uuid, VectorQueryContract)> = None;
     let mut opened_types: Vec<IndexType> = Vec::with_capacity(opened_segments.len());
@@ -471,7 +648,7 @@ pub(super) async fn execute_direct_take(
     // branch's hits once, as it does the IVF arms beside it.
     let identifiers: Vec<u64> = addrs.map(u64::from).collect();
     if identifiers.is_empty() {
-        return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));
+        return Ok(no_rows(keys.len()));
     }
 
     // Keep the caller's upfront DataFusion memory reservation live until scoring completes.
@@ -512,7 +689,7 @@ pub(super) async fn execute_direct_take(
     };
 
     if taken.num_rows() == 0 {
-        return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));
+        return Ok(no_rows(keys.len()));
     }
 
     // Match index-build vector validity bit-for-bit: drop outer nulls AND inner child nulls /
@@ -520,10 +697,45 @@ pub(super) async fn execute_direct_take(
     let filtered = keep_finite_vectors(&taken, &query.column)?;
 
     if filtered.num_rows() == 0 {
-        return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));
+        return Ok(no_rows(keys.len()));
     }
 
-    let scored = compute_distance(query.key.clone(), metric_type, &query.column, filtered)
+    // Each query scores on its own blocking task.
+    let scoring = keys
+        .into_iter()
+        .map(|key| {
+            score_taken_rows(
+                key,
+                metric_type,
+                native_distance_scale,
+                query,
+                identity,
+                filtered.clone(),
+            )
+            .boxed()
+        })
+        .collect::<Vec<_>>();
+    stream::iter(scoring)
+        .buffered(get_num_compute_intensive_cpus())
+        .try_collect()
+        .await
+}
+
+fn no_rows(num_queries: usize) -> Vec<RecordBatch> {
+    vec![RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()); num_queries]
+}
+
+/// Score the vectors of `taken` against `key` and keep the best rows in the distance
+/// range of `query`.
+async fn score_taken_rows(
+    key: ArrayRef,
+    metric_type: DistanceType,
+    native_distance_scale: f32,
+    query: &Query,
+    identity: &str,
+    taken: RecordBatch,
+) -> DataFusionResult<RecordBatch> {
+    let scored = compute_distance(key, metric_type, &query.column, taken)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
@@ -593,7 +805,6 @@ pub(super) async fn execute_direct_take(
         ],
     )
     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-    metrics.baseline_metrics.record_output(batch.num_rows());
     Ok(batch)
 }
 

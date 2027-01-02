@@ -3,13 +3,14 @@
 
 use std::sync::Arc;
 
-use arrow_array::types::Float32Type;
+use arrow_array::types::{Float32Type, Int32Type, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
     RecordBatchIterator, UInt8Array, cast::AsArray,
 };
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::ROW_ID;
@@ -20,7 +21,10 @@ use lance_index::scalar::ScalarIndexParams;
 use lance_index::vector::DIST_COL;
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
+use lance_index::vector::pq::PQBuildParams;
+use lance_index::vector::sq::builder::SQBuildParams;
 use lance_linalg::distance::DistanceType;
+use rstest::rstest;
 
 use super::direct_take::DIRECT_TAKE_ROWS_METRIC;
 use crate::Dataset;
@@ -43,6 +47,15 @@ fn sum_metric_by_name(plan: &Arc<dyn ExecutionPlan>, metric_name: &str) -> usize
         total += sum_metric_by_name(child, metric_name);
     }
     total
+}
+
+fn output_rows_of_node(plan: &Arc<dyn ExecutionPlan>, name_prefix: &str) -> Option<usize> {
+    if plan.name().starts_with(name_prefix) {
+        return plan.metrics()?.output_rows();
+    }
+    plan.children()
+        .into_iter()
+        .find_map(|child| output_rows_of_node(child, name_prefix))
 }
 
 fn make_f32_batch(
@@ -1025,163 +1038,322 @@ async fn test_direct_take_declines_partial_tagged_fri_segment_selection() {
     assert_eq!(rows_a, 10);
 }
 
-#[tokio::test]
-async fn test_direct_take_preserves_ivf_sq_dot_single_vs_batch_parity() {
-    // Regression test for single-query vs batch-query parity on non-IVF_RQ indices:
-    // Cold IVF_SQ Dot with 64 partitions, k=10, and 20 clustered matches uses `ANNIvfBatch`
-    // in batch mode; single-query MUST decline O6A so both return identical rows and distances.
-    let dir = TempStrDir::default();
-    let uri = dir.as_str();
-    let dim = 32usize;
-
-    let b0 = make_f32_batch(
-        0,
-        2048,
-        dim,
-        |i| if i < 20 { 7 } else { 100 + (i as i32 % 40) },
-        false,
-    );
-    let schema = b0.schema();
-    let mut ds = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(b0)], schema),
-        uri,
-        Some(WriteParams {
-            mode: WriteMode::Create,
+/// Four fragments of [`make_far_tenant_batch`] with an index on `tenant` and a vector
+/// index of 128 partitions, in one or two segments.
+async fn far_tenant_dataset(uri: &str, params: &VectorIndexParams, num_segments: usize) {
+    let mut fragments = (0..4)
+        .map(|frag| make_far_tenant_batch(frag as i32 * 512, frag, 32))
+        .collect::<Vec<_>>();
+    let schema = fragments[0].schema();
+    if num_segments == 2 {
+        // Move half of the rows of tenant 77 to the second segment.
+        let swapped = [(0, 2), (2, 0)].map(|(own, other)| {
+            let rows = [
+                fragments[own].slice(0, 12),
+                fragments[other].slice(12, 12),
+                fragments[own].slice(24, 488),
+            ];
+            arrow::compute::concat_batches(&schema, &rows).unwrap()
+        });
+        [fragments[0], fragments[2]] = swapped;
+    }
+    let write = async |start: usize, mode| {
+        let batches = fragments[start..start + 2]
+            .iter()
+            .cloned()
+            .map(Ok)
+            .collect::<Vec<_>>();
+        let write_params = WriteParams {
+            mode,
+            max_rows_per_file: 512,
             ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    ds.create_index(
-        &["tenant"],
-        IndexType::BTree,
-        Some("tenant_btree".to_string()),
-        &ScalarIndexParams::default(),
-        true,
-    )
-    .await
-    .unwrap();
-    let sq_params = VectorIndexParams::with_ivf_sq_params(
-        DistanceType::Dot,
-        IvfBuildParams::new(64),
-        lance_index::vector::sq::builder::SQBuildParams::default(),
-    );
-    ds.create_index(
-        &["vec"],
-        IndexType::Vector,
-        Some("vec_idx".to_string()),
-        &sq_params,
-        true,
-    )
-    .await
-    .unwrap();
-
-    let cold_single = Arc::new(
-        DatasetBuilder::from_uri(uri)
-            .with_read_params(ReadParams {
-                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
-                ..Default::default()
-            })
-            .load()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(batches, schema.clone()),
+            uri,
+            Some(write_params),
+        )
+        .await
+        .unwrap()
+    };
+    let mut dataset = write(0, WriteMode::Create).await;
+    if num_segments == 1 {
+        dataset = write(2, WriteMode::Append).await;
+    }
+    dataset
+        .create_index(&["vec"], IndexType::Vector, None, params, true)
+        .await
+        .unwrap();
+    if num_segments == 2 {
+        dataset = write(2, WriteMode::Append).await;
+        dataset
+            .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
             .await
-            .unwrap(),
-    );
-    let cold_batch = Arc::new(
-        DatasetBuilder::from_uri(uri)
-            .with_read_params(ReadParams {
-                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
-                ..Default::default()
-            })
-            .load()
-            .await
-            .unwrap(),
-    );
-
-    let q_vals: Vec<f32> = (0..dim).map(|d| (d as f32 + 1.0) / dim as f32).collect();
-    let q_single = Float32Array::from(q_vals.clone());
-    let mut batch_vals = q_vals.clone();
-    batch_vals.extend(q_vals.iter().map(|v| -v));
-    let q_batch =
-        FixedSizeListArray::try_new_from_values(Float32Array::from(batch_vals), dim as i32)
             .unwrap();
+    }
+    dataset
+        .create_index(
+            &["tenant"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+}
 
-    let mut s_scan = cold_single.scan();
-    s_scan
-        .with_row_id()
+async fn open_with_cache(uri: &str, cache_bytes: usize) -> Dataset {
+    let session = Session::new(cache_bytes, cache_bytes, Default::default());
+    DatasetBuilder::from_uri(uri)
+        .with_session(Arc::new(session))
+        .load()
+        .await
+        .unwrap()
+}
+
+/// The ten nearest rows of tenant 77 for each query, as (query, row id, distance bits),
+/// with the rows read directly and the partitions searched.
+async fn search_far_tenant(
+    dataset: &Dataset,
+    queries: &dyn Array,
+    metric: DistanceType,
+) -> (Vec<(i32, u64, u32)>, usize, usize) {
+    let mut scan = dataset.scan();
+    scan.with_row_id()
         .project(&["id"])
         .unwrap()
-        .filter("tenant = 7")
+        .filter("tenant = 77")
         .unwrap()
         .prefilter(true)
-        .nearest("vec", &q_single, 10)
+        .nearest("vec", queries, 10)
         .unwrap()
-        .distance_metric(DistanceType::Dot);
-    let s_plan = s_scan.create_plan().await.unwrap();
-    let s_batches = collect(
-        s_plan.clone(),
-        Arc::new(datafusion::execution::TaskContext::default()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        sum_metric_by_name(&s_plan, DIRECT_TAKE_ROWS_METRIC),
-        0,
-        "IVF_SQ must decline O6A to preserve ANNIvfBatch single-vs-batch parity"
-    );
-
-    let mut b_scan = cold_batch.scan();
-    b_scan
-        .with_row_id()
-        .project(&["id"])
-        .unwrap()
-        .filter("tenant = 7")
-        .unwrap()
-        .prefilter(true)
-        .nearest("vec", &q_batch, 10)
-        .unwrap()
-        .distance_metric(DistanceType::Dot);
-    let b_explain = b_scan.explain_plan(false).await.unwrap();
-    assert!(
-        b_explain.contains("ANNIvfBatch"),
-        "expected IVF_SQ batch plan to use ANNIvfBatch:\n{b_explain}"
-    );
-    let b_res = b_scan.try_into_batch().await.unwrap();
-
-    let mut single_rows: Vec<(u64, u32)> = Vec::new();
-    for b in s_batches {
-        let rids = b
-            .column_by_name(ROW_ID)
-            .unwrap()
-            .as_primitive::<arrow::datatypes::UInt64Type>();
-        let dists = b
-            .column_by_name(DIST_COL)
-            .unwrap()
-            .as_primitive::<Float32Type>();
-        for i in 0..b.num_rows() {
-            single_rows.push((rids.value(i), dists.value(i).to_bits()));
+        .distance_metric(metric);
+    let plan = scan.create_plan().await.unwrap();
+    let is_batch = queries.as_fixed_size_list_opt().is_some();
+    let node = if is_batch {
+        "ANNIvfBatch"
+    } else {
+        "ANNSubIndex"
+    };
+    let plan_text = scan.explain_plan(false).await.unwrap();
+    assert!(plan_text.contains(node), "expected {node}:\n{plan_text}");
+    let batches = collect(plan.clone(), Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+        let query_indices = batch
+            .column_by_name("query_index")
+            .map(|column| column.as_primitive::<Int32Type>().clone());
+        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+        let distances = batch[DIST_COL].as_primitive::<Float32Type>();
+        for i in 0..batch.num_rows() {
+            let query = query_indices.as_ref().map_or(0, |column| column.value(i));
+            rows.push((query, row_ids.value(i), distances.value(i).to_bits()));
         }
     }
-    let q_idx = b_res
-        .column_by_name("query_index")
-        .unwrap()
-        .as_primitive::<arrow::datatypes::Int32Type>();
-    let b_rids = b_res
-        .column_by_name(ROW_ID)
-        .unwrap()
-        .as_primitive::<arrow::datatypes::UInt64Type>();
-    let b_dists = b_res
-        .column_by_name(DIST_COL)
-        .unwrap()
-        .as_primitive::<Float32Type>();
-    let batch_q0: Vec<(u64, u32)> = (0..b_res.num_rows())
-        .filter(|&i| q_idx.value(i) == 0)
-        .map(|i| (b_rids.value(i), b_dists.value(i).to_bits()))
-        .collect();
-    assert_eq!(single_rows.len(), 10);
-    assert_eq!(
-        single_rows, batch_q0,
-        "single-query IVF_SQ Dot must match ANNIvfBatch bit-for-bit"
-    );
+    if is_batch {
+        assert_eq!(output_rows_of_node(&plan, "ANNIvfBatch"), Some(rows.len()));
+    }
+    (
+        rows,
+        sum_metric_by_name(&plan, DIRECT_TAKE_ROWS_METRIC),
+        sum_metric_by_name(&plan, "partitions_searched"),
+    )
+}
+
+/// Search with both `queries` alone and in one batch. Every query must return the same
+/// rows and distances either way, and the batch must read the rows directly once.
+/// Returns the partitions searched for each query alone and for the batch.
+async fn assert_batch_takes_like_single(
+    dataset: &Dataset,
+    queries: &FixedSizeListArray,
+    metric: DistanceType,
+    is_direct: [bool; 2],
+) -> ([usize; 2], usize) {
+    let mut expected = Vec::new();
+    let mut single_partitions = [0; 2];
+    for query_index in 0..2 {
+        let query = queries.value(query_index);
+        let (rows, direct_rows, partitions) = search_far_tenant(dataset, &query, metric).await;
+        let expected_direct = if is_direct[query_index] { 24 } else { 0 };
+        assert_eq!(direct_rows, expected_direct, "query {query_index}");
+        assert_eq!(rows.len(), 10, "query {query_index}");
+        expected.extend(
+            rows.into_iter()
+                .map(|(_, row_id, distance)| (query_index as i32, row_id, distance)),
+        );
+        single_partitions[query_index] = partitions;
+    }
+    let (rows, direct_rows, batch_partitions) = search_far_tenant(dataset, queries, metric).await;
+    assert_eq!(direct_rows, 24, "one read for the batch");
+    assert_eq!(rows, expected);
+    (single_partitions, batch_partitions)
+}
+
+fn far_tenant_index(index_type: &str, metric: DistanceType) -> VectorIndexParams {
+    let mut ivf = IvfBuildParams::new(128);
+    // Enough training rows for 128 partitions of a quantized index.
+    ivf.sample_rate = 2048 / 128;
+    match index_type {
+        "IVF_FLAT" => VectorIndexParams::with_ivf_flat_params(metric, ivf),
+        "IVF_PQ" => VectorIndexParams::with_ivf_pq_params(metric, ivf, PQBuildParams::new(4, 8)),
+        "IVF_SQ" => VectorIndexParams::with_ivf_sq_params(metric, ivf, SQBuildParams::default()),
+        _ => unreachable!("{index_type}"),
+    }
+}
+
+/// `-e_0`, among the rows of tenant 77, and `second * e_0`, which is far from them at 1.
+fn far_tenant_queries(second: f32) -> FixedSizeListArray {
+    let mut values = vec![0.0f32; 64];
+    values[0] = -1.0;
+    values[32] = second;
+    FixedSizeListArray::try_new_from_values(Float32Array::from(values), 32).unwrap()
+}
+
+/// With an empty cache every query of a batch reads the few allowed rows, as it does
+/// alone, and returns what a flat search returns.
+#[rstest]
+#[case::flat_l2("IVF_FLAT", DistanceType::L2, 1)]
+#[case::pq_cosine("IVF_PQ", DistanceType::Cosine, 1)]
+#[case::pq_l2_two_segments("IVF_PQ", DistanceType::L2, 2)]
+#[case::pq_cosine_two_segments("IVF_PQ", DistanceType::Cosine, 2)]
+#[case::sq_dot("IVF_SQ", DistanceType::Dot, 1)]
+#[tokio::test]
+async fn test_direct_take_serves_a_batch_like_single_queries(
+    #[case] index_type: &str,
+    #[case] metric: DistanceType,
+    #[case] num_segments: usize,
+) {
+    let dir = TempStrDir::default();
+    let params = far_tenant_index(index_type, metric);
+    far_tenant_dataset(dir.as_str(), &params, num_segments).await;
+    let dataset = Arc::new(open_with_cache(dir.as_str(), 0).await);
+    let queries = far_tenant_queries(1.0);
+    let partitions = assert_batch_takes_like_single(&dataset, &queries, metric, [true, true]).await;
+    assert_eq!(partitions, ([0, 0], 0));
+
+    for query_index in 0..queries.len() {
+        let query = queries.value(query_index);
+        let query = query.as_primitive::<Float32Type>();
+        let (ann, flat, ..) =
+            run_ann_and_flat_parity(&dataset, query, "tenant = 77", 10, metric, None, None).await;
+        assert_eq!(ann.len(), flat.len());
+        for ((_, distance), (_, flat_distance)) in ann.iter().zip(&flat) {
+            approx::assert_relative_eq!(distance, flat_distance, max_relative = 1e-4);
+        }
+    }
+}
+
+/// The far-tenant table under an IVF_PQ index whose partitions 0 to 23 hold one row of
+/// tenant 77 each and whose other 104 partitions hold the rest, so that `-e_0` first
+/// probes all of the former and `+e_0` only some of the latter.
+async fn split_far_tenant_dataset(uri: &str, num_segments: usize) -> Dataset {
+    let centroids = make_far_tenant_batch(0, 0, 32)["vec"].slice(0, 128);
+    let ivf =
+        IvfBuildParams::try_with_centroids(128, Arc::new(centroids.as_fixed_size_list().clone()))
+            .unwrap();
+    let params =
+        VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf, PQBuildParams::new(4, 8));
+    far_tenant_dataset(uri, &params, num_segments).await;
+    open_with_cache(uri, 64 << 20).await
+}
+
+/// Load the `nprobes` partitions nearest to `query`.
+async fn warm_partitions(dataset: &Dataset, query: &dyn Array, nprobes: usize) {
+    let mut scan = dataset.scan();
+    scan.nearest("vec", query, 1).unwrap().nprobes(nprobes);
+    scan.try_into_batch().await.unwrap();
+}
+
+/// Each query of a batch decides by its own partitions. The first query finds its rows
+/// in partitions that are in memory and keeps the distances of the index, the second one
+/// reads the rows. A batch does not keep the partition rankings of both segments.
+#[rstest]
+#[case::one_segment(1)]
+#[case::two_segments(2)]
+#[tokio::test]
+async fn test_direct_take_serves_only_the_cold_queries_of_a_batch(#[case] num_segments: usize) {
+    let dir = TempStrDir::default();
+    let dataset = split_far_tenant_dataset(dir.as_str(), num_segments).await;
+    let queries = far_tenant_queries(1.0);
+    warm_partitions(&dataset, &queries.value(0), 32).await;
+    let (single, batch) =
+        assert_batch_takes_like_single(&dataset, &queries, DistanceType::L2, [false, true]).await;
+    assert!(single[0] >= 24 && single[1] == 0, "{single:?}");
+    assert_eq!(batch, single[0]);
+}
+
+/// When all partitions are in memory, two segments search with the same normalized batch,
+/// and every query returns what it returns alone. The second query has the direction of the
+/// first one and another length.
+#[tokio::test]
+async fn test_cosine_batch_searches_two_segments_like_single_queries() {
+    let dir = TempStrDir::default();
+    let params = far_tenant_index("IVF_PQ", DistanceType::Cosine);
+    far_tenant_dataset(dir.as_str(), &params, 2).await;
+    let dataset = open_with_cache(dir.as_str(), 64 << 20).await;
+    let queries = far_tenant_queries(-0.5);
+    warm_partitions(&dataset, &queries.value(0), 128).await;
+
+    let mut expected = Vec::new();
+    for query_index in 0..2 {
+        let query = queries.value(query_index);
+        let (rows, ..) = search_far_tenant(&dataset, &query, DistanceType::Cosine).await;
+        expected.extend(
+            rows.into_iter()
+                .map(|(_, row_id, distance)| (query_index as i32, row_id, distance)),
+        );
+    }
+    let (rows, direct_rows, partitions) =
+        search_far_tenant(&dataset, &queries, DistanceType::Cosine).await;
+    assert_eq!(rows, expected);
+    assert_eq!((rows.len(), direct_rows), (20, 0));
+    assert!(partitions > 0);
+}
+
+/// Partitions that are not in memory lead to the direct take in whichever segment they
+/// are, although a batch keeps the partition rankings of the first segment only.
+#[rstest]
+#[case::first_segment_in_memory(0)]
+#[case::second_segment_in_memory(2)]
+#[tokio::test]
+async fn test_direct_take_counts_the_work_of_every_segment(#[case] first_fragment: usize) {
+    let dir = TempStrDir::default();
+    let dataset = split_far_tenant_dataset(dir.as_str(), 2).await;
+    let queries = far_tenant_queries(1.0);
+    for query_index in 0..2 {
+        let mut scan = dataset.scan();
+        scan.with_fragments(dataset.fragments()[first_fragment..first_fragment + 2].to_vec());
+        scan.nearest("vec", &queries.value(query_index), 10)
+            .unwrap();
+        scan.nprobes(128).try_into_batch().await.unwrap();
+    }
+    let (single, batch) =
+        assert_batch_takes_like_single(&dataset, &queries, DistanceType::L2, [true, true]).await;
+    assert_eq!((single, batch), ([0, 0], 0));
+}
+
+/// The first partitions of the second query are in memory but hold fewer than ten allowed
+/// rows, so the query reads all of them instead of the partitions of its late search.
+#[rstest]
+#[case::no_row_found(1.0, 1)]
+#[case::some_rows_found(0.375, 1)]
+#[case::two_segments(1.0, 2)]
+#[tokio::test]
+async fn test_direct_take_replaces_the_late_search_of_a_batch(
+    #[case] second: f32,
+    #[case] num_segments: usize,
+) {
+    let dir = TempStrDir::default();
+    let dataset = split_far_tenant_dataset(dir.as_str(), num_segments).await;
+    let queries = far_tenant_queries(second);
+    warm_partitions(&dataset, &queries.value(1), 96).await;
+    let (single, batch) =
+        assert_batch_takes_like_single(&dataset, &queries, DistanceType::L2, [true, true]).await;
+    assert!(single[0] == 0 && single[1] > 0, "{single:?}");
+    assert_eq!(batch, single[1]);
 }
 
 #[tokio::test]
@@ -1615,14 +1787,9 @@ async fn test_direct_take_multi_segment_delta_parity() {
     }
 }
 
-#[tokio::test]
-async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
-    let dir = TempStrDir::default();
-    let uri = dir.as_str();
-    let dim = 32usize;
-
-    // Only fragment 0 contains tenant 77. Its 24 vectors point away from the query,
-    // so the warmed first wave falls short of k and Tier 2 scores them exactly.
+/// 512 rows. Only fragment 0 contains tenant 77. Its 24 vectors point to `-e_0`, away
+/// from all others and from a query at `+e_0`, so that they live in far IVF partitions.
+fn make_far_tenant_batch(start: i32, frag: usize, dim: usize) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("tenant", DataType::Int32, false),
@@ -1635,51 +1802,48 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
             false,
         ),
     ]));
-    let make_batch = |start: i32, frag: usize| {
-        let mut ids = Vec::with_capacity(512);
-        let mut tenants = Vec::with_capacity(512);
-        let mut vals = Vec::with_capacity(512 * dim);
-        for i in 0..512usize {
-            ids.push(start + i as i32);
-            let is_target = frag == 0 && i < 24;
-            tenants.push(if is_target { 77 } else { 100 + (i as i32 % 40) });
-            for d in 0..dim {
-                if is_target {
-                    // Point away from +e_0 so target rows live in far IVF partitions.
-                    let v = if d == 0 {
-                        -1.0
-                    } else {
-                        (((i * 19 + d * 7) % 41) as f32) / 100.0
-                    };
-                    vals.push(v);
-                } else {
-                    let v = if d == 0 {
-                        0.5 + (((frag * 31 + i) % 50) as f32) / 50.0
-                    } else {
-                        ((((start as usize + i) * 37 + d * 13) % 97) as f32) / 97.0 - 0.5
-                    };
-                    vals.push(v);
-                }
-            }
+    let mut ids = Vec::with_capacity(512);
+    let mut tenants = Vec::with_capacity(512);
+    let mut vals = Vec::with_capacity(512 * dim);
+    for i in 0..512usize {
+        ids.push(start + i as i32);
+        let is_target = frag == 0 && i < 24;
+        tenants.push(if is_target { 77 } else { 100 + (i as i32 % 40) });
+        for d in 0..dim {
+            vals.push(match (is_target, d) {
+                (true, 0) => -1.0,
+                (true, _) => (((i * 19 + d * 7) % 41) as f32) / 100.0,
+                (false, 0) => 0.5 + (((frag * 31 + i) % 50) as f32) / 50.0,
+                (false, _) => ((((start as usize + i) * 37 + d * 13) % 97) as f32) / 97.0 - 0.5,
+            });
         }
-        let vec_arr = FixedSizeListArray::try_new(
-            Arc::new(Field::new("item", DataType::Float32, false)),
-            dim as i32,
-            Arc::new(Float32Array::from(vals)),
-            None,
-        )
-        .unwrap();
-        RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(ids)),
-                Arc::new(Int32Array::from(tenants)),
-                Arc::new(vec_arr),
-            ],
-        )
-        .unwrap()
-    };
+    }
+    let vectors = FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Float32, false)),
+        dim as i32,
+        Arc::new(Float32Array::from(vals)),
+        None,
+    )
+    .unwrap();
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(Int32Array::from(tenants)),
+            Arc::new(vectors),
+        ],
+    )
+    .unwrap()
+}
 
+#[tokio::test]
+async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim = 32usize;
+
+    let make_batch = |start: i32, frag: usize| make_far_tenant_batch(start, frag, dim);
+    let schema = make_batch(0, 0).schema();
     let mut ds = Dataset::write(
         RecordBatchIterator::new(vec![Ok(make_batch(0, 0))], schema.clone()),
         uri,

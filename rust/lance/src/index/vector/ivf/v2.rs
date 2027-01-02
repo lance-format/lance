@@ -4823,14 +4823,21 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             {
                 continue;
             }
-            if index_enabled
-                && self
-                    .index_cache
-                    .peek_tier_with_key(&IVFPartitionKey::<S, Q>::new(part_id))
-                    .await
-                    != CacheTier::Absent
-            {
-                continue;
+            if index_enabled {
+                // IVF_PQ caches its partitions without the codebook under a key of
+                // their own.
+                let tier = if Q::quantization_type() == QuantizationType::Product {
+                    self.index_cache
+                        .peek_tier_with_key(&PqPartitionKey::<S>::new(part_id))
+                        .await
+                } else {
+                    self.index_cache
+                        .peek_tier_with_key(&IVFPartitionKey::<S, Q>::new(part_id))
+                        .await
+                };
+                if tier != CacheTier::Absent {
+                    continue;
+                }
             }
             cold += 1;
             if cold >= stop_at {
