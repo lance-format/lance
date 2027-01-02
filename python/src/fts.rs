@@ -43,8 +43,8 @@ pub(crate) struct FtsTokenizerOptions {
 
 impl FtsTokenizerOptions {
     pub(crate) fn from_kwargs(kwargs: &Bound<'_, PyDict>) -> PyResult<Self> {
-        // Ordinary None values use profile defaults, matching tokenize(). Only
-        // max_token_length and custom_stop_words distinguish None from omission.
+        // Ordinary None values use profile defaults. Only max_token_length and
+        // custom_stop_words distinguish None from omission.
         Ok(Self {
             analyzer: extract_kwarg(kwargs, "analyzer")?.flatten(),
             base_tokenizer: extract_kwarg(kwargs, "base_tokenizer")?.flatten(),
@@ -179,10 +179,11 @@ impl FtsToken {
 /// The tokenizer options are the same as the tokenizer-related options accepted by
 /// ``LanceDataset.create_scalar_index(..., index_type="INVERTED")``. ``None`` uses
 /// the selected analyzer profile's default, except ``max_token_length=None``, which
-/// disables the length limit; omitting it keeps the default limit of 40 UTF-8 bytes.
-/// This is an exclusive limit: tokens whose UTF-8 encoded length is at least the
-/// limit are removed. Returned positions are normalized to the first retained token
-/// while preserving gaps left by token filters.
+/// disables the length limit; omitting it uses the profile's default limit (40
+/// UTF-8 bytes for text, 128 for code). This is an exclusive limit: tokens whose
+/// UTF-8 encoded length is at least the limit are removed. Returned positions are
+/// normalized to the first retained token while preserving gaps left by token
+/// filters.
 ///
 /// Examples
 /// --------
@@ -191,65 +192,41 @@ impl FtsToken {
 /// >>> [(token.text, token.position) for token in tokens]
 /// [('cat', 0), ('dog', 2)]
 #[pyfunction]
-#[pyo3(signature = (
-    query,
-    *,
-    analyzer = None,
-    base_tokenizer = None,
-    language = None,
-    max_token_length = Some(40),
-    lower_case = None,
-    stem = None,
-    remove_stop_words = None,
-    custom_stop_words = None,
-    ascii_folding = None,
-    min_ngram_length = None,
-    max_ngram_length = None,
-    prefix_only = None,
-    split_identifiers = None,
-    split_on_numerics = None,
-    preserve_original = None,
-    index_operators = None,
-))]
-#[allow(clippy::too_many_arguments)]
-pub fn tokenize(
-    query: &str,
-    analyzer: Option<String>,
-    base_tokenizer: Option<String>,
-    language: Option<String>,
-    max_token_length: Option<usize>,
-    lower_case: Option<bool>,
-    stem: Option<bool>,
-    remove_stop_words: Option<bool>,
-    custom_stop_words: Option<Vec<String>>,
-    ascii_folding: Option<bool>,
-    min_ngram_length: Option<u32>,
-    max_ngram_length: Option<u32>,
-    prefix_only: Option<bool>,
-    split_identifiers: Option<bool>,
-    split_on_numerics: Option<bool>,
-    preserve_original: Option<bool>,
-    index_operators: Option<bool>,
-) -> PyResult<Vec<FtsToken>> {
-    let params = FtsTokenizerOptions {
-        analyzer,
-        base_tokenizer,
-        language,
-        max_token_length: Some(max_token_length),
-        lower_case,
-        stem,
-        remove_stop_words,
-        custom_stop_words: custom_stop_words.map(Some),
-        ascii_folding,
-        min_ngram_length,
-        max_ngram_length,
-        prefix_only,
-        split_identifiers,
-        split_on_numerics,
-        preserve_original,
-        index_operators,
+#[pyo3(signature = (query, **kwargs))]
+pub fn tokenize(query: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<FtsToken>> {
+    // Keyword options share create_scalar_index's three-state handling, so an
+    // omitted max_token_length takes the profile default while an explicit None
+    // disables the length filter.
+    let allowed_kwargs = [
+        "analyzer",
+        "base_tokenizer",
+        "language",
+        "max_token_length",
+        "lower_case",
+        "stem",
+        "remove_stop_words",
+        "custom_stop_words",
+        "ascii_folding",
+        "min_ngram_length",
+        "max_ngram_length",
+        "prefix_only",
+        "split_identifiers",
+        "split_on_numerics",
+        "preserve_original",
+        "index_operators",
+    ];
+    let mut params = InvertedIndexParams::default();
+    if let Some(kwargs) = kwargs {
+        for (key, _) in kwargs.iter() {
+            let key: String = key.extract()?;
+            if !allowed_kwargs.contains(&key.as_str()) {
+                return Err(PyValueError::new_err(format!(
+                    "unknown tokenizer option '{key}'"
+                )));
+            }
+        }
+        params = FtsTokenizerOptions::from_kwargs(kwargs)?.apply(params)?;
     }
-    .apply(InvertedIndexParams::default())?;
 
     let mut tokenizer = params
         .build()

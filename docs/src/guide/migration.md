@@ -28,6 +28,15 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* Full-text indexes created with `analyzer="code"` now default to
+  `max_token_length=128` UTF-8 bytes instead of 40, so whole long source
+  identifiers are indexed. This changes which tokens a newly created code index
+  contains, but not the index file format: `InvertedIndexDetails` still persists
+  the limit used at creation. Existing indexes keep their persisted 40-byte limit
+  until rebuilt. Users who need the old behavior must pass
+  `max_token_length=40` explicitly when creating or rebuilding the index, in
+  Python, Rust, or Java. Text-analyzer indexes are unchanged at 40.
+
 * Merge analysis can now report `MergeInsertJoinStrategy::Index` for an indexed
   merge. Rust callers that match `MergeInsertJoinStrategy` exhaustively must add
   an `Index` arm. Python callers that validate the `strategy` field in

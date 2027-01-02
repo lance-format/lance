@@ -42,8 +42,9 @@ tokens = lance.tokenize(
 
 Options set to `None` use the selected analyzer profile's default. For example,
 the code analyzer disables stemming and stop-word removal unless explicitly
-overridden. The exception is `max_token_length`: omitting it keeps the default
-length limit of 40 UTF-8 bytes, while `max_token_length=None` disables the limit.
+overridden. Omitting `max_token_length` uses the profile's default length limit:
+40 UTF-8 bytes for text and 128 for code, while `max_token_length=None` disables
+the limit.
 
 The `simple`, `code`, and `icu/split` tokenizers keep combining marks attached to the
 preceding word. For example, each treats `नमस्ते` as one word. With ASCII folding enabled,
@@ -53,12 +54,13 @@ the search term `naive`. The length limit applies to the original UTF-8 spelling
 ### Token length limit
 
 `max_token_length` is an exclusive limit in UTF-8 bytes, not characters. Tokens
-whose encoded length is at least the limit are removed. With the default of 40,
+whose encoded length is at least the limit are removed. With the text default of 40,
 `"x" * 39` is retained, but `"x" * 40` is removed. Multibyte characters reach the
 limit sooner: `"é" * 20` contains 20 characters but 40 UTF-8 bytes, so it is also
 removed. To retain a 40-byte token, set `max_token_length` to at least 41 or use
-`None` to disable the limit. This boundary applies to both the text and code
-analyzers.
+`None` to disable the limit. The code analyzer defaults to 128 UTF-8 bytes so that
+whole source identifiers are retained; explicit values and `None` still override
+that default. Existing indexes keep the limit they were created with.
 
 ## ICU Tokenizer
 
@@ -114,7 +116,7 @@ including `> >`. A match query for `>>` can also find a single `>`.
 
 `split_on_numerics` and `preserve_original` only take effect when
 `split_identifiers=True`. The code profile also disables stemming and stop-word
-removal, and keeps the default `max_token_length` of 40.
+removal, and uses `max_token_length=128`.
 
 Because `split_identifiers` defaults to `False`, `getUserName` is not found by
 `user`; enable splitting to match subwords:

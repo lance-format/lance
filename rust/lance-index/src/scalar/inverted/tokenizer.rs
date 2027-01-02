@@ -112,6 +112,13 @@ pub const LEGACY_BLOCK_SIZE: usize = 128;
 /// This intentionally matches [`LEGACY_BLOCK_SIZE`] today but may evolve independently.
 pub const DEFAULT_BLOCK_SIZE: usize = 128;
 pub const VALID_BLOCK_SIZES: [usize; 2] = [128, 256];
+/// Default maximum token length for text-analyzer indexes, in UTF-8 bytes.
+pub const DEFAULT_MAX_TOKEN_LENGTH: usize = 40;
+/// Default maximum token length for code-analyzer indexes, in UTF-8 bytes.
+///
+/// Whole source-code identifiers are routinely longer than 40 bytes. Only new
+/// indexes get this default: existing indexes persist their own limit.
+pub const CODE_MAX_TOKEN_LENGTH: usize = 128;
 const LANCE_FTS_FORMAT_VERSION_ENV_KEY: &str = "LANCE_FTS_FORMAT_VERSION";
 
 /// The unit treated as one logical full-text-search document.
@@ -220,7 +227,7 @@ pub struct InvertedIndexParams {
 
     /// maximum token length
     /// - `None`: no limit
-    /// - `Some(n)`: remove tokens longer than `n`
+    /// - `Some(n)`: remove tokens of at least `n` UTF-8 bytes
     pub(crate) max_token_length: Option<usize>,
 
     /// whether lower case tokens
@@ -713,7 +720,7 @@ impl InvertedIndexParams {
             base_tokenizer,
             language,
             with_position: false,
-            max_token_length: Some(40),
+            max_token_length: Some(DEFAULT_MAX_TOKEN_LENGTH),
             lower_case: true,
             stem: true,
             remove_stop_words: true,
@@ -742,6 +749,7 @@ impl InvertedIndexParams {
 
     fn apply_text_defaults(&mut self) {
         self.base_tokenizer = "simple".to_string();
+        self.max_token_length = Some(DEFAULT_MAX_TOKEN_LENGTH);
         self.split_identifiers = false;
         self.split_on_numerics = false;
         self.preserve_original = false;
@@ -754,6 +762,7 @@ impl InvertedIndexParams {
 
     fn apply_code_defaults(&mut self) {
         self.base_tokenizer = "code".to_string();
+        self.max_token_length = Some(CODE_MAX_TOKEN_LENGTH);
         self.split_identifiers = false;
         self.split_on_numerics = true;
         self.preserve_original = true;
@@ -948,6 +957,10 @@ impl InvertedIndexParams {
         self.with_position
     }
 
+    /// Set the maximum token length in UTF-8 bytes, or `None` for no limit.
+    ///
+    /// Call this after selecting the analyzer profile: `analyzer("code")` and
+    /// `base_tokenizer("code")` reset the limit to the code profile's default.
     pub fn max_token_length(mut self, max_token_length: Option<usize>) -> Self {
         self.max_token_length = max_token_length;
         self
@@ -1564,7 +1577,10 @@ mod tests {
     use crate::pbold;
     use crate::pbold::inverted_index_details::DocumentGranularity as PbDocumentGranularity;
 
-    use super::{DocumentGranularity, InvertedIndexParams, InvertedListFormatVersion, tokenize};
+    use super::{
+        CODE_MAX_TOKEN_LENGTH, DEFAULT_MAX_TOKEN_LENGTH, DocumentGranularity, InvertedIndexParams,
+        InvertedListFormatVersion, tokenize,
+    };
     use lance_core::Error;
     use lance_tokenizer::{Language, TokenStream};
     use rstest::rstest;
@@ -1680,11 +1696,71 @@ mod tests {
         assert!(!params.split_identifiers);
         assert!(params.split_on_numerics);
         assert!(params.preserve_original);
+        assert_eq!(params.max_token_length, Some(CODE_MAX_TOKEN_LENGTH));
         assert!(params.lower_case);
         assert!(params.ascii_folding);
         assert!(!params.stem);
         assert!(!params.remove_stop_words);
         assert!(!params.index_operators);
+    }
+
+    #[rstest]
+    #[case::code_constructor(InvertedIndexParams::code())]
+    #[case::new_code(InvertedIndexParams::new("code".to_owned(), Language::English))]
+    #[case::analyzer_code(InvertedIndexParams::default().analyzer("code").unwrap())]
+    #[case::base_tokenizer_code(InvertedIndexParams::default().base_tokenizer("code".to_owned()))]
+    fn test_code_profile_defaults_max_token_length(#[case] params: InvertedIndexParams) {
+        assert_eq!(params.max_token_length, Some(CODE_MAX_TOKEN_LENGTH));
+    }
+
+    #[rstest]
+    #[case::analyzer_code(r#"{"analyzer":"code"}"#)]
+    #[case::base_tokenizer_code(r#"{"base_tokenizer":"code"}"#)]
+    fn test_code_training_json_defaults_max_token_length(#[case] training_json: &str) {
+        let params = InvertedIndexParams::from_training_json(training_json).unwrap();
+        assert_eq!(params.max_token_length, Some(CODE_MAX_TOKEN_LENGTH));
+    }
+
+    #[test]
+    fn test_text_profile_keeps_max_token_length_default() {
+        assert_eq!(
+            InvertedIndexParams::default().max_token_length,
+            Some(DEFAULT_MAX_TOKEN_LENGTH)
+        );
+        let params = InvertedIndexParams::from_training_json("{}").unwrap();
+        assert_eq!(params.max_token_length, Some(DEFAULT_MAX_TOKEN_LENGTH));
+    }
+
+    #[rstest]
+    #[case::explicit_limit(Some(40), Some(40))]
+    #[case::explicit_disable(None, None)]
+    fn test_explicit_max_token_length_overrides_code_default(
+        #[case] value: Option<usize>,
+        #[case] expected: Option<usize>,
+    ) {
+        let params: InvertedIndexParams = serde_json::from_value(json!({
+            "analyzer": "code",
+            "max_token_length": value,
+        }))
+        .unwrap();
+        assert_eq!(params.max_token_length, expected);
+    }
+
+    #[test]
+    fn test_existing_code_index_keeps_its_max_token_length() {
+        let details = pbold::InvertedIndexDetails {
+            base_tokenizer: Some("code".to_string()),
+            max_token_length: Some(40),
+            ..Default::default()
+        };
+        let params = InvertedIndexParams::try_from(&details).unwrap();
+        assert_eq!(params.max_token_length, Some(40));
+
+        let params = InvertedIndexParams::from_training_json(
+            r#"{"base_tokenizer":"code","max_token_length":40}"#,
+        )
+        .unwrap();
+        assert_eq!(params.max_token_length, Some(40));
     }
 
     #[test]
@@ -2403,6 +2479,51 @@ mod tests {
             .preserve_original(false);
         let tokens = tokenize(&params, "camelCase").unwrap();
         assert_eq!(tokens, vec!["camel", "case"]);
+    }
+
+    #[rstest]
+    #[case::code_default(InvertedIndexParams::code(), true)]
+    #[case::text_default(InvertedIndexParams::default(), false)]
+    #[case::explicit_40_overrides_code(InvertedIndexParams::code().max_token_length(Some(40)), false)]
+    #[case::explicit_disable(InvertedIndexParams::default().max_token_length(None), true)]
+    fn test_max_token_length_default_keeps_long_code_identifiers(
+        #[case] params: InvertedIndexParams,
+        #[case] expected: bool,
+    ) {
+        let identifier = "LongGeneratedClassNameForTheProductionServiceClientFactoryImp";
+        assert_eq!(identifier.len(), 61);
+        let expected_token = identifier.to_lowercase();
+        let tokens = tokenize(&params, identifier).unwrap();
+        assert_eq!(tokens.contains(&expected_token), expected, "{tokens:?}");
+    }
+
+    #[rstest]
+    #[case::at_limit(64, false)]
+    #[case::below_limit(63, true)]
+    fn test_code_max_token_length_is_an_exclusive_utf8_byte_limit(
+        #[case] repetitions: usize,
+        #[case] expected: bool,
+    ) {
+        let word = "é".repeat(repetitions);
+        // The limit is applied to the original UTF-8 spelling before ASCII folding.
+        let folded = "e".repeat(repetitions);
+        let tokens = tokenize(&InvertedIndexParams::code(), &word).unwrap();
+        assert_eq!(tokens.contains(&folded), expected, "{tokens:?}");
+    }
+
+    #[rstest]
+    #[case::code_default(InvertedIndexParams::code(), true)]
+    #[case::old_limit(InvertedIndexParams::code().max_token_length(Some(40)), false)]
+    fn test_preserved_original_survives_with_split_identifiers(
+        #[case] params: InvertedIndexParams,
+        #[case] expected: bool,
+    ) {
+        let params = params.split_identifiers(true).preserve_original(true);
+        let identifier = "LongGeneratedClassNameForTheProductionServiceClientFactoryImp";
+        let expected_token = identifier.to_lowercase();
+        let tokens = tokenize(&params, identifier).unwrap();
+        assert_eq!(tokens.contains(&expected_token), expected, "{tokens:?}");
+        assert!(tokens.contains(&"long".to_owned()), "{tokens:?}");
     }
 
     #[test]
