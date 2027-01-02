@@ -248,13 +248,106 @@ pub fn compute_pk_hash_from_scalars(values: &[datafusion::common::ScalarValue]) 
             // Unsupported types: validated out at the scanner boundary, but
             // distinguish by value rather than collapse if reached.
             _ => {
-                false.hash(&mut hasher);
-                format!("{:?}", value).hash(&mut hasher);
+                let is_null = value.is_null();
+                is_null.hash(&mut hasher);
+                if !is_null {
+                    format!("{:?}", value).hash(&mut hasher);
+                }
             }
         }
     }
 
     hasher.finish()
+}
+
+/// Compute the pre-fix bloom filter hash for `values`, matching the removed
+/// `compute_row_hash` behavior.
+///
+/// Returns `None` when every non-null scalar is one of the 4 types that the
+/// pre-fix writer already hashed by value (`Int32`, `Int64`, `Utf8`, `Binary`),
+/// because `compute_pk_hash_from_scalars` already produces the exact same hash.
+pub fn compute_legacy_pk_hash_from_scalars(
+    values: &[datafusion::common::ScalarValue],
+) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use datafusion::common::ScalarValue;
+
+    let has_legacy_mismatch = values.iter().any(|value| {
+        !value.is_null()
+            && !matches!(
+                value,
+                ScalarValue::Int32(_)
+                    | ScalarValue::Int64(_)
+                    | ScalarValue::Utf8(_)
+                    | ScalarValue::Binary(_)
+            )
+    });
+    if !has_legacy_mismatch {
+        return None;
+    }
+
+    let mut hasher = DefaultHasher::new();
+
+    fn hash_opt<T: Hash>(hasher: &mut DefaultHasher, v: &Option<T>) {
+        v.is_none().hash(hasher);
+        if let Some(val) = v {
+            val.hash(hasher);
+        }
+    }
+
+    for value in values {
+        match value {
+            ScalarValue::Int32(v) => hash_opt(&mut hasher, v),
+            ScalarValue::Int64(v) => hash_opt(&mut hasher, v),
+            ScalarValue::Utf8(v) => hash_opt(&mut hasher, v),
+            ScalarValue::Binary(v) => hash_opt(&mut hasher, v),
+            _ => value.is_null().hash(&mut hasher),
+        }
+    }
+
+    Some(hasher.finish())
+}
+
+/// Primary-key bloom hashes for probing both current and pre-fix filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PkBloomHashes {
+    pub(crate) current: u64,
+    pub(crate) legacy: Option<u64>,
+}
+
+impl PkBloomHashes {
+    /// Compute hashes from schema-typed (or losslessly coerced) PK scalars.
+    pub(crate) fn from_coerced(values: &[datafusion::common::ScalarValue]) -> Self {
+        Self {
+            current: compute_pk_hash_from_scalars(values),
+            legacy: compute_legacy_pk_hash_from_scalars(values),
+        }
+    }
+
+    /// Return true if `filter` might contain this key under either hash.
+    pub(crate) fn might_contain(self, filter: &Sbbf) -> bool {
+        filter.check_hash(self.current)
+            || self.legacy.is_some_and(|legacy| filter.check_hash(legacy))
+    }
+
+    /// Choose the hash to store in `BloomFilterGuardExec` for `filter`.
+    ///
+    /// Checks `current` first so post-fix hits take a single probe and report
+    /// `current`, while pre-fix filters that only hold `legacy` return `legacy`
+    /// so the guard executes the child scan instead of skipping it.
+    pub(crate) fn for_filter(self, filter: &Sbbf) -> u64 {
+        if filter.check_hash(self.current) {
+            self.current
+        } else if let Some(legacy) = self.legacy
+            && filter.check_hash(legacy)
+        {
+            legacy
+        } else {
+            self.current
+        }
+    }
 }
 
 #[cfg(test)]
@@ -379,5 +472,59 @@ mod tests {
 
         // Verify it doesn't panic
         let _ = format!("{:?}", guard);
+    }
+
+    #[test]
+    fn test_legacy_pk_hash_fallback_matches_pre_fix_rules() {
+        use datafusion::common::ScalarValue;
+
+        for unchanged in [
+            vec![ScalarValue::Int32(Some(1))],
+            vec![ScalarValue::Int64(Some(2))],
+            vec![ScalarValue::Utf8(Some("abc".to_string()))],
+            vec![ScalarValue::Binary(Some(b"xyz".to_vec()))],
+            vec![
+                ScalarValue::Int32(Some(1)),
+                ScalarValue::Utf8(Some("abc".to_string())),
+            ],
+            vec![ScalarValue::Int32(Some(1)), ScalarValue::UInt64(None)],
+        ] {
+            let hashes = PkBloomHashes::from_coerced(&unchanged);
+            assert_eq!(hashes.legacy, None, "{unchanged:?}");
+        }
+
+        for affected in [
+            vec![ScalarValue::Int8(Some(7))],
+            vec![ScalarValue::Int16(Some(7))],
+            vec![ScalarValue::UInt8(Some(7))],
+            vec![ScalarValue::UInt16(Some(7))],
+            vec![ScalarValue::UInt32(Some(7))],
+            vec![ScalarValue::UInt64(Some(7))],
+            vec![ScalarValue::Boolean(Some(true))],
+            vec![ScalarValue::LargeUtf8(Some("abc".to_string()))],
+            vec![ScalarValue::LargeBinary(Some(b"xyz".to_vec()))],
+            vec![ScalarValue::Int32(Some(7)), ScalarValue::UInt64(Some(42))],
+        ] {
+            let hashes = PkBloomHashes::from_coerced(&affected);
+            let legacy = hashes.legacy.expect("affected key must have legacy hash");
+            assert_ne!(legacy, hashes.current, "{affected:?}");
+
+            let mut current_bf = Sbbf::with_ndv_fpp(100, 0.01).unwrap();
+            current_bf.insert_hash(hashes.current);
+            assert!(hashes.might_contain(&current_bf));
+            assert_eq!(hashes.for_filter(&current_bf), hashes.current);
+
+            let mut legacy_bf = Sbbf::with_ndv_fpp(100, 0.01).unwrap();
+            legacy_bf.insert_hash(legacy);
+            assert!(hashes.might_contain(&legacy_bf));
+            assert_eq!(hashes.for_filter(&legacy_bf), legacy);
+
+            let other_hashes =
+                PkBloomHashes::from_coerced(&[ScalarValue::Int32(Some(999_999_999))]);
+            let mut absent_bf = Sbbf::with_ndv_fpp(100, 0.01).unwrap();
+            absent_bf.insert_hash(other_hashes.current);
+            assert!(!hashes.might_contain(&absent_bf));
+            assert_eq!(hashes.for_filter(&absent_bf), hashes.current);
+        }
     }
 }

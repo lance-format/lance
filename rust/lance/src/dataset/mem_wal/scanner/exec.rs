@@ -26,6 +26,7 @@ mod schema_relabel;
 mod search_refill;
 mod sstable_lookup;
 
+pub(crate) use bloom_guard::PkBloomHashes;
 pub use bloom_guard::{BloomFilterGuardExec, compute_pk_hash_from_scalars};
 pub use coalesce_first::CoalesceFirstExec;
 pub use first_by_pk::FirstByPkExec;

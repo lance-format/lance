@@ -223,14 +223,226 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        BinaryArray, BooleanArray, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        LargeBinaryArray, LargeStringArray, StringArray, UInt8Array, UInt16Array, UInt32Array,
-        UInt64Array,
+        ArrayRef, BinaryArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array,
+        Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray, UInt8Array,
+        UInt16Array, UInt32Array, UInt64Array,
     };
-    use arrow_schema::Field;
+    use arrow_schema::{Field, Schema as ArrowSchema};
 
     use super::*;
     use crate::dataset::mem_wal::scanner::exec::compute_pk_hash_from_scalars;
+
+    #[test]
+    fn test_compute_pk_hash_matches_scalars_for_all_13_pk_types() {
+        let fields = vec![
+            Field::new("i8", DataType::Int8, true),
+            Field::new("i16", DataType::Int16, true),
+            Field::new("i32", DataType::Int32, true),
+            Field::new("i64", DataType::Int64, true),
+            Field::new("u8", DataType::UInt8, true),
+            Field::new("u16", DataType::UInt16, true),
+            Field::new("u32", DataType::UInt32, true),
+            Field::new("u64", DataType::UInt64, true),
+            Field::new("bool", DataType::Boolean, true),
+            Field::new("utf8", DataType::Utf8, true),
+            Field::new("large_utf8", DataType::LargeUtf8, true),
+            Field::new("binary", DataType::Binary, true),
+            Field::new("large_binary", DataType::LargeBinary, true),
+        ];
+        for f in &fields {
+            assert!(is_supported_pk_type(f.data_type()));
+        }
+
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int8Array::from(vec![Some(-5_i8), Some(7_i8), None])),
+            Arc::new(Int16Array::from(vec![Some(-500_i16), Some(700_i16), None])),
+            Arc::new(Int32Array::from(vec![Some(-50_i32), Some(70_i32), None])),
+            Arc::new(Int64Array::from(vec![
+                Some(-500_000_i64),
+                Some(700_000_i64),
+                None,
+            ])),
+            Arc::new(UInt8Array::from(vec![Some(1_u8), Some(2_u8), None])),
+            Arc::new(UInt16Array::from(vec![Some(100_u16), Some(200_u16), None])),
+            Arc::new(UInt32Array::from(vec![Some(100_u32), Some(200_u32), None])),
+            Arc::new(UInt64Array::from(vec![Some(100_u64), Some(200_u64), None])),
+            Arc::new(BooleanArray::from(vec![Some(false), Some(true), None])),
+            Arc::new(StringArray::from(vec![Some("alpha"), Some("beta"), None])),
+            Arc::new(LargeStringArray::from(vec![
+                Some("alpha"),
+                Some("beta"),
+                None,
+            ])),
+            Arc::new(BinaryArray::from_opt_vec(vec![
+                Some(b"alpha".as_slice()),
+                Some(b"beta".as_slice()),
+                None,
+            ])),
+            Arc::new(LargeBinaryArray::from_opt_vec(vec![
+                Some(b"alpha".as_slice()),
+                Some(b"beta".as_slice()),
+                None,
+            ])),
+        ];
+
+        let expected: Vec<[ScalarValue; 3]> = vec![
+            [
+                ScalarValue::Int8(Some(-5)),
+                ScalarValue::Int8(Some(7)),
+                ScalarValue::Int8(None),
+            ],
+            [
+                ScalarValue::Int16(Some(-500)),
+                ScalarValue::Int16(Some(700)),
+                ScalarValue::Int16(None),
+            ],
+            [
+                ScalarValue::Int32(Some(-50)),
+                ScalarValue::Int32(Some(70)),
+                ScalarValue::Int32(None),
+            ],
+            [
+                ScalarValue::Int64(Some(-500_000)),
+                ScalarValue::Int64(Some(700_000)),
+                ScalarValue::Int64(None),
+            ],
+            [
+                ScalarValue::UInt8(Some(1)),
+                ScalarValue::UInt8(Some(2)),
+                ScalarValue::UInt8(None),
+            ],
+            [
+                ScalarValue::UInt16(Some(100)),
+                ScalarValue::UInt16(Some(200)),
+                ScalarValue::UInt16(None),
+            ],
+            [
+                ScalarValue::UInt32(Some(100)),
+                ScalarValue::UInt32(Some(200)),
+                ScalarValue::UInt32(None),
+            ],
+            [
+                ScalarValue::UInt64(Some(100)),
+                ScalarValue::UInt64(Some(200)),
+                ScalarValue::UInt64(None),
+            ],
+            [
+                ScalarValue::Boolean(Some(false)),
+                ScalarValue::Boolean(Some(true)),
+                ScalarValue::Boolean(None),
+            ],
+            [
+                ScalarValue::Utf8(Some("alpha".to_string())),
+                ScalarValue::Utf8(Some("beta".to_string())),
+                ScalarValue::Utf8(None),
+            ],
+            [
+                ScalarValue::LargeUtf8(Some("alpha".to_string())),
+                ScalarValue::LargeUtf8(Some("beta".to_string())),
+                ScalarValue::LargeUtf8(None),
+            ],
+            [
+                ScalarValue::Binary(Some(b"alpha".to_vec())),
+                ScalarValue::Binary(Some(b"beta".to_vec())),
+                ScalarValue::Binary(None),
+            ],
+            [
+                ScalarValue::LargeBinary(Some(b"alpha".to_vec())),
+                ScalarValue::LargeBinary(Some(b"beta".to_vec())),
+                ScalarValue::LargeBinary(None),
+            ],
+        ];
+
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        for (col_idx, scalars) in expected.iter().enumerate() {
+            let h0 = compute_pk_hash(&batch, &[col_idx], 0);
+            let h1 = compute_pk_hash(&batch, &[col_idx], 1);
+            let h_null = compute_pk_hash(&batch, &[col_idx], 2);
+
+            assert_eq!(h0, compute_pk_hash_from_scalars(&[scalars[0].clone()]));
+            assert_eq!(h1, compute_pk_hash_from_scalars(&[scalars[1].clone()]));
+            assert_eq!(h_null, compute_pk_hash_from_scalars(&[scalars[2].clone()]));
+            assert_eq!(h_null, compute_pk_hash_from_scalars(&[ScalarValue::Null]));
+            assert_ne!(h0, h1, "col {col_idx} must distinguish distinct values");
+        }
+    }
+
+    #[test]
+    fn test_compute_pk_hash_composite_and_partial_nulls() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("a", DataType::Int16, true),
+            Field::new("b", DataType::LargeUtf8, true),
+            Field::new("c", DataType::Binary, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int16Array::from(vec![Some(1_i16), Some(1_i16), None])),
+                Arc::new(LargeStringArray::from(vec![Some("k"), None, Some("k")])),
+                Arc::new(BinaryArray::from_opt_vec(vec![
+                    Some(b"v".as_slice()),
+                    Some(b"v".as_slice()),
+                    Some(b"v".as_slice()),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let h_full = compute_pk_hash(&batch, &[0, 1, 2], 0);
+        let h_null_b = compute_pk_hash(&batch, &[0, 1, 2], 1);
+        let h_null_a = compute_pk_hash(&batch, &[0, 1, 2], 2);
+
+        assert_eq!(
+            h_full,
+            compute_pk_hash_from_scalars(&[
+                ScalarValue::Int16(Some(1)),
+                ScalarValue::LargeUtf8(Some("k".to_string())),
+                ScalarValue::Binary(Some(b"v".to_vec())),
+            ])
+        );
+        assert_eq!(
+            h_null_b,
+            compute_pk_hash_from_scalars(&[
+                ScalarValue::Int16(Some(1)),
+                ScalarValue::LargeUtf8(None),
+                ScalarValue::Binary(Some(b"v".to_vec())),
+            ])
+        );
+        assert_eq!(
+            h_null_b,
+            compute_pk_hash_from_scalars(&[
+                ScalarValue::Int16(Some(1)),
+                ScalarValue::Null,
+                ScalarValue::Binary(Some(b"v".to_vec())),
+            ])
+        );
+        assert_eq!(
+            h_null_a,
+            compute_pk_hash_from_scalars(&[
+                ScalarValue::Null,
+                ScalarValue::LargeUtf8(Some("k".to_string())),
+                ScalarValue::Binary(Some(b"v".to_vec())),
+            ])
+        );
+        assert_ne!(h_full, h_null_b);
+        assert_ne!(h_null_a, h_null_b);
+    }
+
+    #[test]
+    fn test_compute_pk_hash_unsupported_typed_null_parity() {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "f",
+            DataType::Float32,
+            true,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Float32Array::from(vec![None]))]).unwrap();
+
+        assert_eq!(
+            compute_pk_hash(&batch, &[0], 0),
+            compute_pk_hash_from_scalars(&[ScalarValue::Float32(None)])
+        );
+    }
 
     /// Reference implementation matching the pre-change per-row downcast loop.
     fn reference_compute_pk_hash(batch: &RecordBatch, pk_indices: &[usize], row_idx: usize) -> u64 {
