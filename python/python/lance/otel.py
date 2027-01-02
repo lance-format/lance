@@ -18,6 +18,8 @@ plus ``_count`` and ``_sum`` observable counters.
 
 from __future__ import annotations
 
+import itertools
+import threading
 import warnings
 from typing import TYPE_CHECKING, Optional
 
@@ -93,28 +95,34 @@ def instrument_lance_metrics(meter_provider: Optional["MeterProvider"] = None) -
     provider = meter_provider or get_meter_provider()
     meter = provider.get_meter("lance")
 
-    def scalar_callback(metric_name: str):
-        refresh_heap = metric_name in {
-            "lance_memory_heap_in_use_bytes",
-            "lance_memory_heap_free_bytes",
-        }
+    lock = threading.Lock()
+    callback_numbers = itertools.count()
+    last_number = -1
+    points_by_name = None
 
-        def callback(_options):
-            return [
-                Observation(point.value, point.attributes)
-                for point in snapshot_lance_metrics(refresh_heap=refresh_heap)
-                if point.name == metric_name and point.value is not None
-            ]
-
-        return callback
+    def points_for(number: int, metric_name: str):
+        # A collection calls the callbacks once each and in order, so all of them
+        # can share one snapshot. A number that is not higher than the last one
+        # starts the next collection.
+        nonlocal last_number, points_by_name
+        with lock:
+            if number <= last_number:
+                points_by_name = None
+            last_number = number
+            if points_by_name is None:
+                points = {}
+                for point in snapshot_lance_metrics():
+                    points.setdefault(point.name, []).append(point)
+                points_by_name = points
+            return points_by_name.get(metric_name, [])
 
     def bucket_callback(metric_name: str):
+        number = next(callback_numbers)
+
         def callback(_options):
             observations = []
-            for point in snapshot_lance_metrics(refresh_heap=False):
-                if point.name != metric_name or point.buckets is None:
-                    continue
-                for le, cumulative in point.buckets:
+            for point in points_for(number, metric_name):
+                for le, cumulative in point.buckets or []:
                     attributes = dict(point.attributes)
                     attributes["le"] = le
                     observations.append(Observation(cumulative, attributes))
@@ -123,11 +131,11 @@ def instrument_lance_metrics(meter_provider: Optional["MeterProvider"] = None) -
         return callback
 
     def field_callback(metric_name: str, field: str):
+        number = next(callback_numbers)
+
         def callback(_options):
             observations = []
-            for point in snapshot_lance_metrics(refresh_heap=False):
-                if point.name != metric_name:
-                    continue
+            for point in points_for(number, metric_name):
                 value = getattr(point, field)
                 if value is not None:
                     observations.append(Observation(value, point.attributes))
@@ -140,14 +148,14 @@ def instrument_lance_metrics(meter_provider: Optional["MeterProvider"] = None) -
         if desc.kind == "counter":
             meter.create_observable_counter(
                 desc.name,
-                callbacks=[scalar_callback(desc.name)],
+                callbacks=[field_callback(desc.name, "value")],
                 unit=unit,
                 description=desc.description,
             )
         elif desc.kind == "gauge":
             meter.create_observable_gauge(
                 desc.name,
-                callbacks=[scalar_callback(desc.name)],
+                callbacks=[field_callback(desc.name, "value")],
                 unit=unit,
                 description=desc.description,
             )
