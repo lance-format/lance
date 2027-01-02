@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 
 use arrow_array::RecordBatch;
+use futures::stream::Fuse;
 use futures::{Stream, StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 
@@ -14,7 +15,7 @@ use super::BatchStream;
 /// a given size.  This slices but does not copy any buffers.
 struct BatchReaderChunker {
     /// The inner stream
-    inner: BatchStream,
+    inner: Fuse<BatchStream>,
     /// The batches that have been read from the inner stream but not yet fully yielded
     buffered: VecDeque<RecordBatch>,
     /// The number of rows to yield in each chunk
@@ -26,7 +27,7 @@ struct BatchReaderChunker {
 impl BatchReaderChunker {
     fn new(inner: BatchStream, output_size: usize) -> Self {
         Self {
-            inner,
+            inner: inner.fuse(),
             buffered: VecDeque::new(),
             output_size,
             i: 0,
@@ -546,6 +547,19 @@ mod tests {
             assert_eq!(offset, batch.num_rows());
             assert!(chunks.try_next().await.unwrap().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn test_chunk_stream_does_not_repoll_input_after_partial_chunk() {
+        let batch = record_batch!(("value", Int32, [1, 2])).unwrap();
+        let input = futures::stream::unfold(Some(batch.clone()), |batch| async move {
+            batch.map(|batch| (Ok(batch), None))
+        })
+        .boxed();
+
+        let mut chunks = super::chunk_stream(input, 3);
+        assert_eq!(chunks.try_next().await.unwrap(), Some(vec![batch]));
+        assert!(chunks.try_next().await.unwrap().is_none());
     }
 
     #[tokio::test]
