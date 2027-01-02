@@ -13,7 +13,7 @@ use lance_index::{
     metrics::NoOpMetricsCollector,
     prefilter::PreFilter,
     scalar::BuiltinIndexType,
-    scalar::expression::{ScalarIndexExpr, ScalarIndexLoader, create_filter_plan},
+    scalar::expression::{ScalarIndexExpr, create_filter_plan},
 };
 use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, index_details_are_row_addrs};
@@ -112,20 +112,15 @@ pub async fn evaluate_scoped_exact_scalar_filter(
     let loader =
         ScopedScalarIndexLoader::for_expr(&index_expr, dataset, scope_fragments, segment_uuids)
             .await?;
-    let result = index_expr
-        .evaluate_nullable(&loader, &NoOpMetricsCollector)
-        .await?;
+    let result = index_expr.evaluate(&loader, &NoOpMetricsCollector).await?;
     if !result.is_exact() {
         return Ok(ExactScalarEval::RequiresResidual {
             reason: "scalar index search returned an uncertain result",
         });
     }
-    let result = match result.domain {
-        MaskDomain::RowAddress => result,
-        MaskDomain::RowId => dataset.row_id_result_to_row_addrs(result).await?,
-    };
+    let result = finalize_to_row_addrs(dataset, result).await?;
     Ok(ExactScalarEval::Exact {
-        mask: restrict_scalar_mask(dataset, scope, result.drop_nulls().lower).await?,
+        mask: restrict_scalar_mask(dataset, scope, result.lower).await?,
         domain: MaskDomain::RowAddress,
     })
 }
@@ -424,10 +419,8 @@ pub async fn evaluate_assigned_scalar_filter(
         Some(&selected),
     )
     .await?;
-    let result = index_expr
-        .evaluate_nullable(&loader, &NoOpMetricsCollector)
-        .await?;
-    let result = finalize_to_row_addrs(dataset, result.drop_nulls()).await?;
+    let result = index_expr.evaluate(&loader, &NoOpMetricsCollector).await?;
+    let result = finalize_to_row_addrs(dataset, result).await?;
     let result = result
         .try_map(|mask| {
             let scope = scope.clone();

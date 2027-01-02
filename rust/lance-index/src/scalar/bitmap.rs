@@ -698,50 +698,11 @@ fn parse_lookup_batch(
     Ok(())
 }
 
-impl CacheCodecImpl for BitmapIndexState {
-    const TYPE_ID: &'static str = "lance.scalar.BitmapIndexState";
-    /// Version 1 wrote the lookup as a single-batch IPC stream, with no
-    /// header (every segment was still row-id domain). Version 2 writes
-    /// several bounded batches instead, which version-1 readers reject, so
-    /// they must see these entries as unsupported and miss; this build still
-    /// reads version 1, since a one-batch stream is a multi-batch stream.
-    /// Version 3 adds the header carrying `results_are_row_addresses`;
-    /// versions 1 and 2 predate the row-address migration and so have no
-    /// header section at all, and are read back as row-id domain.
-    ///
-    /// [`deserialize`](Self::deserialize) branches on `r.version()` to decide
-    /// whether the header is present, and `LabelListIndexState` embeds this
-    /// body as-is and forwards its own reader's version unchanged, so
-    /// `LabelListIndexState::CURRENT_VERSION` must stay in lockstep with this
-    /// one.
-    const CURRENT_VERSION: u32 = 3;
-
-    /// Wire format:
-    /// ```text
-    /// HEADER    : BitmapIndexHeader proto (results_are_row_addresses, v3+ only)
-    /// RAW_BLOB  : null_map (roaring tree map, portable encoding)
-    /// ARROW_IPC : one or more (keys: <value_type>, offsets: UInt64) batches
-    /// ```
-    /// Batches are in key order and each holds at most
-    /// `MAX_STATE_LOOKUP_BATCH_BYTES` of keys, except that a single larger
-    /// key takes a batch of its own. The value type is recovered from the IPC
-    /// section schema.
-    fn serialize(&self, w: &mut CacheEntryWriter<'_>) -> Result<()> {
-        let header = BitmapIndexHeader {
-            results_are_row_addresses: self.results_are_row_addresses,
-        };
-        w.write_header(&header)?;
-        let mut null_bytes = Vec::with_capacity(self.null_map.serialized_size());
-        self.null_map.serialize_into(&mut null_bytes)?;
-        w.write_raw(&null_bytes)?;
-        w.write_ipc_batches(self.lookup_batches(MAX_STATE_LOOKUP_BATCH_BYTES)?)?;
-        Ok(())
-    }
-
-    fn deserialize(r: &mut CacheEntryReader<'_>) -> Result<Self> {
+impl BitmapIndexState {
+    pub(super) fn deserialize_version(r: &mut CacheEntryReader<'_>, version: u32) -> Result<Self> {
         // Versions 1 and 2 predate the header section entirely (and predate
         // row-address-domain bitmap segments), so there is nothing to read.
-        let results_are_row_addresses = if r.version() >= 3 {
+        let results_are_row_addresses = if version >= 3 {
             let header: BitmapIndexHeader = r.read_header()?;
             header.results_are_row_addresses
         } else {
@@ -769,6 +730,50 @@ impl CacheCodecImpl for BitmapIndexState {
             index_map: Arc::new(index_map),
             results_are_row_addresses,
         })
+    }
+}
+
+impl CacheCodecImpl for BitmapIndexState {
+    const TYPE_ID: &'static str = "lance.scalar.BitmapIndexState";
+    /// Version 1 wrote the lookup as a single-batch IPC stream, with no
+    /// header (every segment was still row-id domain). Version 2 writes
+    /// several bounded batches instead, which version-1 readers reject, so
+    /// they must see these entries as unsupported and miss; this build still
+    /// reads version 1, since a one-batch stream is a multi-batch stream.
+    /// Version 3 adds the header carrying `results_are_row_addresses`;
+    /// versions 1 and 2 predate the row-address migration and so have no
+    /// header section at all, and are read back as row-id domain.
+    ///
+    /// [`deserialize`](Self::deserialize) delegates to `deserialize_version`
+    /// using `r.version()`.
+    /// `LabelListIndexState` v4+ records the nested `BitmapIndexState` version
+    /// explicitly so its own codec version can evolve independently.
+    const CURRENT_VERSION: u32 = 3;
+
+    /// Wire format:
+    /// ```text
+    /// HEADER    : BitmapIndexHeader proto (results_are_row_addresses, v3+ only)
+    /// RAW_BLOB  : null_map (roaring tree map, portable encoding)
+    /// ARROW_IPC : one or more (keys: <value_type>, offsets: UInt64) batches
+    /// ```
+    /// Batches are in key order and each holds at most
+    /// `MAX_STATE_LOOKUP_BATCH_BYTES` of keys, except that a single larger
+    /// key takes a batch of its own. The value type is recovered from the IPC
+    /// section schema.
+    fn serialize(&self, w: &mut CacheEntryWriter<'_>) -> Result<()> {
+        let header = BitmapIndexHeader {
+            results_are_row_addresses: self.results_are_row_addresses,
+        };
+        w.write_header(&header)?;
+        let mut null_bytes = Vec::with_capacity(self.null_map.serialized_size());
+        self.null_map.serialize_into(&mut null_bytes)?;
+        w.write_raw(&null_bytes)?;
+        w.write_ipc_batches(self.lookup_batches(MAX_STATE_LOOKUP_BATCH_BYTES)?)?;
+        Ok(())
+    }
+
+    fn deserialize(r: &mut CacheEntryReader<'_>) -> Result<Self> {
+        Self::deserialize_version(r, r.version())
     }
 }
 

@@ -955,3 +955,129 @@ async fn assigned_label_list_append_merge_and_nulls(#[values(false, true)] stabl
         assert_eq!(decoded_cov, covered);
     }
 }
+
+#[tokio::test]
+async fn test_label_list_mixed_v0_v1_segments_fallback_for_is_null_both_orders() {
+    for v0_first in [true, false] {
+        let test_dir = TempStrDir::default();
+        let mut dataset = write_label_list_dataset(&test_dir, 8, false).await;
+        let batch = label_list_optimize_batch(8, 8);
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        dataset.append(reader, Some(params(8))).await.unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+
+        let old_segments = segments(&dataset, "labels_idx").await;
+        assert_eq!(old_segments.len(), 2);
+        let mut mixed = old_segments.clone();
+        if v0_first {
+            mixed[0].index_version = 0;
+            mixed[1].index_version = LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32;
+        } else {
+            mixed[0].index_version = LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32;
+            mixed[1].index_version = 0;
+        }
+
+        let uri: &str = &test_dir;
+        Dataset::commit(
+            uri,
+            Operation::CreateIndex {
+                new_indices: mixed,
+                removed_indices: old_segments,
+            },
+            Some(dataset.manifest.version),
+            None,
+            None,
+            dataset.session(),
+            false,
+        )
+        .await
+        .unwrap();
+        dataset = Dataset::open(uri).await.unwrap();
+
+        // Both orders ([v0, v1] and [v1, v0]) must suppress IS NULL / IS NOT NULL
+        // pushdown across the logical index group and match flat scan identically.
+        for filter in ["labels IS NULL", "labels IS NOT NULL"] {
+            let mut plan_scan = dataset.scan();
+            plan_scan.filter(filter).unwrap();
+            let plan = plan_scan.explain_plan(false).await.unwrap();
+            assert!(
+                !plan.contains("ScalarIndexQuery"),
+                "mixed v0+v1 (v0_first={v0_first}) must not push down `{filter}`:\n{plan}"
+            );
+            assert_eq!(
+                label_list_optimize_ids(&dataset, filter, true).await,
+                label_list_optimize_ids(&dataset, filter, false).await,
+                "mixed v0+v1 (v0_first={v0_first}) mismatch for `{filter}`"
+            );
+        }
+
+        // Non-IS-NULL label lookups still use the index.
+        let mut plan_scan = dataset.scan();
+        plan_scan.filter("array_has_any(labels, [1])").unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery"),
+            "mixed v0+v1 (v0_first={v0_first}) should still push down array_has_any:\n{plan}"
+        );
+        assert_eq!(
+            label_list_optimize_ids(&dataset, "array_has_any(labels, [1])", true).await,
+            label_list_optimize_ids(&dataset, "array_has_any(labels, [1])", false).await,
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_label_list_mixed_v0_v2_domain_mismatch_rejected() {
+    let test_dir = TempStrDir::default();
+    let mut dataset = write_label_list_dataset(&test_dir, 8, true).await;
+    let batch = label_list_optimize_batch(8, 8);
+    let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+    dataset
+        .append(
+            reader,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 8,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let old_segments = segments(&dataset, "labels_idx").await;
+    assert_eq!(old_segments.len(), 2);
+    assert!(
+        old_segments
+            .iter()
+            .all(|seg| seg.index_version == LABEL_LIST_ROW_ADDR_DOMAIN_VERSION as i32)
+    );
+    let mut mismatched = old_segments.clone();
+    mismatched[0].index_version = 0;
+
+    let uri: &str = &test_dir;
+    let err = Dataset::commit(
+        uri,
+        Operation::CreateIndex {
+            new_indices: mismatched,
+            removed_indices: old_segments,
+        },
+        Some(dataset.manifest.version),
+        None,
+        None,
+        dataset.session(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput { .. } | Error::Internal { .. }),
+        "expected domain mismatch rejection for mixed v0+v2 segments, got: {err}"
+    );
+}

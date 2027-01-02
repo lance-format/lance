@@ -2276,8 +2276,8 @@ async fn layout(plugin: &str) -> (u32, String) {
 )]
 #[case(
     "labellist",
-    0,
-    "bitmap_page_lookup.lance(keys:Int32,bitmaps:Binary)[lance:index_stats,lance:label_list_nulls]"
+    1,
+    "bitmap_page_lookup.lance(keys:Int32,bitmaps:Binary)[lance:index_stats,lance:label_list_nulls,lance:label_list_nulls_exact]"
 )]
 #[case(
     "inverted",
@@ -2385,7 +2385,9 @@ async fn behind_scalar_segments_are_rebuilt(
         indices[0].index_details = None;
         crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
     }
-    test_minor_version::set(1);
+    let base_minor = dataset.load_indices_by_name(SCALAR).await.unwrap()[0].minor_version;
+    let next_minor = base_minor + 1;
+    test_minor_version::set(next_minor);
     // A segment the current writer adds beside the old one.
     let batch = scalar_batch(SMALL, SMALL);
     dataset
@@ -2406,7 +2408,7 @@ async fn behind_scalar_segments_are_rebuilt(
         old.iter()
             .map(|segment| segment.minor_version)
             .collect::<Vec<_>>(),
-        [0, 1]
+        [base_minor, next_minor]
     );
     let expected = matches(&dataset).await;
     assert!(!expected.is_empty());
@@ -2423,7 +2425,10 @@ async fn behind_scalar_segments_are_rebuilt(
     assert_eq!(after["num_segments_behind"], 0);
     assert_eq!(new.len(), old.len());
     assert!(new.contains(&old[1]));
-    assert!(new.iter().all(|segment| segment.minor_version == 1));
+    assert!(
+        new.iter()
+            .all(|segment| segment.minor_version == next_minor)
+    );
     assert_eq!(after["num_indexed_rows"], before["num_indexed_rows"]);
     assert_eq!(after["num_unindexed_rows"], 0);
     assert_eq!(matches(&dataset).await, expected);

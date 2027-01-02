@@ -4331,7 +4331,7 @@ mod tests {
     use crate::scalar::label_list::LabelListIndexPlugin;
     use crate::scalar::registry::{BasicTrainer, ScalarIndexPlugin, VALUE_COLUMN_NAME};
     use crate::scalar::{
-        LabelListQuery, SargableQuery, ScalarIndex, SearchResult,
+        LabelListQuery, SargableQuery, ScalarIndex, SearchOptions, SearchResult,
         bitmap::BitmapIndex,
         btree::{DEFAULT_BTREE_BATCH_SIZE, train_btree_index},
     };
@@ -7501,7 +7501,7 @@ mod tests {
     async fn train_tag(
         index_store: &Arc<dyn IndexStore>,
         data: impl RecordBatchReader + Send + Sync + 'static,
-    ) {
+    ) -> u32 {
         let data = lance_datafusion_exec::utils::reader_to_stream(Box::new(data));
         let request = LabelListIndexPlugin
             .new_training_request(
@@ -7522,7 +7522,8 @@ mod tests {
                 crate::progress::noop_progress(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .index_version
     }
 
     #[tokio::test]
@@ -7545,7 +7546,7 @@ mod tests {
         let batch_reader = RecordBatchIterator::new(vec![Ok(data.clone())], data.schema());
 
         // This is probably enough data that we can be assured each tag is used at least once
-        train_tag(&index_store, batch_reader).await;
+        let index_version = train_tag(&index_store, batch_reader).await;
 
         // We scan through each list, if it was a match we run match_fn to check
         // if the match was correct if it was not a match we run no_match_fn to check
@@ -7559,7 +7560,7 @@ mod tests {
                     .load_index(
                         index_store,
                         &default_details::<pbold::LabelListIndexDetails>(),
-                        0,
+                        index_version,
                         None,
                         &LanceCache::no_cache(),
                     )
@@ -7663,13 +7664,13 @@ mod tests {
         .unwrap();
 
         let batch_reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        train_tag(&index_store, batch_reader).await;
+        let index_version = train_tag(&index_store, batch_reader).await;
 
         let index = LabelListIndexPlugin
             .load_index(
                 index_store,
                 &default_details::<pbold::LabelListIndexDetails>(),
-                0,
+                index_version,
                 None,
                 &LanceCache::no_cache(),
             )
@@ -7743,9 +7744,35 @@ mod tests {
             .unwrap();
 
         let query = LabelListQuery::HasAnyLabel(vec![ScalarValue::UInt8(Some(1))]);
+        // Legacy v0 bitmap-only layout lacks list-null metadata, so default search
+        // (track_nulls = true) returns conservative AtLeast bounds while positive
+        // membership search with track_nulls = false stays Exact.
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
-
         match result {
+            SearchResult::AtLeast(row_ids) => {
+                assert!(row_ids.null_rows().is_empty());
+                let actual_rows: Vec<u64> = row_ids
+                    .true_rows()
+                    .row_addrs()
+                    .unwrap()
+                    .map(u64::from)
+                    .collect();
+                assert_eq!(actual_rows, vec![0]);
+            }
+            _ => {
+                panic!("Expected AtLeast search result for legacy v0 layout with track_nulls=true")
+            }
+        }
+
+        let exact_result = index
+            .search_with_options(
+                &query,
+                SearchOptions::default().with_track_nulls(false),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+        match exact_result {
             SearchResult::Exact(row_ids) => {
                 assert!(row_ids.null_rows().is_empty());
                 let actual_rows: Vec<u64> = row_ids
@@ -7756,7 +7783,7 @@ mod tests {
                     .collect();
                 assert_eq!(actual_rows, vec![0]);
             }
-            _ => panic!("Expected Exact search result"),
+            _ => panic!("Expected Exact search result when track_nulls=false"),
         }
     }
 

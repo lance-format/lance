@@ -29,13 +29,16 @@ use lance_derive::async_trait;
 use lance_file::reader::{FOOTER_LEN, FileReader, FileReaderOptions};
 use lance_file::versions::OpenedFileReader;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
-use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::expression::{
-    IndexInformationProvider, MultiQueryParser, ScalarIndexPlanner, ScalarQueryParser,
-    extract_nested_column_path,
+    IndexInformationProvider, IndexedExpression, MultiQueryParser, ScalarIndexExpr,
+    ScalarIndexPlanner, ScalarQueryParser, extract_nested_column_path,
+};
+use lance_index::scalar::label_list::{
+    LABEL_LIST_NULLS_MIN_VERSION, LABEL_LIST_ROW_ADDR_DOMAIN_VERSION,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{QueryDomain, ScalarIndexPlugin};
+use lance_index::scalar::{AnyQuery, ScalarIndex};
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantizer};
 use lance_index::vector::hnsw::HNSW;
@@ -766,6 +769,157 @@ pub(crate) async fn frag_reuse_cache_scope(dataset: &Dataset) -> Option<Uuid> {
 /// together with that column's Arrow type.
 type IndexedFieldParser = (String, (DataType, Box<dyn ScalarQueryParser>));
 
+/// Wraps an [`AnyQuery`] to declare `reports_null_rows() == false` while
+/// delegating `as_any()` to the inner query. This preserves exact positive
+/// membership pushdown (`needs_recheck == false`) while preventing the planner
+/// from pushing `NOT` or predicate equality down to `LabelList` segments whose
+/// `list_nulls` coverage is unverified.
+#[derive(Debug)]
+struct WithoutNullTrackingQuery(Arc<dyn AnyQuery>);
+
+impl AnyQuery for WithoutNullTrackingQuery {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.0.as_any()
+    }
+
+    fn format(&self, col: &str) -> String {
+        self.0.format(col)
+    }
+
+    fn to_expr(&self, col: String) -> Expr {
+        self.0.to_expr(col)
+    }
+
+    fn dyn_eq(&self, other: &dyn AnyQuery) -> bool {
+        self.0.dyn_eq(other)
+    }
+
+    fn reports_null_rows(&self) -> bool {
+        false
+    }
+}
+
+fn strip_null_reporting(expr: ScalarIndexExpr) -> ScalarIndexExpr {
+    match expr {
+        ScalarIndexExpr::Not(inner) => ScalarIndexExpr::Not(Box::new(strip_null_reporting(*inner))),
+        ScalarIndexExpr::And(lhs, rhs) => ScalarIndexExpr::And(
+            Box::new(strip_null_reporting(*lhs)),
+            Box::new(strip_null_reporting(*rhs)),
+        ),
+        ScalarIndexExpr::Or(lhs, rhs) => ScalarIndexExpr::Or(
+            Box::new(strip_null_reporting(*lhs)),
+            Box::new(strip_null_reporting(*rhs)),
+        ),
+        ScalarIndexExpr::Query(mut search) => {
+            search.query = Arc::new(WithoutNullTrackingQuery(search.query));
+            ScalarIndexExpr::Query(search)
+        }
+    }
+}
+
+/// Wraps a [`ScalarQueryParser`] when a logical `LabelList` index lacks verified
+/// exact list-null coverage (legacy `v0` or unmarked `v1` segments): suppresses
+/// `IS NULL` / `IS NOT NULL` pushdown and marks membership queries as
+/// `!reports_null_rows()` so positive membership pushdown stays exact while
+/// `NOT` / predicate-equality fall back to row evaluation.
+#[derive(Debug)]
+struct DisableNullExactnessQueryParser(Box<dyn ScalarQueryParser>);
+
+impl ScalarQueryParser for DisableNullExactnessQueryParser {
+    fn visit_projected_equality(
+        &self,
+        column: &str,
+        projection: &datafusion::logical_expr::expr::ScalarFunction,
+        literals: &[Expr],
+    ) -> Option<IndexedExpression> {
+        self.0
+            .visit_projected_equality(column, projection, literals)
+            .map(|mut indexed| {
+                indexed.scalar_query = indexed.scalar_query.map(strip_null_reporting);
+                indexed
+            })
+    }
+
+    fn visit_between(
+        &self,
+        column: &str,
+        low: &std::ops::Bound<datafusion::scalar::ScalarValue>,
+        high: &std::ops::Bound<datafusion::scalar::ScalarValue>,
+    ) -> Option<IndexedExpression> {
+        self.0.visit_between(column, low, high).map(|mut indexed| {
+            indexed.scalar_query = indexed.scalar_query.map(strip_null_reporting);
+            indexed
+        })
+    }
+
+    fn visit_in_list(
+        &self,
+        column: &str,
+        in_list: &[datafusion::scalar::ScalarValue],
+    ) -> Option<IndexedExpression> {
+        self.0.visit_in_list(column, in_list).map(|mut indexed| {
+            indexed.scalar_query = indexed.scalar_query.map(strip_null_reporting);
+            indexed
+        })
+    }
+
+    fn visit_is_bool(&self, column: &str, value: bool) -> Option<IndexedExpression> {
+        self.0.visit_is_bool(column, value).map(|mut indexed| {
+            indexed.scalar_query = indexed.scalar_query.map(strip_null_reporting);
+            indexed
+        })
+    }
+
+    fn visit_is_null(&self, _column: &str) -> Option<IndexedExpression> {
+        None
+    }
+
+    fn visit_comparison(
+        &self,
+        column: &str,
+        value: &datafusion::scalar::ScalarValue,
+        op: &datafusion::logical_expr::Operator,
+    ) -> Option<IndexedExpression> {
+        self.0
+            .visit_comparison(column, value, op)
+            .map(|mut indexed| {
+                indexed.scalar_query = indexed.scalar_query.map(strip_null_reporting);
+                indexed
+            })
+    }
+
+    fn visit_scalar_function(
+        &self,
+        column: &str,
+        data_type: &DataType,
+        func: &datafusion::logical_expr::ScalarUDF,
+        args: &[Expr],
+    ) -> Option<IndexedExpression> {
+        self.0
+            .visit_scalar_function(column, data_type, func, args)
+            .map(|mut indexed| {
+                indexed.scalar_query = indexed.scalar_query.map(strip_null_reporting);
+                indexed
+            })
+    }
+
+    fn visit_like(
+        &self,
+        column: &str,
+        like: &datafusion::logical_expr::Like,
+        pattern: &datafusion::scalar::ScalarValue,
+    ) -> Option<IndexedExpression> {
+        self.0.visit_like(column, like, pattern).map(|mut indexed| {
+            indexed.scalar_query = indexed.scalar_query.map(strip_null_reporting);
+            indexed
+        })
+    }
+
+    fn is_valid_reference(&self, func: &Expr, data_type: &DataType) -> Option<DataType> {
+        self.0.is_valid_reference(func, data_type)
+    }
+}
+
 /// One single-key index segment awaiting a routing decision shared with the
 /// other segments registered under the same name.
 struct PendingQueryParser<'a> {
@@ -777,6 +931,34 @@ struct PendingQueryParser<'a> {
     /// The domain the details declare, which is free to read. `None` leaves it
     /// to [`ScalarIndexPlugin::recover_query_domain`] or to the scan.
     domain: Option<QueryDomain>,
+}
+
+/// Whether `filter` contains an expression node whose scalar index plan depends
+/// on exact `list_nulls` coverage (`IS [NOT] NULL`, `NOT`, truth-value tests,
+/// `IS [NOT] DISTINCT FROM`, or predicate equality/inequality).
+fn expr_may_require_exact_list_nulls(filter: &Expr) -> Result<bool> {
+    use datafusion::logical_expr::{BinaryExpr, Operator};
+    Ok(filter.exists(|expr| {
+        Ok(matches!(
+            expr,
+            Expr::IsNull(_)
+                | Expr::IsNotNull(_)
+                | Expr::Not(_)
+                | Expr::IsTrue(_)
+                | Expr::IsFalse(_)
+                | Expr::IsNotTrue(_)
+                | Expr::IsNotFalse(_)
+                | Expr::IsUnknown(_)
+                | Expr::IsNotUnknown(_)
+                | Expr::BinaryExpr(BinaryExpr {
+                    op: Operator::IsDistinctFrom
+                        | Operator::IsNotDistinctFrom
+                        | Operator::Eq
+                        | Operator::NotEq,
+                    ..
+                })
+        ))
+    })?)
 }
 
 /// Union one segment's coverage into its `(column, index_name)` entry. If any
@@ -878,6 +1060,74 @@ async fn resolve_query_parsers(
                 declared,
             );
             continue;
+        }
+        let label_list_positions: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&position| {
+                IndexDetailsType::from_url(&pending[position].index_details.0.type_url)
+                    == Some(IndexDetailsType::LabelList)
+            })
+            .collect();
+        if !label_list_positions.is_empty() {
+            let all_non_nullable = label_list_positions.iter().all(|&position| {
+                scalar::index_column_is_non_nullable(dataset, pending[position].index)
+            });
+            let has_legacy_v0 = label_list_positions.iter().any(|&position| {
+                pending[position].index.index_version < LABEL_LIST_NULLS_MIN_VERSION
+            });
+            let v1_positions: Vec<usize> = label_list_positions
+                .iter()
+                .copied()
+                .filter(|&position| {
+                    let version = pending[position].index.index_version;
+                    version >= LABEL_LIST_NULLS_MIN_VERSION
+                        && version < LABEL_LIST_ROW_ADDR_DOMAIN_VERSION as i32
+                })
+                .collect();
+            let disable_exact_nulls = if all_non_nullable {
+                false
+            } else if has_legacy_v0 {
+                true
+            } else if v1_positions.is_empty() {
+                false
+            } else if matches!(planning, ScalarIndexPlanning::MetadataOnly) {
+                true
+            } else {
+                let needs_exact_nulls_verification = match filter {
+                    None => true,
+                    Some(expr) => {
+                        let columns = expr.column_refs();
+                        let references_group = label_list_positions.iter().any(|&position| {
+                            dataset.index_key_referenced(pending[position].index, &columns)
+                        });
+                        references_group && expr_may_require_exact_list_nulls(expr)?
+                    }
+                };
+                if !needs_exact_nulls_verification {
+                    true
+                } else {
+                    let mut all_v1_exact = true;
+                    for &position in &v1_positions {
+                        let segment = pending[position].index;
+                        let store =
+                            LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+                        all_v1_exact &= scalar::validate_and_check_v1_label_list_exact_nulls(
+                            dataset, segment, &store,
+                        )
+                        .await?;
+                    }
+                    !all_v1_exact
+                }
+            };
+            if disable_exact_nulls {
+                for &position in &label_list_positions {
+                    if let Some(parser) = pending[position].parser.take() {
+                        pending[position].parser =
+                            Some(Box::new(DisableNullExactnessQueryParser(parser)));
+                    }
+                }
+            }
         }
         for &position in members {
             routed[position] = true;

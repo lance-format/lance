@@ -43,7 +43,8 @@ use lance_select::{
 use tokio::sync::{OnceCell, Semaphore};
 
 use super::{
-    AnyQuery, BloomFilterQuery, MetricsCollector, SargableQuery, SearchOptions, SearchResult,
+    AnyQuery, BloomFilterQuery, LabelListQuery, MetricsCollector, SargableQuery, SearchOptions,
+    SearchResult,
     expression::{ScalarIndexExpr, ScalarIndexLoader, ScalarIndexSearch},
 };
 
@@ -93,7 +94,8 @@ pub(super) async fn evaluate_expr(
 }
 
 /// Compute a collision-resistant hash for `(index_type, needs_recheck, query)`
-/// without string allocation for [`SargableQuery`] and [`BloomFilterQuery`].
+/// without string allocation for [`SargableQuery`], [`BloomFilterQuery`], and
+/// [`LabelListQuery`].
 pub(super) fn hash_search_key(search: &ScalarIndexSearch) -> u64 {
     let mut hasher = DefaultHasher::new();
     search.index_type.hash(&mut hasher);
@@ -105,6 +107,9 @@ pub(super) fn hash_search_key(search: &ScalarIndexSearch) -> u64 {
     } else if let Some(bloom) = any_query.downcast_ref::<BloomFilterQuery>() {
         TypeId::of::<BloomFilterQuery>().hash(&mut hasher);
         hash_bloom_query(bloom, &mut hasher);
+    } else if let Some(label_list) = any_query.downcast_ref::<LabelListQuery>() {
+        TypeId::of::<LabelListQuery>().hash(&mut hasher);
+        hash_label_list_query(label_list, &mut hasher);
     } else {
         any_query.type_id().hash(&mut hasher);
         search.query.format(&search.column).hash(&mut hasher);
@@ -202,6 +207,16 @@ fn hash_bloom_query(query: &BloomFilterQuery, hasher: &mut impl Hasher) {
         BloomFilterQuery::Equals(val) => val.hash(hasher),
         BloomFilterQuery::IsNull() => {}
         BloomFilterQuery::IsIn(values) => hash_in_list(values.as_ref(), hasher),
+    }
+}
+
+fn hash_label_list_query(query: &LabelListQuery, hasher: &mut impl Hasher) {
+    std::mem::discriminant(query).hash(hasher);
+    match query {
+        LabelListQuery::HasAllLabels(labels) | LabelListQuery::HasAnyLabel(labels) => {
+            labels.hash(hasher);
+        }
+        LabelListQuery::IsNull => {}
     }
 }
 
@@ -923,6 +938,25 @@ fn conjunct_priority(
                         list_len: 0,
                         flag_b: false,
                     },
+                }
+            } else if let Some(label_list) = any_query.downcast_ref::<LabelListQuery>() {
+                match label_list {
+                    LabelListQuery::IsNull => ConjunctPriority {
+                        tier: 3,
+                        sub_tier: 5,
+                        flag_a: false,
+                        list_len: 0,
+                        flag_b: false,
+                    },
+                    LabelListQuery::HasAllLabels(_) | LabelListQuery::HasAnyLabel(_) => {
+                        ConjunctPriority {
+                            tier: 3,
+                            sub_tier: 4,
+                            flag_a: false,
+                            list_len: 0,
+                            flag_b: false,
+                        }
+                    }
                 }
             } else {
                 ConjunctPriority {

@@ -74,6 +74,12 @@ use crate::{Index, IndexType};
 
 pub const BITMAP_LOOKUP_NAME: &str = "bitmap_page_lookup.lance";
 pub const LABEL_LIST_NULLS_METADATA_KEY: &str = "lance:label_list_nulls";
+/// File-level schema metadata key proving that `lance:label_list_nulls` was
+/// written with exact list-null coverage rather than promoted from a legacy v0
+/// segment with an empty null buffer.
+#[doc(hidden)]
+pub const LABEL_LIST_NULLS_EXACT_METADATA_KEY: &str = "lance:label_list_nulls_exact";
+const LABEL_LIST_NULLS_EXACT_VALUE: &str = "true";
 pub const LABEL_LIST_NULLS_MIN_VERSION: i32 = 1;
 /// Limit speculative work on an intersection whose next posting can empty it.
 const INTERSECTION_POSTING_READS: usize = 8;
@@ -135,6 +141,50 @@ trait LabelListSubIndex: ScalarIndex + DeepSizeOf {
 
 impl<T: ScalarIndex + DeepSizeOf> LabelListSubIndex for T {}
 
+/// Total-ordered certainty about whether `list_nulls` covers every NULL list
+/// row in a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeepSizeOf)]
+enum ListNullsCoverage {
+    /// Legacy pre-v1 segment (`index_version < 1`) or missing `lance:label_list_nulls`.
+    UnknownLegacyV0 = 0,
+    /// Row-id-domain `v1` segment carrying `lance:label_list_nulls` without the
+    /// explicit `lance:label_list_nulls_exact == "true"` marker. Earlier Lance
+    /// builds could promote a `v0` segment to `v1` on remap with an empty null
+    /// buffer, so `IS NULL` must fall back until rebuilt.
+    UnverifiedV1 = 1,
+    /// Provably exact list-null coverage: `lance:label_list_nulls` is present and
+    /// either `index_version >= 2` (row-address domain, never promoted from v0)
+    /// or `lance:label_list_nulls_exact == "true"`.
+    Exact = 2,
+}
+
+impl ListNullsCoverage {
+    fn from_u8(byte: u8) -> Result<Self> {
+        match byte {
+            0 => Ok(Self::UnknownLegacyV0),
+            1 => Ok(Self::UnverifiedV1),
+            2 => Ok(Self::Exact),
+            other => Err(Error::io(format!(
+                "LabelListIndexState: invalid nulls_coverage byte {other}"
+            ))),
+        }
+    }
+}
+
+fn list_nulls_coverage(
+    index_version: u32,
+    has_nulls_metadata: bool,
+    has_exact_marker: bool,
+) -> ListNullsCoverage {
+    if !has_nulls_metadata || index_version < LABEL_LIST_NULLS_MIN_VERSION as u32 {
+        ListNullsCoverage::UnknownLegacyV0
+    } else if index_version >= LABEL_LIST_ROW_ADDR_DOMAIN_VERSION || has_exact_marker {
+        ListNullsCoverage::Exact
+    } else {
+        ListNullsCoverage::UnverifiedV1
+    }
+}
+
 /// A scalar index that can be used on `List<T>` columns to
 /// accelerate list membership filters such as `array_has_all`, `array_has_any`,
 /// and `array_has` / `array_contains`, using an underlying bitmap index.
@@ -142,13 +192,19 @@ impl<T: ScalarIndex + DeepSizeOf> LabelListSubIndex for T {}
 pub struct LabelListIndex {
     values_index: Arc<BitmapIndex>,
     list_nulls: Arc<RowAddrTreeMap>,
+    nulls_coverage: ListNullsCoverage,
 }
 
 impl LabelListIndex {
-    fn new(values_index: Arc<BitmapIndex>, list_nulls: Arc<RowAddrTreeMap>) -> Self {
+    fn new(
+        values_index: Arc<BitmapIndex>,
+        list_nulls: Arc<RowAddrTreeMap>,
+        nulls_coverage: ListNullsCoverage,
+    ) -> Self {
         Self {
             values_index,
             list_nulls,
+            nulls_coverage,
         }
     }
 
@@ -202,8 +258,9 @@ impl LabelListIndex {
         store: Arc<dyn IndexStore>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
-        results_are_row_addresses: bool,
+        index_version: u32,
     ) -> Result<Arc<Self>> {
+        let results_are_row_addresses = index_version >= LABEL_LIST_ROW_ADDR_DOMAIN_VERSION;
         let values_index = BitmapIndex::load(
             store.clone(),
             frag_reuse_index.clone(),
@@ -213,8 +270,15 @@ impl LabelListIndex {
         .await?
         .into_eager_null_map()
         .await?;
-        let list_nulls = read_list_nulls(store, frag_reuse_index).await?;
-        Ok(Arc::new(Self::new(values_index, Arc::new(list_nulls))))
+        let (list_nulls, has_nulls_metadata, has_exact_marker) =
+            read_list_nulls(store, frag_reuse_index).await?;
+        let nulls_coverage =
+            list_nulls_coverage(index_version, has_nulls_metadata, has_exact_marker);
+        Ok(Arc::new(Self::new(
+            values_index,
+            Arc::new(list_nulls),
+            nulls_coverage,
+        )))
     }
 
     /// Additive sibling of [`Self::load`] for mappings that require
@@ -223,9 +287,10 @@ impl LabelListIndex {
         store: Arc<dyn IndexStore>,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
-        results_are_row_addresses: bool,
+        index_version: u32,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
+        let results_are_row_addresses = index_version >= LABEL_LIST_ROW_ADDR_DOMAIN_VERSION;
         let values_index = BitmapIndex::load_with_remapping(
             store.clone(),
             remapping.clone(),
@@ -235,8 +300,15 @@ impl LabelListIndex {
         .await?
         .into_eager_null_map()
         .await?;
-        let list_nulls = read_list_nulls_with_remapping(store, remapping).await?;
-        Ok(Arc::new(Self::new(values_index, Arc::new(list_nulls))))
+        let (list_nulls, has_nulls_metadata, has_exact_marker) =
+            read_list_nulls_with_remapping(store, remapping).await?;
+        let nulls_coverage =
+            list_nulls_coverage(index_version, has_nulls_metadata, has_exact_marker);
+        Ok(Arc::new(Self::new(
+            values_index,
+            Arc::new(list_nulls),
+            nulls_coverage,
+        )))
     }
 }
 
@@ -480,7 +552,6 @@ impl LabelListIndex {
     ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("LabelList remap")?;
         let mut mapping = PostingRemap::new(mapping);
-        let remapped_nulls = mapping.apply(&self.list_nulls).await?;
         let mut writer = new_bounded_bitmap_batch_writer_with_pool(
             dest_store,
             BITMAP_LOOKUP_NAME,
@@ -490,24 +561,71 @@ impl LabelListIndex {
             Arc::new(ScalarMemoryStats::default()),
         )
         .await?;
-        writer
-            .add_global_buffer(
-                LABEL_LIST_NULLS_METADATA_KEY.to_string(),
-                serialize_list_nulls(&remapped_nulls)?,
-            )
-            .await?;
+        let index_version = match self.nulls_coverage {
+            ListNullsCoverage::Exact => {
+                let remapped_nulls = mapping.apply(&self.list_nulls).await?;
+                writer
+                    .add_global_buffer(
+                        LABEL_LIST_NULLS_METADATA_KEY.to_string(),
+                        serialize_list_nulls(&remapped_nulls)?,
+                    )
+                    .await?;
+                writer.add_metadata(
+                    LABEL_LIST_NULLS_EXACT_METADATA_KEY.to_string(),
+                    LABEL_LIST_NULLS_EXACT_VALUE.to_string(),
+                );
+                // Preserve this segment's own domain rather than the latest
+                // version this build can write: remapping a row-id-domain
+                // segment (valid on a dataset without stable row ids, where a
+                // row id already is a row address) must not silently flip it to
+                // address-domain.
+                label_list_version_for_domain(self.results_are_row_addresses())
+            }
+            ListNullsCoverage::UnverifiedV1 => {
+                // Preserve existing v1 format and its list-null buffer without
+                // fabricating the exactness marker.
+                let remapped_nulls = mapping.apply(&self.list_nulls).await?;
+                writer
+                    .add_global_buffer(
+                        LABEL_LIST_NULLS_METADATA_KEY.to_string(),
+                        serialize_list_nulls(&remapped_nulls)?,
+                    )
+                    .await?;
+                LABEL_LIST_ROW_ID_DOMAIN_VERSION
+            }
+            ListNullsCoverage::UnknownLegacyV0 => {
+                if self.results_are_row_addresses() {
+                    return Err(Error::invalid_input(
+                        "Cannot remap row-address-domain LabelList segment without exact \
+                         list-null metadata"
+                            .to_string(),
+                    ));
+                }
+                // Preserve legacy pre-list-nulls segments at index_version = 0 so
+                // readers never treat their null bitmap as exact. Still remap any
+                // known list-null rows already present (e.g. from an earlier legacy
+                // merge/update) so negated label queries keep excluding them.
+                if !self.list_nulls.is_empty() {
+                    let remapped_nulls = mapping.apply(&self.list_nulls).await?;
+                    if !remapped_nulls.is_empty() {
+                        writer
+                            .add_global_buffer(
+                                LABEL_LIST_NULLS_METADATA_KEY.to_string(),
+                                serialize_list_nulls(&remapped_nulls)?,
+                            )
+                            .await?;
+                    }
+                }
+                0
+            }
+        };
         remap_index_map(&self.values_index, &mut mapping, &mut writer).await?;
         let file = writer.finish().await?;
 
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pbold::LabelListIndexDetails::default())
                 .unwrap(),
-            // Preserve this segment's own domain rather than the latest
-            // version this build can write: remapping a row-id-domain
-            // segment (valid on a dataset without stable row ids, where a
-            // row id already is a row address) must not silently flip it to
-            // address-domain.
-            index_version: label_list_version_for_domain(self.results_are_row_addresses()),
+            index_version,
             files: vec![file],
         })
     }
@@ -592,6 +710,18 @@ impl LabelListIndex {
 
         let value_type = first.values_index.value_type();
         let row_addresses = first.results_are_row_addresses();
+        let nulls_coverage = segments
+            .iter()
+            .map(|index| index.nulls_coverage)
+            .min()
+            .unwrap_or(ListNullsCoverage::UnknownLegacyV0);
+        if nulls_coverage != ListNullsCoverage::Exact && row_addresses {
+            return Err(Error::invalid_input(
+                "Cannot merge row-address-domain LabelList segments without exact list-null \
+                 metadata"
+                    .to_string(),
+            ));
+        }
         let mut old_segments = Vec::with_capacity(segments.len());
         let mut list_nulls = RowAddrTreeMap::new();
         for (&index, filter) in segments.iter().zip(old_data_filters) {
@@ -603,6 +733,9 @@ impl LabelListIndex {
             });
 
             // Prune each source before adding replacements, which may reuse row IDs.
+            // Always preserve known list-null rows even when coverage is not Exact
+            // so negated label filters (`NOT array_has_any(...)`) keep excluding
+            // known NULL lists while `IS NULL` remains guarded.
             if let Some(filter) = filter {
                 let mut nulls = index.list_nulls.as_ref().clone();
                 filter.retain_old_rows(&mut nulls);
@@ -655,9 +788,12 @@ impl LabelListIndex {
                 value_type,
                 sorted,
                 old_segments,
-                memory_limit,
-                memory_pool,
-                || {
+                LabelListWriteOptions {
+                    memory_limit,
+                    memory_pool,
+                    nulls_coverage,
+                },
+                move || {
                     list_nulls |= &*new_nulls.lock().unwrap();
                     list_nulls
                 },
@@ -679,12 +815,20 @@ impl LabelListIndex {
                 Arc::new(ScalarMemoryStats::default()),
             )
             .await?;
-            writer
-                .add_global_buffer(
-                    LABEL_LIST_NULLS_METADATA_KEY.to_string(),
-                    serialize_list_nulls(&list_nulls)?,
-                )
-                .await?;
+            if nulls_coverage != ListNullsCoverage::UnknownLegacyV0 || !list_nulls.is_empty() {
+                writer
+                    .add_global_buffer(
+                        LABEL_LIST_NULLS_METADATA_KEY.to_string(),
+                        serialize_list_nulls(&list_nulls)?,
+                    )
+                    .await?;
+            }
+            if nulls_coverage == ListNullsCoverage::Exact {
+                writer.add_metadata(
+                    LABEL_LIST_NULLS_EXACT_METADATA_KEY.to_string(),
+                    LABEL_LIST_NULLS_EXACT_VALUE.to_string(),
+                );
+            }
             merge_index_maps(
                 old_segments,
                 &mut writer,
@@ -702,9 +846,18 @@ impl LabelListIndex {
             file
         };
 
+        let index_version = match nulls_coverage {
+            ListNullsCoverage::Exact => label_list_version_for_domain(row_addresses),
+            ListNullsCoverage::UnverifiedV1 => LABEL_LIST_ROW_ID_DOMAIN_VERSION,
+            // Preserve unknown list-null coverage honestly when any source lacks exact
+            // null metadata so direct `merge_segments` / `update` never fabricate a v1
+            // segment with an incomplete null bitmap.
+            ListNullsCoverage::UnknownLegacyV0 => 0,
+        };
+
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pbold::LabelListIndexDetails::default())?,
-            index_version: label_list_version_for_domain(row_addresses),
+            index_version,
             files: vec![file],
         })
     }
@@ -728,20 +881,57 @@ impl ScalarIndex for LabelListIndex {
         options: SearchOptions,
         metrics: &dyn MetricsCollector,
     ) -> Result<SearchResult> {
-        let query = query.as_any().downcast_ref::<LabelListQuery>().unwrap();
+        let query = query
+            .as_any()
+            .downcast_ref::<LabelListQuery>()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "LabelListIndex received unsupported query type: {}",
+                    query.format("<col>")
+                ))
+            })?;
+
+        if matches!(query, LabelListQuery::IsNull) {
+            if self.nulls_coverage != ListNullsCoverage::Exact {
+                return Err(Error::not_supported(
+                    "LabelList index lacks verified list-null exactness metadata and cannot \
+                     answer IS NULL queries; rebuild the index",
+                ));
+            }
+            metrics.record_comparisons(1);
+            // IS NULL evaluates to TRUE or FALSE, never SQL NULL, even when
+            // `options.track_nulls()` is enabled (e.g. under `NOT` for `IS NOT NULL`).
+            return Ok(SearchResult::Exact(NullableRowAddrSet::new(
+                (*self.list_nulls).clone(),
+                RowAddrTreeMap::new(),
+            )));
+        }
 
         let row_ids = match query {
             LabelListQuery::HasAllLabels(labels) => self.search_all_labels(labels, metrics).await,
             LabelListQuery::HasAnyLabel(labels) => self.search_any_labels(labels, metrics).await,
+            LabelListQuery::IsNull => unreachable!(),
         }?;
-        let row_ids = if !options.track_nulls() || self.list_nulls.as_ref().is_empty() {
+        if !options.track_nulls() {
+            return Ok(SearchResult::Exact(row_ids));
+        }
+        let row_ids = if self.list_nulls.as_ref().is_empty() {
             row_ids
         } else {
             let mut nulls = row_ids.null_rows().clone();
             nulls |= self.list_nulls.as_ref();
             row_ids.with_nulls(nulls)
         };
-        Ok(SearchResult::Exact(row_ids))
+        if self.nulls_coverage == ListNullsCoverage::Exact {
+            Ok(SearchResult::Exact(row_ids))
+        } else {
+            // `list_nulls` may omit NULL list rows on legacy v0 or unverified v1
+            // segments. Every row in `true_rows` is guaranteed TRUE and every row
+            // in `null_rows` is guaranteed NULL, while remaining rows may be FALSE
+            // or NULL. Returning `AtLeast` ensures callers evaluating `NOT` never
+            // treat unverified NULL coverage as an exact complement.
+            Ok(SearchResult::AtLeast(row_ids))
+        }
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -1157,9 +1347,13 @@ pub async fn read_label_list_postings(
 async fn read_list_nulls(
     store: Arc<dyn IndexStore>,
     frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
-) -> Result<RowAddrTreeMap> {
+) -> Result<(RowAddrTreeMap, bool, bool)> {
     let reader = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
-    if let Some(buffer_idx_str) = reader.schema().metadata.get(LABEL_LIST_NULLS_METADATA_KEY) {
+    let metadata = &reader.schema().metadata;
+    let has_exact_marker = metadata
+        .get(LABEL_LIST_NULLS_EXACT_METADATA_KEY)
+        .is_some_and(|v| v == LABEL_LIST_NULLS_EXACT_VALUE);
+    if let Some(buffer_idx_str) = metadata.get(LABEL_LIST_NULLS_METADATA_KEY) {
         let buffer_idx = buffer_idx_str.parse::<u32>().map_err(|err| {
             Error::internal(format!(
                 "LabelList metadata key {} had invalid global buffer index {}: {}",
@@ -1168,21 +1362,26 @@ async fn read_list_nulls(
         })?;
         let bytes = reader.read_global_buffer(buffer_idx).await?;
         let null_map = RowAddrTreeMap::deserialize_from(bytes.as_ref())?;
-        return if let Some(frag_reuse_index) = frag_reuse_index {
-            Ok(frag_reuse_index.remap_row_addrs_tree_map(&null_map))
+        let remapped = if let Some(frag_reuse_index) = frag_reuse_index {
+            frag_reuse_index.remap_row_addrs_tree_map(&null_map)
         } else {
-            Ok(null_map)
+            null_map
         };
+        return Ok((remapped, true, has_exact_marker));
     }
-    Ok(RowAddrTreeMap::default())
+    Ok((RowAddrTreeMap::default(), false, false))
 }
 
 async fn read_list_nulls_with_remapping(
     store: Arc<dyn IndexStore>,
     remapping: Option<Arc<dyn BatchRowIdRemapper>>,
-) -> Result<RowAddrTreeMap> {
+) -> Result<(RowAddrTreeMap, bool, bool)> {
     let reader = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
-    if let Some(buffer_idx_str) = reader.schema().metadata.get(LABEL_LIST_NULLS_METADATA_KEY) {
+    let metadata = &reader.schema().metadata;
+    let has_exact_marker = metadata
+        .get(LABEL_LIST_NULLS_EXACT_METADATA_KEY)
+        .is_some_and(|v| v == LABEL_LIST_NULLS_EXACT_VALUE);
+    if let Some(buffer_idx_str) = metadata.get(LABEL_LIST_NULLS_METADATA_KEY) {
         let buffer_idx = buffer_idx_str.parse::<u32>().map_err(|err| {
             Error::internal(format!(
                 "LabelList metadata key {} had invalid global buffer index {}: {}",
@@ -1191,13 +1390,14 @@ async fn read_list_nulls_with_remapping(
         })?;
         let bytes = reader.read_global_buffer(buffer_idx).await?;
         let null_map = RowAddrTreeMap::deserialize_from(bytes.as_ref())?;
-        return if let Some(remapper) = remapping {
-            remap_row_addrs_tree_map_async(remapper.as_ref(), &null_map).await
+        let remapped = if let Some(remapper) = remapping {
+            remap_row_addrs_tree_map_async(remapper.as_ref(), &null_map).await?
         } else {
-            Ok(null_map)
+            null_map
         };
+        return Ok((remapped, true, has_exact_marker));
     }
-    Ok(RowAddrTreeMap::default())
+    Ok((RowAddrTreeMap::default(), false, false))
 }
 
 fn serialize_list_nulls(null_map: &RowAddrTreeMap) -> Result<Bytes> {
@@ -1324,6 +1524,12 @@ fn sort_labels_by_value_with_pool(
 /// input row has passed it. The buffer is attached after the data pages for the
 /// same reason; `add_global_buffer` records its index in the file metadata, so
 /// position does not matter to readers.
+struct LabelListWriteOptions {
+    memory_limit: Option<u64>,
+    memory_pool: Arc<dyn MemoryPool>,
+    nulls_coverage: ListNullsCoverage,
+}
+
 #[cfg(test)]
 async fn write_label_list_index(
     store: &dyn IndexStore,
@@ -1331,6 +1537,7 @@ async fn write_label_list_index(
     sorted_labels: SendableRecordBatchStream,
     old_segments: Vec<OldSegment<'_>>,
     memory_limit: Option<u64>,
+    nulls_coverage: ListNullsCoverage,
     list_nulls: impl FnOnce() -> RowAddrTreeMap,
 ) -> Result<IndexFile> {
     write_label_list_index_with_pool(
@@ -1338,8 +1545,11 @@ async fn write_label_list_index(
         value_type,
         sorted_labels,
         old_segments,
-        memory_limit,
-        default_scalar_memory_pool(),
+        LabelListWriteOptions {
+            memory_limit,
+            memory_pool: default_scalar_memory_pool(),
+            nulls_coverage,
+        },
         list_nulls,
     )
     .await
@@ -1350,8 +1560,7 @@ async fn write_label_list_index_with_pool(
     value_type: &DataType,
     sorted_labels: SendableRecordBatchStream,
     old_segments: Vec<OldSegment<'_>>,
-    memory_limit: Option<u64>,
-    memory_pool: Arc<dyn MemoryPool>,
+    options: LabelListWriteOptions,
     list_nulls: impl FnOnce() -> RowAddrTreeMap,
 ) -> Result<IndexFile> {
     // The sort is still streaming when postings start to accumulate. Tightening
@@ -1360,18 +1569,27 @@ async fn write_label_list_index_with_pool(
         store,
         BITMAP_LOOKUP_NAME,
         value_type,
-        memory_limit,
-        memory_pool,
+        options.memory_limit,
+        options.memory_pool,
         Arc::new(ScalarMemoryStats::default()),
     )
     .await?;
     build_index_map(sorted_labels, old_segments, &mut writer, ROW_ADDR).await?;
-    writer
-        .add_global_buffer(
-            LABEL_LIST_NULLS_METADATA_KEY.to_string(),
-            serialize_list_nulls(&list_nulls())?,
-        )
-        .await?;
+    let nulls = list_nulls();
+    if options.nulls_coverage != ListNullsCoverage::UnknownLegacyV0 || !nulls.is_empty() {
+        writer
+            .add_global_buffer(
+                LABEL_LIST_NULLS_METADATA_KEY.to_string(),
+                serialize_list_nulls(&nulls)?,
+            )
+            .await?;
+    }
+    if options.nulls_coverage == ListNullsCoverage::Exact {
+        writer.add_metadata(
+            LABEL_LIST_NULLS_EXACT_METADATA_KEY.to_string(),
+            LABEL_LIST_NULLS_EXACT_VALUE.to_string(),
+        );
+    }
     writer.finish().await
 }
 
@@ -1435,8 +1653,11 @@ async fn train_label_list_index_with_plan_and_pool(
         &value_type,
         sorted,
         Vec::new(),
-        memory_limit,
-        shared_pool,
+        LabelListWriteOptions {
+            memory_limit,
+            memory_pool: shared_pool,
+            nulls_coverage: ListNullsCoverage::Exact,
+        },
         || list_nulls.lock().unwrap().clone(),
     )
     .await?;
@@ -1511,6 +1732,7 @@ pub async fn merge_label_list_indices(
 pub struct LabelListIndexState {
     bitmap_state: BitmapIndexState,
     list_nulls: Arc<RowAddrTreeMap>,
+    nulls_coverage: ListNullsCoverage,
 }
 
 impl DeepSizeOf for LabelListIndexState {
@@ -1525,6 +1747,7 @@ impl LabelListIndexState {
         Ok(Self {
             bitmap_state: BitmapIndexState::from_index(&index.values_index)?,
             list_nulls: index.list_nulls.clone(),
+            nulls_coverage: index.nulls_coverage,
         })
     }
 
@@ -1549,44 +1772,74 @@ impl LabelListIndexState {
         let bitmap = self
             .bitmap_state
             .to_bitmap_index(store, index_cache, frag_reuse_index)?;
-        Ok(Arc::new(LabelListIndex::new(bitmap, self.list_nulls)))
+        Ok(Arc::new(LabelListIndex::new(
+            bitmap,
+            self.list_nulls,
+            self.nulls_coverage,
+        )))
     }
 }
 
 impl CacheCodecImpl for LabelListIndexState {
     const TYPE_ID: &'static str = "lance.scalar.LabelListIndexState";
-    /// Bumped with the nested [`BitmapIndexState`] body: version 2 writes it
-    /// as several lookup batches that version-1 readers reject, and version 3
-    /// adds its `results_are_row_addresses` header. The nested
-    /// [`BitmapIndexState::deserialize`] call below reads `r.version()` to
-    /// decide whether that header is present, so this must stay in lockstep
-    /// with [`BitmapIndexState::CURRENT_VERSION`].
-    const CURRENT_VERSION: u32 = 3;
+    /// Version 4 adds the `nulls_coverage` discriminant and an explicit inner
+    /// [`BitmapIndexState`] version so pre-v4 cache entries (which could have
+    /// folded missing v0 or unverified v1 metadata into an empty bitmap) miss
+    /// and reload from storage, and future `BitmapIndexState` bumps stay decoupled.
+    const CURRENT_VERSION: u32 = 4;
 
-    /// Wire format:
+    /// Wire format (v4):
     /// ```text
+    /// U8       : nulls_coverage (0 = UnknownLegacyV0, 1 = UnverifiedV1, 2 = Exact)
     /// RAW_BLOB : list_nulls (roaring tree map, portable encoding)
+    /// RAW_BLOB : inner BitmapIndexState version (4-byte LE u32)
     /// <nested BitmapIndexState body (self-delimiting)>
     /// ```
     fn serialize(&self, w: &mut CacheEntryWriter<'_>) -> Result<()> {
+        w.write_u8(self.nulls_coverage as u8)?;
         let mut nulls_bytes = Vec::with_capacity(self.list_nulls.serialized_size());
         self.list_nulls.serialize_into(&mut nulls_bytes)?;
         w.write_raw(&nulls_bytes)?;
+        w.write_raw(&BitmapIndexState::CURRENT_VERSION.to_le_bytes())?;
         // The bitmap state writes its own self-delimiting body inline.
         self.bitmap_state.serialize(w)?;
         Ok(())
     }
 
     fn deserialize(r: &mut CacheEntryReader<'_>) -> Result<Self> {
+        if r.version() < Self::CURRENT_VERSION {
+            return Err(Error::io(format!(
+                "LabelListIndexState cache version {} predates v{} list-null exactness metadata",
+                r.version(),
+                Self::CURRENT_VERSION
+            )));
+        }
+        let nulls_coverage = ListNullsCoverage::from_u8(r.read_u8()?)?;
         let nulls_bytes = r.read_raw()?;
         let list_nulls = Arc::new(RowAddrTreeMap::deserialize_from(nulls_bytes.as_ref())?);
-        // The bitmap state is self-delimiting (length-prefixed null map +
-        // Arrow IPC stream with EOS marker); it continues reading the body
-        // from where the null map left off.
-        let bitmap_state = BitmapIndexState::deserialize(r)?;
+        let bitmap_version_bytes = r.read_raw()?;
+        let bitmap_version_arr: [u8; 4] =
+            bitmap_version_bytes.as_ref().try_into().map_err(|_| {
+                Error::io(format!(
+                    "LabelListIndexState: expected 4-byte bitmap version, got {} bytes",
+                    bitmap_version_bytes.len()
+                ))
+            })?;
+        let bitmap_version = u32::from_le_bytes(bitmap_version_arr);
+        if bitmap_version > BitmapIndexState::CURRENT_VERSION {
+            return Err(Error::io(format!(
+                "LabelListIndexState: unsupported inner BitmapIndexState version {bitmap_version} > {}",
+                BitmapIndexState::CURRENT_VERSION
+            )));
+        }
+        // The bitmap state is self-delimiting (header + length-prefixed null map
+        // + Arrow IPC stream with EOS marker); it continues reading the body
+        // from where the bitmap version left off.
+        let bitmap_state = BitmapIndexState::deserialize_version(r, bitmap_version)?;
         Ok(Self {
             bitmap_state,
             list_nulls,
+            nulls_coverage,
         })
     }
 }
@@ -1735,10 +1988,13 @@ impl ScalarIndexPlugin for LabelListIndexPlugin {
 
     fn current_minor_version(
         &self,
-        _index_version: u32,
+        index_version: u32,
         _index_details: &prost_types::Any,
     ) -> Option<u32> {
-        Some(0)
+        match index_version {
+            LABEL_LIST_ROW_ID_DOMAIN_VERSION | LABEL_LIST_ROW_ADDR_DOMAIN_VERSION => Some(1),
+            _ => None,
+        }
     }
 
     fn version(&self) -> u32 {
@@ -1765,14 +2021,10 @@ impl ScalarIndexPlugin for LabelListIndexPlugin {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let results_are_row_addresses = index_version >= LABEL_LIST_ROW_ADDR_DOMAIN_VERSION;
-        Ok(LabelListIndex::load(
-            index_store,
-            frag_reuse_index,
-            cache,
-            results_are_row_addresses,
+        Ok(
+            LabelListIndex::load(index_store, frag_reuse_index, cache, index_version).await?
+                as Arc<dyn ScalarIndex>,
         )
-        .await? as Arc<dyn ScalarIndex>)
     }
 
     fn supports_batch_row_id_remapping(&self) -> bool {
@@ -1799,14 +2051,10 @@ impl ScalarIndexPlugin for LabelListIndexPlugin {
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let results_are_row_addresses = index_version >= LABEL_LIST_ROW_ADDR_DOMAIN_VERSION;
-        Ok(LabelListIndex::load_with_remapping(
-            index_store,
-            remapping,
-            cache,
-            results_are_row_addresses,
+        Ok(
+            LabelListIndex::load_with_remapping(index_store, remapping, cache, index_version)
+                .await?,
         )
-        .await?)
     }
 
     async fn get_from_cache(
@@ -1959,6 +2207,7 @@ mod tests {
         LabelListIndexState {
             bitmap_state,
             list_nulls: Arc::new(list_nulls),
+            nulls_coverage: ListNullsCoverage::Exact,
         }
     }
 
@@ -2189,7 +2438,7 @@ mod tests {
         // in arbitrary order. Sort so the comparison is order-independent.
         labels.sort();
 
-        let list_nulls = read_list_nulls(store.clone_arc(), None).await.unwrap();
+        let (list_nulls, _, _) = read_list_nulls(store.clone_arc(), None).await.unwrap();
         IndexContents {
             labels,
             list_nulls: row_addrs(&list_nulls),
@@ -2364,9 +2613,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let index = LabelListIndex::load(store, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let index = LabelListIndex::load(
+            store,
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_INDEX_VERSION,
+        )
+        .await
+        .unwrap();
         (tmpdir, index)
     }
 
@@ -2647,7 +2901,11 @@ mod tests {
         let paused = Arc::new(PausedBitmapLoads::new());
         let cache = LanceCache::with_backend(paused.clone());
         let bitmap = BitmapIndex::load(store, None, &cache, true).await.unwrap();
-        let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
+        let index = LabelListIndex::new(
+            bitmap,
+            Arc::new(RowAddrTreeMap::default()),
+            ListNullsCoverage::Exact,
+        );
         let (budget, metrics) = budgeted();
         let reads = index
             .values_index
@@ -2703,7 +2961,11 @@ mod tests {
             LanceCache::no_cache()
         };
         let bitmap = BitmapIndex::load(store, None, &cache, true).await.unwrap();
-        let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
+        let index = LabelListIndex::new(
+            bitmap,
+            Arc::new(RowAddrTreeMap::default()),
+            ListNullsCoverage::Exact,
+        );
         let budget = Arc::new(ReadMemoryBudget::new(16 << 20));
         let metrics = Budgeted(budget.reader(QueryId::unique()));
         let selected: Vec<_> = labels.iter().map(|&key| &postings[key as usize]).collect();
@@ -2799,9 +3061,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let index = LabelListIndex::load(store.clone(), None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let index = LabelListIndex::load(
+            store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_INDEX_VERSION,
+        )
+        .await
+        .unwrap();
         // Intercept the posting read itself, even if the file reader can satisfy
         // that range from bytes it already prefetched while opening the file.
         let reader = Arc::new(ControlledReader {
@@ -2877,9 +3144,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let index = LabelListIndex::load(src_store.clone(), None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let index = LabelListIndex::load(
+            src_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_INDEX_VERSION,
+        )
+        .await
+        .unwrap();
 
         let before = read_index_contents(src_store.as_ref()).await;
 
@@ -3371,10 +3643,14 @@ mod tests {
             read_index_contents(legacy_store.as_ref()).await,
             "an unsorted file must carry the same contents"
         );
-        let legacy =
-            LabelListIndex::load(legacy_store.clone(), None, &LanceCache::no_cache(), true)
-                .await
-                .unwrap();
+        let legacy = LabelListIndex::load(
+            legacy_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_INDEX_VERSION,
+        )
+        .await
+        .unwrap();
 
         // Updating: streaming the unsorted index in as a merge input must still
         // produce the same index as a full rebuild.
@@ -3816,6 +4092,7 @@ mod tests {
                 filter: None,
             }],
             Some(4096),
+            ListNullsCoverage::Exact,
             || source.list_nulls.as_ref().clone() | &*new_nulls.lock().unwrap(),
         )
         .await
@@ -3909,9 +4186,14 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let index = LabelListIndex::load(src_store, None, &LanceCache::no_cache(), true)
-                    .await
-                    .unwrap();
+                let index = LabelListIndex::load(
+                    src_store,
+                    None,
+                    &LanceCache::no_cache(),
+                    LABEL_LIST_INDEX_VERSION,
+                )
+                .await
+                .unwrap();
                 // Identity mapping: the addresses must survive untouched.
                 let (_dest_dir, dest_store) = test_util::index_store();
                 let mapping =
@@ -3970,6 +4252,712 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_label_list_is_null_search_exact_and_track_nulls() {
+        let rows: Vec<SampleRow> = vec![
+            (0, None),                                    // NULL list
+            (1, Some(vec![])),                            // empty list []
+            (2, Some(vec![None])),                        // [NULL]
+            (3, Some(vec![None, Some("a".to_string())])), // [NULL, 'a']
+            (4, Some(vec![Some("a".to_string()), Some("b".to_string())])),
+            (5, None), // NULL list
+        ];
+        let (_dir, index) = build_label_list_segment(&rows).await;
+
+        for track_nulls in [false, true] {
+            let metrics = LocalMetricsCollector::default();
+            let SearchResult::Exact(result) = index
+                .search_with_options(
+                    &LabelListQuery::IsNull,
+                    SearchOptions::default().with_track_nulls(track_nulls),
+                    &metrics,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("LabelListQuery::IsNull must return Exact");
+            };
+            assert_eq!(row_addrs(&result.true_rows()), vec![0, 5]);
+            assert!(
+                result.null_rows().is_empty(),
+                "IS NULL must never report SQL NULL rows (track_nulls={track_nulls})"
+            );
+            assert_eq!(
+                metrics
+                    .comparisons
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        }
+
+        // Unrelated query type returns InvalidInput rather than panicking.
+        let err = index
+            .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_label_list_v0_rejects_is_null_and_remap_preserves_v0() {
+        use crate::scalar::bitmap::BitmapIndexPlugin;
+        use arrow_array::{StringArray, UInt64Array};
+        use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+        use lance_core::ROW_ADDR;
+
+        // Case A: legacy bitmap-only store with NO `lance:label_list_nulls` metadata key.
+        let (_dir_a, store_a) = test_util::index_store();
+        let bitmap_schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let bitmap_batch = RecordBatch::try_new(
+            bitmap_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("a")])),
+                Arc::new(UInt64Array::from(vec![0u64])),
+            ],
+        )
+        .unwrap();
+        let bitmap_stream = Box::pin(RecordBatchStreamAdapter::new(
+            bitmap_schema,
+            futures::stream::iter(vec![Ok(bitmap_batch)]),
+        ));
+        BitmapIndexPlugin::train_bitmap_index(bitmap_stream, store_a.as_ref())
+            .await
+            .unwrap();
+
+        let legacy_no_meta = LabelListIndexPlugin
+            .load_index(
+                store_a.clone(),
+                &prost_types::Any::default(),
+                0,
+                None,
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        let err = legacy_no_meta
+            .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+        let SearchResult::AtLeast(found) = legacy_no_meta
+            .search(
+                &LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".into()))]),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected AtLeast for track_nulls=true on v0 segment");
+        };
+        assert_eq!(row_addrs(&found.true_rows()), vec![0]);
+        let SearchResult::Exact(found_pos) = legacy_no_meta
+            .search_with_options(
+                &LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".into()))]),
+                SearchOptions::default().with_track_nulls(false),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Exact for track_nulls=false on v0 segment");
+        };
+        assert_eq!(row_addrs(&found_pos.true_rows()), vec![0]);
+
+        // Case B: legacy v0 store carrying a synthetic empty `lance:label_list_nulls`
+        // buffer (as written by older Lance compaction remaps). Because index_version == 0,
+        // `has_exact_list_nulls` MUST remain false.
+        let (_dir_b, store_b) = test_util::index_store();
+        train_label_list_index(
+            sample_rows_to_stream(&[(0, Some(vec![Some("a".to_string())]))]),
+            store_b.as_ref(),
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        let legacy_synthetic = LabelListIndexPlugin
+            .load_index(
+                store_b.clone(),
+                &prost_types::Any::default(),
+                0,
+                None,
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        let err = legacy_synthetic
+            .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+
+        // Remapping a `!has_exact_list_nulls` segment must omit the nulls global buffer
+        // AND return index_version == 0 so deferred `remap_column_index` stays at v0.
+        let (_dest_dir, dest_store) = test_util::index_store();
+        let mapping = RowAddrRemap::direct([(0u64, Some(10u64))].into());
+        let created = legacy_synthetic
+            .remap(&mapping, dest_store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(created.index_version, 0);
+        let reader = dest_store
+            .open_index_file(BITMAP_LOOKUP_NAME)
+            .await
+            .unwrap();
+        assert!(
+            !reader
+                .schema()
+                .metadata
+                .contains_key(LABEL_LIST_NULLS_METADATA_KEY),
+            "remapping a legacy v0 segment must not fabricate list-nulls metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_label_list_legacy_merge_and_update_preserve_unknown_nulls() {
+        // Build a legacy v0 file without `lance:label_list_nulls` (simulating a pre-v1
+        // segment that may have unrecorded NULL list rows).
+        let (_v0_dir, v0_store) = test_util::index_store();
+        let mut writer =
+            new_bitmap_batch_writer(v0_store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Utf8)
+                .await
+                .unwrap();
+        writer
+            .emit(
+                ScalarValue::Utf8(Some("a".to_string())),
+                &RowAddrTreeMap::from_iter([0u64]),
+            )
+            .await
+            .unwrap();
+        writer.finish().await.unwrap();
+
+        let v0 = LabelListIndex::load(v0_store.clone(), None, &LanceCache::no_cache(), 0)
+            .await
+            .unwrap();
+        assert_eq!(v0.nulls_coverage, ListNullsCoverage::UnknownLegacyV0);
+
+        // 1) Direct `merge_segments` with `new_data = None` must preserve v0 and omit
+        // `lance:label_list_nulls`.
+        let (_m1_dir, m1_store) = test_util::index_store();
+        let created_m1 = LabelListIndex::merge_segments(
+            &[v0.as_ref()],
+            None,
+            m1_store.as_ref(),
+            &[None],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_m1.index_version, 0);
+        let reader_m1 = m1_store.open_index_file(BITMAP_LOOKUP_NAME).await.unwrap();
+        assert!(
+            !reader_m1
+                .schema()
+                .metadata
+                .contains_key(LABEL_LIST_NULLS_METADATA_KEY),
+            "merging a v0 segment must not fabricate list-nulls metadata"
+        );
+        let reopened_m1 = LabelListIndex::load(
+            m1_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            created_m1.index_version,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reopened_m1
+                .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+                .await
+                .unwrap_err(),
+            Error::NotSupported { .. }
+        ));
+        let SearchResult::AtLeast(found_m1) = reopened_m1
+            .search(
+                &LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".to_string()))]),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected AtLeast for track_nulls=true on v0 segment");
+        };
+        assert_eq!(row_addrs(&found_m1.true_rows()), vec![0]);
+        let SearchResult::Exact(found_m1_pos) = reopened_m1
+            .search_with_options(
+                &LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".to_string()))]),
+                SearchOptions::default().with_track_nulls(false),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Exact for track_nulls=false on v0 segment");
+        };
+        assert_eq!(row_addrs(&found_m1_pos.true_rows()), vec![0]);
+
+        // 2) Direct `merge_segments` mixing v0 + v1 (both row-id domain) must NOT promote
+        // the result to v1.
+        let (_v1_dir, v1_store) = test_util::index_store();
+        train_label_list_index(
+            sample_rows_to_stream(&[(10, Some(vec![Some("b".to_string())])), (11, None)]),
+            v1_store.as_ref(),
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        let v1 = LabelListIndex::load(
+            v1_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_ROW_ID_DOMAIN_VERSION,
+        )
+        .await
+        .unwrap();
+        assert_eq!(v1.nulls_coverage, ListNullsCoverage::Exact);
+        let (_m2_dir, m2_store) = test_util::index_store();
+        let created_m2 = LabelListIndex::merge_segments(
+            &[v0.as_ref(), v1.as_ref()],
+            None,
+            m2_store.as_ref(),
+            &[None, None],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_m2.index_version, 0);
+        let reopened_m2 = LabelListIndex::load(
+            m2_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            created_m2.index_version,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reopened_m2
+                .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+                .await
+                .unwrap_err(),
+            Error::NotSupported { .. }
+        ));
+        // Known NULL row 11 from the v1 source must still be preserved for
+        // negated label queries (`track_nulls = true`), while returning `AtLeast`
+        // (not `Exact`) because coverage is unverified.
+        let SearchResult::AtLeast(found_m2) = reopened_m2
+            .search_with_options(
+                &LabelListQuery::HasAnyLabel(vec![
+                    ScalarValue::Utf8(Some("a".to_string())),
+                    ScalarValue::Utf8(Some("b".to_string())),
+                ]),
+                SearchOptions::default().with_track_nulls(true),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected AtLeast for track_nulls=true on v0 segment");
+        };
+        assert_eq!(row_addrs(&found_m2.true_rows()), vec![0, 10]);
+        assert_eq!(row_addrs(found_m2.null_rows()), vec![11]);
+
+        // 3) Direct `ScalarIndex::update` (i.e. `merge_segments` with `Some(new_data)`)
+        // over v0 must preserve v0 for `IS NULL` while still recording newly added
+        // NULL row 21 for negated label queries.
+        let (_upd_dir, upd_store) = test_util::index_store();
+        let created_upd = v0
+            .update(
+                sample_rows_to_stream(&[(20, Some(vec![Some("c".to_string())])), (21, None)]),
+                upd_store.as_ref(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created_upd.index_version, 0);
+        let reopened_upd = LabelListIndex::load(
+            upd_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            created_upd.index_version,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reopened_upd
+                .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+                .await
+                .unwrap_err(),
+            Error::NotSupported { .. }
+        ));
+        let SearchResult::AtLeast(found_upd) = reopened_upd
+            .search_with_options(
+                &LabelListQuery::HasAnyLabel(vec![
+                    ScalarValue::Utf8(Some("a".to_string())),
+                    ScalarValue::Utf8(Some("c".to_string())),
+                ]),
+                SearchOptions::default().with_track_nulls(true),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected AtLeast for track_nulls=true on v0 segment");
+        };
+        assert_eq!(row_addrs(&found_upd.true_rows()), vec![0, 20]);
+        assert_eq!(row_addrs(found_upd.null_rows()), vec![21]);
+
+        // Remapping that updated v0 segment must stay at v0 while preserving the
+        // remapped known NULL row for negated label queries.
+        let (_remap_dir, remap_store) = test_util::index_store();
+        let remap_map = RowAddrRemap::direct(
+            [
+                (0u64, Some(100u64)),
+                (20u64, Some(120u64)),
+                (21u64, Some(121u64)),
+            ]
+            .into(),
+        );
+        let created_remap = reopened_upd
+            .remap(&remap_map, remap_store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(created_remap.index_version, 0);
+        let reopened_remap = LabelListIndex::load(
+            remap_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            created_remap.index_version,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reopened_remap
+                .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+                .await
+                .unwrap_err(),
+            Error::NotSupported { .. }
+        ));
+        let SearchResult::AtLeast(found_remap) = reopened_remap
+            .search_with_options(
+                &LabelListQuery::HasAnyLabel(vec![
+                    ScalarValue::Utf8(Some("a".to_string())),
+                    ScalarValue::Utf8(Some("c".to_string())),
+                ]),
+                SearchOptions::default().with_track_nulls(true),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected AtLeast for track_nulls=true on v0 segment");
+        };
+        assert_eq!(row_addrs(&found_remap.true_rows()), vec![100, 120]);
+        assert_eq!(row_addrs(found_remap.null_rows()), vec![121]);
+
+        // 4) A row-address-domain (v2) segment missing null metadata must be rejected
+        // rather than downgraded to v0 (which would flip its row domain).
+        let stripped_v2 = LabelListIndex::load(
+            v0_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_ROW_ADDR_DOMAIN_VERSION,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stripped_v2.nulls_coverage,
+            ListNullsCoverage::UnknownLegacyV0
+        );
+        assert!(stripped_v2.results_are_row_addresses());
+        let (_err_dir, err_store) = test_util::index_store();
+        let Err(err) = LabelListIndex::merge_segments(
+            &[stripped_v2.as_ref()],
+            None,
+            err_store.as_ref(),
+            &[None],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        else {
+            panic!("expected InvalidInput when merging row-address segment without list nulls");
+        };
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_label_list_unverified_v1_rejects_is_null_and_preserves_unmarked_v1() {
+        // Construct a file resembling a v1 segment written by an earlier Lance build
+        // (or promoted from v0 by a v15.0.0 remap): carries `lance:label_list_nulls`
+        // (here containing known NULL row 1), WITHOUT `lance:label_list_nulls_exact`.
+        let (_dir, unverified_store) = test_util::index_store();
+        let mut writer = new_bitmap_batch_writer(
+            unverified_store.as_ref(),
+            BITMAP_LOOKUP_NAME,
+            &DataType::Utf8,
+        )
+        .await
+        .unwrap();
+        writer
+            .emit(
+                ScalarValue::Utf8(Some("a".to_string())),
+                &RowAddrTreeMap::from_iter([0u64]),
+            )
+            .await
+            .unwrap();
+        writer
+            .add_global_buffer(
+                LABEL_LIST_NULLS_METADATA_KEY.to_string(),
+                serialize_list_nulls(&RowAddrTreeMap::from_iter([1u64])).unwrap(),
+            )
+            .await
+            .unwrap();
+        writer.finish().await.unwrap();
+
+        // Loading at v1 classifies it as UnverifiedV1 and rejects `IsNull`, while
+        // preserving known NULL row 1 for negated label lookups (`track_nulls = true`).
+        let unverified = LabelListIndex::load(
+            unverified_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_ROW_ID_DOMAIN_VERSION,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unverified.nulls_coverage, ListNullsCoverage::UnverifiedV1);
+        assert!(matches!(
+            unverified
+                .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+                .await
+                .unwrap_err(),
+            Error::NotSupported { .. }
+        ));
+        // Positive membership (`track_nulls = false`) remains Exact, while
+        // `track_nulls = true` returns `AtLeast` preserving known NULL row 1.
+        let SearchResult::Exact(found_pos) = unverified
+            .search_with_options(
+                &LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".to_string()))]),
+                SearchOptions::default().with_track_nulls(false),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Exact for track_nulls=false");
+        };
+        assert_eq!(row_addrs(&found_pos.true_rows()), vec![0]);
+
+        let SearchResult::AtLeast(found) = unverified
+            .search_with_options(
+                &LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".to_string()))]),
+                SearchOptions::default().with_track_nulls(true),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected AtLeast for track_nulls=true on UnverifiedV1");
+        };
+        assert_eq!(row_addrs(&found.true_rows()), vec![0]);
+        assert_eq!(row_addrs(found.null_rows()), vec![1]);
+
+        // Loading the same unmarked file at v2 (row-address domain, never promoted
+        // from v0) treats `lance:label_list_nulls` as Exact.
+        let v2_unmarked = LabelListIndex::load(
+            unverified_store.clone(),
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_ROW_ADDR_DOMAIN_VERSION,
+        )
+        .await
+        .unwrap();
+        assert_eq!(v2_unmarked.nulls_coverage, ListNullsCoverage::Exact);
+        let SearchResult::Exact(v2_nulls) = v2_unmarked
+            .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Exact");
+        };
+        assert_eq!(row_addrs(&v2_nulls.true_rows()), vec![1]);
+
+        // Remapping an UnverifiedV1 segment keeps index_version = 1 + nulls buffer
+        // while omitting `lance:label_list_nulls_exact`.
+        let (_remap_dir, remap_store) = test_util::index_store();
+        let mapping = RowAddrRemap::direct([(0u64, Some(10u64)), (1u64, Some(11u64))].into());
+        let remapped_created = unverified
+            .remap(&mapping, remap_store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            remapped_created.index_version,
+            LABEL_LIST_ROW_ID_DOMAIN_VERSION
+        );
+        let remap_reader = remap_store
+            .open_index_file(BITMAP_LOOKUP_NAME)
+            .await
+            .unwrap();
+        assert!(
+            remap_reader
+                .schema()
+                .metadata
+                .contains_key(LABEL_LIST_NULLS_METADATA_KEY)
+        );
+        assert!(
+            !remap_reader
+                .schema()
+                .metadata
+                .contains_key(LABEL_LIST_NULLS_EXACT_METADATA_KEY)
+        );
+        let remapped_loaded = LabelListIndex::load(
+            remap_store,
+            None,
+            &LanceCache::no_cache(),
+            remapped_created.index_version,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            remapped_loaded.nulls_coverage,
+            ListNullsCoverage::UnverifiedV1
+        );
+        assert!(matches!(
+            remapped_loaded
+                .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+                .await
+                .unwrap_err(),
+            Error::NotSupported { .. }
+        ));
+
+        // Merging an UnverifiedV1 segment with an Exact v1 segment stays at v1
+        // WITHOUT fabricating `lance:label_list_nulls_exact`.
+        let (_exact_dir, exact_store) = test_util::index_store();
+        train_label_list_index(
+            sample_rows_to_stream(&[(20, Some(vec![Some("b".to_string())])), (21, None)]),
+            exact_store.as_ref(),
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        let exact_v1 = LabelListIndex::load(
+            exact_store,
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_ROW_ID_DOMAIN_VERSION,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exact_v1.nulls_coverage, ListNullsCoverage::Exact);
+        let (_merge_dir, merge_store) = test_util::index_store();
+        let merged = LabelListIndex::merge_segments(
+            &[unverified.as_ref(), exact_v1.as_ref()],
+            None,
+            merge_store.as_ref(),
+            &[None, None],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged.index_version, LABEL_LIST_ROW_ID_DOMAIN_VERSION);
+        let merge_reader = merge_store
+            .open_index_file(BITMAP_LOOKUP_NAME)
+            .await
+            .unwrap();
+        assert!(
+            merge_reader
+                .schema()
+                .metadata
+                .contains_key(LABEL_LIST_NULLS_METADATA_KEY)
+        );
+        assert!(
+            !merge_reader
+                .schema()
+                .metadata
+                .contains_key(LABEL_LIST_NULLS_EXACT_METADATA_KEY)
+        );
+        let merged_loaded = LabelListIndex::load(
+            merge_store,
+            None,
+            &LanceCache::no_cache(),
+            merged.index_version,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            merged_loaded.nulls_coverage,
+            ListNullsCoverage::UnverifiedV1
+        );
+        assert!(matches!(
+            merged_loaded
+                .search(&LabelListQuery::IsNull, &NoOpMetricsCollector)
+                .await
+                .unwrap_err(),
+            Error::NotSupported { .. }
+        ));
+    }
+
+    #[test]
+    fn test_label_list_state_codec_v4_exact_flag_and_v3_miss() {
+        let codec = CacheCodec::from_impl::<LabelListIndexState>();
+        for (coverage, empty_nulls) in [
+            (ListNullsCoverage::Exact, false),
+            (ListNullsCoverage::Exact, true),
+            (ListNullsCoverage::UnverifiedV1, false),
+            (ListNullsCoverage::UnverifiedV1, true),
+            (ListNullsCoverage::UnknownLegacyV0, true),
+        ] {
+            let mut state = sample_state();
+            state.nulls_coverage = coverage;
+            if empty_nulls {
+                state.list_nulls = Arc::new(RowAddrTreeMap::new());
+            }
+            let any: Arc<dyn std::any::Any + Send + Sync> = Arc::new(state.clone());
+            let mut buf = Vec::new();
+            codec.serialize(&any, &mut buf).unwrap();
+            let restored = codec
+                .deserialize(&Bytes::from(buf))
+                .hit()
+                .expect("v4 envelope must decode")
+                .downcast::<LabelListIndexState>()
+                .unwrap();
+            assert_eq!(restored.nulls_coverage, coverage);
+            assert_eq!(&*restored.list_nulls, &*state.list_nulls);
+        }
+
+        // Synthetic v3 envelope (pre-has_exact_list_nulls) must fail deserialize and
+        // surface as a clean CacheDecode::Miss rather than fabricating exact nulls.
+        let state = sample_state();
+        let mut v3_body = Vec::new();
+        {
+            let mut w = CacheEntryWriter::new(&mut v3_body);
+            let mut nulls_bytes = Vec::new();
+            state.list_nulls.serialize_into(&mut nulls_bytes).unwrap();
+            w.write_raw(&nulls_bytes).unwrap();
+            state.bitmap_state.serialize(&mut w).unwrap();
+        }
+        let v3_body_bytes = Bytes::from(v3_body.clone());
+        let mut reader = CacheEntryReader::new(&v3_body_bytes, 0, 3);
+        assert!(LabelListIndexState::deserialize(&mut reader).is_err());
+
+        // Construct a full v3 cache envelope and verify CacheCodec returns Miss.
+        let mut env_buf = Vec::new();
+        let any: Arc<dyn std::any::Any + Send + Sync> = Arc::new(state);
+        codec.serialize(&any, &mut env_buf).unwrap();
+        // Envelope layout: magic(4) + env_ver(1) + type_id_len(2) + type_id + type_version(4) + body
+        let type_id_len = u16::from_le_bytes([env_buf[5], env_buf[6]]) as usize;
+        let version_offset = 4 + 1 + 2 + type_id_len;
+        let mut v3_env = env_buf[..version_offset].to_vec();
+        v3_env.extend_from_slice(&3u32.to_le_bytes());
+        v3_env.extend_from_slice(&v3_body);
+        assert!(
+            codec.deserialize(&Bytes::from(v3_env)).hit().is_none(),
+            "pre-v4 cache entry must miss and reload from storage"
+        );
+    }
+
+    #[tokio::test]
     async fn test_label_list_threads_shared_memory_pool_through_train_and_merge() {
         use datafusion_execution::memory_pool::{FairSpillPool, PeakRecordingPool};
 
@@ -4002,9 +4990,14 @@ mod tests {
         assert!(train_pool.peak_reserved() > 0);
         assert_eq!(train_pool.reserved(), 0);
 
-        let seg_a = LabelListIndex::load(store_a, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let seg_a = LabelListIndex::load(
+            store_a,
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_ROW_ADDR_DOMAIN_VERSION,
+        )
+        .await
+        .unwrap();
         let rows_b: Vec<SampleRow> = (64..128u64)
             .map(|i| (i, Some(vec![Some(format!("lbl_{}", i % 16))])))
             .collect();
@@ -4025,9 +5018,14 @@ mod tests {
         assert!(merge_pool.peak_reserved() > 0);
         assert_eq!(merge_pool.reserved(), 0);
 
-        let merged = LabelListIndex::load(dest_store, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let merged = LabelListIndex::load(
+            dest_store,
+            None,
+            &LanceCache::no_cache(),
+            LABEL_LIST_ROW_ADDR_DOMAIN_VERSION,
+        )
+        .await
+        .unwrap();
         let query = LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("lbl_0".into()))]);
         let result = merged
             .search(&query, &crate::metrics::NoOpMetricsCollector)

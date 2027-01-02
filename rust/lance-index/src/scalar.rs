@@ -405,6 +405,8 @@ pub enum LabelListQuery {
     HasAllLabels(Vec<ScalarValue>),
     /// Retrieve all row ids where at least one of the given labels is in the list of values for the row
     HasAnyLabel(Vec<ScalarValue>),
+    /// Retrieve all row ids where the list value itself is NULL
+    IsNull,
 }
 
 impl AnyQuery for LabelListQuery {
@@ -458,6 +460,7 @@ impl AnyQuery for LabelListQuery {
                     ],
                 })
             }
+            Self::IsNull => Expr::Column(Column::new_unqualified(col)).is_null(),
         }
     }
 
@@ -799,5 +802,22 @@ mod tests {
             panic!("expected a Utf8 literal pattern");
         };
         assert_eq!(pattern.as_str(), "app%");
+    }
+
+    #[test]
+    fn test_label_list_query_is_null_to_expr_and_dyn_eq() {
+        let is_null = LabelListQuery::IsNull;
+        assert_eq!(is_null.format("tags"), "tags IS NULL");
+        assert_eq!(
+            is_null.to_expr("tags".to_string()),
+            Expr::Column(Column::new_unqualified("tags")).is_null()
+        );
+        assert!(is_null.dyn_eq(&LabelListQuery::IsNull));
+        assert!(
+            !is_null.dyn_eq(&LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some(
+                "a".to_string()
+            ))]))
+        );
+        assert!(!is_null.dyn_eq(&SargableQuery::IsNull()));
     }
 }

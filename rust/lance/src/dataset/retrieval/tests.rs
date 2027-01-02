@@ -1449,6 +1449,8 @@ async fn assert_assigned_label_list_exact(
 #[case::and_expr("array_has(labels, 'a') AND array_has(labels, 'b')", vec![0])]
 #[case::or_expr("array_has(labels, 'a') OR array_has(labels, 'b')", vec![0, 1, 4, 6])]
 #[case::nested_not("NOT (array_has(labels, 'a') OR array_has(labels, 'b'))", vec![2, 5])]
+#[case::is_null("labels IS NULL", vec![3])]
+#[case::is_not_null("labels IS NOT NULL", vec![0, 1, 2, 4, 5, 6])]
 #[tokio::test]
 async fn assigned_label_list_predicates(
     #[case] sql: &str,
@@ -1532,8 +1534,6 @@ async fn assigned_label_list_integer_and_large_list(#[values(false, true)] stabl
 #[case::null_list_any("array_has_any(labels, NULL)")]
 #[case::null_list_all("array_has_all(labels, NULL)")]
 #[case::whole_list_eq("labels = ['a']")]
-#[case::is_null("labels IS NULL")]
-#[case::is_not_null("labels IS NOT NULL")]
 #[case::mixed_unindexed("array_has(labels, 'a') AND id > 1")]
 #[tokio::test]
 async fn assigned_label_list_unknown(#[case] sql: &str) {
