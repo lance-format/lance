@@ -5,7 +5,7 @@
 """Tests for predicate pushdown"""
 
 import random
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -671,7 +671,6 @@ def test_filter_on_column_beside_root_extension_type(tmp_path):
             pa.array([timedelta(seconds=1)] * 2, pa.duration("us")), id="duration"
         ),
         pytest.param(pa.array([Decimal(1)] * 2, pa.decimal256(40, 0)), id="decimal256"),
-        pytest.param(pa.array([1, 2], pa.time64("us")), id="time64_us"),
         pytest.param(pa.array([[1], [2]], pa.list_(pa.uint8())), id="list_of_uint8"),
         pytest.param(
             pa.array([{"x": 1}] * 2, pa.struct([("x", pa.uint32())])),
@@ -727,7 +726,6 @@ _PLACEHOLDER_COLUMNS = [
         pa.array([timedelta(1), None, timedelta(0), timedelta(2)], pa.duration("us")),
         id="duration",
     ),
-    pytest.param(pa.array([1, None, 0, 2], pa.time64("us")), id="time64_us"),
     pytest.param(
         pa.array([Decimal(1), None, Decimal(0), Decimal(2)], pa.decimal256(40, 0)),
         id="decimal256",
@@ -795,6 +793,124 @@ def test_pyarrow_filter_rejects_unsupported_substrait_type(tmp_path, column):
         with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
             ds.delete(expr)
     assert ds.count_rows() == 4
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pyarrow_filter_on_microsecond_time(tmp_path: Path, indexed: bool):
+    """PyArrow stores datetime.time as time64("us"), and writes it to Substrait as
+    another type than the other time types."""
+    times = pa.array([time(8), time(12, 30, 0, 1), None, time(23, 59, 59, 999999)])
+    assert times.type == pa.time64("us")
+    table = pa.table(
+        {
+            "id": range(4),
+            "t": times,
+            "s": pa.StructArray.from_arrays([times], ["t"]),
+            "end": pa.array([time(9)] * 4),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    if indexed:
+        ds.create_scalar_index("t", "BTREE")
+
+    t = pc.field("t")
+    noon = time(12, 30, 0, 1)
+    for expr in [
+        t == noon,
+        t != noon,
+        t > noon,
+        t <= noon,
+        t.isin([time(8), noon]),
+        t.is_null(),
+        t < pc.field("end"),
+        pc.field("s", "t") >= noon,
+        (t > time(1)) & (pc.field("id") > 0),
+    ]:
+        expected = table.filter(expr)["id"].to_pylist()
+        assert ds.to_table(filter=expr)["id"].to_pylist() == expected, expr
+        assert ds.count_rows(filter=expr) == len(expected), expr
+
+    ds.delete(t > noon)
+    assert ds.to_table()["id"].to_pylist() == [0, 1, 2]
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.if_else(pc.field("t") > time(9), False, True), id="condition"),
+        pytest.param(
+            pc.if_else(pc.field("n") > 1, time(12), time(8)) == time(8), id="literals"
+        ),
+        pytest.param(
+            pc.if_else(pc.field("s", "t") > time(9), False, True), id="struct_field"
+        ),
+        pytest.param(
+            pc.if_else(pc.field("n") > 1, pc.field("s"), pc.field("s")).is_valid(),
+            id="struct",
+        ),
+        pytest.param(
+            pc.if_else(pc.field("n") > 1, False, True) & (pc.field("id") >= 0)
+            | (pc.field("t") == time(12)),
+            id="beside_time",
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_conditional_on_time(
+    tmp_path: Path, expr: pc.Expression, indexed: bool
+):
+    """`if_else` returns null for a null condition in PyArrow, and the else value in
+    Lance, so `delete` would remove rows that PyArrow leaves out."""
+    times = pa.array([time(8), time(12), None])
+    table = pa.table(
+        {
+            "id": range(3),
+            "n": pa.array([1, 2, None]),
+            "t": times,
+            "s": pa.StructArray.from_arrays([times], ["t"]),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    if indexed:
+        ds.create_scalar_index("t", "BTREE")
+    with pytest.raises(Exception, match="if_else and case_when"):
+        ds.delete(expr)
+    assert ds.to_table() == table
+
+    # The same rows can be selected without a conditional.
+    ds.delete(~(pc.field("t") > time(9)))
+    assert ds.to_table()["id"].to_pylist() == [1, 2]
+
+    # A time column does not affect a conditional on other columns.
+    condition = pc.case_when(pc.make_struct(pc.field("n") > 1), False, True)
+    assert ds.count_rows(filter=condition) == 1
+
+
+@pytest.mark.parametrize("path", [("s", "n"), ("s", "inner", "n")])
+def test_pyarrow_conditional_beside_time_in_struct(tmp_path: Path, path: tuple):
+    """A time field does not affect a conditional on another field of its struct."""
+    rows = [
+        {"n": n, "t": t, "inner": {"n": n, "t": t}}
+        for n, t in [(1, time(8)), (2, time(12)), (None, None)]
+    ]
+    table = pa.table({"id": range(3), "s": rows})
+    ds = lance.write_dataset(table, tmp_path)
+    expr = pc.case_when(pc.make_struct(pc.field(*path) > 1), False, True)
+    expected = table.filter(expr)
+    assert expected["id"].to_pylist() == [0, 2]
+    assert ds.to_table(filter=expr) == expected
+
+    with pytest.raises(Exception, match="if_else and case_when"):
+        ds.to_table(filter=expr & (pc.field(*path[:-1], "t") > time(9)))
+
+
+def test_duckdb_filter_on_time(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+
+    table = pa.table({"id": range(3), "t": [time(8), time(12, 30), None]})
+    ds = lance.write_dataset(table, tmp_path)  # noqa: F841
+    query = "SELECT id FROM ds WHERE t > TIME '09:00:00'"
+    assert duckdb.sql(query).fetchall() == [(1,)]
 
 
 _NS_FILTER_TIME = datetime(2024, 1, 2, 3, 4, 5, 678901)

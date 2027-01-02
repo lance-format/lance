@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_schema::{DataType, Schema as ArrowSchema};
+use arrow_schema::{DataType, Schema as ArrowSchema, TimeUnit};
 use datafusion::{
     catalog::TableProvider,
     execution::SessionState,
@@ -539,6 +539,22 @@ fn deprecated_timestamp_precision(type_variation_reference: u32) -> Option<i32> 
     }
 }
 
+/// The precision of Substrait's deprecated `time` literals and types, which are always
+/// microseconds. PyArrow writes `time64("us")` as this type, and DataFusion only decodes
+/// `precision_time`.
+const DEPRECATED_TIME_PRECISION: i32 = 6;
+
+#[allow(deprecated)]
+fn normalize_deprecated_time_literal(lit: &mut Literal) {
+    if let Some(LiteralType::Time(value)) = lit.literal_type {
+        lit.literal_type = Some(LiteralType::PrecisionTime(PrecisionTime {
+            precision: DEPRECATED_TIME_PRECISION,
+            value,
+        }));
+        lit.type_variation_reference = TIME_64_TYPE_VARIATION_REF;
+    }
+}
+
 #[allow(deprecated)]
 fn normalize_deprecated_timestamp_literal(lit: &mut Literal) {
     let Some(precision) = deprecated_timestamp_precision(lit.type_variation_reference) else {
@@ -579,6 +595,13 @@ fn normalize_deprecated_timestamp_type(ty: &mut Type) {
                     nullability: ts.nullability,
                 }));
             }
+        }
+        Some(Kind::Time(time)) => {
+            ty.kind = Some(Kind::PrecisionTime(r#type::PrecisionTime {
+                precision: DEPRECATED_TIME_PRECISION,
+                type_variation_reference: TIME_64_TYPE_VARIATION_REF,
+                nullability: time.nullability,
+            }));
         }
         Some(Kind::List(list)) => {
             if let Some(element) = list.r#type.as_deref_mut() {
@@ -875,6 +898,7 @@ fn normalize_expr(
     {
         RexType::Literal(lit) => {
             normalize_deprecated_timestamp_literal(lit);
+            normalize_deprecated_time_literal(lit);
             resolve_acero_literal(lit, acero_types)?;
             validate_literal(lit)
         }
@@ -1359,11 +1383,65 @@ async fn decode_filter(
     };
     let mut expr = consumer.consume_expression(expr, &input_schema).await?;
     if consumer.is_acero {
+        reject_conditional_on_microsecond_time(&expr, &input_schema)?;
         expr = restore_arrow_in_list_nulls(expr)?;
     }
     // Type-check against the input, as `from_substrait_extended_expr` does.
     expr.to_field(&input_schema)?;
     Ok(expr)
+}
+
+/// Reject a PyArrow filter that has both a conditional and a `time64[us]` value.
+///
+/// PyArrow's `if_else` returns null when its condition is null, but `case_when` takes the else
+/// branch, as SQL does. PyArrow writes both as the same expression, so evaluating an `if_else`
+/// as `CASE` can select, or delete, rows that PyArrow leaves out. Such filters on the other
+/// types were already accepted.
+fn reject_conditional_on_microsecond_time(
+    filter: &Expr,
+    schema: &DFSchema,
+) -> datafusion_common::Result<()> {
+    if filter.exists(|expr| Ok(matches!(expr, Expr::Case(_))))?
+        && reads_microsecond_time(filter, schema)?
+    {
+        return not_impl_err!(
+            "PyArrow if_else and case_when filters with time64[us] values are not supported: \
+             PyArrow's Substrait serializer does not record which rows a null condition \
+             selects. Combine comparisons with &, | and is_null(), or use a SQL filter"
+        );
+    }
+    Ok(())
+}
+
+fn reads_microsecond_time(filter: &Expr, schema: &DFSchema) -> datafusion_common::Result<bool> {
+    let mut found = false;
+    filter.apply(|expr| {
+        if holds_microsecond_time(&expr.get_type(schema)?) {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        // Selecting a struct field does not read its siblings, so leave out the parent struct.
+        // A computed parent can read a time value itself, so it is still visited.
+        Ok(if stored_type(expr, schema.as_arrow()).is_some() {
+            TreeNodeRecursion::Jump
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+fn holds_microsecond_time(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Time64(TimeUnit::Microsecond) => true,
+        DataType::List(field) | DataType::Map(field, _) => {
+            holds_microsecond_time(field.data_type())
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| holds_microsecond_time(field.data_type())),
+        _ => false,
+    }
 }
 
 /// Whether PyArrow (Acero) produced the message.
@@ -2370,6 +2448,27 @@ mod tests {
         );
     }
 
+    /// PyArrow writes a `time64("us")` literal as the deprecated `time`, for which DataFusion has
+    /// no consumer branch.
+    #[tokio::test]
+    async fn test_deprecated_time_literal() {
+        const NOON: i64 = 43_200_000_000;
+
+        #[allow(deprecated)]
+        let expr = parse_unpruned_expr(RexType::Literal(Literal {
+            nullable: false,
+            type_variation_reference: 0,
+            literal_type: Some(LiteralType::Time(NOON)),
+        }))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            expr,
+            Expr::Literal(ScalarValue::Time64Microsecond(Some(NOON)), None)
+        );
+    }
+
     fn substrait_literal(literal_type: LiteralType) -> Literal {
         Literal {
             literal_type: Some(literal_type),
@@ -2531,7 +2630,8 @@ mod tests {
     }
 
     /// PyArrow before 16 declares `timestamp[us]` and `timestamp[us, UTC]` fields with the
-    /// deprecated types, so they must decode even when the filter ignores them.
+    /// deprecated types, and every version does so for `time64[us]`, so they must decode even
+    /// when the filter ignores them.
     #[rstest]
     #[case::timestamp(
         Kind::Timestamp(r#type::Timestamp {
@@ -2546,6 +2646,13 @@ mod tests {
             nullability: Nullability::Nullable as i32,
         }),
         ScalarValue::TimestampMicrosecond(Some(1), Some("UTC".into()))
+    )]
+    #[case::time(
+        Kind::Time(r#type::Time {
+            type_variation_reference: 0,
+            nullability: Nullability::Nullable as i32,
+        }),
+        ScalarValue::Time64Microsecond(Some(1))
     )]
     #[case::list_of_timestamp_tz(
         Kind::List(Box::new(r#type::List {
