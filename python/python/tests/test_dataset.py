@@ -15746,6 +15746,49 @@ def test_ignored_scalar_indices(tmp_path: Path):
         dataset.scanner(ignored_scalar_indices=[""])
 
 
+@pytest.mark.parametrize(
+    "bad_value",
+    ["a_zonemap", "", b"a_zonemap", bytearray(b"a_zonemap")],
+)
+def test_ignored_scalar_indices_rejects_bare_string_or_bytes(tmp_path: Path, bad_value):
+    dataset = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    dataset.create_scalar_index("a", "ZONEMAP", name="a_zonemap")
+    fragment = dataset.get_fragments()[0]
+
+    with pytest.raises(TypeError, match="ignored_scalar_indices"):
+        dataset.scanner(ignored_scalar_indices=bad_value)
+    with pytest.raises(TypeError, match="ignored_scalar_indices"):
+        dataset.to_table(ignored_scalar_indices=bad_value)
+    with pytest.raises(TypeError, match="ignored_scalar_indices"):
+        fragment.scanner(ignored_scalar_indices=bad_value)
+    with pytest.raises(TypeError, match="ignored_scalar_indices"):
+        fragment.to_table(ignored_scalar_indices=bad_value)
+    for default_opt in (bad_value, {"index_names": bad_value}):
+        view = lance.dataset(
+            tmp_path, default_scan_options={"ignored_scalar_indices": default_opt}
+        )
+        with pytest.raises(TypeError, match="ignored_scalar_indices"):
+            view.to_table(filter="a < 5")
+
+
+def test_fragment_ignored_scalar_indices_validation_and_iterables(tmp_path: Path):
+    dataset = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    dataset.create_scalar_index("a", "ZONEMAP", name="a_zonemap")
+    fragment = dataset.get_fragments()[0]
+
+    with pytest.raises(ValueError, match="must contain non-empty strings"):
+        fragment.scanner(ignored_scalar_indices=[""])
+
+    for names in (
+        ["a_zonemap"],
+        ("a_zonemap",),
+        (n for n in ["a_zonemap"]),
+        [],
+    ):
+        scanner = fragment.scanner(filter="a < 5", ignored_scalar_indices=names)
+        assert scanner.to_table().num_rows == 5
+
+
 def test_fast_search_scalar_index_skips_unindexed_fragments(tmp_path: Path):
     table = pa.table({"filter": range(100)})
     dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=100)

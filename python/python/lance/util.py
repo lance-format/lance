@@ -165,6 +165,19 @@ def _normalize_index_segment_ids(
     return segment_ids
 
 
+def _normalize_ignored_scalar_indices(index_names: Iterable[str]) -> List[str]:
+    """Validate and materialize a collection of scalar index names to ignore."""
+    if isinstance(index_names, (str, bytes, bytearray)):
+        raise TypeError(
+            "ignored_scalar_indices must be an iterable of str, "
+            f"not {type(index_names).__name__}"
+        )
+    names = list(index_names)
+    if any(not isinstance(name, str) or not name for name in names):
+        raise ValueError("ignored_scalar_indices must contain non-empty strings")
+    return names
+
+
 class KMeans:
     """KMean model for clustering.
 
