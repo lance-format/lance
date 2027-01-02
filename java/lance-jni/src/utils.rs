@@ -657,12 +657,17 @@ pub fn to_rust_map(env: &mut JNIEnv, jmap: &JMap) -> Result<HashMap<String, Stri
         let mut map = HashMap::new();
         let mut iter = jmap.iter(env)?;
 
-        while let Some((key, value)) = iter.next(env)? {
-            let key_jstring = env.auto_local(JString::from(key));
-            let value_jstring = env.auto_local(JString::from(value));
-            let key_string: String = env.get_string(&key_jstring)?.into();
-            let value_string: String = env.get_string(&value_jstring)?.into();
-            map.insert(key_string, value_string);
+        // get_string also creates local class references for its type checks.
+        // Release those along with the entry, key and value on every iteration.
+        while let Some((key, value)) = env.with_local_frame(16, |env| -> Result<_> {
+            let Some((key, value)) = iter.next(env)? else {
+                return Ok(None);
+            };
+            let key: String = env.get_string(&JString::from(key))?.into();
+            let value: String = env.get_string(&JString::from(value))?.into();
+            Ok(Some((key, value)))
+        })? {
+            map.insert(key, value);
         }
 
         Ok::<_, Error>(map)
