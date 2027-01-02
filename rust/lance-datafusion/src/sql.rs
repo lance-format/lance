@@ -6,7 +6,7 @@
 use std::any::TypeId;
 
 use datafusion::sql::sqlparser::{
-    ast::{Expr, SelectItem, SetExpr, Statement},
+    ast::Expr,
     dialect::{Dialect, GenericDialect},
     keywords::Keyword,
     parser::{Parser, ParserError},
@@ -83,50 +83,32 @@ impl Dialect for LanceDialect {
 /// The filter must be exactly one expression, optionally ended by `;`: trailing
 /// clauses such as `LIMIT 1` are rejected rather than ignored.
 pub(crate) fn parse_sql_filter(filter: &str) -> Result<Expr> {
+    parse_one_expression(filter, "Error parsing filter")
+}
+
+/// Parse a SQL value expression, such as a projection or an update assignment.
+///
+/// Like a filter, it must be exactly one expression, optionally ended by `;`. A
+/// trailing `WHERE id = 1` would otherwise be dropped and the expression applied
+/// to every row.
+pub(crate) fn parse_sql_expr(expr: &str) -> Result<Expr> {
+    parse_one_expression(expr, "Expression is not valid")
+}
+
+fn parse_one_expression(sql: &str, error_prefix: &str) -> Result<Expr> {
     let dialect = LanceDialect::new();
-    let mut parser = Parser::new(&dialect).with_tokens(tokenize(&dialect, filter)?);
+    let mut parser = Parser::new(&dialect).with_tokens(tokenize(&dialect, sql)?);
     let expr = parser
         .parse_expr()
-        .map_err(|e| Error::invalid_input(format!("Error parsing filter: {filter} ({e})")))?;
+        .map_err(|e| Error::invalid_input(format!("{error_prefix}: {sql} ({e})")))?;
     while parser.consume_token(&Token::SemiColon) {}
     let trailing = parser.next_token().token;
     if trailing != Token::EOF {
         return Err(Error::invalid_input(format!(
-            "Error parsing filter: {filter} (expected one expression, found {trailing} after it)"
+            "{error_prefix}: {sql} (expected one expression, found {trailing} after it)"
         )));
     }
     Ok(expr)
-}
-
-/// Parse a SQL expression to Expression. This is more lenient than parse_sql_filter
-/// as it can be used for projection expressions as well.
-pub(crate) fn parse_sql_expr(expr: &str) -> Result<Expr> {
-    let sql = format!("SELECT {expr} FROM t");
-    let statement = parse_statement(&sql)?;
-
-    if let Statement::Query(query) = statement
-        && let SetExpr::Select(select) = *query.body
-    {
-        let mut projection = select.projection.into_iter();
-        // Exactly one unnamed expression: a comma-separated list must not be
-        // silently truncated to its first item.
-        if let Some(SelectItem::UnnamedExpr(expr)) = projection.next()
-            && projection.next().is_none()
-        {
-            return Ok(expr);
-        }
-    }
-    Err(Error::invalid_input(format!(
-        "Expression is not valid: {expr}"
-    )))
-}
-
-fn parse_statement(statement: &str) -> Result<Statement> {
-    let dialect = LanceDialect::new();
-    Parser::new(&dialect)
-        .with_tokens(tokenize(&dialect, statement)?)
-        .parse_statement()
-        .map_err(|e| Error::invalid_input(format!("Error parsing statement: {statement} ({e})")))
 }
 
 fn tokenize(dialect: &LanceDialect, sql: &str) -> Result<Vec<Token>> {
@@ -194,6 +176,36 @@ mod tests {
                 && message.contains(&format!("filter: {filter} ("))
                 && message.contains(found),
             "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::where_clause("a + 1 WHERE b = 2", "found WHERE after it")]
+    #[case::limit("a + 1 LIMIT 1", "found LIMIT after it")]
+    #[case::order_by("a + 1 ORDER BY b", "found ORDER after it")]
+    #[case::from("a + 1 FROM t WHERE b = 2", "found FROM after it")]
+    #[case::second_expression("a + 1, b", "found , after it")]
+    #[case::second_statement("a + 1; b", "found b after it")]
+    #[case::alias("a + 1 AS b", "found AS after it")]
+    #[case::distinct("DISTINCT a", "found a after it")]
+    fn test_expr_must_be_one_expression(#[case] sql: &str, #[case] found: &str) {
+        let err = parse_sql_expr(sql).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            matches!(err, Error::InvalidInput { .. })
+                && message.contains(&format!("Expression is not valid: {sql} ("))
+                && message.contains(found),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::semicolon("a + 1;")]
+    #[case::comment("a + 1 -- next")]
+    fn test_expr_may_end_with_semicolon_or_comment(#[case] sql: &str) {
+        assert_eq!(
+            parse_sql_expr(sql).unwrap(),
+            parse_sql_expr("a + 1").unwrap()
         );
     }
 
