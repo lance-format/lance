@@ -365,8 +365,10 @@ A `CompactMetadata` records one or both of these steps:
   L0 entry.
 - **`merge`**: rewrites L1 runs, L2, or both. It can combine L1 runs with each
   other or into L2, combine small L2 packs, or move inline L2 records into packs.
-  `[min_seq, max_seq]` covers the L1 runs it reads, and both are `0` when it
-  reads none. Folding a key range into L2 must include every older change to that
+  When it changes the L2 packs, it splits any fragment partition it keeps that
+  would cross a new pack boundary. `[min_seq, max_seq]` covers the L1 runs it
+  reads, including any it only reads to split, and both are `0` when it reads
+  none. Folding a key range into L2 must include every older change to that
   range. `materialized_seq`, the live fragment IDs, L0, and the changes in newer
   L1 runs stay the same.
 
