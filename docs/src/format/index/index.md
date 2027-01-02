@@ -435,8 +435,16 @@ the minor versions of the segments it writes, as any commit to a table with the 
 
 ## Handling deleted and invalidated rows
 
-Since index segments are immutable, they may contain references to rows that have been deleted
-or updated. These should be filtered out during query execution.
+A secondary index segment may return a match only for a row that is live in the
+selected snapshot and covered by that segment. Checking only the union of the
+segments' fragment bitmaps can admit
+[stale entries after an update](../table/row_id_lineage.md#fragment-bitmaps-for-index-masking).
+
+Determine coverage from the segment's own `fragment_bitmap`. For stored row
+addresses, apply any [local fragment aliases](#local-fragment-aliases) before
+[remapping after compaction](#compaction-and-remapping). For a stored stable
+row ID, the fragment containing its live address in the snapshot must be in
+the segment's bitmap.
 
 <figure markdown="span">
   ![](./indices-fragment handling.drawio.svg)
@@ -455,7 +463,7 @@ There are four situations to consider:
    Any row addresses from this fragment should be filtered out.
 3. **A fragment has had one of the index's columns updated in place.** This cannot be detected
    just by examining metadata. To prevent reading invalid data, the engine should filter out any
-   row addresses that are not in the index's current `fragment_bitmap`.
+   row addresses outside the segment's current coverage.
    The column need not be one the index is keyed on: every column in the union of `fields` and
    `covering_fields` counts. A carried column can be updated while the keyed column is untouched,
    and a segment left covering that fragment would answer from an obsolete carried value.
