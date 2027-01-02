@@ -199,12 +199,13 @@ class BlobArray(pa.ExtensionArray):
 
     @classmethod
     def from_pylist(cls, values: list[Any]) -> "BlobArray":
-        data_values: list[Optional[bytes]] = []
+        data_values: list[bytes | memoryview | None] = []
         uri_values: list[Optional[str]] = []
         position_values: list[Optional[int]] = []
         size_values: list[Optional[int]] = []
         null_mask: list[bool] = []
 
+        bytes_like = (bytes, bytearray, memoryview)
         for v in values:
             if v is None:
                 data_values.append(None)
@@ -232,10 +233,20 @@ class BlobArray(pa.ExtensionArray):
                 null_mask.append(False)
                 continue
 
-            if isinstance(v, (bytes, bytearray, memoryview)) or (
-                isinstance(v, pa.Buffer) and v.is_cpu
-            ):
-                data_values.append(bytes(v))
+            if isinstance(v, bytes_like) or (isinstance(v, pa.Buffer) and v.is_cpu):
+                # A list already keeps the backing bytes alive. Give Arrow its
+                # own view instead of staging another copy of each large blob.
+                # Small payloads cost less to copy than to wrap in views.
+                if (
+                    type(v) is memoryview
+                    and v.nbytes >= 4096
+                    and v.c_contiguous
+                    and type(v.obj) is bytes
+                    and type(values) is list
+                ):
+                    data_values.append(memoryview(v))
+                else:
+                    data_values.append(bytes(v))
                 uri_values.append(None)
                 position_values.append(None)
                 size_values.append(None)
