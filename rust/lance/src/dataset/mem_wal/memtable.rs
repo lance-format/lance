@@ -310,7 +310,7 @@ impl MemTable {
     pub(crate) fn with_capacity_at_read_only(
         schema: Arc<ArrowSchema>,
         generation: u64,
-        pk_field_ids: Vec<i32>,
+        pk_field_ids: Vec<FieldId>,
         cache_config: CacheConfig,
         batch_capacity: usize,
         global_offset: usize,

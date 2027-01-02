@@ -18,6 +18,7 @@ use lance::index::{
     index_details_have_reader, index_type_is_known, is_definition_only_segment,
     segment_has_vector_details, segment_may_be_vector,
 };
+use lance_core::FieldId;
 use lance_index::INDEX_FILE_NAME;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression};
@@ -45,7 +46,7 @@ fn sample_segment(
     IndexMetadata {
         uuid: Uuid::new_v4(),
         name: name.to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: fragments,

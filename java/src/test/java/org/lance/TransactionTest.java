@@ -683,7 +683,8 @@ public class TransactionTest {
                   .readVersion(dataset.version())
                   .operation(
                       Update.builder()
-                          .insertedRowsFilter(KeyExistenceFilter.exact(filterFields, new long[] {42}))
+                          .insertedRowsFilter(
+                              KeyExistenceFilter.exact(filterFields, new long[] {42}))
                           .fieldsModified(modified)
                           .fieldsForPreservingFragBitmap(preserved)
                           .updateMode(Optional.of(Update.UpdateMode.RewriteRows))
@@ -692,7 +693,8 @@ public class TransactionTest {
           Dataset committed = new CommitBuilder(dataset).execute(update);
           Transaction read = committed.readTransaction().orElseThrow()) {
         Update operation = assertInstanceOf(Update.class, read.operation());
-        assertArrayEquals(filterFields, operation.getInsertedRowsFilter().orElseThrow().getFieldIds());
+        assertArrayEquals(
+            filterFields, operation.getInsertedRowsFilter().orElseThrow().getFieldIds());
         assertArrayEquals(modified, operation.fieldsModified());
         assertArrayEquals(preserved, operation.fieldsForPreservingFragBitmap());
       }

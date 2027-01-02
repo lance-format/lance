@@ -12,6 +12,7 @@ use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use lance::dataset::WriteParams;
 use lance::io::exec::fts::{FtsCursorHeap, fts_segments_are_address_domain};
 use lance::{Dataset, Error};
+use lance_core::FieldId;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::inverted::document_tokenizer::DocType;
 use lance_index::scalar::inverted::query::{FtsSearchAfter, FtsSearchParams, Tokens};
@@ -30,7 +31,7 @@ fn inverted_segment(name: &str, index_version: i32) -> IndexMetadata {
     IndexMetadata {
         uuid: Uuid::new_v4(),
         name: name.to_owned(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,

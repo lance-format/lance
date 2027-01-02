@@ -1460,7 +1460,7 @@ async fn test_overlay_staleness_prevents_false_prune() {
     data_file.fields = writer
         .field_id_to_column_indices()
         .iter()
-        .map(|(fid, _)| *fid as i32)
+        .map(|(fid, _)| *fid)
         .collect::<Vec<_>>()
         .into();
     data_file.column_indices = writer

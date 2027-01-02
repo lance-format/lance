@@ -5501,7 +5501,7 @@ mod tests {
         // and adds id=6 with zero-norm + valid [0.6, 0.8] (Cosine to [1,0]=0.4, to [0,1]=0.2 -> sum 0.6).
         let batch_store = Arc::new(BatchStore::with_capacity(8));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let mem_batch = make_mv_batch(&[
             (1, &[[-1.0, 0.0]], true),
             (6, &[[0.0, 0.0], [0.6, 0.8]], true),

@@ -5328,6 +5328,7 @@ mod tests {
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         use datafusion::physical_plan::{ColumnarValue, ExecutionPlan, collect};
         use futures::StreamExt;
+        use lance_core::FieldId;
 
         use crate::dataset::mem_wal::index::{
             FlushContext, FlushOutcome, MemIndex, MemMatches, MemQuery, MemSearchResult,
@@ -6795,7 +6796,10 @@ mod tests {
 
             // Composite PK BTree index triggers Newest::Seek when scoring with a filter.
             let mut idx_store = IndexStore::new();
-            idx_store.enable_pk_index(&[("pk1".to_string(), 0), ("pk2".to_string(), 1)]);
+            idx_store.enable_pk_index(&[
+                ("pk1".to_string(), FieldId::from(0)),
+                ("pk2".to_string(), FieldId::from(1)),
+            ]);
             idx_store.insert(&b0, 0).unwrap();
             idx_store.insert(&b1, 1).unwrap();
             assert!(idx_store.pk_has_overrides());

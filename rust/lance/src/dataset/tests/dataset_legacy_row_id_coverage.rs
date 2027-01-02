@@ -1023,7 +1023,7 @@ async fn test_optimize_indices_plan_and_execute_with_unindexed_and_healthy_contr
         overlay_ds,
         "ov1",
         0,
-        &[k_field_id],
+        &[k_field_id.get()],
         OverlayCoverage::Shared(Arc::new(RoaringBitmap::from_iter([0u32]))),
         vec![Arc::new(Int32Array::from(vec![777])) as ArrayRef],
     )
@@ -2911,7 +2911,7 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             ds,
             "live_ov_rerank_text",
             0,
-            &[text_field_id],
+            &[text_field_id.get()],
             OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
             vec![Arc::new(StringArray::from(vec!["beta delta"])) as ArrayRef],
         )
@@ -2977,7 +2977,7 @@ async fn test_legacy_v0_live_data_overlay_vs_prior_corruption() {
         dataset,
         "live_ov_k",
         0,
-        &[k_field_id],
+        &[k_field_id.get()],
         OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
         vec![Arc::new(Int32Array::from(vec![555])) as ArrayRef],
     )
@@ -3034,7 +3034,7 @@ async fn test_legacy_v0_live_data_overlay_vs_prior_corruption() {
         corrupted,
         "ov_after_corrupt",
         moved_frag as u64,
-        &[g_field_id],
+        &[g_field_id.get()],
         OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
         vec![Arc::new(Int32Array::from(vec![99])) as ArrayRef],
     )
@@ -4871,7 +4871,7 @@ async fn test_legacy_fts_pruned_history_unrelated_update_predecessor_proof_and_n
             ov_ds,
             "text_overlay",
             0,
-            &[text_field_id],
+            &[text_field_id.get()],
             OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
             vec![Arc::new(StringArray::from(vec!["Overlaid"])) as ArrayRef],
         )
