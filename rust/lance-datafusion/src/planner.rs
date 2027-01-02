@@ -1431,12 +1431,18 @@ impl Planner {
                                 None => Expr::Literal(ScalarValue::Int64(Some(1)), None),
                             }),
                         },
-                        _ => {
-                            // Handle other cases like JSON access
-                            // Note: JSON access is not supported in lance
-                            return Err(Error::invalid_input(
-                                "Only dot notation, index access, or array slicing is supported for field access",
-                            ));
+                        AccessExpr::Dot(other) => {
+                            // A `.foo` segment that isn't a plain identifier here
+                            // almost always means `foo` collides with a SQL
+                            // keyword (`user`, `true`, `interval`, ...) and was
+                            // parsed as a function call or literal instead of a
+                            // field name. Name the segment and point at the fix,
+                            // rather than failing with a field-access error
+                            // about SQL the user never wrote.
+                            let segment = other.to_string();
+                            return Err(Error::invalid_input(format!(
+                                "Field name `{segment}` collides with a SQL keyword here and did not parse as a field access. Wrap it in backticks (`{segment}`) in the filter to use it as a field name."
+                            )));
                         }
                     };
 
@@ -3128,6 +3134,50 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(planner.parse_expr("coalesce(s, 'x')").is_ok());
+    }
+
+    #[rstest]
+    #[case::keyword_function("user")]
+    #[case::keyword_literal("true")]
+    fn test_parse_filter_nested_path_keyword_collision_names_backtick_fix(#[case] keyword: &str) {
+        // A path segment matching a SQL keyword (`user`, a niladic function
+        // name; `true`, a literal) doesn't parse as a plain identifier, so it
+        // used to fail with a generic field-access error that didn't mention
+        // the offending segment or how to fix it. See #14004: the backtick
+        // workaround (`` payload.`user`.id ``) already works; this only
+        // improves the unquoted error.
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Struct(Fields::from(vec![Field::new(
+                keyword,
+                DataType::Struct(Fields::from(vec![Field::new("id", DataType::Int64, false)])),
+                true,
+            )])),
+            true,
+        )]));
+        let planner = Planner::new(schema);
+
+        let unquoted_err = planner
+            .parse_filter(&format!("payload.{keyword}.id = 7"))
+            .unwrap_err();
+        assert!(
+            matches!(unquoted_err, Error::InvalidInput { .. }),
+            "expected InvalidInput for {keyword}, got {unquoted_err:?}"
+        );
+        let message = unquoted_err.to_string();
+        assert!(
+            message.contains(&format!("`{keyword}`")) && message.contains("backticks"),
+            "unexpected error for {keyword}: {message}"
+        );
+
+        // The backtick-quoted spelling the error points to must actually work.
+        let quoted_expr = planner
+            .parse_filter(&format!("payload.`{keyword}`.id = 7"))
+            .unwrap();
+        assert_eq!(
+            quoted_expr,
+            col("payload").field(keyword).field("id").eq(lit(7_i64))
+        );
     }
 
     #[test]
