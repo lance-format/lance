@@ -2149,6 +2149,19 @@ impl LanceNamespace for DirectoryNamespace {
 
         // A branch forks from an existing version, so only a merge on main creates the table.
         if branch.is_none() && !table_has_manifests {
+            let schema = lance_core::datatypes::Schema::try_from(reader.schema().as_ref())?;
+            for column in on {
+                if !schema.fields.iter().any(|field| field.name == *column)
+                    && schema.resolve_case_insensitive(column).is_none()
+                {
+                    return Err(NamespaceError::InvalidInput {
+                        message: format!(
+                            "Merge insert key column '{column}' does not exist in schema"
+                        ),
+                    }
+                    .into());
+                }
+            }
             let dataset = self
                 .write_reader_to_table(&table_uri, None, reader, WriteMode::Create, None)
                 .await?;
