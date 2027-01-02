@@ -315,6 +315,7 @@ pub async fn load_precomputed_partitions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector::ivf::shuffler::PartitionMap;
     use arrow_array::RecordBatch;
     use arrow_array::{Float32Array, Int64Array, UInt32Array, UInt64Array};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
@@ -455,6 +456,29 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    fn partition_row_id(fragment: u32, offset: u32) -> u64 {
+        ((fragment as u64) << 32) | u64::from(offset)
+    }
+
+    #[tokio::test]
+    async fn test_load_precomputed_partition_map_merges_batches_and_fragments() {
+        let map = PartitionMap::from_stream(stream_of(vec![
+            good_batch(
+                vec![partition_row_id(0, 7), partition_row_id(0, 9)],
+                vec![1, 2],
+            ),
+            good_batch(vec![partition_row_id(1, 4)], vec![3]),
+        ]))
+        .await
+        .unwrap();
+
+        assert_eq!(map.get(partition_row_id(0, 7)), Some(1));
+        assert_eq!(map.get(partition_row_id(0, 8)), None);
+        assert_eq!(map.get(partition_row_id(0, 9)), Some(2));
+        assert_eq!(map.get(partition_row_id(1, 4)), Some(3));
+        assert_eq!(map.get(partition_row_id(2, 0)), None);
     }
 
     #[tokio::test]

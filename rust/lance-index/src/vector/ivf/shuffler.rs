@@ -29,6 +29,7 @@ use futures::stream::repeat_with;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream};
 use lance_arrow::RecordBatchExt;
 use lance_core::cache::LanceCache;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::futures::StreamOnDropExt;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ID, Result, datatypes::Schema};
@@ -223,6 +224,303 @@ impl PartitionListBuilder {
     }
 }
 
+/// A precomputed row-id to IVF partition lookup.
+///
+/// Row ids are logical, `(fragment_id << 32) | row_offset`, so [`PartitionMap`]
+/// can index most of them directly and answer a lookup without hashing. This
+/// matters for index builds that supply precomputed partitions for a very large
+/// table, where the lookup runs once per row.
+pub trait PartitionLookup: Clone + Send + Sync + 'static {
+    /// Whether the lookup contains no partitions at all.
+    fn is_empty(&self) -> bool;
+
+    /// Return the partition for `row_id`, or `None` when it has none.
+    fn get(&self, row_id: u64) -> Option<u32>;
+}
+
+impl PartitionLookup for HashMap<u64, u32> {
+    fn is_empty(&self) -> bool {
+        Self::is_empty(self)
+    }
+
+    fn get(&self, row_id: u64) -> Option<u32> {
+        Self::get(self, &row_id).copied()
+    }
+}
+
+/// Row offsets up to this many rows past the last recorded one stay dense.
+///
+/// A fragment starts with no rows, so this slack is what lets the first offsets
+/// of an ordinary fragment index directly.
+const MAX_DENSE_GAP: usize = 1024;
+
+/// A dense fragment may span at most this many offsets per assigned row.
+///
+/// The dense layout costs one `u32` per offset of the span, while the sparse one
+/// costs a `HashMap` entry per assigned row, so a factor of two keeps the span
+/// cheaper than the map it would replace.
+///
+/// Basing the limit on assigned rows rather than on the span already allocated is
+/// what stops regularly spaced row ids from staying dense: with the span as the
+/// base, every accepted gap raised the next limit, and seven assignments could
+/// ask for a gigabyte (see `test_partition_map_switches_to_sparse_for_sparse_ids`).
+const DENSE_SPAN_PER_ROW: usize = 2;
+
+/// The rows of one fragment, indexed by row offset.
+#[derive(Debug, Clone, Default)]
+struct DenseRows {
+    /// One entry per row offset, `u32::MAX` for offsets without a partition.
+    rows: Vec<u32>,
+    /// Offsets in `rows` that hold a partition. Re-inserting an offset does not
+    /// count twice, so duplicates cannot raise the span limit.
+    assigned: usize,
+}
+
+impl DenseRows {
+    /// Insert one offset, returning a sparse map when the span would outgrow the
+    /// rows it holds.
+    ///
+    /// The decision is made before the resize: `Vec::resize` allocates the whole
+    /// span, which is unbounded for a logical row id.
+    fn insert(&mut self, offset: u32, partition: u32) -> Option<HashMap<u32, u32>> {
+        let index = offset as usize;
+        if let Some(slot) = self.rows.get_mut(index) {
+            if *slot == u32::MAX {
+                self.assigned += 1;
+            }
+            *slot = partition;
+            return None;
+        }
+
+        let span_limit = self
+            .assigned
+            .saturating_mul(DENSE_SPAN_PER_ROW)
+            .saturating_add(MAX_DENSE_GAP);
+        if index >= span_limit {
+            let mut entries: HashMap<u32, u32> = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, value)| {
+                    (*value != u32::MAX).then_some((offset as u32, *value))
+                })
+                .collect();
+            entries.insert(offset, partition);
+            return Some(entries);
+        }
+
+        self.rows.resize(index + 1, u32::MAX);
+        self.rows[index] = partition;
+        self.assigned += 1;
+        None
+    }
+
+    #[inline]
+    fn get(&self, offset: u32) -> Option<u32> {
+        let partition = *self.rows.get(offset as usize)?;
+        (partition != u32::MAX).then_some(partition)
+    }
+}
+
+/// The partitions recorded for the rows of one fragment.
+#[derive(Debug, Clone)]
+enum FragmentRows {
+    /// One entry per row offset up to the highest assigned one.
+    Dense(DenseRows),
+    /// Only the offsets that have a partition. Used once the offsets are too
+    /// sparse to index directly, see [`DENSE_SPAN_PER_ROW`].
+    Sparse(HashMap<u32, u32>),
+}
+
+impl Default for FragmentRows {
+    fn default() -> Self {
+        Self::Dense(DenseRows::default())
+    }
+}
+
+impl FragmentRows {
+    fn insert(&mut self, offset: u32, partition: u32) {
+        match self {
+            Self::Sparse(entries) => {
+                entries.insert(offset, partition);
+            }
+            Self::Dense(dense) => {
+                if let Some(entries) = dense.insert(offset, partition) {
+                    *self = Self::Sparse(entries);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, offset: u32) -> Option<u32> {
+        match self {
+            Self::Dense(dense) => dense.get(offset),
+            Self::Sparse(entries) => entries.get(&offset).copied(),
+        }
+    }
+}
+
+/// Fragment ids up to this value get a slot in the direct index.
+///
+/// Fragment ids are dense from 0, so one `Vec` per id is a small fixed cost. A
+/// partition file that names a much higher fragment is not from
+/// `compute_partitions`, or is corrupt; those fragments go to `overflow` so that
+/// a stray id cannot allocate one slot per id of its value.
+const MAX_DIRECT_FRAGMENT: u32 = 1 << 20;
+
+/// A row-id to IVF partition map, dense for compact row ids.
+///
+/// Row ids encode a physical address, `(fragment_id << 32) | row_offset`, so a
+/// fragment is indexed directly: one `u32` per row plus one `Vec` per fragment,
+/// 4 bytes per row instead of a `HashMap` entry per row. `u32::MAX` marks a row
+/// without a precomputed partition.
+///
+/// Both parts of the id can be sparse in practice, and either one indexing its
+/// span would allocate far more than the rows it describes:
+///
+/// - A fragment whose offsets are too spread out keeps only the offsets it has,
+///   in a `HashMap`. The dense span may be at most `DENSE_SPAN_PER_ROW` offsets
+///   per assigned row plus a fixed slack, measured on assigned offsets rather
+///   than on the span already allocated.
+/// - A fragment id past `MAX_DIRECT_FRAGMENT` (2^20) is keyed in `overflow`
+///   instead of growing `fragments`.
+///
+/// The direct layout stays the common case, and every layout answers a lookup in
+/// constant time.
+#[derive(Debug, Clone, Default)]
+pub struct PartitionMap {
+    /// The rows of each fragment, indexed by fragment id.
+    fragments: Vec<FragmentRows>,
+    /// The rows of fragments whose id is too high to index directly.
+    overflow: HashMap<u32, FragmentRows>,
+}
+
+impl PartitionMap {
+    /// Create an empty map.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert one `row_id -> partition` pair.
+    ///
+    /// `partition` must not be `u32::MAX`. That value is reserved as the "no
+    /// partition" marker, so such a row would read back as missing.
+    pub fn insert(&mut self, row_id: u64, partition: u32) {
+        debug_assert_ne!(
+            partition,
+            u32::MAX,
+            "u32::MAX is reserved as the 'no partition' marker"
+        );
+        let address = RowAddress::from(row_id);
+        let offset = address.row_offset();
+        self.rows_mut(address.fragment_id())
+            .insert(offset, partition);
+    }
+
+    fn rows_mut(&mut self, fragment: u32) -> &mut FragmentRows {
+        if fragment < MAX_DIRECT_FRAGMENT {
+            let index = fragment as usize;
+            if self.fragments.len() <= index {
+                self.fragments.resize_with(index + 1, FragmentRows::default);
+            }
+            &mut self.fragments[index]
+        } else {
+            self.overflow.entry(fragment).or_default()
+        }
+    }
+
+    /// Return the partition for `row_id`, or `None` when it has none.
+    #[inline]
+    pub fn get(&self, row_id: u64) -> Option<u32> {
+        let address = RowAddress::from(row_id);
+        let fragment = address.fragment_id();
+        let rows = if fragment < MAX_DIRECT_FRAGMENT {
+            self.fragments.get(fragment as usize)?
+        } else {
+            self.overflow.get(&fragment)?
+        };
+        rows.get(address.row_offset())
+    }
+
+    /// Whether the map contains no partitions at all.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.fragments.is_empty() && self.overflow.is_empty()
+    }
+
+    /// Append every `(row_id, partition)` pair from one partitions-file batch.
+    ///
+    /// The partitions file calls the column `row_id`; this is distinct from the
+    /// dataset's `_rowid` column, which is why [`ROW_ID`] is not used here.
+    pub fn extend_from_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        let row_ids = batch
+            .column_by_name("row_id")
+            .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "malformed precomputed partitions file: expected a UInt64 'row_id' column, \
+                     got schema {}",
+                    batch.schema()
+                ))
+            })?;
+        let partitions = batch
+            .column_by_name("partition")
+            .and_then(|column| column.as_primitive_opt::<UInt32Type>())
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "malformed precomputed partitions file: expected a UInt32 'partition' column, \
+                     got schema {}",
+                    batch.schema()
+                ))
+            })?;
+        // Both columns are read through their values buffers, which ignore
+        // validity, so a null would become whatever the buffer happens to hold.
+        // Reject nulls rather than assign a row to an arbitrary partition.
+        if row_ids.null_count() > 0 || partitions.null_count() > 0 {
+            return Err(Error::invalid_input(format!(
+                "malformed precomputed partitions file: nulls are not allowed \
+                 ('row_id' has {}, 'partition' has {})",
+                row_ids.null_count(),
+                partitions.null_count()
+            )));
+        }
+        for (row_id, partition) in row_ids.values().iter().zip(partitions.values().iter()) {
+            // `u32::MAX` is the marker for "no partition" inside the map, so a
+            // row that carries it would be dropped by the shuffle as missing and
+            // silently shrink the index. Reject it where the file is read.
+            if *partition == u32::MAX {
+                return Err(Error::invalid_input(format!(
+                    "malformed precomputed partitions file: partition {partition} for \
+                     row_id {row_id} is the reserved 'no partition' marker"
+                )));
+            }
+            self.insert(*row_id, *partition);
+        }
+        Ok(())
+    }
+
+    /// Build a map from a stream of `(row_id, partition)` record batches.
+    pub async fn from_stream(stream: impl RecordBatchStream + Unpin + 'static) -> Result<Self> {
+        let mut map = Self::new();
+        let mut stream = stream;
+        while let Some(batch) = stream.try_next().await? {
+            map.extend_from_batch(&batch)?;
+        }
+        Ok(map)
+    }
+}
+
+impl PartitionLookup for PartitionMap {
+    fn is_empty(&self) -> bool {
+        Self::is_empty(self)
+    }
+
+    fn get(&self, row_id: u64) -> Option<u32> {
+        Self::get(self, row_id)
+    }
+}
+
 /// Disk-based shuffle for a stream of [RecordBatch] into each IVF partition.
 /// Sub-quantizer will be applied if provided.
 ///
@@ -241,11 +539,59 @@ impl PartitionListBuilder {
 ///   is sorted within the stream. Consumer of these streams is expected to merge
 ///   the streams into a single stream by k-list merge algo.
 ///
+/// This keeps the original `HashMap` lookup for compatibility. New callers
+/// should prefer [`shuffle_dataset_with_partition_map`].
 #[allow(clippy::too_many_arguments)]
 pub async fn shuffle_dataset(
     data: impl RecordBatchStream + Unpin + 'static,
     ivf: Arc<IvfTransformer>,
     precomputed_partitions: Option<HashMap<u64, u32>>,
+    num_partitions: u32,
+    shuffle_partition_batches: usize,
+    shuffle_partition_concurrency: usize,
+    precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
+) -> Result<Vec<impl Stream<Item = Result<RecordBatch>>>> {
+    shuffle_dataset_impl(
+        data,
+        ivf,
+        precomputed_partitions,
+        num_partitions,
+        shuffle_partition_batches,
+        shuffle_partition_concurrency,
+        precomputed_shuffle_buffers,
+    )
+    .await
+}
+
+/// Same as [`shuffle_dataset`], but uses a [`PartitionMap`] for the precomputed
+/// row-id to partition lookup.
+#[allow(clippy::too_many_arguments)]
+pub async fn shuffle_dataset_with_partition_map(
+    data: impl RecordBatchStream + Unpin + 'static,
+    ivf: Arc<IvfTransformer>,
+    precomputed_partitions: Option<PartitionMap>,
+    num_partitions: u32,
+    shuffle_partition_batches: usize,
+    shuffle_partition_concurrency: usize,
+    precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
+) -> Result<Vec<impl Stream<Item = Result<RecordBatch>>>> {
+    shuffle_dataset_impl(
+        data,
+        ivf,
+        precomputed_partitions,
+        num_partitions,
+        shuffle_partition_batches,
+        shuffle_partition_concurrency,
+        precomputed_shuffle_buffers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn shuffle_dataset_impl<P: PartitionLookup>(
+    data: impl RecordBatchStream + Unpin + 'static,
+    ivf: Arc<IvfTransformer>,
+    precomputed_partitions: Option<P>,
     num_partitions: u32,
     shuffle_partition_batches: usize,
     shuffle_partition_concurrency: usize,
@@ -272,15 +618,14 @@ pub async fn shuffle_dataset(
             .map(move |(b, ivf)| {
                 // If precomputed_partitions map is provided, use it
                 // for fast partitions.
-                let partition_map = precomputed_partitions
-                    .as_ref()
-                    .cloned()
-                    .unwrap_or(Arc::new(HashMap::new()));
+                let partition_map = precomputed_partitions.clone();
 
                 lance_core::utils::tokio::spawn(async move {
                     let mut batch = b?;
 
-                    if !partition_map.is_empty() {
+                    if let Some(partition_map) = partition_map.as_ref()
+                        && !partition_map.is_empty()
+                    {
                         let row_ids = batch
                             .column_by_name(ROW_ID)
                             .ok_or(Error::index("column does not exist".to_string()))?;
@@ -289,7 +634,7 @@ pub async fn shuffle_dataset(
                                 .as_primitive::<UInt64Type>()
                                 .values()
                                 .iter()
-                                .map(|row_id| partition_map.get(row_id).copied()),
+                                .map(|row_id| partition_map.get(*row_id)),
                         );
                         let part_ids = UInt32Array::from(part_ids);
                         batch = batch
@@ -1772,5 +2117,308 @@ mod test {
         let expected_batches = file_specs.len() * PARTITIONS_PER_FILE as usize;
         assert_eq!(total_batches, expected_batches);
         assert_eq!(total_rows, expected_batches * ROWS_PER_PARTITION);
+    }
+
+    fn partition_row_id(fragment: u32, offset: u32) -> u64 {
+        ((fragment as u64) << 32) | u64::from(offset)
+    }
+
+    fn partition_batch(row_ids: Vec<u64>, partitions: Vec<u32>) -> RecordBatch {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("row_id", DataType::UInt64, false),
+            arrow_schema::Field::new("partition", DataType::UInt32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from(row_ids)),
+                Arc::new(UInt32Array::from(partitions)),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_partition_map_insert_and_get() {
+        let mut map = PartitionMap::new();
+        assert!(map.is_empty());
+
+        map.insert(partition_row_id(0, 0), 1);
+        map.insert(partition_row_id(0, 2), 3);
+        map.insert(partition_row_id(2, 1), 5);
+
+        assert!(!map.is_empty());
+        assert_eq!(map.get(partition_row_id(0, 0)), Some(1));
+        assert_eq!(map.get(partition_row_id(0, 1)), None);
+        assert_eq!(map.get(partition_row_id(0, 2)), Some(3));
+        assert_eq!(map.get(partition_row_id(1, 0)), None);
+        assert_eq!(map.get(partition_row_id(2, 1)), Some(5));
+        assert_eq!(map.get(partition_row_id(3, 0)), None);
+    }
+
+    /// `PartitionMap` must answer exactly what the `HashMap` lookup it replaced
+    /// answered, in both layouts.
+    #[rstest::rstest]
+    #[case::dense(vec![0, 1, 3, 7])]
+    #[case::sparse(vec![0, 3, 7, 1_000_000])]
+    fn test_partition_map_matches_hashmap(#[case] offsets: Vec<u32>) {
+        let mut dense = PartitionMap::new();
+        let mut sparse = HashMap::new();
+        for fragment in 0..4 {
+            for &offset in &offsets {
+                let row_id = partition_row_id(fragment, offset);
+                let partition = offset % 16;
+                dense.insert(row_id, partition);
+                sparse.insert(row_id, partition);
+            }
+        }
+
+        let mut probes: Vec<u32> = offsets
+            .iter()
+            .flat_map(|offset| [offset.saturating_sub(1), *offset, offset + 1])
+            .collect();
+        probes.sort_unstable();
+        probes.dedup();
+
+        for fragment in 0..5 {
+            for &offset in &probes {
+                let row_id = partition_row_id(fragment, offset);
+                assert_eq!(
+                    dense.get(row_id),
+                    sparse.get(&row_id).copied(),
+                    "mismatch at fragment={fragment} offset={offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_partition_map_keeps_dense_for_compact_offsets() {
+        let mut map = PartitionMap::new();
+        for offset in 0..(MAX_DENSE_GAP as u32 * 2) {
+            map.insert(partition_row_id(0, offset), offset % 7);
+        }
+
+        assert!(matches!(map.fragments[0], FragmentRows::Dense(_)));
+        assert_eq!(map.get(partition_row_id(0, 5)), Some(5));
+    }
+
+    #[test]
+    fn test_partition_map_switches_to_sparse_for_wide_offsets() {
+        let mut map = PartitionMap::new();
+        // A single logical row id, not a billion rows: allocating the span would
+        // ask for ~4 GiB.
+        map.insert(1_000_000_000, 0);
+
+        let FragmentRows::Sparse(entries) = &map.fragments[0] else {
+            panic!("a lone high offset must not allocate its span");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(map.get(1_000_000_000), Some(0));
+        assert_eq!(map.get(999_999_999), None);
+    }
+
+    // The fragment half of the id is a span too: a stray id must not make the
+    // map allocate one slot per fragment id of its value.
+    #[test]
+    fn test_partition_map_keys_high_fragment_ids_off_the_direct_index() {
+        let mut map = PartitionMap::new();
+        map.insert(u64::MAX, 3);
+
+        assert!(map.fragments.is_empty(), "the direct index must stay empty");
+        assert_eq!(map.overflow.len(), 1);
+        assert_eq!(map.get(u64::MAX), Some(3));
+        // Same fragment, one offset lower.
+        assert_eq!(map.get(u64::MAX - 1), None);
+    }
+
+    #[test]
+    fn test_partition_map_switching_to_sparse_keeps_dense_entries() {
+        let mut map = PartitionMap::new();
+        map.insert(partition_row_id(0, 0), 1);
+        map.insert(partition_row_id(0, 2), 3);
+        map.insert(partition_row_id(0, 1 << 30), 5);
+
+        assert!(matches!(map.fragments[0], FragmentRows::Sparse(_)));
+        assert_eq!(map.get(partition_row_id(0, 0)), Some(1));
+        assert_eq!(map.get(partition_row_id(0, 1)), None);
+        assert_eq!(map.get(partition_row_id(0, 2)), Some(3));
+        assert_eq!(map.get(partition_row_id(0, 1 << 30)), Some(5));
+    }
+
+    // A low starting offset followed by regularly spaced sparse ones used to stay
+    // dense: the limit grew with the allocated span, so each accepted gap raised
+    // the next one and these seven assignments asked for ~1.2 GiB.
+    #[test]
+    fn test_partition_map_switches_to_sparse_for_sparse_ids() {
+        let offsets = [1023, 9215, 74751, 599039, 4793343, 38347775, 306783231];
+        let mut map = PartitionMap::new();
+        for (partition, offset) in offsets.iter().enumerate() {
+            map.insert(partition_row_id(0, *offset), partition as u32);
+        }
+
+        let FragmentRows::Sparse(entries) = &map.fragments[0] else {
+            panic!("regularly spaced row ids must not allocate their span");
+        };
+        assert_eq!(entries.len(), offsets.len());
+        for (partition, offset) in offsets.iter().enumerate() {
+            assert_eq!(
+                map.get(partition_row_id(0, *offset)),
+                Some(partition as u32)
+            );
+        }
+        assert_eq!(map.get(partition_row_id(0, 1024)), None);
+    }
+
+    #[test]
+    fn test_partition_map_switches_to_sparse_for_uniformly_spaced_ids() {
+        let mut map = PartitionMap::new();
+        for offset in 0..1_000u32 {
+            map.insert(partition_row_id(0, offset * 1_000), offset);
+        }
+
+        assert!(matches!(map.fragments[0], FragmentRows::Sparse(_)));
+        assert_eq!(map.get(partition_row_id(0, 0)), Some(0));
+        assert_eq!(map.get(partition_row_id(0, 999_000)), Some(999));
+        assert_eq!(map.get(partition_row_id(0, 1)), None);
+    }
+
+    // Re-inserting an offset must not let duplicates raise the span the dense
+    // layout is allowed to keep.
+    #[test]
+    fn test_partition_map_span_limit_counts_assigned_offsets() {
+        let mut map = PartitionMap::new();
+        for _ in 0..100 {
+            for offset in 0..10u32 {
+                map.insert(partition_row_id(0, offset), 1);
+            }
+        }
+
+        // 10 assigned offsets allow a span of 10 * 2 + 1024, not 1000 * 2 + 1024.
+        map.insert(partition_row_id(0, 2_000), 2);
+
+        assert!(matches!(map.fragments[0], FragmentRows::Sparse(_)));
+        assert_eq!(map.get(partition_row_id(0, 9)), Some(1));
+        assert_eq!(map.get(partition_row_id(0, 2_000)), Some(2));
+    }
+
+    #[test]
+    fn test_partition_map_extend_from_batch() {
+        let mut map = PartitionMap::new();
+        map.extend_from_batch(&partition_batch(
+            vec![partition_row_id(0, 1), partition_row_id(1, 0)],
+            vec![2, 4],
+        ))
+        .unwrap();
+
+        assert_eq!(map.get(partition_row_id(0, 1)), Some(2));
+        assert_eq!(map.get(partition_row_id(0, 0)), None);
+        assert_eq!(map.get(partition_row_id(1, 0)), Some(4));
+    }
+
+    #[test]
+    fn test_partition_map_rejects_wrong_row_id_type() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("row_id", DataType::Int64, false),
+            arrow_schema::Field::new("partition", DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1i64])),
+                Arc::new(UInt32Array::from(vec![0u32])),
+            ],
+        )
+        .unwrap();
+
+        let err = PartitionMap::new().extend_from_batch(&batch).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("row_id") && msg.contains("Int64"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_partition_map_rejects_wrong_partition_type() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("row_id", DataType::UInt64, false),
+            arrow_schema::Field::new("partition", DataType::Float32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from(vec![1u64])),
+                Arc::new(arrow_array::Float32Array::from(vec![0.0f32])),
+            ],
+        )
+        .unwrap();
+
+        let err = PartitionMap::new().extend_from_batch(&batch).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("partition") && msg.contains("Float32"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_partition_map_rejects_reserved_partition() {
+        let err = PartitionMap::new()
+            .extend_from_batch(&partition_batch(
+                vec![partition_row_id(0, 4)],
+                vec![u32::MAX],
+            ))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&u32::MAX.to_string()) && msg.contains("reserved"),
+            "the error must name the reserved value: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_partition_map_rejects_nulls() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("row_id", DataType::UInt64, true),
+            arrow_schema::Field::new("partition", DataType::UInt32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from(vec![Some(1u64), None])),
+                Arc::new(UInt32Array::from(vec![Some(0u32), Some(1u32)])),
+            ],
+        )
+        .unwrap();
+
+        let err = PartitionMap::new().extend_from_batch(&batch).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+        assert!(err.to_string().contains("'row_id' has 1"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_partition_map_from_stream_merges_and_overwrites() {
+        let first = partition_batch(
+            vec![partition_row_id(0, 0), partition_row_id(0, 2)],
+            vec![1, 2],
+        );
+        let second = partition_batch(
+            vec![partition_row_id(0, 0), partition_row_id(1, 1)],
+            vec![3, 4],
+        );
+        let schema = first.schema();
+        let stream =
+            RecordBatchStreamAdapter::new(schema, stream::iter(vec![Ok(first), Ok(second)]));
+
+        let map = PartitionMap::from_stream(stream).await.unwrap();
+        // A later batch overwrites an earlier partition for the same row id.
+        assert_eq!(map.get(partition_row_id(0, 0)), Some(3));
+        assert_eq!(map.get(partition_row_id(0, 2)), Some(2));
+        assert_eq!(map.get(partition_row_id(1, 1)), Some(4));
+        assert_eq!(map.get(partition_row_id(2, 0)), None);
     }
 }

@@ -22,6 +22,7 @@ use super::{
 use crate::dataset::index::dataset_format_version;
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::vector::IndexFileVersion;
 use crate::index::vector::open_index_file;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type};
 use crate::{
@@ -31,7 +32,6 @@ use crate::{
         vector::ivf::io::{write_pq_partition_payload, write_pq_partitions},
     },
 };
-use crate::{dataset::builder::DatasetBuilder, index::vector::IndexFileVersion};
 use arrow::array::ArrayData;
 use arrow::compute::concat_batches;
 use arrow::datatypes::UInt8Type;
@@ -98,7 +98,10 @@ use lance_index::{
     vector::{
         Query, VectorIndex,
         hnsw::{HNSW, HNSWIndex, builder::HnswBuildParams},
-        ivf::{IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset},
+        ivf::{
+            IvfBuildParams,
+            shuffler::{PartitionMap, shuffle_dataset},
+        },
         pq::{PQBuildParams, ProductQuantizer},
         quantizer::{Quantization, Quantizer, QuantizerStorage},
         sq::{
@@ -132,7 +135,7 @@ use rand::{Rng, SeedableRng};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use std::{
     any::Any,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     future::Future,
     ops::Range,
     pin::Pin,
@@ -148,6 +151,10 @@ pub(crate) mod compatibility;
 mod coreset_algo;
 pub(crate) mod descriptor;
 pub mod io;
+mod precomputed;
+pub use precomputed::{
+    load_precomputed_partition_map_if_available, load_precomputed_partitions_if_available,
+};
 mod partition_serde;
 mod retention;
 pub(crate) use retention::{
@@ -2166,26 +2173,6 @@ async fn scan_index_field_stream(
     scanner.try_into_stream().await
 }
 
-pub async fn load_precomputed_partitions_if_available(
-    ivf_params: &IvfBuildParams,
-) -> Result<Option<HashMap<u64, u32>>> {
-    match &ivf_params.precomputed_partitions_file {
-        Some(file) => {
-            info!("Loading precomputed partitions from file: {}", file);
-            let mut builder = DatasetBuilder::from_uri(file);
-            if let Some(storage_options) = &ivf_params.storage_options {
-                builder = builder.with_storage_options(storage_options.clone());
-            }
-            let ds = builder.load().await?;
-            let stream = ds.scan().try_into_stream().await?;
-            Ok(Some(
-                load_precomputed_partitions(stream, ds.count_rows(None).await?).await?,
-            ))
-        }
-        None => Ok(None),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn build_ivf_pq_index(
     dataset: &Dataset,
@@ -2208,7 +2195,7 @@ pub async fn build_ivf_pq_index(
     )
     .await?;
     let stream = scan_index_field_stream(dataset, column).await?;
-    let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
+    let precomputed_partitions = load_precomputed_partition_map_if_available(ivf_params).await?;
 
     let file = write_ivf_pq_file(
         dataset.table_state.storage.as_ref(),
@@ -2621,7 +2608,7 @@ async fn write_ivf_pq_file(
     pq: ProductQuantizer,
     metric_type: MetricType,
     stream: impl RecordBatchStream + Unpin + 'static,
-    precomputed_partitions: Option<HashMap<u64, u32>>,
+    precomputed_partitions: Option<PartitionMap>,
     shuffle_partition_batches: usize,
     shuffle_partition_concurrency: usize,
     precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
@@ -6326,7 +6313,7 @@ mod tests {
     use lance_core::utils::row_addr_remap::RowAddrRemap;
     use lance_index::vector::kmeans::KMeansAlgorithm;
 
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::f32::consts::TAU;
     use std::iter::repeat_n;
     use std::ops::Range;
@@ -6855,12 +6842,20 @@ mod tests {
     /// in the transform, so IVF_PQ's residual step and IVF_RQ's distance to the
     /// chosen centroid reach a bad id before the shuffler's own range check
     /// (`v3/shuffler.rs`) can run.
+    ///
+    /// `u32::MAX` is the marker the lookup uses for "no partition", so a file
+    /// that carries it as a partition must be rejected where it is read rather
+    /// than turned into a missing row the shuffle would drop.
     #[rstest]
-    #[case::ivf_pq(IndexType::IvfPq)]
-    #[case::ivf_rq(IndexType::IvfRq)]
+    #[case::ivf_pq_out_of_range(IndexType::IvfPq, 7, "out of range for 2")]
+    #[case::ivf_pq_reserved(IndexType::IvfPq, u32::MAX, "reserved")]
+    #[case::ivf_rq_out_of_range(IndexType::IvfRq, 7, "out of range for 2")]
+    #[case::ivf_rq_reserved(IndexType::IvfRq, u32::MAX, "reserved")]
     #[tokio::test]
-    async fn test_create_index_rejects_out_of_range_precomputed_partition(
+    async fn test_create_index_rejects_invalid_precomputed_partition(
         #[case] index_type: IndexType,
+        #[case] bad_partition: u32,
+        #[case] expected: &str,
     ) {
         let test_dir = TempStrDir::default();
         let test_uri = format!("{}/ds", test_dir.as_str());
@@ -6869,7 +6864,8 @@ mod tests {
         let (mut dataset, _) = generate_test_dataset(&test_uri, 0.0..1.0).await;
         let num_rows = dataset.count_rows(None).await.unwrap() as u64;
 
-        // Partition 7 does not exist in a 2-partition index.
+        // Partition 7 does not exist in a 2-partition index, and `u32::MAX` is
+        // reserved, so neither may reach the transform.
         let parts_schema = Arc::new(Schema::new(vec![
             Field::new("row_id", DataType::UInt64, false),
             Field::new("partition", DataType::UInt32, false),
@@ -6879,7 +6875,7 @@ mod tests {
             vec![
                 Arc::new(UInt64Array::from_iter_values(0..num_rows)),
                 Arc::new(UInt32Array::from_iter_values(
-                    (0..num_rows).map(|i| if i == 3 { 7 } else { 0 }),
+                    (0..num_rows).map(|i| if i == 3 { bad_partition } else { 0 }),
                 )),
             ],
         )
@@ -6912,15 +6908,15 @@ mod tests {
         let error = dataset
             .create_index(&["vector"], IndexType::Vector, None, &params, false)
             .await
-            .expect_err("an out-of-range precomputed partition must be rejected");
+            .expect_err("an invalid precomputed partition must be rejected");
         assert!(
             matches!(error, Error::InvalidInput { .. }),
             "expected InvalidInput, got {error:?}"
         );
         let message = error.to_string();
         assert!(
-            message.contains("partition id 7") && message.contains("out of range for 2"),
-            "the error must name the id and the partition count: {message}"
+            message.contains(&bad_partition.to_string()) && message.contains(expected),
+            "the error must name the partition and why it is rejected: {message}"
         );
     }
 

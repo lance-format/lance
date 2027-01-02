@@ -12,6 +12,7 @@ use arrow_array::{Array, FixedSizeListArray, Float32Array, RecordBatch, UInt32Ar
 pub use builder::IvfBuildParams;
 use lance_core::{Error, Result};
 use lance_linalg::distance::{DistanceType, MetricType};
+pub use shuffler::{PartitionLookup, PartitionMap};
 use tracing::instrument;
 
 use crate::vector::bq::builder::RabitQuantizer;
