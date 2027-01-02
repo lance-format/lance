@@ -158,19 +158,6 @@ pub fn export_vec<'a, T: IntoJava>(
     Ok(list)
 }
 
-pub fn import_vec<'local>(env: &mut JNIEnv<'local>, obj: &JObject) -> Result<Vec<JObject<'local>>> {
-    if obj.is_null() {
-        return Ok(Vec::new());
-    }
-    let size = env.call_method(obj, "size", "()I", &[])?.i()?;
-    let mut ret = Vec::with_capacity(size as usize);
-    for i in 0..size {
-        let elem = env.call_method(obj, "get", "(I)Ljava/lang/Object;", &[JValueGen::Int(i)])?;
-        ret.push(elem.l()?);
-    }
-    Ok(ret)
-}
-
 pub fn import_vec_to_rust<T, F>(
     env: &mut JNIEnv<'_>,
     obj: &JObject<'_>,
@@ -179,10 +166,50 @@ pub fn import_vec_to_rust<T, F>(
 where
     F: FnMut(&mut JNIEnv<'_>, JObject<'_>) -> Result<T>,
 {
-    let java_items = import_vec(env, obj)?;
-    let mut result = Vec::with_capacity(java_items.len());
-    for item in java_items {
-        result.push(extractor(env, item)?);
+    use jni::objects::JMethodID;
+    use jni::signature::{Primitive, ReturnType};
+    use std::sync::OnceLock;
+
+    if obj.is_null() {
+        return Ok(Vec::new());
+    }
+    if !env.is_instance_of(obj, "java/util/List")? {
+        return Err(crate::Error::input_error("Expected a Java List".into()));
+    }
+    static METHODS: OnceLock<(JMethodID, JMethodID)> = OnceLock::new();
+    let (size, get) = match METHODS.get() {
+        Some(methods) => methods,
+        None => {
+            let size = env.get_method_id("java/util/List", "size", "()I")?;
+            let get = env.get_method_id("java/util/List", "get", "(I)Ljava/lang/Object;")?;
+            METHODS.get_or_init(|| (size, get))
+        }
+    };
+    // SAFETY: java.util.List is a bootstrap interface. The checked receiver
+    // implements size()I and get(I)Ljava/lang/Object; for the lifetime of this call.
+    let size = unsafe {
+        env.call_method_unchecked(obj, *size, ReturnType::Primitive(Primitive::Int), &[])?
+            .i()?
+    };
+    let len = usize::try_from(size)
+        .map_err(|_| crate::Error::input_error("Negative list size".into()))?;
+    let mut result = Vec::with_capacity(len);
+    for i in 0..size {
+        // Keep only the extracted Rust value, including for nested lists.
+        let value = env.with_local_frame(16, |env| {
+            // SAFETY: same checked List receiver, with one int argument.
+            let item = unsafe {
+                env.call_method_unchecked(
+                    obj,
+                    *get,
+                    ReturnType::Object,
+                    &[JValue::Int(i).as_jni()],
+                )?
+                .l()?
+            };
+            extractor(env, item)
+        })?;
+        result.push(value);
     }
     Ok(result)
 }

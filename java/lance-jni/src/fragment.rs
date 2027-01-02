@@ -41,7 +41,7 @@ use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::session::session_from_handle;
 use crate::traits::{
-    FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec, import_vec_from_method,
+    FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec_from_method, import_vec_to_rust,
 };
 use crate::utils::{extract_storage_options, to_java_map, to_rust_map};
 use crate::{block_on, traits::FromJString, utils::extract_write_params};
@@ -1047,11 +1047,7 @@ impl FromJObjectWithEnv<Fragment> for JObject<'_> {
             .call_method(self, "getFiles", "()Ljava/util/List;", &[])?
             .l()?;
         let physical_rows = env.call_method(self, "getPhysicalRows", "()J", &[])?.j()? as usize;
-        let file_objs = import_vec(env, &file_objs)?;
-        let mut files = Vec::with_capacity(file_objs.len());
-        for f in file_objs {
-            files.push(f.extract_object(env)?);
-        }
+        let files = import_vec_to_rust(env, &file_objs, |env, file| file.extract_object(env))?;
 
         let deletion_file =
             extract_nullable_field(env, self, "getDeletionFile", DELETE_FILE_CLASS)?;
@@ -1096,8 +1092,12 @@ pub(crate) fn import_source_fragment(
             &[],
         )?
         .l()?;
-    // `import_vec` reads null, possible in an old stream, as empty.
-    let referenced = import_vec(env, &referenced)?.len();
+    // Older serialized fragments can have a null referenced-file list.
+    let referenced = if referenced.is_null() {
+        0
+    } else {
+        env.call_method(&referenced, "size", "()I", &[])?.i()? as usize
+    };
     if fragment.overlays.is_empty() && referenced > fragment.files.len() {
         return Err(Error::input_error(format!(
             "fragment {} references data overlay files but its metadata carries no overlays; \

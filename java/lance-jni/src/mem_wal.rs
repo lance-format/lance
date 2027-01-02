@@ -60,7 +60,7 @@ use crate::blocking_scanner::read_column_orderings;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{
-    FromJString, IntoJava, export_vec, import_vec, import_vec_from_method, import_vec_to_rust,
+    FromJString, IntoJava, export_vec, import_vec_from_method, import_vec_to_rust,
 };
 use crate::utils::{to_java_int_list, to_rust_map};
 use crate::{RT, block_on};
@@ -1284,14 +1284,12 @@ fn read_shard_snapshots(env: &mut JNIEnv, list_obj: &JObject) -> Result<Vec<Shar
             .with_spec_id(spec_id)
             .with_current_generation(current_generation);
 
-        let sstable_list = env
-            .call_method(&obj, "sstables", "()Ljava/util/List;", &[])?
-            .l()?;
-        for sstable in import_vec(env, &sstable_list)? {
-            let generation = env.get_u64_bits_from_method(&sstable, "generation")?;
-            let path = env.get_string_from_method(&sstable, "path")?;
-            snapshot = snapshot.with_sstable(generation, path);
-        }
+        snapshot.sstables = import_vec_from_method(env, &obj, "sstables", |env, sstable| {
+            Ok(SsTable {
+                generation: env.get_u64_bits_from_method(&sstable, "generation")?,
+                path: env.get_string_from_method(&sstable, "path")?,
+            })
+        })?;
         Ok(snapshot)
     })
 }
