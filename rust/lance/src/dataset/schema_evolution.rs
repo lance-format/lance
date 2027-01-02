@@ -67,9 +67,11 @@ pub use lance_table::format::ColumnAlteration;
 
 mod blob_copy;
 mod cast;
+mod checkpoint;
 pub mod optimize;
 
 use blob_copy::{plain_descriptor_batch, plain_descriptor_schema};
+use checkpoint::{checkpointed_files_exist, validate_checkpoint_context};
 use optimize::{ChainedNewColumnTransformOptimizer, NewColumnTransformOptimizer};
 
 /// Field metadata that declares the unenforced primary and clustering keys.
@@ -1019,23 +1021,6 @@ async fn checkpoint_context(
         .to_string())
 }
 
-fn validate_checkpoint_context(
-    value: Option<&String>,
-    expected: &str,
-    fragment_id: u64,
-) -> Result<Option<String>> {
-    let marker =
-        value.and_then(|value| serde_json::from_str::<(String, Option<String>)>(value).ok());
-    match marker {
-        Some((context, previous)) if context == expected => Ok(previous),
-        _ => Err(Error::invalid_input(format!(
-            "UDF checkpoint for fragment {fragment_id} is incompatible with this add_columns \
-             invocation. Resume with the original dataset snapshot, read_columns, output schema \
-             and batch_size, or use a new checkpoint store."
-        ))),
-    }
-}
-
 async fn add_columns_parallelism(
     fragments: &[FileFragment],
     read_columns: Option<&[String]>,
@@ -1417,8 +1402,13 @@ async fn add_columns_impl(
                     })
                     .transpose()
             });
-            if let Some(fragment) = cached? {
-                return Ok(Some(fragment));
+            if let Some(cached) = cached? {
+                if checkpointed_files_exist(fragment, &cached).await? {
+                    return Ok(Some(cached));
+                }
+                log::warn!(
+                    "Computing fragment {fragment_id} again: its checkpointed data files were removed"
+                );
             }
         }
 

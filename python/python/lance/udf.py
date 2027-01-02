@@ -293,6 +293,8 @@ class BatchUDFCheckpoint:
     def insert_fragment(self, fragment_id: int, fragment: str):
         """Save a JSON string of a fragment to the cache."""
         with closing(self._connect()) as conn:
+            # Replace a saved fragment whose data files were removed.
+            conn.execute("DELETE FROM fragments WHERE fragment_id = ?", (fragment_id,))
             conn.execute(
                 "INSERT INTO fragments (fragment_id, data) VALUES (?, ?)",
                 (fragment_id, fragment),
