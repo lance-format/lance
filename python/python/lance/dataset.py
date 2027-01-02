@@ -5983,6 +5983,10 @@ class LanceDataset(pa.dataset.Dataset):
                 "num_partitions and num_sub_vectors are required for IVF_PQ"
             )
 
+        if not train:
+            # The build stops before the training, so there is nothing to accelerate.
+            accelerator = None
+
         if (
             accelerator is not None
             and not use_cuvs
@@ -6005,6 +6009,7 @@ class LanceDataset(pa.dataset.Dataset):
                 one_pass_train_ivf_pq_on_accelerator,
             )
 
+            num_bits = kwargs.get("num_bits", 8)
             LOGGER.info("Doing one-pass ivfpq accelerated computations")
             timers["ivf+pq_train:start"] = time.time()
             (
@@ -6022,6 +6027,9 @@ class LanceDataset(pa.dataset.Dataset):
                 batch_size=20480,
                 filter_nan=filter_nan,
                 ivf_centroids=ivf_centroids,
+                num_bits=num_bits,
+                sample_rate=kwargs.get("sample_rate", 256),
+                max_iters=kwargs.get("max_iters", 50),
             )
             timers["ivf+pq_train:end"] = time.time()
             ivfpq_train_time = timers["ivf+pq_train:end"] - timers["ivf+pq_train:start"]
@@ -6038,6 +6046,7 @@ class LanceDataset(pa.dataset.Dataset):
                         pq_kmeans_list,
                         batch_size=20480,
                         filter_nan=filter_nan,
+                        num_bits=num_bits,
                     )
                 )
                 timers["ivf+pq_assign:end"] = time.time()
@@ -6121,7 +6130,8 @@ class LanceDataset(pa.dataset.Dataset):
                     pq_codebook, np.ndarray
                 ):
                     num_bits = kwargs.get("num_bits", 8)
-                    expected_centroids = 2**num_bits
+                    # 2**num_bits would overflow for a narrow NumPy integer.
+                    expected_centroids = 2 ** operator.index(num_bits)
                     if (
                         len(pq_codebook.shape) != 3
                         or pq_codebook.shape[0] != num_sub_vectors
