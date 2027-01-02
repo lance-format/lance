@@ -2819,6 +2819,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_storage_builder_rq_mixed_version_column_order_both_shard_orders() {
+        use crate::vector::bq::RQRotationType;
+        use crate::vector::bq::builder::RabitQuantizer;
+        use crate::vector::storage::{StorageBuilder, VectorStore};
+        use arrow_array::types::Float32Type;
+        use lance_linalg::distance::DistanceType;
+
+        let rotated_dim = 64usize;
+        let legacy_ids: Vec<u64> = (0..19).collect();
+        let new_ids: Vec<u64> = (100..125).collect();
+        let legacy_batch = make_rq5_batch(&legacy_ids, rotated_dim, true);
+        let new_batch = make_rq5_batch(&new_ids, rotated_dim, false);
+        let converted_legacy = load_blocked_ex_codes(legacy_batch.clone(), rotated_dim, 5)
+            .unwrap()
+            .0;
+        let target_schema = new_batch.schema();
+
+        let quantizer = RabitQuantizer::new_with_rotation::<Float32Type>(
+            5,
+            rotated_dim as i32,
+            RQRotationType::Fast,
+        );
+        let builder =
+            StorageBuilder::new("vector".to_string(), DistanceType::L2, quantizer, None).unwrap();
+
+        for (tag, first, second) in [
+            ("legacy_first", legacy_batch.clone(), new_batch.clone()),
+            ("new_first", new_batch.clone(), legacy_batch),
+            (
+                "converted_legacy_first",
+                converted_legacy.clone(),
+                new_batch.clone(),
+            ),
+            ("new_then_converted_legacy", new_batch, converted_legacy),
+        ] {
+            let norm_first =
+                normalize_rq_batch_to_schema(first.clone(), &target_schema, rotated_dim, 5)
+                    .unwrap();
+            let norm_second =
+                normalize_rq_batch_to_schema(second.clone(), &target_schema, rotated_dim, 5)
+                    .unwrap();
+            let expected = concat_batches(&target_schema, [&norm_first, &norm_second]).unwrap();
+
+            let storage = builder.build(vec![first, second]).unwrap();
+            let out_batches: Vec<RecordBatch> = storage.to_batches().unwrap().collect();
+            let actual = concat_batches(&target_schema, out_batches.iter()).unwrap();
+            let unpacked = unpack_rq_batch(actual).unwrap();
+
+            assert_eq!(unpacked.num_rows(), expected.num_rows());
+            for col_idx in 0..expected.num_columns() {
+                assert_eq!(
+                    unpacked.column(col_idx).as_ref(),
+                    expected.column(col_idx).as_ref(),
+                    "column {} mismatch for order {tag}",
+                    target_schema.field(col_idx).name()
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_streaming_rq_wide_8192_dim_byte_bounded() {
         let dir = TempStrDir::default();

@@ -1615,7 +1615,9 @@ fn inner_get_zonemap_stats(
                 .filter(|desc| desc.index_type().to_lowercase().contains("zonemap"))
                 .take(if every_index { usize::MAX } else { 1 });
 
-            let overlaid = overlaid_fragments(dataset.fragments());
+            let fragments = dataset.load_all_fragments().await?;
+            let live = dataset.load_fragment_bitmap().await?;
+            let overlaid = overlaid_fragments(&fragments);
             let mut batches = Vec::new();
             for desc in zonemap_descs {
                 let mut indices = dataset
@@ -1634,10 +1636,8 @@ fn inner_get_zonemap_stats(
                     // describes. Unknown coverage counts as none.
                     let mut stale = RoaringBitmap::new();
                     collect_overlay_stale_frags(index, &overlaid, &mut stale, dataset.schema())?;
-                    let current = index
-                        .effective_fragment_bitmap(dataset.fragment_bitmap())
-                        .unwrap_or_default()
-                        - stale;
+                    let current =
+                        index.effective_fragment_bitmap(&live).unwrap_or_default() - stale;
 
                     // Decode through the index's own reader (version check,
                     // invariants, typed bounds) but read only the zones:

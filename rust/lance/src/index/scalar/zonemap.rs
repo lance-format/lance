@@ -225,6 +225,7 @@ pub(super) async fn open_and_merge_segments(
     if plan.training_fragments.is_empty() {
         return merge_zonemap_indices_with_filters(&sources, store).await;
     }
+    lance_index::resources::admission::check_unscoped_index_build("zone map segment merge")?;
     let builder = collect_zonemap_sources_with_remapping(&sources, store).await?;
     let reference = segments[0];
     let harvester = reference

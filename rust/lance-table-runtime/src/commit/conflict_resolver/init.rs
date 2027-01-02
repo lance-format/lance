@@ -85,10 +85,16 @@ impl<'a> TransactionRebase<'a> {
             | Operation::CompositeOperation(_) => {
                 let is_create_index =
                     matches!(transaction.operation, Operation::CreateIndex { .. });
-                let read_fragments = is_create_index.then(|| ReadFragments {
-                    fragments: dataset.fragments().clone(),
-                    moved_files: None,
-                });
+                let read_fragments = if is_create_index {
+                    Some(Box::new(ReadFragments {
+                        fragments: dataset.view().load_all_fragments().await?,
+                        moved_files: None,
+                        dataset: (dataset.manifest.version == transaction.read_version)
+                            .then(|| dataset.clone()),
+                    }))
+                } else {
+                    None
+                };
                 let read_schema = is_create_index.then(|| dataset.schema().clone());
                 let frag_reuse_base = match &transaction.operation {
                     Operation::CreateIndex { new_indices, .. }
@@ -341,13 +347,14 @@ impl<'a> TransactionRebase<'a> {
     /// checks, and to name the fields an action set's conflict message
     /// mentions. The submitting handle may already be newer, hiding rewritten
     /// columns or removed fields when compared with the latest version.
-    pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {
+    pub(crate) async fn with_read_version_dataset(mut self, dataset: &Table) -> Result<Self> {
         match self.transaction.operation {
             Operation::CreateIndex { .. } => {
-                self.read_fragments = Some(ReadFragments {
-                    fragments: dataset.fragments().clone(),
+                self.read_fragments = Some(Box::new(ReadFragments {
+                    fragments: dataset.view().load_all_fragments().await?,
                     moved_files: None,
-                });
+                    dataset: Some(dataset.clone()),
+                }));
                 self.read_schema = Some(dataset.schema().clone());
             }
             Operation::Merge { .. } | Operation::CompositeOperation(_) => {
@@ -355,7 +362,7 @@ impl<'a> TransactionRebase<'a> {
             }
             _ => {}
         }
-        self
+        Ok(self)
     }
 
     pub async fn load_current_lineage(&mut self, dataset: &Table) -> Result<()> {
@@ -372,7 +379,7 @@ impl<'a> TransactionRebase<'a> {
         };
         let ledger = crate::frag_reuse::decode_frag_reuse_ledger(dataset, entry).await?;
         self.current_lineage = Some(TaggedLineage::new(entry, Some(Arc::new(ledger))));
-        self.current_live = Some(dataset.fragment_bitmap().as_ref().clone());
+        self.current_live = Some(dataset.view().load_fragment_bitmap().await?.into_owned());
         self.current_schema = Some(dataset.schema().clone());
         Ok(())
     }
@@ -381,6 +388,17 @@ impl<'a> TransactionRebase<'a> {
     /// CreateIndex writes the fragment reuse index itself, which
     /// `finish_create_index` checks, or the MemWAL index, which covers no
     /// fragments.
+    /// Supply the canonical vector index details compatibility predicate for
+    /// disjoint untagged `CreateIndex` rebasing.
+    pub(crate) fn set_vector_details_compatibility(
+        &mut self,
+        predicate: fn(&prost_types::Any, &prost_types::Any) -> bool,
+    ) {
+        if let Some(reuse) = self.untagged_reuse.as_deref_mut() {
+            reuse.vector_details_compatible = predicate;
+        }
+    }
+
     async fn load_untagged_reuse(
         &mut self,
         dataset: &Table,
@@ -404,26 +422,33 @@ impl<'a> TransactionRebase<'a> {
         ) {
             return Ok(());
         }
-        let mut reuse = UntaggedReuse {
+        let latest_live_fragments = dataset.view().load_fragment_bitmap().await?.into_owned();
+        let latest_fragments = dataset.view().load_all_fragments().await?;
+        let mut reuse = Box::new(UntaggedReuse {
             groups: HashSet::new(),
             sources: HashMap::new(),
+            details: None,
+            loaded_from_manifest: true,
+            latest_live_fragments,
+            latest_manifest_indices: indices.to_vec(),
+            latest_fragments,
+            vector_details_compatible: |_, _| false,
             manifest: dataset.manifest.clone(),
-        };
+        });
         if let Some(entry) = entry {
             let details = load_frag_reuse_index_details(dataset, entry).await?;
-            for group in details
-                .versions
-                .iter()
-                .flat_map(|version| version.groups.iter())
-            {
-                let old: Arc<[u64]> = sorted_ids(group.old_frags.iter().map(|f| f.id)).into();
-                for new in &group.new_frags {
-                    reuse.sources.insert(new.id as u32, old.clone());
+            for version in &details.versions {
+                for group in &version.groups {
+                    let old: Arc<[u64]> = sorted_ids(group.old_frags.iter().map(|f| f.id)).into();
+                    for new in &group.new_frags {
+                        reuse.sources.insert(new.id as u32, old.clone());
+                    }
+                    reuse.groups.insert(old);
                 }
-                reuse.groups.insert(old);
             }
+            reuse.details = Some(details);
         }
-        self.untagged_reuse = Some(Box::new(reuse));
+        self.untagged_reuse = Some(reuse);
         Ok(())
     }
 
@@ -434,7 +459,7 @@ impl<'a> TransactionRebase<'a> {
     /// read version's fragments, so a change the checks did not see could lie
     /// under any moved file.
     pub(crate) fn track_moved_files(&mut self) {
-        if let Some(read) = &mut self.read_fragments {
+        if let Some(read) = self.read_fragments.as_deref_mut() {
             read.moved_files = Some(HashMap::new());
         }
     }
@@ -794,13 +819,11 @@ async fn initial_fragments_for_rebase(
         Cow::Borrowed(dataset)
     };
 
-    Ok(dataset
-        .fragments()
-        .iter()
-        .filter(|fragment| {
-            // Check if the fragment is modified by the transaction.
-            modified_fragment_ids.contains(&fragment.id)
-        })
-        .map(|fragment| (fragment.id, (fragment.clone(), false)))
+    let ids: Vec<u64> = modified_fragment_ids.iter().copied().collect();
+    let fragments = dataset.view().load_fragments(&ids).await?;
+    Ok(fragments
+        .into_iter()
+        .flatten()
+        .map(|fragment| (fragment.id, (fragment.into_owned(), false)))
         .collect())
 }

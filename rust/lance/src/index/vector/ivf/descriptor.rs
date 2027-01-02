@@ -280,6 +280,7 @@ pub struct PhysicalVectorSegmentDescriptor {
     pub(crate) ivf_dimension: usize,
     pub(crate) effective_dimension: usize,
     pub(crate) num_rows: u64,
+    pub(crate) storage_row_bytes: usize,
     pub(crate) partition_lengths: Vec<u32>,
     pub(crate) has_centroids: bool,
     pub(crate) centroid_value_type: Option<DataType>,
@@ -535,6 +536,46 @@ async fn read_global_buffer_bounded(
     Ok((desc, bytes))
 }
 
+fn storage_row_bytes_from_file_schema(file_schema: &lance_core::datatypes::Schema) -> usize {
+    let arrow_schema = arrow_schema::Schema::from(file_schema);
+    lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(&arrow_schema)
+}
+
+fn storage_row_bytes_from_loaded_index(index: &dyn VectorIndex) -> usize {
+    use lance_index::vector::shared::partition_writer::estimate_schema_row_bytes;
+    macro_rules! try_ivf_schema {
+        ($sub:ty, $q:ty) => {
+            if let Some(ivf) = index
+                .as_any()
+                .downcast_ref::<super::v2::IVFIndex<$sub, $q>>()
+            {
+                return estimate_schema_row_bytes(&ivf.storage().schema());
+            }
+        };
+    }
+    try_ivf_schema!(FlatIndex, FlatQuantizer);
+    try_ivf_schema!(FlatIndex, FlatBinQuantizer);
+    try_ivf_schema!(FlatIndex, ProductQuantizer);
+    try_ivf_schema!(FlatIndex, ScalarQuantizer);
+    try_ivf_schema!(FlatIndex, RabitQuantizer);
+    try_ivf_schema!(HNSW, FlatQuantizer);
+    try_ivf_schema!(HNSW, FlatBinQuantizer);
+    try_ivf_schema!(HNSW, ProductQuantizer);
+    try_ivf_schema!(HNSW, ScalarQuantizer);
+    try_ivf_schema!(HNSW, RabitQuantizer);
+
+    let (field, extra_fields) = match index.quantizer() {
+        Quantizer::Flat(q) => (q.field(), q.extra_fields()),
+        Quantizer::FlatBin(q) => (q.field(), q.extra_fields()),
+        Quantizer::Product(q) => (q.field(), q.extra_fields()),
+        Quantizer::Scalar(q) => (q.field(), q.extra_fields()),
+        Quantizer::Rabit(q) => (q.field(), q.extra_fields()),
+    };
+    let mut fields = vec![lance_core::ROW_ID_FIELD.clone(), field];
+    fields.extend(extra_fields);
+    estimate_schema_row_bytes(&arrow_schema::Schema::new(fields))
+}
+
 fn descriptor_from_loaded_index(
     index: &dyn VectorIndex,
     file_context: SegmentFileContext,
@@ -600,6 +641,7 @@ fn descriptor_from_loaded_index(
         ivf_dimension,
         effective_dimension,
         num_rows: index.num_rows(),
+        storage_row_bytes: storage_row_bytes_from_loaded_index(index),
         partition_lengths,
         has_centroids,
         centroid_value_type,
@@ -896,6 +938,7 @@ pub async fn probe_vector_segment_descriptor(
             ivf_dimension,
             effective_dimension,
             num_rows: aux_meta.num_rows,
+            storage_row_bytes: storage_row_bytes_from_file_schema(&aux_meta.file_schema),
             partition_lengths: state.aux_ivf().lengths.clone(),
             has_centroids,
             centroid_value_type,
@@ -1148,6 +1191,7 @@ async fn try_probe_tier1_v2(
         ivf_dimension: ivf_probe.dimension,
         effective_dimension,
         num_rows: aux_file_meta.num_rows,
+        storage_row_bytes: storage_row_bytes_from_file_schema(&aux_file_meta.file_schema),
         partition_lengths: aux_ivf.lengths,
         has_centroids: ivf_probe.has_centroids,
         centroid_value_type: ivf_probe.centroid_value_type,

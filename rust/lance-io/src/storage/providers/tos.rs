@@ -191,7 +191,7 @@ impl StorageProvider for TosStoreProvider {
 mod tests {
     use crate::storage::Path;
     use crate::storage::test_utils::prefix::PrefixWrapper;
-    use futures::TryStreamExt;
+    use futures::{FutureExt, StreamExt, TryStreamExt, stream};
     use http::{Method, Request, Response};
     use object_store::{ObjectStore as _, ObjectStoreExt as _, memory::InMemory};
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator};
@@ -220,6 +220,7 @@ mod tests {
         keys: Arc<Mutex<BTreeSet<String>>>,
         deleted: Arc<Mutex<Vec<String>>>,
         fail_delete: Option<String>,
+        batch_sizes: Arc<Mutex<Vec<usize>>>,
         list_requests: Arc<Mutex<BTreeSet<ListRequest>>>,
         page_size: Option<usize>,
         expected_start_after: Option<&'static str>,
@@ -300,6 +301,29 @@ mod tests {
                     200,
                     json!({"Contents": contents, "CommonPrefixes": common_prefixes, "IsTruncated": is_truncated, "NextContinuationToken": next_token}),
                 )
+            } else if request.method() == Method::POST {
+                assert_eq!(request.uri().query(), Some("delete"));
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body().to_bytes()).unwrap();
+                let objects = body["Objects"].as_array().unwrap();
+                self.batch_sizes.lock().unwrap().push(objects.len());
+                let mut deleted = Vec::new();
+                let mut errors = Vec::new();
+                for object in objects {
+                    let key = object["Key"].as_str().unwrap();
+                    assert!(
+                        !key.ends_with('/'),
+                        "directory markers must use single deletes"
+                    );
+                    self.deleted.lock().unwrap().push(key.to_string());
+                    if self.fail_delete.as_deref() == Some(key) {
+                        errors.push(json!({"Key": key, "Code": "AccessDenied", "Message": "Deletion denied"}));
+                    } else {
+                        keys.remove(key);
+                        deleted.push(json!({"Key": key}));
+                    }
+                }
+                (200, json!({"Deleted": deleted, "Error": errors}))
             } else {
                 assert_eq!(
                     request.method(),
@@ -367,6 +391,103 @@ mod tests {
             crate::storage::backend::object_store::from_object_store(directories),
         );
         store
+    }
+
+    #[tokio::test]
+    async fn delete_stream_batches_files_in_input_order() {
+        let mock = HierarchicalTos::default();
+        let store = hierarchical_store(mock.clone()).await;
+        let mut paths = (0..1001)
+            .map(|i| Path::from(format!("data/{i}")))
+            .collect::<Vec<_>>();
+        paths.push(Path::parse("data/a%20b%2523").unwrap());
+        paths.push(paths[1000].clone());
+        let input = stream::iter(paths.clone().into_iter().map(Ok));
+        let results = store
+            .delete_stream(input.boxed())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(results, paths);
+        // OpenDAL coalesces duplicate keys within a batch.
+        assert_eq!(*mock.batch_sizes.lock().unwrap(), [1000, 2]);
+        assert!(
+            mock.deleted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key == "data/a b%23")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_stream_flushes_before_pending_and_input_errors() {
+        let mock = HierarchicalTos::default();
+        let store = hierarchical_store(mock.clone()).await;
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let input = stream::iter([Ok(Path::from("a")), Ok(Path::from("b"))])
+            .chain(stream::once(async move {
+                wait.await.unwrap();
+                Ok(Path::from("c"))
+            }))
+            .chain(stream::iter([
+                Err(crate::storage::Error::Generic {
+                    store: "input",
+                    source: "listing failed".into(),
+                }),
+                Ok(Path::from("untouched")),
+            ]));
+        let mut results = store.delete_stream(input.boxed());
+        assert_eq!(
+            results.try_next().now_or_never().unwrap().unwrap(),
+            Some(Path::from("a"))
+        );
+        release.send(()).unwrap();
+        for key in ["b", "c"] {
+            assert_eq!(results.try_next().await.unwrap(), Some(Path::from(key)));
+        }
+        let error = results.try_next().await.unwrap_err();
+        assert!(
+            matches!(error, crate::storage::Error::Generic { store: "input", .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("listing failed"));
+        drop(results);
+        assert_eq!(*mock.batch_sizes.lock().unwrap(), [2]);
+        let deleted = mock.deleted.lock().unwrap();
+        assert_eq!(deleted.len(), 3);
+        assert_eq!(deleted.last().unwrap(), "c");
+    }
+
+    #[tokio::test]
+    async fn delete_stream_does_not_replay_partial_failures() {
+        let mock = HierarchicalTos {
+            keys: Arc::new(Mutex::new(BTreeSet::from(["ok".into(), "denied".into()]))),
+            fail_delete: Some("denied".into()),
+            ..Default::default()
+        };
+        let store = hierarchical_store(mock.clone()).await;
+        let input = stream::iter([Ok(Path::from("ok")), Ok(Path::from("denied"))]);
+        let mut results = store.delete_stream(input.boxed());
+        let error = results.try_next().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::storage::Error::Generic {
+                    store: "OpendalStore",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("Deletion denied"), "{error}");
+        assert!(results.next().await.is_none());
+        assert_eq!(
+            *mock.keys.lock().unwrap(),
+            BTreeSet::from(["denied".into()])
+        );
+        assert_eq!(*mock.batch_sizes.lock().unwrap(), [2]);
+        assert_eq!(mock.deleted.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -639,8 +760,10 @@ mod tests {
             BTreeSet::from(["tenant/other/keep".to_string()])
         );
         let deleted = mock.deleted.lock().unwrap();
+        let mut files = deleted[..2].to_vec();
+        files.sort();
         assert_eq!(
-            &deleted[..2],
+            files,
             [
                 "tenant/dataset/data/empty",
                 "tenant/dataset/data/part.lance"

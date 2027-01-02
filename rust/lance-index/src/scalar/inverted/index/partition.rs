@@ -1810,6 +1810,7 @@ impl InvertedPartition {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bm25_search_modern_with_search_after(
         &self,
@@ -1846,6 +1847,59 @@ impl InvertedPartition {
             candidates,
         )
         .map(|(hits, _)| hits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bm25_search_modern_deferred_tie(
+        &self,
+        lengths: &DocLengths,
+        params: &FtsSearchParams,
+        operator: Operator,
+        postings: Vec<PostingIterator>,
+        postings_memory: Option<MemoryReservation>,
+        impact_scorer: Option<Arc<MemBM25Scorer>>,
+        shared_norm_addends: SharedNormAddends,
+        metrics: &dyn MetricsCollector,
+        shared_threshold: Arc<AtomicU32>,
+        deferred_tie: super::super::wand::DeferredTieConfig,
+        tiebreak_coordinates: &[arrow_array::UInt32Array],
+        memory: Option<&FtsSearchMemory>,
+        candidates: Option<&MemoryReservation>,
+    ) -> Result<(
+        Vec<DocCandidate<DocId>>,
+        super::super::wand::DeferredWandSummary,
+    )> {
+        if postings.is_empty() {
+            return Ok((Vec::new(), Default::default()));
+        }
+        if let Some(reservation) = postings_memory.as_ref() {
+            reserve_bytes(
+                Some(reservation),
+                super::super::wand::wand_conversion_overlap_bytes(operator, postings.len()),
+            )?;
+        }
+        let documents = ModernWandDocuments::all(lengths);
+        if let Some(scorer) = impact_scorer {
+            let mut wand = Wand::new(operator, postings.into_iter(), &documents, scorer)
+                .with_shared_threshold(shared_threshold)
+                .with_shared_norm_addends(shared_norm_addends)
+                .with_deferred_tie(deferred_tie)
+                .with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory_handoff(memory, candidates, postings_memory)?;
+            let hits = wand.search(params, metrics)?;
+            let summary = wand.take_deferred_summary();
+            Ok((hits, summary))
+        } else {
+            let scorer = IndexBM25Scorer::new(std::iter::once(self));
+            let mut wand = Wand::new(operator, postings.into_iter(), &documents, scorer)
+                .with_shared_threshold(shared_threshold)
+                .with_deferred_tie(deferred_tie)
+                .with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory_handoff(memory, candidates, postings_memory)?;
+            let hits = wand.search(params, metrics)?;
+            let summary = wand.take_deferred_summary();
+            Ok((hits, summary))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3327,6 +3381,10 @@ pub(super) struct FetchedPostings {
 }
 
 impl FetchedPostings {
+    pub(super) fn has_grouped_terms(&self) -> bool {
+        self.postings.windows(2).any(|pair| pair[0].2 == pair[1].2)
+    }
+
     /// Fast O(1) byte-weight estimate for scoring-batch scheduling, avoiding
     /// per-partition `deepsize::Context` `HashSet` allocations on warm queries.
     pub(super) fn approx_retained_bytes(&self) -> usize {
@@ -3450,29 +3508,30 @@ impl FetchedPostings {
                 }
             }
             let exact_scoring_required = exact_scoring_required || no_impact_fallback;
+            let (mut postings, postings_memory) =
+                reserve_posting_iterators(loaded_postings.len(), memory)?;
+            for (token_id, token_index, position, posting) in loaded_postings {
+                let token = tokens.get_token(token_index);
+                let needs_scorer_upper_bound = !posting.has_impacts();
+                let query_weight = impact_scorer.query_weight(token);
+                let posting = PostingIterator::with_query_weight(
+                    token.to_owned(),
+                    token_id,
+                    position,
+                    query_weight,
+                    posting,
+                    num_docs,
+                );
+                let posting = if needs_scorer_upper_bound {
+                    posting.with_scorer_upper_bound()
+                } else {
+                    posting
+                };
+                postings.push(posting.with_memory(memory)?);
+            }
             return Ok(LoadedPostings {
-                postings: loaded_postings
-                    .into_iter()
-                    .map(|(token_id, token_index, position, posting)| {
-                        let token = tokens.get_token(token_index);
-                        let needs_scorer_upper_bound = !posting.has_impacts();
-                        let query_weight = impact_scorer.query_weight(token);
-                        let posting = PostingIterator::with_query_weight(
-                            token.to_owned(),
-                            token_id,
-                            position,
-                            query_weight,
-                            posting,
-                            num_docs,
-                        );
-                        let posting = if needs_scorer_upper_bound {
-                            posting.with_scorer_upper_bound()
-                        } else {
-                            posting
-                        };
-                        posting.with_memory(memory)
-                    })
-                    .collect::<Result<Vec<_>>>()?,
+                postings,
+                postings_memory,
                 grouped_expansions: Vec::new(),
                 impact_safe,
                 exact_scoring_required,
@@ -3501,7 +3560,12 @@ impl FetchedPostings {
         // Expansions get consecutive term indices, so WAND and the final
         // rescore both fold them left to right in the same order.
         if !is_and_query && !is_phrase_query {
-            let mut postings = Vec::with_capacity(loaded_postings.len());
+            let non_empty_count = loaded_postings
+                .iter()
+                .filter(|(_, _, _, posting)| !posting.is_empty())
+                .count();
+            let (mut postings, postings_memory) =
+                reserve_posting_iterators(non_empty_count, memory)?;
             let mut has_no_impact_posting = false;
             for (token_id, token_index, _, posting) in loaded_postings {
                 if posting.is_empty() {
@@ -3534,6 +3598,7 @@ impl FetchedPostings {
             }
             return Ok(LoadedPostings {
                 postings,
+                postings_memory,
                 grouped_expansions: Vec::new(),
                 impact_safe: !has_no_impact_posting,
                 exact_scoring_required: exact_scoring_required || has_no_impact_posting,
@@ -3559,7 +3624,9 @@ impl FetchedPostings {
             .ok_or_else(|| {
                 Error::index("same-position query positions exceed the u32 term index range")
             })?;
-        let mut grouped_postings = Vec::new();
+        let group_count = loaded_postings.chunk_by(|a, b| a.2 == b.2).count();
+        let (mut grouped_postings, postings_memory) =
+            reserve_posting_iterators(group_count, memory)?;
         let mut grouped_expansions = Vec::new();
         let mut iter = loaded_postings.into_iter().peekable();
         while let Some((token_id, token_index, position, posting)) = iter.next() {
@@ -3749,6 +3816,7 @@ impl FetchedPostings {
 
         Ok(LoadedPostings {
             postings: grouped_postings,
+            postings_memory,
             grouped_expansions,
             impact_safe: false,
             exact_scoring_required: true,

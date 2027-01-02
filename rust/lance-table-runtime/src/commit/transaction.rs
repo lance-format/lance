@@ -822,6 +822,7 @@ async fn check_commit_window<'a>(
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
     identity_fence: Option<&ClusteringIdentityFence>,
     registered: Option<Vec<ManifestLocation>>,
+    index_hook: Option<&dyn CommitIndexHook>,
 ) -> Result<CommitWindow<'a>> {
     let checked_since = dataset.manifest.clone();
     let source = if append_idempotency_key.is_some() {
@@ -872,8 +873,12 @@ async fn check_commit_window<'a>(
         inserted_row_count,
     )
     .await?
-    .with_read_version_dataset(read_version_dataset);
+    .with_read_version_dataset(read_version_dataset)
+    .await?;
     rebase.load_current_lineage(&dataset).await?;
+    if let Some(hook) = index_hook {
+        rebase.set_vector_details_compatibility(hook.vector_details_compatibility_predicate());
+    }
     let seen = other_transactions
         .iter()
         .map(|(version, _)| *version)
@@ -1009,7 +1014,7 @@ pub async fn check_versions_since_read(
     let mut current = dataset.clone();
     let history = prepare_managed_history(&mut current).await?;
     let identity_fence = clustering_identity_fence(&current, transaction, build_config);
-    let window = check_commit_window(
+    let window = Box::pin(check_commit_window(
         &current,
         &current,
         &current,
@@ -1020,7 +1025,8 @@ pub async fn check_versions_since_read(
         None,
         identity_fence.as_ref(),
         history,
-    )
+        None,
+    ))
     .await?;
     Ok(window.dataset)
 }
@@ -1353,6 +1359,7 @@ async fn commit_transaction_inner(
                 append_idempotency_key,
                 identity_fence.as_ref(),
                 registered.take(),
+                hooks.index,
             )
             .await;
             // A replacement table can reuse the same path and version numbers. Only
@@ -1905,6 +1912,7 @@ mod tests {
             None,
             fence.as_ref(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1935,6 +1943,7 @@ mod tests {
             None,
             None,
             fence.as_ref(),
+            None,
             None,
         )
         .await;

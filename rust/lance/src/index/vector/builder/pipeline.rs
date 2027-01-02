@@ -761,6 +761,100 @@ pub(super) fn select_vectors(
     Ok(bound_raw_input(stream.boxed(), column, batch_bytes))
 }
 
+/// Combined row count for output `partition`: newly shuffled rows plus all
+/// existing source postings mapped from `old_partition`.
+fn combined_partition_rows(
+    reader: &dyn ShuffleReader,
+    partition: usize,
+    old_partition: Option<usize>,
+    existing_sources: &[ExistingIndex],
+) -> Result<usize> {
+    let mut combined = reader.partition_size(partition)?;
+    if let Some(old_part) = old_partition {
+        for source in existing_sources {
+            if old_part < source.index.ivf_model().num_partitions() {
+                combined = combined.saturating_add(source.index.partition_size(old_part));
+            }
+        }
+    }
+    Ok(combined)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static FORCE_STREAMED_FLAT_MERGE: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
+#[cfg(test)]
+pub(in crate::index) async fn with_forced_streamed_flat_merge<F: std::future::Future>(
+    fut: F,
+) -> (F::Output, usize) {
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let out = FORCE_STREAMED_FLAT_MERGE.scope(counter.clone(), fut).await;
+    (out, counter.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Conservative per-row memory overhead (bytes) for loading an existing HNSW
+/// partition graph (`OldPartitionGraph` neighbors + distances + `row_ids`)
+/// and reconstructing the merged HNSW graph + node/id mappings simultaneously.
+///
+/// Level-0 holds up to `2 * m` neighbors (`u32` id + `f32` dist = 8 bytes each)
+/// plus per-node mapping/vec headers (~48 bytes), doubled for simultaneous old
+/// and reconstructed graphs.
+pub(in crate::index) fn hnsw_merge_per_row_overhead_bytes(m: usize) -> usize {
+    let max_connections = m.max(1).saturating_mul(2);
+    let single_graph_per_node = max_connections.saturating_mul(8).saturating_add(48);
+    single_graph_per_node.saturating_mul(2)
+}
+
+/// Validate execution-worker decoded peak memory and compute safe partition
+/// concurrency for v2 non-streamable (`HNSW`) vector merges routed through
+/// [`write_partitions`] before decoding any partition.
+///
+/// Note: legacy v1 IVF-PQ writes route through `ivf/io.rs` instead of
+/// `write_partitions`, and consolidation already rejects legacy direct merges.
+pub(in crate::index) fn non_streamed_merge_concurrency(
+    max_partition_rows: usize,
+    row_bytes: usize,
+    extra_per_row_bytes: usize,
+    memory_limit: Option<u64>,
+    cpus: usize,
+) -> Result<usize> {
+    let cpus = cpus.max(1);
+    // `merge_partition_graphs` retains source `batches`, concatenated `rows`,
+    // and gathered `storage_of` simultaneously (`3×` vector storage bytes)
+    // alongside old and reconstructed graph structures.
+    let per_row_peak = (row_bytes.max(1) as u64)
+        .saturating_mul(3)
+        .saturating_add(extra_per_row_bytes as u64);
+    let per_partition_peak = (max_partition_rows as u64).saturating_mul(per_row_peak);
+    match memory_limit {
+        Some(limit) => {
+            let safe_budget = limit / 4;
+            if per_partition_peak > safe_budget {
+                return Err(Error::not_supported(format!(
+                    "vector index merge partition requires ~{per_partition_peak} bytes decoded peak \
+                     (exceeds execution worker safe budget {safe_budget} bytes under {limit}-byte memory limit)"
+                )));
+            }
+            if constrained_vector_batch_bytes_for_limit(Some(limit)).is_some()
+                || per_partition_peak == 0
+            {
+                Ok(1)
+            } else {
+                Ok((safe_budget / per_partition_peak).clamp(1, cpus as u64) as usize)
+            }
+        }
+        None => {
+            if per_partition_peak > 256 * 1024 * 1024 {
+                Ok(1)
+            } else {
+                Ok(cpus)
+            }
+        }
+    }
+}
+
 /// Read both sources, build each sub-index and write the resulting partitions.
 /// The exclusion applies to old codes and graph nodes in every partition before
 /// adding newly quantized records, including rows reassigned to the same centroid.
@@ -797,6 +891,17 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     let params = options.sub_index_params.clone().ok_or_else(|| {
         Error::invalid_input("sub index params not set before building partition")
     })?;
+    let hnsw_per_row_overhead = if S::name() == HNSW::name() {
+        let m = S::empty_partition_metadata(Some(&params))
+            .and_then(|json| {
+                serde_json::from_str::<lance_index::vector::hnsw::HnswMetadata>(&json).ok()
+            })
+            .map(|meta| meta.params.m)
+            .unwrap_or_else(|| lance_index::vector::hnsw::builder::HnswBuildParams::default().m);
+        hnsw_merge_per_row_overhead_bytes(m)
+    } else {
+        0
+    };
     let build_partition = build_partition_fn::<S, Q>(
         options.distance_type,
         quantizer.clone(),
@@ -844,8 +949,14 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     } else {
         quantizer.field()
     };
+    let preserve_rq_error_factors = indices_preserve_rq_error_factors::<S, Q>(
+        existing_sources.iter().map(|source| &source.index),
+    );
     let mut storage_fields = vec![identity_field.clone(), vector_field];
-    storage_fields.extend(quantizer.extra_fields());
+    storage_fields.extend(output_storage_extra_fields(
+        quantizer,
+        preserve_rq_error_factors,
+    ));
     let storage_schema = Arc::new(arrow_schema::Schema::new(storage_fields));
     let flat_stream_config = is_flat_subindex.then(|| streaming::FreshFlatStreamConfig {
         identity_field,
@@ -885,6 +996,58 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             Some(pool),
         )?
     } else {
+        let memory_limit = lance_core::memory::cgroup_memory_limit_bytes();
+        let cpus = get_num_compute_intensive_cpus();
+        let mut storage_row_bytes =
+            lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(
+                &storage_schema,
+            );
+        for source in &existing_sources {
+            if let Some(ivf_index) = source
+                .index
+                .as_any()
+                .downcast_ref::<super::super::v2::IVFIndex<S, Q>>()
+            {
+                storage_row_bytes = storage_row_bytes.max(
+                    lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(
+                        &ivf_index.storage().schema(),
+                    ),
+                );
+            }
+        }
+        let all_v2_flat_sources = is_flat_subindex
+            && existing_sources.iter().all(|source| {
+                source
+                    .index
+                    .as_any()
+                    .is::<super::super::v2::IVFIndex<S, Q>>()
+            });
+        let non_streamed_concurrency_cap = if all_v2_flat_sources {
+            None
+        } else {
+            let mut max_partition_rows = 0usize;
+            for (partition, old_part_opt) in old_partition_ids
+                .iter()
+                .enumerate()
+                .take(ivf.num_partitions())
+            {
+                let combined = combined_partition_rows(
+                    reader.as_ref(),
+                    partition,
+                    *old_part_opt,
+                    &existing_sources,
+                )?;
+                max_partition_rows = max_partition_rows.max(combined);
+            }
+            Some(non_streamed_merge_concurrency(
+                max_partition_rows,
+                storage_row_bytes,
+                hnsw_per_row_overhead,
+                memory_limit,
+                cpus,
+            )?)
+        };
+        let flat_stream_config = flat_stream_config.filter(|_| all_v2_flat_sources);
         let sources = Arc::new(existing_sources);
         let reassign_ids = Arc::new(reassign_ids);
         let reader_for_merge = reader.clone();
@@ -893,12 +1056,12 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             && !options.optimize_options.as_ref().is_some_and(|o| o.retrain);
         let old_partition_ids = Arc::new(old_partition_ids.to_vec());
         let broker = MemoryPoolBroker::new(pool, "IvfPartitionBuild");
-        let merge_concurrency = limits.partition_concurrency.max(1);
+        let merge_concurrency = match non_streamed_concurrency_cap {
+            Some(cap) => limits.partition_concurrency.max(1).min(cap.max(1)),
+            None => limits.partition_concurrency.max(1),
+        };
         let merge_max_entries = limits.max_entries.max(1);
-        let estimated_row_bytes =
-            lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(
-                &storage_schema,
-            );
+        let estimated_row_bytes = storage_row_bytes;
         // Quantized PQ/RQ merge stages transform/repack buffers (~2x); HNSW
         // builds also hold in-memory graph adjacency + node tables (~256 B/row)
         // plus loaded `OldPartitionGraph` batches (~192 B/old row) when reusing.
@@ -955,11 +1118,24 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             };
             let weight_bytes = base_weight.saturating_add(old_graph_bytes);
 
+            #[cfg(test)]
+            let forced_stream = FORCE_STREAMED_FLAT_MERGE
+                .try_with(|_| total_rows > 0)
+                .unwrap_or(false);
+            #[cfg(not(test))]
+            let forced_stream = false;
+
             // Oversized Flat merge partition: bypass in-memory materialization
             // and route directly into exclusive streaming merge.
-            if weight_bytes > limits.decoded_budget_bytes
+            if (forced_stream || weight_bytes > limits.decoded_budget_bytes)
                 && let Some(stream_config) = flat_stream_config.clone()
             {
+                #[cfg(test)]
+                if forced_stream {
+                    let _ = FORCE_STREAMED_FLAT_MERGE.try_with(|counter| {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
                 vector_memory_pool_spill_metrics()
                     .static_oversized_stream_routes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1031,6 +1207,20 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
                             .map(|s| s.parse::<f64>().unwrap_or(0.0))
                             .unwrap_or(0.0);
                         batches.push(batch.drop_column(PART_ID_COLUMN)?);
+                    }
+                }
+                if !preserve_rq_error_factors {
+                    for batch in &mut batches {
+                        if batch
+                            .column_by_name(
+                                lance_index::vector::bq::transform::ERROR_FACTORS_COLUMN,
+                            )
+                            .is_some()
+                        {
+                            *batch = batch.drop_column(
+                                lance_index::vector::bq::transform::ERROR_FACTORS_COLUMN,
+                            )?;
+                        }
                     }
                 }
                 let graphs = if let Some(old_partition) = old_partition.filter(|_| reuse_graphs) {
@@ -1144,6 +1334,7 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         quantizer,
         reader.total_loss(),
         norm_stats_input,
+        preserve_rq_error_factors,
         build_stream,
     )
     .await
@@ -1155,6 +1346,7 @@ pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantiza
     quantizer: &Q,
     shuffle_loss: Option<f64>,
     norm_stats_input: NormStatsMergeInput,
+    preserve_rq_error_factors: bool,
     build_stream: BuildStream,
 ) -> Result<Vec<IndexFile>> {
     let target = MergeTarget {
@@ -1169,11 +1361,12 @@ pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantiza
         norm_stats_input,
         non_colocated_writer_cache_bytes: None,
     };
-    let layout = merge_layout::<S, Q>(
+    let layout = merge_layout_with_rq_error_factors::<S, Q>(
         quantizer,
         options.sub_index_params.as_ref(),
         options.transpose_codes,
         options.writes_row_addr_identity(),
+        preserve_rq_error_factors,
     )?;
     merge_partitions(ivf, target, layout, build_stream).await
 }
@@ -1719,59 +1912,16 @@ pub(super) async fn scan_dataset_vectors_with_memory_limit(
         builder.with_fragments(dataset.get_existing_fragment_metadata_from_ids(fragment_ids));
     }
 
-    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
-    let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
-    let cgroup_batch_bytes = constrained_vector_batch_bytes_for_limit(cgroup_memory_limit);
-    let pool_batch_bytes = lance_core::memory::constrained_cgroup_limit_bytes(pool_memory_limit)
-        .map(|limit| (limit / 8).clamp(1, RAW_VECTOR_FETCH_BYTES as u64) as usize);
-    let constrained_bytes = match (cgroup_batch_bytes, pool_batch_bytes) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    if let Some(batch_bytes) = constrained_bytes {
-        configure_constrained_vector_scan(&mut builder, dataset, column, batch_bytes)?;
-    }
-    if is_multivector {
-        // A scan batch stays near the vector byte budget however many
-        // vectors a row holds, and a row over that is sliced, so the
-        // read-ahead and each transform are bounded in bytes.
-        let field = dataset
-            .schema()
-            .field(column)
-            .ok_or_else(|| Error::invalid_input(format!("column {} not found", column)))?;
-        let vector_bytes = multivector_row_bytes(&field.data_type(), 1)?;
-        let budget = constrained_bytes.unwrap_or(RAW_VECTOR_FETCH_BYTES);
-        if constrained_bytes.is_none() {
-            let num_rows = match fragment_filter {
-                Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
-                None => dataset.count_rows(None).await?,
-            };
-            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
-                dataset,
-                column,
-                num_rows,
-                fragment_filter,
-            ))
-            .await?;
-            let (batch_size, readahead) = multivector_scan_shape(
-                vectors_per_row.saturating_mul(vector_bytes),
-                get_num_compute_intensive_cpus(),
-            );
-            builder.batch_size(batch_size).batch_readahead(readahead);
-        }
-        let max_vectors = (budget / vector_bytes).max(1);
-        let column = column.to_owned();
-        let slices = rename_identity_column_to_row_id(builder.try_into_stream().await?)
-            .map(move |batch| {
-                split_multivector_rows(&batch?, &column, max_vectors)
-                    .map(|slices| stream::iter(slices.into_iter().map(Ok)))
-            })
-            .try_flatten();
-        return Ok(slices.boxed());
-    }
-    Ok(rename_identity_column_to_row_id(builder.try_into_stream().await?).boxed())
+    Ok(open_bounded_vector_scan_stream_with_limits(
+        &mut builder,
+        dataset,
+        column,
+        fragment_filter,
+        cgroup_memory_limit,
+        pool_memory_limit,
+    )
+    .await?
+    .boxed())
 }
 
 /// Quantize selected raw vectors under the final model and shuffle them once.
@@ -2030,7 +2180,7 @@ pub(super) fn merge_partition_graphs<S: IvfSubIndex + 'static, Q: Quantization +
     let storage_of = |positions: &[u32]| {
         let positions = UInt32Array::from(positions.to_vec());
         storage_builder
-            .build(vec![arrow::compute::take_record_batch(&rows, &positions)?])
+            .build(vec![rows.take(&positions)?])
             .map(|store| store.with_f32_l2(build_l2::<S, Q>(distance_type)))
     };
 
@@ -2209,17 +2359,86 @@ pub(super) fn segment_identity_field<S: IvfSubIndex, Q: Quantization>(
     })
 }
 
+/// Returns whether an output segment built from `indices` should include
+/// RaBitQ `__error_factors`.
+///
+/// Fresh builds (`indices` empty) and merges where every reused source segment
+/// carries `__error_factors` preserve it; legacy or mixed-source merges omit
+/// it segment-wide so in-memory and streamed writers share one exact auxiliary
+/// file schema without fabricating error bounds.
+pub(super) fn indices_preserve_rq_error_factors<
+    'a,
+    S: IvfSubIndex + 'static,
+    Q: Quantization + 'static,
+>(
+    indices: impl IntoIterator<Item = &'a Arc<dyn VectorIndex>>,
+) -> bool {
+    if Q::quantization_type() != QuantizationType::Rabit {
+        return true;
+    }
+    indices.into_iter().all(|index| {
+        index
+            .as_any()
+            .downcast_ref::<super::super::v2::IVFIndex<S, Q>>()
+            .is_some_and(|ivf_index| {
+                ivf_index
+                    .storage()
+                    .schema()
+                    .column_with_name(lance_index::vector::bq::transform::ERROR_FACTORS_COLUMN)
+                    .is_some()
+            })
+    })
+}
+
+/// Extra auxiliary storage fields for an output segment, omitting RaBitQ
+/// `__error_factors` when `preserve_rq_error_factors` is `false`.
+pub(super) fn output_storage_extra_fields<Q: Quantization>(
+    quantizer: &Q,
+    preserve_rq_error_factors: bool,
+) -> Vec<arrow_schema::Field> {
+    let mut fields = quantizer.extra_fields();
+    if Q::quantization_type() == QuantizationType::Rabit && !preserve_rq_error_factors {
+        fields.retain(|field| {
+            field.name() != lance_index::vector::bq::transform::ERROR_FACTORS_COLUMN
+        });
+    }
+    fields
+}
+
+#[cfg(test)]
 pub(super) fn merge_layout<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     quantizer: &Q,
     sub_index_params: Option<&S::BuildParams>,
     transpose_codes: bool,
     writes_row_addr_identity: bool,
 ) -> Result<MergeLayout> {
+    merge_layout_with_rq_error_factors::<S, Q>(
+        quantizer,
+        sub_index_params,
+        transpose_codes,
+        writes_row_addr_identity,
+        true,
+    )
+}
+
+pub(super) fn merge_layout_with_rq_error_factors<
+    S: IvfSubIndex + 'static,
+    Q: Quantization + 'static,
+>(
+    quantizer: &Q,
+    sub_index_params: Option<&S::BuildParams>,
+    transpose_codes: bool,
+    writes_row_addr_identity: bool,
+    preserve_rq_error_factors: bool,
+) -> Result<MergeLayout> {
     let quantization_type = Q::quantization_type();
     let index_type_name = index_type_string(S::name().try_into()?, quantization_type);
     let identity_field = segment_identity_field::<S, Q>(writes_row_addr_identity)?;
     let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
-    storage_fields.extend(quantizer.extra_fields());
+    storage_fields.extend(output_storage_extra_fields(
+        quantizer,
+        preserve_rq_error_factors,
+    ));
     let transposed = match quantization_type {
         QuantizationType::Product | QuantizationType::Rabit => transpose_codes,
         _ => false,

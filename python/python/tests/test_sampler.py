@@ -443,6 +443,17 @@ def test_sharded_batch_sampler_even_batches_false_rejects_filter(tmp_path: Path)
         sampler(ds, batch_size=2, filter="id >= 0")
 
 
+@pytest.mark.parametrize("batch_size", [0, -1])
+@pytest.mark.parametrize("filter", [None, "id >= 0"])
+def test_sharded_batch_sampler_rejects_nonpositive_batch_size(
+    tmp_path, batch_size, filter
+):
+    ds = lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "data.lance")
+    sampler = ShardedBatchSampler(0, 2)
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        sampler(ds, batch_size=batch_size, filter=filter)
+
+
 @pytest.mark.parametrize("world_size", [3, 4])
 def test_sharded_batch_sampler_filter_small_batches(tmp_path: Path, world_size):
     # One scan batch per fragment, each smaller than the world size, so ranks

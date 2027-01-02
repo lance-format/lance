@@ -35,7 +35,8 @@ use std::{collections::HashMap, io::Cursor, sync::Arc};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
-use arrow_array::{Array, ArrayRef, PrimitiveArray, RecordBatch, UInt64Array};
+use arrow_array::{Array, ArrayRef, BooleanArray, PrimitiveArray, RecordBatch, UInt64Array};
+use arrow_buffer::BooleanBufferBuilder;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::row_addr_remap::{GroupInputWithLayout, RowAddrRemap};
 use lance_core::{Error, Result};
@@ -564,13 +565,32 @@ fn remap_row_ids_record_batch(
         })
         .collect::<Vec<_>>();
     remap(&mut remapped_row_ids);
-    let (val_indices, new_row_ids): (Vec<u64>, Vec<u64>) = remapped_row_ids
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, new_id)| new_id.map(|new_id| (idx as u64, new_id)))
-        .unzip();
-    let new_val_indices = UInt64Array::from_iter_values(val_indices);
-    let new_row_ids: ArrayRef = Arc::new(UInt64Array::from_iter_values(new_row_ids));
+    let mut keep_builder = BooleanBufferBuilder::new(remapped_row_ids.len());
+    let mut new_row_ids = Vec::with_capacity(remapped_row_ids.len());
+    for new_id in remapped_row_ids {
+        match new_id {
+            Some(new_id) => {
+                keep_builder.append(true);
+                new_row_ids.push(new_id);
+            }
+            None => keep_builder.append(false),
+        }
+    }
+    if new_row_ids.is_empty() {
+        return Ok(RecordBatch::new_empty(batch.schema()));
+    }
+    let new_row_ids: ArrayRef = Arc::new(UInt64Array::from(new_row_ids));
+    if new_row_ids.len() == batch.num_rows() {
+        let mut columns = batch.columns().to_vec();
+        columns[row_id_idx] = new_row_ids;
+        return Ok(RecordBatch::try_new(batch.schema(), columns)?);
+    }
+    let keep = BooleanArray::new(keep_builder.finish(), None);
+    let mut filter_builder = arrow::compute::FilterBuilder::new(&keep);
+    if batch.num_columns() > 2 {
+        filter_builder = filter_builder.optimize();
+    }
+    let predicate = filter_builder.build();
     let columns = batch
         .columns()
         .iter()
@@ -579,7 +599,7 @@ fn remap_row_ids_record_batch(
             if idx == row_id_idx {
                 Ok(new_row_ids.clone())
             } else {
-                arrow::compute::take(column, &new_val_indices, None)
+                predicate.filter(column.as_ref())
             }
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1391,5 +1411,162 @@ mod tests {
         let compact_actual = compact.try_remap_row_ids_array(array.clone()).unwrap();
         assert_eq!(compact_actual, expected);
         assert_eq!(compact.remap_row_ids_array(array), expected);
+    }
+
+    #[test]
+    fn test_remap_row_ids_record_batch_all_kept_partial_and_empty() {
+        use arrow_array::{FixedSizeListArray, UInt8Array};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+        let codes = Arc::new(
+            FixedSizeListArray::try_new(
+                item_field,
+                4,
+                Arc::new(UInt8Array::from_iter_values(0u8..12)),
+                None,
+            )
+            .unwrap(),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new("code", codes.data_type().clone(), false),
+        ]));
+        let row_ids = Arc::new(UInt64Array::from(vec![addr(0, 0), addr(0, 1), addr(0, 2)]));
+        let batch = RecordBatch::try_new(schema, vec![row_ids, codes]).unwrap();
+
+        // All rows kept (zero-copy payload path).
+        let fri_all = FragReuseIndex::new(
+            Uuid::new_v4(),
+            vec![HashMap::from([
+                (addr(0, 0), Some(addr(5, 0))),
+                (addr(0, 1), Some(addr(5, 1))),
+                (addr(0, 2), Some(addr(5, 2))),
+            ])],
+            details(vec![]),
+        );
+        let out_all = fri_all
+            .remap_row_ids_record_batch(batch.clone(), 0)
+            .unwrap();
+        assert_eq!(
+            out_all
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[addr(5, 0), addr(5, 1), addr(5, 2)]
+        );
+        assert_eq!(out_all.column(1).as_ref(), batch.column(1).as_ref());
+
+        // Partial deletion (filter path).
+        let fri_partial = FragReuseIndex::new(
+            Uuid::new_v4(),
+            vec![HashMap::from([
+                (addr(0, 0), None),
+                (addr(0, 1), Some(addr(6, 0))),
+                (addr(0, 2), None),
+            ])],
+            details(vec![]),
+        );
+        let out_partial = fri_partial
+            .remap_row_ids_record_batch(batch.clone(), 0)
+            .unwrap();
+        assert_eq!(out_partial.num_rows(), 1);
+        assert_eq!(
+            out_partial
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[addr(6, 0)]
+        );
+        assert_eq!(
+            out_partial
+                .column(1)
+                .as_fixed_size_list()
+                .value(0)
+                .as_primitive::<arrow_array::types::UInt8Type>()
+                .values()
+                .as_ref(),
+            &[4, 5, 6, 7]
+        );
+
+        // All rows deleted (empty fast path).
+        let fri_none = FragReuseIndex::new(
+            Uuid::new_v4(),
+            vec![HashMap::from([
+                (addr(0, 0), None),
+                (addr(0, 1), None),
+                (addr(0, 2), None),
+            ])],
+            details(vec![]),
+        );
+        let out_none = fri_none.remap_row_ids_record_batch(batch, 0).unwrap();
+        assert_eq!(out_none.num_rows(), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn test_remap_row_ids_record_batch_fixed_size_list_exceeding_u32_child_offset() {
+        use arrow_array::{FixedSizeListArray, UInt8Array};
+        use arrow_schema::{DataType, Field, Schema};
+
+        const DIM: usize = 4096;
+        const OVERFLOW_ROW: usize = (u32::MAX as usize / DIM) + 1; // 1,048,576
+        const NUM_ROWS: usize = OVERFLOW_ROW + 1; // 1,048,577
+
+        let mut raw = vec![0u8; NUM_ROWS * DIM];
+        raw[0..DIM].fill(0x11);
+        raw[OVERFLOW_ROW * DIM..(OVERFLOW_ROW + 1) * DIM].fill(0xAA);
+
+        let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+        let codes = Arc::new(
+            FixedSizeListArray::try_new(
+                item_field,
+                DIM as i32,
+                Arc::new(UInt8Array::from(raw)),
+                None,
+            )
+            .unwrap(),
+        );
+        // Put rows 0..OVERFLOW_ROW in fragment 0 (deleted) and row OVERFLOW_ROW in
+        // fragment 1 (moved to fragment 2) so only row 1,048,576 survives.
+        let mut row_ids = vec![addr(0, 0); NUM_ROWS];
+        row_ids[OVERFLOW_ROW] = addr(1, 0);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new("code", codes.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(row_ids)), codes])
+            .unwrap();
+
+        let mapping = HashMap::from([(addr(0, 0), None), (addr(1, 0), Some(addr(2, 7)))]);
+        let fri = FragReuseIndex::new(Uuid::new_v4(), vec![mapping.clone()], details(vec![]));
+        let compact =
+            CompactFragReuseIndex::from_row_id_maps(Uuid::new_v4(), vec![mapping], details(vec![]));
+
+        for remapped in [
+            fri.remap_row_ids_record_batch(batch.clone(), 0).unwrap(),
+            compact.remap_row_ids_record_batch(batch, 0).unwrap(),
+        ] {
+            assert_eq!(remapped.num_rows(), 1);
+            assert_eq!(
+                remapped
+                    .column(0)
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .as_ref(),
+                &[addr(2, 7)]
+            );
+            let surviving = remapped.column(1).as_fixed_size_list().value(0);
+            assert!(
+                surviving
+                    .as_primitive::<arrow_array::types::UInt8Type>()
+                    .values()
+                    .iter()
+                    .all(|&b| b == 0xAA),
+                "surviving row 1,048,576 must keep sentinel 0xAA instead of wrapping to row 0 (0x11)"
+            );
+        }
     }
 }

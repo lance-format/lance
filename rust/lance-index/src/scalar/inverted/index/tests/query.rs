@@ -2,32 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::budget_test_util::RequestWrapper;
 use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::InvertedIndexPlugin;
 use crate::scalar::registry::ScalarIndexPlugin;
 use datafusion_common::DataFusionError;
 use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use lance_io::storage::{BackendWrapper, StorageBackend};
-use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
-
-#[derive(Debug, Default)]
-struct RequestWrapper {
-    policy: Arc<std::sync::Mutex<ProxyBackendPolicy>>,
-}
-
-impl BackendWrapper for RequestWrapper {
-    fn wrap(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn StorageBackend>,
-    ) -> Arc<dyn StorageBackend> {
-        Arc::new(ProxyBackend::new(original, self.policy.clone()))
-    }
-
-    fn preserves_physical_store_identity(&self) -> bool {
-        true
-    }
-}
 
 #[derive(Debug, Default)]
 struct OffsetBatchRemapper {
@@ -7323,72 +7303,11 @@ async fn test_bm25_search_prepared_after_isolated_phase_a_to_b_spillover_and_bud
     //    spillover peak allows Phase A to run (`comparisons > 0`), rejects the
     //    spillover reservation with `DataFusionError::ResourcesExhausted`, and
     //    drains all memory pool reservations back to 0.
+    use super::PeakTrackingPool;
     use crate::scalar::inverted::query::FtsSearchAfter;
     use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
-    };
+    use datafusion_execution::memory_pool::MemoryPool;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Debug)]
-    struct PeakTrackingPool {
-        inner: GreedyMemoryPool,
-        peak: AtomicUsize,
-    }
-    impl PeakTrackingPool {
-        fn new(limit: usize) -> Self {
-            Self {
-                inner: GreedyMemoryPool::new(limit),
-                peak: AtomicUsize::new(0),
-            }
-        }
-        fn record_peak(&self) {
-            self.peak.fetch_max(self.inner.reserved(), Ordering::SeqCst);
-        }
-        fn peak(&self) -> usize {
-            self.peak.load(Ordering::SeqCst)
-        }
-    }
-    impl std::fmt::Display for PeakTrackingPool {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            std::fmt::Display::fmt(&self.inner, f)
-        }
-    }
-    impl MemoryPool for PeakTrackingPool {
-        fn name(&self) -> &str {
-            self.inner.name()
-        }
-        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-            self.inner.grow(reservation, additional);
-            self.record_peak();
-        }
-        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-            self.inner.shrink(reservation, shrink);
-        }
-        fn try_grow(
-            &self,
-            reservation: &MemoryReservation,
-            additional: usize,
-        ) -> datafusion_common::Result<()> {
-            let res = self.inner.try_grow(reservation, additional);
-            if res.is_ok() {
-                self.record_peak();
-            }
-            res
-        }
-        fn reserved(&self) -> usize {
-            self.inner.reserved()
-        }
-        fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
-            self.inner.memory_limit()
-        }
-        fn register(&self, consumer: &MemoryConsumer) {
-            self.inner.register(consumer);
-        }
-        fn unregister(&self, consumer: &MemoryConsumer) {
-            self.inner.unregister(consumer);
-        }
-    }
 
     struct CountingMetrics(AtomicUsize);
     impl MetricsCollector for CountingMetrics {

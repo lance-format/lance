@@ -7601,6 +7601,54 @@ mod tests {
     }
 
     #[test]
+    fn test_storage_builder_accepts_missing_error_factors_for_compatibility() {
+        let original_codes = make_test_codes(50, 64);
+        let code_dim = original_codes.value_length() as usize * 8;
+        let ex_codes = make_test_ex_codes(original_codes.len(), code_dim, 9);
+        let mut metadata = make_test_metadata(code_dim);
+        metadata.num_bits = 9;
+        let batch_with_error = make_test_batch_with_ex(original_codes.clone(), ex_codes.clone());
+        let batch_without_error = make_test_batch_with_ex(original_codes, ex_codes)
+            .drop_column(ERROR_FACTORS_COLUMN)
+            .unwrap();
+
+        let crate::vector::quantizer::Quantizer::Rabit(quantizer) =
+            RabitQuantizer::from_metadata(&metadata, DistanceType::L2).unwrap()
+        else {
+            unreachable!("RabitMetadata must construct Quantizer::Rabit");
+        };
+        let builder = crate::vector::storage::StorageBuilder::new(
+            "vector".to_string(),
+            DistanceType::L2,
+            quantizer,
+            None,
+        )
+        .unwrap();
+
+        // Single batch without `__error_factors` must succeed with pruning disabled.
+        let storage = builder.build(vec![batch_without_error.clone()]).unwrap();
+        let query = Arc::new(Float32Array::from(vec![1.0; code_dim])) as ArrayRef;
+        let calc = storage.dist_calculator(query.clone(), 4.0);
+        assert!(storage.error_factors.is_none());
+        assert_eq!(
+            calc.raw_query_lower_bound_gating_disabled_reason(),
+            Some("missing_error_factors")
+        );
+
+        // Mixed batches (one with, one without `__error_factors`) must also succeed
+        // without fabricating error bounds for rows that lacked them.
+        let mixed = builder
+            .build(vec![batch_with_error, batch_without_error])
+            .unwrap();
+        let mixed_calc = mixed.dist_calculator(query, 4.0);
+        assert!(mixed.error_factors.is_none());
+        assert_eq!(
+            mixed_calc.raw_query_lower_bound_gating_disabled_reason(),
+            Some("missing_error_factors")
+        );
+    }
+
+    #[test]
     fn test_remap_preserves_packed_rq_storage_layout() {
         let original_codes = make_test_codes(50, 64);
         let metadata = make_test_metadata(original_codes.value_length() as usize * 8);

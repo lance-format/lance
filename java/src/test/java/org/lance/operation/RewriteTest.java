@@ -77,8 +77,11 @@ public class RewriteTest extends OperationTestBase {
                   .readVersion(datasetWithData.version())
                   .operation(Rewrite.builder().groups(groups).build())
                   .build()) {
-            try (Dataset rewrittenDataset =
-                new CommitBuilder(datasetWithData).execute(rewriteTxn)) {
+            try (Dataset rewrittenDataset = new CommitBuilder(datasetWithData).execute(rewriteTxn);
+                Transaction readBack = rewrittenDataset.readTransaction().orElseThrow()) {
+              RewriteGroup result = ((Rewrite) readBack.operation()).groups().get(0);
+              assertEquals(fragmentMeta1.getFiles(), result.oldFragments().get(0).getFiles());
+              assertEquals(newFragmentMeta.getFiles(), result.newFragments().get(0).getFiles());
               assertEquals(3, rewrittenDataset.version());
               // The row count should remain the same since we're just rewriting
               assertEquals(rowCount * 2, rewrittenDataset.countRows());

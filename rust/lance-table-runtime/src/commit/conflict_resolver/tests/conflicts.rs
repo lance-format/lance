@@ -2228,6 +2228,12 @@ impl CoveringConflictSite {
                 rebase.untagged_reuse = Some(Box::new(UntaggedReuse {
                     groups: HashSet::from([Arc::from([0u64])]),
                     sources: HashMap::from([(7, Arc::from([0u64]))]),
+                    details: None,
+                    loaded_from_manifest: false,
+                    latest_live_fragments: RoaringBitmap::new(),
+                    latest_manifest_indices: Vec::new(),
+                    latest_fragments: Arc::new(vec![]),
+                    vector_details_compatible: |_, _| false,
                     manifest: Arc::new(lance_table::format::Manifest::new(
                         schema,
                         Arc::new(vec![]),
@@ -2876,4 +2882,1103 @@ async fn test_conflicts_data_replacement() {
             }
         }
     }
+}
+
+fn make_test_vec_details(payload: &[u8]) -> Arc<prost_types::Any> {
+    Arc::new(prost_types::Any {
+        type_url: "/lance.index.pb.VectorIndexDetails".to_string(),
+        value: payload.to_vec(),
+    })
+}
+
+fn make_test_vec_index(
+    uuid_byte: u8,
+    frags: Option<&[u32]>,
+    dataset_version: u64,
+    details: Option<Arc<prost_types::Any>>,
+    index_version: i32,
+) -> IndexMetadata {
+    IndexMetadata {
+        uuid: uuid::Uuid::from_bytes([uuid_byte; 16]),
+        name: "embedding_idx".to_string(),
+        fields: vec![1],
+        dataset_version,
+        fragment_bitmap: frags.map(|ids| ids.iter().copied().collect()),
+        index_details: details,
+        index_version,
+        created_at: Some(chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap()),
+        base_id: None,
+        files: None,
+        covering_fields: vec![],
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    }
+}
+
+#[test]
+fn test_disjoint_untagged_vector_create_index_rebase_matrix() {
+    use lance_table::format::{DataFile, DeletionFile, DeletionFileType};
+    use lance_table::system_index::frag_reuse::{FragDigest, FragReuseGroup};
+
+    // Tag 6 (`50 = (6 << 3) | 2`) = RabitQuantization; tag 4 (`34 = (4 << 3) | 2`) = ProductQuantization.
+    let rq_details = make_test_vec_details(&[8, 2, 50, 4, 8, 5, 16, 1]);
+    let pq_details = make_test_vec_details(&[8, 2, 34, 4, 8, 8, 16, 16]);
+    let make_vec_index = make_test_vec_index;
+    let make_fri_remap = |dataset_version: u64| FragReuseVersion {
+        dataset_version,
+        groups: vec![FragReuseGroup {
+            changed_row_addrs: vec![1],
+            old_frags: vec![FragDigest {
+                id: 4,
+                physical_rows: 10,
+                num_deleted_rows: 0,
+            }],
+            new_frags: vec![FragDigest {
+                id: 4,
+                physical_rows: 10,
+                num_deleted_rows: 0,
+            }],
+        }],
+    };
+
+    let make_frag = |id: u64, path: &str, deletion: Option<u64>| -> Fragment {
+        let mut frag = Fragment::new(id);
+        frag.files = vec![DataFile::new_legacy_from_fields(
+            path.to_string(),
+            vec![0, 1],
+            None,
+        )];
+        frag.deletion_file = deletion.map(|ver| DeletionFile {
+            read_version: ver,
+            id: id * 10 + ver,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: None,
+        });
+        frag
+    };
+
+    let schema = lance_core::datatypes::Schema::default();
+    let base_frags = || -> Vec<Fragment> {
+        vec![
+            make_frag(0, "f0.lance", None),
+            make_frag(1, "f1.lance", None),
+            make_frag(2, "f2.lance", None),
+            make_frag(3, "f3.lance", None),
+            make_frag(4, "f4.lance", None),
+            make_frag(5, "f5.lance", None),
+        ]
+    };
+    let build_rebase = |self_new: Vec<IndexMetadata>,
+                        self_rem: Vec<IndexMetadata>,
+                        latest_indices: Vec<IndexMetadata>,
+                        read_frags: Vec<Fragment>,
+                        latest_frags: Vec<Fragment>,
+                        remap_versions: Vec<FragReuseVersion>,
+                        config: HashMap<String, String>|
+     -> TransactionRebase<'static> {
+        let op = Operation::CreateIndex {
+            new_indices: self_new,
+            removed_indices: self_rem,
+        };
+        let live_frags: RoaringBitmap = latest_frags.iter().map(|frag| frag.id as u32).collect();
+        let mut manifest_val = lance_table::format::Manifest::new(
+            schema.clone(),
+            Arc::new(latest_frags.clone()),
+            Default::default(),
+            HashMap::new(),
+        );
+        manifest_val.config = config;
+        let manifest = Arc::new(manifest_val);
+        let details = (!remap_versions.is_empty()).then(|| {
+            Arc::new(FragReuseIndexDetails {
+                versions: remap_versions,
+            })
+        });
+        TransactionRebase {
+            row_history: None,
+            transaction: Transaction::new(5, op, None),
+            initial_fragments: HashMap::new(),
+            modified_fragment_ids: HashSet::new(),
+            affected_rows: None,
+            delete_row_overlap_requires_retry: false,
+            frag_reuse_base: None,
+            conflicting_mem_wal_compacted_sstables: Vec::new(),
+            current_lineage: None,
+            untagged_reuse: Some(Box::new(UntaggedReuse {
+                groups: HashSet::new(),
+                sources: HashMap::new(),
+                details,
+                loaded_from_manifest: true,
+                latest_live_fragments: live_frags,
+                latest_manifest_indices: latest_indices,
+                latest_fragments: Arc::new(latest_frags),
+                vector_details_compatible: |lhs, rhs| {
+                    lance_table::format::IndexDetailsType::from_url(&lhs.type_url)
+                        == Some(lance_table::format::IndexDetailsType::Vector)
+                        && !lhs.value.is_empty()
+                        && lhs == rhs
+                },
+                manifest,
+            })),
+            current_live: None,
+            current_schema: None,
+            read_fragments: Some(Box::new(ReadFragments {
+                fragments: Arc::new(read_frags),
+                moved_files: None,
+                dataset: None,
+            })),
+            read_schema: Some(schema.clone()),
+            reuse: Default::default(),
+            staged_replay: false,
+        }
+    };
+
+    // Baseline segments: cold anchors A(0,1), B(2,3); hot T0(4); unindexed frag 5.
+    let seg_a = make_vec_index(1, Some(&[0, 1]), 1, Some(rq_details.clone()), 1);
+    let seg_b = make_vec_index(2, Some(&[2, 3]), 2, Some(rq_details.clone()), 1);
+    let seg_t0 = make_vec_index(3, Some(&[4]), 4, Some(rq_details.clone()), 1);
+    let seg_c = make_vec_index(10, Some(&[0, 1, 2, 3]), 6, Some(rq_details.clone()), 1);
+    let seg_t0_next = make_vec_index(11, Some(&[4, 5]), 6, Some(rq_details.clone()), 1);
+    let seg_t0_fresh = make_vec_index(12, Some(&[5]), 6, Some(rq_details.clone()), 1);
+
+    // 1. Positive Order A: tail-fold committed first -> cold consolidation rebases cleanly.
+    {
+        let mut rebase = build_rebase(
+            vec![seg_c.clone()],
+            vec![seg_a.clone(), seg_b.clone()],
+            vec![seg_a.clone(), seg_b.clone(), seg_t0_next.clone()],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        let other = Transaction::new(
+            5,
+            Operation::CreateIndex {
+                new_indices: vec![seg_t0_next.clone()],
+                removed_indices: vec![seg_t0.clone()],
+            },
+            None,
+        );
+        assert!(rebase.check_txn(&other, 6).is_ok(), "Order A must rebase");
+    }
+
+    // Shared committed cold-consolidation transaction reused across all matrix cases.
+    let committed_consolidation = Transaction::new(
+        5,
+        Operation::CreateIndex {
+            new_indices: vec![seg_c.clone()],
+            removed_indices: vec![seg_a.clone(), seg_b.clone()],
+        },
+        None,
+    );
+
+    // 2. Positive Order B: cold consolidation committed first -> tail-fold rebases cleanly.
+    {
+        let mut rebase = build_rebase(
+            vec![seg_t0_next.clone()],
+            vec![seg_t0.clone()],
+            vec![seg_c.clone(), seg_t0.clone()],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        assert!(
+            rebase.check_txn(&committed_consolidation, 6).is_ok(),
+            "Order B must rebase"
+        );
+    }
+
+    // 3. Positive Mode 1 fresh append -> cold consolidation committed first.
+    {
+        let mut rebase = build_rebase(
+            vec![seg_t0_fresh.clone()],
+            vec![],
+            vec![seg_c.clone()],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        assert!(
+            rebase.check_txn(&committed_consolidation, 6).is_ok(),
+            "Mode 1 fresh append over cold consolidation must rebase"
+        );
+    }
+
+    // 4. Positive: FRI remap with dataset_version < segment.dataset_version does NOT block.
+    {
+        let mut rebase = build_rebase(
+            vec![seg_t0_next.clone()],
+            vec![seg_t0.clone()],
+            vec![seg_c.clone(), seg_t0.clone()],
+            base_frags(),
+            base_frags(),
+            vec![make_fri_remap(3)],
+            HashMap::new(),
+        );
+        assert!(
+            rebase.check_txn(&committed_consolidation, 6).is_ok(),
+            "Remap older than segment.dataset_version must not block"
+        );
+    }
+
+    // 5. Negative Invariant 1: mismatched vector details (PQ vs RQ) fails closed.
+    {
+        let bad_other_new = make_vec_index(10, Some(&[0, 1, 2, 3]), 6, Some(pq_details), 1);
+        let mut rebase = build_rebase(
+            vec![seg_t0_next.clone()],
+            vec![seg_t0.clone()],
+            vec![bad_other_new.clone(), seg_t0.clone()],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        let other = Transaction::new(
+            5,
+            Operation::CreateIndex {
+                new_indices: vec![bad_other_new],
+                removed_indices: vec![seg_a.clone(), seg_b],
+            },
+            None,
+        );
+        assert!(matches!(
+            rebase.check_txn(&other, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+
+    // 6. Negative Invariant 2: duplicate output UUID (same-name or cross-name) fails closed.
+    {
+        let dup = make_vec_index(10, Some(&[4, 5]), 6, Some(rq_details.clone()), 1);
+        let mut rebase = build_rebase(
+            vec![dup],
+            vec![seg_t0.clone()],
+            vec![seg_c.clone(), seg_t0.clone()],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        assert!(matches!(
+            rebase.check_txn(&committed_consolidation, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+    {
+        // Cross-name duplicate output UUID: Worker B submits a disjoint
+        // replacement under `vec_idx` plus the same staged UUID (`10`, i.e.
+        // `seg_c.uuid`) under another logical index name `other_idx`.
+        let mut cross_name_dup = make_vec_index(10, Some(&[4, 5]), 6, Some(rq_details.clone()), 1);
+        cross_name_dup.name = "other_idx".to_string();
+        let mut rebase = build_rebase(
+            vec![seg_t0_next.clone(), cross_name_dup],
+            vec![seg_t0.clone()],
+            vec![seg_c.clone(), seg_t0.clone()],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        assert!(matches!(
+            rebase.check_txn(&committed_consolidation, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+
+    // 7. Negative Invariant 3a: changed source fragment data file fails closed.
+    {
+        let mut latest = base_frags();
+        latest[4] = make_frag(4, "f4_rewritten.lance", None);
+        let mut rebase = build_rebase(
+            vec![seg_t0_next.clone()],
+            vec![seg_t0.clone()],
+            vec![seg_c.clone(), seg_t0.clone()],
+            base_frags(),
+            latest,
+            vec![],
+            HashMap::new(),
+        );
+        assert!(matches!(
+            rebase.check_txn(&committed_consolidation, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+
+    // 8. Negative Invariant 3b: deletion-vector restore protection fails closed.
+    {
+        let mut read = base_frags();
+        read[4] = make_frag(4, "f4.lance", Some(2));
+        let mut latest = base_frags();
+        latest[4] = make_frag(4, "f4.lance", None); // restored deletion file
+        let mut rebase = build_rebase(
+            vec![seg_t0_next.clone()],
+            vec![seg_t0.clone()],
+            vec![seg_c.clone(), seg_t0.clone()],
+            read,
+            latest,
+            vec![],
+            HashMap::new(),
+        );
+        assert!(matches!(
+            rebase.check_txn(&committed_consolidation, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+
+    // 9. Negative Invariant 5: overlapping fragment bitmap or None bitmap fails closed.
+    {
+        let overlap = make_vec_index(11, Some(&[3, 4, 5]), 6, Some(rq_details.clone()), 1);
+        let mut rebase = build_rebase(
+            vec![overlap],
+            vec![seg_t0.clone()],
+            vec![seg_c.clone(), seg_t0.clone()],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        assert!(matches!(
+            rebase.check_txn(&committed_consolidation, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+    {
+        let no_bitmap = make_vec_index(11, None, 6, Some(rq_details.clone()), 1);
+        let mut rebase = build_rebase(
+            vec![no_bitmap],
+            vec![seg_t0.clone()],
+            vec![seg_c.clone(), seg_t0.clone()],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        assert!(matches!(
+            rebase.check_txn(&committed_consolidation, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+
+    // 10. Negative Invariant 6: segment-count ceiling (>12) fails closed while ==12 rebases.
+    {
+        let wide_frags: Vec<Fragment> = (0u64..=15)
+            .map(|id| make_frag(id, &format!("f{id}.lance"), None))
+            .collect();
+        let seg_t0_tail = make_vec_index(30, Some(&[15]), 6, Some(rq_details.clone()), 1);
+        let mut at_ceiling = vec![seg_c.clone()];
+        for i in 0u8..10 {
+            let frag = 4 + u32::from(i);
+            at_ceiling.push(make_vec_index(
+                40 + i,
+                Some(&[frag]),
+                4,
+                Some(rq_details.clone()),
+                1,
+            ));
+        }
+        let mut rebase_at_limit = build_rebase(
+            vec![seg_t0_tail.clone()],
+            vec![],
+            at_ceiling.clone(),
+            wide_frags.clone(),
+            wide_frags.clone(),
+            vec![],
+            HashMap::new(),
+        );
+        assert!(
+            rebase_at_limit
+                .check_txn(&committed_consolidation, 6)
+                .is_ok(),
+            "live_after == 12 must rebase"
+        );
+
+        let mut over_ceiling = at_ceiling;
+        over_ceiling.push(make_vec_index(
+            50,
+            Some(&[14]),
+            4,
+            Some(rq_details.clone()),
+            1,
+        ));
+        let mut rebase_over_limit = build_rebase(
+            vec![seg_t0_tail],
+            vec![],
+            over_ceiling,
+            wide_frags.clone(),
+            wide_frags,
+            vec![],
+            HashMap::new(),
+        );
+        assert!(matches!(
+            rebase_over_limit.check_txn(&committed_consolidation, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+
+    // 11. Negative Invariant 7: concurrent append-vs-append fails closed.
+    {
+        let other_append = make_vec_index(13, Some(&[4]), 6, Some(rq_details), 1);
+        let mut rebase = build_rebase(
+            vec![seg_t0_fresh],
+            vec![],
+            vec![seg_a, other_append.clone()],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        let other = Transaction::new(
+            5,
+            Operation::CreateIndex {
+                new_indices: vec![other_append],
+                removed_indices: vec![],
+            },
+            None,
+        );
+        assert!(matches!(
+            rebase.check_txn(&other, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+
+    // 12. Negative Invariant 9: active version-aware untagged FRI remap fails closed.
+    {
+        let mut rebase = build_rebase(
+            vec![seg_t0_next.clone()],
+            vec![seg_t0.clone()],
+            vec![seg_c.clone(), seg_t0.clone()],
+            base_frags(),
+            base_frags(),
+            vec![make_fri_remap(5)],
+            HashMap::new(),
+        );
+        assert!(matches!(
+            rebase.check_txn(&committed_consolidation, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+
+    // 13. Negative Invariant 1b: default fail-closed predicate rejects rebase
+    // when no canonical vector details compatibility hook is supplied.
+    {
+        let mut rebase = build_rebase(
+            vec![seg_t0_next],
+            vec![seg_t0.clone()],
+            vec![seg_c, seg_t0],
+            base_frags(),
+            base_frags(),
+            vec![],
+            HashMap::new(),
+        );
+        rebase.set_vector_details_compatibility(|_, _| false);
+        assert!(matches!(
+            rebase.check_txn(&committed_consolidation, 6),
+            Err(Error::RetryableCommitConflict { .. })
+        ));
+    }
+}
+
+struct DisjointVectorRetryFixture {
+    rq_details: Arc<prost_types::Any>,
+    v2: Table,
+    v3: Table,
+    worker_b_txn: Transaction,
+    rebased_v3_txn: Transaction,
+}
+
+async fn setup_disjoint_vector_retry_fixture(num_frags: usize) -> DisjointVectorRetryFixture {
+    let rq_details = make_test_vec_details(&[8, 2, 50, 4, 8, 5, 16, 1]);
+    let v1 = Arc::new(test_dataset(num_frags, 3).await);
+    let base_ver = v1.manifest.version;
+
+    // v2: initial disjoint vector segments on fragments 0 and 1.
+    let seg_a = make_test_vec_index(1, Some(&[0]), base_ver, Some(rq_details.clone()), 1);
+    let seg_t0 = make_test_vec_index(3, Some(&[1]), base_ver, Some(rq_details.clone()), 1);
+    let v2 = CommitBuilder::new(v1)
+        .execute(Transaction::new(
+            base_ver,
+            Operation::CreateIndex {
+                new_indices: vec![seg_a.clone(), seg_t0.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // Worker B reads v2 and prepares a disjoint tail-fold under `embedding_idx`
+    // replacing `seg_t0` (UUID `[3; 16]`) with fresh output UUID `[11; 16]`.
+    let seg_t0_next = make_test_vec_index(
+        11,
+        Some(&[1, 2]),
+        v2.manifest.version,
+        Some(rq_details.clone()),
+        1,
+    );
+    let worker_b_txn = Transaction::new(
+        v2.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_t0_next],
+            removed_indices: vec![seg_t0],
+        },
+        None,
+    );
+
+    // v3: Worker A commits a disjoint consolidation on fragment 0 under `embedding_idx`.
+    let seg_c = make_test_vec_index(
+        10,
+        Some(&[0]),
+        v2.manifest.version,
+        Some(rq_details.clone()),
+        1,
+    );
+    let consolidation_txn = Transaction::new(
+        v2.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_c],
+            removed_indices: vec![seg_a],
+        },
+        None,
+    );
+    let v3 = CommitBuilder::new(Arc::new(v2.clone()))
+        .execute(consolidation_txn.clone())
+        .await
+        .unwrap();
+
+    // Attempt 1: Worker B checks v3 -> disjoint rebase exemption granted and `finish` succeeds.
+    let mut attempt1 = TransactionRebase::try_new(&v2, worker_b_txn.clone(), None)
+        .await
+        .unwrap()
+        .with_read_version_dataset(&v2)
+        .await
+        .unwrap();
+    attempt1.load_current_lineage(&v3).await.unwrap();
+    attempt1.set_vector_details_compatibility(|lhs, rhs| lhs == rhs);
+    assert!(
+        attempt1
+            .check_txn(&consolidation_txn, v3.manifest.version)
+            .is_ok(),
+        "Attempt 1 must receive disjoint rebase exemption"
+    );
+    let rebased_v3_txn = attempt1
+        .finish(&v3)
+        .await
+        .expect("Attempt 1 finish must succeed before concurrent takeover");
+
+    DisjointVectorRetryFixture {
+        rq_details,
+        v2,
+        v3,
+        worker_b_txn,
+        rebased_v3_txn,
+    }
+}
+
+#[tokio::test]
+async fn test_disjoint_vector_create_index_retry_revalidates_output_uuid_freshness() {
+    let DisjointVectorRetryFixture {
+        rq_details,
+        v2,
+        v3,
+        worker_b_txn,
+        ..
+    } = setup_disjoint_vector_retry_fixture(9).await;
+
+    // v4: Before Worker B publishes, another worker commits the SAME staged UUID
+    // `[11; 16]` under a DIFFERENT logical index name `other_idx`.
+    let mut other_name_seg =
+        make_test_vec_index(11, Some(&[2]), v3.manifest.version, Some(rq_details), 1);
+    other_name_seg.name = "other_idx".to_string();
+    let other_name_txn = Transaction::new(
+        v3.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![other_name_seg],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let v4 = CommitBuilder::new(Arc::new(v3))
+        .execute(other_name_txn.clone())
+        .await
+        .unwrap();
+
+    // Attempt 2: Publication retry checks only the newer commit (v4). Because
+    // `other_idx != embedding_idx`, `check_txn` does not hit the same-name
+    // predicate, so `finish` must re-prove output UUID freshness against v4's
+    // live manifest and fail closed instead of dropping `other_idx`'s segment.
+    let mut attempt2 = TransactionRebase::try_new(&v2, worker_b_txn, None)
+        .await
+        .unwrap()
+        .with_read_version_dataset(&v2)
+        .await
+        .unwrap();
+    attempt2.load_current_lineage(&v4).await.unwrap();
+    attempt2.set_vector_details_compatibility(|lhs, rhs| lhs == rhs);
+    assert!(
+        attempt2
+            .check_txn(&other_name_txn, v4.manifest.version)
+            .is_ok()
+    );
+    assert!(matches!(
+        attempt2.finish(&v4).await,
+        Err(Error::RetryableCommitConflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_disjoint_vector_create_index_retry_revalidates_removed_uuid_ownership() {
+    let DisjointVectorRetryFixture {
+        rq_details,
+        v3,
+        rebased_v3_txn,
+        ..
+    } = setup_disjoint_vector_retry_fixture(9).await;
+
+    // v4: Before Worker B publishes, another writer relists removed source UUID
+    // `[3; 16]` under a DIFFERENT logical index name `other_idx`.
+    let mut other_name_seg =
+        make_test_vec_index(3, Some(&[2]), v3.manifest.version, Some(rq_details), 1);
+    other_name_seg.name = "other_idx".to_string();
+    let other_name_txn = Transaction::new(
+        v3.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![other_name_seg],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let v4 = CommitBuilder::new(Arc::new(v3.clone()))
+        .execute(other_name_txn.clone())
+        .await
+        .unwrap();
+
+    // Attempt 2: Publication retry checks only the newer commit (v4). Because
+    // `other_idx != embedding_idx`, `check_txn` does not hit the same-name
+    // predicate, so `finish` must revalidate removal ownership against v4's
+    // live manifest and fail closed instead of dropping `other_idx`'s segment.
+    let mut attempt2 = TransactionRebase::try_new(&v3, rebased_v3_txn, None)
+        .await
+        .unwrap()
+        .with_read_version_dataset(&v3)
+        .await
+        .unwrap();
+    attempt2.load_current_lineage(&v4).await.unwrap();
+    attempt2.set_vector_details_compatibility(|lhs, rhs| lhs == rhs);
+    assert!(
+        attempt2
+            .check_txn(&other_name_txn, v4.manifest.version)
+            .is_ok()
+    );
+    assert!(matches!(
+        attempt2.finish(&v4).await,
+        Err(Error::RetryableCommitConflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_create_index_relist_same_uuid_across_unrelated_append_and_reject_modified_or_new_uuid()
+ {
+    let rq_details = make_test_vec_details(&[8, 2, 50, 4, 8, 5, 16, 1]);
+    let v1 = Arc::new(test_dataset(10, 3).await);
+    let base_ver = v1.manifest.version;
+
+    // v2: initial segment `seg_a` (UUID `[21; 16]`) under `embedding_idx` with
+    // sub-millisecond `created_at` precision retained in the commit cache while
+    // manifest reads truncate to milliseconds.
+    let mut seg_a = make_test_vec_index(21, Some(&[0]), base_ver, Some(rq_details.clone()), 1);
+    seg_a.created_at = Some(chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap());
+    let v2 = CommitBuilder::new(v1)
+        .execute(Transaction::new(
+            base_ver,
+            Operation::CreateIndex {
+                new_indices: vec![seg_a.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // v3: unrelated concurrent `Append` with a valid populated fragment leaves
+    // `seg_a` unchanged in the manifest.
+    let append_batch = arrow_array::RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("a", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("b", arrow_schema::DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![100, 101])),
+            Arc::new(arrow_array::Int32Array::from(vec![Some(1), Some(2)])),
+        ],
+    )
+    .unwrap();
+    let appended_file = crate::test_util::write_file(
+        &v2.state.storage,
+        &v2.state.base,
+        "relist_append.lance",
+        &append_batch,
+        lance_file::version::ConcreteFileVersion::V2_1,
+    )
+    .await;
+    let append_txn = Transaction::new(
+        v2.manifest.version,
+        Operation::Append {
+            fragments: vec![Fragment {
+                files: vec![appended_file],
+                physical_rows: Some(2),
+                ..Fragment::new(3)
+            }],
+        },
+        None,
+    );
+    let v3 = CommitBuilder::new(Arc::new(v2.clone()))
+        .execute(append_txn.clone())
+        .await
+        .unwrap();
+    // Simulate another session reading `v3` from disk (millisecond-truncated
+    // `created_at`) while `v2` retains the writer's nanosecond commit cache.
+    let mut v3_cold = v3.clone();
+    v3_cold
+        .state
+        .set_session(Arc::new(crate::TableSession::default()));
+    let cached_v2_seg = load_all_indices(&v2, None)
+        .await
+        .unwrap()
+        .iter()
+        .find(|idx| idx.uuid == seg_a.uuid)
+        .unwrap()
+        .clone();
+    let persisted_v3_seg = load_all_indices(&v3_cold, None)
+        .await
+        .unwrap()
+        .iter()
+        .find(|idx| idx.uuid == seg_a.uuid)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        cached_v2_seg.created_at.unwrap().timestamp_subsec_nanos(),
+        123_456_789
+    );
+    assert_eq!(
+        persisted_v3_seg
+            .created_at
+            .unwrap()
+            .timestamp_subsec_nanos(),
+        123_000_000
+    );
+
+    // Case 1: Legitimate same-UUID replacement (`operation.rs:79-84`) without
+    // explicit `removed_indices` must succeed when `seg_a` existed unchanged
+    // under the same name at the read snapshot (`v2`), even when `v2` retains
+    // nanosecond precision in cache and `v3_cold` recovers milliseconds from disk.
+    let seg_a_replacement = make_test_vec_index(
+        21,
+        Some(&[0, 1]),
+        v2.manifest.version,
+        Some(rq_details.clone()),
+        1,
+    );
+    let relist_txn = Transaction::new(
+        v2.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_a_replacement.clone()],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let mut relist_rebase = TransactionRebase::try_new(&v2, relist_txn.clone(), None)
+        .await
+        .unwrap()
+        .with_read_version_dataset(&v2)
+        .await
+        .unwrap();
+    relist_rebase.load_current_lineage(&v3_cold).await.unwrap();
+    assert!(
+        relist_rebase
+            .check_txn(&append_txn, v3_cold.manifest.version)
+            .is_ok()
+    );
+    assert!(
+        relist_rebase.finish(&v3_cold).await.is_ok(),
+        "relisting an unchanged same-name UUID from the read snapshot across an Append must succeed"
+    );
+
+    // Case 2: If a concurrent commit modifies that same UUID (`v4`), relisting
+    // it from stale read snapshot `v2` must fail closed on retry.
+    let seg_a_concurrent_mod = make_test_vec_index(
+        21,
+        Some(&[0, 2]),
+        v3.manifest.version,
+        Some(rq_details.clone()),
+        1,
+    );
+    let mod_txn = Transaction::new(
+        v3.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_a_concurrent_mod],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let v4 = CommitBuilder::new(Arc::new(v3.clone()))
+        .execute(mod_txn)
+        .await
+        .unwrap();
+    let mut modified_rebase = TransactionRebase::try_new(&v2, relist_txn, None)
+        .await
+        .unwrap()
+        .with_read_version_dataset(&v2)
+        .await
+        .unwrap();
+    modified_rebase.load_current_lineage(&v4).await.unwrap();
+    assert!(matches!(
+        modified_rebase.finish(&v4).await,
+        Err(Error::RetryableCommitConflict { .. })
+    ));
+
+    // Case 3: A newly occupied UUID that did not exist at `v2` (published in
+    // `v5` under another logical name) must be rejected on retry.
+    let mut newly_occupied = make_test_vec_index(
+        22,
+        Some(&[1]),
+        v4.manifest.version,
+        Some(rq_details.clone()),
+        1,
+    );
+    newly_occupied.name = "other_idx".to_string();
+    let other_txn = Transaction::new(
+        v4.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![newly_occupied],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let v5 = CommitBuilder::new(Arc::new(v4))
+        .execute(other_txn.clone())
+        .await
+        .unwrap();
+    let collide_txn = Transaction::new(
+        v2.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![make_test_vec_index(
+                22,
+                Some(&[0, 1]),
+                v2.manifest.version,
+                Some(rq_details),
+                1,
+            )],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let mut collide_rebase = TransactionRebase::try_new(&v2, collide_txn, None)
+        .await
+        .unwrap()
+        .with_read_version_dataset(&v2)
+        .await
+        .unwrap();
+    collide_rebase.load_current_lineage(&v5).await.unwrap();
+    assert!(
+        collide_rebase
+            .check_txn(&other_txn, v5.manifest.version)
+            .is_ok()
+    );
+    assert!(matches!(
+        collide_rebase.finish(&v5).await,
+        Err(Error::RetryableCommitConflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_exact_source_cas_create_index_retry_rejects_cross_name_uuid_ownership() {
+    let rq_details = make_test_vec_details(&[8, 2, 50, 4, 8, 5, 16, 1]);
+    let v1 = Arc::new(test_dataset(9, 3).await);
+    let base_ver = v1.manifest.version;
+
+    // v2: initial vector segment `seg_s` (UUID `[3; 16]`) on fragment 0 under `embedding_idx`.
+    let seg_s = make_test_vec_index(3, Some(&[0]), base_ver, Some(rq_details.clone()), 1);
+    let v2 = CommitBuilder::new(v1)
+        .execute(Transaction::new(
+            base_ver,
+            Operation::CreateIndex {
+                new_indices: vec![seg_s.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // Merge worker prepares an `EXACT_SOURCE_CAS_PROPERTY` replacement of `seg_s`
+    // under `embedding_idx` with fresh output UUID `[11; 16]`.
+    let seg_s_next = make_test_vec_index(
+        11,
+        Some(&[0]),
+        v2.manifest.version,
+        Some(rq_details.clone()),
+        1,
+    );
+    let mut cas_props = HashMap::new();
+    cas_props.insert(
+        lance_table::transaction::EXACT_SOURCE_CAS_PROPERTY.to_string(),
+        "true".to_string(),
+    );
+    let merge_txn = lance_table::transaction::TransactionBuilder::new(
+        v2.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_s_next],
+            removed_indices: vec![seg_s.clone()],
+        },
+    )
+    .transaction_properties(Some(Arc::new(cas_props)))
+    .build();
+
+    // v3: A disjoint same-name append commits on fragment 1 under `embedding_idx`.
+    let seg_append = make_test_vec_index(10, Some(&[1]), v2.manifest.version, Some(rq_details), 1);
+    let append_txn = Transaction::new(
+        v2.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_append],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let v3 = CommitBuilder::new(Arc::new(v2.clone()))
+        .execute(append_txn.clone())
+        .await
+        .unwrap();
+
+    // v4: Before the merge publishes, another writer relists UUID `[3; 16]`
+    // under `other_idx` while preserving the exact `fragment_bitmap`,
+    // `dataset_version`, and `base_id`.
+    let mut relisted_other_name = seg_s;
+    relisted_other_name.name = "other_idx".to_string();
+    let other_name_txn = Transaction::new(
+        v3.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![relisted_other_name],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let v4 = CommitBuilder::new(Arc::new(v3.clone()))
+        .execute(other_name_txn.clone())
+        .await
+        .unwrap();
+
+    // Attempt 1: Rebase across v3 (disjoint same-name append -> exemption
+    // admitted and `finish` succeeds while `seg_s` is still owned by `embedding_idx`).
+    let mut attempt1 = TransactionRebase::try_new(&v2, merge_txn, None)
+        .await
+        .unwrap()
+        .with_read_version_dataset(&v2)
+        .await
+        .unwrap();
+    attempt1.load_current_lineage(&v3).await.unwrap();
+    attempt1.set_vector_details_compatibility(|lhs, rhs| lhs == rhs);
+    assert!(
+        attempt1.check_txn(&append_txn, v3.manifest.version).is_ok(),
+        "disjoint same-name append must be admitted for exact-source CAS merge"
+    );
+    let rebased_v3_txn = attempt1
+        .finish(&v3)
+        .await
+        .expect("Attempt 1 finish must succeed while source UUID is owned by embedding_idx");
+
+    // Attempt 2: Publication retry checks only the newer commit (v4: cross-name
+    // UUID takeover). `other_idx != embedding_idx` passes per-txn check, so
+    // `finish` must reject instead of silently dropping `other_idx`'s segment by UUID.
+    let mut attempt2 = TransactionRebase::try_new(&v3, rebased_v3_txn, None)
+        .await
+        .unwrap()
+        .with_read_version_dataset(&v3)
+        .await
+        .unwrap();
+    attempt2.load_current_lineage(&v4).await.unwrap();
+    attempt2.set_vector_details_compatibility(|lhs, rhs| lhs == rhs);
+    assert!(
+        attempt2
+            .check_txn(&other_name_txn, v4.manifest.version)
+            .is_ok(),
+        "other-name transaction passes per-txn check; ownership is re-proven in finish"
+    );
+    let err = attempt2
+        .finish(&v4)
+        .await
+        .expect_err("exact-source CAS retry must reject removed UUID now owned by another index");
+    assert!(
+        matches!(err, Error::InvalidInput { .. }),
+        "expected InvalidInput on cross-name exact-source CAS takeover, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_staged_replay_skips_publication_uuid_freshness_guard() {
+    let rq_details = make_test_vec_details(&[8, 2, 50, 4, 8, 5, 16, 1]);
+    let v1 = test_dataset(10, 2).await;
+    let base_ver = v1.manifest.version;
+
+    // v2: segment `seg` is committed after `v1`.
+    let seg = make_test_vec_index(7, Some(&[0]), base_ver, Some(rq_details), 1);
+    let commit_txn = Transaction::new(
+        base_ver,
+        Operation::CreateIndex {
+            new_indices: vec![seg.clone()],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let v2 = CommitBuilder::new(Arc::new(v1.clone()))
+        .execute(commit_txn.clone())
+        .await
+        .unwrap();
+
+    // `replay_staged_segments` wraps already-committed source segments in a
+    // synthetic non-committing `CreateIndex` at their build version with
+    // `for_staged_replay()`. `finish` must allow projecting coverage without
+    // treating the already-committed UUID as a publication collision.
+    let mut staged = TransactionRebase::try_new(&v1, commit_txn.clone(), None)
+        .await
+        .unwrap()
+        .for_staged_replay();
+    staged.load_current_lineage(&v2).await.unwrap();
+    staged.check_txn(&commit_txn, v2.manifest.version).unwrap();
+    let replayed = staged
+        .finish(&v2)
+        .await
+        .expect("for_staged_replay must skip publication UUID freshness checks");
+    assert!(matches!(
+        replayed.operation,
+        Operation::CreateIndex {
+            ref new_indices,
+            ..
+        } if new_indices.len() == 1 && new_indices[0].uuid == seg.uuid
+    ));
+
+    // A normal committing rebase of the same already-committed UUID (built at
+    // `v1`, where it did not yet exist) must still reject at `finish`.
+    let mut committing = TransactionRebase::try_new(&v1, commit_txn, None)
+        .await
+        .unwrap()
+        .with_read_version_dataset(&v1)
+        .await
+        .unwrap();
+    committing.load_current_lineage(&v2).await.unwrap();
+    let err = committing
+        .finish(&v2)
+        .await
+        .expect_err("normal committing rebase must still reject already-committed output UUID");
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "expected RetryableCommitConflict on already-committed output UUID, got {err:?}"
+    );
 }

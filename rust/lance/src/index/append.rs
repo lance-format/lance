@@ -59,7 +59,6 @@ use crate::index::scalar::{
     load_fts_training_data, load_training_data, scan_training_data,
 };
 use crate::index::segment::segment_has_merge_primitive;
-use crate::index::vector::builder::rename_identity_column_to_row_id;
 use crate::index::vector::details::vector_index_details_default;
 
 mod vector_plan;
@@ -387,25 +386,11 @@ pub fn fragment_reuse_details_affect_segment(
     coverage: &RoaringBitmap,
     dataset_version: u64,
 ) -> bool {
-    details.versions.iter().any(|version| {
-        // A segment built at or before `version.dataset_version` predates the
-        // rewrite, even if its coverage already moved onto the new fragments.
-        version.dataset_version >= dataset_version
-            && version.groups.iter().any(|group| {
-                if group.changed_row_addrs.is_empty() {
-                    return false;
-                }
-                let covers_old = group
-                    .old_frags
-                    .iter()
-                    .any(|fragment| coverage.contains(fragment.id as u32));
-                let covers_new = group
-                    .new_frags
-                    .iter()
-                    .any(|fragment| coverage.contains(fragment.id as u32));
-                covers_old || covers_new
-            })
-    })
+    lance_table_runtime::frag_reuse::frag_reuse_details_affect_segment(
+        details,
+        coverage,
+        dataset_version,
+    )
 }
 
 pub fn fragment_reuse_affects_segment(
@@ -1003,6 +988,46 @@ async fn merge_scalar_indices<'a>(
         ));
     }
 
+    let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    // Exclude untagged-v0 BloomFilter segments whose pending remap exceeds the
+    // bounded summary-remap budget so `optimize_indices()` indexes newly
+    // appended fragments into a delta segment while preserving SafeDefer
+    // instead of aborting with NotSupported or triggering an unbounded rebuild.
+    if index_type == IndexType::BloomFilter
+        && !upgrade
+        && !options.retrain
+        && live_claim.is_none()
+        && !zone_has_stale_claim
+        && let Some(fri) = frag_reuse_index.as_deref()
+        && !selected_old_indices.is_empty()
+    {
+        let mut kept = Vec::with_capacity(selected_old_indices.len());
+        let mut deferred_any = false;
+        for segment in selected_old_indices {
+            if super::scalar::merge::bloomfilter_pending_remap_exceeds_budget(
+                dataset.as_ref(),
+                segment,
+                fri,
+            )
+            .await?
+            {
+                deferred_any = true;
+            } else {
+                kept.push(segment);
+            }
+        }
+        selected_old_indices = kept;
+        if deferred_any {
+            let has_refresh_target = !refresh.is_empty()
+                && selected_old_indices
+                    .iter()
+                    .any(|segment| refresh.iter().any(|r| r.uuid == segment.uuid));
+            if unindexed.is_empty() && selected_old_indices.len() <= 1 && !has_refresh_target {
+                return Ok(None);
+            }
+        }
+    }
+
     // For the delta case (`selected` empty) the reference is purely
     // for reading params; fall back to the last old index then.
     let reference_idx = selected_old_indices
@@ -1116,7 +1141,6 @@ async fn merge_scalar_indices<'a>(
         .index_details
         .as_deref()
         .and_then(super::scalar::json::merge_target_type);
-    let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let ngram_requires_rebuild = (index_type == IndexType::NGram
         || json_merge_target == Some(IndexType::NGram))
         && frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
@@ -1327,6 +1351,30 @@ async fn merge_scalar_indices<'a>(
                     field_path,
                     new_uuid,
                     rebuild_frags.iter().collect(),
+                    options.progress.clone(),
+                )
+                .await?
+            }
+            Err(Error::NotSupported { .. })
+                if pending_unmaterialized_remap
+                    && tagged_coverage.is_none()
+                    && index_type == IndexType::BloomFilter =>
+            {
+                // A BloomFilter zone whose remapped runs overflowed the
+                // in-memory expansion budget must stay deferred rather than
+                // aborting or falling back to an unbounded full rebuild.
+                if unindexed.is_empty() {
+                    return Ok(None);
+                }
+                selected_old_indices.clear();
+                frag_bitmap = base_unindexed_bitmap.clone();
+                copied_minor_version = None;
+                rebuild_scalar_segment(
+                    dataset.as_ref(),
+                    &training_reference,
+                    field_path,
+                    new_uuid,
+                    base_unindexed_bitmap.iter().collect(),
                     options.progress.clone(),
                 )
                 .await?
@@ -1547,13 +1595,13 @@ pub fn is_definition_only_segment(metadata: &IndexMetadata) -> bool {
 /// segment built before the row-address migration keeps taking row ids, so
 /// appending to it must not start handing it addresses. On a dataset without
 /// stable row ids the two columns hold the same numbers either way.
-async fn scan_vector_fragments(
+pub(super) async fn scan_vector_fragments(
     dataset: &Dataset,
     field_path: &str,
     column_nullable: bool,
     fragments: &[Fragment],
     row_addr_domain: bool,
-) -> Result<impl lance_io::stream::RecordBatchStream + Unpin + 'static> {
+) -> Result<impl lance_io::stream::RecordBatchStream + Unpin + 'static + use<>> {
     let mut scanner = dataset.scan();
     scanner.with_fragments(fragments.to_vec());
     if row_addr_domain {
@@ -1566,17 +1614,14 @@ async fn scan_vector_fragments(
         let column_expr = lance_datafusion::logical_expr::field_path_to_expr(field_path)?;
         scanner.filter_expr(column_expr.is_not_null());
     }
-    if let Some(batch_bytes) = super::vector::builder::constrained_vector_batch_bytes() {
-        super::vector::builder::configure_constrained_vector_scan(
-            &mut scanner,
-            dataset,
-            field_path,
-            batch_bytes,
-        )?;
-    }
-    Ok(rename_identity_column_to_row_id(
-        scanner.try_into_stream().await?,
-    ))
+    let fragment_ids: Vec<u32> = fragments.iter().map(|f| f.id as u32).collect();
+    super::vector::builder::open_bounded_vector_scan_stream(
+        &mut scanner,
+        dataset,
+        field_path,
+        Some(&fragment_ids),
+    )
+    .await
 }
 
 /// Train a column whose index is still only a definition, from the parameters

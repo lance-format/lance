@@ -2404,6 +2404,7 @@ async fn commit_optimize_indices_inner(
         }
     }
     let mut consolidation = consolidate::is_consolidation(options);
+    let enforce_partition_bounds = options.max_rows_to_upgrade.is_none();
     if consolidation && options.max_rows_to_upgrade.is_some() {
         let (ordinary, alone) = executed_upgrade_units(&planned, &results).await?;
         // An upgrade that ran the ordinary optimize for an output commits as
@@ -2416,12 +2417,13 @@ async fn commit_optimize_indices_inner(
                 .cloned()
                 .collect::<Vec<_>>();
             if !rebuilt_alone.is_empty() {
-                consolidate::validate_commit(&planned, &planned, &mut rebuilt_alone).await?;
+                consolidate::validate_commit(&planned, &planned, &mut rebuilt_alone, false).await?;
             }
         }
     }
     let read_version = if consolidation {
-        consolidate::validate_commit(dataset, &planned, &mut results).await?;
+        consolidate::validate_commit(dataset, &planned, &mut results, enforce_partition_bounds)
+            .await?;
         if results.is_empty() {
             return Ok(());
         }

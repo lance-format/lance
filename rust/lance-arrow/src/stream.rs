@@ -98,6 +98,7 @@ where
                     offset,
                     state.max_bytes,
                     state.deep_copy,
+                    false,
                     &mut dict_cache,
                 )
                 .map_err(E::from)?;
@@ -159,9 +160,15 @@ where
             } else {
                 CompactedDictCache::default()
             };
-            let (slice, next_offset) =
-                take_next_slice(&batch, 0, state.max_bytes, state.deep_copy, &mut dict_cache)
-                    .map_err(E::from)?;
+            let (slice, next_offset) = take_next_slice(
+                &batch,
+                0,
+                state.max_bytes,
+                state.deep_copy,
+                false,
+                &mut dict_cache,
+            )
+            .map_err(E::from)?;
             if next_offset < batch.num_rows() {
                 state.pending = Some((batch, next_offset, dict_cache));
             }
@@ -192,16 +199,37 @@ fn should_pass_through_single_row(batch: &RecordBatch, row: usize, max_bytes: us
     row_bytes > max_bytes && row_bytes.saturating_mul(4) >= batch.get_array_memory_size()
 }
 
+/// Extract a single next slice starting at `offset` within `max_bytes`,
+/// deep-copying backing buffers and compacting any dictionary arrays so each
+/// slice carries only the dictionary entries referenced by its rows.
+///
+/// Exposed for internal scalar index stream wrappers that account the retained
+/// parent batch on a shared DataFusion `MemoryPool` while delegating slice
+/// sizing and dictionary compaction to this single implementation.
+#[doc(hidden)]
+pub fn take_next_compact_slice(
+    batch: &RecordBatch,
+    offset: usize,
+    max_bytes: usize,
+) -> Result<(RecordBatch, usize), ArrowError> {
+    let mut dict_cache = CompactedDictCache::for_batch(batch, max_bytes);
+    take_next_slice(batch, offset, max_bytes, true, true, &mut dict_cache)
+}
+
 /// Extract a single next slice starting at `offset` within `max_bytes`.
 ///
 /// When `deep_copy` is true, pre-sizes the row window against post-copy
 /// materialized bytes (bounding `.gc()` copies for byte views and per-slice
 /// compacted dictionaries for dictionary arrays) before copying that single slice.
+/// When `force_compact_single_row` is true, 1-row slices are always compacted
+/// rather than passed through zero-copy so callers that already filtered out
+/// unsliced singletons never retain oversized parent backing buffers.
 fn take_next_slice(
     batch: &RecordBatch,
     offset: usize,
     max_bytes: usize,
     deep_copy: bool,
+    force_compact_single_row: bool,
     dict_cache: &mut CompactedDictCache,
 ) -> Result<(RecordBatch, usize), ArrowError> {
     let remaining = batch.num_rows() - offset;
@@ -213,7 +241,8 @@ fn take_next_slice(
         };
         let out = if deep_copy
             && remaining == 1
-            && !should_pass_through_single_row(batch, offset, max_bytes)
+            && (force_compact_single_row
+                || !should_pass_through_single_row(batch, offset, max_bytes))
         {
             deep_copy_batch_sliced_compact_dictionaries(&slice, max_bytes, dict_cache)?
         } else {
@@ -232,7 +261,10 @@ fn take_next_slice(
 
     let mut len = estimate_deep_copy_rows_for_budget(batch, offset, max_bytes).min(remaining);
     loop {
-        if len == 1 && should_pass_through_single_row(batch, offset, max_bytes) {
+        if len == 1
+            && !force_compact_single_row
+            && should_pass_through_single_row(batch, offset, max_bytes)
+        {
             return Ok((batch.slice(offset, 1), offset + 1));
         }
         let copied = deep_copy_batch_sliced_compact_dictionaries(
@@ -648,7 +680,7 @@ fn slice_batch(
     let mut dict_cache = CompactedDictCache::for_batch(&batch, max_bytes);
     while offset < batch.num_rows() {
         let (slice, next_offset) =
-            take_next_slice(&batch, offset, max_bytes, deep_copy, &mut dict_cache)?;
+            take_next_slice(&batch, offset, max_bytes, deep_copy, false, &mut dict_cache)?;
         result.push(slice);
         offset = next_offset;
     }

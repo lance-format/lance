@@ -2599,7 +2599,7 @@ pub mod tests {
             .unwrap();
 
         dataset.index_cache.clear().await;
-        for &(name, _, _) in specs {
+        for &(name, _, ref target) in specs {
             let seg = dataset.load_index_by_name(name).await.unwrap().unwrap();
             let resolved = open_row_id_remapping(&dataset, &seg, &NoOpMetricsCollector)
                 .await
@@ -2622,8 +2622,10 @@ pub mod tests {
                 "{name}: first open should be a cold load"
             );
 
-            // Second open while retaining `first` (exercises genuine warm-handle hit
-            // including for snapshot-backed lazy BloomFilter!).
+            // Second open while retaining `first`: non-Bloom JSON targets reuse the
+            // cached live `Arc<dyn ScalarIndex>`, while lazy BloomFilter targets
+            // rebind per request from the cached snapshot without reloading from
+            // storage so deferred reads stay bound to the caller's scheduler.
             let warm_metrics = LocalMetricsCollector::default();
             let second = open_scalar_index(&dataset, "json", &seg, &warm_metrics)
                 .await
@@ -2635,10 +2637,17 @@ pub mod tests {
                 0,
                 "{name}: second open must hit warm index cache without reloading"
             );
-            assert!(
-                Arc::ptr_eq(&first, &second),
-                "{name}: warm hit should reuse the cached Arc<dyn ScalarIndex>"
-            );
+            if matches!(target, BuiltinIndexType::BloomFilter) {
+                assert!(
+                    !Arc::ptr_eq(&first, &second),
+                    "{name}: warm hit must rebind lazy BloomFilter per request"
+                );
+            } else {
+                assert!(
+                    Arc::ptr_eq(&first, &second),
+                    "{name}: warm hit should reuse the cached Arc<dyn ScalarIndex>"
+                );
+            }
 
             // Release both live handles, then open again to confirm post-release warm/rebind works
             // without triggering a cold reload.

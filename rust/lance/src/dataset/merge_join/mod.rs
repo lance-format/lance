@@ -67,9 +67,10 @@ use super::utils::trim_source_dictionaries;
 pub(in crate::dataset) mod accounting;
 pub(in crate::dataset) mod common;
 pub(in crate::dataset) mod spill;
+pub(in crate::dataset) use accounting::array_range_bytes;
 pub(super) use accounting::interleave_selection_workspace_bytes;
 use accounting::{
-    array_range_bytes, array_range_peak_bytes, batch_row_bytes, check_legacy_v1_hash_budget,
+    array_range_peak_bytes, batch_row_bytes, check_legacy_v1_hash_budget,
     check_legacy_v1_restored_budget, col_32bit_offset_row_bytes, expanded_key_bytes,
     expanded_key_range_bytes, full_batch_row_bytes, hash_entry_bytes, legacy_v1_peak_bytes,
     null_interleave_workspace_bytes, null_take_workspace_bytes, schema_null_output_row_bytes,
@@ -459,7 +460,8 @@ async fn merge_fragments_with_options(
 
     let out_schema = Arc::new(right_schema.project(&keep_indices)?);
     let mut new_schema: Schema = left_schema.merge(out_schema.as_ref())?;
-    new_schema.try_set_field_id(Some(target.dataset().manifest.max_field_id()))?;
+    let max_field_id = target.dataset().table_view().load_max_field_id().await?;
+    new_schema.try_set_field_id(Some(max_field_id))?;
     let write_schema = new_schema.project_by_schema(
         out_schema.as_ref(),
         OnMissing::Error,

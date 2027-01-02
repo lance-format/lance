@@ -91,14 +91,15 @@ pub(in crate::scalar::inverted) fn score_sum_upper_bound(
 pub(super) type ScoreContribution = ((u32, u32), f32);
 
 /// Largest `f32` partial score that `score_sum_cannot_compete` still rejects
-/// under the exclusive floor, given the other clauses' upper bound. The
-/// rejection predicate is monotone in the partial score, so every score at or
-/// below the returned limit is rejected and every score above it competes.
-/// Returns `None` when no finite score is rejected.
-pub(super) fn exclusive_partial_score_limit(
+/// under `floor_mode`, given the other clauses' upper bound. The rejection
+/// predicate is monotone in the partial score, so every score at or below the
+/// returned limit is rejected and every score above it competes. Returns
+/// `None` when no finite score is rejected.
+pub(super) fn partial_score_limit(
     remaining_upper_bound: f64,
     floor: f32,
     upper_bound_factor: f64,
+    floor_mode: CompetitiveFloorMode,
 ) -> Option<f32> {
     let rejects = |score: f32| {
         score_sum_cannot_compete(
@@ -106,7 +107,7 @@ pub(super) fn exclusive_partial_score_limit(
             remaining_upper_bound,
             floor,
             upper_bound_factor,
-            CompetitiveFloorMode::Exclusive,
+            floor_mode,
         )
     };
     if !remaining_upper_bound.is_finite() || !floor.is_finite() {
@@ -114,7 +115,12 @@ pub(super) fn exclusive_partial_score_limit(
     }
     // Start from the real-valued boundary and walk at most a few ULPs to the
     // exact f32 boundary of the (monotone) predicate.
-    let mut limit = ((f64::from(floor) / upper_bound_factor) - remaining_upper_bound) as f32;
+    let cutoff = match floor_mode {
+        CompetitiveFloorMode::Exclusive => floor,
+        CompetitiveFloorMode::Inclusive if floor > 0.0 => floor.next_down(),
+        CompetitiveFloorMode::Inclusive => floor,
+    };
+    let mut limit = ((f64::from(cutoff) / upper_bound_factor) - remaining_upper_bound) as f32;
     if !limit.is_finite() {
         return None;
     }
@@ -160,6 +166,20 @@ pub(super) fn exclusive_partial_score_limit(
         }
     }
     Some(lo)
+}
+
+#[cfg(test)]
+pub(super) fn exclusive_partial_score_limit(
+    remaining_upper_bound: f64,
+    floor: f32,
+    upper_bound_factor: f64,
+) -> Option<f32> {
+    partial_score_limit(
+        remaining_upper_bound,
+        floor,
+        upper_bound_factor,
+        CompetitiveFloorMode::Exclusive,
+    )
 }
 
 pub(super) fn next_down_f32(value: f32) -> f32 {
