@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 
 use super::action::{
@@ -26,7 +27,7 @@ use crate::rowids::version::SpilledRowLineage;
 pub struct StagedChanges {
     working: WorkingManifest,
     steps: Vec<UserStep>,
-    next_local_fragment_id: u32,
+    next_local_fragment_id: u64,
     requires_original_version: bool,
     write_schema_dirty: bool,
     cached_manifest: Option<(Manifest, Vec<IndexMetadata>)>,
@@ -39,11 +40,14 @@ impl StagedChanges {
         indices: Vec<IndexMetadata>,
         config: &ManifestBuildConfig,
     ) -> Result<Self> {
+        // Start local fragment tokens above committed fragments so uncontended
+        // index segments need no fragment-id aliases.
+        let start = base.max_fragment_id().map_or(0, |id| id.saturating_add(1));
         let working = WorkingManifest::at_read_version(base, indices, config)?;
         Ok(Self {
             working,
             steps: Vec::new(),
-            next_local_fragment_id: 0,
+            next_local_fragment_id: start,
             requires_original_version: false,
             write_schema_dirty: false,
             cached_manifest: None,
@@ -63,6 +67,11 @@ impl StagedChanges {
         self.working.local_fragment_ids().into_keys().collect()
     }
 
+    /// Map each staged local fragment ID in this working manifest to its local token.
+    pub fn local_fragment_tokens(&self) -> HashMap<u64, u32> {
+        self.working.local_fragment_ids()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
     }
@@ -71,7 +80,7 @@ impl StagedChanges {
         &self.steps
     }
 
-    pub fn next_local_fragment_id(&self) -> u32 {
+    pub fn next_local_fragment_id(&self) -> u64 {
         self.next_local_fragment_id
     }
 
@@ -110,11 +119,7 @@ impl StagedChanges {
             if let Action::AddFragment(add) = action
                 && let Some(token) = add.parts().id.local()
             {
-                let candidate = token.checked_add(1).ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "Staged step local fragment token {token} overflows u32"
-                    ))
-                })?;
+                let candidate = advance_local_fragment_token(token)?;
                 next_local_id = next_local_id.max(candidate);
             }
         }
@@ -200,7 +205,7 @@ pub struct StagedStep<'a> {
     changes: &'a mut StagedChanges,
     label: String,
     actions: Vec<Action>,
-    next_local_fragment_id: u32,
+    next_local_fragment_id: u64,
     local_frags: HashMap<u64, u32>,
     pins_base_version: bool,
 }
@@ -226,17 +231,12 @@ impl<'a> StagedStep<'a> {
         let mut staged_actions = Vec::with_capacity(iter.size_hint().0.saturating_mul(2));
         let mut next_local_id = self.next_local_fragment_id;
         for fragment in iter {
-            let token = next_local_id;
-            let next_id = token.checked_add(1).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Staged step local fragment token {token} overflows u32"
-                ))
-            })?;
+            let token = local_fragment_id(next_local_id)?;
             let frag_ref = Ref::Local(token);
             let new_actions =
                 actions_for_new_fragment(frag_ref, fragment, true, &self.changes.working)?;
             staged_actions.extend(new_actions);
-            next_local_id = next_id;
+            next_local_id = u64::from(token) + 1;
             refs.push(frag_ref);
         }
         self.actions.extend(staged_actions);
@@ -387,11 +387,7 @@ impl<'a> StagedStep<'a> {
         if let Action::AddFragment(ref add) = action
             && let Some(token) = add.parts().id.local()
         {
-            let candidate = token.checked_add(1).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Staged step local fragment token {token} overflows u32"
-                ))
-            })?;
+            let candidate = advance_local_fragment_token(token)?;
             self.next_local_fragment_id = self.next_local_fragment_id.max(candidate);
         }
         self.actions.push(action);
@@ -418,6 +414,26 @@ impl<'a> StagedStep<'a> {
         }
         Ok(Some(outcome))
     }
+}
+
+fn local_fragment_id(id: u64) -> Result<u32> {
+    u32::try_from(id)
+        .ok()
+        .filter(|&token| token != RowAddress::TOMBSTONE_FRAG)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Staged fragment id {id} does not fit in a local fragment id"
+            ))
+        })
+}
+
+fn advance_local_fragment_token(token: u32) -> Result<u64> {
+    if token == RowAddress::TOMBSTONE_FRAG {
+        return Err(Error::invalid_input(format!(
+            "Staged step local fragment token {token} is reserved"
+        )));
+    }
+    Ok(u64::from(token) + 1)
 }
 
 /// Lower one newly written fragment into [`AddFragment`] and [`AddDataFile`]
@@ -619,8 +635,8 @@ mod tests {
             )],
         )
         .unwrap();
-        assert_eq!(refs1, vec![Ref::Local(0)]);
-        assert_eq!(changes.next_local_fragment_id(), 1);
+        assert_eq!(refs1, vec![Ref::Local(1)]);
+        assert_eq!(changes.next_local_fragment_id(), 2);
         assert!(!changes.requires_original_version());
         assert!(!changes.write_schema_dirty());
 
@@ -644,8 +660,8 @@ mod tests {
             )],
         )
         .unwrap();
-        assert_eq!(refs2, vec![Ref::Local(1)]);
-        assert_eq!(changes.next_local_fragment_id(), 2);
+        assert_eq!(refs2, vec![Ref::Local(2)]);
+        assert_eq!(changes.next_local_fragment_id(), 3);
 
         let (final_manifest, final_indices) = changes.built_manifest().unwrap();
         assert_eq!(final_manifest.fragments.len(), 3);
@@ -753,10 +769,10 @@ mod tests {
                     ConcreteFileVersion::V2_1,
                 )])
                 .unwrap();
-            assert_eq!(refs, vec![Ref::Local(0)]);
+            assert_eq!(refs, vec![Ref::Local(1)]);
         }
         assert!(changes.is_empty());
-        assert_eq!(changes.next_local_fragment_id(), 0);
+        assert_eq!(changes.next_local_fragment_id(), 1);
 
         // Empty step commit is a no-op and does not record a UserStep.
         let outcome = changes.step("empty").commit().unwrap();
@@ -787,7 +803,7 @@ mod tests {
         assert!(matches!(err, Error::NotSupported { .. }), "{err}");
         assert!(err.to_string().contains("deletion_file"), "{err}");
         assert!(changes.is_empty());
-        assert_eq!(changes.next_local_fragment_id(), 0);
+        assert_eq!(changes.next_local_fragment_id(), 1);
 
         // Rejecting during commit (removing a nonexistent fragment) leaves StagedChanges untouched.
         let err = {
@@ -806,7 +822,7 @@ mod tests {
             "expected missing fragment error, got {err}"
         );
         assert!(changes.is_empty());
-        assert_eq!(changes.next_local_fragment_id(), 0);
+        assert_eq!(changes.next_local_fragment_id(), 1);
     }
 
     #[test]
@@ -1035,7 +1051,7 @@ mod tests {
 
         let mut step = changes.step("rewrite_both");
         assert_eq!(step.fragment_ref(0), Ref::Committed(0));
-        assert_eq!(step.fragment_ref(1), Ref::Local(0));
+        assert_eq!(step.fragment_ref(1), Ref::Local(1));
         step.tombstone_field_data(0, vec![1]);
         step.add_data_file(
             0,
@@ -1126,7 +1142,7 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
         assert!(step.commit().unwrap().is_none());
         assert!(changes.is_empty());
-        assert_eq!(changes.next_local_fragment_id(), 0);
+        assert_eq!(changes.next_local_fragment_id(), 1);
     }
 
     #[test]
@@ -1241,7 +1257,7 @@ mod tests {
         frag.files[1].base_id = Some(added_base_id);
         frag.physical_rows = Some(2);
         let refs = step2.add_fragments(vec![frag]).unwrap();
-        assert_eq!(refs, vec![Ref::Local(0)]);
+        assert_eq!(refs, vec![Ref::Local(1)]);
         step2.commit().unwrap();
 
         let mut step3 = changes.step("tombstone_local_field");

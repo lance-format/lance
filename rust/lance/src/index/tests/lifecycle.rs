@@ -1522,6 +1522,78 @@ async fn test_commit_existing_index_segments_rejects_mixed_index_detail_types() 
     );
 }
 
+#[tokio::test]
+async fn test_commit_existing_index_segments_two_workers_publish_absent_index() {
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+    let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let base = Dataset::write(
+        reader,
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(base.get_fragments().len(), 2);
+
+    // Two independent workers start from the same snapshot where "by_id" is absent
+    // and build disjoint segments for fragment 0 and fragment 1.
+    let mut worker_a = Dataset::open(dir.as_str()).await.unwrap();
+    let mut worker_b = Dataset::open(dir.as_str()).await.unwrap();
+    let params = ScalarIndexParams::default();
+
+    let seg_a = worker_a
+        .index_segment_builder(&["id"], IndexType::BTree, &params)
+        .fragments(vec![0])
+        .execute()
+        .await
+        .unwrap();
+    let seg_b = worker_b
+        .index_segment_builder(&["id"], IndexType::BTree, &params)
+        .fragments(vec![1])
+        .execute()
+        .await
+        .unwrap();
+    let seg_b_uuid = seg_b.uuid();
+
+    worker_a
+        .commit_existing_index_segments("by_id", "id", vec![seg_a])
+        .await
+        .unwrap();
+    // Worker B still sits on v1 where "by_id" was absent: independent publication
+    // from a stale snapshot conflicts rather than silently merging.
+    let err = worker_b
+        .commit_existing_index_segments("by_id", "id", vec![seg_b.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(worker_b.manifest.version, 1);
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "expected RetryableCommitConflict, got {err}"
+    );
+
+    // After refreshing to v2 (where "by_id" now exists), Worker B reuses its
+    // previously written physical segment and extends cleanly.
+    worker_b.checkout_latest().await.unwrap();
+    worker_b
+        .commit_existing_index_segments("by_id", "id", vec![seg_b])
+        .await
+        .unwrap();
+
+    let latest = Dataset::open(dir.as_str()).await.unwrap();
+    let indices = latest.load_indices_by_name("by_id").await.unwrap();
+    assert_eq!(indices.len(), 2);
+    assert!(indices.iter().any(|idx| idx.uuid == seg_b_uuid));
+    let mut covered = RoaringBitmap::new();
+    for idx in &indices {
+        covered |= idx.fragment_bitmap.as_ref().unwrap();
+    }
+    assert_eq!(covered, RoaringBitmap::from_iter([0, 1]));
+}
+
 #[rstest]
 #[case::analyzer(InvertedIndexParams::default())]
 #[case::split_identifiers(InvertedIndexParams::code().split_identifiers(false))]

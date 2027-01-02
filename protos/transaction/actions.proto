@@ -574,6 +574,11 @@ message AddIndexSegment {
    * Fragments covered by this segment (resolved to a fragment_bitmap at apply,
    * and remapped under fragment relocation).
    *
+   * Segment files must store each Ref::Local fragment under its local id. If
+   * apply assigns a different id, local_fragment_aliases maps the local id to
+   * it. A local id must not equal any Ref::Committed id in the same segment,
+   * since both would be stored under the same id.
+   *
    * Absent means the coverage is unknown, which is what the MemWAL system
    * index carries and what pre-bitmap segments read back as.
    * That is a different statement from a present-but-empty list, which says the

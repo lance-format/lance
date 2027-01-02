@@ -7,12 +7,13 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest, reject_frag_reuse_h
 use super::footprint::IndexIdentity;
 use super::proto::{non_empty, required};
 use super::{FieldRef, Footprint, Ref};
-use crate::format::{IndexFile, IndexMetadata, pb, pb_actions};
+use crate::format::{IndexDetailsType, IndexFile, IndexMetadata, pb, pb_actions};
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use lance_core::deepsize::{Context, DeepSizeOf};
+use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZero;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -48,6 +49,11 @@ pub struct AddIndexSegmentParts {
     pub index_version: i32,
     /// The fragments this segment covers. An empty list says the segment
     /// covers nothing.
+    ///
+    /// For [`Ref::Local`], the index files store each fragment's local id, and
+    /// `apply` builds [`IndexMetadata::local_fragment_aliases`] when the
+    /// committed id differs. A local id must not collide with any
+    /// [`Ref::Committed`] id in the same segment.
     ///
     /// `None` says no coverage is recorded, which only the MemWAL system index
     /// (`__lance_mem_wal`) may say: it is not served per fragment. A user index
@@ -127,6 +133,8 @@ impl AddIndexSegment {
     /// * The segment indexes every row of `covered_fragments` as the version it
     ///   reflects holds them, keyed on `fields` and carrying the values of
     ///   `covering_fields`, and no other rows.
+    /// * When `covered_fragments` contains [`Ref::Local`] references, the
+    ///   segment's files store each fragment's local id as its fragment id.
     /// * If `data_change` is `false`, the segment holds no rows a reader can
     ///   see. That is true of an ordinary index, which is derived state, and
     ///   not of the MemWAL index.
@@ -137,8 +145,10 @@ impl AddIndexSegment {
     /// # Errors
     ///
     /// Rejects an empty `name`, unset `covered_fragments` on any index but
-    /// the MemWAL system index, and `covering_fields` that repeat a field or
-    /// come with no `fields` to key on.
+    /// the MemWAL system index, `covering_fields` that repeat a field or
+    /// come with no `fields` to key on, duplicate [`Ref::Local`] ids,
+    /// [`Ref::Local`] colliding with a [`Ref::Committed`] id in the same
+    /// segment, and [`Ref::Local`] carrying [`RowAddress::TOMBSTONE_FRAG`].
     pub fn try_new_unchecked(mut parts: AddIndexSegmentParts) -> Result<Self> {
         parts.name = non_empty(parts.name, "AddIndexSegment.name")?;
         if parts.covered_fragments.is_none() && parts.name != MEM_WAL_INDEX_NAME {
@@ -166,6 +176,40 @@ impl AddIndexSegment {
                  at least one field must remain indexed",
                 parts.name, parts.covering_fields
             )));
+        }
+        if let Some(covered) = &parts.covered_fragments {
+            let mut committed_ids = BTreeSet::new();
+            let mut local_ids = BTreeSet::new();
+            for &reference in covered {
+                match reference {
+                    Ref::Committed(id) => {
+                        committed_ids.insert(id);
+                    }
+                    Ref::Local(local_id) => {
+                        if local_id == RowAddress::TOMBSTONE_FRAG {
+                            return Err(Error::invalid_input(format!(
+                                "AddIndexSegment for index '{}' covers reserved local fragment id {local_id}",
+                                parts.name
+                            )));
+                        }
+                        if !local_ids.insert(local_id) {
+                            return Err(Error::invalid_input(format!(
+                                "AddIndexSegment for index '{}' covers local fragment {local_id} more than once",
+                                parts.name
+                            )));
+                        }
+                    }
+                }
+            }
+            if let Some(&local_id) = local_ids
+                .iter()
+                .find(|&&local_id| committed_ids.contains(&u64::from(local_id)))
+            {
+                return Err(Error::invalid_input(format!(
+                    "AddIndexSegment for index '{}' uses fragment id {local_id} as both committed and local in covered_fragments",
+                    parts.name
+                )));
+            }
         }
         Ok(Self { parts })
     }
@@ -237,7 +281,7 @@ impl AddIndexSegment {
                 .map(|reference| state.resolve_clustering(reference))
                 .transpose()?,
             metadata: self.parts.metadata.as_ref().clone(),
-            local_fragment_aliases: Default::default(),
+            local_fragment_aliases: self.resolve_local_fragment_aliases(state)?,
             minor_version: self.parts.minor_version,
         };
         // Cannot fail: the constructor refused repeated or keyless covering
@@ -245,6 +289,19 @@ impl AddIndexSegment {
         metadata
             .validate_covering_fields()
             .map_err(ApplyError::Internal)?;
+        // On rebase, `resolve_coverage` already pinned the base version for
+        // non-aliasable segments so `WorkingManifest::build` rejects the rebase
+        // as a conflict (and replay at `read_version` still catches invalid
+        // caller-supplied aliases here as `NotSupported`).
+        if !metadata.local_fragment_aliases.is_empty()
+            && !metadata.supports_local_fragment_aliases()
+            && !state.is_rebasing()
+        {
+            return Err(ApplyError::Unsupported(Error::not_supported(format!(
+                "AddIndexSegment for index '{}' cannot carry local fragment aliases without supported scalar index details",
+                metadata.name
+            ))));
+        }
         state.check_index_beside_tagged_history("AddIndexSegment", &metadata)?;
 
         state.add_index_segment(metadata)
@@ -327,18 +384,68 @@ impl AddIndexSegment {
         Ok(version)
     }
 
+    fn resolve_local_fragment_aliases(
+        &self,
+        state: &WorkingManifest,
+    ) -> ApplyResult<BTreeMap<u32, u32>> {
+        let Some(covered) = &self.parts.covered_fragments else {
+            return Ok(BTreeMap::new());
+        };
+        let mut aliases = BTreeMap::new();
+        let mut committed_ids = BTreeSet::new();
+        for &reference in covered {
+            let Ref::Local(local_id) = reference else {
+                continue;
+            };
+            let committed = state.resolve_fragment(reference)?;
+            if !state.has_live_fragment(committed) {
+                return Err(ApplyError::rejected(format!(
+                    "AddIndexSegment for index '{}' covers {reference:?}, which was removed earlier in this operation",
+                    self.parts.name
+                )));
+            }
+            let committed = u32::try_from(committed).map_err(|_| {
+                ApplyError::rejected(format!(
+                    "AddIndexSegment for index '{}' covers fragment {committed}, which does not fit in a fragment id",
+                    self.parts.name
+                ))
+            })?;
+            if committed == RowAddress::TOMBSTONE_FRAG {
+                return Err(ApplyError::rejected(format!(
+                    "AddIndexSegment for index '{}' resolves local fragment {local_id} to {committed}, which is reserved",
+                    self.parts.name
+                )));
+            }
+            if !committed_ids.insert(committed) {
+                return Err(ApplyError::rejected(format!(
+                    "AddIndexSegment for index '{}' resolves more than one local fragment to committed fragment {committed}",
+                    self.parts.name
+                )));
+            }
+            if local_id != committed {
+                aliases.insert(local_id, committed);
+            }
+        }
+        Ok(aliases)
+    }
+
     fn resolve_coverage(
         &self,
         fragments: &[Ref],
         state: &mut WorkingManifest,
     ) -> ApplyResult<RoaringBitmap> {
+        let can_alias = self
+            .parts
+            .index_details
+            .as_ref()
+            .and_then(|details| IndexDetailsType::from_url(&details.type_url))
+            .is_some_and(IndexDetailsType::supports_local_fragment_aliases);
         fragments
             .iter()
             .map(|fragment| {
-                // Physical index segments built over a locally staged fragment embed
-                // provisional fragment IDs (row addresses), so rebasing across a concurrent
-                // commit that shifts local fragment allocation would misaddress rows.
-                if fragment.local().is_some() {
+                // Segments without local_fragment_aliases support embed provisional
+                // fragment IDs and must pin the base version.
+                if fragment.local().is_some() && !can_alias {
                     state.note_pins_base_version();
                 }
                 let id = state.resolve_fragment(*fragment)?;
@@ -1281,6 +1388,7 @@ mod tests {
                 Action::AddIndexSegment(
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                         covered_fragments: Some(vec![Ref::Local(0)]),
+                        index_details: btree_details(),
                         ..segment("fresh", vec![FieldRef::Local(0)]).into_parts()
                     })
                     .unwrap(),
@@ -1532,7 +1640,8 @@ mod tests {
                 })),
                 Action::AddIndexSegment(
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
-                        covered_fragments: Some(vec![Ref::Committed(0), Ref::Local(0)]),
+                        covered_fragments: Some(vec![Ref::Local(0)]),
+                        index_details: btree_details(),
                         ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
                     })
                     .unwrap(),
@@ -1542,10 +1651,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            indices[0].fragment_bitmap,
-            Some([0, 1].into_iter().collect())
-        );
+        assert_eq!(indices[0].fragment_bitmap, Some([1].into_iter().collect()));
+        assert_eq!(indices[0].local_fragment_aliases, BTreeMap::from([(0, 1)]));
     }
 
     #[test]
@@ -1725,5 +1832,264 @@ mod tests {
             history.into_iter().collect(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_local_fragment_aliases_follow_the_fragment_high_water() {
+        use crate::transaction::action::RemoveFragment;
+
+        let local_add = |id: Ref| {
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                id,
+                physical_rows: 10,
+                row_id_meta: None,
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: true,
+            }))
+        };
+        let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            covered_fragments: Some(vec![Ref::Local(0)]),
+            index_details: btree_details(),
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+
+        let low = backed_manifest();
+        let (_, low_indices) = apply_with_indices(
+            &low,
+            vec![
+                local_add(Ref::Local(0)),
+                Action::AddIndexSegment(action.clone()),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(low_indices[0].local_fragment_aliases.get(&0), Some(&1));
+        assert!(low_indices[0].fragment_bitmap.as_ref().unwrap().contains(1));
+
+        let mut high = low;
+        high.max_fragment_id = Some(9);
+        let (_, high_indices) = apply_with_indices(
+            &high,
+            vec![local_add(Ref::Local(0)), Action::AddIndexSegment(action)],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(high_indices[0].local_fragment_aliases.get(&0), Some(&10));
+        assert!(
+            high_indices[0]
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .contains(10)
+        );
+        assert_eq!(low_indices[0].uuid, high_indices[0].uuid);
+
+        let mut near_top = backed_manifest();
+        near_top.max_fragment_id = Some(RowAddress::TOMBSTONE_FRAG - 3);
+        let first_committed = RowAddress::TOMBSTONE_FRAG - 2;
+        let second_committed = RowAddress::TOMBSTONE_FRAG - 1;
+        let two_locals = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            covered_fragments: Some(vec![Ref::Local(0), Ref::Local(1)]),
+            index_details: btree_details(),
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+        let (_, two_local_indices) = apply_with_indices(
+            &near_top,
+            vec![
+                local_add(Ref::Local(0)),
+                local_add(Ref::Local(1)),
+                Action::AddIndexSegment(two_locals),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            two_local_indices[0].local_fragment_aliases,
+            BTreeMap::from([(0, first_committed), (1, second_committed)])
+        );
+
+        let removed_err = apply_with_indices(
+            &backed_manifest(),
+            vec![
+                local_add(Ref::Local(0)),
+                Action::RemoveFragment(RemoveFragment::new(Ref::Local(0))),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        covered_fragments: Some(vec![Ref::Local(0)]),
+                        index_details: btree_details(),
+                        ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    })
+                    .unwrap(),
+                ),
+            ],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(removed_err, Error::InvalidInput { .. }),
+            "{removed_err}"
+        );
+
+        for bad_parts in [
+            AddIndexSegmentParts {
+                covered_fragments: Some(vec![Ref::Committed(0), Ref::Local(0)]),
+                ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+            },
+            AddIndexSegmentParts {
+                covered_fragments: Some(vec![Ref::Local(0), Ref::Local(0)]),
+                ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+            },
+            AddIndexSegmentParts {
+                covered_fragments: Some(vec![Ref::Local(RowAddress::TOMBSTONE_FRAG)]),
+                ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+            },
+        ] {
+            let err = AddIndexSegment::try_new_unchecked(bad_parts).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        }
+
+        // Uncontended apply leaves aliases empty; higher high-water aliases only local fragments.
+        let mixed_action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            covered_fragments: Some(vec![Ref::Committed(0), Ref::Local(1)]),
+            index_details: btree_details(),
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+        let (_, uncontended_mixed) = apply_with_indices(
+            &backed_manifest(),
+            vec![
+                local_add(Ref::Local(1)),
+                Action::AddIndexSegment(mixed_action.clone()),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            uncontended_mixed[0].fragment_bitmap,
+            Some([0, 1].into_iter().collect())
+        );
+        assert!(uncontended_mixed[0].local_fragment_aliases.is_empty());
+
+        let mut contended = backed_manifest();
+        contended.max_fragment_id = Some(1);
+        let (_, contended_mixed) = apply_with_indices(
+            &contended,
+            vec![
+                local_add(Ref::Local(1)),
+                Action::AddIndexSegment(mixed_action),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            contended_mixed[0].fragment_bitmap,
+            Some([0, 2].into_iter().collect())
+        );
+        assert_eq!(
+            contended_mixed[0].local_fragment_aliases,
+            BTreeMap::from([(1, 2)])
+        );
+    }
+
+    #[test]
+    fn test_proto_decode_enforces_coverage_invariants_and_identity_alias_replay() {
+        let base_proto =
+            pb_actions::AddIndexSegment::from(&segment("by_a", vec![FieldRef::Committed(0)]));
+
+        for bad_refs in [
+            vec![Ref::Committed(0), Ref::Local(0)],
+            vec![Ref::Local(0), Ref::Local(0)],
+            vec![Ref::Local(RowAddress::TOMBSTONE_FRAG)],
+        ] {
+            let message = pb_actions::AddIndexSegment {
+                covered_fragments: Some(pb_actions::FragmentCoverage {
+                    fragments: bad_refs.into_iter().map(pb_actions::Ref::from).collect(),
+                }),
+                ..base_proto.clone()
+            };
+            let err = AddIndexSegment::try_from(message).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        }
+
+        let local_action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            covered_fragments: Some(vec![Ref::Local(0)]),
+            index_details: btree_details(),
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+        let decoded =
+            AddIndexSegment::try_from(pb_actions::AddIndexSegment::from(&local_action)).unwrap();
+        let add_local = Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: Ref::Local(0),
+            physical_rows: 10,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: true,
+        }));
+
+        let mut empty_manifest = backed_manifest();
+        empty_manifest.fragments = Arc::new(Vec::new());
+        empty_manifest.max_fragment_id = None;
+        let (_, empty_indices) = apply_with_indices(
+            &empty_manifest,
+            vec![add_local.clone(), Action::AddIndexSegment(decoded.clone())],
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(empty_indices[0].local_fragment_aliases.is_empty());
+
+        let (_, shifted_indices) = apply_with_indices(
+            &backed_manifest(),
+            vec![add_local, Action::AddIndexSegment(decoded)],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            shifted_indices[0].local_fragment_aliases,
+            BTreeMap::from([(0, 1)])
+        );
+    }
+
+    #[rstest]
+    #[case::missing_details(None)]
+    #[case::vector(vector_details())]
+    #[case::minhash(Some(Arc::new(prost_types::Any { type_url: "type.googleapis.com/lance.index.pb.MinHashLshIndexDetails".into(), value: Vec::new() })))]
+    #[case::json(Some(Arc::new(prost_types::Any { type_url: "type.googleapis.com/lance.index.pb.JsonIndexDetails".into(), value: Vec::new() })))]
+    #[case::unknown_plugin(Some(Arc::new(prost_types::Any { type_url: "type.googleapis.com/example.CustomIndexDetails".into(), value: Vec::new() })))]
+    fn test_unsupported_segment_rejects_local_fragment_aliases(
+        #[case] details: Option<Arc<prost_types::Any>>,
+    ) {
+        let add = Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: Ref::Local(0),
+            physical_rows: 10,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: true,
+        }));
+        let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            covered_fragments: Some(vec![Ref::Local(0)]),
+            index_details: details,
+            ..segment("idx", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+
+        let err = apply_with_indices(
+            &backed_manifest(),
+            vec![add, Action::AddIndexSegment(action)],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err}");
     }
 }
