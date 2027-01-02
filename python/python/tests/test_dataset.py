@@ -463,6 +463,52 @@ def test_pydantic_mutated_nested_list(tmp_path, entry_point, dtype):
                 write()
 
 
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize("dtype", [None, pa.float64()])
+def test_pydantic_mutated_constrained_list(tmp_path, entry_point, dtype):
+    from pydantic import PositiveInt
+
+    class Payment(BaseModel):
+        amounts: list[PositiveInt]
+        tip: Optional[PositiveInt] = None
+
+    schema = None
+    if dtype is not None:
+        schema = pa.schema([("amounts", pa.list_(dtype)), ("tip", pa.int64())])
+
+    def write(rows, mode="create"):
+        if entry_point == "write_dataset":
+            return lance.write_dataset(rows, tmp_path, schema=schema, mode=mode)
+        return lance.LanceDataset.from_pydantic_model(
+            Payment, rows, tmp_path, schema=schema, mode=mode
+        )
+
+    good = Payment(amounts=[1, 2], tip=3)
+    fractional = Payment(amounts=[1])
+    fractional.amounts = [1.75]
+
+    with pytest.warns(UserWarning, match="Pydantic serializer warnings"):
+        if dtype is None:
+            with pytest.raises(ValueError, match=r"1\.75.*amounts"):
+                write([good, fractional])
+            assert not list(tmp_path.iterdir())
+            ds = write([good])
+            assert ds.schema.field("amounts").type == pa.list_(pa.int64())
+            with pytest.raises(ValueError, match=r"1\.75.*amounts"):
+                write([fractional], mode="append")
+            reopened = lance.dataset(tmp_path)
+            assert reopened.version == ds.version
+            assert reopened.to_table().to_pylist() == [{"amounts": [1, 2], "tip": 3}]
+        else:
+            write([good, fractional])
+            write([fractional], mode="append")
+            assert lance.dataset(tmp_path).to_table().to_pylist() == [
+                {"amounts": [1.0, 2.0], "tip": 3},
+                {"amounts": [1.75], "tip": None},
+                {"amounts": [1.75], "tip": None},
+            ]
+
+
 @pytest.mark.parametrize(
     "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
 )
