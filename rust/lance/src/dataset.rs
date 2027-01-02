@@ -79,6 +79,7 @@ pub(crate) mod fragment_pruning;
 pub(crate) mod fragment_slice;
 mod hash_joiner;
 pub mod index;
+mod join_representation;
 pub mod mem_wal;
 mod merge_join;
 mod metadata;

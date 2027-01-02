@@ -23,6 +23,7 @@ use lance_core::{Error, ROW_ADDR, Result, is_system_column};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
+use lance_table_runtime::write::representation::TableRepresentation;
 use roaring::RoaringBitmap;
 
 use super::{FileFragment, FragmentUpdateColumnsResult, duplicate_field_path, relax_nullability};
@@ -46,6 +47,8 @@ struct AlignedColumns {
     write_schema: Schema,
     /// `write_schema` as Arrow, with nullability relaxed.
     write_arrow_schema: SchemaRef,
+    /// Converts strings and binaries to the types of the dataset schema.
+    representation: Option<TableRepresentation>,
     /// Converts the value columns to the form the file stores them in.
     adapter: SchemaAdapter,
     /// Fed back to the updater for a read batch with no live rows.
@@ -329,6 +332,12 @@ impl FileFragment {
         }
 
         let value_schema = Arc::new(source_schema.project(&value_indices)?);
+        let representation =
+            TableRepresentation::try_new(&value_schema, self.schema(), write_version);
+        let value_schema = match &representation {
+            Some(representation) => representation.schema().clone(),
+            None => value_schema,
+        };
         let supplied = self.schema().project_by_schema(
             value_schema.as_ref(),
             OnMissing::Error,
@@ -378,6 +387,7 @@ impl FileFragment {
             row_addr_index,
             value_indices,
             write_schema,
+            representation,
             adapter: SchemaAdapter::new(value_schema),
             empty_values: RecordBatch::new_empty(write_arrow_schema.clone()),
             write_arrow_schema,
@@ -428,9 +438,14 @@ impl FileFragment {
         supplied: &RecordBatch,
         columns: &AlignedColumns,
     ) -> Result<RecordBatch> {
+        let values = supplied.project(&columns.value_indices)?;
+        let values = match &columns.representation {
+            Some(representation) => representation.convert_batch(&values)?,
+            None => values,
+        };
         let values = columns
             .adapter
-            .to_physical_batch(supplied.project(&columns.value_indices)?)?
+            .to_physical_batch(values)?
             .project_by_schema(&columns.write_arrow_schema)?;
         Ok(values)
     }

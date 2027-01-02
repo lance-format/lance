@@ -39,7 +39,7 @@ use arrow_array::{
     AnyDictionaryArray, Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericListArray,
     MapArray, OffsetSizeTrait, RecordBatch, RecordBatchOptions, StructArray, UInt64Array,
 };
-use arrow_buffer::NullBuffer;
+use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaRef};
 use arrow_select::take::take;
@@ -341,11 +341,12 @@ fn convert_array(array: &ArrayRef, target: &FieldRef, path: &str) -> Result<Arra
         }
         DataType::Map(entries, sorted) => {
             let array = array.as_map();
-            let values: ArrayRef = Arc::new(array.entries().clone());
+            let (offsets, start, len) = used_offsets(array.offsets());
+            let values: ArrayRef = Arc::new(array.entries().slice(start, len));
             let converted = convert_array(&values, entries, &child_path(entries))?;
             Arc::new(MapArray::try_new(
                 entries.clone(),
-                array.offsets().clone(),
+                offsets,
                 converted.as_struct().clone(),
                 array.nulls().cloned(),
                 *sorted,
@@ -361,13 +362,27 @@ fn convert_list<O: OffsetSizeTrait>(
     item_path: &str,
 ) -> Result<ArrayRef> {
     let array = array.as_list::<O>();
-    let values = convert_array(array.values(), item, item_path)?;
+    let (offsets, start, len) = used_offsets(array.offsets());
+    let values = convert_array(&array.values().slice(start, len), item, item_path)?;
     Ok(Arc::new(GenericListArray::<O>::try_new(
         item.clone(),
-        array.offsets().clone(),
+        offsets,
         values,
         array.nulls().cloned(),
     )?))
+}
+
+/// The start and length of the values that `offsets` refers to, and the offsets into just those.
+/// A slice of a list or map array keeps all values of the whole array.
+fn used_offsets<O: OffsetSizeTrait>(offsets: &OffsetBuffer<O>) -> (OffsetBuffer<O>, usize, usize) {
+    let start = offsets[0].as_usize();
+    let len = offsets[offsets.len() - 1].as_usize() - start;
+    let offsets = if start == 0 {
+        offsets.clone()
+    } else {
+        OffsetBuffer::from_lengths(offsets.lengths())
+    };
+    (offsets, start, len)
 }
 
 /// Encode a column of Arrow JSON text as the stored JSON, through the
@@ -586,5 +601,54 @@ fn sum_valid(nulls: Option<&NullBuffer>, lengths: impl Iterator<Item = usize>) -
             .filter_map(|(length, is_valid)| is_valid.then_some(length))
             .sum(),
         None => lengths.sum(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::builder::{LargeStringBuilder, ListBuilder, MapBuilder};
+    use arrow_cast::cast;
+
+    use super::*;
+
+    /// Writes split a batch into slices, which must not convert the whole batch each time.
+    #[test]
+    fn test_convert_only_values_of_a_slice() {
+        let mut list = ListBuilder::new(LargeStringBuilder::new());
+        let mut map = MapBuilder::new(None, LargeStringBuilder::new(), LargeStringBuilder::new());
+        for row in 0..200 {
+            list.append_value([Some(row.to_string())]);
+            map.keys().append_value(row.to_string());
+            map.values().append_value("v");
+            map.append(true).unwrap();
+        }
+        let list: ArrayRef = Arc::new(list.finish());
+        let map: ArrayRef = Arc::new(map.finish());
+
+        // 200 values do not fit an Int8 dictionary, but the 50 of the slice do.
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let item = Arc::new(ArrowField::new("item", dictionary, true));
+        let target = Arc::new(ArrowField::new("list", DataType::List(item), true));
+        let converted = convert_array(&list.slice(150, 50), &target, "list").unwrap();
+        let converted = converted.as_list::<i32>();
+        assert_eq!(converted.values().len(), 50);
+        let texts = cast(converted.values(), &DataType::LargeUtf8).unwrap();
+        assert_eq!(&texts, &list.as_list::<i32>().values().slice(150, 50));
+        assert!((0..50).all(|row| converted.value_length(row) == 1));
+
+        let entries = DataType::Struct(
+            vec![
+                ArrowField::new("keys", DataType::Utf8, false),
+                ArrowField::new("values", DataType::Utf8, true),
+            ]
+            .into(),
+        );
+        let entries = Arc::new(ArrowField::new("entries", entries, false));
+        let target = Arc::new(ArrowField::new("map", DataType::Map(entries, false), true));
+        let converted = convert_array(&map.slice(150, 50), &target, "map").unwrap();
+        let converted = converted.as_map();
+        assert_eq!(converted.entries().len(), 50);
+        assert_eq!(converted.keys().as_string::<i32>().value(0), "150");
+        assert!((0..50).all(|row| converted.value_length(row) == 1));
     }
 }
