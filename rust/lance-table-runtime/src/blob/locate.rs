@@ -253,6 +253,90 @@ pub async fn collect_blob_v2_descriptor_files(
 /// `(base_id, uri)`.
 pub type ExternalBlobSizes = HashMap<(u32, String), u64>;
 
+pub(super) async fn open_blob_files(
+    table: &Table,
+    field_id: u32,
+    fragment_ids: &[u32],
+    descriptions: &StructArray,
+) -> Result<Vec<Option<BlobFile>>> {
+    if BlobV2Layout::classify(descriptions.fields()) != Some(BlobV2Layout::Descriptor) {
+        return Err(Error::invalid_input(format!(
+            "Expected Blob V2 descriptor fields (kind, position, size, blob_id, blob_uri), got {:?}",
+            descriptions.fields()
+        )));
+    }
+    if fragment_ids.len() != descriptions.len() {
+        return Err(Error::invalid_input(format!(
+            "fragment_ids length {} does not match descriptor count {}",
+            fragment_ids.len(),
+            descriptions.len()
+        )));
+    }
+    let schema_id = i32::try_from(field_id).map_err(|_| {
+        Error::invalid_input(format!(
+            "field_id {field_id} exceeds the stored field ID range"
+        ))
+    })?;
+    let field = table.schema().field_by_id(schema_id).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "Blob field_id {field_id} not found in dataset schema"
+        ))
+    })?;
+    if !field.is_blob_v2() {
+        return Err(Error::invalid_input(format!(
+            "field_id {field_id} ({}) is not a Blob V2 field",
+            field.name
+        )));
+    }
+    // Validate every descriptor and fragment before resolving external lengths.
+    let stored = (0..descriptions.len())
+        .map(|row| StoredBlob::parse(descriptions, row))
+        .collect::<Result<Vec<_>>>()?;
+    let mut checked_fragments = roaring::RoaringBitmap::new();
+    for (index, (blob, &fragment_id)) in stored.iter().zip(fragment_ids).enumerate() {
+        if blob.is_none() || !checked_fragments.insert(fragment_id) {
+            continue;
+        }
+        let fragment = table
+            .view()
+            .find_fragment(u64::from(fragment_id))
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "descriptor index {index} references missing fragment_id {fragment_id}"
+                ))
+            })?;
+        if fragment.data_file_for_field(field_id).is_none() {
+            return Err(Error::invalid_input(format!(
+                "descriptor index {index}: field_id {field_id} has no data file in fragment_id {fragment_id}"
+            )));
+        }
+        if fragment
+            .overlays
+            .iter()
+            .any(|overlay| overlay.data_file.fields.contains(&schema_id))
+        {
+            return Err(Error::invalid_input(format!(
+                "descriptor index {index}: field_id {field_id} has overlays in fragment_id {fragment_id}; use locate_blobs with physical row addresses"
+            )));
+        }
+    }
+    let mut locator = BlobLocator::new(table, field_id);
+    locator.prefetch_external_sizes(descriptions).await?;
+    let mut files = Vec::with_capacity(stored.len());
+    for (blob, &fragment_id) in stored.iter().zip(fragment_ids) {
+        files.push(match blob {
+            // Without overlays for this field, every offset selects the same data file.
+            Some(blob) => Some(
+                locator
+                    .locate(blob, RowAddress::first_row(fragment_id).into())
+                    .await?,
+            ),
+            None => None,
+        });
+    }
+    Ok(files)
+}
+
 /// The data file that holds a blob field within one fragment.
 #[derive(Clone)]
 struct BlobReadLocation {
