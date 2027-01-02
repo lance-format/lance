@@ -46,7 +46,7 @@ use roaring::RoaringBitmap;
 use super::adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
 use super::{
     AnnIndexMetrics, LateSearchBudget, SegmentFilter, UnseenRowSource, restrict_to_segment,
-    retain_rows_with_vectors, segment_owns_rows,
+    segment_owns_rows,
 };
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::search_memory::{SegmentSearchMemory, with_search_memory};
@@ -429,12 +429,12 @@ impl LateSearchProgress {
 ///
 /// `candidates[i]` holds query `i`'s best early-search rows from all deltas and
 /// is extended in place with its late-search rows (or the unseen prefilter rows
-/// at `+inf` distance when fewer than `k` rows can match). Rounds admit whole
+/// at their exact distance when fewer than `k` rows can match). Rounds admit whole
 /// queries under a shared probe cap; deltas share each query's found count, so
 /// a query stops as soon as its budget is met.
 ///
-/// `source` validates fragment ownership and indexable vectors before emitting
-/// unseen rows. Test indices without a backing dataset have no source.
+/// `source` validates fragment ownership and reads the vectors of the unseen rows.
+/// Test indices without a backing dataset have no source and leave them unscored.
 pub(super) async fn late_search(
     deltas: &[BatchDelta],
     dim: usize,
@@ -467,8 +467,9 @@ pub(super) async fn late_search(
     // Rows found so far, counted like the single-query `initial_ids` (capped at k).
     let mut found: Vec<usize> = candidates.iter().map(|c| k - c.missing()).collect();
     let mut is_active: Vec<bool> = Vec::with_capacity(query_count);
-    // Allowed rows that have a vector, read once for every query that needs them.
-    let mut allowed_with_vectors: Option<HashSet<u64>> = None;
+    // Queries that return every allowed row the early search did not reach instead of
+    // probing further, because fewer than k rows can match the prefilter.
+    let mut emitting: Vec<usize> = Vec::new();
     for query_index in 0..query_count {
         if !needs_late[query_index] || found[query_index] >= k {
             is_active.push(false);
@@ -477,35 +478,40 @@ pub(super) async fn late_search(
         let emit_unseen = stop
             .can_emit_from_mask(found[query_index], &prefilter_mask, source)
             .await;
-        if emit_unseen
-            && allowed_with_vectors.is_none()
-            && let Some(source) = source
-        {
-            // The shortcut below returns at most k allowed rows; read them once.
-            let rows = prefilter_mask
-                .iter_addrs()
-                .into_iter()
-                .flatten()
-                .map(u64::from)
-                .collect();
-            allowed_with_vectors = Some(
-                retain_rows_with_vectors(
-                    &source.dataset,
-                    &deltas[0].query.column,
-                    rows,
-                    source.address_domain,
-                    deltas[0].index.metric_type(),
-                )
-                .await?
-                .into_iter()
-                .collect(),
-            );
+        if emit_unseen {
+            emitting.push(query_index);
         }
-        if emit_unseen && let Some(allowed) = prefilter_mask.iter_addrs() {
-            // Fewer than k rows can match the prefilter: return every allowed row
-            // the early search did not reach instead of probing further. As in the
-            // single-query path, a restricted delta emits only the rows it owns and
-            // an unrestricted delta emits every allowed row.
+        is_active.push(!emit_unseen && found[query_index] < budget);
+    }
+    if !emitting.is_empty() {
+        // The mask lists its rows, or it could not have counted them.
+        let allowed: Vec<u64> = prefilter_mask
+            .iter_addrs()
+            .into_iter()
+            .flatten()
+            .map(u64::from)
+            .collect();
+        let scored = match source {
+            Some(source) => {
+                // Every delta holds the same batch query, and all segments share one
+                // metric and index type.
+                let BatchDelta { query, index, .. } = &deltas[0];
+                let keys = emitting
+                    .iter()
+                    .map(|query_index| query.key.slice(query_index * dim, dim))
+                    .collect();
+                source
+                    .score(&query.column, &allowed, keys, index.as_ref())
+                    .await?
+            }
+            None => {
+                let unscored = allowed.iter().map(|addr| (f32::INFINITY, *addr)).collect();
+                vec![unscored; emitting.len()]
+            }
+        };
+        for (&query_index, scored) in emitting.iter().zip(scored) {
+            // As in the single-query path, a restricted delta emits only the rows it
+            // owns and an unrestricted delta emits every allowed row.
             let joining: Vec<&BatchDelta> = deltas
                 .iter()
                 .filter(|delta| delta.joins_late_search(query_index))
@@ -517,32 +523,26 @@ pub(super) async fn late_search(
                 .iter()
                 .map(|hit| hit.row_id)
                 .collect();
-            let unseen: Vec<MinHashHit> = allowed
-                .map(u64::from)
-                .filter(|&addr| {
-                    allowed_with_vectors
-                        .as_ref()
-                        .is_none_or(|rows| rows.contains(&addr))
-                        && (is_unrestricted
-                            || joining.iter().any(|delta| {
-                                delta
-                                    .filter
-                                    .result_mask
-                                    .as_ref()
-                                    .is_some_and(|mask| mask.selected(addr))
-                            }))
+            let unseen: Vec<MinHashHit> = scored
+                .into_iter()
+                .filter(|&(_, addr)| {
+                    (is_unrestricted
+                        || joining.iter().any(|delta| {
+                            delta
+                                .filter
+                                .result_mask
+                                .as_ref()
+                                .is_some_and(|mask| mask.selected(addr))
+                        }))
                         && seen.insert(addr)
                 })
-                .map(|row_id| MinHashHit {
-                    distance: OrderedFloat(f32::INFINITY),
+                .map(|(distance, row_id)| MinHashHit {
+                    distance: OrderedFloat(distance),
                     row_id,
                 })
                 .collect();
             candidates[query_index].extend(unseen);
-            is_active.push(false);
-            continue;
         }
-        is_active.push(found[query_index] < budget);
     }
 
     let max_wave = get_num_compute_intensive_cpus().max(1);

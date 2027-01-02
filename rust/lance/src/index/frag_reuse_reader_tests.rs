@@ -554,7 +554,7 @@ async fn adaptive_vector_search_in_shared_fragment(
         );
         assert_eq!(
             known["_distance"].as_primitive::<Float32Type>().values(),
-            &vec![f32::INFINITY; rows]
+            &vec![100.0 * 100.0; rows]
         );
     }
     reserve_rewrite_destinations(&mut dataset).await;

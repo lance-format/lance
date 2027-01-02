@@ -961,8 +961,7 @@ pub fn filter_multivector_batch(
 /// `List<FixedSizeList>` columns, ineligible individual tokens matching IVF's
 /// `Flatten` + `NormalizeTransformer` + `KeepFiniteVectors` pipeline) and
 /// non-finite distances before flat `SortExec(fetch=k)` top-k selection, while
-/// leaving unrefined `ANNIvfSubIndexExec` plans (and their selective-prefilter
-/// `+inf` placeholder distances) untouched.
+/// leaving unrefined `ANNIvfSubIndexExec` plans untouched.
 pub(super) fn wrap_knn_vector_distance_exec(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -2065,7 +2064,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_selective_prefilter_indexed_base_preserves_unseen_inf_placeholders() {
+    async fn test_selective_prefilter_indexed_base_scores_unseen_rows() {
         use arrow_array::{ArrayRef, Float32Array};
         use arrow_schema::{DataType, Field, Schema};
         use futures::TryStreamExt;
@@ -2176,8 +2175,8 @@ mod tests {
         assert!(fixed[0].1.is_finite());
 
         // 2. Adaptive probe (`minimum_nprobes = 1 < maximum_nprobes = 32`, no refinement):
-        // initially found id=0 keeps its finite distance, while unseen valid ids (2000, 3000, 3100)
-        // in distant unprobed partitions survive with `+inf` placeholder distances (`test_fewer_than_k_results` parity).
+        // initially found id=0 keeps its distance, while the valid ids (2000, 3000, 3100) in distant
+        // unprobed partitions come back at their exact distances (`test_fewer_than_k_results` parity).
         let adaptive_batches: Vec<RecordBatch> =
             LsmScanner::new(base, vec![], vec!["id".to_string()])
                 .filter(filter)
@@ -2199,24 +2198,15 @@ mod tests {
             4,
             "all 4 valid prefiltered rows must survive: {adaptive:?}"
         );
-        for &(id, dist) in &adaptive {
-            if id == 0 {
-                assert!(
-                    dist.is_finite(),
-                    "initially probed id=0 must retain finite distance"
-                );
-            } else {
-                assert!(
-                    [2000, 3000, 3100].contains(&id),
-                    "unexpected id={id} in adaptive results"
-                );
-                assert_eq!(
-                    dist,
-                    f32::INFINITY,
-                    "unseen valid prefilter row id={id} must retain +inf placeholder"
-                );
-            }
-        }
+        assert_eq!(adaptive[0], fixed[0]);
+        assert_eq!(
+            adaptive[1..],
+            [
+                (2000, 4_000_000.0),
+                (3000, 9_000_000.0),
+                (3100, 9_610_000.0)
+            ]
+        );
     }
 
     #[tokio::test]

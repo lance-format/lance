@@ -4576,9 +4576,8 @@ async fn test_rq_zero_lower_bound_keeps_near_multivector_matches(
     }
 }
 
-/// Late search can return the rows of a selective prefilter without scoring
-/// them, at an infinite distance. A search with a lower bound of zero has a
-/// range, so it must score them.
+/// Late search can return the rows of a selective prefilter without probing for
+/// them. A search with a lower bound of zero has a range, so it must probe.
 #[rstest]
 #[tokio::test]
 async fn test_rq_zero_lower_bound_scores_every_row(
@@ -9148,7 +9147,7 @@ async fn test_cosine_zero_query_prefilter_multivec_and_types() {
     use arrow_array::{Float16Array, Float64Array};
     use half::f16;
 
-    // Selective prefilter with low search_effort (unseen-row shortcut returns +inf on main).
+    // Selective prefilter with low search_effort (late search takes the unseen-row shortcut).
     let mut pf = Box::pin(TestVectorDataset::new(LanceFileVersion::Stable, true))
         .await
         .unwrap();
