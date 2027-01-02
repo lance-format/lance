@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use arrow::record_batch::RecordBatchIterator;
+use arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_ipc::reader::StreamReader;
+use arrow_schema::{ArrowError, Schema as ArrowSchema, SchemaRef};
 use bytes::Bytes;
 use futures::StreamExt;
 use lance::dataset::refs::check_valid_branch;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
+use lance_arrow::decimal::{NarrowDecimalError, narrow_batch, narrowed_schema};
 use lance_core::{Error, Result};
 use lance_io::storage::Error as StorageError;
 use lance_io::storage::Path;
@@ -21,6 +23,49 @@ use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{DescribeTableRequest, Identity, TableExistsRequest};
 
 use super::{DirectoryNamespace, TableStatus, manifest};
+
+struct NarrowedReader {
+    inner: Box<dyn RecordBatchReader + Send>,
+    schema: SchemaRef,
+}
+
+impl Iterator for NarrowedReader {
+    type Item = std::result::Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|batch| {
+            batch.and_then(|batch| {
+                narrow_batch(batch, &self.schema).map_err(|err| match err {
+                    NarrowDecimalError::Overflow { .. } => {
+                        ArrowError::from(Error::invalid_input(err.to_string()))
+                    }
+                    NarrowDecimalError::Arrow(err) => err,
+                })
+            })
+        })
+    }
+}
+
+impl RecordBatchReader for NarrowedReader {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
+/// Narrows `Decimal128` values in `reader` to matching `Decimal32` / `Decimal64`
+/// fields of `target`, or returns `reader` unchanged when no field changes.
+pub(super) fn narrow_reader_for_target(
+    reader: Box<dyn RecordBatchReader + Send>,
+    target: &ArrowSchema,
+) -> Box<dyn RecordBatchReader + Send> {
+    match narrowed_schema(&reader.schema(), target) {
+        Some(schema) => Box::new(NarrowedReader {
+            inner: reader,
+            schema,
+        }),
+        None => reader,
+    }
+}
 
 impl DirectoryNamespace {
     pub(super) fn manifest_ns_for_read(&self) -> Option<&Arc<manifest::ManifestNamespace>> {
@@ -797,14 +842,11 @@ impl DirectoryNamespace {
         Ok(())
     }
 
-    pub(super) async fn write_reader_to_table(
+    fn write_params(
         &self,
-        table_uri: &str,
-        branch: Option<&str>,
-        reader: Box<dyn arrow::record_batch::RecordBatchReader + Send>,
         mode: WriteMode,
         extra_storage_options: Option<HashMap<String, String>>,
-    ) -> Result<Dataset> {
+    ) -> WriteParams {
         // Insert and merge-insert request models do not carry request-level storage options,
         // so these writes intentionally use the namespace-level storage options only.
         let mut merged_storage_options = self.storage_options.clone().unwrap_or_default();
@@ -820,27 +862,60 @@ impl DirectoryNamespace {
             ..Default::default()
         });
 
-        let write_params = WriteParams {
+        WriteParams {
             mode,
             store_params,
             session: self.session.clone(),
             ..Default::default()
-        };
+        }
+    }
 
-        let written = match branch {
+    pub(super) async fn write_reader_to_dataset(
+        &self,
+        dataset: Arc<Dataset>,
+        table_uri: &str,
+        reader: Box<dyn RecordBatchReader + Send>,
+        mode: WriteMode,
+        extra_storage_options: Option<HashMap<String, String>>,
+        operation: &str,
+    ) -> Result<Dataset> {
+        let write_params = self.write_params(mode, extra_storage_options);
+        Dataset::write(reader, dataset, Some(write_params))
+            .await
+            .map_err(|e| Self::map_mutation_error(e, operation, table_uri))
+    }
+
+    pub(super) async fn write_reader_to_table(
+        &self,
+        table_uri: &str,
+        branch: Option<&str>,
+        reader: Box<dyn RecordBatchReader + Send>,
+        mode: WriteMode,
+        extra_storage_options: Option<HashMap<String, String>>,
+        operation: &str,
+    ) -> Result<Dataset> {
+        match branch {
             // Writing through the branch dataset puts the data files and the commit
             // under the branch tree.
             Some(branch) => {
                 let dataset = self.open_validated_branch(table_uri, branch).await?;
-                Dataset::write(reader, Arc::new(dataset), Some(write_params)).await
+                self.write_reader_to_dataset(
+                    Arc::new(dataset),
+                    table_uri,
+                    reader,
+                    mode,
+                    extra_storage_options,
+                    operation,
+                )
+                .await
             }
-            None => Dataset::write(reader, table_uri, Some(write_params)).await,
-        };
-        let dataset = written.map_err(|e| NamespaceError::Internal {
-            message: format!("Failed to write table at '{}': {}", table_uri, e),
-        })?;
-
-        Ok(dataset)
+            None => {
+                let write_params = self.write_params(mode, extra_storage_options);
+                Dataset::write(reader, table_uri, Some(write_params))
+                    .await
+                    .map_err(|e| Self::map_mutation_error(e, operation, table_uri))
+            }
+        }
     }
 
     /// The location returned to callers for a root table. A relative root is

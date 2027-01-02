@@ -4703,6 +4703,7 @@ dependencies = [
  "datafusion-physical-plan",
  "futures",
  "lance",
+ "lance-arrow",
  "lance-core",
  "lance-derive",
  "lance-index",

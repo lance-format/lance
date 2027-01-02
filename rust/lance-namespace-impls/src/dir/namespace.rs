@@ -559,6 +559,7 @@ impl LanceNamespace for DirectoryNamespace {
                 reader,
                 write_mode,
                 request.storage_options.clone(),
+                "create_table",
             )
             .await;
         let dataset = match write_result {
@@ -2113,14 +2114,39 @@ impl LanceNamespace for DirectoryNamespace {
 
         let branch = Self::normalized_branch(request.branch.as_deref())?;
         // A branch forks from an existing version, so only an insert on main creates the table.
-        let dataset =
-            if branch.is_none() && !self.table_uri_has_actual_manifests(&table_uri).await? {
-                self.write_reader_to_table(&table_uri, None, reader, WriteMode::Create, None)
-                    .await?
-            } else {
-                self.write_reader_to_table(&table_uri, branch, reader, mode, None)
-                    .await?
-            };
+        let dataset = if branch.is_none()
+            && !self.table_uri_has_actual_manifests(&table_uri).await?
+        {
+            self.write_reader_to_table(
+                &table_uri,
+                None,
+                reader,
+                WriteMode::Create,
+                None,
+                "insert_into_table",
+            )
+            .await?
+        } else if matches!(mode, WriteMode::Append)
+            && lance_arrow::decimal::has_narrowable_decimal(&reader.schema())
+        {
+            let existing = self
+                .load_branch_dataset(&table_uri, branch, None, "insert_into_table")
+                .await?;
+            let target = arrow_schema::Schema::from(existing.schema());
+            let reader = super::resolve::narrow_reader_for_target(reader, &target);
+            self.write_reader_to_dataset(
+                Arc::new(existing),
+                &table_uri,
+                reader,
+                WriteMode::Append,
+                None,
+                "insert_into_table",
+            )
+            .await?
+        } else {
+            self.write_reader_to_table(&table_uri, branch, reader, mode, None, "insert_into_table")
+                .await?
+        };
 
         Ok(InsertIntoTableResponse {
             transaction_id: None,
@@ -2147,7 +2173,14 @@ impl LanceNamespace for DirectoryNamespace {
         // A branch forks from an existing version, so only a merge on main creates the table.
         if branch.is_none() && !table_has_manifests {
             let dataset = self
-                .write_reader_to_table(&table_uri, None, reader, WriteMode::Create, None)
+                .write_reader_to_table(
+                    &table_uri,
+                    None,
+                    reader,
+                    WriteMode::Create,
+                    None,
+                    "merge_insert_into_table",
+                )
                 .await?;
             let version = dataset.version().version as i64;
             return Ok(MergeInsertIntoTableResponse {
@@ -2209,6 +2242,39 @@ impl LanceNamespace for DirectoryNamespace {
         if let Some(use_index) = request.use_index {
             merge_builder.use_index(use_index);
         }
+
+        let updates_matched = request.when_matched_update_all_filt.is_some()
+            || request.when_matched_update_all.unwrap_or(false);
+        let inserts_unmatched = !matches!(request.when_not_matched_insert_all, Some(false));
+        let full_target = arrow_schema::Schema::from(dataset.schema());
+        let target = if updates_matched || inserts_unmatched {
+            full_target
+        } else {
+            // A keys-only merge (e.g. delete-by-source with DoNothing for matched and
+            // unmatched rows) never writes payload columns; narrow only the join keys,
+            // matching MergeInsertBuilder's exact-then-case-insensitive key resolution.
+            let lance_schema = dataset.schema();
+            let resolved_keys: HashSet<&str> = on
+                .iter()
+                .filter_map(|key| {
+                    if let Some(field) = lance_schema.fields.iter().find(|f| &f.name == key) {
+                        return Some(field.name.as_str());
+                    }
+                    match lance_schema.resolve_case_insensitive(key).as_deref() {
+                        Some([field]) => Some(field.name.as_str()),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let key_fields: Vec<_> = full_target
+                .fields()
+                .iter()
+                .filter(|field| resolved_keys.contains(field.name().as_str()))
+                .cloned()
+                .collect();
+            arrow_schema::Schema::new(key_fields)
+        };
+        let reader = super::resolve::narrow_reader_for_target(reader, &target);
 
         let (dataset, stats) = merge_builder
             .try_build()

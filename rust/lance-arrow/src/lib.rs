@@ -34,6 +34,7 @@ use arrow_schema::{ArrowError, DataType, Field, Fields, IntervalUnit, Schema, So
 use arrow_select::{interleave::interleave, take::take};
 use rand::prelude::*;
 
+pub mod decimal;
 pub mod deepcopy;
 pub mod dictionary;
 pub mod schema;

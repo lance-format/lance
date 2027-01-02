@@ -3066,3 +3066,825 @@ async fn test_write_into_namespace_requests_vended_credentials() {
         "every table lookup must request vended credentials: {requests:?}"
     );
 }
+
+#[tokio::test]
+async fn test_insert_into_table_narrows_decimal128_top_level_and_nested() {
+    use arrow::array::{
+        Array, ArrayRef, Decimal32Array, Decimal64Array, Decimal128Array, Int32Array, StructArray,
+        cast::AsArray,
+        types::{Decimal32Type, Decimal64Type, Int32Type},
+    };
+    use arrow::buffer::NullBuffer;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use futures::TryStreamExt;
+    use lance::dataset::WriteParams;
+    use lance::dataset::builder::DatasetBuilder;
+    use lance_namespace::error::{ErrorCode, NamespaceError};
+    use lance_namespace::models::{
+        CreateTableBranchRequest, DeclareTableRequest, InsertIntoTableRequest,
+        MergeInsertIntoTableRequest,
+    };
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    let table_id = vec!["decimal_insert".to_string()];
+
+    let declared = namespace
+        .declare_table(DeclareTableRequest {
+            id: Some(table_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let location = declared.location.unwrap();
+
+    let nested_target_type =
+        DataType::Struct(vec![Field::new("d", DataType::Decimal64(18, 2), true)].into());
+    let target_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("amount", DataType::Decimal32(9, 2), true),
+        Field::new("nested", nested_target_type.clone(), true),
+    ]));
+    let seed_nested = StructArray::from(vec![(
+        Arc::new(Field::new("d", DataType::Decimal64(18, 2), true)),
+        Arc::new(
+            Decimal64Array::from(vec![Some(1000)])
+                .with_precision_and_scale(18, 2)
+                .unwrap(),
+        ) as ArrayRef,
+    )]);
+    let seed_batch = RecordBatch::try_new(
+        target_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(
+                Decimal32Array::from(vec![Some(125)])
+                    .with_precision_and_scale(9, 2)
+                    .unwrap(),
+            ),
+            Arc::new(seed_nested),
+        ],
+    )
+    .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(seed_batch)], target_schema.clone()),
+        &location,
+        Some(WriteParams {
+            data_storage_version: Some("2.3".parse().unwrap()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let make_decimal128_batch =
+        |rows: Vec<(i32, Option<i128>, Option<Option<i128>>)>| -> RecordBatch {
+            let nested_src_type =
+                DataType::Struct(vec![Field::new("d", DataType::Decimal128(38, 2), true)].into());
+            let src_schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("amount", DataType::Decimal128(38, 2), true),
+                Field::new("nested", nested_src_type, true),
+            ]));
+            let ids: Vec<i32> = rows.iter().map(|(id, _, _)| *id).collect();
+            let amounts: Vec<Option<i128>> = rows.iter().map(|(_, amt, _)| *amt).collect();
+            let struct_validity: Vec<bool> = rows.iter().map(|(_, _, n)| n.is_some()).collect();
+            let nested_vals: Vec<Option<i128>> = rows.iter().map(|(_, _, n)| n.flatten()).collect();
+            let nested = StructArray::new(
+                vec![Arc::new(Field::new("d", DataType::Decimal128(38, 2), true))].into(),
+                vec![Arc::new(
+                    Decimal128Array::from(nested_vals)
+                        .with_precision_and_scale(38, 2)
+                        .unwrap(),
+                ) as ArrayRef],
+                Some(NullBuffer::from(struct_validity)),
+            );
+            RecordBatch::try_new(
+                src_schema,
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(
+                        Decimal128Array::from(amounts)
+                            .with_precision_and_scale(38, 2)
+                            .unwrap(),
+                    ),
+                    Arc::new(nested),
+                ],
+            )
+            .unwrap()
+        };
+    let make_decimal128_ipc = |batches: Vec<RecordBatch>| -> bytes::Bytes {
+        let schema = batches[0].schema();
+        bytes::Bytes::from(create_ipc_data_from_batches(schema, batches))
+    };
+
+    // Default mode (None => append) narrows multi-batch IPC including NULL top-level & nested values.
+    let resp = namespace
+        .insert_into_table(
+            InsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                mode: None,
+                ..Default::default()
+            },
+            make_decimal128_ipc(vec![
+                make_decimal128_batch(vec![(2, Some(-250), Some(Some(2000)))]),
+                make_decimal128_batch(vec![(3, None, None), (4, Some(50), Some(None))]),
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.num_inserted_rows, Some(3));
+    assert_eq!(resp.version, Some(2));
+
+    let collect_rows = |batches: &[RecordBatch]| -> Vec<(i32, Option<i32>, Option<Option<i64>>)> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let ids = batch["id"].as_primitive::<Int32Type>();
+            let amounts = batch["amount"].as_primitive::<Decimal32Type>();
+            let nested_struct = batch["nested"].as_struct();
+            let nested_d = nested_struct
+                .column_by_name("d")
+                .unwrap()
+                .as_primitive::<Decimal64Type>();
+            for i in 0..batch.num_rows() {
+                let amount = amounts.is_valid(i).then(|| amounts.value(i));
+                let nested = nested_struct
+                    .is_valid(i)
+                    .then(|| nested_d.is_valid(i).then(|| nested_d.value(i)));
+                rows.push((ids.value(i), amount, nested));
+            }
+        }
+        rows.sort_unstable();
+        rows
+    };
+
+    let ds = Dataset::open(&location).await.unwrap();
+    let stored = arrow::datatypes::Schema::from(ds.schema());
+    assert_eq!(
+        stored.field_with_name("amount").unwrap().data_type(),
+        &DataType::Decimal32(9, 2)
+    );
+    assert_eq!(
+        stored.field_with_name("nested").unwrap().data_type(),
+        &nested_target_type
+    );
+    let batches: Vec<RecordBatch> = ds
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&batches),
+        vec![
+            (1, Some(125), Some(Some(1000))),
+            (2, Some(-250), Some(Some(2000))),
+            (3, None, None),
+            (4, Some(50), Some(None)),
+        ]
+    );
+
+    // Branch append narrows too, preserving Decimal32/64 types and values on the branch.
+    namespace
+        .create_table_branch(CreateTableBranchRequest {
+            id: Some(table_id.clone()),
+            name: "dev".to_string(),
+            from_version: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let branch_resp = namespace
+        .insert_into_table(
+            InsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                branch: Some("dev".to_string()),
+                mode: Some("append".to_string()),
+                ..Default::default()
+            },
+            make_decimal128_ipc(vec![make_decimal128_batch(vec![(
+                5,
+                Some(350),
+                Some(Some(3000)),
+            )])]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(branch_resp.num_inserted_rows, Some(1));
+    let branch_ds = DatasetBuilder::from_uri(&location)
+        .with_branch("dev", None)
+        .load()
+        .await
+        .unwrap();
+    let branch_stored = arrow::datatypes::Schema::from(branch_ds.schema());
+    assert_eq!(
+        branch_stored.field_with_name("amount").unwrap().data_type(),
+        &DataType::Decimal32(9, 2)
+    );
+    assert_eq!(
+        branch_stored.field_with_name("nested").unwrap().data_type(),
+        &nested_target_type
+    );
+    let branch_batches: Vec<RecordBatch> = branch_ds
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&branch_batches),
+        vec![
+            (1, Some(125), Some(Some(1000))),
+            (2, Some(-250), Some(Some(2000))),
+            (3, None, None),
+            (4, Some(50), Some(None)),
+            (5, Some(350), Some(Some(3000))),
+        ]
+    );
+
+    // Scale mismatch is not silently rounded and fails as TableSchemaValidationError.
+    let bad_scale_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("amount", DataType::Decimal128(38, 3), true),
+        Field::new(
+            "nested",
+            DataType::Struct(vec![Field::new("d", DataType::Decimal128(38, 2), true)].into()),
+            true,
+        ),
+    ]));
+    let bad_scale_nested = StructArray::from(vec![(
+        Arc::new(Field::new("d", DataType::Decimal128(38, 2), true)),
+        Arc::new(
+            Decimal128Array::from(vec![Some(100)])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+        ) as ArrayRef,
+    )]);
+    let bad_scale_batch = RecordBatch::try_new(
+        bad_scale_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![6])),
+            Arc::new(
+                Decimal128Array::from(vec![Some(1234)])
+                    .with_precision_and_scale(38, 3)
+                    .unwrap(),
+            ),
+            Arc::new(bad_scale_nested),
+        ],
+    )
+    .unwrap();
+    let scale_err = namespace
+        .insert_into_table(
+            InsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                mode: Some("append".to_string()),
+                ..Default::default()
+            },
+            bytes::Bytes::from(create_ipc_data_from_batches(
+                bad_scale_schema,
+                vec![bad_scale_batch],
+            )),
+        )
+        .await
+        .unwrap_err();
+    match &scale_err {
+        lance_core::Error::Namespace { source, .. } => {
+            let ns_err = source.downcast_ref::<NamespaceError>().unwrap();
+            assert_eq!(
+                ns_err.code(),
+                ErrorCode::TableSchemaValidationError,
+                "{ns_err}"
+            );
+        }
+        other => panic!("expected TableSchemaValidationError, got {other:?}"),
+    }
+    let ds = Dataset::open(&location).await.unwrap();
+    assert_eq!(ds.version().version, 2);
+
+    // Multi-batch overflow (batch 1 valid, batch 2 overflows) fails atomically with
+    // NamespaceError::InvalidInput and leaves the table at v2 with no partial rows.
+    let err = namespace
+        .insert_into_table(
+            InsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                mode: Some("append".to_string()),
+                ..Default::default()
+            },
+            make_decimal128_ipc(vec![
+                make_decimal128_batch(vec![(7, Some(100), Some(Some(1000)))]),
+                make_decimal128_batch(vec![(8, Some(1_000_000_000), Some(Some(4000)))]),
+            ]),
+        )
+        .await
+        .unwrap_err();
+    match &err {
+        lance_core::Error::Namespace { source, .. } => {
+            let ns_err = source.downcast_ref::<NamespaceError>().unwrap();
+            assert_eq!(ns_err.code(), ErrorCode::InvalidInput, "{ns_err}");
+            assert!(ns_err.message().contains("Column 'amount'"), "{ns_err}");
+            assert!(ns_err.message().contains("Decimal32(9, 2)"), "{ns_err}");
+        }
+        other => panic!("expected NamespaceError::InvalidInput, got {other:?}"),
+    }
+    let ds = Dataset::open(&location).await.unwrap();
+    assert_eq!(ds.version().version, 2);
+    assert_eq!(ds.count_rows(None).await.unwrap(), 4);
+
+    // Keys-only merge on a non-decimal key (`id`) skips narrowing unused narrow-decimal
+    // payload columns even when the source carries an out-of-range value.
+    let key_delete_resp = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                on: Some(vec!["id".to_string()]),
+                when_matched_update_all: None,
+                when_not_matched_insert_all: Some(false),
+                when_not_matched_by_source_delete: Some(true),
+                ..Default::default()
+            },
+            make_decimal128_ipc(vec![make_decimal128_batch(vec![
+                (1, Some(1_000_000_000), Some(Some(9999))),
+                (2, Some(1_000_000_000), Some(Some(9999))),
+            ])]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(key_delete_resp.num_deleted_rows, Some(2));
+    assert_eq!(key_delete_resp.version, Some(3));
+    let ds = Dataset::open(&location).await.unwrap();
+    let remaining: Vec<RecordBatch> = ds
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&remaining),
+        vec![
+            (1, Some(125), Some(Some(1000))),
+            (2, Some(-250), Some(Some(2000))),
+        ]
+    );
+
+    // Overwrite mode replaces the schema rather than narrowing into the old column types.
+    namespace
+        .insert_into_table(
+            InsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                mode: Some("overwrite".to_string()),
+                ..Default::default()
+            },
+            make_decimal128_ipc(vec![make_decimal128_batch(vec![(
+                10,
+                Some(1_000_000_000),
+                Some(Some(5000)),
+            )])]),
+        )
+        .await
+        .unwrap();
+    let ds = Dataset::open(&location).await.unwrap();
+    let stored = arrow::datatypes::Schema::from(ds.schema());
+    assert_eq!(
+        stored.field_with_name("amount").unwrap().data_type(),
+        &DataType::Decimal128(38, 2)
+    );
+}
+
+#[tokio::test]
+async fn test_writes_into_declared_empty_table_do_not_narrow() {
+    use arrow::array::Decimal128Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use lance_namespace::models::{
+        DeclareTableRequest, InsertIntoTableRequest, MergeInsertIntoTableRequest,
+    };
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        DataType::Decimal128(18, 2),
+        true,
+    )]));
+    let make_ipc = |val: i128| {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(
+                Decimal128Array::from(vec![Some(val)])
+                    .with_precision_and_scale(18, 2)
+                    .unwrap(),
+            )],
+        )
+        .unwrap();
+        bytes::Bytes::from(create_ipc_data_from_batches(schema.clone(), vec![batch]))
+    };
+
+    // 1. insert_into_table on a declared-empty table keeps Decimal128.
+    let insert_id = vec!["declared_decimal128_insert".to_string()];
+    let insert_loc = namespace
+        .declare_table(DeclareTableRequest {
+            id: Some(insert_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+    namespace
+        .insert_into_table(
+            InsertIntoTableRequest {
+                id: Some(insert_id),
+                mode: None,
+                ..Default::default()
+            },
+            make_ipc(100),
+        )
+        .await
+        .unwrap();
+    let ds = Dataset::open(&insert_loc).await.unwrap();
+    assert_eq!(
+        arrow::datatypes::Schema::from(ds.schema())
+            .field_with_name("d")
+            .unwrap()
+            .data_type(),
+        &DataType::Decimal128(18, 2)
+    );
+
+    // 2. merge_insert_into_table on a declared-empty table also takes WriteMode::Create
+    //    and keeps Decimal128 without attempting to open a non-existent dataset.
+    let merge_id = vec!["declared_decimal128_merge".to_string()];
+    let merge_loc = namespace
+        .declare_table(DeclareTableRequest {
+            id: Some(merge_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+    let merge_resp = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(merge_id),
+                on: Some(vec!["d".to_string()]),
+                when_matched_update_all: Some(true),
+                when_not_matched_insert_all: Some(true),
+                ..Default::default()
+            },
+            make_ipc(200),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merge_resp.num_inserted_rows, Some(1));
+    let ds = Dataset::open(&merge_loc).await.unwrap();
+    assert_eq!(
+        arrow::datatypes::Schema::from(ds.schema())
+            .field_with_name("d")
+            .unwrap()
+            .data_type(),
+        &DataType::Decimal128(18, 2)
+    );
+}
+
+#[tokio::test]
+async fn test_merge_insert_into_table_narrows_decimal128_including_join_key() {
+    use arrow::array::{
+        Array, ArrayRef, Decimal32Array, Decimal64Array, Decimal128Array, StructArray,
+        cast::AsArray,
+        types::{Decimal32Type, Decimal64Type},
+    };
+    use arrow::buffer::NullBuffer;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use futures::TryStreamExt;
+    use lance::dataset::WriteParams;
+    use lance_namespace::error::{ErrorCode, NamespaceError};
+    use lance_namespace::models::{DeclareTableRequest, MergeInsertIntoTableRequest};
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    let table_id = vec!["decimal_merge_insert".to_string()];
+    let declared = namespace
+        .declare_table(DeclareTableRequest {
+            id: Some(table_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let location = declared.location.unwrap();
+
+    let struct_target =
+        DataType::Struct(vec![Field::new("amount", DataType::Decimal32(9, 2), true)].into());
+    let target_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Decimal32(9, 2), false),
+        Field::new("v", DataType::Decimal64(18, 2), true),
+        Field::new("s", struct_target.clone(), true),
+    ]));
+    let seed_struct = StructArray::from(vec![(
+        Arc::new(Field::new("amount", DataType::Decimal32(9, 2), true)),
+        Arc::new(
+            Decimal32Array::from(vec![Some(100), Some(200)])
+                .with_precision_and_scale(9, 2)
+                .unwrap(),
+        ) as ArrayRef,
+    )]);
+    let seed = RecordBatch::try_new(
+        target_schema.clone(),
+        vec![
+            Arc::new(
+                Decimal32Array::from(vec![100, 200])
+                    .with_precision_and_scale(9, 2)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal64Array::from(vec![Some(1000), Some(2000)])
+                    .with_precision_and_scale(18, 2)
+                    .unwrap(),
+            ),
+            Arc::new(seed_struct),
+        ],
+    )
+    .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(seed)], target_schema),
+        &location,
+        Some(WriteParams {
+            data_storage_version: Some("2.3".parse().unwrap()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let make_src_batch = |rows: Vec<(i128, Option<i128>, Option<Option<i128>>)>| -> RecordBatch {
+        let s_type =
+            DataType::Struct(vec![Field::new("amount", DataType::Decimal128(38, 2), true)].into());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Decimal128(38, 2), false),
+            Field::new("v", DataType::Decimal128(38, 2), true),
+            Field::new("s", s_type, true),
+        ]));
+        let keys: Vec<i128> = rows.iter().map(|(k, _, _)| *k).collect();
+        let vals: Vec<Option<i128>> = rows.iter().map(|(_, v, _)| *v).collect();
+        let s_valid: Vec<bool> = rows.iter().map(|(_, _, s)| s.is_some()).collect();
+        let amounts: Vec<Option<i128>> = rows.iter().map(|(_, _, s)| s.flatten()).collect();
+        let s = StructArray::new(
+            vec![Arc::new(Field::new(
+                "amount",
+                DataType::Decimal128(38, 2),
+                true,
+            ))]
+            .into(),
+            vec![Arc::new(
+                Decimal128Array::from(amounts)
+                    .with_precision_and_scale(38, 2)
+                    .unwrap(),
+            ) as ArrayRef],
+            Some(NullBuffer::from(s_valid)),
+        );
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(
+                    Decimal128Array::from(keys)
+                        .with_precision_and_scale(38, 2)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Decimal128Array::from(vals)
+                        .with_precision_and_scale(38, 2)
+                        .unwrap(),
+                ),
+                Arc::new(s),
+            ],
+        )
+        .unwrap()
+    };
+    let make_src = |batches: Vec<RecordBatch>| -> bytes::Bytes {
+        let schema = batches[0].schema();
+        bytes::Bytes::from(create_ipc_data_from_batches(schema, batches))
+    };
+
+    // Match on Decimal32 key `k`: update k=1.00 and insert k=3.00 and k=4.00 (with NULLs)
+    // across multiple IPC batches.
+    let resp = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                on: Some(vec!["k".to_string()]),
+                when_matched_update_all: Some(true),
+                when_not_matched_insert_all: Some(true),
+                ..Default::default()
+            },
+            make_src(vec![
+                make_src_batch(vec![(100, Some(1500), Some(Some(150)))]),
+                make_src_batch(vec![(300, Some(3000), Some(Some(350))), (400, None, None)]),
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.num_updated_rows, Some(1));
+    assert_eq!(resp.num_inserted_rows, Some(2));
+    assert_eq!(resp.version, Some(2));
+
+    let ds = Dataset::open(&location).await.unwrap();
+    let stored = arrow::datatypes::Schema::from(ds.schema());
+    assert_eq!(
+        stored.field_with_name("k").unwrap().data_type(),
+        &DataType::Decimal32(9, 2)
+    );
+    assert_eq!(
+        stored.field_with_name("v").unwrap().data_type(),
+        &DataType::Decimal64(18, 2)
+    );
+    assert_eq!(
+        stored.field_with_name("s").unwrap().data_type(),
+        &struct_target
+    );
+    let batches: Vec<RecordBatch> = ds
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut rows: Vec<(i32, Option<i64>, Option<Option<i32>>)> = Vec::new();
+    for batch in &batches {
+        let ks = batch["k"].as_primitive::<Decimal32Type>();
+        let vs = batch["v"].as_primitive::<Decimal64Type>();
+        let s_struct = batch["s"].as_struct();
+        let ss = s_struct
+            .column_by_name("amount")
+            .unwrap()
+            .as_primitive::<Decimal32Type>();
+        for i in 0..batch.num_rows() {
+            let v = vs.is_valid(i).then(|| vs.value(i));
+            let s = s_struct
+                .is_valid(i)
+                .then(|| ss.is_valid(i).then(|| ss.value(i)));
+            rows.push((ks.value(i), v, s));
+        }
+    }
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        vec![
+            (100, Some(1500), Some(Some(150))),
+            (200, Some(2000), Some(Some(200))),
+            (300, Some(3000), Some(Some(350))),
+            (400, None, None),
+        ]
+    );
+
+    // Multi-batch nested overflow (batch 1 valid, batch 2 overflows) fails atomically with
+    // NamespaceError::InvalidInput and leaves the table at v2.
+    let err = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                on: Some(vec!["k".to_string()]),
+                when_matched_update_all: Some(true),
+                when_not_matched_insert_all: Some(true),
+                ..Default::default()
+            },
+            make_src(vec![
+                make_src_batch(vec![(500, Some(5000), Some(Some(500)))]),
+                make_src_batch(vec![(100, Some(999), Some(Some(1_000_000_000)))]),
+            ]),
+        )
+        .await
+        .unwrap_err();
+    match &err {
+        lance_core::Error::Namespace { source, .. } => {
+            let ns_err = source.downcast_ref::<NamespaceError>().unwrap();
+            assert_eq!(ns_err.code(), ErrorCode::InvalidInput, "{ns_err}");
+            assert!(ns_err.message().contains("Column 's.amount'"), "{ns_err}");
+            assert!(ns_err.message().contains("Decimal32(9, 2)"), "{ns_err}");
+        }
+        other => panic!("expected NamespaceError::InvalidInput, got {other:?}"),
+    }
+    let ds = Dataset::open(&location).await.unwrap();
+    assert_eq!(ds.version().version, 2);
+    assert_eq!(ds.count_rows(None).await.unwrap(), 4);
+
+    // Keys-only merge (no update, no insert, only filtered/unfiltered delete-by-source)
+    // narrows only the resolved join key (case-insensitive / backtick-quoted) and ignores
+    // out-of-range values in unused payload columns.
+    let filt_delete_resp = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                on: Some(vec!["K".to_string()]),
+                when_matched_update_all: None,
+                when_not_matched_insert_all: Some(false),
+                when_not_matched_by_source_delete_filt: Some("k >= 4.00".to_string()),
+                ..Default::default()
+            },
+            make_src(vec![make_src_batch(vec![
+                (100, Some(999), Some(Some(1_000_000_000))),
+                (200, Some(999), Some(Some(1_000_000_000))),
+            ])]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filt_delete_resp.num_updated_rows, Some(0));
+    assert_eq!(filt_delete_resp.num_inserted_rows, Some(0));
+    assert_eq!(filt_delete_resp.num_deleted_rows, Some(1));
+    assert_eq!(filt_delete_resp.version, Some(3));
+
+    // Overflow in the join key itself is still rejected in keys-only mode, even with
+    // case-insensitive `on`.
+    let key_overflow = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                on: Some(vec!["K".to_string()]),
+                when_matched_update_all: None,
+                when_not_matched_insert_all: Some(false),
+                when_not_matched_by_source_delete: Some(true),
+                ..Default::default()
+            },
+            make_src(vec![make_src_batch(vec![(
+                1_000_000_000,
+                Some(999),
+                Some(Some(1_000_000_000)),
+            )])]),
+        )
+        .await
+        .unwrap_err();
+    match &key_overflow {
+        lance_core::Error::Namespace { source, .. } => {
+            let ns_err = source.downcast_ref::<NamespaceError>().unwrap();
+            assert_eq!(ns_err.code(), ErrorCode::InvalidInput, "{ns_err}");
+            assert!(ns_err.message().contains("Column 'k'"), "{ns_err}");
+            assert!(ns_err.message().contains("Decimal32(9, 2)"), "{ns_err}");
+        }
+        other => panic!("expected NamespaceError::InvalidInput, got {other:?}"),
+    }
+    let ds = Dataset::open(&location).await.unwrap();
+    assert_eq!(ds.version().version, 3);
+
+    // Backtick-quoted `on` also resolves the join key and deletes unmatched k=3.00,
+    // leaving k=1.00 and k=2.00 untouched.
+    let delete_resp = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id),
+                on: Some(vec!["`k`".to_string()]),
+                when_matched_update_all: None,
+                when_not_matched_insert_all: Some(false),
+                when_not_matched_by_source_delete: Some(true),
+                ..Default::default()
+            },
+            make_src(vec![make_src_batch(vec![
+                (100, Some(999), Some(Some(1_000_000_000))),
+                (200, Some(999), Some(Some(1_000_000_000))),
+            ])]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_resp.num_updated_rows, Some(0));
+    assert_eq!(delete_resp.num_inserted_rows, Some(0));
+    assert_eq!(delete_resp.num_deleted_rows, Some(1));
+    assert_eq!(delete_resp.version, Some(4));
+
+    let ds = Dataset::open(&location).await.unwrap();
+    let remaining_batches: Vec<RecordBatch> = ds
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut remaining_rows: Vec<(i32, Option<i64>, Option<Option<i32>>)> = Vec::new();
+    for batch in &remaining_batches {
+        let ks = batch["k"].as_primitive::<Decimal32Type>();
+        let vs = batch["v"].as_primitive::<Decimal64Type>();
+        let s_struct = batch["s"].as_struct();
+        let ss = s_struct
+            .column_by_name("amount")
+            .unwrap()
+            .as_primitive::<Decimal32Type>();
+        for i in 0..batch.num_rows() {
+            let v = vs.is_valid(i).then(|| vs.value(i));
+            let s = s_struct
+                .is_valid(i)
+                .then(|| ss.is_valid(i).then(|| ss.value(i)));
+            remaining_rows.push((ks.value(i), v, s));
+        }
+    }
+    remaining_rows.sort_unstable();
+    assert_eq!(
+        remaining_rows,
+        vec![
+            (100, Some(1500), Some(Some(150))),
+            (200, Some(2000), Some(Some(200))),
+        ]
+    );
+}

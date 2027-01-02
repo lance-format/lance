@@ -351,6 +351,19 @@ public class RestNamespace implements LanceNamespace, Closeable {
     return fromJson(responseJson, RenameTableResponse.class);
   }
 
+  /**
+   * Insert Arrow IPC data into a table. Input declaring Decimal32 or Decimal64 throws {@link
+   * UnsupportedOperationException}; when appending to an existing Decimal32 or Decimal64 table on a
+   * server backed by {@link DirectoryNamespace} (such as {@link RestAdapter} with a directory
+   * backend), send same-scale Decimal128 values (top-level or inside structs, lists, large lists,
+   * fixed-size lists, and maps), and precision overflow throws {@link
+   * org.lance.namespace.errors.InvalidInputException}. Overwrite mode and first writes into a table
+   * declared with {@link #declareTable} that has no versions yet do not narrow.
+   *
+   * @param request the insert request
+   * @param requestData the Arrow IPC stream bytes to insert
+   * @return the insert response
+   */
   @Override
   public InsertIntoTableResponse insertIntoTable(
       InsertIntoTableRequest request, byte[] requestData) {
@@ -360,6 +373,20 @@ public class RestNamespace implements LanceNamespace, Closeable {
     return fromJson(responseJson, InsertIntoTableResponse.class);
   }
 
+  /**
+   * Merge-insert Arrow IPC data into a table. Input declaring Decimal32 or Decimal64 throws {@link
+   * UnsupportedOperationException}; for an existing Decimal32 or Decimal64 table on a server backed
+   * by {@link DirectoryNamespace} (such as {@link RestAdapter} with a directory backend), send
+   * same-scale Decimal128 values (top-level or inside structs, lists, large lists, fixed-size
+   * lists, and maps, including match keys), and precision overflow throws {@link
+   * org.lance.namespace.errors.InvalidInputException}. When neither matched updates nor unmatched
+   * inserts are enabled, only the match key ({@code on}) columns are narrowed. First writes into a
+   * table declared with {@link #declareTable} that has no versions yet do not narrow.
+   *
+   * @param request the merge-insert request
+   * @param requestData the Arrow IPC stream bytes to merge-insert
+   * @return the merge-insert response
+   */
   @Override
   public MergeInsertIntoTableResponse mergeInsertIntoTable(
       MergeInsertIntoTableRequest request, byte[] requestData) {
