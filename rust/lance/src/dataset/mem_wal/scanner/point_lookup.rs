@@ -1133,9 +1133,17 @@ impl LsmPointLookupPlanner {
                 // typed memtable.
                 match indexed_keys {
                     Some(IndexedPkKeys::Single(pk_values)) => {
+                        let limit = self
+                            .collector
+                            .memtable_batch_limit(shard_id, generation.as_u64())
+                            .unwrap_or(0);
+                        let readable_count = index_store.prefix_count(self.visibility).min(limit);
                         // SQL `=` never matches NULL, even for an untyped NULL
-                        // literal, so skip probing the memtable index.
-                        if pk_values.iter().any(|value| value.is_null()) {
+                        // literal, and a memtable with no visible rows cannot
+                        // match any key (even before a PK index is attached).
+                        if pk_values.iter().any(|value| value.is_null())
+                            || !memtable_has_visible_rows(batch_store, readable_count)?
+                        {
                             Arc::new(EmptyExec::new(target.clone()))
                         } else if !index_store.has_pk_index() {
                             Arc::new(PreparedLookupLeafExec::err(
@@ -1143,12 +1151,6 @@ impl LsmPointLookupPlanner {
                                 "a memtable without one",
                             ))
                         } else {
-                            let limit = self
-                                .collector
-                                .memtable_batch_limit(shard_id, generation.as_u64())
-                                .unwrap_or(0);
-                            let readable_count =
-                                index_store.prefix_count(self.visibility).min(limit);
                             // A memtable created before a schema change keeps the names and
                             // columns it had then. The index finds the row either way, and
                             // the row is brought to the table's schema as a flushed
@@ -1866,6 +1868,22 @@ enum ProbePos {
     },
     Miss,
     NoIndex,
+}
+
+/// Whether `batch_store` holds at least one row within its `readable_count`
+/// visible batch prefix.
+fn memtable_has_visible_rows(batch_store: &BatchStore, readable_count: usize) -> Result<bool> {
+    let len = batch_store.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    let Some(last_visible_idx) = readable_count.min(len).checked_sub(1) else {
+        return Ok(false);
+    };
+    let last = batch_store.get(last_visible_idx).ok_or_else(|| {
+        lance_core::Error::internal("point-lookup: visible batch index out of range")
+    })?;
+    Ok(last.row_offset + last.num_rows as u64 > 0)
 }
 
 /// Resolve the `(batch_idx, row)` of a key's newest *visible* row in one

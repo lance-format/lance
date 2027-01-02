@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int32Type, UInt8Type, UInt64Type};
+use arrow_array::types::{Int32Type, UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, RecordBatch, StructArray};
 use arrow_schema::Schema as ArrowSchema;
 use lance_core::datatypes::{BlobKind, BlobV2Layout};
@@ -81,9 +81,20 @@ fn payload(ds: &Dataset, blob: &StructArray, row: usize) -> Option<Vec<u8>> {
         return None;
     }
     let child = |name: &str| blob.column_by_name(name).unwrap().clone();
-    if child("kind").as_primitive::<UInt8Type>().value(row) == BlobKind::Inline as u8 {
+    let kind = child("kind").as_primitive::<UInt8Type>().value(row);
+    if kind == BlobKind::Inline as u8 {
         return Some(child("data").as_binary::<i64>().value(row).to_vec());
     }
+    assert_eq!(
+        kind,
+        BlobKind::ManagedWithBase as u8,
+        "non-inline MemWAL prepared blob must carry ManagedWithBase kind"
+    );
+    assert_eq!(
+        child("blob_id").as_primitive::<UInt32Type>().value(row),
+        crate::dataset::mem_wal::util::MEM_WAL_BLOB_BASE_ID,
+        "non-inline MemWAL prepared blob must reference MEM_WAL_BLOB_BASE_ID"
+    );
     let root = ds.uri().trim_start_matches("file://");
     let uri = child("uri").as_string::<i32>().value(row).to_string();
     let at = child("position").as_primitive::<UInt64Type>().value(row) as usize;
@@ -542,10 +553,13 @@ async fn test_prepared_lookup_defers_older_unindexed_memtable_refusal() {
     let snapshots = ds.mem_wal_shard_snapshots().await.unwrap();
     let mut memtables = writer.in_memory_memtable_refs().await.unwrap();
     let newer = memtables.active.clone();
-    // Place an unindexed memtable at an older generation behind the indexed one.
+    // Place a non-empty visible unindexed memtable at an older generation
+    // behind the indexed one.
+    let unindexed = IndexStore::new();
+    unindexed.advance_indexed_count(newer.batch_store.len());
     let older_unindexed = InMemoryMemTableRef {
         batch_store: newer.batch_store.clone(),
-        index_store: Arc::new(IndexStore::new()),
+        index_store: Arc::new(unindexed),
         schema: newer.schema.clone(),
         generation: newer.generation.saturating_sub(1),
     };
@@ -583,5 +597,62 @@ async fn test_prepared_lookup_defers_older_unindexed_memtable_refusal() {
     assert!(
         matches!(err, lance_core::Error::NotSupported { .. }),
         "expected NotSupported when polling older unindexed memtable, got: {err}"
+    );
+}
+
+/// An empty memtable with no primary-key index misses cleanly instead of
+/// refusing, allowing prepared lookups to resolve from older generations.
+#[tokio::test]
+async fn test_prepared_lookup_skips_empty_unindexed_newest_memtable() {
+    use crate::dataset::mem_wal::index::IndexStore;
+    use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+    use crate::dataset::mem_wal::scanner::InMemoryMemTableRef;
+
+    let (_tmp, ds, dir, writer) = generation_and_memtable().await;
+    let snapshots = ds.mem_wal_shard_snapshots().await.unwrap();
+    let mut memtables = writer.in_memory_memtable_refs().await.unwrap();
+    let active_gen = memtables.active.generation;
+    let empty_newest = InMemoryMemTableRef {
+        batch_store: Arc::new(BatchStore::with_capacity(4)),
+        index_store: Arc::new(IndexStore::new()),
+        schema: memtables.active.schema.clone(),
+        generation: active_gen + 1,
+    };
+    let old_active = std::mem::replace(&mut memtables.active, empty_newest);
+    memtables.frozen.push(old_active);
+
+    let collector = LsmDataSourceCollector::without_base_table(ds.uri().to_string(), snapshots)
+        .with_mem_wal_dir_id(&dir)
+        .with_in_memory_memtables(SHARD, memtables);
+    let planner = LsmPointLookupPlanner::new(
+        collector,
+        vec!["id".into()],
+        Arc::new(ArrowSchema::from(ds.schema())),
+    )
+    .unwrap()
+    .with_identity_schema(Arc::new(arrow_schema_with_field_ids(ds.schema())))
+    .with_prepared_blobs()
+    .unwrap();
+
+    // Key 5 (flushed SSTable) and key 6 (older indexed memtable) both resolve
+    // cleanly through `lookup_keep_tombstone` and `lookup` despite the empty
+    // unindexed newest memtable in front.
+    let from_sst = planner
+        .lookup_keep_tombstone(&[k(5)], None)
+        .await
+        .unwrap()
+        .expect("SSTable hit behind empty unindexed memtable must succeed");
+    assert_eq!(
+        payload(&ds, from_sst.column_by_name("blob").unwrap().as_struct(), 0),
+        Some(b"sst payload".to_vec())
+    );
+    let from_mem = planner
+        .lookup(&[k(6)], None)
+        .await
+        .unwrap()
+        .expect("older memtable hit behind empty unindexed memtable must succeed");
+    assert_eq!(
+        payload(&ds, from_mem.column_by_name("blob").unwrap().as_struct(), 0),
+        Some(b"mem".to_vec())
     );
 }
