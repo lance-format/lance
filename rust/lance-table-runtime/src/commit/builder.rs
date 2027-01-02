@@ -136,6 +136,14 @@ pub enum CommitDecision {
     PinnedToReadVersion(PreparedCommit),
 }
 
+#[derive(Clone)]
+enum AttemptArtifacts {
+    // A staged replay may reference the winner's files.
+    Staged(CommitArtifacts),
+    // Insert minted these files for this attempt alone.
+    Fresh(CommitArtifacts),
+}
+
 /// Create a new commit from a [`Transaction`].
 ///
 /// The transaction describes changes to a table, including any prewritten fragments.
@@ -143,7 +151,7 @@ pub enum CommitDecision {
 pub struct CommitBuilder<'a> {
     dest: CommitDestination<'a>,
     reclaim_on_loss: ReclaimOnLoss,
-    artifacts: Option<CommitArtifacts>,
+    artifacts: Option<AttemptArtifacts>,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     use_stable_row_ids: Option<bool>,
     enable_table_uuid: bool,
@@ -734,9 +742,23 @@ impl<'a> CommitBuilder<'a> {
             self.reclaim_on_loss = ReclaimOnLoss::MintedIndexDirs;
         }
         if !artifacts.is_empty() {
-            self.artifacts = Some(artifacts);
+            self.artifacts = Some(AttemptArtifacts::Staged(artifacts));
         }
         self
+    }
+
+    pub(crate) fn with_fresh_artifacts(mut self, artifacts: CommitArtifacts) -> Self {
+        if !artifacts.is_empty() {
+            self.artifacts = Some(AttemptArtifacts::Fresh(artifacts));
+        }
+        self
+    }
+
+    fn take_reclaimable_artifacts(&mut self) -> Option<CommitArtifacts> {
+        match self.artifacts.take()? {
+            AttemptArtifacts::Staged(_) if self.append_idempotency_property.is_some() => None,
+            AttemptArtifacts::Fresh(files) | AttemptArtifacts::Staged(files) => Some(files),
+        }
     }
 
     #[doc(hidden)]
@@ -907,8 +929,7 @@ impl<'a> CommitBuilder<'a> {
             if let Some(pending) = &self.pending_data_uploads {
                 let _ = pending.wait_all().await;
             }
-            if self.append_idempotency_property.is_none()
-                && let Some(artifacts) = self.artifacts.take()
+            if let Some(artifacts) = self.take_reclaimable_artifacts()
                 && let Some((store, base)) = self.resolve_early_cleanup_target().await
             {
                 artifacts.reclaim(store.as_ref(), &base).await;
@@ -971,14 +992,7 @@ impl<'a> CommitBuilder<'a> {
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
     ) -> Result<(Table, CommitStats)> {
-        // Keyed idempotent appends may replay files already published by an
-        // earlier attempt, so `NotPublished` on this call never proves those
-        // files are unreferenced.
-        let artifacts = self
-            .append_idempotency_property
-            .is_none()
-            .then(|| self.artifacts.take())
-            .flatten();
+        let artifacts = self.take_reclaimable_artifacts();
         let early_target = if artifacts.is_some() {
             self.resolve_early_cleanup_target().await
         } else {
@@ -1065,17 +1079,10 @@ impl<'a> CommitBuilder<'a> {
                     "append idempotency requires a non-detached Append based on an existing version",
                 ));
             }
-            let value = transaction
-                .transaction_properties
-                .as_deref()
-                .and_then(|properties| properties.get(property))
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "append idempotency requires a nonempty transaction property {property:?}"
-                    ))
-                })?;
-            Some(AppendIdempotencyKey { property, value })
+            Some(AppendIdempotencyKey::from_properties(
+                property,
+                transaction.transaction_properties.as_deref(),
+            )?)
         } else {
             None
         };

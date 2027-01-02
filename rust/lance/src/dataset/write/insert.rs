@@ -14,9 +14,9 @@ use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
 
-#[allow(unused_imports)]
-use super::CommitBuilder;
 use super::seeds::LanceWriteSeedHook;
+#[allow(unused_imports)]
+use super::{CommitBuilder, ReadSnapshot};
 use super::{DataFusionWriteSource, WriteDestination, WriteParams, WriteProgressFn, WriteStats};
 
 /// Insert or create a new dataset.
@@ -34,6 +34,7 @@ pub struct InsertBuilder<'a> {
     dest: WriteDestination<'a>,
     // TODO: make these parameters a part of the builder, and add specific methods.
     params: Option<&'a WriteParams>,
+    append_idempotency: Option<(&'a str, &'a ReadSnapshot)>,
     write_progress: Option<WriteProgressFn>,
     preassigned_data_file_name: Option<Arc<String>>,
     inherited_field_ids: bool,
@@ -46,6 +47,7 @@ impl<'a> InsertBuilder<'a> {
         Self {
             dest: dest.into(),
             params: None,
+            append_idempotency: None,
             write_progress: None,
             preassigned_data_file_name: None,
             inherited_field_ids: false,
@@ -56,6 +58,40 @@ impl<'a> InsertBuilder<'a> {
 
     pub fn with_params(mut self, params: &'a WriteParams) -> Self {
         self.params = Some(params);
+        self
+    }
+
+    /// Deduplicate appends by a transaction property on an existing table.
+    ///
+    /// Set the property in [`WriteParams::transaction_properties`]. Reuse its
+    /// nonempty value and the **original** snapshot for every retry. The first
+    /// append wins even if later attempts supply different rows. Keep the read
+    /// version and transaction history available until retries finish.
+    /// A replay reports the winning version via
+    /// [`lance_core::Error::append_already_committed_version`].
+    ///
+    /// Only committed appends support this option. For staged writes set the
+    /// property and snapshot on [`CommitBuilder`] at commit time.
+    ///
+    /// ```no_run
+    /// # use lance::dataset::{Dataset, InsertBuilder, WriteMode, WriteParams};
+    /// # use std::{collections::HashMap, sync::Arc};
+    /// # async fn append(ds: Arc<Dataset>, data: Vec<arrow_array::RecordBatch>) -> lance::Result<()> {
+    /// let snapshot = ds.read_snapshot().await?;
+    /// let params = WriteParams { mode: WriteMode::Append, ..Default::default() }
+    ///     .with_transaction_properties(HashMap::from([("job".into(), "batch-42".into())]));
+    /// InsertBuilder::new(ds).with_params(&params)
+    ///     .with_append_idempotency("job", &snapshot)
+    ///     .execute(data).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_append_idempotency(
+        mut self,
+        property: &'a str,
+        snapshot: &'a ReadSnapshot,
+    ) -> Self {
+        self.append_idempotency = Some((property, snapshot));
         self
     }
 
@@ -288,6 +324,9 @@ impl<'a> InsertBuilder<'a> {
             .with_seed_hook(seed_hook)
             .with_index_hook(commit_hook.clone())
             .with_lifecycle_hook(commit_hook);
+        if let Some((property, snapshot)) = self.append_idempotency {
+            builder = builder.with_append_idempotency(property, snapshot);
+        }
         if let Some(name) = &self.preassigned_data_file_name {
             builder = builder.with_preassigned_data_file_name(name.as_str());
         }

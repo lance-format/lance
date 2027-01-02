@@ -8,14 +8,13 @@ use std::sync::Arc;
 
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::{FromPyArrow, PyArrowType};
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
 use chrono::TimeDelta;
 use lance::dataset::{
-    AutoCleanupParams, BatchInfo, BatchUDF, Dataset as LanceDataset, ExternalBlobMode,
-    InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode,
-    WriteParams, progress::WriteFragmentProgress,
+    AutoCleanupParams, BatchInfo, BatchUDF, ExternalBlobMode, InsertBuilder, NewColumnTransform,
+    UDFCheckpointStore, WriteDestination, WriteMode, WriteParams, progress::WriteFragmentProgress,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_file::writer::FileWriterOptions;
@@ -42,6 +41,7 @@ use crate::session::Session;
 use super::Dataset;
 use super::base_path::DatasetBasePath;
 use super::get_dict_opt;
+use super::read_snapshot::PyReadSnapshot;
 
 pub fn transforms_from_python(
     py: Python<'_>,
@@ -122,39 +122,49 @@ pub fn write_dataset<'py>(
     options: &Bound<'py, PyDict>,
     additional_readers: Option<Vec<Bound<'py, PyAny>>>,
 ) -> PyResult<Dataset> {
-    let params = get_write_params(options, &dest.table_root_uri()?)?;
+    let params = get_write_params(options, &dest.table_root_uri()?)?.unwrap_or_default();
     let py = options.py();
+    let property = get_dict_opt::<String>(options, "append_idempotency_property")?;
+    let snapshot = get_dict_opt::<Py<PyReadSnapshot>>(options, "read_snapshot")?;
+    let builder = InsertBuilder::new(dest.as_dest()).with_params(&params);
+    let builder = match (property.as_deref(), snapshot.as_ref()) {
+        (Some(property), Some(snapshot)) => {
+            builder.with_append_idempotency(property, &snapshot.get().0)
+        }
+        (None, None) => builder,
+        _ => {
+            return Err(PyValueError::new_err(
+                "append_idempotency_property and read_snapshot must be supplied together",
+            ));
+        }
+    };
     let result = if let Some(additional_readers) = additional_readers {
         let first = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
         let remaining = additional_readers
             .iter()
             .map(ArrowArrayStreamReader::from_pyarrow_bound)
             .collect::<PyResult<Vec<_>>>()?;
-        let params = params.unwrap_or_default();
         rt().block_on(
             Some(py),
-            InsertBuilder::new(dest.as_dest())
-                .with_params(&params)
-                .execute_overwrite_partitions(first, remaining),
-        )?
-    } else if reader.is_instance_of::<Scanner>() {
-        let scanner: Scanner = reader.extract()?;
-        let batches = rt()
-            .block_on(Some(py), scanner.to_reader())?
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
-
-        rt().block_on(
-            Some(py),
-            LanceDataset::write(batches, dest.as_dest(), params),
+            builder.execute_overwrite_partitions(first, remaining),
         )?
     } else {
-        let batches = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
-        rt().block_on(
-            Some(py),
-            LanceDataset::write(batches, dest.as_dest(), params),
-        )?
+        let batches: Box<dyn RecordBatchReader + Send> = if reader.is_instance_of::<Scanner>() {
+            let scanner: Scanner = reader.extract()?;
+            Box::new(
+                rt().block_on(Some(py), scanner.to_reader())?
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?,
+            )
+        } else {
+            Box::new(ArrowArrayStreamReader::from_pyarrow_bound(reader)?)
+        };
+        rt().block_on(Some(py), builder.execute_stream(batches))?
     };
-    let ds = result.io_or_commit_conflict_error()?;
+    let ds = if property.is_some() {
+        result.io_or_timeout_error()?
+    } else {
+        result.io_or_commit_conflict_error()?
+    };
     Ok(Dataset {
         uri: ds.uri().to_string(),
         ds: Arc::new(ds),
