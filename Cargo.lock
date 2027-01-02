@@ -4738,6 +4738,7 @@ dependencies = [
  "libc",
  "log",
  "lzma-sys",
+ "memmap2",
  "metrics",
  "metrics-util",
  "mock_instant",

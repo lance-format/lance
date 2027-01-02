@@ -65,7 +65,7 @@ pub use field::{
     PageSchedulerPool, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
     StructuralPrimitiveFieldScheduler, StructuralSelection,
 };
-pub use fullzip_decode::FullZipScheduler;
+pub use fullzip_decode::{FullZipScheduler, PlainFullZipFrame, PlainFullZipPage};
 pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
 pub use structural_encoder::{PrimitivePageEncoding, PrimitiveStructuralEncoder};
 #[doc(hidden)]

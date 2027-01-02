@@ -68,6 +68,7 @@ rustc-hash = "2.1"
 # Compact FST term dictionary for the FTS mem-index partitions.
 fst.workspace = true
 itertools.workspace = true
+memmap2.workspace = true
 moka.workspace = true
 metrics = { workspace = true, optional = true }
 num-traits.workspace = true
@@ -103,6 +104,9 @@ async_cell = "0.2.2"
 semver.workspace = true
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pprof.workspace = true
