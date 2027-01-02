@@ -6424,6 +6424,49 @@ def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(tmp_
     assert 0 < len(results) <= 5
 
 
+@pytest.mark.parametrize(
+    "stable_row_ids,row_addr_domain",
+    [(False, False), (True, False), (True, True)],
+    ids=["address_ids", "stable_ids", "stable_ids_row_addr_domain"],
+)
+def test_compaction_keeps_retired_vectors_out_of_top_k(
+    tmp_path, stable_row_ids, row_addr_domain
+):
+    # The nearest vectors to the last row are all in the fragment we retire.
+    ids = np.arange(48)
+    vectors = np.repeat(ids[:, None], 4, axis=1).astype(np.float32)
+    ds = lance.write_dataset(
+        vec_to_table(vectors).append_column("id", pa.array(ids)),
+        tmp_path / "staged.lance",
+        max_rows_per_file=16,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    if row_addr_domain:
+        ds.update_config({"lance.vector_index.row_addr_domain": "true"})
+    segment = ds.create_index_uncommitted(
+        "vector",
+        "IVF_FLAT",
+        name="vector_idx",
+        fragment_ids=[0, 1, 2],
+        num_partitions=1,
+        ivf_centroids=np.zeros((1, 4), dtype=np.float32),
+    )
+    ds.delete("id >= 32")
+    ds.commit_existing_index_segments("vector_idx", "vector", [segment])
+    assert list(ds.describe_indices()[0].segments[0].fragment_ids) == [0, 1]
+
+    # A remapped segment can still contain entries pruned from its coverage.
+    ds.optimize.compact_files(defer_index_remap=False)
+    assert [f.fragment_id for f in ds.get_fragments()] == [3]
+    assert list(ds.describe_indices()[0].segments[0].fragment_ids) == [3]
+    scan = ds.scanner(
+        columns=["id"],
+        nearest={"column": "vector", "q": vectors[-1], "k": 8, "nprobes": 1},
+    )
+    assert "ANNSubIndex" in scan.explain_plan()
+    assert scan.to_table()["id"].to_pylist() == list(range(31, 23, -1))
+
+
 def test_distributed_ivf_pq_order_invariance(tmp_path: Path):
     """Ensure distributed IVF_PQ build is invariant to shard build order."""
     dim = 32
