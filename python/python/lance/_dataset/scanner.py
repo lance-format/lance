@@ -959,9 +959,9 @@ def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
         # Older Arrow versions lack Float16 widening kernels. Keep all
         # other casts in Arrow, including its checks for integer queries.
         if isinstance(query, (pa.ListArray, pa.LargeListArray)):
-            if (
-                query.type.value_type != pa.float16()
-                or target.value_type != pa.float32()
+            if query.type.value_type != pa.float16() or target.value_type not in (
+                pa.float32(),
+                pa.float64(),
             ):
                 raise
             return _cast_list_query_values(query, target)
@@ -1044,7 +1044,7 @@ def _coerce_query_vector(
         value_field = query.type.value_field
         if value_type != target_element_type:
             value_field = value_field.with_type(
-                target_element_type if is_int8_target else pa.float32()
+                target_element_type if is_int8_target else query_float_type
             )
         try:
             return _cast_query_batch(query, value_field)
