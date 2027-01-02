@@ -1158,7 +1158,13 @@ pub(crate) fn extract_metadata_map(
     // SAFETY: the getter above returns java.util.Map, a bootstrap interface.
     // Its isEmpty method takes no arguments and returns a boolean.
     let empty = unsafe {
-        env.call_method_unchecked(&map, *is_empty, ReturnType::Primitive(Primitive::Boolean), &[])?.z()?
+        env.call_method_unchecked(
+            &map,
+            *is_empty,
+            ReturnType::Primitive(Primitive::Boolean),
+            &[],
+        )?
+        .z()?
     };
     if empty {
         return Ok(HashMap::new());
